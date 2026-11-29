@@ -1,0 +1,27 @@
+{
+  "description": "Probe cases from docs/TEST_PLAN.md. 'calls' must be present; 'forbidden' must be absent; 'unresolved_sites' must be reported as unresolved/unknown rather than invented.",
+  "calls": [
+    ["probe.chain.mid", "probe.chain.leaf"],
+    ["probe.chain.top", "probe.chain.mid"],
+    ["probe.methods.Cart.total", "probe.methods.Cart.subtotal"],
+    ["probe.methods.use_cart", "probe.methods.Cart.total"],
+    ["probe.inherit.Base.describe", "probe.inherit.Child.price"],
+    ["probe.inherit.run", "probe.inherit.Base.describe"],
+    ["probe.dynamic.callback", "probe.dynamic.target"],
+    ["probe.dynamic.pass_callback", "probe.dynamic.callback"]
+  ],
+  "forbidden": [
+    ["probe.chain.top", "probe.chain.leaf"],
+    ["probe.methods.use_cart", "probe.methods.Invoice.total"],
+    ["probe.dynamic.pass_callback", "probe.dynamic.target"]
+  ],
+  "ambiguous_ok": [
+    ["probe.methods.use_param", "probe.methods.Cart.total"],
+    ["probe.methods.use_param", "probe.methods.Invoice.total"],
+    ["probe.inherit.Base.describe", "probe.inherit.Base.price"]
+  ],
+  "unresolved_sites": [
+    ["probe.dynamic.by_getattr", 9],
+    ["probe.dynamic.by_import", 13]
+  ]
+}

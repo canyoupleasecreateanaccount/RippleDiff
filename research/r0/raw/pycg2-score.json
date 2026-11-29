@@ -1,0 +1,141 @@
+[
+  {
+    "snapshot": "before",
+    "true_positives": [
+      [
+        "shop.api.checkout",
+        "shop.external.get_fee"
+      ],
+      [
+        "shop.api.checkout",
+        "shop.orders.create_order"
+      ],
+      [
+        "shop.audit.audit_discount",
+        "shop.pricing.calculate_discount"
+      ],
+      [
+        "shop.orders.calculate_total",
+        "shop.pricing.calculate_discount"
+      ],
+      [
+        "shop.orders.create_order",
+        "shop.orders.calculate_total"
+      ],
+      [
+        "shop.other.unrelated",
+        "shop.other.calculate_discount"
+      ]
+    ],
+    "false_positives": [],
+    "missed": [],
+    "forbidden_present": [],
+    "precision": 1.0,
+    "recall": 1.0,
+    "module_import_refs_excluded": [],
+    "builtin_calls": [
+      [
+        "shop.external.get_fee",
+        "NotImplementedError"
+      ]
+    ],
+    "expected_builtin_calls": [],
+    "diagnostics_summary": null,
+    "callsite_locations": true,
+    "unresolved_with_cause": true,
+    "impact": {
+      "target": "shop.pricing.calculate_discount",
+      "direct": [
+        "shop.audit.audit_discount",
+        "shop.orders.calculate_total"
+      ],
+      "expected_direct": [
+        "shop.audit.audit_discount",
+        "shop.orders.calculate_total"
+      ],
+      "transitive": [
+        "shop.api.checkout",
+        "shop.orders.create_order"
+      ],
+      "expected_transitive": [
+        "shop.api.checkout",
+        "shop.orders.create_order"
+      ],
+      "exact_match": true
+    }
+  },
+  {
+    "snapshot": "after",
+    "true_positives": [
+      [
+        "shop.api.checkout",
+        "shop.external.get_fee"
+      ],
+      [
+        "shop.api.checkout",
+        "shop.orders.create_order"
+      ],
+      [
+        "shop.audit.audit_discount",
+        "shop.pricing.calculate_discount"
+      ],
+      [
+        "shop.orders.calculate_total",
+        "shop.pricing.calculate_discount"
+      ],
+      [
+        "shop.orders.create_order",
+        "shop.orders.calculate_total"
+      ],
+      [
+        "shop.other.unrelated",
+        "shop.other.calculate_discount"
+      ]
+    ],
+    "false_positives": [],
+    "missed": [],
+    "forbidden_present": [],
+    "precision": 1.0,
+    "recall": 1.0,
+    "module_import_refs_excluded": [],
+    "builtin_calls": [
+      [
+        "shop.external.get_fee",
+        "NotImplementedError"
+      ],
+      [
+        "shop.pricing.calculate_discount",
+        "min"
+      ]
+    ],
+    "expected_builtin_calls": [
+      [
+        "shop.pricing.calculate_discount",
+        "min"
+      ]
+    ],
+    "diagnostics_summary": null,
+    "callsite_locations": true,
+    "unresolved_with_cause": true,
+    "impact": {
+      "target": "shop.pricing.calculate_discount",
+      "direct": [
+        "shop.audit.audit_discount",
+        "shop.orders.calculate_total"
+      ],
+      "expected_direct": [
+        "shop.audit.audit_discount",
+        "shop.orders.calculate_total"
+      ],
+      "transitive": [
+        "shop.api.checkout",
+        "shop.orders.create_order"
+      ],
+      "expected_transitive": [
+        "shop.api.checkout",
+        "shop.orders.create_order"
+      ],
+      "exact_match": true
+    }
+  }
+]

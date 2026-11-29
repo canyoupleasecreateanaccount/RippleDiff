@@ -1,0 +1,298 @@
+{
+  "calls": {
+    "shop.api.checkout": [
+      {
+        "callees": [
+          "shop.orders.create_order"
+        ],
+        "col": 11,
+        "end": [
+          6,
+          40
+        ],
+        "line": 6
+      },
+      {
+        "callees": [
+          "shop.external.get_fee"
+        ],
+        "col": 43,
+        "end": [
+          6,
+          52
+        ],
+        "line": 6
+      }
+    ],
+    "shop.audit.audit_discount": [
+      {
+        "callees": [
+          "shop.pricing.calculate_discount"
+        ],
+        "col": 4,
+        "end": [
+          5,
+          39
+        ],
+        "line": 5
+      }
+    ],
+    "shop.external.get_fee": [
+      {
+        "callees": [
+          "<builtin>.NotImplementedError"
+        ],
+        "col": 10,
+        "end": [
+          2,
+          77
+        ],
+        "line": 2
+      }
+    ],
+    "shop.orders.calculate_total": [
+      {
+        "callees": [
+          "shop.pricing.calculate_discount"
+        ],
+        "col": 13,
+        "end": [
+          5,
+          45
+        ],
+        "line": 5
+      }
+    ],
+    "shop.orders.create_order": [
+      {
+        "callees": [
+          "shop.orders.calculate_total"
+        ],
+        "col": 12,
+        "end": [
+          10,
+          44
+        ],
+        "line": 10
+      }
+    ],
+    "shop.other.unrelated": [
+      {
+        "callees": [
+          "shop.other.calculate_discount"
+        ],
+        "col": 11,
+        "end": [
+          6,
+          46
+        ],
+        "line": 6
+      }
+    ],
+    "shop.pricing.calculate_discount": [
+      {
+        "callees": [
+          "<builtin>.min"
+        ],
+        "col": 19,
+        "end": [
+          2,
+          37
+        ],
+        "line": 2
+      }
+    ]
+  },
+  "definitions": {
+    "shop": {
+      "kind": "module",
+      "lines": [
+        0,
+        0
+      ],
+      "module": "shop"
+    },
+    "shop.api": {
+      "kind": "module",
+      "lines": [
+        1,
+        6
+      ],
+      "module": "shop.api"
+    },
+    "shop.api.checkout": {
+      "kind": "function",
+      "lines": [
+        5,
+        6
+      ],
+      "module": "shop.api"
+    },
+    "shop.audit": {
+      "kind": "module",
+      "lines": [
+        1,
+        6
+      ],
+      "module": "shop.audit"
+    },
+    "shop.audit.audit_discount": {
+      "kind": "function",
+      "lines": [
+        4,
+        6
+      ],
+      "module": "shop.audit"
+    },
+    "shop.external": {
+      "kind": "module",
+      "lines": [
+        1,
+        2
+      ],
+      "module": "shop.external"
+    },
+    "shop.external.get_fee": {
+      "kind": "function",
+      "lines": [
+        1,
+        2
+      ],
+      "module": "shop.external"
+    },
+    "shop.orders": {
+      "kind": "module",
+      "lines": [
+        1,
+        15
+      ],
+      "module": "shop.orders"
+    },
+    "shop.orders.calculate_total": {
+      "kind": "function",
+      "lines": [
+        4,
+        6
+      ],
+      "module": "shop.orders"
+    },
+    "shop.orders.create_order": {
+      "kind": "function",
+      "lines": [
+        9,
+        15
+      ],
+      "module": "shop.orders"
+    },
+    "shop.other": {
+      "kind": "module",
+      "lines": [
+        1,
+        6
+      ],
+      "module": "shop.other"
+    },
+    "shop.other.calculate_discount": {
+      "kind": "function",
+      "lines": [
+        1,
+        2
+      ],
+      "module": "shop.other"
+    },
+    "shop.other.unrelated": {
+      "kind": "function",
+      "lines": [
+        5,
+        6
+      ],
+      "module": "shop.other"
+    },
+    "shop.pricing": {
+      "kind": "module",
+      "lines": [
+        1,
+        2
+      ],
+      "module": "shop.pricing"
+    },
+    "shop.pricing.calculate_discount": {
+      "kind": "function",
+      "lines": [
+        1,
+        2
+      ],
+      "module": "shop.pricing"
+    }
+  },
+  "exports": {
+    "shop.api.create_order": [
+      "shop.orders.create_order"
+    ],
+    "shop.api.get_fee": [
+      "shop.external.get_fee"
+    ],
+    "shop.audit.calculate_discount": [
+      "shop.pricing.calculate_discount"
+    ],
+    "shop.orders.discount_amount": [
+      "shop.pricing.calculate_discount"
+    ]
+  },
+  "format": "pycg/1",
+  "modules": {
+    "shop": {
+      "file": "shop/__init__.py",
+      "kind": "source",
+      "status": "analysed"
+    },
+    "shop.api": {
+      "file": "shop/api.py",
+      "kind": "source",
+      "status": "analysed"
+    },
+    "shop.audit": {
+      "file": "shop/audit.py",
+      "kind": "source",
+      "status": "analysed"
+    },
+    "shop.external": {
+      "file": "shop/external.py",
+      "kind": "source",
+      "status": "analysed"
+    },
+    "shop.orders": {
+      "file": "shop/orders.py",
+      "kind": "source",
+      "status": "analysed"
+    },
+    "shop.other": {
+      "file": "shop/other.py",
+      "kind": "source",
+      "status": "analysed"
+    },
+    "shop.pricing": {
+      "file": "shop/pricing.py",
+      "kind": "source",
+      "status": "analysed"
+    }
+  },
+  "outside": {
+    "<builtin>.NotImplementedError": {
+      "known": "stub"
+    },
+    "<builtin>.min": {
+      "known": "stub"
+    }
+  },
+  "package": {
+    "name": null,
+    "version": null
+  },
+  "tool": {
+    "cap": 1000,
+    "name": "pycg",
+    "typeshed": "98ab14707e0d52deabd05161328f4cfce3869d34",
+    "version": "2.0.0"
+  }
+}

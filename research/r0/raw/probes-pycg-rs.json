@@ -1,0 +1,564 @@
+{
+  "schema_version": "1",
+  "tool": {
+    "name": "pycg-rs",
+    "version": "0.1.0"
+  },
+  "graph_mode": "symbol",
+  "analysis": {
+    "root": ".",
+    "inputs": [
+      "probe"
+    ],
+    "node_inclusion_policy": "defined_only",
+    "path_kind": "root_relative"
+  },
+  "stats": {
+    "nodes": 26,
+    "edges": 33,
+    "files_analyzed": 5,
+    "by_node_kind": {
+      "class": 4,
+      "function": 11,
+      "method": 6,
+      "module": 5
+    },
+    "by_edge_kind": {
+      "defines": 21,
+      "uses": 12
+    }
+  },
+  "nodes": [
+    {
+      "id": "n1",
+      "kind": "module",
+      "canonical_name": "probe",
+      "name": "probe",
+      "location": {
+        "path": "probe/__init__.py",
+        "line": 1
+      }
+    },
+    {
+      "id": "n2",
+      "kind": "module",
+      "canonical_name": "probe.chain",
+      "name": "chain",
+      "namespace": "probe",
+      "location": {
+        "path": "probe/chain.py",
+        "line": 1
+      }
+    },
+    {
+      "id": "n3",
+      "kind": "module",
+      "canonical_name": "probe.dynamic",
+      "name": "dynamic",
+      "namespace": "probe",
+      "location": {
+        "path": "probe/dynamic.py",
+        "line": 1
+      }
+    },
+    {
+      "id": "n4",
+      "kind": "module",
+      "canonical_name": "probe.inherit",
+      "name": "inherit",
+      "namespace": "probe",
+      "location": {
+        "path": "probe/inherit.py",
+        "line": 1
+      }
+    },
+    {
+      "id": "n5",
+      "kind": "module",
+      "canonical_name": "probe.methods",
+      "name": "methods",
+      "namespace": "probe",
+      "location": {
+        "path": "probe/methods.py",
+        "line": 1
+      }
+    },
+    {
+      "id": "n6",
+      "kind": "function",
+      "canonical_name": "probe.chain.leaf",
+      "name": "leaf",
+      "namespace": "probe.chain",
+      "location": {
+        "path": "probe/chain.py",
+        "line": 1
+      }
+    },
+    {
+      "id": "n7",
+      "kind": "function",
+      "canonical_name": "probe.chain.mid",
+      "name": "mid",
+      "namespace": "probe.chain",
+      "location": {
+        "path": "probe/chain.py",
+        "line": 5
+      }
+    },
+    {
+      "id": "n8",
+      "kind": "function",
+      "canonical_name": "probe.chain.top",
+      "name": "top",
+      "namespace": "probe.chain",
+      "location": {
+        "path": "probe/chain.py",
+        "line": 9
+      }
+    },
+    {
+      "id": "n9",
+      "kind": "function",
+      "canonical_name": "probe.dynamic.by_getattr",
+      "name": "by_getattr",
+      "namespace": "probe.dynamic",
+      "location": {
+        "path": "probe/dynamic.py",
+        "line": 8
+      }
+    },
+    {
+      "id": "n10",
+      "kind": "function",
+      "canonical_name": "probe.dynamic.by_import",
+      "name": "by_import",
+      "namespace": "probe.dynamic",
+      "location": {
+        "path": "probe/dynamic.py",
+        "line": 12
+      }
+    },
+    {
+      "id": "n11",
+      "kind": "function",
+      "canonical_name": "probe.dynamic.callback",
+      "name": "callback",
+      "namespace": "probe.dynamic",
+      "location": {
+        "path": "probe/dynamic.py",
+        "line": 16
+      }
+    },
+    {
+      "id": "n12",
+      "kind": "function",
+      "canonical_name": "probe.dynamic.pass_callback",
+      "name": "pass_callback",
+      "namespace": "probe.dynamic",
+      "location": {
+        "path": "probe/dynamic.py",
+        "line": 20
+      }
+    },
+    {
+      "id": "n13",
+      "kind": "function",
+      "canonical_name": "probe.dynamic.target",
+      "name": "target",
+      "namespace": "probe.dynamic",
+      "location": {
+        "path": "probe/dynamic.py",
+        "line": 4
+      }
+    },
+    {
+      "id": "n14",
+      "kind": "class",
+      "canonical_name": "probe.inherit.Base",
+      "name": "Base",
+      "namespace": "probe.inherit",
+      "location": {
+        "path": "probe/inherit.py",
+        "line": 1
+      }
+    },
+    {
+      "id": "n15",
+      "kind": "class",
+      "canonical_name": "probe.inherit.Child",
+      "name": "Child",
+      "namespace": "probe.inherit",
+      "location": {
+        "path": "probe/inherit.py",
+        "line": 9
+      }
+    },
+    {
+      "id": "n16",
+      "kind": "function",
+      "canonical_name": "probe.inherit.run",
+      "name": "run",
+      "namespace": "probe.inherit",
+      "location": {
+        "path": "probe/inherit.py",
+        "line": 14
+      }
+    },
+    {
+      "id": "n17",
+      "kind": "method",
+      "canonical_name": "probe.inherit.Base.describe",
+      "name": "describe",
+      "namespace": "probe.inherit.Base",
+      "location": {
+        "path": "probe/inherit.py",
+        "line": 5
+      }
+    },
+    {
+      "id": "n18",
+      "kind": "method",
+      "canonical_name": "probe.inherit.Base.price",
+      "name": "price",
+      "namespace": "probe.inherit.Base",
+      "location": {
+        "path": "probe/inherit.py",
+        "line": 2
+      }
+    },
+    {
+      "id": "n19",
+      "kind": "method",
+      "canonical_name": "probe.inherit.Child.price",
+      "name": "price",
+      "namespace": "probe.inherit.Child",
+      "location": {
+        "path": "probe/inherit.py",
+        "line": 10
+      }
+    },
+    {
+      "id": "n20",
+      "kind": "class",
+      "canonical_name": "probe.methods.Cart",
+      "name": "Cart",
+      "namespace": "probe.methods",
+      "location": {
+        "path": "probe/methods.py",
+        "line": 1
+      }
+    },
+    {
+      "id": "n21",
+      "kind": "class",
+      "canonical_name": "probe.methods.Invoice",
+      "name": "Invoice",
+      "namespace": "probe.methods",
+      "location": {
+        "path": "probe/methods.py",
+        "line": 9
+      }
+    },
+    {
+      "id": "n22",
+      "kind": "function",
+      "canonical_name": "probe.methods.use_cart",
+      "name": "use_cart",
+      "namespace": "probe.methods",
+      "location": {
+        "path": "probe/methods.py",
+        "line": 14
+      }
+    },
+    {
+      "id": "n23",
+      "kind": "function",
+      "canonical_name": "probe.methods.use_param",
+      "name": "use_param",
+      "namespace": "probe.methods",
+      "location": {
+        "path": "probe/methods.py",
+        "line": 19
+      }
+    },
+    {
+      "id": "n24",
+      "kind": "method",
+      "canonical_name": "probe.methods.Cart.subtotal",
+      "name": "subtotal",
+      "namespace": "probe.methods.Cart",
+      "location": {
+        "path": "probe/methods.py",
+        "line": 5
+      }
+    },
+    {
+      "id": "n25",
+      "kind": "method",
+      "canonical_name": "probe.methods.Cart.total",
+      "name": "total",
+      "namespace": "probe.methods.Cart",
+      "location": {
+        "path": "probe/methods.py",
+        "line": 2
+      }
+    },
+    {
+      "id": "n26",
+      "kind": "method",
+      "canonical_name": "probe.methods.Invoice.total",
+      "name": "total",
+      "namespace": "probe.methods.Invoice",
+      "location": {
+        "path": "probe/methods.py",
+        "line": 10
+      }
+    }
+  ],
+  "edges": [
+    {
+      "kind": "uses",
+      "source": "n12",
+      "target": "n11"
+    },
+    {
+      "kind": "uses",
+      "source": "n12",
+      "target": "n13"
+    },
+    {
+      "kind": "defines",
+      "source": "n14",
+      "target": "n17"
+    },
+    {
+      "kind": "defines",
+      "source": "n14",
+      "target": "n18"
+    },
+    {
+      "kind": "uses",
+      "source": "n15",
+      "target": "n14"
+    },
+    {
+      "kind": "defines",
+      "source": "n15",
+      "target": "n19"
+    },
+    {
+      "kind": "uses",
+      "source": "n16",
+      "target": "n15"
+    },
+    {
+      "kind": "uses",
+      "source": "n16",
+      "target": "n17"
+    },
+    {
+      "kind": "uses",
+      "source": "n17",
+      "target": "n18"
+    },
+    {
+      "kind": "defines",
+      "source": "n2",
+      "target": "n6"
+    },
+    {
+      "kind": "defines",
+      "source": "n2",
+      "target": "n7"
+    },
+    {
+      "kind": "defines",
+      "source": "n2",
+      "target": "n8"
+    },
+    {
+      "kind": "defines",
+      "source": "n20",
+      "target": "n24"
+    },
+    {
+      "kind": "defines",
+      "source": "n20",
+      "target": "n25"
+    },
+    {
+      "kind": "defines",
+      "source": "n21",
+      "target": "n26"
+    },
+    {
+      "kind": "uses",
+      "source": "n22",
+      "target": "n20"
+    },
+    {
+      "kind": "uses",
+      "source": "n22",
+      "target": "n25"
+    },
+    {
+      "kind": "uses",
+      "source": "n25",
+      "target": "n24"
+    },
+    {
+      "kind": "defines",
+      "source": "n3",
+      "target": "n10"
+    },
+    {
+      "kind": "defines",
+      "source": "n3",
+      "target": "n11"
+    },
+    {
+      "kind": "defines",
+      "source": "n3",
+      "target": "n12"
+    },
+    {
+      "kind": "defines",
+      "source": "n3",
+      "target": "n13"
+    },
+    {
+      "kind": "defines",
+      "source": "n3",
+      "target": "n9"
+    },
+    {
+      "kind": "defines",
+      "source": "n4",
+      "target": "n14"
+    },
+    {
+      "kind": "defines",
+      "source": "n4",
+      "target": "n15"
+    },
+    {
+      "kind": "defines",
+      "source": "n4",
+      "target": "n16"
+    },
+    {
+      "kind": "defines",
+      "source": "n5",
+      "target": "n20"
+    },
+    {
+      "kind": "defines",
+      "source": "n5",
+      "target": "n21"
+    },
+    {
+      "kind": "defines",
+      "source": "n5",
+      "target": "n22"
+    },
+    {
+      "kind": "defines",
+      "source": "n5",
+      "target": "n23"
+    },
+    {
+      "kind": "uses",
+      "source": "n7",
+      "target": "n6"
+    },
+    {
+      "kind": "uses",
+      "source": "n8",
+      "target": "n6"
+    },
+    {
+      "kind": "uses",
+      "source": "n8",
+      "target": "n7"
+    }
+  ],
+  "diagnostics": {
+    "summary": {
+      "warnings": 0,
+      "unresolved_references": 7,
+      "ambiguous_resolutions": 0,
+      "external_references": 2,
+      "approximations": 0
+    },
+    "warnings": [],
+    "unresolved_references": [
+      {
+        "kind": "use",
+        "source": "n10",
+        "symbol": "import_module",
+        "path": "probe/dynamic.py",
+        "line": 12
+      },
+      {
+        "kind": "use",
+        "source": "n16",
+        "symbol": "describe",
+        "path": "probe/inherit.py",
+        "line": 14
+      },
+      {
+        "kind": "use",
+        "source": "n16",
+        "symbol": "price",
+        "path": "probe/inherit.py",
+        "line": 14
+      },
+      {
+        "kind": "use",
+        "source": "n17",
+        "symbol": "price",
+        "path": "probe/inherit.py",
+        "line": 5
+      },
+      {
+        "kind": "use",
+        "source": "n23",
+        "symbol": "total",
+        "path": "probe/methods.py",
+        "line": 19
+      },
+      {
+        "kind": "use",
+        "source": "n25",
+        "symbol": "subtotal",
+        "path": "probe/methods.py",
+        "line": 2
+      },
+      {
+        "kind": "use",
+        "source": "n9",
+        "symbol": "getattr",
+        "path": "probe/dynamic.py",
+        "line": 8
+      }
+    ],
+    "ambiguous_resolutions": [],
+    "external_references": [
+      {
+        "kind": "module",
+        "source": "n10",
+        "canonical_name": "importlib",
+        "path": "probe/dynamic.py",
+        "line": 12
+      },
+      {
+        "kind": "module",
+        "source": "n3",
+        "canonical_name": "importlib",
+        "path": "probe/dynamic.py",
+        "line": 1
+      }
+    ],
+    "approximations": []
+  }
+}

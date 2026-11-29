@@ -1,0 +1,384 @@
+{
+  "analysis": {
+    "inputs": [
+      "shop"
+    ],
+    "node_inclusion_policy": "defined_only",
+    "path_kind": "root_relative",
+    "root": "."
+  },
+  "diagnostics": {
+    "ambiguous_resolutions": [],
+    "approximations": [],
+    "external_references": [],
+    "summary": {
+      "ambiguous_resolutions": 0,
+      "approximations": 0,
+      "external_references": 0,
+      "unresolved_references": 11,
+      "warnings": 0
+    },
+    "unresolved_references": [
+      {
+        "kind": "use",
+        "line": 1,
+        "path": "shop/external.py",
+        "source": "n10",
+        "symbol": "NotImplementedError"
+      },
+      {
+        "kind": "use",
+        "line": 1,
+        "path": "shop/external.py",
+        "source": "n10",
+        "symbol": "float"
+      },
+      {
+        "kind": "use",
+        "line": 4,
+        "path": "shop/orders.py",
+        "source": "n11",
+        "symbol": "float"
+      },
+      {
+        "kind": "use",
+        "line": 9,
+        "path": "shop/orders.py",
+        "source": "n12",
+        "symbol": "float"
+      },
+      {
+        "kind": "use",
+        "line": 1,
+        "path": "shop/other.py",
+        "source": "n13",
+        "symbol": "float"
+      },
+      {
+        "kind": "use",
+        "line": 5,
+        "path": "shop/other.py",
+        "source": "n14",
+        "symbol": "float"
+      },
+      {
+        "kind": "use",
+        "line": 1,
+        "path": "shop/pricing.py",
+        "source": "n15",
+        "symbol": "float"
+      },
+      {
+        "kind": "use",
+        "line": 1,
+        "path": "shop/pricing.py",
+        "source": "n15",
+        "symbol": "min"
+      },
+      {
+        "kind": "use",
+        "line": 5,
+        "path": "shop/api.py",
+        "source": "n8",
+        "symbol": "float"
+      },
+      {
+        "kind": "use",
+        "line": 4,
+        "path": "shop/audit.py",
+        "source": "n9",
+        "symbol": "float"
+      },
+      {
+        "kind": "use",
+        "line": 4,
+        "path": "shop/audit.py",
+        "source": "n9",
+        "symbol": "str"
+      }
+    ],
+    "warnings": []
+  },
+  "edges": [
+    {
+      "kind": "uses",
+      "source": "n11",
+      "target": "n15"
+    },
+    {
+      "kind": "uses",
+      "source": "n12",
+      "target": "n11"
+    },
+    {
+      "kind": "uses",
+      "source": "n12",
+      "target": "n15"
+    },
+    {
+      "kind": "uses",
+      "source": "n14",
+      "target": "n13"
+    },
+    {
+      "kind": "uses",
+      "source": "n2",
+      "target": "n10"
+    },
+    {
+      "kind": "uses",
+      "source": "n2",
+      "target": "n12"
+    },
+    {
+      "kind": "defines",
+      "source": "n2",
+      "target": "n8"
+    },
+    {
+      "kind": "uses",
+      "source": "n3",
+      "target": "n15"
+    },
+    {
+      "kind": "defines",
+      "source": "n3",
+      "target": "n9"
+    },
+    {
+      "kind": "defines",
+      "source": "n4",
+      "target": "n10"
+    },
+    {
+      "kind": "defines",
+      "source": "n5",
+      "target": "n11"
+    },
+    {
+      "kind": "defines",
+      "source": "n5",
+      "target": "n12"
+    },
+    {
+      "kind": "uses",
+      "source": "n5",
+      "target": "n15"
+    },
+    {
+      "kind": "defines",
+      "source": "n6",
+      "target": "n13"
+    },
+    {
+      "kind": "defines",
+      "source": "n6",
+      "target": "n14"
+    },
+    {
+      "kind": "defines",
+      "source": "n7",
+      "target": "n15"
+    },
+    {
+      "kind": "uses",
+      "source": "n8",
+      "target": "n10"
+    },
+    {
+      "kind": "uses",
+      "source": "n8",
+      "target": "n12"
+    },
+    {
+      "kind": "uses",
+      "source": "n9",
+      "target": "n15"
+    }
+  ],
+  "graph_mode": "symbol",
+  "nodes": [
+    {
+      "canonical_name": "shop",
+      "id": "n1",
+      "kind": "module",
+      "location": {
+        "line": 1,
+        "path": "shop/__init__.py"
+      },
+      "name": "shop"
+    },
+    {
+      "canonical_name": "shop.api",
+      "id": "n2",
+      "kind": "module",
+      "location": {
+        "line": 1,
+        "path": "shop/api.py"
+      },
+      "name": "api",
+      "namespace": "shop"
+    },
+    {
+      "canonical_name": "shop.audit",
+      "id": "n3",
+      "kind": "module",
+      "location": {
+        "line": 1,
+        "path": "shop/audit.py"
+      },
+      "name": "audit",
+      "namespace": "shop"
+    },
+    {
+      "canonical_name": "shop.external",
+      "id": "n4",
+      "kind": "module",
+      "location": {
+        "line": 1,
+        "path": "shop/external.py"
+      },
+      "name": "external",
+      "namespace": "shop"
+    },
+    {
+      "canonical_name": "shop.orders",
+      "id": "n5",
+      "kind": "module",
+      "location": {
+        "line": 1,
+        "path": "shop/orders.py"
+      },
+      "name": "orders",
+      "namespace": "shop"
+    },
+    {
+      "canonical_name": "shop.other",
+      "id": "n6",
+      "kind": "module",
+      "location": {
+        "line": 1,
+        "path": "shop/other.py"
+      },
+      "name": "other",
+      "namespace": "shop"
+    },
+    {
+      "canonical_name": "shop.pricing",
+      "id": "n7",
+      "kind": "module",
+      "location": {
+        "line": 1,
+        "path": "shop/pricing.py"
+      },
+      "name": "pricing",
+      "namespace": "shop"
+    },
+    {
+      "canonical_name": "shop.api.checkout",
+      "id": "n8",
+      "kind": "function",
+      "location": {
+        "line": 5,
+        "path": "shop/api.py"
+      },
+      "name": "checkout",
+      "namespace": "shop.api"
+    },
+    {
+      "canonical_name": "shop.audit.audit_discount",
+      "id": "n9",
+      "kind": "function",
+      "location": {
+        "line": 4,
+        "path": "shop/audit.py"
+      },
+      "name": "audit_discount",
+      "namespace": "shop.audit"
+    },
+    {
+      "canonical_name": "shop.external.get_fee",
+      "id": "n10",
+      "kind": "function",
+      "location": {
+        "line": 1,
+        "path": "shop/external.py"
+      },
+      "name": "get_fee",
+      "namespace": "shop.external"
+    },
+    {
+      "canonical_name": "shop.orders.calculate_total",
+      "id": "n11",
+      "kind": "function",
+      "location": {
+        "line": 4,
+        "path": "shop/orders.py"
+      },
+      "name": "calculate_total",
+      "namespace": "shop.orders"
+    },
+    {
+      "canonical_name": "shop.orders.create_order",
+      "id": "n12",
+      "kind": "function",
+      "location": {
+        "line": 9,
+        "path": "shop/orders.py"
+      },
+      "name": "create_order",
+      "namespace": "shop.orders"
+    },
+    {
+      "canonical_name": "shop.other.calculate_discount",
+      "id": "n13",
+      "kind": "function",
+      "location": {
+        "line": 1,
+        "path": "shop/other.py"
+      },
+      "name": "calculate_discount",
+      "namespace": "shop.other"
+    },
+    {
+      "canonical_name": "shop.other.unrelated",
+      "id": "n14",
+      "kind": "function",
+      "location": {
+        "line": 5,
+        "path": "shop/other.py"
+      },
+      "name": "unrelated",
+      "namespace": "shop.other"
+    },
+    {
+      "canonical_name": "shop.pricing.calculate_discount",
+      "id": "n15",
+      "kind": "function",
+      "location": {
+        "line": 1,
+        "path": "shop/pricing.py"
+      },
+      "name": "calculate_discount",
+      "namespace": "shop.pricing"
+    }
+  ],
+  "schema_version": "1",
+  "stats": {
+    "by_edge_kind": {
+      "defines": 8,
+      "uses": 11
+    },
+    "by_node_kind": {
+      "function": 8,
+      "module": 7
+    },
+    "edges": 19,
+    "files_analyzed": 7,
+    "nodes": 15
+  },
+  "tool": {
+    "name": "pycg-rs",
+    "version": "0.1.0"
+  }
+}

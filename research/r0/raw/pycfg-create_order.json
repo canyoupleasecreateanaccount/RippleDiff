@@ -1,0 +1,99 @@
+{
+  "files": [
+    {
+      "file": "shop/orders.py",
+      "functions": [
+        {
+          "name": "create_order",
+          "line": 9,
+          "blocks": [
+            {
+              "id": 0,
+              "label": "entry",
+              "statements": [
+                {
+                  "line": 10,
+                  "text": "total = calculate_total(price, discount)"
+                },
+                {
+                  "line": 11,
+                  "text": "if total > 75:"
+                }
+              ],
+              "successors": [
+                {
+                  "target": 2,
+                  "label": "True"
+                },
+                {
+                  "target": 4,
+                  "label": "False"
+                }
+              ]
+            },
+            {
+              "id": 1,
+              "label": "exit",
+              "statements": [],
+              "successors": []
+            },
+            {
+              "id": 2,
+              "label": "body",
+              "statements": [
+                {
+                  "line": 12,
+                  "text": "shipping = 0"
+                }
+              ],
+              "successors": [
+                {
+                  "target": 3,
+                  "label": "fallthrough"
+                }
+              ]
+            },
+            {
+              "id": 3,
+              "label": "body",
+              "statements": [
+                {
+                  "line": 15,
+                  "text": "return total + shipping"
+                }
+              ],
+              "successors": [
+                {
+                  "target": 1,
+                  "label": "return"
+                }
+              ]
+            },
+            {
+              "id": 4,
+              "label": "body",
+              "statements": [
+                {
+                  "line": 14,
+                  "text": "shipping = 10"
+                }
+              ],
+              "successors": [
+                {
+                  "target": 3,
+                  "label": "fallthrough"
+                }
+              ]
+            }
+          ],
+          "metrics": {
+            "blocks": 5,
+            "edges": 5,
+            "branches": 1,
+            "cyclomatic_complexity": 2
+          }
+        }
+      ]
+    }
+  ]
+}

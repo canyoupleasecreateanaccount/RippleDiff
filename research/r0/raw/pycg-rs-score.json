@@ -1,0 +1,183 @@
+[
+  {
+    "snapshot": "before",
+    "true_positives": [
+      [
+        "shop.api.checkout",
+        "shop.external.get_fee"
+      ],
+      [
+        "shop.api.checkout",
+        "shop.orders.create_order"
+      ],
+      [
+        "shop.audit.audit_discount",
+        "shop.pricing.calculate_discount"
+      ],
+      [
+        "shop.orders.calculate_total",
+        "shop.pricing.calculate_discount"
+      ],
+      [
+        "shop.orders.create_order",
+        "shop.orders.calculate_total"
+      ],
+      [
+        "shop.other.unrelated",
+        "shop.other.calculate_discount"
+      ]
+    ],
+    "false_positives": [
+      [
+        "shop.orders.create_order",
+        "shop.pricing.calculate_discount"
+      ]
+    ],
+    "missed": [],
+    "forbidden_present": [],
+    "precision": 0.857,
+    "recall": 1.0,
+    "module_import_refs_excluded": [
+      [
+        "shop.api",
+        "shop.external.get_fee"
+      ],
+      [
+        "shop.api",
+        "shop.orders.create_order"
+      ],
+      [
+        "shop.audit",
+        "shop.pricing.calculate_discount"
+      ],
+      [
+        "shop.orders",
+        "shop.pricing.calculate_discount"
+      ]
+    ],
+    "builtin_calls": [],
+    "expected_builtin_calls": [],
+    "diagnostics_summary": {
+      "warnings": 0,
+      "unresolved_references": 10,
+      "ambiguous_resolutions": 0,
+      "external_references": 0,
+      "approximations": 0
+    },
+    "callsite_locations": false,
+    "unresolved_with_cause": false,
+    "impact": {
+      "target": "shop.pricing.calculate_discount",
+      "direct": [
+        "shop.audit.audit_discount",
+        "shop.orders.calculate_total",
+        "shop.orders.create_order"
+      ],
+      "expected_direct": [
+        "shop.audit.audit_discount",
+        "shop.orders.calculate_total"
+      ],
+      "transitive": [
+        "shop.api.checkout"
+      ],
+      "expected_transitive": [
+        "shop.api.checkout",
+        "shop.orders.create_order"
+      ],
+      "exact_match": false
+    }
+  },
+  {
+    "snapshot": "after",
+    "true_positives": [
+      [
+        "shop.api.checkout",
+        "shop.external.get_fee"
+      ],
+      [
+        "shop.api.checkout",
+        "shop.orders.create_order"
+      ],
+      [
+        "shop.audit.audit_discount",
+        "shop.pricing.calculate_discount"
+      ],
+      [
+        "shop.orders.calculate_total",
+        "shop.pricing.calculate_discount"
+      ],
+      [
+        "shop.orders.create_order",
+        "shop.orders.calculate_total"
+      ],
+      [
+        "shop.other.unrelated",
+        "shop.other.calculate_discount"
+      ]
+    ],
+    "false_positives": [
+      [
+        "shop.orders.create_order",
+        "shop.pricing.calculate_discount"
+      ]
+    ],
+    "missed": [],
+    "forbidden_present": [],
+    "precision": 0.857,
+    "recall": 1.0,
+    "module_import_refs_excluded": [
+      [
+        "shop.api",
+        "shop.external.get_fee"
+      ],
+      [
+        "shop.api",
+        "shop.orders.create_order"
+      ],
+      [
+        "shop.audit",
+        "shop.pricing.calculate_discount"
+      ],
+      [
+        "shop.orders",
+        "shop.pricing.calculate_discount"
+      ]
+    ],
+    "builtin_calls": [],
+    "expected_builtin_calls": [
+      [
+        "shop.pricing.calculate_discount",
+        "min"
+      ]
+    ],
+    "diagnostics_summary": {
+      "warnings": 0,
+      "unresolved_references": 11,
+      "ambiguous_resolutions": 0,
+      "external_references": 0,
+      "approximations": 0
+    },
+    "callsite_locations": false,
+    "unresolved_with_cause": false,
+    "impact": {
+      "target": "shop.pricing.calculate_discount",
+      "direct": [
+        "shop.audit.audit_discount",
+        "shop.orders.calculate_total",
+        "shop.orders.create_order"
+      ],
+      "expected_direct": [
+        "shop.audit.audit_discount",
+        "shop.orders.calculate_total"
+      ],
+      "transitive": [
+        "shop.api.checkout"
+      ],
+      "expected_transitive": [
+        "shop.api.checkout",
+        "shop.orders.create_order"
+      ],
+      "exact_match": false
+    }
+  }
+]

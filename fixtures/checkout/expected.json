@@ -1,0 +1,40 @@
+{
+  "fixture": "checkout",
+  "description": "Annotated ground truth for the checkout fixture. Call edges run caller -> callee and are identical in both snapshots, except where 'snapshots' says otherwise. Builtins are listed separately and are not counted in precision/recall of project edges.",
+  "changed_callables": [
+    {"symbol": "shop.pricing.calculate_discount", "status": "MODIFIED", "detail": "return expression changed"}
+  ],
+  "call_edges": [
+    {"caller": "shop.orders.calculate_total", "callee": "shop.pricing.calculate_discount", "path": "shop/orders.py", "line": 5, "note": "called through import alias discount_amount"},
+    {"caller": "shop.orders.create_order", "callee": "shop.orders.calculate_total", "path": "shop/orders.py", "line": 10},
+    {"caller": "shop.api.checkout", "callee": "shop.orders.create_order", "path": "shop/api.py", "line": 6},
+    {"caller": "shop.api.checkout", "callee": "shop.external.get_fee", "path": "shop/api.py", "line": 6, "note": "external boundary; stub required in scenarios"},
+    {"caller": "shop.audit.audit_discount", "callee": "shop.pricing.calculate_discount", "path": "shop/audit.py", "line": 5, "note": "return value ignored"},
+    {"caller": "shop.other.unrelated", "callee": "shop.other.calculate_discount", "path": "shop/other.py", "line": 6}
+  ],
+  "builtin_calls": [
+    {"caller": "shop.pricing.calculate_discount", "callee": "min", "path": "shop/pricing.py", "line": 2, "snapshots": ["after"]}
+  ],
+  "forbidden_edges": [
+    {"caller": "shop.other.unrelated", "callee": "shop.pricing.calculate_discount", "reason": "same-name function in a different module"},
+    {"caller": "shop.orders.calculate_total", "callee": "shop.other.calculate_discount", "reason": "same-name function in a different module"},
+    {"caller": "shop.audit.audit_discount", "callee": "shop.other.calculate_discount", "reason": "same-name function in a different module"}
+  ],
+  "impact_of_changed": {
+    "shop.pricing.calculate_discount": {
+      "direct_callers": ["shop.audit.audit_discount", "shop.orders.calculate_total"],
+      "transitive_callers": ["shop.api.checkout", "shop.orders.create_order"],
+      "must_not_include": ["shop.other.unrelated", "shop.other.calculate_discount"]
+    }
+  },
+  "control_flow": {
+    "shop.orders.create_order": {
+      "predicate": "total > 75",
+      "path": "shop/orders.py",
+      "line": 11,
+      "true_branch_lines": [12],
+      "false_branch_lines": [14],
+      "join_line": 15
+    }
+  }
+}

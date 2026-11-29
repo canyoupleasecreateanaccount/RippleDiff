@@ -1,0 +1,25 @@
+# Verification plan
+
+Trusted fixture `fixtures/checkout`: only `shop/pricing.py::calculate_discount` changes; direct callers `shop.orders.calculate_total` and `shop.audit.audit_discount`; transitive callers `shop.orders.create_order` and `shop.api.checkout`. `shop.other.calculate_discount` and its caller must be excluded. The audit ignores the return, so show call relation but no proven return-to-output flow; possible external effects must not be declared absent in general. External `get_fee()` in checkout is a stub boundary. Shipping branch depends on changed returned value.
+
+Expected scenarios (fee=2, exact Python float values compared within tolerance):
+
+| price | discount | before discount/total/shipping/final | after |
+|---|---|---|---|
+| 100 | .30 | 30/70/10/82 | 20/80/0/82 |
+| 100 | .40 | 40/60/10/72 | 20/80/0/82 |
+| 100 | .10 | 10/90/0/92 | 10/90/0/92 |
+| 100 | .25 | 25/75/10/87 | 20/80/0/82 |
+
+First case is crucial: intermediate values and branch changed despite identical final output. The fixture is executable with a trusted oracle only; target projects must not be executed by static analysis.
+
+## Fixture backlog
+- Alias and relative import, re-export, same-name methods in distinct classes, self/super, constructor and annotated receiver; inheritance and ambiguous dispatch explicitly possible/unresolved.
+- Added/removed parameter and default, keyword-only, positional-only, omitted optional, invalid call; unsupported *args/**kwargs explicit.
+- Reassignment, short circuit, nested if/else, multiple return, return value passed to another call, ignored return, shared global/mutation unknown; external stub omitted, unknown predicate, exception vs return.
+- Added/deleted symbol, moved symbol ambiguous, renamed file, whitespace-only edit, syntax error, recursion/cycle, disconnected callers, >graph limit; no silent truncation.
+- Malicious source text containing script terminators and HTML; path traversal, symlink, oversized files; no shell evaluation. Runtime deny filesystem/network/environment/host callbacks, bound loops/recursion/memory/time; no raw eval.
+- Float/NaN/large integer representation and Python short-circuit vs JS; unsupported values not silently coerced.
+
+## Metrics
+Annotated edges: precision=TP/(TP+FP), recall=TP/(TP+FN), report unknown separately, avoid counting possible edges as proven. 100% exact expected edges for supported synthetic fixtures; not a claim for arbitrary repositories. Compare scenario values, execution status and branch IDs to trusted oracle. Capture source evidence per node and edge. Browser smoke across Chromium/Firefox on file://, offline, keyboard controls, code injection negative tests. Determinism on identical SHA inputs. Measure performance only on documented machine.

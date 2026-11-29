@@ -2,7 +2,7 @@
 
 The maintainer intends RippleDiff to be open source and usable by anyone, including commercial users. No account or paid LLM/API is required by V1. The project is licensed under Apache-2.0 (approved by the maintainer, see `LICENSE`); copyright holder and release authority are pending. The license does not grant rights to third-party code.
 
-The maintainer will create a public repository from day one. Before the initial public commit, confirm the name and license, inspect the kit for private material, and satisfy any applicable third-party attribution requirements. Do not wait until v1.0 to establish a license and contribution terms. Package publication and stable release are separate decisions.
+The repository is public from day one. Every change must be checked for private material before it is committed, and applicable third-party attribution requirements must be satisfied. Do not wait until v1.0 to establish a license and contribution terms. Package publication and stable release are separate decisions.
 
 Before any public release:
 

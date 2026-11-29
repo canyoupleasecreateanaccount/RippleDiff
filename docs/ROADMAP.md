@@ -20,4 +20,4 @@ Initial target: scan 10k/100k lines and then 1M synthetic lines; record cold wal
 Do not proceed with an engine that silently invents targets or drops unresolved dependencies. If pycg/pycfg are not sufficient, test alternative before implementing minimal missing resolution. Monty and the bounded subset evaluator are compared head-to-head; if neither preserves traced semantics and works offline over file://, test another runtime; no raw Python/eval in browser. If graph UI products already meet most goals, consider extension rather than separate product (license and API permitting). Release remains manual.
 
 ## Release numbering
-R0/R1 are research milestones. V1-1 through V1-6 correspond to pre-1.0 vertical slices (v0.1 through v0.9); v1.0 is the complete SDD acceptance gate. The owner must approve the final license and public release.
+R0/R1 are research milestones. V1-1 through V1-6 correspond to pre-1.0 vertical slices (v0.1 through v0.9); v1.0 is the complete SDD acceptance gate. The maintainer must approve each public release.

@@ -3,9 +3,9 @@
 **Version:** 1.1 (V1 design baseline; naming and public-repository update)  
 **Date:** 2026-11-29  
 **Status:** Proposed architecture; approved product direction, engine choices pending research gates  
-**Audience:** maintainers, contributors, reviewers, coding agents  
+**Audience:** maintainers, contributors, reviewers  
 **Proposed product name:** RippleDiff (maintainer approval and registry checks pending)  
-**Distribution:** open source; public GitHub repository from day one, created by the maintainer; Apache-2.0 (approved by maintainer)  
+**Distribution:** open source; public GitHub repository from day one; Apache-2.0 (approved by maintainer)  
 **First analyzed language:** Python; core implementation: Rust
 
 ## 1. Executive summary
@@ -482,7 +482,7 @@ Evaluate graph precision and recall on annotated expected edges separately for r
 
 ## 17. Open-source and distribution design
 
-Open-source is a product requirement, not an optional future business tier. The maintainer has chosen public development from day one and will create the GitHub repository personally. Before committing this design kit or implementation publicly, the maintainer must approve the project license and check the bundle for private material and third-party redistribution obligations. Public development does not authorize publication of package releases or private analyzed reports. All V1 core functionality is available without subscription or API key. License: Apache-2.0, approved by the maintainer (see `LICENSE`); dependency review remains required before release. No assignment of copyright holder without confirmation. Before release: LICENSE, required NOTICE/attribution, third-party license inventory, contributor guide, code of conduct, security reporting route, changelog, issue/PR templates and dependency policy. Do not copy or vendor unverified code. Record transitive Rust/npm/runtime and embedded asset licenses. Use cargo-deny and suitable frontend audit/SBOM tools; their outputs are evidence, not legal clearance. Do not use restrictive/commercial components as required dependencies without compatible rights and owner approval.
+Open-source is a product requirement, not an optional future business tier. The project is developed publicly from day one. Every change must be checked for private material and third-party redistribution obligations before it is committed. Public development does not authorize publication of package releases or private analyzed reports. All V1 core functionality is available without subscription or API key. License: Apache-2.0, approved by the maintainer (see `LICENSE`); dependency review remains required before release. No assignment of copyright holder without confirmation. Before release: LICENSE, required NOTICE/attribution, third-party license inventory, contributor guide, code of conduct, security reporting route, changelog, issue/PR templates and dependency policy. Do not copy or vendor unverified code. Record transitive Rust/npm/runtime and embedded asset licenses. Use cargo-deny and suitable frontend audit/SBOM tools; their outputs are evidence, not legal clearance. Do not use restrictive/commercial components as required dependencies without compatible rights and owner approval.
 
 Proposed install:
 
@@ -527,13 +527,13 @@ All IDs are roadmap targets, not released versions. Gate failure must generate a
 
 If a major trade-off would change the product's core (offline simulation, Rust-first, open source, Python scope), ask the maintainer via ADR before adopting it. Do not silently reduce V1 to a call graph tool. Do not implement other language adapters until Python V1 is validated. Common graph types must not pretend that all languages share Python operator or dispatch semantics.
 
-## 20. First coding-agent handoff
+## 20. Starting point: R0
 
-Read this SDD, `research/REUSE.md`, `docs/TEST_PLAN.md` and `docs/ROADMAP.md`. Begin R0 only; establish toolchain, run the trusted oracle, pin candidates and compare raw outputs against expected edges. R1 follows only with documented candidate suitability (or explicit alternative), and may use a disposable sandbox prototype. Report actual commands, versions, outputs, failures, gaps and proposed ADRs. Do not initialize a public repository, publish a package, merge, deploy, or select a final license without explicit owner authorization. No full analyzer yet. At the end of discovery present the smallest next vertical slice for review.
+Prerequisites: this SDD, `research/REUSE.md`, `docs/TEST_PLAN.md` and `docs/ROADMAP.md`. Work begins with R0 only: establish toolchain, run the trusted oracle, pin candidates and compare raw outputs against expected edges. R1 follows only with documented candidate suitability (or explicit alternative), and may use a disposable sandbox prototype. Record actual commands, versions, outputs, failures, gaps and proposed ADRs. Publishing a package, merging or deploying requires explicit maintainer authorization. No full analyzer yet. Discovery ends with a proposal for the smallest next vertical slice, submitted for review.
 
 ## 21. Upstream reference register
 
-Documentation checked on 2026-11-29; no local execution of third-party engines in this design revision. More candidates and evaluation protocol in `research/REUSE.md`.
+Documentation checked on 2026-11-29; third-party engines have not yet been executed locally. More candidates and evaluation protocol in `research/REUSE.md`.
 
 - pycg-rs: https://github.com/nwyin/pycg-rs
 - pycfg-rs: https://github.com/nwyin/pycfg-rs

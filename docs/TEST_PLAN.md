@@ -2,7 +2,7 @@
 
 Trusted fixture `fixtures/checkout`: only `shop/pricing.py::calculate_discount` changes; direct callers `shop.orders.calculate_total` and `shop.audit.audit_discount`; transitive callers `shop.orders.create_order` and `shop.api.checkout`. `shop.other.calculate_discount` and its caller must be excluded. The audit ignores the return, so show call relation but no proven return-to-output flow; possible external effects must not be declared absent in general. External `get_fee()` in checkout is a stub boundary. Shipping branch depends on changed returned value.
 
-Expected scenarios (fee=2, exact Python float values compared within tolerance):
+Expected scenarios (fee=2; the product compares exactly, the oracle test asserts with an explicit `abs_tol=1e-9`, see SDD §9.3):
 
 | price | discount | before discount/total/shipping/final | after |
 |---|---|---|---|
@@ -12,6 +12,8 @@ Expected scenarios (fee=2, exact Python float values compared within tolerance):
 | 100 | .25 | 25/75/10/87 | 20/80/0/82 |
 
 First case is crucial: intermediate values and branch changed despite identical final output. The fixture is executable with a trusted oracle only; target projects must not be executed by static analysis.
+
+The fixture is stored as `before/` and `after/` directories. Tests that need real Git history (merge-base, blob reading, renames) build a temporary repository from them at test time.
 
 ## Fixture backlog
 - Alias and relative import, re-export, same-name methods in distinct classes, self/super, constructor and annotated receiver; inheritance and ambiguous dispatch explicitly possible/unresolved.

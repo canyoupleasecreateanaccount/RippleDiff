@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+# Test-only tolerance (SDD §9.3): the product itself compares exactly.
 CASES = [(100,.30,[30,70,10,82],[20,80,0,82]),(100,.40,[40,60,10,72],[20,80,0,82]),(100,.10,[10,90,0,92],[10,90,0,92]),(100,.25,[25,75,10,87],[20,80,0,82])]
 CODE = '''import json,sys
 from unittest.mock import patch

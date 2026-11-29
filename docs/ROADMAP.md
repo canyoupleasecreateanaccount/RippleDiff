@@ -4,8 +4,8 @@ No dates or performance claims until measured. Deliver small vertical slices, no
 
 | ID | Priority | Work | Exit gate |
 |---|---|---|---|
-| R0 | P0 | Verify toolchain, pin candidates, license audit, run checkout fixture on pycg-rs/pycfg-rs and one alternative | raw results, reproducible commands, ADR choose integrate/fork/reject |
-| R1 | P0 (after R0 review) | Monty spike: local functions, manual stubs, intermediate trace, denied capabilities, browser offline bundle | oracle agreement, resource caps, unsupported status; choose runtime or documented fallback |
+| R0 | P0 | Verify toolchain, check parser revision compatibility, ADR for stable node IDs, pin candidates, license audit, run checkout fixture on pycg-rs/pycfg-rs and one alternative | raw results, reproducible commands, ADR choose integrate/fork/reject |
+| R1 | P0 (after R0 review) | Simulator spike, Monty vs bounded Ruff-AST subset evaluator: local functions, manual stubs, intermediate trace, denied capabilities, browser offline bundle | oracle agreement, resource caps, unsupported status; choose simulator in ADR 0002 |
 | V1-1 | P0 | Rust CLI Git snapshots + changed symbol + call graph | fixtures and evidence, no target runtime |
 | V1-2 | P0 | Def-use and control dependencies, direct/transitive impacts, before/after alignment | branch dependency found, unrelated same-name excluded, unknowns explicit |
 | V1-3 | P0 | Scenario/slice and paired simulation using selected runtime | intermediate and final values match oracle on supported cases |
@@ -17,7 +17,7 @@ No dates or performance claims until measured. Deliver small vertical slices, no
 Initial target: scan 10k/100k lines and then 1M synthetic lines; record cold wall-clock, RSS, graph size and unresolved counts. Aim for <= 10s for 100k lines on documented reference hardware, <= 200ms p95 scenario update for small supported slices; measure separately and revise based on results. Limit report initial view to ~100 nodes, allow explicit expansion. Report all truncation and incomplete analysis. No promise of linear complexity in arbitrary Python.
 
 ## Go/no-go
-Do not proceed with an engine that silently invents targets or drops unresolved dependencies. If pycg/pycfg are not sufficient, test alternative before implementing minimal missing resolution. If Monty cannot preserve traced semantics or file:// offline, test another runtime or a strict small expression evaluator; no raw Python/eval in browser. If graph UI products already meet most goals, consider extension rather than separate product (license and API permitting). Release remains manual.
+Do not proceed with an engine that silently invents targets or drops unresolved dependencies. If pycg/pycfg are not sufficient, test alternative before implementing minimal missing resolution. Monty and the bounded subset evaluator are compared head-to-head; if neither preserves traced semantics and works offline over file://, test another runtime; no raw Python/eval in browser. If graph UI products already meet most goals, consider extension rather than separate product (license and API permitting). Release remains manual.
 
 ## Release numbering
 R0/R1 are research milestones. V1-1 through V1-6 correspond to pre-1.0 vertical slices (v0.1 through v0.9); v1.0 is the complete SDD acceptance gate. The owner must approve the final license and public release.

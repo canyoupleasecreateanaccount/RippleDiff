@@ -86,14 +86,16 @@ Impact direction shown here is producer to consumer, not the direction of CALLS 
 |---|---:|---:|
 | Price | 100 | 100 |
 | Discount input | 0.30 | 0.30 |
-| Discount amount | 30 | 20 |
-| Subtotal | 70 | 80 |
-| Free shipping (`total > 75`) | false | true |
+| Discount amount | 30.0 | 20.0 |
+| Order total before shipping (`total`) | 70.0 | 80.0 |
+| Free shipping (`total > 75`) | False | True |
 | Shipping | 10 | 0 |
 | Stubbed fee | 2 | 2 |
-| Final output | 82 | 82 |
+| Final output | 82.0 | 82.0 |
 
-The report must show the different intermediate values and selected branch even when the final value is equal. At 40% discount, final values are 72 and 82. At 10%, both are 92. At 25%, the old subtotal is exactly 75 and does not receive free shipping; results are 87 and 82. These are fixture expectations, not results for the future analyzer. `fixtures/checkout/check_oracle.py` is a trusted reference implementation; never apply this execution strategy to arbitrary target repositories.
+Values are shown with their Python types: discount, total and final output are `float`; shipping and the stubbed fee are `int`.
+
+The report must show the different intermediate values and selected branch even when the final value is equal. At 40% discount, final values are 72 and 82. At 10%, both are 92. At 25%, the old `total` is exactly 75.0 and does not receive free shipping; results are 87 and 82. These are fixture expectations, not results for the future analyzer. `fixtures/checkout/check_oracle.py` is a trusted reference implementation; never apply this execution strategy to arbitrary target repositories.
 
 ## 5. System context and high-level architecture
 
@@ -158,7 +160,7 @@ No placeholder Rust project is required before the research gates; this is the i
 
 ## 6. Git input contract
 
-Default input is a local repository. The CLI accepts a repo path, base ref and head ref, resolves immutable commit SHAs and records both the requested and actual comparison refs. PR mode uses `merge-base(base, head)` to compare the contribution against its common ancestor; direct mode compares the two requested snapshots. CI must pass the actual PR head, not silently analyze a synthetic merge commit. Shallow history without a merge base must return a diagnostic and remediation, not compare arbitrary commits. No automatic fetch by default.
+Default input is a local repository. The CLI accepts a repo path, base ref and head ref, resolves immutable commit SHAs and records both the requested and actual comparison refs. PR mode uses `merge-base(base, head)` to compare the contribution against its common ancestor; direct mode compares the two requested snapshots. CI must pass the actual PR head, not silently analyze a synthetic merge commit. Shallow history without a merge base must return a diagnostic and remediation, not compare arbitrary commits. No automatic fetch by default. Known limitation of PR mode: callers or code added to the base branch after the merge-base are not part of either snapshot, so the report does not show interactions with them (semantic merge conflicts); the report must state the merge-base SHA so reviewers can see this.
 
 Read committed tree/blob objects rather than checking out or changing branches. Do not execute Git hooks, filters or external diff programs. Use argument-vector subprocess APIs with validated refs, not shell interpolation. No symlink following outside the tree, no submodule traversal, no Git LFS hydration. Include added/deleted/renamed files; renames are hints, not proof of callable identity. Non-Python files may be inventoried but are not semantically analyzed in V1. Source roots and excludes are explicit. Parse failures, unsupported encodings or file caps must appear in completeness diagnostics. No implicit scanning of untracked files or local working-tree edits; future working-tree mode is separate.
 
@@ -213,7 +215,7 @@ Unsupported is not an error in the target code. It is a limitation of the analyz
 
 ### 8.1 Canonical model
 
-The model is language-neutral, versioned and serialized independently from internal graph library indexes. Stable semantic IDs are deterministic within a snapshot; cross-snapshot alignment is a separate relation and must not depend on source line numbers alone. Keep original source locations for each revision. Proposed schema (finalize through an ADR before implementation):
+The model is language-neutral, versioned and serialized independently from internal graph library indexes. Stable semantic IDs are deterministic within a snapshot. The ID scheme for symbols, callsites and expressions (for example qualified name + syntax path + occurrence index, never line numbers) is decided in an ADR during R0, because golden tests, cross-snapshot alignment and stub identity all depend on it; cross-snapshot alignment is a separate relation and must not depend on source line numbers alone. Keep original source locations for each revision. Proposed schema (finalize through an ADR before implementation):
 
 ```text
 AnalysisReport
@@ -289,7 +291,7 @@ The user chooses a changed callable and a downstream observable entrypoint (e.g.
 - Bind shared inputs identically across revisions. New or removed parameters must be visible; use actual default where supported or require explicit version-specific mapping. Never invent default values.
 - External operations are replaced with explicit fixture-like data, not invoked. Stub identity includes callsite plus occurrence and argument mapping where supported. Common stubs are shared by default, but differing arguments or unmatched calls must be flagged; an explicit override is an assumption, not an observed external response.
 - Build a supported executable slice with all dependencies needed for the selected path. Reject unsupported semantics or require a deliberate boundary override; do not drop a statement that could affect output. Preserve evaluation order, short-circuit, assignment behavior and branch choices. If instrumentation is required, demonstrate equivalence against trusted CPython fixtures.
-- Prefer the OSS Monty runtime if it passes native/WASM, API, security and semantic tests. It is a candidate, not a guarantee. Other runtimes or a minimal bounded evaluator are fallback decisions requiring ADR. No generic transpilation to raw JavaScript, no host Python `eval`, `exec` or import of target code.
+- R1 evaluates two candidates head-to-head: the OSS Monty runtime and a bounded subset evaluator over the Ruff AST owned by this project. Monty must pass native/WASM, API, security and semantic tests and needs instrumentation to expose intermediate values; the subset evaluator produces traces natively but must match CPython on every supported construct. Neither is a guarantee; the choice is made in ADR 0002 on R1 evidence. Other runtimes are fallbacks requiring ADR. No generic transpilation to raw JavaScript, no host Python `eval`, `exec` or import of target code.
 - Run each version in a fresh isolated runtime; no persistent side effects. Compare corresponding trace nodes by identity/alignment and occurrence. Emit new/removed branch or trace events separately from value differences.
 - Recompute both versions after input changes, cancel stale work and tag results with scenario revision. Never display old values as current while computing a new scenario.
 
@@ -302,7 +304,7 @@ The user chooses a changed callable and a downstream observable entrypoint (e.g.
 | `ERROR` | Supported execution raised an exception or runtime error; distinguish from analyzer failure |
 | `NOT_EXECUTED` | Branch not taken in this particular scenario |
 
-A value has typed payload, provenance `INPUT`, `STUB`, `COMPUTED`, and source identity. Unknown predicate blocks dependent execution; independent computable values may remain valid. Compare values only when both cells are valid and compatible. Status differences (value vs error, executed vs not executed) are first-class. Comparison output: `SAME`, `DIFFERENT`, `NOT_COMPARABLE`. Float comparison policy is explicit (exact for supported values by default; fixture tolerances documented, never silently hide differences). Report assumptions and completeness alongside each result. A scenario may have equal final outputs and different trace paths; show both, never label it globally safe.
+A value has typed payload, provenance `INPUT`, `STUB`, `COMPUTED`, and source identity. Unknown predicate blocks dependent execution; independent computable values may remain valid. Compare values only when both cells are valid and compatible. Status differences (value vs error, executed vs not executed) are first-class. Comparison output: `SAME`, `DIFFERENT`, `NOT_COMPARABLE`. Float comparison policy: the product compares values exactly and reports any difference, however small, as `DIFFERENT`. Tolerances are allowed only in test assertions against trusted fixtures, where each tolerance is written explicitly in the test; they never change what the report shows. Report assumptions and completeness alongside each result. A scenario may have equal final outputs and different trace paths; show both, never label it globally safe.
 
 ### 9.4 Browser/offline implementation
 
@@ -359,7 +361,7 @@ max_duration_ms = 500
 max_trace_events = 10000
 ```
 
-Config from a target PR must not override trusted limits or enable host/network capabilities. CLI and trusted local config have priority; hard security limits remain non-negotiable. Config keys and defaults become stable only after implementation. Suggested exit codes: 0 report generated (may be partial), 2 invalid args/repository/refs, 3 fatal analysis failure, 4 report generation failure; optional strict incomplete handling later. Do not equate success exit status with PR safety. Diagnostics written separately from machine-readable stdout.
+Config from a target PR must not override trusted limits or enable host/network capabilities. CLI and trusted local config have priority; hard security limits remain non-negotiable. Config keys and defaults become stable only after implementation. Suggested exit codes: 0 report generated (may be partial), 2 invalid args/repository/refs, 3 fatal analysis failure, 4 report generation failure; a `--strict` flag returns a distinct non-zero code (proposed 5) when the analysis is incomplete, so CI can tell "nothing found" from "could not analyze". Do not equate success exit status with PR safety. Diagnostics written separately from machine-readable stdout.
 
 ```text
 ripplediff-report/
@@ -407,7 +409,7 @@ The project begins with research, not implementation of a new compiler. Detailed
 | CFG | pycfg-rs | Google python-graphs, Joern | Benchmark; adapter with callsite evidence |
 | Data flow / slicing | PySpector | Joern, CodeQL as reference, Microsoft program analysis | Check general def-use vs security-only taint; implement missing subset only |
 | Structural matching | Qualified identity | Difftastic, GumTree | Start small; reuse if suitable APIs and licenses |
-| Simulation | OSS Pydantic Monty | Strict subset evaluator or isolated runtime alternative | Evaluate native and browser; no homemade interpreter unless candidates fail |
+| Simulation | OSS Pydantic Monty **and** bounded Ruff-AST subset evaluator (equal candidates) | RustPython or other isolated runtime | Head-to-head in R1 on oracle agreement, trace fidelity, security, browser size; no general-purpose interpreter |
 | Behavioral comparison | CrossHair, ChangeGuard | Trusted CPython oracle | Research/reference, not default production runtime |
 | Graph UI | React Flow | Cytoscape.js if compelling | Reuse; layout via Dagre or ELK if needed |
 | Packaging | Maturin bin wheels | Standalone GitHub release archives | Reuse |
@@ -415,9 +417,9 @@ The project begins with research, not implementation of a new compiler. Detailed
 
 Likely proprietary-to-project implementation (open-source code, not proprietary licensing): canonical graph schema, source evidence adapters, alignment of both graphs, impact-focused slice selection, scenario binding, trace alignment, value/status comparisons, portable review UX. For each, inspect existing implementations and their licenses before writing. If an existing complete project satisfies the target, consider a contribution or fork rather than a new product. Do not equate feature similarity with reusable library API.
 
-R0: run candidate tools against annotated fixtures, compare expected and actual edges, inspect uncertainty behavior, assess licensing, active maintenance, API/export formats, dependency tree and integration cost. R1: isolate simulator with trusted fixtures; compare values, branches, short-circuit, exceptions and resource behavior against CPython; check browser embedding and unsupported semantics. Record exact commit/version, commands, output and reproducible logs. A failed toolchain/network dependency is `NOT RUN`, not a zero score or pass.
+R0: run candidate tools against annotated fixtures, compare expected and actual edges, inspect uncertainty behavior, assess licensing, active maintenance, API/export formats, dependency tree and integration cost. R1: isolate simulator with trusted fixtures; compare values, branches, short-circuit, exceptions and resource behavior against CPython; check browser embedding and unsupported semantics. Record exact commit/version, commands, output and reproducible logs. First step of R0: check whether pycg-rs, pycfg-rs and Ruff use compatible `ruff_python_parser` revisions (consistent AST and spans), and record that Ruff crates are git dependencies, which rules out publishing to crates.io / `cargo install` while they are used. A failed toolchain/network dependency is `NOT RUN`, not a zero score or pass.
 
-Decision rubric: correctness and evidence quality are hard gates; security and redistribution compatibility are hard gates; then prefer integration stability, size, build portability and maintenance burden. Choose integrate, wrap, fork (with notices), or reject in an ADR. Use one Rust package and simple internal adapter interfaces; no dynamic plugin ABI. If Monty fails, choose a tested bounded subset; if no safe evaluator works, stop release and revisit scope with owner rather than quietly substituting a static-only product.
+Decision rubric: correctness and evidence quality are hard gates; security and redistribution compatibility are hard gates; then prefer integration stability, size, build portability and maintenance burden. Choose integrate, wrap, fork (with notices), or reject in an ADR. Use one Rust package and simple internal adapter interfaces; no dynamic plugin ABI. Choose the simulator between Monty and the bounded subset evaluator on R1 evidence; if neither is safe and correct, stop release and revisit scope with owner rather than quietly substituting a static-only product.
 
 ## 14. Security, privacy and threat model
 
@@ -480,7 +482,7 @@ Evaluate graph precision and recall on annotated expected edges separately for r
 
 ## 17. Open-source and distribution design
 
-Open-source is a product requirement, not an optional future business tier. The maintainer has chosen public development from day one and will create the GitHub repository personally. Before committing this design kit or implementation publicly, the maintainer must approve the project license and check the bundle for private material and third-party redistribution obligations. Public development does not authorize publication of package releases or private analyzed reports. All V1 core functionality is available without subscription or API key. Recommended license: Apache-2.0, pending maintainer approval and dependency review. MIT is an alternative; do not add a binding license or claim redistribution rights until chosen. No assignment of copyright holder without confirmation. Before release: LICENSE, required NOTICE/attribution, third-party license inventory, contributor guide, code of conduct, security reporting route, changelog, issue/PR templates and dependency policy. Do not copy or vendor unverified code. Record transitive Rust/npm/runtime and embedded asset licenses. Use cargo-deny and suitable frontend audit/SBOM tools; their outputs are evidence, not legal clearance. Do not use restrictive/commercial components as required dependencies without compatible rights and owner approval.
+Open-source is a product requirement, not an optional future business tier. The maintainer has chosen public development from day one and will create the GitHub repository personally. Before committing this design kit or implementation publicly, the maintainer must approve the project license and check the bundle for private material and third-party redistribution obligations. Public development does not authorize publication of package releases or private analyzed reports. All V1 core functionality is available without subscription or API key. License: Apache-2.0, approved by the maintainer (see `LICENSE`); dependency review remains required before release. No assignment of copyright holder without confirmation. Before release: LICENSE, required NOTICE/attribution, third-party license inventory, contributor guide, code of conduct, security reporting route, changelog, issue/PR templates and dependency policy. Do not copy or vendor unverified code. Record transitive Rust/npm/runtime and embedded asset licenses. Use cargo-deny and suitable frontend audit/SBOM tools; their outputs are evidence, not legal clearance. Do not use restrictive/commercial components as required dependencies without compatible rights and owner approval.
 
 Proposed install:
 
@@ -514,11 +516,11 @@ All IDs are roadmap targets, not released versions. Gate failure must generate a
 |---|---|---|
 | pycg/pycfg resolution accuracy and API compatibility | Unverified | R0 common fixture benchmark, inspect exact versions |
 | General interprocedural def-use and slicing reuse | Unverified | Compare existing engines; choose minimal gap implementation |
-| Monty trace fidelity and browser file:// packaging | Unverified | R1 native/browser spike, deny capabilities and compare oracle |
+| Simulator choice: Monty trace fidelity and browser file:// packaging vs bounded subset evaluator | Unverified | R1 head-to-head spike, deny capabilities, compare both to oracle; ADR 0002 |
 | Dynamic Python dispatch, effects and class state | Inherent limits | Explicit possible/unresolved, bounded supported subset |
 | High-degree shared method produces huge impact | Inherent | Focused graph, budgets, expansion, diagnostics |
 | Name availability | RippleDiff proposed; registry status unknown | Confirm maintainer choice, PyPI, crates.io, GitHub namespace and relevant trademarks before reserving or publishing |
-| Final OSS license/copyright | Proposed Apache-2.0 | Owner approval and dependency audit before publishing |
+| OSS license/copyright | Apache-2.0 approved; copyright holder pending | Dependency audit and NOTICE before release |
 | Platform compatibility and speed | Not measured | CI matrix and benchmark on documented hardware |
 | Confidential source in report | Material risk | Local defaults, source minimization, authorized artifacts only |
 | External stub differing across revisions | Comparability risk | Explicit assumption mapping and callsite/argument evidence |

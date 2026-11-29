@@ -1,0 +1,9 @@
+CALL       shop.external.get_fee                    NotImplementedError('External integration: scenario stub required') "call" -> ["<builtin>.NotImplementedError"]
+CALL       shop.orders.create_order                 calculate_total(price, discount)   "call" -> ["shop.orders.calculate_total"]
+CALL       shop.other.unrelated                     calculate_discount(price, discount) "call" -> ["shop.other.calculate_discount"]
+CALL       shop.pricing.calculate_discount          min(discount, 0.2)                 "call" -> ["<builtin>.min"]
+CALL       shop.api.checkout                        get_fee()                          "call" -> ["shop.external.get_fee"]
+CALL       shop.api.checkout                        create_order(price, discount)      "call" -> ["shop.orders.create_order"]
+CALL       shop.audit.audit_discount                calculate_discount(price, discount) "call" -> ["shop.pricing.calculate_discount"]
+CALL       shop.orders.calculate_total              discount_amount(price, discount)   "call" -> ["shop.pricing.calculate_discount"]
+summary: site_edges=8 exact_call=8 exact_expr=0 unresolved=0 unresolved_mismatched=0 mismatched_total=0

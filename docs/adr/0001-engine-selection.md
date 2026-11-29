@@ -1,6 +1,6 @@
 # ADR 0001: Static analysis engine selection
 
-**Status:** PROPOSED (awaiting maintainer review)
+**Status:** ACCEPTED (approved by the maintainer, 2026-11-29)
 **Date:** 2026-11-29
 **Evidence:** [research/r0/REPORT.md](../../research/r0/REPORT.md), raw outputs in `research/r0/raw/`, reproducible with `research/r0/run_r0.sh`
 
@@ -38,4 +38,4 @@ If PyCG regresses or stalls: keep the adapter boundary. Run the pinned binary as
 
 ## Review
 
-- [ ] Maintainer approval
+- [x] Maintainer approval (2026-11-29)

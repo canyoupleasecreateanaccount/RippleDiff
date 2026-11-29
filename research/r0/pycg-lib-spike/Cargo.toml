@@ -1,0 +1,16 @@
+[package]
+name = "pycg-lib-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Disposable R0 spike: use PyCG 2.0 as a library and map its callsites onto the Ruff AST."
+
+[dependencies]
+pycg-analysis = { git = "https://github.com/vitsalis/PyCG", rev = "b9c8fdfc6ce1b62ed2c3c46a4b6d93b321edcd1f" }
+ruff_python_ast = "=0.0.22"
+ruff_python_parser = "=0.0.22"
+ruff_source_file = "=0.0.22"
+ruff_text_size = "=0.0.22"
+
+[workspace]

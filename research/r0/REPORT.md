@@ -1,7 +1,7 @@
 # R0 report: static analysis candidates
 
 **Date:** 2026-11-29
-**Scope:** R0 steps 1–3 from the roadmap: fixture as Git history, parser compatibility, candidate runs against annotated ground truth. Data-flow candidates (PySpector, Joern) and the stable-ID ADR are not covered yet (see [Not run](#not-run)).
+**Scope:** R0 in full: fixture as Git history, parser compatibility, call-graph and CFG candidates against annotated ground truth, PyCG as a library, data-flow candidates, stable node IDs.
 **Reproduce:** `research/r0/run_r0.sh <work-dir>`. Raw outputs are in [`raw/`](raw/).
 
 ## Environment
@@ -95,19 +95,48 @@ Peak RSS of both child processes stayed at or under 88 MB; the measurement metho
    - the 30 MB binary affects wheel size;
    - `Error::NotPorted` shows some features are still being ported.
 
+## PyCG as a library
+
+Spike: [`pycg-lib-spike/`](pycg-lib-spike/) (disposable). It calls `pycg_analysis::analyse` from a separate crate (git dependency at `b9c8fdfc`), parses the same files with Ruff `=0.0.22`, and checks that every PyCG callsite span equals exactly one AST node range.
+
+| Input | Resolved sites | Unresolved sites | Span mismatches |
+|---|---|---|---|
+| checkout fixture | 8 (all `ExprCall`) | 0 | 0 |
+| probes, including Cyrillic and emoji before a call, two equal calls on one line, implicit `for`/`with`/`+`, decorator | 19 (14 calls, 5 implicit or decorator) | 3 | 0 |
+| `pip/_internal` | 7,931 (6,763 calls, 1,168 implicit or decorator) | 205: 110 `outside value`, 94 `no value`, 1 `computed name` | 0 |
+
+Outputs: [`raw/lib-spike-checkout.txt`](raw/lib-spike-checkout.txt), [`raw/lib-spike-probes.txt`](raw/lib-spike-probes.txt), [`raw/lib-spike-pip-summary.txt`](raw/lib-spike-pip-summary.txt).
+
+What this shows:
+
+- **Columns are 0-based UTF-8 byte offsets**, matching Python `ast`.
+- **Implicit calls do not always anchor on an expression.** They can anchor on statements (`x &= y`) and f-string interpolation elements (`f"{req}"` calls `__str__`). The first version of the spike only collected expressions and reported 59 mismatches on pip, all of this kind; collecting those node types brought it to 0.
+- **The library API works** as a git dependency from a separate crate. It catches internal panics and returns `Error::NotPorted` for unported features.
+- **Output is deterministic** (byte-identical across runs).
+- **Repeated definitions are merged.** Three definitions of one name in one scope become one node with the first span. ADR 0003 handles this in our adapter.
+
+## Data flow candidates
+
+| Candidate | Finding | Decision |
+|---|---|---|
+| [PySpector](https://github.com/ParzivalHack/PySpector) `3b4fb235` (Apache-2.0) | Security taint engine: state is `variable → set of taint origins`, with sources, sinks and sanitizers. The AST comes from CPython's `ast` module, serialized to JSON for the Rust core, so it needs a Python runtime. Its Rust core also depends on `reqwest` for supply-chain checks | Reject as a dependency; its worklist and function-summary design is a reference |
+| `ruff_python_semantic` `=0.0.22` (MIT, crates.io) | Has a `cfg` module linked to `&[Stmt]`, but the builder only handles `return` and `raise`: `if`, `while`, `for`, `try`, `with` and `match` are empty arms and the only edge condition is `Always`. Its `SemanticModel` (bindings, references) is filled by `ruff_linter`'s checker, not by the crate itself | Not usable for CFG; `SemanticModel` noted as a possible later aid for name binding |
+| Joern | JVM, out-of-process, cannot ship in a single CLI binary | NOT RUN; reference only, as planned in SDD §13 |
+| Microsoft python-program-analysis | Archived, TypeScript | NOT RUN; reference only |
+
+**Conclusion:** no reusable engine covers def-use and control dependence for the SDD §7.4 subset on our AST. We implement it on the Ruff AST: CFG with short-circuit split, reaching definitions, argument-to-parameter binding, return-to-callsite, and control dependence. pycfg-rs and PySpector are references. The size is bounded by the §7.4 subset.
+
 ## Not run
 
 | Item | Reason |
 |---|---|
-| Data flow / slicing: PySpector, Joern, CodeQL | out of scope for steps 1–3; next R0 step |
+| Joern, Microsoft python-program-analysis | JVM / archived TypeScript; reference only |
 | Pyrefly / SCIP indexers | P1 fallback; not needed while PyCG passes |
 | PyCG macro-benchmark re-run | not attempted; upstream numbers quoted as claims |
 | `cargo-deny` | not installed; licenses summarized from `cargo metadata` instead |
-| Stable node ID ADR | planned R0 step 5 |
 
-## Proposed next steps
+## Outcome
 
-1. Review and accept or amend [ADR 0001](../../docs/adr/0001-engine-selection.md).
-2. Check PyCG as a library: call `pycg_analysis::analyse` from a throwaway Rust crate on the fixture, and confirm the callsite ranges map to Ruff `TextRange`s we can reuse for CFG and def-use.
-3. Inspect PySpector and Joern for def-use reuse, as planned.
-4. Draft the stable node ID ADR on top of PyCG's canonical names plus callsite spans.
+- [ADR 0001](../../docs/adr/0001-engine-selection.md): PyCG 2.0 + Ruff `=0.0.22`; own CFG and def-use. **Accepted.**
+- [ADR 0003](../../docs/adr/0003-stable-node-ids.md): stable node IDs and coordinates. **Proposed.**
+- R0 is complete once ADR 0003 is reviewed. Next is R1 (simulator: Monty vs bounded Ruff-AST evaluator, ADR 0002).

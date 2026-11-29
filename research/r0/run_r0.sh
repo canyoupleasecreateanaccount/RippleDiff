@@ -38,4 +38,10 @@ mkdir -p "$work/out/probes"
 (cd "$here/probes" && "$work/PyCG/target/release/pycg" --package . $(find probe -name '*.py' | sort)) > "$work/out/probes/pycg2.json"
 (cd "$here/probes" && "$work/pycg-rs/target/release/pycg" analyze probe --format json --root . 2>/dev/null) > "$work/out/probes/pycg-rs.json"
 
+# PyCG as a library: every callsite span must map to one Ruff AST node.
+(cd "$here/pycg-lib-spike" && CARGO_TARGET_DIR="$work/spike-target" cargo build -q --locked)
+spike="$work/spike-target/debug/pycg-lib-spike"
+(cd "$work/out/pycg2/snapshot-after" && "$spike" shop) > "$work/out/lib-spike-checkout.txt"
+(cd "$here/probes" && "$spike" probe) > "$work/out/lib-spike-probes.txt"
+
 echo "results in $work/out"

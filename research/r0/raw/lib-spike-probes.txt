@@ -1,0 +1,23 @@
+EXPR       probe.spans                              deco                               "decorator" -> ["probe.spans.deco"]
+CALL       probe.chain.mid                          leaf(x)                            "call" -> ["probe.chain.leaf"]
+CALL       probe.chain.top                          mid(x)                             "call" -> ["probe.chain.mid"]
+CALL       probe.dynamic.by_getattr                 getattr(obj, name)                 "call" -> ["<builtin>.getattr"]
+CALL       probe.dynamic.pass_callback              callback(target)                   "call" -> ["probe.dynamic.callback"]
+CALL       probe.spans.unicode_prefix               leaf(label)                        "call" -> ["probe.spans.leaf"]
+CALL       probe.spans.same_line_twice              leaf(1)                            "call" -> ["probe.spans.leaf"]
+CALL       probe.spans.same_line_twice              leaf(1)                            "call" -> ["probe.spans.leaf"]
+CALL       probe.spans.Box.__iter__                 iter([])                           "call" -> ["<builtin>.iter"]
+CALL       probe.dynamic.callback                   fn()                               "call" -> ["probe.dynamic.target"]
+CALL       probe.dynamic.by_import                  importlib.import_module(mod)       "call" -> ["importlib.import_module"]
+EXPR       probe.spans.implicit_calls               box                                "implicit" -> ["probe.spans.Box.__iter__"]
+EXPR       probe.spans.implicit_calls               box                                "implicit" -> ["probe.spans.Box.__enter__"]
+EXPR       probe.spans.implicit_calls               box                                "implicit" -> ["probe.spans.Box.__exit__"]
+EXPR       probe.spans.implicit_calls               box + box                          "implicit" -> ["probe.spans.Box.__add__"]
+CALL       probe.inherit.run                        Child().describe()                 "call" -> ["probe.inherit.Base.describe"]
+CALL       probe.methods.use_cart                   cart.total()                       "call" -> ["probe.methods.Cart.total"]
+CALL       probe.inherit.Base.describe              self.price()                       "call" -> ["probe.inherit.Child.price"]
+CALL       probe.methods.Cart.total                 self.subtotal()                    "call" -> ["probe.methods.Cart.subtotal"]
+UNRESOLVED probe.dynamic.by_getattr                 probe.dynamic:9:11#9:31 (computed name)
+UNRESOLVED probe.dynamic.by_import                  probe.dynamic:13:11#13:45 (no value)
+UNRESOLVED probe.methods.use_param                  probe.methods:20:11#20:22 (no value)
+summary: site_edges=19 exact_call=14 exact_expr=5 unresolved=3 unresolved_mismatched=0 mismatched_total=0

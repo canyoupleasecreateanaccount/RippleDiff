@@ -1748,6 +1748,93 @@ def shadow(x):
     }
 }
 
+/// Conversions, rounding and f-strings against CPython.
+#[test]
+fn conversions_and_fstrings_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"from enum import Enum
+
+
+class Color(Enum):
+    RED = 1
+
+
+def to_int(s):
+    return int(s)
+
+
+def to_float(s):
+    return float(s)
+
+
+def rnd(x):
+    return round(x)
+
+
+def rnd2(x):
+    return round(x, 2)
+
+
+def truth(x):
+    return bool(x)
+
+
+def money(x):
+    return f"Total: {x:.2f} EUR"
+
+
+def label(name, n):
+    return f"{name!r} has {n:d} items, {n}"
+
+
+def enum_fs(c):
+    return f"{c} / {c!r} / {c.name}"
+
+
+def bad_spec(s):
+    return f"{s:d}"
+"#;
+    let red = serde_json::json!({"enum": "m.Color.RED"});
+    let cases: Vec<(&str, Value)> = vec![
+        ("to_int", serde_json::json!([" -1_000 "])),
+        ("to_int", serde_json::json!(["1.5"])),
+        ("to_int", serde_json::json!([-2.9])),
+        ("to_int", serde_json::json!([true])),
+        ("to_float", serde_json::json!(["1e3"])),
+        ("to_float", serde_json::json!([" -.5 "])),
+        ("to_float", serde_json::json!(["-Infinity"])),
+        ("to_float", serde_json::json!(["abc"])),
+        ("to_float", serde_json::json!([3])),
+        ("rnd", serde_json::json!([2.5])),
+        ("rnd", serde_json::json!([3.5])),
+        ("rnd", serde_json::json!([-0.5])),
+        ("rnd2", serde_json::json!([2.675])),
+        ("rnd2", serde_json::json!([0.125])),
+        ("rnd2", serde_json::json!([-0.001])),
+        ("rnd2", serde_json::json!([7])),
+        ("truth", serde_json::json!([""])),
+        ("truth", serde_json::json!([0.0])),
+        ("money", serde_json::json!([19.999])),
+        ("money", serde_json::json!([5])),
+        ("label", serde_json::json!(["it's", 3])),
+        ("label", serde_json::json!(["x", 2.0])),
+        ("enum_fs", serde_json::json!([red])),
+        ("bad_spec", serde_json::json!(["a"])),
+    ];
+    let params = |entry: &str| -> Vec<&'static str> {
+        match entry {
+            "label" => vec!["name", "n"],
+            "enum_fs" => vec!["c"],
+            "to_int" | "to_float" | "bad_spec" => vec!["s"],
+            _ => vec!["x"],
+        }
+    };
+    differential(module, &cases, &params);
+}
+
 #[test]
 fn independent_changes_become_separate_change_sets() {
     let before = "def price(x):\n    return x + 1\n\n\ndef order(x):\n    p = price(x)\n    return p\n\n\ndef tax(x):\n    return x * 2\n\n\ndef invoice(x):\n    t = tax(x)\n    return t\n\n\ndef label(x):\n    return x\n\n\ndef page(x):\n    return price(x) + label(x)\n";

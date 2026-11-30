@@ -177,6 +177,10 @@ fn boundaries(env: &dyn SimEnv, functions: &[String]) -> BTreeSet<String> {
                     | "<builtin>.abs"
                     | "<builtin>.len"
                     | "<builtin>.str"
+                    | "<builtin>.int"
+                    | "<builtin>.float"
+                    | "<builtin>.bool"
+                    | "<builtin>.round"
             );
             let str_method = t.strip_prefix("<builtin>.str.").is_some_and(|m| {
                 matches!(
@@ -236,6 +240,21 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
         },
         Expr::StringLiteral(s) => named(s.value.to_str().split('.').collect()),
         Expr::NoneLiteral(_) => "None".into(),
+        Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Literal")) => {
+            // `Literal["a", "b"]`: exactly these values (as scenario JSON).
+            let items: Vec<&Expr> = match s.slice.as_ref() {
+                Expr::Tuple(t) => t.elts.iter().collect(),
+                other => vec![other],
+            };
+            let mut values = Vec::new();
+            for item in items {
+                match literal_default(item) {
+                    Some(v) => values.push(super::to_json(&v)),
+                    None => return Some("?".into()),
+                }
+            }
+            format!("literal:{}", serde_json::Value::Array(values))
+        }
         Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Optional")) => {
             format!("optional:{}", annotation_type(env, module, Some(&s.slice))?)
         }
@@ -274,6 +293,14 @@ fn candidates(
         values.insert(values.len().min(1), Value::None);
         values.truncate(cap);
         return Some(values);
+    }
+    if let Some(json) = ty.and_then(|t| t.strip_prefix("literal:")) {
+        let items: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
+        for item in &items {
+            push(&mut out, super::value_of(item).ok()?);
+        }
+        out.truncate(cap);
+        return Some(out);
     }
     if let Some(class) = ty.and_then(|t| t.strip_prefix("enum:")) {
         for env in envs {
@@ -668,6 +695,8 @@ mod tests {
             opt,
             vec![Value::Bool(false), Value::None, Value::Bool(true)]
         );
+        let lit = candidates(Some(r#"literal:["a",2]"#), &lits, 10, &[]).unwrap();
+        assert_eq!(lit, vec![Value::str("a"), Value::Int(2)]);
         assert!(candidates(Some("list"), &lits, 10, &[]).is_none());
     }
 }

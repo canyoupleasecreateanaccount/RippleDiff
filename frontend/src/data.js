@@ -127,7 +127,7 @@ export function simulatableFunctions(data) {
 }
 
 // Builtins and str methods the evaluator computes itself.
-const SIMULATED_CALLS = new Set(['min', 'max', 'abs', 'len', 'str', 'str.lower', 'str.upper', 'str.strip', 'str.lstrip', 'str.rstrip', 'str.startswith', 'str.endswith'].map((n) => `<builtin>.${n}`));
+const SIMULATED_CALLS = new Set(['min', 'max', 'abs', 'len', 'str', 'int', 'float', 'bool', 'round', 'str.lower', 'str.upper', 'str.strip', 'str.lstrip', 'str.rstrip', 'str.startswith', 'str.endswith'].map((n) => `<builtin>.${n}`));
 
 /** Callees in the slice that cannot be simulated without a stub. */
 export function stubCandidates(data, entry) {

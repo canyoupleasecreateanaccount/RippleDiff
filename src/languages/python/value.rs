@@ -577,3 +577,251 @@ fn is_py_ascii_space(c: char) -> bool {
         ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '\x1c'..='\x1f'
     )
 }
+
+/// `format(v, spec)` for the specs `""`, `"d"` and `".Nf"`.
+pub fn format_value(v: &Value, spec: &str) -> Flow {
+    let v = match v.underlying() {
+        Ok(u) if !matches!(v, Value::Enum(m) if m.kind == EnumKind::Plain) => u,
+        Ok(_) => v,
+        Err(e) => return e,
+    };
+    if spec.is_empty() {
+        return match to_str(v) {
+            Some(s) => Flow::Value(Value::str(&s)),
+            None => unknown(format!("formatting {v} is outside the simulation subset")),
+        };
+    }
+    if spec == "d" {
+        return match v {
+            Value::Int(_) | Value::Bool(_) => {
+                Flow::Value(Value::str(&as_int(v).unwrap_or(0).to_string()))
+            }
+            other => raise(
+                "ValueError",
+                &format!(
+                    "Unknown format code 'd' for object of type '{}'",
+                    other.type_name()
+                ),
+            ),
+        };
+    }
+    if let Some(digits) = spec.strip_prefix('.').and_then(|s| s.strip_suffix('f'))
+        && let Ok(n) = digits.parse::<usize>()
+        && n <= 50
+    {
+        let x = match v {
+            Value::Float(f) => *f,
+            Value::Int(_) | Value::Bool(_) => match as_float(v) {
+                Ok(f) => f,
+                Err(e) => return e,
+            },
+            other => {
+                return raise(
+                    "ValueError",
+                    &format!(
+                        "Unknown format code 'f' for object of type '{}'",
+                        other.type_name()
+                    ),
+                );
+            }
+        };
+        let s = if x.is_nan() {
+            "nan".to_owned()
+        } else if x.is_infinite() {
+            (if x > 0.0 { "inf" } else { "-inf" }).to_owned()
+        } else {
+            // Rust rounds the exact binary value half-to-even, like CPython.
+            format!("{x:.n$}")
+        };
+        return Flow::Value(Value::str(&s));
+    }
+    unknown(format!(
+        "format spec {spec:?} is outside the simulation subset"
+    ))
+}
+
+/// Python `int(v)` for numbers and decimal strings.
+pub fn to_int(v: &Value) -> Flow {
+    let v = match v.underlying() {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    match v {
+        Value::Int(_) | Value::Bool(_) => Flow::Value(Value::Int(as_int(v).unwrap_or(0))),
+        Value::Float(f) if f.is_nan() => raise("ValueError", "cannot convert float NaN to integer"),
+        Value::Float(f) if f.is_infinite() => {
+            raise("OverflowError", "cannot convert float infinity to integer")
+        }
+        Value::Float(f) if f.abs() < 9.2e18 => Flow::Value(Value::Int(f.trunc() as i64)),
+        Value::Float(_) => unknown("integer overflow beyond i64 (CPython has arbitrary precision)"),
+        Value::Str(s) => {
+            let t = s.trim_matches(is_py_ascii_space);
+            if !s.is_ascii() {
+                return unknown("int() of a non-ASCII string is outside the subset");
+            }
+            let (sign, digits) = match t.as_bytes().first() {
+                Some(b'-') => (-1, &t[1..]),
+                Some(b'+') => (1, &t[1..]),
+                _ => (1, t),
+            };
+            let valid = !digits.is_empty()
+                && !digits.starts_with('_')
+                && !digits.ends_with('_')
+                && !digits.contains("__")
+                && digits.chars().all(|c| c.is_ascii_digit() || c == '_');
+            if !valid {
+                return raise(
+                    "ValueError",
+                    &format!("invalid literal for int() with base 10: {}", str_repr(s)),
+                );
+            }
+            match digits.replace('_', "").parse::<i64>() {
+                Ok(n) => Flow::Value(Value::Int(sign * n)),
+                Err(_) => unknown("integer overflow beyond i64 (CPython has arbitrary precision)"),
+            }
+        }
+        other => raise(
+            "TypeError",
+            &format!(
+                "int() argument must be a string, a bytes-like object or a real number, not '{}'",
+                other.type_name()
+            ),
+        ),
+    }
+}
+
+/// Python `float(v)` for numbers and decimal strings.
+pub fn to_float(v: &Value) -> Flow {
+    let v = match v.underlying() {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    match v {
+        Value::Float(f) => Flow::Value(Value::Float(*f)),
+        Value::Int(_) | Value::Bool(_) => match as_float(v) {
+            Ok(f) => Flow::Value(Value::Float(f)),
+            Err(e) => e,
+        },
+        Value::Str(s) => {
+            if !s.is_ascii() {
+                return unknown("float() of a non-ASCII string is outside the subset");
+            }
+            let t = s.trim_matches(is_py_ascii_space);
+            let lower = t.to_ascii_lowercase();
+            let (neg, body) = match lower.as_bytes().first() {
+                Some(b'-') => (true, &lower[1..]),
+                Some(b'+') => (false, &lower[1..]),
+                _ => (false, lower.as_str()),
+            };
+            let special = match body {
+                "inf" | "infinity" => Some(f64::INFINITY),
+                "nan" => Some(f64::NAN),
+                _ => None,
+            };
+            if let Some(x) = special {
+                return Flow::Value(Value::Float(if neg { -x } else { x }));
+            }
+            if body.contains('_') {
+                return unknown("underscores in float() strings are outside the subset");
+            }
+            let mut seen_digit = false;
+            let mut seen_dot = false;
+            let mut seen_exp = false;
+            let mut exp_digits = true;
+            for (i, c) in body.char_indices() {
+                match c {
+                    '0'..='9' => {
+                        if seen_exp {
+                            exp_digits = true;
+                        } else {
+                            seen_digit = true;
+                        }
+                    }
+                    '.' if !seen_dot && !seen_exp => seen_dot = true,
+                    'e' if seen_digit && !seen_exp => {
+                        seen_exp = true;
+                        exp_digits = false;
+                    }
+                    '+' | '-' if seen_exp && body[..i].ends_with('e') => {}
+                    _ => {
+                        seen_digit = false;
+                        break;
+                    }
+                }
+            }
+            match (seen_digit && exp_digits, t.parse::<f64>()) {
+                (true, Ok(x)) => Flow::Value(Value::Float(x)),
+                _ => raise(
+                    "ValueError",
+                    &format!("could not convert string to float: {}", str_repr(s)),
+                ),
+            }
+        }
+        other => raise(
+            "TypeError",
+            &format!(
+                "float() argument must be a string or a real number, not '{}'",
+                other.type_name()
+            ),
+        ),
+    }
+}
+
+/// Python `round(v)` and `round(v, ndigits)` for ints and floats.
+pub fn round_value(v: &Value, ndigits: Option<&Value>) -> Flow {
+    let v = match v.underlying() {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let nd = match ndigits {
+        None | Some(Value::None) => None,
+        Some(n) => match as_int(n) {
+            Some(n) => Some(n),
+            None => {
+                return raise(
+                    "TypeError",
+                    &format!(
+                        "'{}' object cannot be interpreted as an integer",
+                        n.type_name()
+                    ),
+                );
+            }
+        },
+    };
+    match (v, nd) {
+        (Value::Int(_) | Value::Bool(_), None) => Flow::Value(Value::Int(as_int(v).unwrap_or(0))),
+        (Value::Int(_) | Value::Bool(_), Some(n)) if n >= 0 => {
+            Flow::Value(Value::Int(as_int(v).unwrap_or(0)))
+        }
+        (Value::Float(f), None) => {
+            if f.is_nan() {
+                raise("ValueError", "cannot convert float NaN to integer")
+            } else if f.is_infinite() {
+                raise("OverflowError", "cannot convert float infinity to integer")
+            } else if f.abs() < 9.2e18 {
+                Flow::Value(Value::Int(f.round_ties_even() as i64))
+            } else {
+                unknown("integer overflow beyond i64 (CPython has arbitrary precision)")
+            }
+        }
+        (Value::Float(f), Some(n)) if (0..=15).contains(&n) => {
+            if !f.is_finite() {
+                return Flow::Value(Value::Float(*f));
+            }
+            // CPython rounds the exact value to n decimals, half to even,
+            // which is what Rust's fixed-precision formatting does.
+            let s = format!("{f:.prec$}", prec = n as usize);
+            match s.parse::<f64>() {
+                Ok(x) => Flow::Value(Value::Float(x)),
+                Err(_) => unknown("round() result could not be parsed"),
+            }
+        }
+        (Value::Int(_) | Value::Bool(_) | Value::Float(_), Some(_)) => {
+            unknown("round() with these ndigits is outside the simulation subset")
+        }
+        (other, _) => raise(
+            "TypeError",
+            &format!("type {} doesn't define __round__ method", other.type_name()),
+        ),
+    }
+}

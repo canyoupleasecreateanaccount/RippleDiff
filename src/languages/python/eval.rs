@@ -810,7 +810,7 @@ impl<'s> Interp<'s> {
                 }
             }
             Expr::Call(call) => self.call(f, expr, call, depth),
-            Expr::FString(_) => Ok(self.unknown("f-strings are outside the simulation subset")),
+            Expr::FString(fs) => self.fstring(f, fs, depth),
             Expr::BytesLiteral(_) => {
                 Ok(self.unknown("bytes values are outside the simulation subset"))
             }
@@ -822,6 +822,70 @@ impl<'s> Interp<'s> {
                 )))
             }
         }
+    }
+
+    /// f-strings whose fields have no conversion or `!s`/`!r` and a literal
+    /// format spec of `d` or `.Nf`.
+    fn fstring(&mut self, f: &mut Frame<'_>, fs: &ast::ExprFString, depth: usize) -> R<Val> {
+        let mut out = String::new();
+        for part in fs.value.iter() {
+            let elements = match part {
+                ast::FStringPartRef::Literal(l) => {
+                    out.push_str(l.value.as_ref());
+                    continue;
+                }
+                ast::FStringPartRef::FString(x) => &x.elements,
+            };
+            for el in elements {
+                match el {
+                    ast::InterpolatedStringElement::Literal(l) => out.push_str(&l.value),
+                    ast::InterpolatedStringElement::Interpolation(i) => {
+                        if i.debug_text.is_some() {
+                            return Ok(self
+                                .unknown("f-string '=' fields are outside the simulation subset"));
+                        }
+                        let mut spec = String::new();
+                        if let Some(fsp) = &i.format_spec {
+                            for e in &fsp.elements {
+                                match e {
+                                    ast::InterpolatedStringElement::Literal(l) => spec.push_str(&l.value),
+                                    _ => return Ok(self.unknown("nested f-string format specs are outside the simulation subset")),
+                                }
+                            }
+                        }
+                        let Some(v) = self.eval(f, &i.expression, depth)? else {
+                            return Ok(None);
+                        };
+                        let v = match i.conversion {
+                            ast::ConversionFlag::None => v,
+                            ast::ConversionFlag::Str => match value::to_str(&v) {
+                                Some(s) => Value::str(&s),
+                                None => {
+                                    return Ok(self.unknown(format!(
+                                        "str() of {v} is outside the simulation subset"
+                                    )));
+                                }
+                            },
+                            ast::ConversionFlag::Repr => Value::str(&v.to_string()),
+                            ast::ConversionFlag::Ascii => {
+                                return Ok(self.unknown("!a is outside the simulation subset"));
+                            }
+                        };
+                        match self.flow(value::format_value(&v, &spec))? {
+                            Some(s) => out.push_str(value::as_str(&s).unwrap_or_default()),
+                            None => return Ok(None),
+                        }
+                        if out.len() > value::MAX_STR_LEN {
+                            return Ok(self.unknown(format!(
+                                "strings longer than {} bytes are outside the subset",
+                                value::MAX_STR_LEN
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(Value::str(&out)))
     }
 
     fn call(
@@ -951,6 +1015,11 @@ impl<'s> Interp<'s> {
                     Some(s) => Ok(Some(Value::Int(s.chars().count() as i64))),
                     None => Ok(self.unknown(format!("len() of a {} is outside the simulation subset", v.type_name()))),
                 },
+                ("int", [v]) => self.flow(value::to_int(v)),
+                ("float", [v]) => self.flow(value::to_float(v)),
+                ("bool", [v]) => Ok(Some(Value::Bool(v.truthy()))),
+                ("round", [v]) => self.flow(value::round_value(v, None)),
+                ("round", [v, n]) => self.flow(value::round_value(v, Some(n))),
                 ("str", [v]) => match value::to_str(v) {
                     Some(s) => Ok(Some(Value::str(&s))),
                     None => Ok(self.unknown(format!("str() of {v} is outside the simulation subset"))),

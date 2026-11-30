@@ -1,0 +1,31 @@
+# cargo-deny configuration: `cargo deny check licenses bans sources`.
+[graph]
+all-features = true
+
+[licenses]
+# Permissive licenses compatible with distributing RippleDiff under Apache-2.0.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "Zlib",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "Unlicense",
+  "BSL-1.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# PyCG 2.0 is pinned to an exact commit (ADR 0001).
+allow-git = ["https://github.com/vitsalis/PyCG"]

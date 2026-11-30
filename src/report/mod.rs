@@ -1,6 +1,7 @@
-//! Writing reports: `analysis.json` and the offline `report.html`.
+//! Writing reports: `analysis.json`, the offline `report.html` and `summary.md`.
 
 pub mod html;
+pub mod markdown;
 
 use std::path::{Path, PathBuf};
 
@@ -49,6 +50,21 @@ pub fn write_json(dir: &Path, report: &AnalysisReport) -> Result<PathBuf> {
     let target = dir.join(ANALYSIS_FILE);
     let tmp = dir.join(format!(".ripplediff-tmp-{}", std::process::id()));
     std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
+    std::fs::rename(&tmp, &target).with_context(|| format!("cannot write {}", target.display()))?;
+    Ok(target)
+}
+
+pub const SUMMARY_FILE: &str = "summary.md";
+
+pub fn write_summary(
+    dir: &Path,
+    report: &AnalysisReport,
+    artifact_url: Option<&str>,
+) -> Result<PathBuf> {
+    let target = dir.join(SUMMARY_FILE);
+    let tmp = dir.join(format!(".ripplediff-tmp-md-{}", std::process::id()));
+    std::fs::write(&tmp, markdown::render(report, artifact_url))
+        .with_context(|| format!("cannot write {}", tmp.display()))?;
     std::fs::rename(&tmp, &target).with_context(|| format!("cannot write {}", target.display()))?;
     Ok(target)
 }

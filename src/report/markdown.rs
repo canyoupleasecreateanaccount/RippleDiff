@@ -1,0 +1,304 @@
+//! `summary.md`: a compact Markdown summary with small Mermaid diagrams,
+//! for a pull request comment or a CI job summary (SDD §12).
+//!
+//! Everything taken from the repository is sanitized: symbols go into code
+//! spans with backticks removed, Mermaid labels keep only a safe character
+//! set, and the optional artifact link must be a plain `https://` URL.
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+use crate::model::{AnalysisReport, ChangeSet, ImpactKind, StaticStatus, ValueFlow};
+
+/// Most callers named per list; the rest are counted.
+const MAX_NAMES: usize = 6;
+/// Most nodes per Mermaid diagram.
+const MAX_DIAGRAM_NODES: usize = 12;
+
+fn code(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .filter(|c| *c != '`' && !c.is_control())
+        .collect();
+    format!("`{clean}`")
+}
+
+/// Mermaid label: letters, digits and a few punctuation marks only.
+fn label(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || " ._-:<>+?*=".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(60)
+        .collect()
+}
+
+fn short(symbol: &str) -> String {
+    let parts: Vec<&str> = symbol.split('.').collect();
+    parts[parts.len().saturating_sub(2)..].join(".")
+}
+
+/// Accept only a plain https URL without characters that could break Markdown.
+pub fn valid_artifact_url(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() <= 2000
+        && url
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !"()[]<>\"'`\\ ".contains(c))
+}
+
+fn names(list: &[&str]) -> String {
+    let mut out: Vec<String> = list.iter().take(MAX_NAMES).map(|s| code(s)).collect();
+    if list.len() > MAX_NAMES {
+        out.push(format!("and {} more", list.len() - MAX_NAMES));
+    }
+    out.join(", ")
+}
+
+fn diagram(report: &AnalysisReport, set: &ChangeSet) -> String {
+    let mut ids: BTreeMap<String, String> = BTreeMap::new();
+    let mut lines = vec!["```mermaid".to_owned(), "graph TD".to_owned()];
+    let node = |ids: &mut BTreeMap<String, String>,
+                lines: &mut Vec<String>,
+                symbol: &str,
+                text: String|
+     -> Option<String> {
+        if let Some(id) = ids.get(symbol) {
+            return Some(id.clone());
+        }
+        if ids.len() >= MAX_DIAGRAM_NODES {
+            return None;
+        }
+        let id = format!("n{}", ids.len());
+        lines.push(format!("  {id}[\"{}\"]", label(&text)));
+        ids.insert(symbol.to_owned(), id.clone());
+        Some(id)
+    };
+    let mut hidden = 0;
+    for changed in &set.changed_symbols {
+        let Some(from) = node(
+            &mut ids,
+            &mut lines,
+            changed,
+            format!("{} *changed*", short(changed)),
+        ) else {
+            continue;
+        };
+        let Some(impact) = report.impacts.iter().find(|i| &i.changed_symbol == changed) else {
+            continue;
+        };
+        for c in impact
+            .callers
+            .iter()
+            .filter(|c| c.kind == ImpactKind::Direct)
+        {
+            let tag = match c.value_flow {
+                ValueFlow::Proven => "uses value",
+                ValueFlow::None => "call only",
+                ValueFlow::Unknown => "unknown",
+            };
+            match node(
+                &mut ids,
+                &mut lines,
+                &c.symbol,
+                format!("{} - {tag}", short(&c.symbol)),
+            ) {
+                Some(to) => lines.push(format!("  {from} --> {to}")),
+                None => hidden += 1,
+            }
+        }
+    }
+    let mut more = Vec::new();
+    if hidden > 0 {
+        more.push(format!("+{hidden} direct"));
+    }
+    if set.transitive_callers > 0 {
+        more.push(format!("{} transitive", set.transitive_callers));
+    }
+    if !more.is_empty() {
+        lines.push(format!(
+            "  more[\"{} callers not shown\"]",
+            label(&more.join(", "))
+        ));
+    }
+    lines.push("```".to_owned());
+    lines.join("\n")
+}
+
+pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
+    let c = &report.comparison;
+    let mut out = String::new();
+    let _ = writeln!(out, "### RippleDiff — change impact\n");
+    let _ = writeln!(
+        out,
+        "Base {} → head {} ({})  ",
+        code(&c.base_sha[..c.base_sha.len().min(12)]),
+        code(&c.head_sha[..c.head_sha.len().min(12)]),
+        match c.mode {
+            crate::model::ComparisonMode::MergeBase => "merge-base",
+            crate::model::ComparisonMode::Direct => "direct",
+        }
+    );
+    let sets = &report.change_sets;
+    let _ = writeln!(
+        out,
+        "Changed symbols: {} in {} independent change set(s)  ",
+        report.changed_symbols.len(),
+        sets.len()
+    );
+    match report.completeness.static_status {
+        StaticStatus::Complete => {
+            let _ = writeln!(out, "Analysis: complete for the supported static model\n");
+        }
+        StaticStatus::Partial => {
+            let _ = writeln!(
+                out,
+                "Analysis: **partial** ({})\n",
+                report.completeness.reasons.join("; ")
+            );
+        }
+    }
+    let status: BTreeMap<&str, String> = report
+        .changed_symbols
+        .iter()
+        .map(|c| (c.symbol.as_str(), format!("{:?}", c.status).to_lowercase()))
+        .collect();
+    for (i, set) in sets.iter().enumerate() {
+        let _ = writeln!(out, "#### {}. {}\n", i + 1, code(&set.title));
+        for s in &set.changed_symbols {
+            let _ = writeln!(
+                out,
+                "- {} {}",
+                code(s),
+                status.get(s.as_str()).map_or("", String::as_str)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "- Callers: {} direct, {} transitive. Returned value used by {}, not used by {}, unknown for {}. Conditions reached: {}.",
+            set.direct_callers,
+            set.transitive_callers,
+            set.proven,
+            set.none,
+            set.unknown,
+            set.conditions
+        );
+        let mut by_flow: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for impact in report
+            .impacts
+            .iter()
+            .filter(|i| set.changed_symbols.contains(&i.changed_symbol))
+        {
+            for caller in &impact.callers {
+                let key = match caller.value_flow {
+                    ValueFlow::Proven => "uses the value",
+                    ValueFlow::None => "call only (value not used; side effects not excluded)",
+                    ValueFlow::Unknown => "not fully modeled",
+                };
+                let list = by_flow.entry(key).or_default();
+                if !list.contains(&caller.symbol.as_str())
+                    && !set.changed_symbols.contains(&caller.symbol)
+                {
+                    list.push(caller.symbol.as_str());
+                }
+            }
+        }
+        for (key, list) in &by_flow {
+            if !list.is_empty() {
+                let _ = writeln!(out, "  - {key}: {}", names(list));
+            }
+        }
+        let runs: Vec<_> = report
+            .scenario_runs
+            .iter()
+            .filter(|r| set.scenarios.contains(&r.scenario_id))
+            .collect();
+        if !runs.is_empty() {
+            let _ = writeln!(out, "- Scenarios:");
+            for r in runs {
+                let show = |s: &crate::model::SideRun| match &s.result {
+                    Some(v) => v.repr.clone(),
+                    None => format!("{:?}", s.status).to_uppercase(),
+                };
+                let branch = r.comparisons.iter().any(|x| {
+                    (x.kind == crate::model::NodeKind::Condition
+                        && x.comparison == crate::model::Comparison3::Different)
+                        || x.status_changed
+                });
+                let output = r.result.comparison == crate::model::Comparison3::Different
+                    || r.result.status_changed;
+                let mut flags = Vec::new();
+                if branch {
+                    flags.push("branch changed");
+                }
+                if output {
+                    flags.push("output changed");
+                }
+                if flags.is_empty() {
+                    flags.push("same path and result");
+                }
+                let _ = writeln!(
+                    out,
+                    "  - {}: {} → {} ({})",
+                    code(&r.scenario_id),
+                    code(&show(&r.before)),
+                    code(&show(&r.after)),
+                    flags.join(", ")
+                );
+            }
+        }
+        let _ = writeln!(out, "\n{}\n", diagram(report, set));
+    }
+    if !report.call_changes.is_empty() {
+        let added = report
+            .call_changes
+            .iter()
+            .filter(|c| c.status == crate::model::ChangeStatus::Added)
+            .count();
+        let _ = writeln!(
+            out,
+            "Call relations: {added} added, {} removed.\n",
+            report.call_changes.len() - added
+        );
+    }
+    if let Some(url) = artifact_url.filter(|u| valid_artifact_url(u)) {
+        let _ = writeln!(
+            out,
+            "[Open the interactive report]({url}) (download the artifact and open `report.html`).\n"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "_Static impact is not a verification of runtime behavior. Generated by RippleDiff {} without an LLM._",
+        env!("CARGO_PKG_VERSION")
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_and_code_spans_are_sanitized() {
+        assert_eq!(
+            label("a\"]; click n0 \"javascript:alert(1)\""),
+            "a___ click n0 _javascript:alert_1__"
+        );
+        assert_eq!(code("x`y\n"), "`xy`");
+    }
+
+    #[test]
+    fn artifact_urls_must_be_plain_https() {
+        assert!(valid_artifact_url(
+            "https://github.com/o/r/actions/runs/1/artifacts/2"
+        ));
+        assert!(!valid_artifact_url("javascript:alert(1)"));
+        assert!(!valid_artifact_url("http://example.com"));
+        assert!(!valid_artifact_url("https://x.example/a)[b](c"));
+    }
+}

@@ -21,6 +21,8 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_INPUT: i32 = 2;
 pub const EXIT_ANALYSIS: i32 = 3;
 pub const EXIT_REPORT: i32 = 4;
+/// `--strict` only: reports were written, but the analysis is partial.
+pub const EXIT_PARTIAL: i32 = 5;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -107,6 +109,12 @@ pub struct AnalyzeArgs {
     /// Do not write report.html.
     #[arg(long)]
     pub no_html: bool,
+    /// Link to the uploaded report artifact, added to summary.md (https only).
+    #[arg(long)]
+    pub artifact_url: Option<String>,
+    /// Exit with code 5 when the analysis is partial (after writing the reports).
+    #[arg(long)]
+    pub strict: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -622,6 +630,14 @@ fn add_flow(
 }
 
 fn analyze(args: &AnalyzeArgs) -> Result<i32> {
+    if let Some(url) = &args.artifact_url
+        && !report::markdown::valid_artifact_url(url)
+    {
+        return Err(git::InputError(format!(
+            "--artifact-url must be a plain https:// URL, got {url:?}"
+        ))
+        .into());
+    }
     report::prepare_output(&args.out)?;
     let Built { report, bundles } = build_report(args)?;
     let path = report::write_json(&args.out, &report).map_err(|e| ReportError(format!("{e:#}")))?;
@@ -633,6 +649,8 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
                 .map_err(|e| ReportError(format!("{e:#}")))?,
         )
     };
+    let summary = report::write_summary(&args.out, &report, args.artifact_url.as_deref())
+        .map_err(|e| ReportError(format!("{e:#}")))?;
 
     let c = &report.comparison;
     println!(
@@ -754,7 +772,12 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
     if let Some(h) = &html {
         println!("Interactive report: {}", h.display());
     }
+    println!("Summary: {}", summary.display());
     println!("Static impact is not a verification of runtime behavior.");
+    if args.strict && report.completeness.static_status == StaticStatus::Partial {
+        eprintln!("strict: the analysis is partial; exiting with code {EXIT_PARTIAL}");
+        return Ok(EXIT_PARTIAL);
+    }
     Ok(EXIT_OK)
 }
 

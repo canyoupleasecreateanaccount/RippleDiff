@@ -1,0 +1,25 @@
+RippleDiff
+Copyright 2026 the RippleDiff authors.
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes third-party software:
+
+- PyCG (https://github.com/vitsalis/PyCG), Apache License 2.0,
+  Copyright Vitalis Salis and contributors. Compiled into the ripplediff
+  executable as the Python call-graph engine.
+  PyCG embeds type stub data generated from typeshed
+  (https://github.com/python/typeshed), Apache License 2.0, Copyright the
+  typeshed contributors.
+
+- Ruff parser and AST crates (ruff_python_ast, ruff_python_parser,
+  ruff_source_file, ruff_text_size; https://github.com/astral-sh/ruff),
+  MIT License, Copyright Charles Marsh / Astral Software Inc.
+
+- report.html embeds a JavaScript bundle built from React, React DOM,
+  scheduler, React Flow (@xyflow/react, @xyflow/system), zustand, classcat,
+  dagre (@dagrejs/dagre, @dagrejs/graphlib) and d3 modules, under the MIT,
+  ISC and BSD-3-Clause licenses. Versions and licenses are listed in
+  docs/THIRD_PARTY_REPORT.md.
+
+- Other Rust dependencies are listed in Cargo.lock and wasm/Cargo.lock;
+  their licenses are checked against the allowlist in deny.toml.

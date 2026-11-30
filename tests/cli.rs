@@ -1536,3 +1536,83 @@ fn independent_changes_become_separate_change_sets() {
     assert_eq!(b["direct_callers"], 1);
     assert_eq!(b["proven"], 1);
 }
+
+#[test]
+fn summary_markdown_strict_and_artifact_url() {
+    let repo = checkout_repo();
+    let out = tempfile::tempdir().unwrap();
+    let scen = root().join("fixtures/checkout/scenarios/discount-30.json");
+    let res = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--scenario",
+            scen.to_str().unwrap(),
+            "--artifact-url",
+            "https://example.org/run/1",
+        ],
+    );
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let md = std::fs::read_to_string(out.path().join("r/summary.md")).unwrap();
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    assert!(
+        md.contains(&format!("`{}`", &head[..12])),
+        "summary names the exact head"
+    );
+    assert!(md.contains("#### 1. `shop.pricing.calculate_discount`"));
+    assert!(md.contains(
+        "call only (value not used; side effects not excluded): `shop.audit.audit_discount`"
+    ));
+    assert!(md.contains("`checkout-30`: `82.0` → `82.0` (branch changed)"));
+    assert!(md.contains("```mermaid\ngraph TD"));
+    assert!(md.contains("[Open the interactive report](https://example.org/run/1)"));
+    assert!(md.contains("Static impact is not a verification of runtime behavior"));
+    // Only a plain https URL is accepted.
+    let bad = analyze(
+        &repo,
+        &out.path().join("bad"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--artifact-url",
+            "javascript:alert(1)",
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(2));
+    // --strict: reports are written, exit code 5 when the analysis is partial.
+    let partial = scenario_repo(
+        "def f():\n    return 1\n",
+        "def f():\n    return 2\n\n\ndef g(:\n    pass\n",
+    );
+    let res = analyze(
+        &partial,
+        &out.path().join("p"),
+        &["--base", "HEAD~1", "--comparison", "direct", "--strict"],
+    );
+    assert_eq!(
+        res.status.code(),
+        Some(5),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(
+        out.path().join("p/analysis.json").exists() && out.path().join("p/summary.md").exists()
+    );
+    let complete = analyze(
+        &repo,
+        &out.path().join("c"),
+        &["--base", "HEAD~1", "--comparison", "direct", "--strict"],
+    );
+    assert_eq!(complete.status.code(), Some(0));
+}

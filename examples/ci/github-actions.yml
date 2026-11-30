@@ -1,0 +1,67 @@
+# RippleDiff on pull requests: example workflow.
+# Copy to .github/workflows/ripplediff.yml in the repository to analyze.
+#
+# Security notes (SDD §12):
+# - Triggered by `pull_request` only, never `pull_request_target`: fork PRs
+#   run with a read-only token and no secrets.
+# - RippleDiff never runs the analyzed code; it reads Git objects. The tool
+#   itself is built from a pinned commit (or, after a release, a pinned
+#   PyPI version), not from the pull request.
+# - Pull request values are passed through environment variables, not
+#   interpolated into the script.
+# - The report contains source code and values: the artifact is visible to
+#   people who can see the workflow run. Keep retention short for private code.
+name: RippleDiff
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  impact:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # merge-base needs the history of both branches
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Install RippleDiff (pinned)
+        # Before the first release, build from a reviewed commit:
+        run: cargo install --locked --git https://github.com/canyoupleasecreateanaccount/RippleDiff --rev REPLACE_WITH_REVIEWED_COMMIT ripplediff
+        # After a release, prefer a pinned wheel:
+        # run: pip install ripplediff==X.Y.Z
+
+      - name: Analyze
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          ripplediff analyze --repo . --base "$BASE_SHA" --head "$HEAD_SHA" --out ripplediff-report
+          # Optional: add scenarios kept in the repository, for example
+          #   --scenario scenarios/checkout-30.json
+          # Optional: fail the job when the analysis is partial:
+          #   --strict
+
+      - name: Upload report
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ripplediff-report-${{ github.event.pull_request.head.sha }}
+          path: ripplediff-report/
+          retention-days: 14
+
+      - name: Job summary
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          cat ripplediff-report/summary.md >> "$GITHUB_STEP_SUMMARY"
+          printf '\n[Download the interactive report](%s) and open `report.html`.\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+
+# A sticky pull request comment needs write permission. Do not add it to this
+# workflow for fork PRs; use a separate workflow_run publisher that only reads
+# the summary.md artifact (never runs its contents) and checks the PR head SHA.

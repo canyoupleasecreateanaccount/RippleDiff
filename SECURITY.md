@@ -1,0 +1,23 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Please report security issues privately through GitHub's **private vulnerability reporting** for this repository (Security tab → "Report a vulnerability"). Do not open a public issue for a vulnerability. If private reporting is unavailable, open an issue asking for a contact without including details.
+
+We aim to acknowledge reports within a few days. There is no bug bounty.
+
+## Scope and threat model
+
+RippleDiff analyzes untrusted pull requests, so these are in scope (see SDD §14):
+
+- any way to make RippleDiff execute, import or install code from the analyzed repository;
+- escaping the simulation boundaries (host access, network, filesystem) or bypassing its step, depth or time limits;
+- script or markup injection through repository content into `report.html`, `summary.md` or Mermaid diagrams;
+- Git handling that runs hooks or filters, follows symlinks out of the tree, or accepts unsafe refs or paths;
+- leaks of local paths, credentials or data beyond what the report is documented to contain.
+
+Out of scope: the documented fact that reports contain source code and values from the analyzed repository (share them like the code), and denial of service by very large repositories within the documented limits.
+
+## Supported versions
+
+Only the latest commit on the default branch is supported before 1.0.

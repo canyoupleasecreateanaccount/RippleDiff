@@ -1,0 +1,28 @@
+// RippleDiff in a Jenkins multibranch pipeline: example stage.
+// Run on an isolated agent. RippleDiff never runs the analyzed code and
+// needs no project dependencies; it needs Git history for the merge-base.
+pipeline {
+  agent { label 'linux' }
+  options { timeout(time: 30, unit: 'MINUTES') }
+  stages {
+    stage('RippleDiff') {
+      when { changeRequest() }
+      steps {
+        // Make sure the target branch is available for the merge-base.
+        sh 'git fetch --no-tags origin "+refs/heads/${CHANGE_TARGET}:refs/remotes/origin/${CHANGE_TARGET}"'
+        // Install a pinned version (before the first release: cargo install --git ... --rev <commit>).
+        sh 'pip install --user ripplediff==X.Y.Z'
+        sh 'ripplediff analyze --repo . --base "origin/${CHANGE_TARGET}" --head HEAD --out ripplediff-report'
+      }
+      post {
+        always {
+          // The report contains source code: keep the job's access controls.
+          archiveArtifacts artifacts: 'ripplediff-report/**', allowEmptyArchive: true, fingerprint: true
+          // Jenkins' Content-Security-Policy usually blocks inline scripts in
+          // archived HTML; download report.html and open it locally instead of
+          // relaxing the policy for the whole instance.
+        }
+      }
+    }
+  }
+}

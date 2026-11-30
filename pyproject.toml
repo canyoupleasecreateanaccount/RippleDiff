@@ -1,0 +1,30 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ripplediff"
+dynamic = ["version"]
+description = "Interactive behavioral diff for pull requests: change impact, value flow and before/after scenarios for Python, without running the code."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.9"
+keywords = ["code review", "pull request", "static analysis", "impact analysis", "diff"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Programming Language :: Rust",
+  "Topic :: Software Development :: Quality Assurance",
+]
+
+[project.urls]
+Repository = "https://github.com/canyoupleasecreateanaccount/RippleDiff"
+
+[tool.maturin]
+# Package the Rust command-line tool as a platform wheel; the `ripplediff`
+# executable is installed on PATH and needs neither Rust nor Node.
+bindings = "bin"
+# Keep sdists free of development-only trees.
+exclude = ["frontend/node_modules/**", "research/**", "wasm/target/**"]

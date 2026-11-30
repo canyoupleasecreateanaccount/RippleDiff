@@ -1,6 +1,6 @@
 # RippleDiff
 
-**Status:** pre-release, milestone v0.4 (call impact, value flow, scenario simulation and the interactive offline report). Research milestones R0 and R1 are complete. RippleDiff is the proposed name; package name pending maintainer approval. Licensed under [Apache-2.0](LICENSE).
+**Status:** pre-release, milestone v0.5 (call impact, value flow, scenario simulation, interactive offline report, PR summary, CI examples and wheels). Nothing is published to a package registry yet. Research milestones R0 and R1 are complete. RippleDiff is the proposed name; package name pending maintainer approval. Licensed under [Apache-2.0](LICENSE).
 
 Interactive Behavioral Diff for Pull Requests: trace direct and indirect Python callers, data dependencies and conditions across two Git commits. Explore before/after values with interactive inputs without deploying the target service. Rust core, local-first, no LLM, portable HTML. Future languages through adapters.
 
@@ -10,7 +10,7 @@ RippleDiff is a vibe-coding project, and we say so openly. The design documents,
 
 This applies to how the tool is built, not to what it does. RippleDiff itself uses no LLM at runtime. Its results come from deterministic analysis and are checked against trusted fixtures and oracles, not taken on trust. Treat the code like any other young open-source project: read it, run the tests and report what is wrong.
 
-## What works today (v0.4)
+## What works today (v0.5)
 
 `ripplediff analyze` compares two commits of a local Git repository and writes `analysis.json`:
 
@@ -24,9 +24,10 @@ This applies to how the tool is built, not to what it does. RippleDiff itself us
 - groups changed symbols into independent change sets (`change_sets` in `analysis.json`);
 - on request (`--scenario`), evaluates an entry function in both versions with your inputs and stubs, records every intermediate value and branch, and compares them: `SAME`, `DIFFERENT` or `NOT_COMPARABLE`, with `NOT_EXECUTED` branches and execution status changes shown explicitly.
 
-- writes `report.html`, one offline file with the interactive report (see below).
+- writes `report.html`, one offline file with the interactive report (see below);
+- writes `summary.md`, a compact Markdown summary with one section per change set and small Mermaid diagrams, for a pull request comment or a CI job summary.
 
-It never imports or runs the analyzed code: simulation walks the syntax tree with a bounded evaluator for a small Python subset ([ADR 0002](docs/adr/0002-simulation-runtime.md)). The Markdown summary and CI examples are the next milestone (see the [roadmap](docs/ROADMAP.md)).
+It never imports or runs the analyzed code: simulation walks the syntax tree with a bounded evaluator for a small Python subset ([ADR 0002](docs/adr/0002-simulation-runtime.md)).
 
 ### Interactive report
 
@@ -53,9 +54,17 @@ cargo build --release
 ./target/release/ripplediff analyze --repo . --base a1b2c3 --head d4e5f6 --comparison direct --out ./report
 ```
 
-Options: `--comparison merge-base|direct`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files), `--symbol <name>`, `--source-root <dir>` (for `src/` layouts), `--max-nodes <n>`, `--scenario <file>` (repeatable), `--graph scope|full` (default `scope`: only the symbols in scope and their direct callees), `--no-html`.
+Options: `--artifact-url <https URL>` (link in `summary.md`), `--strict` (exit code 5 when the analysis is partial), `--comparison merge-base|direct`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files), `--symbol <name>`, `--source-root <dir>` (for `src/` layouts), `--max-nodes <n>`, `--scenario <file>` (repeatable), `--graph scope|full` (default `scope`: only the symbols in scope and their direct callees), `--no-html`.
 
-Exit codes: `0` report written (the analysis may be partial, see `completeness`), `2` invalid input (repository, refs, missing merge-base, output directory), `3` analysis failure, `4` report write failure. A zero exit code is not a statement that the change is safe.
+Exit codes: `0` report written (the analysis may be partial, see `completeness`), `2` invalid input (repository, refs, missing merge-base, output directory, scenario), `3` analysis failure, `4` report write failure, `5` analysis partial with `--strict`. A zero exit code is not a statement that the change is safe.
+
+### Install
+
+No release has been published yet. Build from source with `cargo build --release`, or build a wheel with [Maturin](https://www.maturin.rs/) (`pip install maturin && maturin build --release`) and `pip install` it: the wheel contains the `ripplediff` executable, LICENSE, NOTICE and an SBOM, and needs neither Rust nor Node. Wheels have been built and smoke-tested on Linux x86_64 so far; `.github/workflows/release.yml` builds and smoke-tests the other platforms on demand and never publishes.
+
+### In CI
+
+`examples/ci/github-actions.yml` runs RippleDiff on `pull_request` with a read-only token (no `pull_request_target`), uploads the report directory as an artifact and appends `summary.md` to the job summary. `examples/ci/Jenkinsfile` does the same in a multibranch pipeline. Both pin the tool version; the analyzed code is never executed.
 
 The output format is described by [`docs/schema/analysis.schema.json`](docs/schema/analysis.schema.json) (schema 0.4, unstable before 1.0). Node ids follow [ADR 0003](docs/adr/0003-stable-node-ids.md).
 

@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
-import { entryParams, resultText, runFlags, shortSymbol, simulatableFunctions, stubCandidates } from './data.js';
-import { TYPES, check, parseSpec, specToJson, toJsonText } from './values.js';
+import { entryParams, enumMembers, resultText, runFlags, shortSymbol, simulatableFunctions, stubCandidates } from './data.js';
+import { TYPES, check, editorValue, parseSpec, specToJson, toJsonText } from './values.js';
 
 function FlagBadges({ run }) {
   const f = runFlags(run);
@@ -31,12 +31,17 @@ function passes(filter, run) {
   return (filter.branch && f.branchChanged) || (filter.output && f.outputChanged);
 }
 
-function ValueField({ name, value, onChange, testid }) {
+function ValueField({ name, value, onChange, testid, members = [] }) {
   const err = check(value);
+  const retype = (type) => {
+    if (type === 'bool') return { type, text: 'False' };
+    if (type === 'enum') return { type, text: members.some((m) => m.symbol === value.text) ? value.text : members[0]?.symbol || '' };
+    return { type, text: value.type === 'enum' || value.type === 'bool' ? '' : value.text };
+  };
   return (
     <div className="rd-field">
       <label htmlFor={testid}>{name}</label>
-      <select aria-label={`${name} type`} value={value.type} onChange={(e) => onChange({ type: e.target.value, text: e.target.value === 'bool' ? 'False' : value.text })}>
+      <select aria-label={`${name} type`} value={value.type} onChange={(e) => onChange(retype(e.target.value))}>
         {TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
       </select>
       {value.type === 'bool' ? (
@@ -44,6 +49,13 @@ function ValueField({ name, value, onChange, testid }) {
           <option>False</option>
           <option>True</option>
         </select>
+      ) : value.type === 'enum' ? (
+        <select id={testid} data-testid={testid} value={value.text} onChange={(e) => onChange({ ...value, text: e.target.value })}>
+          {!members.some((m) => m.symbol === value.text) && <option value={value.text}>{value.text || 'choose…'}</option>}
+          {members.map((m) => <option key={m.symbol} value={m.symbol} title={m.title}>{m.label}</option>)}
+        </select>
+      ) : value.type === 'str' ? (
+        <input id={testid} data-testid={testid} value={value.text} aria-invalid={Boolean(err)} onChange={(e) => onChange({ ...value, text: e.target.value })} />
       ) : value.type === 'None' ? (
         <span className="rd-muted">None</span>
       ) : (
@@ -197,14 +209,14 @@ export function specFromRun(data, run) {
   const inputs = {};
   for (const side of ['after', 'before']) {
     for (const b of run[side].bindings) {
-      if (!(b.parameter in inputs) && b.provenance === 'INPUT' && b.value) inputs[b.parameter] = { type: b.value.type === 'NoneType' ? 'None' : b.value.type, text: b.value.type === 'NoneType' ? '' : b.value.repr };
+      if (!(b.parameter in inputs) && b.provenance === 'INPUT' && b.value) inputs[b.parameter] = editorValue(b.value);
     }
   }
   const stubs = {};
   for (const side of ['after', 'before']) {
     for (const c of run[side].stub_calls) {
       const cell = run[side].cells.find((x) => x.id === c.callsite && x.value);
-      if (cell && !(c.callee in stubs)) stubs[c.callee] = { type: cell.value.type === 'NoneType' ? 'None' : cell.value.type, text: cell.value.type === 'NoneType' ? '' : cell.value.repr };
+      if (cell && !(c.callee in stubs)) stubs[c.callee] = editorValue(cell.value);
     }
   }
   return emptySpec(data, run.entry, { id: run.scenario_id, inputs, stubs });
@@ -214,6 +226,7 @@ export function Scenarios({ data, sim, runs, active, setActive, live, editor, se
   const [filter, setFilter] = useState({ branch: false, output: false });
   const [importError, setImportError] = useState(null);
   const functions = useMemo(() => simulatableFunctions(data), [data]);
+  const members = useMemo(() => enumMembers(data), [data]);
   const fileRef = useRef(null);
   const exportSpec = () => {
     try {
@@ -270,14 +283,14 @@ export function Scenarios({ data, sim, runs, active, setActive, live, editor, se
         <fieldset>
           <legend>Inputs</legend>
           {Object.entries(editor.inputs).map(([k, v]) => (
-            <ValueField key={k} name={k} value={v} testid={`input-${k}`} onChange={(nv) => onEdit({ ...editor, inputs: { ...editor.inputs, [k]: nv } })} />
+            <ValueField key={k} name={k} value={v} members={members} testid={`input-${k}`} onChange={(nv) => onEdit({ ...editor, inputs: { ...editor.inputs, [k]: nv } })} />
           ))}
           {!Object.keys(editor.inputs).length && <p className="rd-muted">No parameters.</p>}
         </fieldset>
         <fieldset>
           <legend>Stubs (values for calls that cannot be simulated)</legend>
           {Object.entries(editor.stubs).map(([k, v]) => (
-            <ValueField key={k} name={k} value={v} testid={`stub-${k}`} onChange={(nv) => onEdit({ ...editor, stubs: { ...editor.stubs, [k]: nv } })} />
+            <ValueField key={k} name={k} value={v} members={members} testid={`stub-${k}`} onChange={(nv) => onEdit({ ...editor, stubs: { ...editor.stubs, [k]: nv } })} />
           ))}
           {!Object.keys(editor.stubs).length && <p className="rd-muted">No boundary calls.</p>}
           <AddStub functions={functions} existing={editor.stubs} onAdd={(k) => onEdit({ ...editor, stubs: { ...editor.stubs, [k]: { type: 'float', text: '' } } }, false)} />

@@ -2,7 +2,9 @@
 // (float), so values are kept as {type, text} and serialized by hand:
 // floats always carry a decimal point or exponent.
 
-export const TYPES = ['float', 'int', 'bool', 'None'];
+export const TYPES = ['float', 'int', 'bool', 'str', 'enum', 'None'];
+const MAX_STR = 10000;
+const ENUM_SYMBOL = /^[A-Za-z_][\w.]*\.[A-Za-z_]\w*$/;
 
 export function fromJson(v, source) {
   if (v === null) return { type: 'None', text: '' };
@@ -13,7 +15,17 @@ export function fromJson(v, source) {
     return { type: isFloat ? 'float' : 'int', text: s };
   }
   if (v === 'FILL_ME') return { type: 'float', text: '' };
-  return { type: 'invalid', text: String(v) };
+  if (typeof v === 'string') return { type: 'str', text: v };
+  if (v && typeof v === 'object' && typeof v.enum === 'string' && Object.keys(v).length === 1) return { type: 'enum', text: v.enum };
+  return { type: 'invalid', text: JSON.stringify(v) };
+}
+
+/** Editor value from a reported typed value ({type, repr, text?, symbol?}). */
+export function editorValue(v) {
+  if (!v || v.type === 'NoneType') return { type: 'None', text: '' };
+  if (v.type === 'str') return { type: 'str', text: v.text ?? '' };
+  if (v.type === 'enum') return { type: 'enum', text: v.symbol ?? '' };
+  return { type: v.type, text: v.repr };
 }
 
 /** Validation message, or null when the value is valid. */
@@ -25,6 +37,10 @@ export function check(value) {
       return value.text.trim() !== '' && /^-?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/.test(value.text.trim()) ? null : 'number expected';
     case 'bool':
       return value.text === 'True' || value.text === 'False' ? null : 'True or False';
+    case 'str':
+      return value.text.length <= MAX_STR ? null : `at most ${MAX_STR} characters`;
+    case 'enum':
+      return ENUM_SYMBOL.test(value.text) ? null : 'choose a member';
     case 'None':
       return null;
     default:
@@ -35,6 +51,10 @@ export function check(value) {
 export function toJsonText(value) {
   const t = value.text.trim();
   switch (value.type) {
+    case 'str':
+      return JSON.stringify(value.text);
+    case 'enum':
+      return `{"enum": ${JSON.stringify(t)}}`;
     case 'int':
       return String(BigInt(t)).replace(/^\+/, '');
     case 'float': {

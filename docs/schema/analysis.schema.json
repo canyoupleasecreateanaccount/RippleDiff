@@ -1676,11 +1676,21 @@
             "NoneType",
             "bool",
             "int",
-            "float"
+            "float",
+            "str",
+            "enum"
           ]
         },
         "repr": {
           "type": "string"
+        },
+        "text": {
+          "type": "string",
+          "description": "The characters of a str value."
+        },
+        "symbol": {
+          "type": "string",
+          "description": "The member symbol of an enum value."
         }
       }
     }

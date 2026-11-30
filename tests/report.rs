@@ -137,6 +137,45 @@ fn change_sets_report(dir: &Path) -> PathBuf {
     out
 }
 
+/// Enum members and strings (fixtures/orders) with a scenario and exploration.
+fn orders_report(dir: &Path) -> PathBuf {
+    let src = root().join("fixtures/orders");
+    let repo = dir.join("orders");
+    let res = Command::new("bash")
+        .arg(src.join("make_repo.sh"))
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let out = dir.join("orders-report");
+    let res = Command::new(BIN)
+        .args(["analyze", "--repo"])
+        .arg(&repo)
+        .args([
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--out",
+        ])
+        .arg(&out)
+        .arg("--scenario")
+        .arg(src.join("scenarios/shipped-web.json"))
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    out
+}
+
 #[test]
 fn report_html_is_self_contained_and_escaped() {
     let dir = tempfile::tempdir().unwrap();
@@ -172,6 +211,7 @@ fn report_html_end_to_end_in_a_browser() {
     let checkout = checkout_report(dir.path());
     let hostile = injection_report(dir.path());
     let sets = change_sets_report(dir.path());
+    let orders = orders_report(dir.path());
     let res = Command::new("node")
         .arg(root().join("tests/e2e/report.e2e.mjs"))
         .arg(checkout.join("report.html"))
@@ -179,6 +219,7 @@ fn report_html_end_to_end_in_a_browser() {
         .arg(hostile.join("report.html"))
         .arg(dir.path())
         .arg(sets.join("report.html"))
+        .arg(orders.join("report.html"))
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&res.stdout);

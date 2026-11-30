@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { shortSymbol, simulatableFunctions } from './data.js';
-import { check, specToJson } from './values.js';
+import { check, editorValue, specToJson } from './values.js';
 
 // "Explore all functions": generate values for every function of the change
 // set, run each case on both versions in the simulator and list the cases
@@ -31,11 +31,6 @@ function matches(filter, c) {
   if (filter === 'all') return true;
   if (filter === 'changed') return changedCase(c);
   return c[filter];
-}
-
-function editorValue(v) {
-  if (v.type === 'NoneType') return { type: 'None', text: '' };
-  return { type: v.type, text: v.repr };
 }
 
 function pairs(map) {
@@ -129,7 +124,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
       <p className="rd-muted">
         Generates values for every function on this page (boundary numbers found in the code and their neighbours,
         defaults, values for calls that cannot be simulated), runs each case on both versions and keeps the cases that
-        differ. Stub values filled in the scenario editor stay fixed. Only int, float and bool parameters are generated.
+        differ. Stub values filled in the scenario editor stay fixed. Values are generated for int, float, bool, str, Enum and Optional parameters.
       </p>
       {busy && <p className="rd-muted" role="status">Exploring {shortSymbol(busy.entry)}…</p>}
       {rows.length > 0 && (

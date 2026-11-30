@@ -100,6 +100,22 @@ export function entryParams(data, side, symbol) {
     .map(([, n]) => n.label);
 }
 
+/** Enum members known to the slice bundles: [{symbol, label}]. */
+export function enumMembers(data) {
+  const out = new Map();
+  for (const side of SIDES) {
+    const classes = data.bundles?.[side]?.enums?.classes || {};
+    for (const [cls, def] of Object.entries(classes)) {
+      for (const m of def.members) {
+        if (m.alias_of) continue;
+        const symbol = `${cls}.${m.name}`;
+        out.set(symbol, { symbol, label: `${cls.split('.').pop()}.${m.name}`, title: symbol });
+      }
+    }
+  }
+  return [...out.values()].sort((a, b) => a.symbol.localeCompare(b.symbol));
+}
+
 /** Functions that can be simulated (present in a bundle). */
 export function simulatableFunctions(data) {
   const out = new Set();
@@ -109,6 +125,9 @@ export function simulatableFunctions(data) {
   }
   return [...out].sort();
 }
+
+// Builtins and str methods the evaluator computes itself.
+const SIMULATED_CALLS = new Set(['min', 'max', 'abs', 'len', 'str', 'str.lower', 'str.upper', 'str.strip', 'str.lstrip', 'str.rstrip', 'str.startswith', 'str.endswith'].map((n) => `<builtin>.${n}`));
 
 /** Callees in the slice that cannot be simulated without a stub. */
 export function stubCandidates(data, entry) {
@@ -126,7 +145,7 @@ export function stubCandidates(data, entry) {
         const owner = site.split(':').slice(2).join(':').split('@')[0];
         if (owner !== f) continue;
         for (const t of targets) {
-          const supported = ['<builtin>.min', '<builtin>.max', '<builtin>.abs'].includes(t);
+          const supported = SIMULATED_CALLS.has(t) || Boolean(b.enums?.classes?.[t]);
           const exception = /^<builtin>\..*(Error|Exception|Warning)$/.test(t);
           if (defined.has(t) && !methods.has(t)) {
             if (!reach.has(t)) {

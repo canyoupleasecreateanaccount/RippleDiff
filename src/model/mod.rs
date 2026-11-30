@@ -348,6 +348,30 @@ pub struct TypedValue {
     #[serde(rename = "type")]
     pub ty: &'static str,
     pub repr: String,
+    /// The characters of a `str` value (`repr` adds quotes and escapes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The member symbol of an `enum` value, e.g. `shop.models.Color.RED`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+}
+
+impl TypedValue {
+    pub fn of(v: &crate::languages::python::value::Value) -> TypedValue {
+        use crate::languages::python::value::Value;
+        TypedValue {
+            ty: v.type_tag(),
+            repr: v.to_string(),
+            text: match v {
+                Value::Str(s) => Some(s.to_string()),
+                _ => None,
+            },
+            symbol: match v {
+                Value::Enum(m) => Some(m.symbol()),
+                _ => None,
+            },
+        }
+    }
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]

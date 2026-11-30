@@ -1338,8 +1338,12 @@ fn a06_entry_missing_in_one_version_and_invalid_scenarios() {
             serde_json::json!({"scenario_version": "9", "id": "s", "entry": "m.old"}),
         ),
         (
-            "string.json",
-            serde_json::json!({"scenario_version": "0.1", "id": "s", "entry": "m.old", "inputs": {"x": "text"}}),
+            "list.json",
+            serde_json::json!({"scenario_version": "0.1", "id": "s", "entry": "m.old", "inputs": {"x": [1]}}),
+        ),
+        (
+            "enum.json",
+            serde_json::json!({"scenario_version": "0.1", "id": "s", "entry": "m.old", "inputs": {"x": {"enum": "RED"}}}),
         ),
     ] {
         let p = write_scenario(out.path(), name, &bad);
@@ -1421,15 +1425,21 @@ fn evaluator_matches_cpython() {
         ("calls", serde_json::json!([10])),
         ("div", serde_json::json!([1, 0])),
     ];
-    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
-    let out = tempfile::tempdir().unwrap();
-    let params = |entry: &str| -> Vec<&str> {
+    let params = |entry: &str| -> Vec<&'static str> {
         match entry {
             "div" | "floor_mod" | "or_value" => vec!["a", "b"],
             "chained" | "elifs" | "aug" | "calls" => vec!["x"],
             _ => vec!["a"],
         }
     };
+    differential(module, cases, &params);
+}
+
+/// Run `cases` (entry, positional args) through scenarios and through
+/// CPython, and require the same type and repr, or the same exception.
+fn differential(module: &str, cases: &[(&str, Value)], params: &dyn Fn(&str) -> Vec<&'static str>) {
+    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
+    let out = tempfile::tempdir().unwrap();
     let mut files = Vec::new();
     for (i, (entry, args)) in cases.iter().enumerate() {
         let inputs: serde_json::Map<String, Value> = params(entry)
@@ -1443,7 +1453,7 @@ fn evaluator_matches_cpython() {
     std::fs::write(out.path().join("m.py"), module).unwrap();
     for (i, (entry, args)) in cases.iter().enumerate() {
         let script = format!(
-            "import json, m\ntry:\n    r = m.{entry}(*json.loads({:?}))\n    print(json.dumps(['VALUE', type(r).__name__, repr(r)]))\nexcept Exception as e:\n    print(json.dumps(['ERROR', type(e).__name__, '']))\n",
+            "import enum, json, m\ndef conv(a):\n    if isinstance(a, dict):\n        _, c, n = a['enum'].split('.')\n        return getattr(getattr(m, c), n)\n    return a\ntry:\n    r = m.{entry}(*[conv(a) for a in json.loads({:?})])\n    t = 'enum' if isinstance(r, enum.Enum) else type(r).__name__\n    print(json.dumps(['VALUE', t, repr(r)]))\nexcept Exception as e:\n    print(json.dumps(['ERROR', type(e).__name__, '']))\n",
             args.to_string()
         );
         let py = Command::new("python3")
@@ -1481,6 +1491,184 @@ fn evaluator_matches_cpython() {
             }
         }
     }
+}
+
+/// str values and Enum members against CPython.
+#[test]
+fn str_and_enum_semantics_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"from enum import Enum, IntEnum, StrEnum, auto
+
+
+class Color(Enum):
+    RED = 1
+    GREEN = 2
+    CRIMSON = 1
+
+
+class Level(IntEnum):
+    LOW = auto()
+    HIGH = auto()
+
+
+class Mode(StrEnum):
+    FAST = auto()
+    SAFE = "safe"
+
+
+def greet(name):
+    return "Hello, " + name
+
+
+def shout(s):
+    return s.upper() + "!" * 3
+
+
+def norm(s):
+    return s.strip().lower()
+
+
+def is_admin(role):
+    return role in ("admin", "root")
+
+
+def has_at(s):
+    return "@" in s
+
+
+def size(s):
+    if len(s) > 3:
+        return "long"
+    return "short"
+
+
+def cmp_str(a, b):
+    return a < b
+
+
+def concat_bad(s):
+    return s + 1
+
+
+def color_name(c):
+    return c.name
+
+
+def color_value(c):
+    return c.value
+
+
+def is_red(c):
+    return c is Color.RED
+
+
+def red_eq(c):
+    return c == Color.RED
+
+
+def eq_value(c):
+    return c == 1
+
+
+def warm(c):
+    return c in (Color.RED, Color.GREEN)
+
+
+def lookup(v):
+    return Color(v)
+
+
+def level_math(lv):
+    return lv + 10
+
+
+def level_cmp(lv):
+    return lv > Level.LOW
+
+
+def mode_eq(m):
+    return m == "fast"
+
+
+def mode_str(m):
+    return str(m) + "/" + m.value
+
+
+def alias():
+    return Color.CRIMSON
+
+
+def is_none(x):
+    return x is None
+
+
+def ordering(c):
+    return c < Color.GREEN
+
+
+def pick(c):
+    if c == Color.GREEN:
+        return "go"
+    elif c is Color.RED:
+        return "stop"
+    return "?"
+"#;
+    let red = serde_json::json!({"enum": "m.Color.RED"});
+    let green = serde_json::json!({"enum": "m.Color.GREEN"});
+    let high = serde_json::json!({"enum": "m.Level.HIGH"});
+    let fast = serde_json::json!({"enum": "m.Mode.FAST"});
+    let cases: Vec<(&str, Value)> = vec![
+        ("greet", serde_json::json!(["Ann"])),
+        ("shout", serde_json::json!(["hi"])),
+        ("norm", serde_json::json!(["  MiXed\t"])),
+        ("is_admin", serde_json::json!(["root"])),
+        ("is_admin", serde_json::json!(["user"])),
+        ("has_at", serde_json::json!(["a@b"])),
+        ("size", serde_json::json!(["abcd"])),
+        ("size", serde_json::json!(["ab"])),
+        ("cmp_str", serde_json::json!(["apple", "Banana"])),
+        ("cmp_str", serde_json::json!(["a", 1])),
+        ("concat_bad", serde_json::json!(["x"])),
+        ("greet", serde_json::json!(["it's \"quoted\""])),
+        ("color_name", serde_json::json!([green])),
+        ("color_value", serde_json::json!([red])),
+        ("is_red", serde_json::json!([red])),
+        ("is_red", serde_json::json!([green])),
+        ("red_eq", serde_json::json!([red])),
+        ("eq_value", serde_json::json!([red])),
+        ("warm", serde_json::json!([green])),
+        ("lookup", serde_json::json!([2])),
+        ("lookup", serde_json::json!([5])),
+        ("level_math", serde_json::json!([high])),
+        ("level_cmp", serde_json::json!([high])),
+        ("mode_eq", serde_json::json!([fast])),
+        ("mode_str", serde_json::json!([fast])),
+        ("alias", serde_json::json!([])),
+        ("is_none", serde_json::json!([null])),
+        ("is_none", serde_json::json!([0])),
+        ("ordering", serde_json::json!([red])),
+        ("pick", serde_json::json!([green])),
+        ("pick", serde_json::json!([red])),
+    ];
+    let params = |entry: &str| -> Vec<&'static str> {
+        match entry {
+            "greet" => vec!["name"],
+            "cmp_str" => vec!["a", "b"],
+            "is_admin" => vec!["role"],
+            "level_math" | "level_cmp" => vec!["lv"],
+            "mode_eq" | "mode_str" => vec!["m"],
+            "lookup" => vec!["v"],
+            "is_none" => vec!["x"],
+            "alias" => vec![],
+            "color_name" | "color_value" | "is_red" | "red_eq" | "eq_value" | "warm"
+            | "ordering" | "pick" => vec!["c"],
+            _ => vec!["s"],
+        }
+    };
+    differential(module, &cases, &params);
 }
 
 #[test]
@@ -1822,4 +2010,100 @@ fn explore_generates_cases_for_every_function_in_scope() {
     assert_eq!(get("shop2.limits.cap")["counts"]["output_changed"], 0);
     let summary = std::fs::read_to_string(a.join("summary.md")).unwrap();
     assert!(summary.contains("Explored"), "{summary}");
+}
+
+fn orders_repo() -> Repo {
+    let repo = Repo::new();
+    repo.copy_tree(&root().join("fixtures/orders/before"));
+    repo.commit("before");
+    repo.clear();
+    repo.copy_tree(&root().join("fixtures/orders/after"));
+    repo.commit("after");
+    repo
+}
+
+#[test]
+fn enum_members_and_strings_flow_through_scenarios_and_exploration() {
+    let repo = orders_repo();
+    let out = tempfile::tempdir().unwrap();
+    let scen = root().join("fixtures/orders/scenarios/shipped-web.json");
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+            "--scenario",
+            scen.to_str().unwrap(),
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let schema: Value = serde_json::from_str(
+        &std::fs::read_to_string(root().join("docs/schema/analysis.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let errors: Vec<String> = validator
+        .iter_errors(&r)
+        .map(|e| format!("{} at {}", e, e.instance_path()))
+        .collect();
+    assert!(errors.is_empty(), "schema errors: {errors:#?}");
+    // Matches fixtures/orders/check_oracle.py.
+    let run = &r["scenario_runs"][0];
+    assert_eq!(
+        run["before"]["result"],
+        serde_json::json!({"type": "str", "repr": "'No refund'", "text": "No refund"})
+    );
+    assert_eq!(run["after"]["result"]["text"], "Refund WEB");
+    assert_eq!(
+        run["after"]["bindings"][0]["value"],
+        serde_json::json!({"type": "enum", "repr": "<Status.SHIPPED: 3>", "symbol": "shop3.models.Status.SHIPPED"})
+    );
+    // Exploration tries every member (the annotation `models.Status` and the
+    // re-export `from shop3 import Status` both resolve) and compared strings.
+    let ex = r["explorations"].as_array().unwrap();
+    for entry in ["shop3.api.refund_label", "shop3.rules.can_refund"] {
+        let e = ex.iter().find(|e| e["entry"] == entry).unwrap();
+        let dim = |n: &str| -> Vec<String> {
+            e["dimensions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["name"] == n)
+                .unwrap()["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["repr"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            dim("status"),
+            [
+                "<Status.NEW: 1>",
+                "<Status.PAID: 2>",
+                "<Status.SHIPPED: 3>",
+                "<Status.CANCELLED: 4>"
+            ]
+        );
+        assert_eq!(dim("channel")[0], "'partner'");
+        assert_eq!(
+            e["dimensions"].as_array().unwrap().len(),
+            2,
+            "str methods are simulated, not stubbed"
+        );
+        for c in e["cases"].as_array().unwrap() {
+            let changed = c["output_changed"].as_bool().unwrap();
+            let shipped = c["inputs"]["status"]["repr"] == "<Status.SHIPPED: 3>";
+            let partner = c["inputs"]["channel"]["repr"] == "'partner'";
+            assert_eq!(changed, shipped && !partner, "{entry}: {c}");
+        }
+    }
 }

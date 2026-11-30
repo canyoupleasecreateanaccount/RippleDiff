@@ -1,5 +1,5 @@
 // End-to-end test of report.html in Chromium, offline, from file://.
-// Usage: node report.e2e.mjs <checkout report.html> <checkout analysis.json> <injection report.html> <work dir> <change-sets report.html>
+// Usage: node report.e2e.mjs <checkout report.html> <checkout analysis.json> <injection report.html> <work dir> <change-sets report.html> <orders report.html>
 // Exit 77 when Playwright is not available (the Rust test treats it as skipped).
 import { createRequire } from 'node:module';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -14,7 +14,7 @@ try {
   process.exit(77);
 }
 
-const [checkoutHtml, analysisJson, injectionHtml, work, setsHtml] = process.argv.slice(2);
+const [checkoutHtml, analysisJson, injectionHtml, work, setsHtml, ordersHtml] = process.argv.slice(2);
 const native = JSON.parse(readFileSync(analysisJson, 'utf8'));
 const browser = await chromium.launch();
 
@@ -193,6 +193,41 @@ async function waitDone(page) {
   assert.match(other, /m\.label/);
   assert.doesNotMatch(other, /m\.tax/);
   assert.match(await page.textContent('[data-testid="runs"]'), /No saved scenarios/);
+  assert.deepEqual(blocked, []);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+}
+
+// ---- orders report: str values and Enum members ----
+{
+  const { ctx, page, blocked, errors } = await open(ordersHtml);
+  const orders = JSON.parse(readFileSync(join(dirname(ordersHtml), 'analysis.json'), 'utf8'));
+  // The saved scenario re-run in the browser equals the native run.
+  assert.equal(await page.inputValue('[data-testid="entry"]'), 'shop3.api.refund_label');
+  assert.equal(await page.inputValue('[data-testid="input-status"]'), 'shop3.models.Status.SHIPPED');
+  assert.equal(await page.inputValue('[data-testid="input-channel"]'), 'web');
+  await page.click('[data-testid="run"]');
+  await waitDone(page);
+  const live = await page.evaluate(() => window.__RIPPLEDIFF__.lastRun.run);
+  assert.equal(core(live), core(orders.scenario_runs[0]));
+  assert.equal(live.after.result.text, 'Refund WEB');
+  // Pick another member from the list and edit the string.
+  await page.selectOption('[data-testid="input-status"]', 'shop3.models.Status.PAID');
+  await page.fill('[data-testid="input-channel"]', "it's \"partner\"");
+  await page.click('[data-testid="run"]');
+  await waitDone(page);
+  const paid = await page.evaluate(() => window.__RIPPLEDIFF__.lastRun.run);
+  assert.equal(paid.before.result.text, `Refund IT'S "PARTNER"`);
+  assert.equal(paid.after.result.repr, `'Refund IT\\'S "PARTNER"'`);
+  // Exploration in the browser gives the same cases as the CLI.
+  await page.click('[data-testid="explore-all"]');
+  await page.waitForFunction(() => window.__RIPPLEDIFF__.lastExplore, null, { timeout: 60000 });
+  const explored = await page.evaluate(() => window.__RIPPLEDIFF__.lastExplore);
+  for (const ex of orders.explorations) {
+    assert.equal(JSON.stringify(explored[ex.entry]), JSON.stringify(ex), `browser exploration of ${ex.entry} matches the CLI`);
+  }
+  await page.click('[data-testid="explore-table"] tr[data-entry="shop3.rules.can_refund"]');
+  assert.match(await page.textContent('.rd-triggers'), /<Status\.SHIPPED: 3> · \d+\/\d+/);
   assert.deepEqual(blocked, []);
   assert.deepEqual(errors, []);
   await ctx.close();

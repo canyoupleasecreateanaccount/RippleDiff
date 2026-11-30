@@ -9,6 +9,7 @@
 //!   values belong to the enclosing scope, as in Python.
 
 pub mod bundle;
+pub mod enums;
 pub mod eval;
 pub mod flow;
 pub mod paths;
@@ -77,6 +78,7 @@ pub struct PythonSnapshot {
     pub flow: FlowGraph,
     pub(crate) modules: BTreeMap<String, ParsedModule>,
     pub(crate) scopes: Vec<Scope>,
+    pub(crate) enums: enums::EnumIndex,
     /// Callsite id -> symbols of its CALLS targets (functions, classes or
     /// external names such as `<builtin>.min`).
     pub call_targets: HashMap<String, Vec<String>>,
@@ -914,10 +916,12 @@ pub fn analyze(
     drop(symbol_of);
     counts.flow_functions = flow.functions.len() as u64;
     counts.flow_incomplete_functions = flow.incomplete.len() as u64;
+    let enums = enums::EnumIndex::build(&modules);
     Ok(PythonSnapshot {
         prefix: side.prefix(),
         graph,
         flow,
+        enums,
         modules,
         scopes,
         call_targets,
@@ -949,6 +953,15 @@ impl eval::SimEnv for PythonSnapshot {
     }
     fn flow(&self) -> &FlowGraph {
         &self.flow
+    }
+    fn enums(&self) -> &enums::EnumIndex {
+        &self.enums
+    }
+    fn module_of(&self, symbol: &str) -> Option<&str> {
+        self.scopes
+            .iter()
+            .find(|s| s.symbol == symbol)
+            .map(|s| s.module.as_str())
     }
 }
 

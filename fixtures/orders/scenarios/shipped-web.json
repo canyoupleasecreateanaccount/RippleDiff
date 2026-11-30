@@ -1,0 +1,6 @@
+{
+  "scenario_version": "0.1",
+  "id": "shipped-web",
+  "entry": "shop3.api.refund_label",
+  "inputs": {"status": {"enum": "shop3.models.Status.SHIPPED"}, "channel": "web"}
+}

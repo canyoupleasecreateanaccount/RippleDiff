@@ -25,7 +25,9 @@ use crate::diff;
 use crate::error::InputError;
 use crate::languages::python::PythonSnapshot;
 use crate::languages::python::eval::{self, Abort, Interp, Limits, SimEnv, Val};
-use crate::languages::python::value::Value;
+use std::sync::Arc;
+
+use crate::languages::python::value::{EnumKind, EnumMember, MAX_STR_LEN, Value};
 use crate::model::{
     Cell, CellComparison, CellState, CellStatus, Comparison3, NodeKind, ParamBinding, Provenance,
     ResultComparison, RunStatus, ScenarioRun, SideRun, StubCallRecord, TypedValue,
@@ -84,7 +86,47 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
         }
         serde_json::Value::Number(n) => Ok(Value::Float(n.as_f64().unwrap_or(f64::NAN))),
         serde_json::Value::String(s) if s == FILL_ME => Err(InputError(format!("{what} is not filled in (still {FILL_ME})")).into()),
-        other => Err(InputError(format!("{what}: {other} is not a supported value (use null, true/false, an integer or a number with a decimal point)")).into()),
+        serde_json::Value::String(s) if s.len() > MAX_STR_LEN => Err(InputError(format!("{what}: strings longer than {MAX_STR_LEN} bytes are not supported")).into()),
+        serde_json::Value::String(s) => Ok(Value::str(s)),
+        serde_json::Value::Object(o) if o.len() == 1 && o.get("enum").is_some_and(|e| e.is_string()) => {
+            let symbol = o["enum"].as_str().unwrap_or_default();
+            match symbol.rsplit_once('.') {
+                // Resolved against each version when the scenario runs.
+                Some((class, name)) if !class.is_empty() && !name.is_empty() => Ok(Value::Enum(Arc::new(EnumMember {
+                    class: class.to_owned(),
+                    name: name.to_owned(),
+                    kind: EnumKind::Plain,
+                    mixin: false,
+                    value: None,
+                }))),
+                _ => Err(InputError(format!("{what}: enum member must be a full symbol like \"pkg.module.Color.RED\"")).into()),
+            }
+        }
+        other => Err(InputError(format!("{what}: {other} is not a supported value (use null, true/false, an integer, a number with a decimal point, a string or {{\"enum\": \"pkg.module.Class.MEMBER\"}})")).into()),
+    }
+}
+
+/// A simulation value as scenario JSON (the inverse of [`value_of`]).
+pub fn to_json(v: &Value) -> serde_json::Value {
+    match v {
+        Value::None => serde_json::Value::Null,
+        Value::Bool(b) => serde_json::Value::Bool(*b),
+        Value::Int(i) => serde_json::json!(i),
+        Value::Float(f) => serde_json::Number::from_f64(*f)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        Value::Str(s) => serde_json::Value::String(s.to_string()),
+        Value::Enum(m) => serde_json::json!({ "enum": m.symbol() }),
+    }
+}
+
+/// An Enum member from a scenario, looked up in one version.
+fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
+    match v {
+        Value::Enum(m) => env
+            .enums()
+            .member_by_symbol(&m.symbol())
+            .ok_or_else(|| format!("enum member {} is not defined in this version", m.symbol())),
+        other => Ok(other.clone()),
     }
 }
 
@@ -145,11 +187,8 @@ pub fn parse(text: &str, origin: &str) -> Result<ScenarioSpec> {
     Ok(spec)
 }
 
-fn typed(v: Value) -> TypedValue {
-    TypedValue {
-        ty: v.type_name(),
-        repr: v.to_string(),
-    }
+fn typed(v: &Value) -> TypedValue {
+    TypedValue::of(v)
 }
 
 fn provenance(p: eval::Provenance) -> Provenance {
@@ -187,8 +226,16 @@ fn run_side(
     inputs.extend(values(side_inputs, "input")?);
     let mut stubs_map = values(&spec.stubs, "stub")?;
     stubs_map.extend(values(side_stubs, "stub")?);
-    let stubs: HashMap<String, Value> = stubs_map.into_iter().collect();
     let mut diagnostics = Vec::new();
+    let mut stubs: HashMap<String, Value> = HashMap::new();
+    for (k, v) in stubs_map {
+        match resolve(snap, &v) {
+            Ok(v) => {
+                stubs.insert(k, v);
+            }
+            Err(e) => diagnostics.push(format!("stub {k}: {e}")),
+        }
+    }
 
     let Some((def, _, _)) = snap.function(&spec.entry) else {
         return Ok(SideOutcome {
@@ -217,7 +264,13 @@ fn run_side(
     {
         let name = pd.parameter.name.id.to_string();
         let (v, prov, reason) = match inputs.get(&name) {
-            Some(v) => (Some(*v), eval::Provenance::Input, None),
+            Some(v) => match resolve(snap, v) {
+                Ok(v) => (Some(v), eval::Provenance::Input, None),
+                Err(e) => {
+                    diagnostics.push(format!("input {name:?}: {e}"));
+                    (None, eval::Provenance::Input, Some(e))
+                }
+            },
             None => match pd.default.as_deref().map(eval::literal_default) {
                 Some(Some(v)) => (Some(v), eval::Provenance::Default, None),
                 Some(None) => {
@@ -240,7 +293,7 @@ fn run_side(
         };
         bindings.push(ParamBinding {
             parameter: name.clone(),
-            value: v.map(typed),
+            value: v.as_ref().map(typed),
             provenance: provenance(prov),
         });
         params.push((name, v, prov, reason));
@@ -273,7 +326,7 @@ fn run_side(
     };
     let out = Interp::new(snap, &stubs, limits).run(&spec.entry, params);
     let (status, result, reason, raw_result) = match &out.result {
-        Ok(Some(v)) => (RunStatus::Value, Some(typed(*v)), None, Ok(Some(*v))),
+        Ok(Some(v)) => (RunStatus::Value, Some(typed(v)), None, Ok(Some(v.clone()))),
         Ok(None) => (
             RunStatus::Unknown,
             None,
@@ -301,7 +354,7 @@ fn run_side(
                 eval::CellStatus::Unknown => CellStatus::Unknown,
                 eval::CellStatus::Error => CellStatus::Error,
             },
-            value: c.value.map(typed),
+            value: c.value.as_ref().map(typed),
             reason: c.reason.clone(),
             provenance: Some(provenance(c.provenance)),
             occurrence: c.occurrence,
@@ -342,7 +395,7 @@ fn run_side(
         .map(|s| StubCallRecord {
             callsite: s.callsite.clone(),
             callee: s.callee.clone(),
-            args: s.args.iter().map(|a| a.map(typed)).collect(),
+            args: s.args.iter().map(|a| a.as_ref().map(typed)).collect(),
         })
         .collect();
     Ok(SideOutcome {
@@ -373,7 +426,7 @@ fn state_of(
             eval::CellStatus::Unknown => CellStatus::Unknown,
             eval::CellStatus::Error => CellStatus::Error,
         };
-        return Some((status, c.value));
+        return Some((status, c.value.clone()));
     }
     if !has_node {
         return None;
@@ -388,7 +441,7 @@ fn state_of(
 fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Comparison3, bool) {
     match (b, a) {
         (Some((CellStatus::Value, Some(x))), Some((CellStatus::Value, Some(y)))) => (
-            if x.same(y) {
+            if x.same(&y) {
                 Comparison3::Same
             } else {
                 Comparison3::Different
@@ -472,7 +525,7 @@ pub fn run(spec: &ScenarioSpec, before: &dyn SimEnv, after: &dyn SimEnv) -> Resu
             if sb.is_none() && sa.is_none() {
                 continue;
             }
-            let (comparison, status_changed) = compare(sb, sa);
+            let (comparison, status_changed) = compare(sb.clone(), sa.clone());
             let occurrence = if bc.len().max(ac.len()) == 0 {
                 0
             } else {
@@ -487,11 +540,11 @@ pub fn run(spec: &ScenarioSpec, before: &dyn SimEnv, after: &dyn SimEnv) -> Resu
                 occurrence,
                 before: sb.map(|(s, v)| CellState {
                     status: s,
-                    value: v.map(typed),
+                    value: v.as_ref().map(typed),
                 }),
                 after: sa.map(|(s, v)| CellState {
                     status: s,
-                    value: v.map(typed),
+                    value: v.as_ref().map(typed),
                 }),
                 comparison,
                 status_changed,
@@ -514,7 +567,7 @@ pub fn run(spec: &ScenarioSpec, before: &dyn SimEnv, after: &dyn SimEnv) -> Resu
     let result_state = |r: &Option<Result<Val, String>>| -> Option<(CellStatus, Val)> {
         match r {
             None => None,
-            Some(Ok(Some(v))) => Some((CellStatus::Value, Some(*v))),
+            Some(Ok(Some(v))) => Some((CellStatus::Value, Some(v.clone()))),
             Some(Ok(None)) => Some((CellStatus::Unknown, None)),
             Some(Err(_)) => Some((CellStatus::Error, None)),
         }
@@ -551,14 +604,14 @@ pub fn run(spec: &ScenarioSpec, before: &dyn SimEnv, after: &dyn SimEnv) -> Resu
         };
         let v_after = values(&spec.stubs_after, "stub")?
             .get(callee)
-            .copied()
-            .or_else(|| all_stubs.get(callee).copied());
+            .cloned()
+            .or_else(|| all_stubs.get(callee).cloned());
         let v_before = values(&spec.stubs_before, "stub")?
             .get(callee)
-            .copied()
-            .or_else(|| all_stubs.get(callee).copied());
+            .cloned()
+            .or_else(|| all_stubs.get(callee).cloned());
         let shown = match (v_before, v_after) {
-            (Some(x), Some(y)) if x.same(y) => x.to_string(),
+            (Some(x), Some(y)) if x.same(&y) => x.to_string(),
             (x, y) => format!(
                 "before {} / after {}",
                 x.map_or("-".into(), |v| v.to_string()),
@@ -651,10 +704,7 @@ pub fn template(
                 .chain(p.kwonlyargs.iter())
                 .map(|pd| {
                     let v = match pd.default.as_deref().and_then(eval::literal_default) {
-                        Some(Value::None) => serde_json::Value::Null,
-                        Some(Value::Bool(b)) => serde_json::Value::Bool(b),
-                        Some(Value::Int(i)) => serde_json::json!(i),
-                        Some(Value::Float(f)) => serde_json::json!(f),
+                        Some(v) => to_json(&v),
                         None => serde_json::Value::String(FILL_ME.into()),
                     };
                     (pd.parameter.name.id.to_string(), v)

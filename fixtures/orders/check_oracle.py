@@ -1,0 +1,31 @@
+"""Check the orders fixture against CPython: python3 -I check_oracle.py"""
+import importlib
+import pathlib
+import sys
+
+sys.dont_write_bytecode = True
+
+here = pathlib.Path(__file__).resolve().parent
+EXPECTED = {
+    # (status, channel): (before, after)
+    ("SHIPPED", "web"): ("No refund", "Refund WEB"),
+    ("PAID", "shop"): ("Refund SHOP", "Refund SHOP"),
+    ("PAID", "partner"): ("No refund", "No refund"),
+    ("CANCELLED", "web"): ("No refund", "No refund"),
+    ("NEW", "web"): ("No refund", "No refund"),
+}
+ok = True
+for i, side in enumerate(["before", "after"]):
+    sys.path.insert(0, str(here / side))
+    for name in [m for m in sys.modules if m == "shop3" or m.startswith("shop3.")]:
+        del sys.modules[name]
+    api = importlib.import_module("shop3.api")
+    models = importlib.import_module("shop3.models")
+    for (status, channel), want in EXPECTED.items():
+        got = api.refund_label(getattr(models.Status, status), channel)
+        good = got == want[i]
+        ok &= good
+        print(f"{'ok ' if good else 'BAD'} {side} {status} {channel}: {got!r}")
+    sys.path.pop(0)
+print("PASS" if ok else "FAIL")
+sys.exit(0 if ok else 1)

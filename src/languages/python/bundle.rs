@@ -13,6 +13,7 @@ use ruff_source_file::LineIndex;
 use ruff_text_size::{TextRange, TextSize};
 use serde::{Deserialize, Serialize};
 
+use super::enums::EnumIndex;
 use super::eval::SimEnv;
 use super::{ParsedModule, PythonSnapshot, Scope, scope_root};
 use crate::analysis::value::FlowGraph;
@@ -45,6 +46,9 @@ pub struct BundleData {
     pub call_targets: BTreeMap<String, Vec<String>>,
     pub methods: Vec<String>,
     pub flow: FlowGraph,
+    /// Enum classes and the import names that refer to them.
+    #[serde(default)]
+    pub enums: EnumIndex,
 }
 
 impl PythonSnapshot {
@@ -150,6 +154,7 @@ impl PythonSnapshot {
             call_targets,
             methods: methods.into_iter().collect(),
             flow,
+            enums: self.enums.slice(&modules_used),
         }
     }
 }
@@ -162,6 +167,7 @@ pub struct SimBundle {
     call_targets: HashMap<String, Vec<String>>,
     methods: BTreeSet<String>,
     flow: FlowGraph,
+    enums: EnumIndex,
 }
 
 impl SimBundle {
@@ -218,6 +224,7 @@ impl SimBundle {
             call_targets: data.call_targets.into_iter().collect(),
             methods: data.methods.into_iter().collect(),
             flow: data.flow,
+            enums: data.enums,
         })
     }
 }
@@ -246,5 +253,16 @@ impl SimEnv for SimBundle {
 
     fn flow(&self) -> &FlowGraph {
         &self.flow
+    }
+
+    fn enums(&self) -> &EnumIndex {
+        &self.enums
+    }
+
+    fn module_of(&self, symbol: &str) -> Option<&str> {
+        self.scopes
+            .iter()
+            .find(|s| s.symbol == symbol)
+            .map(|s| s.module.as_str())
     }
 }

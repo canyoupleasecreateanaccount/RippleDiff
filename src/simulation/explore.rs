@@ -13,9 +13,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::Result;
-use ruff_python_ast::visitor::{Visitor, walk_expr};
-use ruff_python_ast::{Expr, Number, StmtFunctionDef};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::{Expr, Number, Operator, Stmt, StmtFunctionDef};
 
+use crate::languages::python::enums::dotted;
 use crate::languages::python::eval::{SimEnv, literal_default};
 use crate::languages::python::value::Value;
 use crate::model::{
@@ -32,10 +33,55 @@ const MAX_VALUES_PER_STUB: usize = 4;
 struct Literals {
     ints: BTreeSet<i64>,
     floats: Vec<f64>,
+    strs: Vec<String>,
+    /// `strs[..compared]` appear in comparisons.
+    compared: usize,
 }
 
 impl Visitor<'_> for Literals {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        // Docstrings are not values the code compares against.
+        if let Stmt::Expr(e) = stmt
+            && matches!(e.value.as_ref(), Expr::StringLiteral(_))
+        {
+            return;
+        }
+        walk_stmt(self, stmt);
+    }
+
     fn visit_expr(&mut self, expr: &Expr) {
+        // Strings the code compares against come first.
+        if let Expr::Compare(c) = expr {
+            for operand in c.operands.iter() {
+                let items: Vec<&Expr> = match operand {
+                    Expr::Tuple(x) => x.elts.iter().collect(),
+                    Expr::List(x) => x.elts.iter().collect(),
+                    Expr::Set(x) => x.elts.iter().collect(),
+                    other => vec![other],
+                };
+                for item in items {
+                    if let Expr::StringLiteral(s) = item {
+                        let s = s.value.to_str();
+                        if let Some(i) = self.strs.iter().position(|x| x == s) {
+                            if i >= self.compared {
+                                let v = self.strs.remove(i);
+                                self.strs.insert(self.compared, v);
+                                self.compared += 1;
+                            }
+                        } else if s.len() <= 200 {
+                            self.strs.insert(self.compared, s.to_owned());
+                            self.compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if let Expr::StringLiteral(s) = expr {
+            let s = s.value.to_str();
+            if s.len() <= 200 && !self.strs.iter().any(|x| x == s) {
+                self.strs.push(s.to_owned());
+            }
+        }
         if let Expr::NumberLiteral(n) = expr {
             match &n.value {
                 Number::Int(i) => {
@@ -87,15 +133,26 @@ fn boundaries(env: &dyn SimEnv, functions: &[String]) -> BTreeSet<String> {
         for t in env.call_targets(id).into_iter().flatten() {
             let supported = matches!(
                 t.as_str(),
-                "<builtin>.min" | "<builtin>.max" | "<builtin>.abs"
+                "<builtin>.min"
+                    | "<builtin>.max"
+                    | "<builtin>.abs"
+                    | "<builtin>.len"
+                    | "<builtin>.str"
             );
+            let str_method = t.strip_prefix("<builtin>.str.").is_some_and(|m| {
+                matches!(
+                    m,
+                    "lower" | "upper" | "strip" | "lstrip" | "rstrip" | "startswith" | "endswith"
+                )
+            });
             let exception = t.strip_prefix("<builtin>.").is_some_and(|n| {
                 n.ends_with("Error") || n.ends_with("Exception") || n.ends_with("Warning")
             });
             let simulatable = env.function(t).is_some()
                 && !env.is_method(t)
                 && !is_placeholder(env.function(t).map(|f| f.0));
-            if !supported && !exception && !simulatable {
+            let enum_class = env.enums().classes.contains_key(t);
+            if !supported && !str_method && !enum_class && !exception && !simulatable {
                 out.insert(t.clone());
             }
         }
@@ -122,24 +179,72 @@ fn is_placeholder(def: Option<&StmtFunctionDef>) -> bool {
         })
 }
 
-fn annotation_name(expr: Option<&Expr>) -> Option<String> {
-    match expr? {
-        Expr::Name(n) => Some(n.id.to_string()),
-        Expr::Attribute(a) => Some(a.attr.id.to_string()),
-        Expr::StringLiteral(s) => Some(s.value.to_str().to_owned()),
-        _ => Some("?".to_owned()),
-    }
+/// A parameter or return annotation as a type tag: `int`, `str`, ...,
+/// `enum:<class symbol>` for an Enum class of the snapshot, and
+/// `optional:<tag>` for `Optional[T]` / `T | None`.
+fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Option<String> {
+    let expr = expr?;
+    let named = |parts: Vec<&str>| -> String {
+        match env.enums().resolve(module, &parts) {
+            Some(full) if env.enums().classes.contains_key(&full) => format!("enum:{full}"),
+            _ => parts.last().map_or("?", |p| p).to_owned(),
+        }
+    };
+    Some(match expr {
+        Expr::Name(_) | Expr::Attribute(_) => match dotted(expr) {
+            Some(parts) => named(parts),
+            None => "?".into(),
+        },
+        Expr::StringLiteral(s) => named(s.value.to_str().split('.').collect()),
+        Expr::NoneLiteral(_) => "None".into(),
+        Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Optional")) => {
+            format!("optional:{}", annotation_type(env, module, Some(&s.slice))?)
+        }
+        Expr::BinOp(b) if b.op == Operator::BitOr => match (b.left.as_ref(), b.right.as_ref()) {
+            (Expr::NoneLiteral(_), other) | (other, Expr::NoneLiteral(_)) => {
+                format!("optional:{}", annotation_type(env, module, Some(other))?)
+            }
+            _ => "?".into(),
+        },
+        _ => "?".into(),
+    })
 }
 
 fn push(list: &mut Vec<Value>, v: Value) {
-    if !list.iter().any(|x| x.same(v)) {
+    if !list.iter().any(|x| x.same(&v)) {
         list.push(v);
     }
 }
 
-/// Candidate values for a type name; `None` when the type is outside the subset.
-fn candidates(ty: Option<&str>, lits: &Literals, cap: usize) -> Option<Vec<Value>> {
+/// Candidate values for a type tag; `None` when the type is outside the subset.
+fn candidates(
+    ty: Option<&str>,
+    lits: &Literals,
+    cap: usize,
+    envs: &[&dyn SimEnv],
+) -> Option<Vec<Value>> {
     let mut out = Vec::new();
+    let strs = |out: &mut Vec<Value>| {
+        for s in &lits.strs {
+            push(out, Value::str(s));
+        }
+        push(out, Value::str(""));
+    };
+    if let Some(inner) = ty.and_then(|t| t.strip_prefix("optional:")) {
+        let mut values = candidates(Some(inner), lits, cap.saturating_sub(1).max(1), envs)?;
+        values.insert(values.len().min(1), Value::None);
+        values.truncate(cap);
+        return Some(values);
+    }
+    if let Some(class) = ty.and_then(|t| t.strip_prefix("enum:")) {
+        for env in envs {
+            for m in env.enums().members(class) {
+                push(&mut out, m);
+            }
+        }
+        out.truncate(cap);
+        return (!out.is_empty()).then_some(out);
+    }
     let ints = |out: &mut Vec<Value>| {
         for &l in &lits.ints {
             for v in [l, l.saturating_sub(1), l.saturating_add(1)] {
@@ -176,6 +281,8 @@ fn candidates(ty: Option<&str>, lits: &Literals, cap: usize) -> Option<Vec<Value
         Some("bool") => {
             out = vec![Value::Bool(false), Value::Bool(true)];
         }
+        Some("str") => strs(&mut out),
+        Some("None") => out = vec![Value::None],
         None => {
             // Unannotated: mix both numeric kinds.
             let (mut i, mut f) = (Vec::new(), Vec::new());
@@ -183,11 +290,19 @@ fn candidates(ty: Option<&str>, lits: &Literals, cap: usize) -> Option<Vec<Value
             floats(&mut f);
             for k in 0..i.len().max(f.len()) {
                 if let Some(v) = i.get(k) {
-                    push(&mut out, *v);
+                    push(&mut out, v.clone());
                 }
                 if let Some(v) = f.get(k) {
-                    push(&mut out, *v);
+                    push(&mut out, v.clone());
                 }
+            }
+            // Untyped code often compares parameters with strings.
+            if !lits.strs.is_empty() {
+                let mut s = Vec::new();
+                strs(&mut s);
+                let keep = cap.saturating_sub(s.len().min(cap / 2));
+                out.truncate(keep);
+                out.extend(s);
             }
         }
         Some(_) => return None,
@@ -196,21 +311,12 @@ fn candidates(ty: Option<&str>, lits: &Literals, cap: usize) -> Option<Vec<Value
     Some(out)
 }
 
-fn typed(v: Value) -> TypedValue {
-    TypedValue {
-        ty: v.type_name(),
-        repr: v.to_string(),
-    }
+fn typed(v: &Value) -> TypedValue {
+    TypedValue::of(v)
 }
 
-fn json(v: Value) -> serde_json::Value {
-    match v {
-        Value::None => serde_json::Value::Null,
-        Value::Bool(b) => serde_json::Value::Bool(b),
-        Value::Int(i) => serde_json::json!(i),
-        Value::Float(f) => serde_json::Number::from_f64(f)
-            .map_or(serde_json::Value::Null, serde_json::Value::Number),
-    }
+fn json(v: &Value) -> serde_json::Value {
+    super::to_json(v)
 }
 
 /// Deterministic choice of index vectors: all of them when few enough,
@@ -302,6 +408,7 @@ pub fn explore(
     // Parameters: union of both versions, annotation from the newer one.
     let mut params: Vec<(String, Option<String>, Option<Value>)> = Vec::new();
     for env in [after, before] {
+        let module = env.module_of(entry).unwrap_or_default().to_owned();
         if let Some((def, _, _)) = env.function(entry) {
             let p = &def.parameters;
             if p.vararg.is_some() || p.kwarg.is_some() {
@@ -318,7 +425,7 @@ pub fn explore(
                     let default = pd.default.as_deref().and_then(literal_default);
                     params.push((
                         name,
-                        annotation_name(pd.parameter.annotation.as_deref()),
+                        annotation_type(env, &module, pd.parameter.annotation.as_deref()),
                         default,
                     ));
                 }
@@ -331,6 +438,8 @@ pub fn explore(
     let mut lits = Literals {
         ints: BTreeSet::new(),
         floats: Vec::new(),
+        strs: Vec::new(),
+        compared: 0,
     };
     let mut functions: BTreeSet<String> = BTreeSet::new();
     for env in [before, after] {
@@ -343,15 +452,17 @@ pub fn explore(
     }
     let mut dims: Vec<(String, &'static str, Vec<Value>)> = Vec::new();
     for (name, ty, default) in &params {
-        let Some(mut values) = candidates(ty.as_deref(), &lits, MAX_VALUES_PER_INPUT) else {
+        let Some(mut values) =
+            candidates(ty.as_deref(), &lits, MAX_VALUES_PER_INPUT, &[after, before])
+        else {
             return Ok(skipped(format!(
                 "parameter '{name}' has type {} outside the simulation subset",
-                ty.as_deref().unwrap_or("?")
+                ty.as_deref().map_or("?", |t| t.trim_start_matches("enum:"))
             )));
         };
         if let Some(d) = default {
-            values.retain(|v| !v.same(*d));
-            values.insert(0, *d);
+            values.retain(|v| !v.same(d));
+            values.insert(0, d.clone());
             values.truncate(MAX_VALUES_PER_INPUT);
         }
         dims.push((name.clone(), "input", values));
@@ -361,14 +472,20 @@ pub fn explore(
     stubs.extend(boundaries(after, &fns));
     for s in stubs {
         let values = match fixed_stubs.get(&s) {
-            Some(v) => vec![*v],
+            Some(v) => vec![v.clone()],
             None => {
-                let ret = [after, before]
-                    .iter()
-                    .find_map(|e| e.function(&s))
-                    .map(|(d, _, _)| annotation_name(d.returns.as_deref()));
-                candidates(ret.flatten().as_deref(), &lits, MAX_VALUES_PER_STUB)
-                    .unwrap_or_else(|| vec![Value::Float(0.0), Value::Float(1.0)])
+                let ret = [after, before].iter().find_map(|e| {
+                    let (d, _, _) = e.function(&s)?;
+                    let module = e.module_of(&s).unwrap_or_default();
+                    Some(annotation_type(*e, module, d.returns.as_deref()))
+                });
+                candidates(
+                    ret.flatten().as_deref(),
+                    &lits,
+                    MAX_VALUES_PER_STUB,
+                    &[after, before],
+                )
+                .unwrap_or_else(|| vec![Value::Float(0.0), Value::Float(1.0)])
             }
         };
         dims.push((s, "stub", values));
@@ -388,13 +505,13 @@ pub fn explore(
         let mut spec_inputs = BTreeMap::new();
         let mut spec_stubs = BTreeMap::new();
         for ((name, kind, values), &i) in dims.iter().zip(&idx) {
-            let v = values[i];
+            let v = values[i].clone();
             if *kind == "input" {
-                inputs.insert(name.clone(), typed(v));
-                spec_inputs.insert(name.clone(), json(v));
+                inputs.insert(name.clone(), typed(&v));
+                spec_inputs.insert(name.clone(), json(&v));
             } else {
-                stub_values.insert(name.clone(), typed(v));
-                spec_stubs.insert(name.clone(), json(v));
+                stub_values.insert(name.clone(), typed(&v));
+                spec_stubs.insert(name.clone(), json(&v));
             }
         }
         let spec = ScenarioSpec {
@@ -447,7 +564,7 @@ pub fn explore(
             .map(|(name, kind, values)| ExploreDimension {
                 name,
                 kind,
-                values: values.into_iter().map(typed).collect(),
+                values: values.iter().map(typed).collect(),
             })
             .collect(),
         combinations: total,
@@ -481,14 +598,23 @@ mod tests {
         let lits = Literals {
             ints: BTreeSet::from([10]),
             floats: vec![500.0],
+            strs: vec!["admin".into()],
+            compared: 1,
         };
-        let ints = candidates(Some("int"), &lits, 10).unwrap();
+        let ints = candidates(Some("int"), &lits, 10, &[]).unwrap();
         for v in [9, 10, 11, 500, 501] {
             assert!(
-                ints.iter().any(|x| x.same(Value::Int(v))),
+                ints.iter().any(|x| x.same(&Value::Int(v))),
                 "{v} missing from {ints:?}"
             );
         }
-        assert!(candidates(Some("str"), &lits, 10).is_none());
+        let strs = candidates(Some("str"), &lits, 10, &[]).unwrap();
+        assert_eq!(strs, vec![Value::str("admin"), Value::str("")]);
+        let opt = candidates(Some("optional:bool"), &lits, 10, &[]).unwrap();
+        assert_eq!(
+            opt,
+            vec![Value::Bool(false), Value::None, Value::Bool(true)]
+        );
+        assert!(candidates(Some("list"), &lits, 10, &[]).is_none());
     }
 }

@@ -5,7 +5,9 @@
 //! chained comparisons, `not`, `and`/`or`, conditional expressions,
 //! `if/elif/else`, `return`, `raise` of a named exception, calls to
 //! functions in the snapshot (positional, keyword, literal defaults),
-//! `min`/`max`/`abs`, and stubs for any callee symbol.
+//! `min`/`max`/`abs`/`len`/`str`, str values and ASCII str methods, Enum
+//! members (resolved through imports, see `enums`), `is` and `in`, and stubs
+//! for any callee symbol.
 //!
 //! Unknown values do not stop evaluation: independent values stay valid,
 //! and a value that depends on an unknown is unknown. A control decision
@@ -22,8 +24,9 @@ use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Number, Operator, Stmt, Una
 use ruff_text_size::{Ranged, TextRange};
 
 use super::ParsedModule;
+use super::enums::{EnumIndex, dotted};
 use super::paths::find_path;
-use super::value::{self, BinOp, CmpOp, Flow, Value};
+use super::value::{self, BinOp, CmpOp, Flow, Value, as_str};
 use crate::analysis::value::FlowGraph;
 use crate::model::NodeKind;
 
@@ -39,6 +42,9 @@ pub trait SimEnv {
     fn is_method(&self, symbol: &str) -> bool;
     fn call_targets(&self, callsite: &str) -> Option<&Vec<String>>;
     fn flow(&self) -> &FlowGraph;
+    fn enums(&self) -> &EnumIndex;
+    /// Module that defines a function symbol.
+    fn module_of(&self, symbol: &str) -> Option<&str>;
 }
 
 /// `None` is an unknown value.
@@ -112,6 +118,7 @@ struct Frame<'a> {
     symbol: String,
     root: AnyNodeRef<'a>,
     module: &'a ParsedModule,
+    module_name: String,
     env: HashMap<String, Val>,
     blocked: Option<String>,
 }
@@ -139,6 +146,7 @@ fn literal(expr: &Expr) -> Option<Value> {
         },
         Expr::BooleanLiteral(b) => Some(Value::Bool(b.value)),
         Expr::NoneLiteral(_) => Some(Value::None),
+        Expr::StringLiteral(s) => Some(Value::str(s.value.to_str())),
         Expr::UnaryOp(u) if u.op == UnaryOp::USub => match literal(&u.operand)? {
             Value::Int(i) => i.checked_neg().map(Value::Int),
             Value::Float(f) => Some(Value::Float(-f)),
@@ -252,7 +260,7 @@ impl<'s> Interp<'s> {
         *n += 1;
         let occurrence = *n;
         let (status, value, reason) = match v {
-            Ok(Some(x)) => (CellStatus::Value, Some(*x), None),
+            Ok(Some(x)) => (CellStatus::Value, Some(x.clone()), None),
             Ok(None) => (CellStatus::Unknown, None, self.reason.clone()),
             Err(Abort::Raise { exc, msg }) => {
                 (CellStatus::Error, None, Some(format!("{exc}: {msg}")))
@@ -286,6 +294,7 @@ impl<'s> Interp<'s> {
             symbol: symbol.to_owned(),
             root,
             module,
+            module_name: self.snap.module_of(symbol).unwrap_or_default().to_owned(),
             env: HashMap::new(),
             blocked: None,
         };
@@ -370,7 +379,14 @@ impl<'s> Interp<'s> {
             } else if v.is_none() {
                 self.reason = Some(format!("no value for parameter '{name}'"));
             }
-            self.record(&frame, id, NodeKind::Parameter, name.clone(), &Ok(v), prov);
+            self.record(
+                &frame,
+                id,
+                NodeKind::Parameter,
+                name.clone(),
+                &Ok(v.clone()),
+                prov,
+            );
             frame.env.insert(name, v);
         }
         let ctl = self.block(&mut frame, &def.body, depth);
@@ -442,7 +458,7 @@ impl<'s> Interp<'s> {
                     };
                     let id = self.id(f, "expr", stmt.range(), b'a');
                     let old = match f.env.get(target.id.as_str()) {
-                        Some(v) => *v,
+                        Some(v) => v.clone(),
                         None => {
                             return Ok(Ctl::Blocked(format!(
                                 "name '{}' is not a local",
@@ -491,8 +507,10 @@ impl<'s> Interp<'s> {
                             Some(t) => {
                                 let id = self.id(f, "cond", t.range(), b'e');
                                 let v = self.eval(f, t, depth);
-                                let truth =
-                                    v.as_ref().ok().map(|x| x.map(|x| Value::Bool(x.truthy())));
+                                let truth = v
+                                    .as_ref()
+                                    .ok()
+                                    .map(|x| x.as_ref().map(|x| Value::Bool(x.truthy())));
                                 let rec = match &v {
                                     Ok(_) => Ok(truth.flatten()),
                                     Err(Abort::Raise { exc, msg }) => Err(Abort::Raise {
@@ -575,7 +593,7 @@ impl<'s> Interp<'s> {
                 )));
             }
         };
-        self.flow(value::binop(op, l, r))
+        self.flow(value::binop(op, &l, &r))
     }
 
     fn flow(&mut self, flow: Flow) -> R<Val> {
@@ -598,7 +616,7 @@ impl<'s> Interp<'s> {
                         self.reason
                             .get_or_insert_with(|| format!("'{}' is unknown", n.id));
                     }
-                    Ok(*v)
+                    Ok(v.clone())
                 }
                 None => Ok(self.unknown(format!(
                     "name '{}' is not a local of {} (globals and imports are not modeled)",
@@ -615,8 +633,16 @@ impl<'s> Interp<'s> {
                 let Some(v) = v else { return Ok(None) };
                 match u.op {
                     UnaryOp::Not => Ok(Some(Value::Bool(!v.truthy()))),
-                    UnaryOp::USub => self.flow(value::negate(v)),
-                    UnaryOp::UAdd => self.flow(value::binop(BinOp::Add, Value::Int(0), v)),
+                    UnaryOp::USub => self.flow(value::negate(&v)),
+                    UnaryOp::UAdd => match v {
+                        Value::Int(_) | Value::Bool(_) | Value::Float(_) => {
+                            self.flow(value::binop(BinOp::Add, &Value::Int(0), &v))
+                        }
+                        other => self.flow(value::raise(
+                            "TypeError",
+                            &format!("bad operand type for unary +: '{}'", other.type_name()),
+                        )),
+                    },
                     UnaryOp::Invert => {
                         Ok(self.unknown("operator ~ is outside the simulation subset"))
                     }
@@ -627,7 +653,7 @@ impl<'s> Interp<'s> {
                 let mut last = Some(Value::None);
                 for (i, e) in b.values.iter().enumerate() {
                     last = self.eval(f, e, depth)?;
-                    let Some(v) = last else {
+                    let Some(v) = last.clone() else {
                         if i + 1 < b.values.len() {
                             f.blocked =
                                 Some("unknown operand: short-circuit cannot be decided".into());
@@ -648,29 +674,67 @@ impl<'s> Interp<'s> {
                 let mut left = self.eval(f, &c.operands[0], depth)?;
                 let mut result = Some(Value::Bool(true));
                 for (i, (op, right_expr)) in c.ops.iter().zip(c.operands[1..].iter()).enumerate() {
-                    let right = self.eval(f, right_expr, depth)?;
-                    let op = match op {
-                        ast::CmpOp::Lt => CmpOp::Lt,
-                        ast::CmpOp::LtE => CmpOp::LtE,
-                        ast::CmpOp::Gt => CmpOp::Gt,
-                        ast::CmpOp::GtE => CmpOp::GtE,
-                        ast::CmpOp::Eq => CmpOp::Eq,
-                        ast::CmpOp::NotEq => CmpOp::NotEq,
-                        other => {
-                            return Ok(self.unknown(format!(
-                                "comparison {other:?} is outside the simulation subset"
-                            )));
-                        }
-                    };
-                    result = match (left, right) {
-                        (Some(l), Some(r)) => self.flow(value::compare(op, l, r))?,
+                    let last = i + 2 >= c.operands.len();
+                    let membership = matches!(op, ast::CmpOp::In | ast::CmpOp::NotIn);
+                    let elements = match right_expr {
+                        Expr::Tuple(x) if membership => Some(&x.elts),
+                        Expr::List(x) if membership => Some(&x.elts),
+                        Expr::Set(x) if membership => Some(&x.elts),
                         _ => None,
                     };
-                    match result {
+                    let (right, outcome) = if let Some(elts) = elements {
+                        let mut items = Vec::new();
+                        for e in elts.iter() {
+                            if matches!(e, Expr::Starred(_)) {
+                                return Ok(
+                                    self.unknown("starred items are outside the simulation subset")
+                                );
+                            }
+                            items.push(self.eval(f, e, depth)?);
+                        }
+                        if !last {
+                            return Ok(self.unknown("a container in a comparison chain is outside the simulation subset"));
+                        }
+                        let found = match &left {
+                            Some(l) => member_of(l, &items),
+                            None => Flow::Unknown(String::new()),
+                        };
+                        (None, found)
+                    } else {
+                        let right = self.eval(f, right_expr, depth)?;
+                        let outcome = match (&left, &right) {
+                            (Some(l), Some(r)) => match op {
+                                ast::CmpOp::Lt => value::compare(CmpOp::Lt, l, r),
+                                ast::CmpOp::LtE => value::compare(CmpOp::LtE, l, r),
+                                ast::CmpOp::Gt => value::compare(CmpOp::Gt, l, r),
+                                ast::CmpOp::GtE => value::compare(CmpOp::GtE, l, r),
+                                ast::CmpOp::Eq => value::compare(CmpOp::Eq, l, r),
+                                ast::CmpOp::NotEq => value::compare(CmpOp::NotEq, l, r),
+                                ast::CmpOp::Is | ast::CmpOp::IsNot => value::identical(l, r),
+                                ast::CmpOp::In | ast::CmpOp::NotIn => match as_str(r) {
+                                    Some(h) => value::contains_str(l, h),
+                                    None => value::unknown(format!(
+                                        "'in' on a {} is outside the simulation subset",
+                                        r.type_name()
+                                    )),
+                                },
+                            },
+                            _ => Flow::Unknown(String::new()),
+                        };
+                        (right, outcome)
+                    };
+                    let negated = matches!(op, ast::CmpOp::IsNot | ast::CmpOp::NotIn);
+                    result = match outcome {
+                        Flow::Unknown(r) if r.is_empty() => None,
+                        other => self
+                            .flow(other)?
+                            .map(|v| if negated { Value::Bool(!v.truthy()) } else { v }),
+                    };
+                    match &result {
                         Some(r) if !r.truthy() => break,
                         Some(_) => {}
                         None => {
-                            if i + 2 < c.operands.len() {
+                            if !last {
                                 f.blocked =
                                     Some("unknown comparison in a chain cannot be decided".into());
                             }
@@ -680,6 +744,40 @@ impl<'s> Interp<'s> {
                     left = right;
                 }
                 Ok(result)
+            }
+            Expr::Attribute(a) => {
+                if let Some(parts) = dotted(expr)
+                    && !f.env.contains_key(parts[0])
+                    && let Some(full) = self.snap.enums().resolve(&f.module_name, &parts)
+                {
+                    if let Some(v) = self.snap.enums().member_by_symbol(&full) {
+                        return Ok(Some(v));
+                    }
+                    if let Some((class, name)) = full.rsplit_once('.')
+                        && self.snap.enums().classes.contains_key(class)
+                    {
+                        let short = class.rsplit('.').next().unwrap_or(class);
+                        return Err(Abort::Raise {
+                            exc: "AttributeError".into(),
+                            msg: format!("type object '{short}' has no attribute '{name}'"),
+                        });
+                    }
+                }
+                let obj = self.eval(f, &a.value, depth)?;
+                let Some(obj) = obj else { return Ok(None) };
+                match (&obj, a.attr.id.as_str()) {
+                    (Value::Enum(m), "name") => Ok(Some(Value::str(&m.name))),
+                    (Value::Enum(m), "value") => match &m.value {
+                        Some(v) => Ok(Some(v.clone())),
+                        None => {
+                            Ok(self.unknown(format!("value of {} is not a literal", m.symbol())))
+                        }
+                    },
+                    (_, attr) => Ok(self.unknown(format!(
+                        "attribute .{attr} of a {} is outside the simulation subset",
+                        obj.type_name()
+                    ))),
+                }
             }
             Expr::If(i) => {
                 let t = self.eval(f, &i.test, depth)?;
@@ -693,8 +791,9 @@ impl<'s> Interp<'s> {
                 }
             }
             Expr::Call(call) => self.call(f, expr, call, depth),
-            Expr::StringLiteral(_) | Expr::FString(_) | Expr::BytesLiteral(_) => {
-                Ok(self.unknown("str and bytes values are outside the simulation subset"))
+            Expr::FString(_) => Ok(self.unknown("f-strings are outside the simulation subset")),
+            Expr::BytesLiteral(_) => {
+                Ok(self.unknown("bytes values are outside the simulation subset"))
             }
             other => {
                 let kind = format!("{other:?}");
@@ -735,8 +834,16 @@ impl<'s> Interp<'s> {
         depth: usize,
     ) -> R<Val> {
         // Python evaluates the callee expression, then arguments left to right.
-        if let Expr::Attribute(a) = call.func.as_ref() {
-            self.eval(f, &a.value, depth)?;
+        // `Color(value)`: look up an Enum member by value.
+        let enum_class = dotted(&call.func)
+            .filter(|p| !f.env.contains_key(p[0]))
+            .and_then(|p| self.snap.enums().resolve(&f.module_name, &p))
+            .filter(|full| self.snap.enums().classes.contains_key(full));
+        let mut receiver = None;
+        if enum_class.is_none()
+            && let Expr::Attribute(a) = call.func.as_ref()
+        {
+            receiver = Some((self.eval(f, &a.value, depth)?, a.attr.id.to_string()));
         }
         let mut args = Vec::new();
         for a in call.arguments.args.iter() {
@@ -752,6 +859,39 @@ impl<'s> Interp<'s> {
             };
             kwargs.push((name.id.to_string(), self.eval(f, &k.value, depth)?));
         }
+        if let Some(class) = enum_class {
+            if !kwargs.is_empty() || args.len() != 1 {
+                return Ok(
+                    self.unknown("Enum class calls other than Class(value) are outside the subset")
+                );
+            }
+            let Some(v) = args[0].clone() else {
+                return Ok(None);
+            };
+            return match self.snap.enums().by_value(&class, &v) {
+                Ok(m) => Ok(Some(m)),
+                Err(Some(msg)) => Err(Abort::Raise {
+                    exc: "ValueError".into(),
+                    msg,
+                }),
+                Err(None) => {
+                    Ok(self.unknown(format!("member values of {class} are not all literals")))
+                }
+            };
+        }
+        if let Some((obj, method)) = &receiver
+            && obj.as_ref().is_some_and(|o| as_str(o).is_some())
+        {
+            if !kwargs.is_empty() {
+                return Ok(self.unknown("keyword arguments to str methods are outside the subset"));
+            }
+            let (Some(obj), true) = (obj, args.iter().all(Option::is_some)) else {
+                return Ok(None);
+            };
+            let known: Vec<Value> = args.iter().flatten().cloned().collect();
+            let s = as_str(obj).unwrap_or_default().to_owned();
+            return self.flow(value::str_method(&s, method, &known));
+        }
         let targets = self.snap.call_targets(id).cloned().unwrap_or_default();
         let callee = match targets.as_slice() {
             [] => {
@@ -765,13 +905,13 @@ impl<'s> Interp<'s> {
         };
         if let Some(v) = self.stubs.get(&callee) {
             let mut all_args = args.clone();
-            all_args.extend(kwargs.iter().map(|(_, v)| *v));
+            all_args.extend(kwargs.iter().map(|(_, v)| v.clone()));
             self.stub_calls.push(StubCall {
                 callsite: id.to_owned(),
                 callee: callee.clone(),
                 args: all_args,
             });
-            return Ok(Some(*v));
+            return Ok(Some(v.clone()));
         }
         if let Some(builtin) = callee.strip_prefix("<builtin>.") {
             if !kwargs.is_empty() {
@@ -782,12 +922,20 @@ impl<'s> Interp<'s> {
             if args.iter().any(Option::is_none) {
                 return Ok(None);
             }
-            let known: Vec<Value> = args.iter().flatten().copied().collect();
+            let known: Vec<Value> = args.iter().flatten().cloned().collect();
             return match (builtin, known.as_slice()) {
                 ("min", _) => self.flow(value::min_max(true, &known)),
                 ("max", _) => self.flow(value::min_max(false, &known)),
                 ("abs", [Value::Float(x)]) => Ok(Some(Value::Float(x.abs()))),
                 ("abs", [Value::Int(i)]) => Ok(i.checked_abs().map(Value::Int).or_else(|| self.unknown("integer overflow beyond i64"))),
+                ("len", [v]) => match as_str(v) {
+                    Some(s) => Ok(Some(Value::Int(s.chars().count() as i64))),
+                    None => Ok(self.unknown(format!("len() of a {} is outside the simulation subset", v.type_name()))),
+                },
+                ("str", [v]) => match value::to_str(v) {
+                    Some(s) => Ok(Some(Value::str(&s))),
+                    None => Ok(self.unknown(format!("str() of {v} is outside the simulation subset"))),
+                },
                 _ => Ok(self.unknown(format!("builtin {builtin}() is outside the simulation subset; stub <builtin>.{builtin} to supply a value"))),
             };
         }
@@ -807,4 +955,22 @@ enum Binding {
         args: Vec<Val>,
         kwargs: Vec<(String, Val)>,
     },
+}
+
+/// `x in (a, b, ...)`: Python checks `is` then `==` element by element.
+fn member_of(x: &Value, items: &[Val]) -> Flow {
+    for item in items {
+        let Some(item) = item else {
+            return value::unknown("an element of the container is unknown");
+        };
+        if let Flow::Value(Value::Bool(true)) = value::identical(x, item) {
+            return Flow::Value(Value::Bool(true));
+        }
+        match value::equals(x, item) {
+            Ok(true) => return Flow::Value(Value::Bool(true)),
+            Ok(false) => {}
+            Err(e) => return e,
+        }
+    }
+    Flow::Value(Value::Bool(false))
 }

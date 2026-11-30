@@ -1,0 +1,7 @@
+{
+  "scenario_version": "0.1",
+  "id": "checkout-10",
+  "entry": "shop.api.checkout",
+  "inputs": {"price": 100.0, "discount": 0.10},
+  "stubs": {"shop.external.get_fee": 2}
+}

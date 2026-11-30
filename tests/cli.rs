@@ -269,8 +269,17 @@ fn output_is_deterministic_and_matches_schema() {
     let repo = checkout_repo();
     let out = tempfile::tempdir().unwrap();
     let (a, b) = (out.path().join("a"), out.path().join("b"));
-    analyze(&repo, &a, &["--base", "HEAD~1", "--comparison", "direct"]);
-    analyze(&repo, &b, &["--base", "HEAD~1", "--comparison", "direct"]);
+    let scen = root().join("fixtures/checkout/scenarios/discount-30.json");
+    let flags = [
+        "--base",
+        "HEAD~1",
+        "--comparison",
+        "direct",
+        "--scenario",
+        scen.to_str().unwrap(),
+    ];
+    analyze(&repo, &a, &flags);
+    analyze(&repo, &b, &flags);
     let (ta, tb) = (
         std::fs::read(a.join("analysis.json")).unwrap(),
         std::fs::read(b.join("analysis.json")).unwrap(),
@@ -287,6 +296,23 @@ fn output_is_deterministic_and_matches_schema() {
         .map(|e| format!("{} at {}", e, e.instance_path()))
         .collect();
     assert!(errors.is_empty(), "schema errors: {errors:#?}");
+    assert_eq!(instance["scenario_runs"].as_array().unwrap().len(), 1);
+    // Scenario files in the repository match the scenario schema.
+    let sschema: Value = serde_json::from_str(
+        &std::fs::read_to_string(root().join("docs/schema/scenario.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let sv = jsonschema::validator_for(&sschema).expect("valid scenario schema");
+    for d in ["10", "25", "30", "40"] {
+        let s: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                root().join(format!("fixtures/checkout/scenarios/discount-{d}.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(sv.is_valid(&s), "discount-{d}.json");
+    }
 }
 
 #[test]
@@ -919,4 +945,540 @@ fn implicit_calls_carry_returned_values() {
         .expect("print call reached");
     assert_eq!(print["boundary"], true);
     assert_eq!(print["resolution"], "RESOLVED");
+}
+
+// ---------- v0.3: scenarios ----------
+
+fn write_scenario(dir: &Path, name: &str, json: &Value) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, serde_json::to_string_pretty(json).unwrap()).unwrap();
+    p
+}
+
+fn run_scenarios(repo: &Repo, out: &Path, scenarios: &[PathBuf]) -> (Output, Value) {
+    let mut args: Vec<String> = vec![
+        "--base".into(),
+        "HEAD~1".into(),
+        "--comparison".into(),
+        "direct".into(),
+    ];
+    for s in scenarios {
+        args.push("--scenario".into());
+        args.push(s.to_str().unwrap().into());
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let res = analyze(repo, out, &refs);
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let r = report(out);
+    (res, r)
+}
+
+/// (status, repr) of the last occurrence of a cell.
+fn cell(run: &Value, side: &str, id: &str) -> (String, Option<String>) {
+    let c = run[side]["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|c| c["id"] == id)
+        .unwrap_or_else(|| panic!("cell {id} in {side}"));
+    (
+        c["status"].as_str().unwrap().to_owned(),
+        c["value"]["repr"].as_str().map(str::to_owned),
+    )
+}
+
+fn val(s: &str) -> (String, Option<String>) {
+    ("VALUE".to_owned(), Some(s.to_owned()))
+}
+
+fn status(s: &str) -> (String, Option<String>) {
+    (s.to_owned(), None)
+}
+
+#[test]
+fn a05_checkout_scenarios_match_the_oracle() {
+    let repo = checkout_repo();
+    let out = tempfile::tempdir().unwrap();
+    let scen: Vec<PathBuf> = ["30", "40", "10", "25"]
+        .iter()
+        .map(|d| root().join(format!("fixtures/checkout/scenarios/discount-{d}.json")))
+        .collect();
+    let (res, r) = run_scenarios(&repo, &out.path().join("r"), &scen);
+    // (discount amount, total, shipping, final) per version, from check_oracle.py.
+    let oracle = [
+        (
+            "checkout-30",
+            ["30.0", "70.0", "10", "82.0"],
+            ["20.0", "80.0", "0", "82.0"],
+        ),
+        (
+            "checkout-40",
+            ["40.0", "60.0", "10", "72.0"],
+            ["20.0", "80.0", "0", "82.0"],
+        ),
+        (
+            "checkout-10",
+            ["10.0", "90.0", "0", "92.0"],
+            ["10.0", "90.0", "0", "92.0"],
+        ),
+        (
+            "checkout-25",
+            ["25.0", "75.0", "10", "87.0"],
+            ["20.0", "80.0", "0", "82.0"],
+        ),
+    ];
+    let runs = r["scenario_runs"].as_array().unwrap();
+    for (id, before, after) in oracle {
+        let run = runs.iter().find(|s| s["scenario_id"] == id).unwrap();
+        for (side, p, want) in [("before", "b", before), ("after", "h", after)] {
+            assert_eq!(
+                cell(
+                    run,
+                    side,
+                    &format!("{p}:ret:shop.pricing.calculate_discount@body[0]")
+                ),
+                val(want[0]),
+                "{id} {side} discount"
+            );
+            assert_eq!(
+                cell(
+                    run,
+                    side,
+                    &format!("{p}:ret:shop.orders.calculate_total@body[1]")
+                ),
+                val(want[1]),
+                "{id} {side} total"
+            );
+            let shipping_true = cell(
+                run,
+                side,
+                &format!("{p}:expr:shop.orders.create_order@body[1].body[0].value"),
+            );
+            let shipping_false = cell(
+                run,
+                side,
+                &format!(
+                    "{p}:expr:shop.orders.create_order@body[1].elif_else_clauses[0].body[0].value"
+                ),
+            );
+            let shipping = if shipping_true.0 == "VALUE" {
+                (&shipping_true, &shipping_false)
+            } else {
+                (&shipping_false, &shipping_true)
+            };
+            assert_eq!(shipping.0, &val(want[2]), "{id} {side} shipping");
+            assert_eq!(
+                shipping.1,
+                &status("NOT_EXECUTED"),
+                "{id} {side} untaken branch"
+            );
+            assert_eq!(run[side]["status"], "VALUE");
+            assert_eq!(run[side]["result"]["repr"], want[3], "{id} {side} final");
+            assert_eq!(run[side]["result"]["type"], "float");
+        }
+    }
+    // 30%: equal final output, different branch.
+    let run30 = runs
+        .iter()
+        .find(|s| s["scenario_id"] == "checkout-30")
+        .unwrap();
+    assert_eq!(run30["result"]["comparison"], "SAME");
+    let cond = run30["comparisons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "CONDITION")
+        .unwrap();
+    assert_eq!(cond["comparison"], "DIFFERENT");
+    assert_eq!(cond["before"]["value"]["repr"], "False");
+    assert_eq!(cond["after"]["value"]["repr"], "True");
+    assert_eq!(
+        run30["comparisons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["status_changed"] == true)
+            .count(),
+        2
+    );
+    assert!(run30["assumptions"].as_array().unwrap().iter().any(|a| {
+        a.as_str()
+            .unwrap()
+            .contains("shop.external.get_fee returns 2")
+    }));
+    assert_eq!(
+        run30["before"]["stub_calls"][0]["callee"],
+        "shop.external.get_fee"
+    );
+    assert!(
+        String::from_utf8_lossy(&res.stdout)
+            .contains("Scenario checkout-30: before 82.0 -> after 82.0 (result Same)")
+    );
+}
+
+fn scenario_repo(before: &str, after: &str) -> Repo {
+    let repo = Repo::new();
+    repo.write("m.py", before);
+    repo.commit("before");
+    repo.write("m.py", after);
+    repo.commit("after");
+    repo
+}
+
+#[test]
+fn a06_new_parameters_use_defaults_or_stay_unknown() {
+    let repo = scenario_repo(
+        "def f(x):\n    return x * 2\n\n\ndef g(x):\n    return x + 1\n",
+        "def f(x, factor):\n    return x * factor\n\n\ndef g(x, step=5):\n    return x + step\n",
+    );
+    let out = tempfile::tempdir().unwrap();
+    let sf = write_scenario(
+        out.path(),
+        "f.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "f", "entry": "m.f", "inputs": {"x": 3}}),
+    );
+    let sg = write_scenario(
+        out.path(),
+        "g.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "g", "entry": "m.g", "inputs": {"x": 3}}),
+    );
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &[sf, sg]);
+    let f = &r["scenario_runs"][0];
+    assert_eq!(f["before"]["result"]["repr"], "6");
+    assert_eq!(
+        f["after"]["status"], "UNKNOWN",
+        "a new required parameter without input is never invented"
+    );
+    assert!(
+        f["after"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d
+                .as_str()
+                .unwrap()
+                .contains("no input for required parameter 'factor'"))
+    );
+    assert_eq!(
+        cell(f, "after", "h:param:m.f@args.factor"),
+        status("UNKNOWN")
+    );
+    assert_eq!(f["result"]["comparison"], "NOT_COMPARABLE");
+    let g = &r["scenario_runs"][1];
+    assert_eq!(g["after"]["result"]["repr"], "8");
+    assert_eq!(g["after"]["bindings"][1]["provenance"], "DEFAULT");
+    assert!(g["assumptions"].as_array().unwrap().iter().any(|a| {
+        a.as_str()
+            .unwrap()
+            .contains("parameter 'step' uses its literal default 5")
+    }));
+}
+
+#[test]
+fn a06_missing_stub_keeps_independent_values() {
+    let src = "import requests\n\n\ndef f(x):\n    a = x * 2\n    b = requests.get(x)\n    return a + b\n";
+    let repo = scenario_repo(src, &src.replace("x * 2", "x * 3"));
+    let out = tempfile::tempdir().unwrap();
+    let s = write_scenario(
+        out.path(),
+        "s.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "s", "entry": "m.f", "inputs": {"x": 2}}),
+    );
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), std::slice::from_ref(&s));
+    let run = &r["scenario_runs"][0];
+    assert_eq!(
+        cell(run, "after", "h:expr:m.f@body[0].value"),
+        val("6"),
+        "independent value stays valid"
+    );
+    assert_eq!(cell(run, "after", "h:expr:m.f@body[1].value").0, "UNKNOWN");
+    assert_eq!(run["after"]["status"], "UNKNOWN");
+    assert!(
+        run["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("has no stub"),
+        "{}",
+        run["after"]["reason"]
+    );
+    // With a stub, the result is computed and the stub is an assumption.
+    let s2 = write_scenario(
+        out.path(),
+        "s2.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "s2", "entry": "m.f", "inputs": {"x": 2}, "stubs": {"requests.get": 10}}),
+    );
+    let (_, r) = run_scenarios(&repo, &out.path().join("r2"), &[s2]);
+    let run = &r["scenario_runs"][0];
+    assert_eq!(run["before"]["result"]["repr"], "14");
+    assert_eq!(run["after"]["result"]["repr"], "16");
+    assert_eq!(cell(run, "after", "h:call:m.f@body[1].value"), val("10"));
+}
+
+#[test]
+fn a06_unknown_predicate_blocks_only_dependent_code() {
+    let src = "import os\n\n\ndef f(x):\n    base = x + 1\n    flag = os.getenv(x)\n    if flag:\n        y = 1\n    else:\n        y = 2\n    return base + y\n";
+    let repo = scenario_repo(src, &src.replace("x + 1", "x + 2"));
+    let out = tempfile::tempdir().unwrap();
+    let s = write_scenario(
+        out.path(),
+        "s.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "s", "entry": "m.f", "inputs": {"x": 1}}),
+    );
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &[s]);
+    let run = &r["scenario_runs"][0];
+    assert_eq!(cell(run, "after", "h:expr:m.f@body[0].value"), val("3"));
+    assert_eq!(
+        cell(run, "after", "h:cond:m.f@body[2].test"),
+        status("UNKNOWN")
+    );
+    // Neither branch is claimed as not executed: both are unknown.
+    assert_eq!(
+        cell(run, "after", "h:expr:m.f@body[2].body[0].value"),
+        status("UNKNOWN")
+    );
+    assert_eq!(
+        cell(
+            run,
+            "after",
+            "h:expr:m.f@body[2].elif_else_clauses[0].body[0].value"
+        ),
+        status("UNKNOWN")
+    );
+    assert_eq!(cell(run, "after", "h:ret:m.f@body[3]"), status("UNKNOWN"));
+    let base = run["comparisons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["after_id"] == "h:expr:m.f@body[0].value")
+        .unwrap();
+    assert_eq!(base["comparison"], "DIFFERENT");
+    let ret = run["comparisons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["after_id"] == "h:ret:m.f@body[3]")
+        .unwrap();
+    assert_eq!(ret["comparison"], "NOT_COMPARABLE");
+}
+
+#[test]
+fn a06_short_circuit_and_exceptions() {
+    let src = "def side(x):\n    return x\n\n\ndef f(a):\n    return a and side(a)\n\n\ndef g(a):\n    r = 10 / a\n    return r\n";
+    let repo = scenario_repo(src, &src.replace("10 / a", "20 / a"));
+    let out = tempfile::tempdir().unwrap();
+    let s1 = write_scenario(
+        out.path(),
+        "s1.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "sc", "entry": "m.f", "inputs": {"a": 0}, "stubs": {"m.side": 5}}),
+    );
+    let s2 = write_scenario(
+        out.path(),
+        "s2.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "zero", "entry": "m.g", "inputs": {"a": 0}}),
+    );
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &[s1, s2]);
+    let sc = &r["scenario_runs"][0];
+    assert_eq!(sc["after"]["result"]["repr"], "0");
+    assert_eq!(
+        cell(sc, "after", "h:call:m.f@body[0].value.values[1]"),
+        status("NOT_EXECUTED")
+    );
+    assert!(
+        sc["after"]["stub_calls"].as_array().unwrap().is_empty(),
+        "stub must not be called after a false operand"
+    );
+    let zero = &r["scenario_runs"][1];
+    assert_eq!(zero["after"]["status"], "ERROR");
+    assert!(
+        zero["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("ZeroDivisionError")
+    );
+    assert_eq!(
+        cell(zero, "after", "h:expr:m.g@body[0].value"),
+        status("ERROR")
+    );
+    assert_eq!(
+        cell(zero, "after", "h:ret:m.g@body[1]"),
+        status("NOT_EXECUTED")
+    );
+    assert_eq!(zero["result"]["comparison"], "SAME", "both versions raise");
+}
+
+#[test]
+fn a06_entry_missing_in_one_version_and_invalid_scenarios() {
+    let repo = scenario_repo("def old(x):\n    return x\n", "def new(x):\n    return x\n");
+    let out = tempfile::tempdir().unwrap();
+    let s = write_scenario(
+        out.path(),
+        "s.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "s", "entry": "m.old", "inputs": {"x": 1}}),
+    );
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &[s]);
+    assert_eq!(r["scenario_runs"][0]["before"]["result"]["repr"], "1");
+    assert_eq!(r["scenario_runs"][0]["after"]["status"], "ABSENT");
+    for (name, bad) in [
+        (
+            "fill.json",
+            serde_json::json!({"scenario_version": "0.1", "id": "s", "entry": "m.old", "inputs": {"x": "FILL_ME"}}),
+        ),
+        (
+            "field.json",
+            serde_json::json!({"scenario_version": "0.1", "id": "s", "entry": "m.old", "surprise": 1}),
+        ),
+        (
+            "version.json",
+            serde_json::json!({"scenario_version": "9", "id": "s", "entry": "m.old"}),
+        ),
+        (
+            "string.json",
+            serde_json::json!({"scenario_version": "0.1", "id": "s", "entry": "m.old", "inputs": {"x": "text"}}),
+        ),
+    ] {
+        let p = write_scenario(out.path(), name, &bad);
+        let res = analyze(
+            &repo,
+            &out.path().join(format!("o-{name}")),
+            &[
+                "--base",
+                "HEAD~1",
+                "--comparison",
+                "direct",
+                "--scenario",
+                p.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "{name}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+}
+
+#[test]
+fn scenario_template_lists_inputs_and_stubs() {
+    let repo = checkout_repo();
+    let out = Command::new(BIN)
+        .args(["scenario-template", "--repo"])
+        .arg(repo.path())
+        .args([
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--entry",
+            "shop.api.checkout",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let t: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        t["inputs"],
+        serde_json::json!({"discount": "FILL_ME", "price": "FILL_ME"})
+    );
+    assert_eq!(
+        t["stubs"],
+        serde_json::json!({"shop.external.get_fee": "FILL_ME"})
+    );
+}
+
+/// The production evaluator against CPython on trusted synthetic code.
+#[test]
+fn evaluator_matches_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = "def chained(x):\n    return 1 < x < 3\n\n\ndef div(a, b):\n    return a / b\n\n\ndef floor_mod(a, b):\n    return (a // b) * 10 + a % b\n\n\ndef bools(a):\n    return True + a\n\n\ndef floats(a):\n    return a + 0.2\n\n\ndef tie(a):\n    return min(a, 1.0)\n\n\ndef cond_expr(a):\n    return a if a > 0 else -a\n\n\ndef or_value(a, b):\n    return a or b\n\n\ndef elifs(x):\n    if x < 0:\n        k = -1\n    elif x == 0:\n        k = 0\n    else:\n        k = 1\n    return k * 2.5\n\n\ndef aug(x):\n    t = 0\n    t += x\n    t *= 3\n    return t\n\n\ndef helper(a, b=4):\n    return a - b\n\n\ndef calls(x):\n    return helper(x) + helper(b=1, a=x)\n";
+    let cases: &[(&str, Value)] = &[
+        ("chained", serde_json::json!([2])),
+        ("chained", serde_json::json!([5])),
+        ("div", serde_json::json!([7, 2])),
+        ("floor_mod", serde_json::json!([-7, 2])),
+        ("bools", serde_json::json!([1])),
+        ("floats", serde_json::json!([0.1])),
+        ("tie", serde_json::json!([1])),
+        ("cond_expr", serde_json::json!([-3])),
+        ("or_value", serde_json::json!([0, 2.5])),
+        ("elifs", serde_json::json!([0])),
+        ("elifs", serde_json::json!([-4])),
+        ("aug", serde_json::json!([4])),
+        ("calls", serde_json::json!([10])),
+        ("div", serde_json::json!([1, 0])),
+    ];
+    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
+    let out = tempfile::tempdir().unwrap();
+    let params = |entry: &str| -> Vec<&str> {
+        match entry {
+            "div" | "floor_mod" | "or_value" => vec!["a", "b"],
+            "chained" | "elifs" | "aug" | "calls" => vec!["x"],
+            _ => vec!["a"],
+        }
+    };
+    let mut files = Vec::new();
+    for (i, (entry, args)) in cases.iter().enumerate() {
+        let inputs: serde_json::Map<String, Value> = params(entry)
+            .iter()
+            .zip(args.as_array().unwrap())
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        files.push(write_scenario(out.path(), &format!("c{i}.json"), &serde_json::json!({"scenario_version": "0.1", "id": format!("c{i}"), "entry": format!("m.{entry}"), "inputs": inputs})));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    std::fs::write(out.path().join("m.py"), module).unwrap();
+    for (i, (entry, args)) in cases.iter().enumerate() {
+        let script = format!(
+            "import json, m\ntry:\n    r = m.{entry}(*json.loads({:?}))\n    print(json.dumps(['VALUE', type(r).__name__, repr(r)]))\nexcept Exception as e:\n    print(json.dumps(['ERROR', type(e).__name__, '']))\n",
+            args.to_string()
+        );
+        let py = Command::new("python3")
+            .arg("-I")
+            .arg("-c")
+            .arg(format!(
+                "import sys; sys.path.insert(0, {:?})\n{script}",
+                out.path().to_str().unwrap()
+            ))
+            .output()
+            .unwrap();
+        let want: Vec<String> = serde_json::from_slice(&py.stdout).unwrap();
+        let run = &r["scenario_runs"][i]["after"];
+        match want[0].as_str() {
+            "VALUE" => {
+                assert_eq!(run["status"], "VALUE", "{entry}{args}: {run}");
+                assert_eq!(
+                    run["result"]["type"],
+                    want[1].as_str(),
+                    "{entry}{args} type"
+                );
+                assert_eq!(
+                    run["result"]["repr"],
+                    want[2].as_str(),
+                    "{entry}{args} repr"
+                );
+            }
+            _ => {
+                assert_eq!(run["status"], "ERROR", "{entry}{args}");
+                assert!(
+                    run["reason"].as_str().unwrap().starts_with(&want[1]),
+                    "{entry}{args}: {}",
+                    run["reason"]
+                );
+            }
+        }
+    }
 }

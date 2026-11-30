@@ -1,6 +1,6 @@
 # RippleDiff
 
-**Status:** pre-release, milestone v0.2 (call impact and value flow). Research milestones R0 and R1 are complete. RippleDiff is the proposed name; package name pending maintainer approval. Licensed under [Apache-2.0](LICENSE).
+**Status:** pre-release, milestone v0.3 (call impact, value flow and scenario simulation). Research milestones R0 and R1 are complete. RippleDiff is the proposed name; package name pending maintainer approval. Licensed under [Apache-2.0](LICENSE).
 
 Interactive Behavioral Diff for Pull Requests: trace direct and indirect Python callers, data dependencies and conditions across two Git commits. Explore before/after values with interactive inputs without deploying the target service. Rust core, local-first, no LLM, portable HTML. Future languages through adapters.
 
@@ -10,7 +10,7 @@ RippleDiff is a vibe-coding project, and we say so openly. The design documents,
 
 This applies to how the tool is built, not to what it does. RippleDiff itself uses no LLM at runtime. Its results come from deterministic analysis and are checked against trusted fixtures and oracles, not taken on trust. Treat the code like any other young open-source project: read it, run the tests and report what is wrong.
 
-## What works today (v0.2)
+## What works today (v0.3)
 
 `ripplediff analyze` compares two commits of a local Git repository and writes `analysis.json`:
 
@@ -20,9 +20,10 @@ This applies to how the tool is built, not to what it does. RippleDiff itself us
 - lists the direct and transitive callers of each changed symbol, with distance, resolution and one shortest path;
 - follows the changed function's returned value through assignments, arguments (bound to the right parameter), returns, conditions and the code they guard, including implicit calls such as `__str__` in an f-string;
 - tells for each caller whether the returned value reaches its code: `PROVEN`, `NONE` (fully modeled, value not used; side effects are not excluded) or `UNKNOWN` (flow not fully modeled, with the reason in `RD401` diagnostics);
-- aligns nodes of the two snapshots (unchanged, modified, added, removed) and lists added and removed call relations.
+- aligns nodes of the two snapshots (unchanged, modified, added, removed) and lists added and removed call relations;
+- on request (`--scenario`), evaluates an entry function in both versions with your inputs and stubs, records every intermediate value and branch, and compares them: `SAME`, `DIFFERENT` or `NOT_COMPARABLE`, with `NOT_EXECUTED` branches and execution status changes shown explicitly.
 
-It never imports or runs the analyzed code. Simulation, the HTML report and the Markdown summary are later milestones (see the [roadmap](docs/ROADMAP.md)).
+It never imports or runs the analyzed code: simulation walks the syntax tree with a bounded evaluator for a small Python subset ([ADR 0002](docs/adr/0002-simulation-runtime.md)). The HTML report and the Markdown summary are later milestones (see the [roadmap](docs/ROADMAP.md)).
 
 ### Build and run
 
@@ -34,7 +35,7 @@ cargo build --release
 ./target/release/ripplediff analyze --repo . --base a1b2c3 --head d4e5f6 --comparison direct --out ./report
 ```
 
-Options: `--comparison merge-base|direct`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files), `--symbol <name>`, `--source-root <dir>` (for `src/` layouts), `--max-nodes <n>`.
+Options: `--comparison merge-base|direct`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files), `--symbol <name>`, `--source-root <dir>` (for `src/` layouts), `--max-nodes <n>`, `--scenario <file>` (repeatable).
 
 Exit codes: `0` report written (the analysis may be partial, see `completeness`), `2` invalid input (repository, refs, missing merge-base, output directory), `3` analysis failure, `4` report write failure. A zero exit code is not a statement that the change is safe.
 
@@ -47,7 +48,27 @@ fixtures/checkout/make_repo.sh /tmp/checkout-repo
 ./target/release/ripplediff analyze --repo /tmp/checkout-repo --base HEAD~1 --comparison direct --out /tmp/checkout-report
 ```
 
-### Known limitations of v0.2
+### Scenarios
+
+A scenario names an entry function, its inputs and stubs for calls that cannot be simulated ([`docs/schema/scenario.schema.json`](docs/schema/scenario.schema.json)):
+
+```json
+{
+  "scenario_version": "0.1",
+  "id": "checkout-30",
+  "entry": "shop.api.checkout",
+  "inputs": {"price": 100.0, "discount": 0.30},
+  "stubs": {"shop.external.get_fee": 2}
+}
+```
+
+`ripplediff scenario-template --repo . --base origin/main --entry shop.api.checkout` writes a skeleton with the entry's parameters and the boundary calls that need a stub (`FILL_ME` placeholders). Run scenarios with `analyze --scenario <file>`; results are in `scenario_runs` of `analysis.json`, one line per scenario on stdout.
+
+Rules: integers bind as `int`, numbers with a decimal point as `float`. Inputs are shared by both versions unless `inputs_before` / `inputs_after` override them. A parameter without input uses its literal default; otherwise it stays unknown, never invented. A call without a stub to code outside the subset makes dependent values `UNKNOWN`; independent values stay valid. Stubs and defaults are listed as assumptions. The checkout fixture has four ready scenarios in `fixtures/checkout/scenarios/`.
+
+Simulation subset: `int`, `float`, `bool`, `None`; arithmetic, comparisons (chained), `not`, `and`/`or`, conditional expressions; assignments (`=`, `+=`, annotated); `if/elif/else`, `return`, `raise`; calls to functions in the snapshot with positional, keyword and literal-default arguments; `min`, `max`, `abs`. Loops, strings, containers, objects and methods are outside it and give `UNKNOWN` with a reason (stub a method to supply its value). Semantics are tested against CPython.
+
+### Known limitations of v0.3
 
 - Python only. Dynamic dispatch, `getattr`, dynamic imports and calls into code outside the snapshot appear as unresolved or external, never as guessed targets.
 - Value flow starts from all returns of a changed function, not only the changed expressions.
@@ -58,7 +79,7 @@ fixtures/checkout/make_repo.sh /tmp/checkout-repo
 ## Repository map
 
 - [SDD](docs/SDD.md): V1 design baseline; [roadmap](docs/ROADMAP.md); [test plan](docs/TEST_PLAN.md); [open-source policy](docs/OPEN_SOURCE.md).
-- [ADRs](docs/adr/): engine selection (0001), simulation runtime (0002, proposed), stable node ids (0003).
+- [ADRs](docs/adr/): engine selection (0001), simulation runtime (0002), stable node ids (0003).
 - Research: [reuse audit](research/REUSE.md), [R0 report](research/r0/REPORT.md) (static analysis engines), [R1 report](research/r1/REPORT.md) (simulation runtime).
 - `fixtures/checkout`: synthetic fixture with a trusted oracle (`python fixtures/checkout/check_oracle.py`).
 - `prototype/report.html`: hand-authored UI concept, not generated output.

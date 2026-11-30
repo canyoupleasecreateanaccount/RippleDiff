@@ -1,0 +1,750 @@
+//! Scenarios: paired evaluation of one entry point in both snapshots
+//! (SDD §9.2, §9.3).
+//!
+//! - Inputs bind by parameter name, shared by default, with optional
+//!   per-version overrides. A parameter without input uses its literal
+//!   default; otherwise it is unknown. Defaults are never invented.
+//! - Stubs replace any callee symbol with an explicit value; every stubbed
+//!   call is recorded with its arguments, and differing stub calls between
+//!   versions are listed as assumptions.
+//! - Cells are keyed by flow node ids (ADR 0003). Nodes of an entered
+//!   function that produced no value are NOT_EXECUTED, or UNKNOWN when the
+//!   function stopped at an unknown decision.
+//! - Before/after cells are paired by node alignment and compared:
+//!   SAME / DIFFERENT / NOT_COMPARABLE, with status changes first-class.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+use crate::diff;
+use crate::git::InputError;
+use crate::languages::python::PythonSnapshot;
+use crate::languages::python::eval::{self, Abort, Interp, Limits, Val};
+use crate::languages::python::value::Value;
+use crate::model::{
+    Cell, CellComparison, CellState, CellStatus, Comparison3, NodeKind, ParamBinding, Provenance,
+    ResultComparison, RunStatus, ScenarioRun, SideRun, StubCallRecord, TypedValue,
+};
+
+/// (function, kind, label, before id, after id) of an aligned node pair.
+type NodePair = (String, NodeKind, String, Option<String>, Option<String>);
+
+pub const SCENARIO_VERSION: &str = "0.1";
+const DEFAULT_MAX_STEPS: u64 = 100_000;
+const HARD_MAX_STEPS: u64 = 1_000_000;
+const DEFAULT_MAX_DEPTH: usize = 64;
+const HARD_MAX_DEPTH: usize = 200;
+const FILL_ME: &str = "FILL_ME";
+
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioLimits {
+    pub max_steps: Option<u64>,
+    pub max_depth: Option<usize>,
+}
+
+/// A scenario file (`docs/schema/scenario.schema.json`).
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioSpec {
+    pub scenario_version: String,
+    pub id: String,
+    /// Canonical symbol of the entry function, in both versions.
+    pub entry: String,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub inputs_before: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub inputs_after: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub stubs: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub stubs_before: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub stubs_after: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub limits: ScenarioLimits,
+}
+
+fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
+    match v {
+        serde_json::Value::Null => Ok(Value::None),
+        serde_json::Value::Bool(b) => Ok(Value::Bool(*b)),
+        serde_json::Value::Number(n) if n.is_i64() => Ok(Value::Int(n.as_i64().unwrap_or_default())),
+        serde_json::Value::Number(n) if n.is_u64() => {
+            Err(InputError(format!("{what}: integer beyond the supported range (64-bit signed)")).into())
+        }
+        serde_json::Value::Number(n) => Ok(Value::Float(n.as_f64().unwrap_or(f64::NAN))),
+        serde_json::Value::String(s) if s == FILL_ME => Err(InputError(format!("{what} is not filled in (still {FILL_ME})")).into()),
+        other => Err(InputError(format!("{what}: {other} is not a supported value (use null, true/false, an integer or a number with a decimal point)")).into()),
+    }
+}
+
+fn values(
+    map: &BTreeMap<String, serde_json::Value>,
+    what: &str,
+) -> Result<BTreeMap<String, Value>> {
+    map.iter()
+        .map(|(k, v)| Ok((k.clone(), json_value(v, &format!("{what} {k:?}"))?)))
+        .collect()
+}
+
+pub fn load(path: &Path) -> Result<ScenarioSpec> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| InputError(format!("cannot read scenario {}: {e}", path.display())))?;
+    let spec: ScenarioSpec = serde_json::from_str(&text)
+        .map_err(|e| InputError(format!("invalid scenario {}: {e}", path.display())))?;
+    if spec.scenario_version != SCENARIO_VERSION {
+        return Err(InputError(format!(
+            "scenario {}: unsupported scenario_version {:?} (expected {SCENARIO_VERSION:?})",
+            path.display(),
+            spec.scenario_version
+        ))
+        .into());
+    }
+    let valid_id = !spec.id.is_empty()
+        && spec.id.len() <= 100
+        && spec
+            .id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if !valid_id {
+        return Err(InputError(format!(
+            "scenario {}: id must be 1-100 characters of letters, digits, '.', '_' or '-'",
+            path.display()
+        ))
+        .into());
+    }
+    // Validate every value now, so errors name the file.
+    for (map, what) in [
+        (&spec.inputs, "input"),
+        (&spec.inputs_before, "input_before"),
+        (&spec.inputs_after, "input_after"),
+        (&spec.stubs, "stub"),
+        (&spec.stubs_before, "stub_before"),
+        (&spec.stubs_after, "stub_after"),
+    ] {
+        values(map, what).with_context(|| format!("scenario {}", path.display()))?;
+    }
+    Ok(spec)
+}
+
+fn typed(v: Value) -> TypedValue {
+    TypedValue {
+        ty: v.type_name(),
+        repr: v.to_string(),
+    }
+}
+
+fn provenance(p: eval::Provenance) -> Provenance {
+    match p {
+        eval::Provenance::Input => Provenance::Input,
+        eval::Provenance::Default => Provenance::Default,
+        eval::Provenance::Stub => Provenance::Stub,
+        eval::Provenance::Computed => Provenance::Computed,
+    }
+}
+
+fn fnv1a(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+struct SideOutcome {
+    run: SideRun,
+    raw: Vec<eval::Cell>,
+    entered: BTreeMap<String, bool>,
+    result: Option<Result<Val, String>>,
+}
+
+fn run_side(
+    spec: &ScenarioSpec,
+    snap: &PythonSnapshot,
+    side_inputs: &BTreeMap<String, serde_json::Value>,
+    side_stubs: &BTreeMap<String, serde_json::Value>,
+) -> Result<SideOutcome> {
+    let mut inputs = values(&spec.inputs, "input")?;
+    inputs.extend(values(side_inputs, "input")?);
+    let mut stubs_map = values(&spec.stubs, "stub")?;
+    stubs_map.extend(values(side_stubs, "stub")?);
+    let stubs: HashMap<String, Value> = stubs_map.into_iter().collect();
+    let mut diagnostics = Vec::new();
+
+    let Some((def, _, _)) = snap.function(&spec.entry) else {
+        return Ok(SideOutcome {
+            run: SideRun {
+                status: RunStatus::Absent,
+                result: None,
+                reason: Some(format!("{} does not exist in this version", spec.entry)),
+                bindings: Vec::new(),
+                cells: Vec::new(),
+                stub_calls: Vec::new(),
+                diagnostics,
+            },
+            raw: Vec::new(),
+            entered: BTreeMap::new(),
+            result: None,
+        });
+    };
+    let p = &def.parameters;
+    let mut params = Vec::new();
+    let mut bindings = Vec::new();
+    for pd in p
+        .posonlyargs
+        .iter()
+        .chain(p.args.iter())
+        .chain(p.kwonlyargs.iter())
+    {
+        let name = pd.parameter.name.id.to_string();
+        let (v, prov, reason) = match inputs.get(&name) {
+            Some(v) => (Some(*v), eval::Provenance::Input, None),
+            None => match pd.default.as_deref().map(eval::literal_default) {
+                Some(Some(v)) => (Some(v), eval::Provenance::Default, None),
+                Some(None) => {
+                    diagnostics.push(format!("parameter '{name}' has a non-literal default, which is not evaluated; supply an input"));
+                    (
+                        None,
+                        eval::Provenance::Default,
+                        Some(format!("non-literal default for '{name}' is not evaluated")),
+                    )
+                }
+                None => {
+                    diagnostics.push(format!("no input for required parameter '{name}'"));
+                    (
+                        None,
+                        eval::Provenance::Input,
+                        Some(format!("no input for required parameter '{name}'")),
+                    )
+                }
+            },
+        };
+        bindings.push(ParamBinding {
+            parameter: name.clone(),
+            value: v.map(typed),
+            provenance: provenance(prov),
+        });
+        params.push((name, v, prov, reason));
+    }
+    if p.vararg.is_some() || p.kwarg.is_some() {
+        diagnostics.push(format!(
+            "{} takes *args or **kwargs, which are outside the simulation subset",
+            spec.entry
+        ));
+    }
+    let names: BTreeSet<&String> = params.iter().map(|p| &p.0).collect();
+    for k in inputs.keys().filter(|k| !names.contains(k)) {
+        diagnostics.push(format!(
+            "input {k:?} does not match a parameter of {} in this version",
+            spec.entry
+        ));
+    }
+
+    let limits = Limits {
+        max_steps: spec
+            .limits
+            .max_steps
+            .unwrap_or(DEFAULT_MAX_STEPS)
+            .min(HARD_MAX_STEPS),
+        max_depth: spec
+            .limits
+            .max_depth
+            .unwrap_or(DEFAULT_MAX_DEPTH)
+            .min(HARD_MAX_DEPTH),
+    };
+    let out = Interp::new(snap, &stubs, limits).run(&spec.entry, params);
+    let (status, result, reason, raw_result) = match &out.result {
+        Ok(Some(v)) => (RunStatus::Value, Some(typed(*v)), None, Ok(Some(*v))),
+        Ok(None) => (
+            RunStatus::Unknown,
+            None,
+            out.result_reason.clone(),
+            Ok(None),
+        ),
+        Err(Abort::Raise { exc, msg }) => (
+            RunStatus::Error,
+            None,
+            Some(format!("{exc}: {msg}")),
+            Err(format!("{exc}: {msg}")),
+        ),
+        Err(Abort::Budget(r)) => (RunStatus::Unknown, None, Some(r.clone()), Ok(None)),
+    };
+    let mut cells: Vec<Cell> = out
+        .cells
+        .iter()
+        .map(|c| Cell {
+            id: c.id.clone(),
+            function: c.function.clone(),
+            kind: c.kind,
+            label: c.label.clone(),
+            status: match c.status {
+                eval::CellStatus::Value => CellStatus::Value,
+                eval::CellStatus::Unknown => CellStatus::Unknown,
+                eval::CellStatus::Error => CellStatus::Error,
+            },
+            value: c.value.map(typed),
+            reason: c.reason.clone(),
+            provenance: Some(provenance(c.provenance)),
+            occurrence: c.occurrence,
+        })
+        .collect();
+    // Nodes of entered functions that produced no value.
+    let seen: BTreeSet<&str> = out.cells.iter().map(|c| c.id.as_str()).collect();
+    for (id, n) in &snap.flow.nodes {
+        let Some(blocked) = out.entered.get(&n.function) else {
+            continue;
+        };
+        if seen.contains(id.as_str()) {
+            continue;
+        }
+        let (status, reason) = if *blocked {
+            (CellStatus::Unknown, Some("not reached: the function stopped at an unknown value or unsupported construct".to_owned()))
+        } else {
+            (CellStatus::NotExecuted, None)
+        };
+        cells.push(Cell {
+            id: id.clone(),
+            function: n.function.clone(),
+            kind: n.kind,
+            label: n.label.clone(),
+            status,
+            value: None,
+            reason,
+            provenance: None,
+            occurrence: 0,
+        });
+    }
+    cells.sort_by(|a, b| {
+        (&a.function, &a.id, a.occurrence).cmp(&(&b.function, &b.id, b.occurrence))
+    });
+    let stub_calls = out
+        .stub_calls
+        .iter()
+        .map(|s| StubCallRecord {
+            callsite: s.callsite.clone(),
+            callee: s.callee.clone(),
+            args: s.args.iter().map(|a| a.map(typed)).collect(),
+        })
+        .collect();
+    Ok(SideOutcome {
+        run: SideRun {
+            status,
+            result,
+            reason,
+            bindings,
+            cells,
+            stub_calls,
+            diagnostics,
+        },
+        raw: out.cells,
+        entered: out.entered,
+        result: Some(raw_result),
+    })
+}
+
+fn state_of(
+    cells: &[&eval::Cell],
+    k: usize,
+    has_node: bool,
+    entered: Option<&bool>,
+) -> Option<(CellStatus, Val)> {
+    if let Some(c) = cells.get(k) {
+        let status = match c.status {
+            eval::CellStatus::Value => CellStatus::Value,
+            eval::CellStatus::Unknown => CellStatus::Unknown,
+            eval::CellStatus::Error => CellStatus::Error,
+        };
+        return Some((status, c.value));
+    }
+    if !has_node {
+        return None;
+    }
+    match entered {
+        Some(true) => Some((CellStatus::Unknown, None)),
+        Some(false) => Some((CellStatus::NotExecuted, None)),
+        None => None,
+    }
+}
+
+fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Comparison3, bool) {
+    match (b, a) {
+        (Some((CellStatus::Value, Some(x))), Some((CellStatus::Value, Some(y)))) => (
+            if x.same(y) {
+                Comparison3::Same
+            } else {
+                Comparison3::Different
+            },
+            false,
+        ),
+        (Some((CellStatus::Unknown, _)), _)
+        | (_, Some((CellStatus::Unknown, _)))
+        | (None, _)
+        | (_, None) => (Comparison3::NotComparable, false),
+        (Some((sb, _)), Some((sa, _))) if sb == sa => (Comparison3::Same, false),
+        (Some(_), Some(_)) => (Comparison3::Different, true),
+    }
+}
+
+pub fn run(
+    spec: &ScenarioSpec,
+    before: &PythonSnapshot,
+    after: &PythonSnapshot,
+) -> Result<ScenarioRun> {
+    let b = run_side(spec, before, &spec.inputs_before, &spec.stubs_before)?;
+    let a = run_side(spec, after, &spec.inputs_after, &spec.stubs_after)?;
+
+    // Pair nodes of every function entered on either side.
+    let functions: BTreeSet<&String> = b.entered.keys().chain(a.entered.keys()).collect();
+    let mut pairs: Vec<NodePair> = Vec::new();
+    for f in functions {
+        let in_b = before.flow.functions.contains(f);
+        let in_a = after.flow.functions.contains(f);
+        if in_b && in_a {
+            for m in diff::align_flow(f, &before.flow, &after.flow) {
+                let label = m
+                    .after_id
+                    .as_ref()
+                    .and_then(|i| after.flow.nodes.get(i))
+                    .or_else(|| m.before_id.as_ref().and_then(|i| before.flow.nodes.get(i)))
+                    .map(|n| n.label.clone())
+                    .unwrap_or_default();
+                pairs.push((f.clone(), m.kind, label, m.before_id, m.after_id));
+            }
+        } else {
+            let (g, is_b) = if in_b {
+                (&before.flow, true)
+            } else {
+                (&after.flow, false)
+            };
+            for (id, n) in g.nodes.iter().filter(|(_, n)| &n.function == f) {
+                let (bi, ai) = if is_b {
+                    (Some(id.clone()), None)
+                } else {
+                    (None, Some(id.clone()))
+                };
+                pairs.push((f.clone(), n.kind, n.label.clone(), bi, ai));
+            }
+        }
+    }
+    let by_id = |cells: &[eval::Cell]| -> HashMap<String, Vec<eval::Cell>> {
+        let mut m: HashMap<String, Vec<eval::Cell>> = HashMap::new();
+        for c in cells {
+            m.entry(c.id.clone()).or_default().push(c.clone());
+        }
+        m
+    };
+    let (bm, am) = (by_id(&b.raw), by_id(&a.raw));
+    let mut comparisons = Vec::new();
+    for (function, kind, label, bid, aid) in pairs {
+        let bc: Vec<&eval::Cell> = bid
+            .as_ref()
+            .and_then(|i| bm.get(i))
+            .map(|v| v.iter().collect())
+            .unwrap_or_default();
+        let ac: Vec<&eval::Cell> = aid
+            .as_ref()
+            .and_then(|i| am.get(i))
+            .map(|v| v.iter().collect())
+            .unwrap_or_default();
+        let n = bc.len().max(ac.len()).max(1);
+        for k in 0..n {
+            let sb = state_of(&bc, k, bid.is_some(), b.entered.get(&function));
+            let sa = state_of(&ac, k, aid.is_some(), a.entered.get(&function));
+            if sb.is_none() && sa.is_none() {
+                continue;
+            }
+            let (comparison, status_changed) = compare(sb, sa);
+            let occurrence = if bc.len().max(ac.len()) == 0 {
+                0
+            } else {
+                k as u32 + 1
+            };
+            comparisons.push(CellComparison {
+                function: function.clone(),
+                kind,
+                label: label.clone(),
+                before_id: bid.clone(),
+                after_id: aid.clone(),
+                occurrence,
+                before: sb.map(|(s, v)| CellState {
+                    status: s,
+                    value: v.map(typed),
+                }),
+                after: sa.map(|(s, v)| CellState {
+                    status: s,
+                    value: v.map(typed),
+                }),
+                comparison,
+                status_changed,
+            });
+        }
+    }
+    comparisons.sort_by(|x, y| {
+        (
+            &x.function,
+            x.after_id.as_ref().or(x.before_id.as_ref()),
+            x.occurrence,
+        )
+            .cmp(&(
+                &y.function,
+                y.after_id.as_ref().or(y.before_id.as_ref()),
+                y.occurrence,
+            ))
+    });
+
+    let result_state = |r: &Option<Result<Val, String>>| -> Option<(CellStatus, Val)> {
+        match r {
+            None => None,
+            Some(Ok(Some(v))) => Some((CellStatus::Value, Some(*v))),
+            Some(Ok(None)) => Some((CellStatus::Unknown, None)),
+            Some(Err(_)) => Some((CellStatus::Error, None)),
+        }
+    };
+    let (rc, rs) = compare(result_state(&b.result), result_state(&a.result));
+
+    let mut assumptions = Vec::new();
+    let used = |s: &SideOutcome| -> BTreeMap<String, Vec<String>> {
+        let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for c in &s.run.stub_calls {
+            let args = c
+                .args
+                .iter()
+                .map(|a| {
+                    a.as_ref()
+                        .map_or("<unknown>".to_owned(), |v| v.repr.clone())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            m.entry(c.callee.clone())
+                .or_default()
+                .push(format!("({args})"));
+        }
+        m
+    };
+    let (ub, ua) = (used(&b), used(&a));
+    let stubbed: BTreeSet<&String> = ub.keys().chain(ua.keys()).collect();
+    let all_stubs = values(&spec.stubs, "stub")?;
+    for callee in stubbed {
+        let side = match (ub.contains_key(callee), ua.contains_key(callee)) {
+            (true, true) => "both versions",
+            (true, false) => "before only",
+            _ => "after only",
+        };
+        let v_after = values(&spec.stubs_after, "stub")?
+            .get(callee)
+            .copied()
+            .or_else(|| all_stubs.get(callee).copied());
+        let v_before = values(&spec.stubs_before, "stub")?
+            .get(callee)
+            .copied()
+            .or_else(|| all_stubs.get(callee).copied());
+        let shown = match (v_before, v_after) {
+            (Some(x), Some(y)) if x.same(y) => x.to_string(),
+            (x, y) => format!(
+                "before {} / after {}",
+                x.map_or("-".into(), |v| v.to_string()),
+                y.map_or("-".into(), |v| v.to_string())
+            ),
+        };
+        assumptions.push(format!("stub: {callee} returns {shown} (called in {side}); a stubbed result is an assumption, not an observed response"));
+        if let (Some(cb), Some(ca)) = (ub.get(callee), ua.get(callee))
+            && cb != ca
+        {
+            assumptions.push(format!(
+                "stub {callee} was called with different arguments: before {} vs after {}",
+                cb.join(" "),
+                ca.join(" ")
+            ));
+        }
+    }
+    for (side, s) in [("before", &b), ("after", &a)] {
+        for bnd in s
+            .run
+            .bindings
+            .iter()
+            .filter(|x| x.provenance == Provenance::Default)
+        {
+            if let Some(v) = &bnd.value {
+                assumptions.push(format!(
+                    "default: parameter '{}' uses its literal default {} in {side}",
+                    bnd.parameter, v.repr
+                ));
+            }
+        }
+    }
+    let canonical = serde_json::to_string(&serde_json::json!({
+        "entry": spec.entry, "id": spec.id, "inputs": spec.inputs, "inputs_after": spec.inputs_after,
+        "inputs_before": spec.inputs_before, "stubs": spec.stubs, "stubs_after": spec.stubs_after, "stubs_before": spec.stubs_before,
+        "limits": {"max_depth": spec.limits.max_depth, "max_steps": spec.limits.max_steps},
+    }))?;
+    Ok(ScenarioRun {
+        scenario_id: spec.id.clone(),
+        entry: spec.entry.clone(),
+        input_digest: fnv1a(&canonical),
+        before: b.run,
+        after: a.run,
+        result: ResultComparison {
+            comparison: rc,
+            status_changed: rs,
+        },
+        comparisons,
+        assumptions,
+    })
+}
+
+/// A function whose body only raises, passes or is `...` (after an
+/// optional docstring): an integration placeholder that needs a stub.
+fn is_placeholder(s: &PythonSnapshot, symbol: &str) -> bool {
+    use ruff_python_ast::{Expr, Stmt};
+    let Some((def, _, _)) = s.function(symbol) else {
+        return false;
+    };
+    let body: Vec<&Stmt> = def
+        .body
+        .iter()
+        .filter(
+            |st| !matches!(st, Stmt::Expr(e) if matches!(e.value.as_ref(), Expr::StringLiteral(_))),
+        )
+        .collect();
+    !body.is_empty()
+        && body.iter().all(|st| match st {
+            Stmt::Raise(_) | Stmt::Pass(_) => true,
+            Stmt::Expr(e) => matches!(e.value.as_ref(), Expr::EllipsisLiteral(_)),
+            _ => false,
+        })
+}
+
+/// A scenario skeleton for `entry`: its parameters (literal defaults
+/// filled, others `FILL_ME`) and the boundary callees reachable from it that
+/// cannot be simulated without a stub.
+pub fn template(
+    entry: &str,
+    before: &PythonSnapshot,
+    after: &PythonSnapshot,
+) -> Result<serde_json::Value> {
+    let params = |s: &PythonSnapshot| -> Option<BTreeMap<String, serde_json::Value>> {
+        let (def, _, _) = s.function(entry)?;
+        let p = &def.parameters;
+        Some(
+            p.posonlyargs
+                .iter()
+                .chain(p.args.iter())
+                .chain(p.kwonlyargs.iter())
+                .map(|pd| {
+                    let v = match pd.default.as_deref().and_then(eval::literal_default) {
+                        Some(Value::None) => serde_json::Value::Null,
+                        Some(Value::Bool(b)) => serde_json::Value::Bool(b),
+                        Some(Value::Int(i)) => serde_json::json!(i),
+                        Some(Value::Float(f)) => serde_json::json!(f),
+                        None => serde_json::Value::String(FILL_ME.into()),
+                    };
+                    (pd.parameter.name.id.to_string(), v)
+                })
+                .collect(),
+        )
+    };
+    let (pb, pa) = (params(before), params(after));
+    if pb.is_none() && pa.is_none() {
+        return Err(InputError(format!("{entry} is not a function in either version")).into());
+    }
+    let mut shared = BTreeMap::new();
+    let mut only_b = BTreeMap::new();
+    let mut only_a = BTreeMap::new();
+    let (eb, ea) = (pb.unwrap_or_default(), pa.unwrap_or_default());
+    for (k, v) in &ea {
+        if eb.contains_key(k) {
+            shared.insert(k.clone(), v.clone());
+        } else {
+            only_a.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in &eb {
+        if !ea.contains_key(k) {
+            only_b.insert(k.clone(), v.clone());
+        }
+    }
+    let mut stubs = BTreeMap::new();
+    for s in [before, after] {
+        let kinds: HashMap<&str, (NodeKind, &str)> = s
+            .graph
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), (n.kind, n.symbol.as_str())))
+            .collect();
+        let Some(start) = s
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.symbol == entry && n.kind == NodeKind::Function)
+        else {
+            continue;
+        };
+        let mut todo = vec![start.id.clone()];
+        let mut seen = BTreeSet::new();
+        while let Some(cur) = todo.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            for e in s
+                .graph
+                .edges
+                .iter()
+                .filter(|e| e.kind == crate::model::EdgeKind::Calls && e.from == cur)
+            {
+                let Some((kind, symbol)) = kinds.get(e.to.as_str()) else {
+                    continue;
+                };
+                let is_builtin_supported =
+                    matches!(*symbol, "<builtin>.min" | "<builtin>.max" | "<builtin>.abs");
+                let is_exception = symbol.strip_prefix("<builtin>.").is_some_and(|n| {
+                    n.ends_with("Error")
+                        || n.ends_with("Exception")
+                        || n.ends_with("Warning")
+                        || n == "StopIteration"
+                });
+                let fill = serde_json::Value::String(FILL_ME.into());
+                match kind {
+                    NodeKind::Function if s.is_method(symbol) || is_placeholder(s, symbol) => {
+                        stubs.insert(symbol.to_string(), fill);
+                    }
+                    NodeKind::Function => todo.push(e.to.clone()),
+                    _ if is_builtin_supported || is_exception => {}
+                    _ => {
+                        stubs.insert(symbol.to_string(), fill);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("scenario_version".into(), SCENARIO_VERSION.into());
+    out.insert(
+        "id".into(),
+        entry
+            .rsplit('.')
+            .next()
+            .unwrap_or("scenario")
+            .replace(
+                |c: char| !(c.is_ascii_alphanumeric() || "._-".contains(c)),
+                "_",
+            )
+            .into(),
+    );
+    out.insert("entry".into(), entry.into());
+    out.insert("inputs".into(), serde_json::to_value(shared)?);
+    if !only_b.is_empty() {
+        out.insert("inputs_before".into(), serde_json::to_value(only_b)?);
+    }
+    if !only_a.is_empty() {
+        out.insert("inputs_after".into(), serde_json::to_value(only_a)?);
+    }
+    out.insert("stubs".into(), serde_json::to_value(stubs)?);
+    Ok(serde_json::Value::Object(out))
+}

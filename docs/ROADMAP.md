@@ -18,9 +18,10 @@ No dates or performance claims until measured. Deliver small vertical slices, no
 | ID | Status |
 |---|---|
 | R0 | Done: PyCG 2.0 selected (ADR 0001), node ids (ADR 0003); `research/r0/REPORT.md` |
-| R1 | Done: bounded Ruff-AST evaluator proposed for V1 (ADR 0002, awaiting approval); `research/r1/REPORT.md` |
+| R1 | Done: bounded Ruff-AST evaluator for V1 (ADR 0002, accepted); `research/r1/REPORT.md` |
 | V1-1 (v0.1) | Implemented: CLI, snapshots, changed symbols, call graph, caller impact, `analysis.json` with schema; A01 passes. First real-code run: `pip/_internal` (154 files, 34k lines) in 1.8 s |
 | V1-2 (v0.2) | Implemented: intraprocedural def-use and control dependence, slot-aware argument binding, return and implicit-call linking, per-caller value flow (PROVEN/NONE/UNKNOWN), snapshot alignment and call changes; A03 and A04 pass. On `pip/_internal`, one changed helper with 208 callers: the value reaches 58, 95 do not use it, 55 are not fully modeled; 3.3 s |
+| V1-3 (v0.3) | Implemented: production evaluator (ADR 0002) with unknown propagation, scenario files and template, per-version input binding with literal defaults, stubs with call records, cells keyed by flow node ids with VALUE/UNKNOWN/ERROR/NOT_EXECUTED, paired comparison and assumptions; A05 and A06 pass; CPython differential test |
 
 ## Performance targets to validate (not measured)
 Initial target: scan 10k/100k lines and then 1M synthetic lines; record cold wall-clock, RSS, graph size and unresolved counts. Aim for <= 10s for 100k lines on documented reference hardware, <= 200ms p95 scenario update for small supported slices; measure separately and revise based on results. Limit report initial view to ~100 nodes, allow explicit expansion. Report all truncation and incomplete analysis. No promise of linear complexity in arbitrary Python.

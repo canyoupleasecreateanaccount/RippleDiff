@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/canyoupleasecreateanaccount/RippleDiff/docs/schema/analysis.schema.json",
   "title": "RippleDiff analysis.json",
-  "description": "Schema version 0.2 (unstable before 1.0). Node ids follow ADR 0003; spans use repository-relative paths, 1-based lines, 1-based UTF-8 byte columns, end exclusive.",
+  "description": "Schema version 0.3 (unstable before 1.0). Node ids follow ADR 0003; spans use repository-relative paths, 1-based lines, 1-based UTF-8 byte columns, end exclusive.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -17,11 +17,12 @@
     "completeness",
     "value_impacts",
     "node_matches",
-    "call_changes"
+    "call_changes",
+    "scenario_runs"
   ],
   "properties": {
     "schema_version": {
-      "const": "0.2"
+      "const": "0.3"
     },
     "tool": {
       "type": "object",
@@ -427,6 +428,557 @@
         }
       }
     },
+    "scenario_runs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "scenario_id",
+          "entry",
+          "input_digest",
+          "before",
+          "after",
+          "result",
+          "comparisons",
+          "assumptions"
+        ],
+        "properties": {
+          "scenario_id": {
+            "type": "string"
+          },
+          "entry": {
+            "type": "string"
+          },
+          "input_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$"
+          },
+          "before": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status",
+              "result",
+              "reason",
+              "bindings",
+              "cells",
+              "stub_calls",
+              "diagnostics"
+            ],
+            "properties": {
+              "status": {
+                "enum": [
+                  "VALUE",
+                  "ERROR",
+                  "UNKNOWN",
+                  "ABSENT"
+                ]
+              },
+              "result": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/typed_value"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "bindings": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "parameter",
+                    "value",
+                    "provenance"
+                  ],
+                  "properties": {
+                    "parameter": {
+                      "type": "string"
+                    },
+                    "value": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/$defs/typed_value"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "provenance": {
+                      "enum": [
+                        "INPUT",
+                        "DEFAULT",
+                        "STUB",
+                        "COMPUTED"
+                      ]
+                    }
+                  }
+                }
+              },
+              "cells": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "function",
+                    "kind",
+                    "label",
+                    "status",
+                    "value",
+                    "reason",
+                    "provenance",
+                    "occurrence"
+                  ],
+                  "properties": {
+                    "id": {
+                      "$ref": "#/$defs/id"
+                    },
+                    "function": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "$ref": "#/$defs/node_kind"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "VALUE",
+                        "UNKNOWN",
+                        "ERROR",
+                        "NOT_EXECUTED"
+                      ]
+                    },
+                    "value": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/$defs/typed_value"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "provenance": {
+                      "oneOf": [
+                        {
+                          "enum": [
+                            "INPUT",
+                            "DEFAULT",
+                            "STUB",
+                            "COMPUTED"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "occurrence": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                }
+              },
+              "stub_calls": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "callsite",
+                    "callee",
+                    "args"
+                  ],
+                  "properties": {
+                    "callsite": {
+                      "type": "string"
+                    },
+                    "callee": {
+                      "type": "string"
+                    },
+                    "args": {
+                      "type": "array",
+                      "items": {
+                        "oneOf": [
+                          {
+                            "$ref": "#/$defs/typed_value"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              },
+              "diagnostics": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "after": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status",
+              "result",
+              "reason",
+              "bindings",
+              "cells",
+              "stub_calls",
+              "diagnostics"
+            ],
+            "properties": {
+              "status": {
+                "enum": [
+                  "VALUE",
+                  "ERROR",
+                  "UNKNOWN",
+                  "ABSENT"
+                ]
+              },
+              "result": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/typed_value"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "bindings": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "parameter",
+                    "value",
+                    "provenance"
+                  ],
+                  "properties": {
+                    "parameter": {
+                      "type": "string"
+                    },
+                    "value": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/$defs/typed_value"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "provenance": {
+                      "enum": [
+                        "INPUT",
+                        "DEFAULT",
+                        "STUB",
+                        "COMPUTED"
+                      ]
+                    }
+                  }
+                }
+              },
+              "cells": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "function",
+                    "kind",
+                    "label",
+                    "status",
+                    "value",
+                    "reason",
+                    "provenance",
+                    "occurrence"
+                  ],
+                  "properties": {
+                    "id": {
+                      "$ref": "#/$defs/id"
+                    },
+                    "function": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "$ref": "#/$defs/node_kind"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "VALUE",
+                        "UNKNOWN",
+                        "ERROR",
+                        "NOT_EXECUTED"
+                      ]
+                    },
+                    "value": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/$defs/typed_value"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "provenance": {
+                      "oneOf": [
+                        {
+                          "enum": [
+                            "INPUT",
+                            "DEFAULT",
+                            "STUB",
+                            "COMPUTED"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "occurrence": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                }
+              },
+              "stub_calls": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "callsite",
+                    "callee",
+                    "args"
+                  ],
+                  "properties": {
+                    "callsite": {
+                      "type": "string"
+                    },
+                    "callee": {
+                      "type": "string"
+                    },
+                    "args": {
+                      "type": "array",
+                      "items": {
+                        "oneOf": [
+                          {
+                            "$ref": "#/$defs/typed_value"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              },
+              "diagnostics": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "result": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "comparison",
+              "status_changed"
+            ],
+            "properties": {
+              "comparison": {
+                "enum": [
+                  "SAME",
+                  "DIFFERENT",
+                  "NOT_COMPARABLE"
+                ]
+              },
+              "status_changed": {
+                "type": "boolean"
+              }
+            }
+          },
+          "comparisons": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "function",
+                "kind",
+                "label",
+                "before_id",
+                "after_id",
+                "occurrence",
+                "before",
+                "after",
+                "comparison",
+                "status_changed"
+              ],
+              "properties": {
+                "function": {
+                  "type": "string"
+                },
+                "kind": {
+                  "$ref": "#/$defs/node_kind"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "before_id": {
+                  "$ref": "#/$defs/optional_id"
+                },
+                "after_id": {
+                  "$ref": "#/$defs/optional_id"
+                },
+                "occurrence": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "before": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "status",
+                        "value"
+                      ],
+                      "properties": {
+                        "status": {
+                          "enum": [
+                            "VALUE",
+                            "UNKNOWN",
+                            "ERROR",
+                            "NOT_EXECUTED"
+                          ]
+                        },
+                        "value": {
+                          "oneOf": [
+                            {
+                              "$ref": "#/$defs/typed_value"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "after": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "status",
+                        "value"
+                      ],
+                      "properties": {
+                        "status": {
+                          "enum": [
+                            "VALUE",
+                            "UNKNOWN",
+                            "ERROR",
+                            "NOT_EXECUTED"
+                          ]
+                        },
+                        "value": {
+                          "oneOf": [
+                            {
+                              "$ref": "#/$defs/typed_value"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "comparison": {
+                  "enum": [
+                    "SAME",
+                    "DIFFERENT",
+                    "NOT_COMPARABLE"
+                  ]
+                },
+                "status_changed": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "assumptions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
     "diagnostics": {
       "type": "array",
       "items": {
@@ -806,6 +1358,27 @@
         "ARG_TO_PARAM",
         "RETURN_TO_CALL"
       ]
+    },
+    "typed_value": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "repr"
+      ],
+      "properties": {
+        "type": {
+          "enum": [
+            "NoneType",
+            "bool",
+            "int",
+            "float"
+          ]
+        },
+        "repr": {
+          "type": "string"
+        }
+      }
     }
   }
 }

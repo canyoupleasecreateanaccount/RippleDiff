@@ -1,6 +1,6 @@
 # ADR 0002: Simulation runtime
 
-**Status:** PROPOSED (awaiting maintainer review)
+**Status:** ACCEPTED (approved by the maintainer, 2026-11-30)
 **Date:** 2026-11-30
 **Evidence:** [research/r1/REPORT.md](../../research/r1/REPORT.md), raw outputs in `research/r1/raw/`, reproducible with `research/r1/run_r1.sh`
 
@@ -43,4 +43,4 @@ Switch the adapter to Monty using the R1 spike:
 
 ## Review
 
-- [ ] Maintainer approval
+- [x] Maintainer approval (2026-11-30)

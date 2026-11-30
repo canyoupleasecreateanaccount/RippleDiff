@@ -1,4 +1,4 @@
-//! Public report model (`analysis.json`), schema version 0.2.
+//! Public report model (`analysis.json`), schema version 0.3.
 //!
 //! Language-neutral and serialized independently of internal indexes
 //! (SDD §8). All collections are sorted before serialization so identical
@@ -7,7 +7,7 @@
 
 use serde::Serialize;
 
-pub const SCHEMA_VERSION: &str = "0.2";
+pub const SCHEMA_VERSION: &str = "0.3";
 
 #[derive(Serialize, Debug)]
 pub struct AnalysisReport {
@@ -21,6 +21,8 @@ pub struct AnalysisReport {
     pub value_impacts: Vec<ValueImpact>,
     pub node_matches: Vec<NodeMatch>,
     pub call_changes: Vec<CallChange>,
+    /// Results of scenarios passed with `--scenario`; empty otherwise.
+    pub scenario_runs: Vec<ScenarioRun>,
     pub diagnostics: Vec<Diagnostic>,
     pub completeness: Completeness,
 }
@@ -328,4 +330,134 @@ pub struct Completeness {
     pub reasons: Vec<String>,
     pub before: Counts,
     pub after: Counts,
+}
+
+/// A Python value as reported: type name and `repr` (a string, so large or
+/// special numbers never lose precision in JavaScript).
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct TypedValue {
+    #[serde(rename = "type")]
+    pub ty: &'static str,
+    pub repr: String,
+}
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RunStatus {
+    /// The entry returned a value.
+    Value,
+    /// The entry raised an exception.
+    Error,
+    /// The result depends on something unknown (missing input or stub,
+    /// unsupported construct, budget).
+    Unknown,
+    /// The entry does not exist in this version.
+    Absent,
+}
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CellStatus {
+    Value,
+    Unknown,
+    Error,
+    NotExecuted,
+}
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Provenance {
+    Input,
+    Default,
+    Stub,
+    Computed,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ParamBinding {
+    pub parameter: String,
+    pub value: Option<TypedValue>,
+    pub provenance: Provenance,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct Cell {
+    pub id: String,
+    pub function: String,
+    pub kind: NodeKind,
+    pub label: String,
+    pub status: CellStatus,
+    pub value: Option<TypedValue>,
+    pub reason: Option<String>,
+    /// `None` for nodes that produced no value.
+    pub provenance: Option<Provenance>,
+    /// 1-based occurrence in the run; 0 for nodes that produced no value.
+    pub occurrence: u32,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct StubCallRecord {
+    pub callsite: String,
+    pub callee: String,
+    pub args: Vec<Option<TypedValue>>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct SideRun {
+    pub status: RunStatus,
+    pub result: Option<TypedValue>,
+    pub reason: Option<String>,
+    pub bindings: Vec<ParamBinding>,
+    pub cells: Vec<Cell>,
+    pub stub_calls: Vec<StubCallRecord>,
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Comparison3 {
+    Same,
+    Different,
+    NotComparable,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct CellState {
+    pub status: CellStatus,
+    pub value: Option<TypedValue>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct CellComparison {
+    pub function: String,
+    pub kind: NodeKind,
+    pub label: String,
+    pub before_id: Option<String>,
+    pub after_id: Option<String>,
+    pub occurrence: u32,
+    pub before: Option<CellState>,
+    pub after: Option<CellState>,
+    pub comparison: Comparison3,
+    /// Execution status differs (for example VALUE vs NOT_EXECUTED).
+    pub status_changed: bool,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ResultComparison {
+    pub comparison: Comparison3,
+    pub status_changed: bool,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ScenarioRun {
+    pub scenario_id: String,
+    pub entry: String,
+    /// FNV-1a 64 of the canonical scenario JSON.
+    pub input_digest: String,
+    pub before: SideRun,
+    pub after: SideRun,
+    pub result: ResultComparison,
+    pub comparisons: Vec<CellComparison>,
+    /// What the results rely on: stubs, defaults, differing stub calls.
+    pub assumptions: Vec<String>,
 }

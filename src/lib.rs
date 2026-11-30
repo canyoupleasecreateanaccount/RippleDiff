@@ -10,6 +10,7 @@ pub mod git;
 pub mod languages;
 pub mod model;
 pub mod report;
+pub mod simulation;
 
 use std::path::PathBuf;
 
@@ -46,6 +47,29 @@ pub struct Cli {
 pub enum Command {
     /// Analyze the change between two commits and write analysis.json.
     Analyze(AnalyzeArgs),
+    /// Write a scenario skeleton for an entry function (inputs and boundary
+    /// stubs to fill in) to stdout or a file.
+    ScenarioTemplate(TemplateArgs),
+}
+
+#[derive(clap::Args, Debug)]
+pub struct TemplateArgs {
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+    #[arg(long)]
+    pub base: String,
+    #[arg(long, default_value = "HEAD")]
+    pub head: String,
+    #[arg(long, value_enum, default_value_t = ModeArg::MergeBase)]
+    pub comparison: ModeArg,
+    #[arg(long, default_value = ".")]
+    pub source_root: String,
+    /// Canonical symbol of the entry function (for example shop.api.checkout).
+    #[arg(long)]
+    pub entry: String,
+    /// Write to this file instead of stdout (refuses to overwrite).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -81,12 +105,21 @@ pub struct AnalyzeArgs {
     /// Stop each caller traversal after this many nodes and mark it truncated.
     #[arg(long, default_value_t = 100_000)]
     pub max_nodes: usize,
+    /// Run this scenario file in both versions (repeatable). Simulation
+    /// evaluates the supported subset on the syntax tree; it never runs the
+    /// analyzed code.
+    #[arg(long = "scenario")]
+    pub scenarios: Vec<PathBuf>,
 }
 
 /// Run the CLI and return the process exit code.
 pub fn run(cli: Cli) -> i32 {
-    match cli.command {
-        Command::Analyze(args) => match analyze(&args) {
+    let outcome = match cli.command {
+        Command::Analyze(args) => analyze(&args),
+        Command::ScenarioTemplate(args) => scenario_template(&args),
+    };
+    {
+        match outcome {
             Ok(code) => code,
             Err(e) => {
                 let code = if e.downcast_ref::<git::InputError>().is_some() {
@@ -99,8 +132,95 @@ pub fn run(cli: Cli) -> i32 {
                 eprintln!("error: {e:#}");
                 code
             }
-        },
+        }
     }
+}
+
+struct Loaded {
+    mode: ComparisonMode,
+    requested_base_sha: String,
+    base_sha: String,
+    head_sha: String,
+    before_snap: git::Snapshot,
+    after_snap: git::Snapshot,
+    before: python::PythonSnapshot,
+    after: python::PythonSnapshot,
+}
+
+fn load(
+    repo: &std::path::Path,
+    base: &str,
+    head: &str,
+    comparison: ModeArg,
+    source_root: &str,
+) -> Result<Loaded> {
+    git::check_repository(repo)?;
+    let requested_base_sha = git::resolve_commit(repo, base)?;
+    let head_sha = git::resolve_commit(repo, head)?;
+    let (mode, base_sha) = match comparison {
+        ModeArg::MergeBase => (
+            ComparisonMode::MergeBase,
+            git::merge_base(repo, &requested_base_sha, &head_sha)?,
+        ),
+        ModeArg::Direct => (ComparisonMode::Direct, requested_base_sha.clone()),
+    };
+    let before_snap = git::export_python(repo, &base_sha)?;
+    let after_snap = git::export_python(repo, &head_sha)?;
+    let before = python::analyze(
+        before_snap.dir.path(),
+        &before_snap.files,
+        source_root,
+        Side::Before,
+    )?;
+    let after = python::analyze(
+        after_snap.dir.path(),
+        &after_snap.files,
+        source_root,
+        Side::After,
+    )?;
+    Ok(Loaded {
+        mode,
+        requested_base_sha,
+        base_sha,
+        head_sha,
+        before_snap,
+        after_snap,
+        before,
+        after,
+    })
+}
+
+fn scenario_template(args: &TemplateArgs) -> Result<i32> {
+    if let Some(out) = &args.out
+        && out.exists()
+    {
+        return Err(git::InputError(format!(
+            "{} already exists; choose a new file",
+            out.display()
+        ))
+        .into());
+    }
+    let l = load(
+        &args.repo,
+        &args.base,
+        &args.head,
+        args.comparison,
+        &args.source_root,
+    )?;
+    let spec = simulation::template(&args.entry, &l.before, &l.after)?;
+    let text = serde_json::to_string_pretty(&spec)? + "\n";
+    match &args.out {
+        Some(path) => {
+            std::fs::write(path, text)
+                .map_err(|e| ReportError(format!("cannot write {}: {e}", path.display())))?;
+            eprintln!(
+                "wrote {}; replace every FILL_ME before running it with --scenario",
+                path.display()
+            );
+        }
+        None => print!("{text}"),
+    }
+    Ok(EXIT_OK)
 }
 
 #[derive(Debug)]
@@ -119,31 +239,31 @@ fn short(sha: &str) -> &str {
 }
 
 pub fn build_report(args: &AnalyzeArgs) -> Result<AnalysisReport> {
-    git::check_repository(&args.repo)?;
-    let requested_base_sha = git::resolve_commit(&args.repo, &args.base)?;
-    let head_sha = git::resolve_commit(&args.repo, &args.head)?;
-    let (mode, base_sha) = match args.comparison {
-        ModeArg::MergeBase => (
-            ComparisonMode::MergeBase,
-            git::merge_base(&args.repo, &requested_base_sha, &head_sha)?,
-        ),
-        ModeArg::Direct => (ComparisonMode::Direct, requested_base_sha.clone()),
-    };
-
-    let before_snap = git::export_python(&args.repo, &base_sha)?;
-    let after_snap = git::export_python(&args.repo, &head_sha)?;
-    let before = python::analyze(
-        before_snap.dir.path(),
-        &before_snap.files,
+    let specs = args
+        .scenarios
+        .iter()
+        .map(|p| simulation::load(p))
+        .collect::<Result<Vec<_>>>()?;
+    let Loaded {
+        mode,
+        requested_base_sha,
+        base_sha,
+        head_sha,
+        before_snap,
+        after_snap,
+        before,
+        after,
+    } = load(
+        &args.repo,
+        &args.base,
+        &args.head,
+        args.comparison,
         &args.source_root,
-        Side::Before,
     )?;
-    let after = python::analyze(
-        after_snap.dir.path(),
-        &after_snap.files,
-        &args.source_root,
-        Side::After,
-    )?;
+    let mut scenario_runs = Vec::new();
+    for spec in &specs {
+        scenario_runs.push(simulation::run(spec, &before, &after)?);
+    }
 
     let mut diagnostics: Vec<Diagnostic> = before
         .diagnostics
@@ -390,6 +510,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<AnalysisReport> {
         value_impacts,
         node_matches,
         call_changes,
+        scenario_runs,
         completeness: Completeness {
             static_status: if reasons.is_empty() {
                 StaticStatus::Complete
@@ -540,6 +661,30 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
             "Analysis: partial ({})",
             report.completeness.reasons.join("; ")
         ),
+    }
+    for s in &report.scenario_runs {
+        let show = |r: &model::SideRun| match (&r.status, &r.result) {
+            (model::RunStatus::Value, Some(v)) => v.repr.clone(),
+            (status, _) => format!("{status:?}").to_uppercase(),
+        };
+        let differ = s
+            .comparisons
+            .iter()
+            .filter(|c| c.comparison == model::Comparison3::Different)
+            .count();
+        let changed_status = s.comparisons.iter().filter(|c| c.status_changed).count();
+        let not_comparable = s
+            .comparisons
+            .iter()
+            .filter(|c| c.comparison == model::Comparison3::NotComparable)
+            .count();
+        println!(
+            "Scenario {}: before {} -> after {} (result {:?}); {differ} value(s) differ, {changed_status} execution status change(s), {not_comparable} not comparable",
+            s.scenario_id,
+            show(&s.before),
+            show(&s.after),
+            s.result.comparison
+        );
     }
     println!("Report: {}", path.display());
     println!("Static impact is not a verification of runtime behavior.");

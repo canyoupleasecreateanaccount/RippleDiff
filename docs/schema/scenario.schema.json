@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/canyoupleasecreateanaccount/RippleDiff/docs/schema/scenario.schema.json",
+  "title": "RippleDiff scenario",
+  "description": "Input for `ripplediff analyze --scenario`. Values are Python None, bool, int (no decimal point) or float (with a decimal point). Inputs bind by parameter name; stubs replace a callee symbol (as reported in analysis.json) with a fixed value. Version-specific maps override the shared ones.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "scenario_version",
+    "id",
+    "entry"
+  ],
+  "properties": {
+    "scenario_version": {
+      "const": "0.1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,100}$"
+    },
+    "entry": {
+      "type": "string",
+      "minLength": 1
+    },
+    "inputs": {
+      "type": "object",
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "null"
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "number"
+          }
+        ],
+        "description": "JSON integers bind as Python int, numbers with a decimal point or exponent as float."
+      }
+    },
+    "inputs_before": {
+      "type": "object",
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "null"
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "number"
+          }
+        ],
+        "description": "JSON integers bind as Python int, numbers with a decimal point or exponent as float."
+      }
+    },
+    "inputs_after": {
+      "type": "object",
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "null"
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "number"
+          }
+        ],
+        "description": "JSON integers bind as Python int, numbers with a decimal point or exponent as float."
+      }
+    },
+    "stubs": {
+      "type": "object",
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "null"
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "number"
+          }
+        ],
+        "description": "JSON integers bind as Python int, numbers with a decimal point or exponent as float."
+      }
+    },
+    "stubs_before": {
+      "type": "object",
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "null"
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "number"
+          }
+        ],
+        "description": "JSON integers bind as Python int, numbers with a decimal point or exponent as float."
+      }
+    },
+    "stubs_after": {
+      "type": "object",
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "null"
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "number"
+          }
+        ],
+        "description": "JSON integers bind as Python int, numbers with a decimal point or exponent as float."
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Capped at 1,000,000; default 100,000."
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Capped at 200; default 64."
+        }
+      }
+    }
+  }
+}

@@ -8,8 +8,10 @@
 //!   indexed scope whose *body* contains the site, so decorators and default
 //!   values belong to the enclosing scope, as in Python.
 
+pub mod eval;
 pub mod flow;
 pub mod paths;
+pub mod value;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -63,14 +65,21 @@ pub struct Callable {
 }
 
 pub struct PythonSnapshot {
+    /// Id prefix of this snapshot: `b` or `h` (ADR 0003).
+    pub prefix: &'static str,
     pub graph: SnapshotGraph,
     pub flow: FlowGraph,
+    pub(crate) modules: BTreeMap<String, ParsedModule>,
+    pub(crate) scopes: Vec<Scope>,
+    /// Callsite id -> symbols of its CALLS targets (functions, classes or
+    /// external names such as `<builtin>.min`).
+    pub call_targets: HashMap<String, Vec<String>>,
     pub callables: BTreeMap<String, Callable>,
     pub diagnostics: Vec<Diagnostic>,
     pub counts: Counts,
 }
 
-struct ParsedModule {
+pub(crate) struct ParsedModule {
     path: String,
     text: String,
     index: LineIndex,
@@ -106,7 +115,7 @@ impl ParsedModule {
 }
 
 /// Where a scope's own code runs: (symbol, root node location, body range).
-struct Scope {
+pub(crate) struct Scope {
     symbol: String,
     module: String,
     /// Index path from the module body to the def statement.
@@ -878,15 +887,62 @@ pub fn analyze(
         .filter(|c| c.kind != NodeKind::Module)
         .count() as u64;
     let flow = build_flow(&modules, &scopes, &callables, &graph, side);
+    let symbol_of: HashMap<&str, &str> = graph
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.symbol.as_str()))
+        .collect();
+    let mut call_targets: HashMap<String, Vec<String>> = HashMap::new();
+    for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
+        if let (Some(cs), Some(to)) = (&e.callsite, symbol_of.get(e.to.as_str())) {
+            call_targets
+                .entry(cs.id.clone())
+                .or_default()
+                .push((*to).to_owned());
+        }
+    }
+    drop(symbol_of);
     counts.flow_functions = flow.functions.len() as u64;
     counts.flow_incomplete_functions = flow.incomplete.len() as u64;
     Ok(PythonSnapshot {
+        prefix: side.prefix(),
         graph,
         flow,
+        modules,
+        scopes,
+        call_targets,
         callables,
         diagnostics,
         counts,
     })
+}
+
+impl PythonSnapshot {
+    /// The `def` of a function symbol, its AST root (for paths) and module.
+    pub(crate) fn function(
+        &self,
+        symbol: &str,
+    ) -> Option<(
+        &ruff_python_ast::StmtFunctionDef,
+        AnyNodeRef<'_>,
+        &ParsedModule,
+    )> {
+        let scope = self.scopes.iter().find(|s| s.symbol == symbol)?;
+        let module = self.modules.get(&scope.module)?;
+        let root = scope_root(&module.ast, scope)?;
+        match root {
+            AnyNodeRef::StmtFunctionDef(def) => Some((def, root, module)),
+            _ => None,
+        }
+    }
+
+    /// Whether a function symbol is defined directly in a class body.
+    pub(crate) fn is_method(&self, symbol: &str) -> bool {
+        let base = symbol.split('#').next().unwrap_or(symbol);
+        base.rsplit_once('.')
+            .and_then(|(parent, _)| self.callables.get(parent))
+            .is_some_and(|c| c.kind == NodeKind::Class)
+    }
 }
 
 struct FnInfo {

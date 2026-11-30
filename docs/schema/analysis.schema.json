@@ -1,0 +1,232 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/canyoupleasecreateanaccount/RippleDiff/docs/schema/analysis.schema.json",
+  "title": "RippleDiff analysis.json",
+  "description": "Schema version 0.1 (unstable before 1.0). Node ids follow ADR 0003; spans use repository-relative paths, 1-based lines, 1-based UTF-8 byte columns, end exclusive.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "tool", "comparison", "snapshots", "matches", "changed_symbols", "impacts", "diagnostics", "completeness"],
+  "properties": {
+    "schema_version": { "const": "0.1" },
+    "tool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "analyzers"],
+      "properties": {
+        "name": { "const": "ripplediff" },
+        "version": { "type": "string" },
+        "analyzers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "version"],
+            "properties": { "name": { "type": "string" }, "version": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "comparison": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "requested_base", "requested_head", "base_sha", "head_sha", "requested_base_sha"],
+      "properties": {
+        "mode": { "enum": ["merge-base", "direct"] },
+        "requested_base": { "type": "string" },
+        "requested_head": { "type": "string" },
+        "base_sha": { "$ref": "#/$defs/sha" },
+        "head_sha": { "$ref": "#/$defs/sha" },
+        "requested_base_sha": { "$ref": "#/$defs/sha" }
+      }
+    },
+    "snapshots": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["before", "after"],
+      "properties": {
+        "before": { "$ref": "#/$defs/snapshot" },
+        "after": { "$ref": "#/$defs/snapshot" }
+      }
+    },
+    "matches": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["symbol", "before_id", "after_id", "status", "method", "formatting_only"],
+        "properties": {
+          "symbol": { "type": "string" },
+          "before_id": { "$ref": "#/$defs/optional_id" },
+          "after_id": { "$ref": "#/$defs/optional_id" },
+          "status": { "$ref": "#/$defs/change_status" },
+          "method": { "enum": ["qualified_name"] },
+          "formatting_only": { "type": "boolean" }
+        }
+      }
+    },
+    "changed_symbols": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["symbol", "kind", "status", "before_id", "after_id"],
+        "properties": {
+          "symbol": { "type": "string" },
+          "kind": { "$ref": "#/$defs/node_kind" },
+          "status": { "enum": ["ADDED", "REMOVED", "MODIFIED"] },
+          "before_id": { "$ref": "#/$defs/optional_id" },
+          "after_id": { "$ref": "#/$defs/optional_id" }
+        }
+      }
+    },
+    "impacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["changed_symbol", "callers", "truncated"],
+        "properties": {
+          "changed_symbol": { "type": "string" },
+          "truncated": { "type": "boolean" },
+          "callers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["symbol", "kind", "distance", "resolution", "snapshots", "path"],
+              "properties": {
+                "symbol": { "type": "string" },
+                "kind": { "enum": ["DIRECT", "TRANSITIVE"] },
+                "distance": { "type": "integer", "minimum": 1 },
+                "resolution": { "$ref": "#/$defs/resolution" },
+                "snapshots": { "type": "array", "items": { "enum": ["before", "after"] }, "minItems": 1, "uniqueItems": true },
+                "path": { "type": "array", "items": { "$ref": "#/$defs/id" }, "minItems": 2 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "severity", "message", "snapshot", "path"],
+        "properties": {
+          "code": { "type": "string", "pattern": "^RD[0-9]{3}$" },
+          "severity": { "enum": ["error", "warning", "info"] },
+          "message": { "type": "string" },
+          "snapshot": { "enum": ["before", "after", null] },
+          "path": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "completeness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["static_status", "reasons", "before", "after"],
+      "properties": {
+        "static_status": { "enum": ["complete", "partial"] },
+        "reasons": { "type": "array", "items": { "type": "string" } },
+        "before": { "$ref": "#/$defs/counts" },
+        "after": { "$ref": "#/$defs/counts" }
+      }
+    }
+  },
+  "$defs": {
+    "sha": { "type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$" },
+    "id": { "type": "string", "pattern": "^[bh]:(mod|cls|fn|call|ext):" },
+    "optional_id": { "oneOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] },
+    "node_kind": { "enum": ["MODULE", "CLASS", "FUNCTION", "EXTERNAL"] },
+    "resolution": { "enum": ["RESOLVED", "POSSIBLE", "UNRESOLVED"] },
+    "change_status": { "enum": ["ADDED", "REMOVED", "MODIFIED", "UNCHANGED"] },
+    "span": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "start_line", "start_column", "end_line", "end_column"],
+      "properties": {
+        "path": { "type": "string", "not": { "pattern": "^(/|[A-Za-z]:\\\\)" } },
+        "start_line": { "type": "integer", "minimum": 1 },
+        "start_column": { "type": "integer", "minimum": 1 },
+        "end_line": { "type": "integer", "minimum": 1 },
+        "end_column": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "callsite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "source", "construct"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[bh]:call:" },
+        "source": { "oneOf": [{ "$ref": "#/$defs/span" }, { "type": "null" }] },
+        "construct": { "type": "string", "pattern": "^(call|decorator|implicit:.+)$" }
+      }
+    },
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha", "nodes", "edges", "unresolved_calls"],
+      "properties": {
+        "sha": { "$ref": "#/$defs/sha" },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "kind", "language", "symbol", "source"],
+            "properties": {
+              "id": { "$ref": "#/$defs/id" },
+              "kind": { "$ref": "#/$defs/node_kind" },
+              "language": { "const": "python" },
+              "symbol": { "type": "string" },
+              "source": { "oneOf": [{ "$ref": "#/$defs/span" }, { "type": "null" }] }
+            }
+          }
+        },
+        "edges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "kind", "from", "to", "resolution", "callsite"],
+            "properties": {
+              "id": { "type": "string" },
+              "kind": { "const": "CALLS" },
+              "from": { "$ref": "#/$defs/id" },
+              "to": { "$ref": "#/$defs/id" },
+              "resolution": { "$ref": "#/$defs/resolution" },
+              "callsite": { "$ref": "#/$defs/callsite" }
+            }
+          }
+        },
+        "unresolved_calls": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["caller", "callsite", "cause"],
+            "properties": {
+              "caller": { "$ref": "#/$defs/id" },
+              "callsite": { "$ref": "#/$defs/callsite" },
+              "cause": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["python_files", "parse_failures", "skipped_files", "callables", "call_edges", "unresolved_calls"],
+      "properties": {
+        "python_files": { "type": "integer", "minimum": 0 },
+        "parse_failures": { "type": "integer", "minimum": 0 },
+        "skipped_files": { "type": "integer", "minimum": 0 },
+        "callables": { "type": "integer", "minimum": 0 },
+        "call_edges": { "type": "integer", "minimum": 0 },
+        "unresolved_calls": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

@@ -13,6 +13,14 @@ No dates or performance claims until measured. Deliver small vertical slices, no
 | V1-5 | P0 | JSON, Markdown/Mermaid, artifact integration, Maturin wheels | local/CI parity, package install smoke; open-source docs, license and security audit; no publishing without approval |
 | V1-6 | P0 | Pilot with user-selected real Python repository, read-only | collect real misses, responsiveness, reviewer feedback; private source stays private; decide release |
 
+## Status (2026-11-30)
+
+| ID | Status |
+|---|---|
+| R0 | Done: PyCG 2.0 selected (ADR 0001), node ids (ADR 0003); `research/r0/REPORT.md` |
+| R1 | Done: bounded Ruff-AST evaluator proposed for V1 (ADR 0002, awaiting approval); `research/r1/REPORT.md` |
+| V1-1 (v0.1) | Implemented: CLI, snapshots, changed symbols, call graph, caller impact, `analysis.json` with schema; A01 passes. First real-code run: `pip/_internal` (154 files, 34k lines) in 1.8 s |
+
 ## Performance targets to validate (not measured)
 Initial target: scan 10k/100k lines and then 1M synthetic lines; record cold wall-clock, RSS, graph size and unresolved counts. Aim for <= 10s for 100k lines on documented reference hardware, <= 200ms p95 scenario update for small supported slices; measure separately and revise based on results. Limit report initial view to ~100 nodes, allow explicit expansion. Report all truncation and incomplete analysis. No promise of linear complexity in arbitrary Python.
 

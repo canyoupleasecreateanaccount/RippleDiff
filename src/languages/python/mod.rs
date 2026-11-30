@@ -1,0 +1,900 @@
+//! Python adapter: Ruff index + PyCG call graph -> canonical snapshot graph.
+//!
+//! - Callables (modules, classes, functions, methods, nested functions) are
+//!   indexed from the Ruff AST. Repeated definitions of one name in one scope
+//!   become separate symbols `name`, `name#2`, ... (ADR 0003 rule 1).
+//! - PyCG (ADR 0001) supplies call sites and targets. Each site is mapped to
+//!   its Ruff node and given a line-free ID; the caller is the innermost
+//!   indexed scope whose *body* contains the site, so decorators and default
+//!   values belong to the enclosing scope, as in Python.
+
+pub mod paths;
+
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::path::Path;
+
+use anyhow::{Result, anyhow};
+use pycg_analysis::results::{Construct, RolePart};
+use pycg_analysis::{Cap, Order, Request, analyse};
+use ruff_python_ast::{AnyNodeRef, ModModule, Stmt};
+use ruff_source_file::{LineIndex, OneIndexed};
+use ruff_text_size::{Ranged, TextRange, TextSize};
+
+use crate::model::{
+    Callsite, Counts, Diagnostic, Edge, Node, NodeKind, Resolution, Severity, SnapshotGraph, Span,
+    UnresolvedCall,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Before,
+    After,
+}
+
+impl Side {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Side::Before => "b",
+            Side::After => "h",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Side::Before => "before",
+            Side::After => "after",
+        }
+    }
+}
+
+/// A module, class or function with what change detection needs.
+pub struct Callable {
+    pub id: String,
+    pub kind: NodeKind,
+    pub span: Option<Span>,
+    /// Statements whose syntax defines this symbol's code: the whole `def`
+    /// for functions; the class header and its non-def body statements for
+    /// classes; the module's non-def top-level statements for modules.
+    pub fingerprint: Vec<Stmt>,
+    /// Source text of the same statements, to tell formatting-only edits.
+    pub text: String,
+}
+
+pub struct PythonSnapshot {
+    pub graph: SnapshotGraph,
+    pub callables: BTreeMap<String, Callable>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub counts: Counts,
+}
+
+struct ParsedModule {
+    path: String,
+    text: String,
+    index: LineIndex,
+    ast: ModModule,
+}
+
+impl ParsedModule {
+    fn span(&self, range: TextRange) -> Span {
+        let pos = |offset: TextSize| {
+            let line = self.index.line_index(offset);
+            let start = self.index.line_start(line, &self.text);
+            (line.get() as u64, u64::from(u32::from(offset - start)) + 1)
+        };
+        let (start_line, start_column) = pos(range.start());
+        let (end_line, end_column) = pos(range.end());
+        Span {
+            path: self.path.clone(),
+            start_line,
+            start_column,
+            end_line,
+            end_column,
+        }
+    }
+
+    /// PyCG position (line from 1, column from 0 in UTF-8 bytes) to an offset.
+    fn offset(&self, line: u64, col: u64) -> Option<TextSize> {
+        let line = OneIndexed::new(usize::try_from(line).ok()?)?;
+        if line.get() > self.index.line_count() {
+            return None;
+        }
+        Some(self.index.line_start(line, &self.text) + TextSize::new(u32::try_from(col).ok()?))
+    }
+}
+
+/// Where a scope's own code runs: (symbol, root node location, body range).
+struct Scope {
+    symbol: String,
+    module: String,
+    /// Index path from the module body to the def statement.
+    stmt_path: Vec<usize>,
+    body: TextRange,
+}
+
+fn module_name(rel: &str) -> String {
+    let stem = rel.strip_suffix(".py").unwrap_or(rel);
+    let stem = stem.strip_suffix("/__init__").unwrap_or(stem);
+    if stem == "__init__" {
+        String::new()
+    } else {
+        stem.replace('/', ".")
+    }
+}
+
+fn body_range(body: &[Stmt], fallback: TextRange) -> TextRange {
+    match (body.first(), body.last()) {
+        (Some(first), Some(last)) => TextRange::new(first.range().start(), last.range().end()),
+        _ => fallback,
+    }
+}
+
+/// Collect defs in `body` (including inside if/try/with/for/while blocks, which
+/// share the enclosing scope), recursing into each def's own body.
+#[allow(clippy::too_many_arguments)]
+fn index_defs(
+    body: &[Stmt],
+    scope: &str,
+    module: &ParsedModule,
+    module_name: &str,
+    path: &mut Vec<usize>,
+    seen: &mut HashMap<String, u32>,
+    callables: &mut BTreeMap<String, Callable>,
+    scopes: &mut Vec<Scope>,
+    side: Side,
+) {
+    for (i, stmt) in body.iter().enumerate() {
+        path.push(i);
+        match stmt {
+            Stmt::FunctionDef(f) => {
+                let base = format!("{scope}.{}", f.name.id);
+                let symbol = unique(&base, seen);
+                let text = module.text[stmt.range()].to_owned();
+                callables.insert(
+                    symbol.clone(),
+                    Callable {
+                        id: format!("{}:fn:{symbol}", side.prefix()),
+                        kind: NodeKind::Function,
+                        span: Some(module.span(stmt.range())),
+                        fingerprint: vec![stmt.clone()],
+                        text,
+                    },
+                );
+                scopes.push(Scope {
+                    symbol: symbol.clone(),
+                    module: module_name.to_owned(),
+                    stmt_path: path.clone(),
+                    body: body_range(&f.body, f.range),
+                });
+                index_defs(
+                    &f.body,
+                    &base,
+                    module,
+                    module_name,
+                    path,
+                    seen,
+                    callables,
+                    scopes,
+                    side,
+                );
+            }
+            Stmt::ClassDef(c) => {
+                let base = format!("{scope}.{}", c.name.id);
+                let symbol = unique(&base, seen);
+                let mut header = c.clone();
+                header.body = c
+                    .body
+                    .iter()
+                    .filter_map(strip_defs)
+                    .collect::<Vec<_>>()
+                    .into();
+                let text = own_text(module, &c.body, Some(c.range), stmt.range());
+                callables.insert(
+                    symbol.clone(),
+                    Callable {
+                        id: format!("{}:cls:{symbol}", side.prefix()),
+                        kind: NodeKind::Class,
+                        span: Some(module.span(stmt.range())),
+                        fingerprint: vec![Stmt::ClassDef(header)],
+                        text,
+                    },
+                );
+                scopes.push(Scope {
+                    symbol: symbol.clone(),
+                    module: module_name.to_owned(),
+                    stmt_path: path.clone(),
+                    body: body_range(&c.body, c.range),
+                });
+                index_defs(
+                    &c.body,
+                    &base,
+                    module,
+                    module_name,
+                    path,
+                    seen,
+                    callables,
+                    scopes,
+                    side,
+                );
+            }
+            Stmt::If(s) => {
+                let mut blocks: Vec<&[Stmt]> = vec![&s.body];
+                blocks.extend(s.elif_else_clauses.iter().map(|c| c.body.as_slice()));
+                for b in blocks {
+                    index_nested(
+                        b,
+                        scope,
+                        module,
+                        module_name,
+                        path,
+                        seen,
+                        callables,
+                        scopes,
+                        side,
+                    );
+                }
+            }
+            Stmt::Try(s) => {
+                let mut blocks: Vec<&[Stmt]> = vec![&s.body, &s.orelse, &s.finalbody];
+                for h in &s.handlers {
+                    let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
+                    blocks.push(&h.body);
+                }
+                for b in blocks {
+                    index_nested(
+                        b,
+                        scope,
+                        module,
+                        module_name,
+                        path,
+                        seen,
+                        callables,
+                        scopes,
+                        side,
+                    );
+                }
+            }
+            Stmt::With(s) => index_nested(
+                &s.body,
+                scope,
+                module,
+                module_name,
+                path,
+                seen,
+                callables,
+                scopes,
+                side,
+            ),
+            Stmt::For(s) => {
+                index_nested(
+                    &s.body,
+                    scope,
+                    module,
+                    module_name,
+                    path,
+                    seen,
+                    callables,
+                    scopes,
+                    side,
+                );
+                index_nested(
+                    &s.orelse,
+                    scope,
+                    module,
+                    module_name,
+                    path,
+                    seen,
+                    callables,
+                    scopes,
+                    side,
+                );
+            }
+            Stmt::While(s) => {
+                index_nested(
+                    &s.body,
+                    scope,
+                    module,
+                    module_name,
+                    path,
+                    seen,
+                    callables,
+                    scopes,
+                    side,
+                );
+                index_nested(
+                    &s.orelse,
+                    scope,
+                    module,
+                    module_name,
+                    path,
+                    seen,
+                    callables,
+                    scopes,
+                    side,
+                );
+            }
+            _ => {}
+        }
+        path.pop();
+    }
+}
+
+/// Defs inside compound statements: same scope, but their statement path
+/// cannot be expressed as module-body indices, so they are found by range.
+#[allow(clippy::too_many_arguments)]
+fn index_nested(
+    body: &[Stmt],
+    scope: &str,
+    module: &ParsedModule,
+    module_name: &str,
+    path: &mut Vec<usize>,
+    seen: &mut HashMap<String, u32>,
+    callables: &mut BTreeMap<String, Callable>,
+    scopes: &mut Vec<Scope>,
+    side: Side,
+) {
+    // Mark nested paths with usize::MAX so root lookup uses range search.
+    path.push(usize::MAX);
+    index_defs(
+        body,
+        scope,
+        module,
+        module_name,
+        path,
+        seen,
+        callables,
+        scopes,
+        side,
+    );
+    path.pop();
+}
+
+fn unique(base: &str, seen: &mut HashMap<String, u32>) -> String {
+    let n = seen.entry(base.to_owned()).or_insert(0);
+    *n += 1;
+    if *n == 1 {
+        base.to_owned()
+    } else {
+        format!("{base}#{n}")
+    }
+}
+
+/// A copy of `stmt` without function and class definitions, also inside
+/// compound statements: those are separate symbols with their own status.
+fn strip_defs(stmt: &Stmt) -> Option<Stmt> {
+    fn block(body: &[Stmt]) -> Vec<Stmt> {
+        body.iter().filter_map(strip_defs).collect()
+    }
+    let mut s = stmt.clone();
+    match &mut s {
+        Stmt::FunctionDef(_) | Stmt::ClassDef(_) => return None,
+        Stmt::If(x) => {
+            x.body = block(&x.body).into();
+            for c in &mut x.elif_else_clauses {
+                c.body = block(&c.body).into();
+            }
+        }
+        Stmt::Try(x) => {
+            x.body = block(&x.body).into();
+            x.orelse = block(&x.orelse).into();
+            x.finalbody = block(&x.finalbody).into();
+            for h in &mut x.handlers {
+                let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
+                h.body = block(&h.body).into();
+            }
+        }
+        Stmt::With(x) => x.body = block(&x.body).into(),
+        Stmt::For(x) => {
+            x.body = block(&x.body).into();
+            x.orelse = block(&x.orelse).into();
+        }
+        Stmt::While(x) => {
+            x.body = block(&x.body).into();
+            x.orelse = block(&x.orelse).into();
+        }
+        _ => {}
+    }
+    Some(s)
+}
+
+/// Ranges of all function and class definitions inside `stmt` (or `stmt`
+/// itself), not descending into the definitions.
+fn def_ranges(stmt: &Stmt, out: &mut Vec<TextRange>) {
+    let blocks: Vec<&[Stmt]> = match stmt {
+        Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {
+            out.push(stmt.range());
+            return;
+        }
+        Stmt::If(x) => std::iter::once(x.body.as_slice())
+            .chain(x.elif_else_clauses.iter().map(|c| c.body.as_slice()))
+            .collect(),
+        Stmt::Try(x) => {
+            let mut v = vec![
+                x.body.as_slice(),
+                x.orelse.as_slice(),
+                x.finalbody.as_slice(),
+            ];
+            for h in &x.handlers {
+                let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
+                v.push(&h.body);
+            }
+            v
+        }
+        Stmt::With(x) => vec![x.body.as_slice()],
+        Stmt::For(x) => vec![x.body.as_slice(), x.orelse.as_slice()],
+        Stmt::While(x) => vec![x.body.as_slice(), x.orelse.as_slice()],
+        _ => vec![],
+    };
+    for b in blocks {
+        for s in b {
+            def_ranges(s, out);
+        }
+    }
+}
+
+/// Source text of a scope's own code: the header (classes) plus every body
+/// statement with nested definitions cut out.
+fn own_text(
+    module: &ParsedModule,
+    body: &[Stmt],
+    header: Option<TextRange>,
+    whole: TextRange,
+) -> String {
+    let mut text = String::new();
+    if let Some(h) = header {
+        let header_end = body.first().map_or(whole.end(), |s| s.range().start());
+        text.push_str(&module.text[TextRange::new(h.start(), header_end)]);
+    }
+    for s in body {
+        let mut cut = Vec::new();
+        def_ranges(s, &mut cut);
+        let mut cursor = s.range().start();
+        for r in cut {
+            if r.start() > cursor {
+                text.push_str(&module.text[TextRange::new(cursor, r.start())]);
+            }
+            cursor = cursor.max(r.end());
+        }
+        if s.range().end() > cursor {
+            text.push_str(&module.text[TextRange::new(cursor, s.range().end())]);
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// Find the def statement for a scope, by index path or (for defs inside
+/// compound statements) by matching body range.
+fn scope_root<'a>(module: &'a ModModule, scope: &Scope) -> Option<AnyNodeRef<'a>> {
+    if !scope.stmt_path.contains(&usize::MAX) {
+        let mut body: &[Stmt] = &module.body;
+        let mut node: Option<&Stmt> = None;
+        for &i in &scope.stmt_path {
+            let stmt = body.get(i)?;
+            node = Some(stmt);
+            body = match stmt {
+                Stmt::FunctionDef(f) => &f.body,
+                Stmt::ClassDef(c) => &c.body,
+                _ => &[],
+            };
+        }
+        return node.map(AnyNodeRef::from);
+    }
+    struct Finder<'a> {
+        target: TextRange,
+        found: Option<AnyNodeRef<'a>>,
+    }
+    impl<'a> ruff_python_ast::visitor::source_order::SourceOrderVisitor<'a> for Finder<'a> {
+        fn enter_node(
+            &mut self,
+            node: AnyNodeRef<'a>,
+        ) -> ruff_python_ast::visitor::source_order::TraversalSignal {
+            use ruff_python_ast::visitor::source_order::TraversalSignal;
+            if self.found.is_some() || !node.range().contains_range(self.target) {
+                return TraversalSignal::Skip;
+            }
+            let body = match node {
+                AnyNodeRef::StmtFunctionDef(f) => Some(body_range(&f.body, f.range)),
+                AnyNodeRef::StmtClassDef(c) => Some(body_range(&c.body, c.range)),
+                _ => None,
+            };
+            if body == Some(self.target) {
+                self.found = Some(node);
+                return TraversalSignal::Skip;
+            }
+            TraversalSignal::Traverse
+        }
+    }
+    let mut finder = Finder {
+        target: scope.body,
+        found: None,
+    };
+    AnyNodeRef::from(module).visit_source_order(&mut finder);
+    finder.found
+}
+
+/// `module:line:col#end_line:end_col` with an optional `#n` suffix.
+/// Module name, start and end positions of a PyCG site.
+type Site = (String, (u64, u64), (u64, u64));
+
+fn parse_site(site: &str) -> Option<Site> {
+    let base = match site.rsplit_once('#') {
+        Some((rest, n))
+            if n.bytes().all(|b| b.is_ascii_digit()) && rest.matches('#').count() == 1 =>
+        {
+            rest
+        }
+        _ => site,
+    };
+    let (rest, end_col) = base.rsplit_once(':')?;
+    let (rest, end_line) = rest.rsplit_once('#')?;
+    let (rest, col) = rest.rsplit_once(':')?;
+    let (module, line) = rest.rsplit_once(':')?;
+    Some((
+        module.to_owned(),
+        (line.parse().ok()?, col.parse().ok()?),
+        (end_line.parse().ok()?, end_col.parse().ok()?),
+    ))
+}
+
+fn role_text(parts: &[RolePart]) -> String {
+    parts
+        .iter()
+        .map(|p| match p {
+            RolePart::Text(t) => t.clone(),
+            RolePart::Flag(b) => {
+                if *b {
+                    "t".into()
+                } else {
+                    "f".into()
+                }
+            }
+            RolePart::Number(n) => n.to_string(),
+            RolePart::Parts(inner) => format!("({})", role_text(inner)),
+        })
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn construct_name(c: &Construct) -> String {
+    match c {
+        Construct::Call => "call".into(),
+        Construct::Decorator => "decorator".into(),
+        Construct::Role(parts) => format!("implicit:{}", role_text(parts)),
+    }
+}
+
+/// Give a PyCG site its callsite id; if another site already holds the same
+/// id, append the first free ordinal. PyCG output order is canonical, so the
+/// assignment is deterministic.
+fn claim(owners: &mut HashMap<String, String>, id: String, site: &str) -> String {
+    let mut candidate = id.clone();
+    let mut n = 1;
+    loop {
+        match owners.get(&candidate) {
+            None => {
+                owners.insert(candidate.clone(), site.to_owned());
+                return candidate;
+            }
+            Some(owner) if owner == site => return candidate,
+            Some(_) => {
+                n += 1;
+                candidate = format!("{id}#{n}");
+            }
+        }
+    }
+}
+
+fn diag(
+    code: &'static str,
+    severity: Severity,
+    message: String,
+    side: Side,
+    path: Option<String>,
+) -> Diagnostic {
+    Diagnostic {
+        code,
+        severity,
+        message,
+        snapshot: Some(side.name()),
+        path,
+    }
+}
+
+/// Analyze one exported snapshot. `files` are repository-relative `.py`
+/// paths; only those under `source_root` are analyzed.
+pub fn analyze(
+    dir: &Path,
+    files: &[String],
+    source_root: &str,
+    side: Side,
+) -> Result<PythonSnapshot> {
+    let root_prefix = match source_root.trim_matches('/') {
+        "" | "." => String::new(),
+        r => format!("{r}/"),
+    };
+    let mut diagnostics = Vec::new();
+    let mut counts = Counts::default();
+    let mut modules: BTreeMap<String, ParsedModule> = BTreeMap::new();
+    let mut entry_points = Vec::new();
+    for rel in files {
+        let Some(inside) = rel.strip_prefix(&root_prefix) else {
+            continue;
+        };
+        counts.python_files += 1;
+        let name = module_name(inside);
+        let text = match std::fs::read(dir.join(rel)).map(String::from_utf8) {
+            Ok(Ok(t)) => t,
+            _ => {
+                counts.parse_failures += 1;
+                diagnostics.push(diag(
+                    "RD101",
+                    Severity::Warning,
+                    "file is not valid UTF-8; skipped".into(),
+                    side,
+                    Some(rel.clone()),
+                ));
+                continue;
+            }
+        };
+        match ruff_python_parser::parse_module(&text) {
+            Ok(parsed) => {
+                entry_points.push(OsString::from(inside));
+                let index = LineIndex::from_source_text(&text);
+                modules.insert(
+                    name,
+                    ParsedModule {
+                        path: rel.clone(),
+                        text,
+                        index,
+                        ast: parsed.into_syntax(),
+                    },
+                );
+            }
+            Err(e) => {
+                counts.parse_failures += 1;
+                diagnostics.push(diag(
+                    "RD102",
+                    Severity::Warning,
+                    format!("syntax error, file skipped: {}", e.error),
+                    side,
+                    Some(rel.clone()),
+                ));
+            }
+        }
+    }
+
+    // Index callables and scopes.
+    let mut callables = BTreeMap::new();
+    let mut scopes = Vec::new();
+    for (name, module) in &modules {
+        if name.is_empty() {
+            continue;
+        }
+        let fingerprint: Vec<Stmt> = module.ast.body.iter().filter_map(strip_defs).collect();
+        callables.insert(
+            name.clone(),
+            Callable {
+                id: format!("{}:mod:{name}", side.prefix()),
+                kind: NodeKind::Module,
+                span: None,
+                text: own_text(module, &module.ast.body, None, module.ast.range),
+                fingerprint,
+            },
+        );
+        let mut seen = HashMap::new();
+        index_defs(
+            &module.ast.body,
+            name,
+            module,
+            name,
+            &mut Vec::new(),
+            &mut seen,
+            &mut callables,
+            &mut scopes,
+            side,
+        );
+        for (base, n) in seen.iter().filter(|(_, n)| **n > 1) {
+            diagnostics.push(diag("RD201", Severity::Info,
+                format!("{base} is defined {n} times in one scope; calls to it are POSSIBLE edges to every definition"),
+                side, Some(module.path.clone())));
+        }
+    }
+    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+    for symbol in callables.keys() {
+        let base = symbol.split_once('#').map_or(symbol.as_str(), |(b, _)| b);
+        groups
+            .entry(base.to_owned())
+            .or_default()
+            .push(symbol.clone());
+    }
+
+    // Run PyCG on the parsed files.
+    let cwd = dir.join(source_root);
+    let mut graph = SnapshotGraph::default();
+    if !entry_points.is_empty() {
+        let request = Request {
+            entry_points,
+            package: Some(OsString::from(".")),
+            cap: Cap::Objects(pycg_analysis::CAP_DEFAULT_OBJECTS.into()),
+            order: Order::Canonical,
+        };
+        let mut warnings = Vec::new();
+        let analysed = analyse(&request, &cwd, &mut |w| {
+            warnings.push(w.to_string_lossy().into_owned())
+        })
+        .map_err(|e| anyhow!("call graph analysis failed ({}): {e}", side.name()))?;
+        for w in warnings {
+            diagnostics.push(diag(
+                "RD301",
+                Severity::Warning,
+                format!("PyCG: {w}"),
+                side,
+                None,
+            ));
+        }
+        let results = analysed.results;
+        let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
+        for (symbol, c) in &callables {
+            nodes.insert(
+                c.id.clone(),
+                Node {
+                    id: c.id.clone(),
+                    kind: c.kind,
+                    language: "python",
+                    symbol: symbol.clone(),
+                    source: c.span.clone(),
+                },
+            );
+        }
+        let mut edges: BTreeMap<String, Edge> = BTreeMap::new();
+        // Callsite id -> the PyCG site that owns it.
+        let mut callsite_ids: HashMap<String, String> = HashMap::new();
+        let mut unresolved = Vec::new();
+
+        // Resolve a PyCG site to (caller id, callsite).
+        let locate = |site: &str, construct: &Construct| -> Option<(String, Callsite)> {
+            let (module_name, start, end) = parse_site(site)?;
+            let module = modules.get(&module_name)?;
+            let range = TextRange::new(
+                module.offset(start.0, start.1)?,
+                module.offset(end.0, end.1)?,
+            );
+            let scope = scopes
+                .iter()
+                .filter(|s| s.module == module_name && s.body.contains_range(range))
+                .min_by_key(|s| s.body.len());
+            let (caller_symbol, root) = match scope {
+                Some(s) => (s.symbol.clone(), scope_root(&module.ast, s)?),
+                None => (module_name.clone(), AnyNodeRef::from(&module.ast)),
+            };
+            let is_call = matches!(construct, Construct::Call);
+            let path = paths::find_path(root, range, &|n| {
+                !is_call || matches!(n, AnyNodeRef::ExprCall(_))
+            })
+            .unwrap_or_else(|| "?".into());
+            let kind = construct_name(construct);
+            let mut id = format!("{}:call:{caller_symbol}@{path}", side.prefix());
+            if let Some(role) = kind.strip_prefix("implicit:") {
+                id.push_str(&format!("#implicit:{role}"));
+            }
+            let caller_id = callables.get(&caller_symbol).map(|c| c.id.clone())?;
+            Some((
+                caller_id,
+                Callsite {
+                    id,
+                    source: Some(module.span(range)),
+                    construct: kind,
+                },
+            ))
+        };
+
+        for edge in &results.site_edges {
+            let Some((caller_id, mut callsite)) = locate(&edge.site, &edge.construct) else {
+                diagnostics.push(diag(
+                    "RD302",
+                    Severity::Warning,
+                    format!("call site {} could not be mapped to source", edge.site),
+                    side,
+                    None,
+                ));
+                continue;
+            };
+            callsite.id = claim(&mut callsite_ids, callsite.id, &edge.site);
+            let mut targets: Vec<String> = Vec::new();
+            for callee in &edge.callees {
+                match groups.get(callee) {
+                    Some(defs) => targets.extend(defs.iter().map(|s| callables[s].id.clone())),
+                    None => {
+                        let id = format!("{}:ext:{callee}", side.prefix());
+                        nodes.entry(id.clone()).or_insert_with(|| Node {
+                            id: id.clone(),
+                            kind: NodeKind::External,
+                            language: "python",
+                            symbol: callee.clone(),
+                            source: None,
+                        });
+                        targets.push(id);
+                    }
+                }
+            }
+            let resolution = if targets.len() == 1 {
+                Resolution::Resolved
+            } else {
+                Resolution::Possible
+            };
+            for to in targets {
+                let id = format!("{}->{to}", callsite.id);
+                edges.insert(
+                    id.clone(),
+                    Edge {
+                        id,
+                        kind: "CALLS",
+                        from: caller_id.clone(),
+                        to,
+                        resolution,
+                        callsite: callsite.clone(),
+                    },
+                );
+            }
+        }
+        for u in &results.unresolved {
+            match locate(&u.site, &Construct::Call) {
+                Some((caller, mut callsite)) => {
+                    callsite.id = claim(&mut callsite_ids, callsite.id, &u.site);
+                    unresolved.push(UnresolvedCall {
+                        caller,
+                        callsite,
+                        cause: u.cause.clone(),
+                    });
+                }
+                None => diagnostics.push(diag(
+                    "RD302",
+                    Severity::Warning,
+                    format!("unresolved site {} could not be mapped to source", u.site),
+                    side,
+                    None,
+                )),
+            }
+        }
+        unresolved.sort_by(|a, b| a.callsite.id.cmp(&b.callsite.id));
+        counts.call_edges = edges.len() as u64;
+        counts.unresolved_calls = unresolved.len() as u64;
+        graph.nodes = nodes.into_values().collect();
+        graph.edges = edges.into_values().collect();
+        graph.unresolved_calls = unresolved;
+    }
+    counts.callables = callables
+        .values()
+        .filter(|c| c.kind != NodeKind::Module)
+        .count() as u64;
+    Ok(PythonSnapshot {
+        graph,
+        callables,
+        diagnostics,
+        counts,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn module_names() {
+        assert_eq!(module_name("shop/api.py"), "shop.api");
+        assert_eq!(module_name("shop/__init__.py"), "shop");
+        assert_eq!(module_name("main.py"), "main");
+    }
+
+    #[test]
+    fn site_strings() {
+        assert_eq!(
+            parse_site("shop.api:6:11#6:40"),
+            Some(("shop.api".into(), (6, 11), (6, 40)))
+        );
+        assert_eq!(
+            parse_site("pkg.m:3:4#3:9#2"),
+            Some(("pkg.m".into(), (3, 4), (3, 9)))
+        );
+    }
+}

@@ -1,0 +1,40 @@
+[package]
+name = "ripplediff"
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+description = "Interactive behavioral diff for pull requests: change impact across two Git commits."
+repository = "https://github.com/canyoupleasecreateanaccount/RippleDiff"
+publish = false
+
+[[bin]]
+name = "ripplediff"
+path = "src/main.rs"
+
+[lib]
+name = "ripplediff"
+path = "src/lib.rs"
+
+[dependencies]
+# Call graph engine (ADR 0001), pinned to an exact commit.
+pycg-analysis = { git = "https://github.com/vitsalis/PyCG", rev = "b9c8fdfc6ce1b62ed2c3c46a4b6d93b321edcd1f" }
+# Parser version must match PyCG's pin (ADR 0001).
+ruff_python_ast = "=0.0.22"
+ruff_python_parser = "=0.0.22"
+ruff_source_file = "=0.0.22"
+ruff_text_size = "=0.0.22"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[dev-dependencies]
+tempfile = "3"
+jsonschema = { version = "0.45", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,5 @@
+[toolchain]
+# Matches PyCG's pinned toolchain (ADR 0001).
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

@@ -57,7 +57,7 @@ Options: `--comparison merge-base|direct`, `--out <dir>` (default `ripplediff-re
 
 Exit codes: `0` report written (the analysis may be partial, see `completeness`), `2` invalid input (repository, refs, missing merge-base, output directory), `3` analysis failure, `4` report write failure. A zero exit code is not a statement that the change is safe.
 
-The output format is described by [`docs/schema/analysis.schema.json`](docs/schema/analysis.schema.json) (schema 0.2, unstable before 1.0). Node ids follow [ADR 0003](docs/adr/0003-stable-node-ids.md).
+The output format is described by [`docs/schema/analysis.schema.json`](docs/schema/analysis.schema.json) (schema 0.4, unstable before 1.0). Node ids follow [ADR 0003](docs/adr/0003-stable-node-ids.md).
 
 Try it on the checkout fixture:
 

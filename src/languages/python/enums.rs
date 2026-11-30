@@ -14,7 +14,7 @@
 //! nothing is executed.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use ruff_python_ast::{self as ast, Expr, Number, Stmt, UnaryOp};
 use serde::{Deserialize, Serialize};
@@ -31,9 +31,13 @@ pub enum Lit {
     Int(i64),
     Float(f64),
     Str(String),
+    List(Vec<Lit>),
+    Tuple(Vec<Lit>),
+    Dict(Vec<(Lit, Lit)>),
 }
 
 impl Lit {
+    /// A fresh value (containers are new objects on every read).
     fn value(&self) -> Value {
         match self {
             Lit::None => Value::None,
@@ -41,6 +45,11 @@ impl Lit {
             Lit::Int(i) => Value::Int(*i),
             Lit::Float(f) => Value::Float(*f),
             Lit::Str(s) => Value::str(s),
+            Lit::List(items) => Value::list(items.iter().map(Lit::value).collect()),
+            Lit::Tuple(items) => Value::tuple(items.iter().map(Lit::value).collect()),
+            Lit::Dict(items) => {
+                Value::dict(items.iter().map(|(k, v)| (k.value(), v.value())).collect())
+            }
         }
     }
 }
@@ -138,6 +147,38 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
         {
             *self.counts.entry(n.id.to_string()).or_default() += 1;
         }
+        // A container changed in place anywhere is not a constant.
+        match expr {
+            Expr::Subscript(s) if s.ctx != ast::ExprContext::Load => {
+                if let Expr::Name(n) = s.value.as_ref() {
+                    self.unsafe_names.insert(n.id.to_string());
+                }
+            }
+            Expr::Call(c) => {
+                if let Expr::Attribute(a) = c.func.as_ref()
+                    && let Expr::Name(n) = a.value.as_ref()
+                    && matches!(
+                        a.attr.id.as_str(),
+                        "append"
+                            | "extend"
+                            | "insert"
+                            | "pop"
+                            | "remove"
+                            | "clear"
+                            | "update"
+                            | "setdefault"
+                            | "popitem"
+                            | "sort"
+                            | "reverse"
+                            | "add"
+                            | "discard"
+                    )
+                {
+                    self.unsafe_names.insert(n.id.to_string());
+                }
+            }
+            _ => {}
+        }
         ruff_python_ast::visitor::walk_expr(self, expr);
     }
 }
@@ -151,6 +192,34 @@ fn const_eval(expr: &Expr, known: &BTreeMap<String, Lit>) -> Option<Value> {
     }
     let flow = match expr {
         Expr::Name(n) => return known.get(n.id.as_str()).map(Lit::value),
+        Expr::List(l) => {
+            let items = l
+                .elts
+                .iter()
+                .map(|e| const_eval(e, known))
+                .collect::<Option<Vec<_>>>()?;
+            return (items.len() <= super::value::MAX_ITEMS).then(|| Value::list(items));
+        }
+        Expr::Tuple(l) => {
+            let items = l
+                .elts
+                .iter()
+                .map(|e| const_eval(e, known))
+                .collect::<Option<Vec<_>>>()?;
+            return (items.len() <= super::value::MAX_ITEMS).then(|| Value::tuple(items));
+        }
+        Expr::Dict(d) => {
+            let out = Value::dict(Vec::new());
+            let Value::Dict(cell) = &out else { return None };
+            for item in &d.items {
+                let k = const_eval(item.key.as_ref()?, known)?;
+                let v = const_eval(&item.value, known)?;
+                if !matches!(super::value::dict_set(cell, k, v), Flow::Value(_)) {
+                    return None;
+                }
+            }
+            return Some(out);
+        }
         Expr::UnaryOp(u) => {
             let v = const_eval(&u.operand, known)?;
             match u.op {
@@ -191,7 +260,22 @@ impl Lit {
             Value::Int(i) => Lit::Int(*i),
             Value::Float(f) => Lit::Float(*f),
             Value::Str(s) => Lit::Str(s.to_string()),
-            Value::Enum(_) => return None,
+            Value::List(l) => Lit::List(
+                l.borrow()
+                    .iter()
+                    .map(Lit::from_value)
+                    .collect::<Option<_>>()?,
+            ),
+            Value::Tuple(items) => {
+                Lit::Tuple(items.iter().map(Lit::from_value).collect::<Option<_>>()?)
+            }
+            Value::Dict(d) => Lit::Dict(
+                d.borrow()
+                    .iter()
+                    .map(|(k, v)| Some((Lit::from_value(k)?, Lit::from_value(v)?)))
+                    .collect::<Option<_>>()?,
+            ),
+            Value::Enum(_) | Value::Range(..) | Value::View(..) => return None,
         })
     }
 }
@@ -496,7 +580,7 @@ impl EnumIndex {
         if let Some(target) = &m.alias_of {
             return self.member(class, target);
         }
-        Some(Value::Enum(Arc::new(EnumMember {
+        Some(Value::Enum(Rc::new(EnumMember {
             class: class.to_owned(),
             name: m.name.clone(),
             kind: def.kind,

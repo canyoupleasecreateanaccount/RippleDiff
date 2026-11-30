@@ -1339,7 +1339,7 @@ fn a06_entry_missing_in_one_version_and_invalid_scenarios() {
         ),
         (
             "list.json",
-            serde_json::json!({"scenario_version": "0.1", "id": "s", "entry": "m.old", "inputs": {"x": [1]}}),
+            serde_json::json!({"scenario_version": "0.1", "id": "s", "entry": "m.old", "inputs": {"x": {"enum": 5}}}),
         ),
         (
             "enum.json",
@@ -1453,7 +1453,7 @@ fn differential(module: &str, cases: &[(&str, Value)], params: &dyn Fn(&str) -> 
     std::fs::write(out.path().join("m.py"), module).unwrap();
     for (i, (entry, args)) in cases.iter().enumerate() {
         let script = format!(
-            "import enum, json, m\ndef conv(a):\n    if isinstance(a, dict):\n        _, c, n = a['enum'].split('.')\n        return getattr(getattr(m, c), n)\n    return a\ntry:\n    r = m.{entry}(*[conv(a) for a in json.loads({:?})])\n    t = 'enum' if isinstance(r, enum.Enum) else type(r).__name__\n    print(json.dumps(['VALUE', t, repr(r)]))\nexcept Exception as e:\n    print(json.dumps(['ERROR', type(e).__name__, '']))\n",
+            "import enum, json, m\ndef conv(a):\n    if isinstance(a, dict):\n        if list(a) == ['enum']:\n            _, c, n = a['enum'].split('.')\n            return getattr(getattr(m, c), n)\n        if list(a) == ['tuple']:\n            return tuple(conv(x) for x in a['tuple'])\n        if list(a) == ['dict']:\n            return {{conv(k): conv(v) for k, v in a['dict']}}\n        return {{k: conv(v) for k, v in a.items()}}\n    if isinstance(a, list):\n        return [conv(x) for x in a]\n    return a\ntry:\n    r = m.{entry}(*[conv(a) for a in json.loads({:?})])\n    t = 'enum' if isinstance(r, enum.Enum) else type(r).__name__\n    print(json.dumps(['VALUE', t, repr(r)]))\nexcept Exception as e:\n    print(json.dumps(['ERROR', type(e).__name__, '']))\n",
             args.to_string()
         );
         let py = Command::new("python3")
@@ -1833,6 +1833,204 @@ def bad_spec(s):
         }
     };
     differential(module, &cases, &params);
+}
+
+/// Lists, tuples, dicts, loops and comprehensions against CPython.
+#[test]
+fn containers_and_loops_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"RATES = {"gold": 0.2, "silver": 0.1}
+TIERS = (100, 500, 1000)
+
+
+def total(items):
+    s = 0
+    for price, qty in items:
+        if qty <= 0:
+            continue
+        s += price * qty
+    return s
+
+
+def discount(tier, amount):
+    return amount * (1 - RATES.get(tier, 0.0))
+
+
+def tier_of(amount):
+    for i, limit in enumerate(TIERS):
+        if amount < limit:
+            return i
+    return len(TIERS)
+
+
+def evens(xs):
+    return [x * 2 for x in xs if x % 2 == 0]
+
+
+def index_by(rows):
+    return {r["id"]: r["name"] for r in rows}
+
+
+def counts(words):
+    c = {}
+    for w in words:
+        if w in c:
+            c[w] += 1
+        else:
+            c[w] = 1
+    return c
+
+
+def pairs(a, b):
+    return list(zip(a, b))
+
+
+def compensated(xs):
+    return sum(xs)
+
+
+def stats(xs):
+    return min(xs), max(xs), sorted(xs), any(x > 3 for x in xs), all(x > 0 for x in xs)
+
+
+def first_big(xs):
+    i = 0
+    while i < len(xs):
+        if xs[i] > 10:
+            break
+        i += 1
+    else:
+        return -1
+    return i
+
+
+def slices(s):
+    return s[1:3], s[::-1], s[-2:]
+
+
+def mutate(xs):
+    ys = xs
+    ys.append(99)
+    xs[0] = -1
+    return xs, len(ys)
+
+
+def missing(d):
+    return d["nope"]
+
+
+def out_of_range(xs):
+    return xs[10]
+
+
+def unpack(t):
+    a, b = t
+    return b, a
+
+
+def joined(words):
+    return ", ".join(w.upper() for w in words)
+
+
+def nested(d):
+    return d == {"a": [1, 2.0], "b": (3,)}
+
+
+def keys_list(d):
+    return list(d.keys()), [v for v in d.values()], sorted(d.items())
+
+
+def ranges(n):
+    return list(range(n)), list(range(10, 0, -3)), 5 in range(0, 10, 5)
+
+
+def lexi(a, b):
+    return a < b
+
+
+def splits(s):
+    return s.split(), s.split(","), s.replace("a", "b")
+
+
+def bad_key(d):
+    d[[1]] = 2
+    return d
+"#;
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "total",
+            serde_json::json!([[[9.99, 2], [5.0, 0], [1.5, 3]]]),
+        ),
+        ("discount", serde_json::json!(["gold", 100])),
+        ("discount", serde_json::json!(["bronze", 100])),
+        ("tier_of", serde_json::json!([450])),
+        ("tier_of", serde_json::json!([5000])),
+        ("evens", serde_json::json!([[1, 2, 3, 4]])),
+        (
+            "index_by",
+            serde_json::json!([[{"id": 2, "name": "b"}, {"id": 1, "name": "a"}]]),
+        ),
+        ("counts", serde_json::json!([["a", "b", "a"]])),
+        ("pairs", serde_json::json!([[1, 2, 3], ["x", "y"]])),
+        (
+            "compensated",
+            serde_json::json!([[0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]]),
+        ),
+        (
+            "compensated",
+            serde_json::json!([[1, 0.1, 0.2, 1e100, -1e100]]),
+        ),
+        ("compensated", serde_json::json!([[0.1, 1e16, 1, -1e16]])),
+        ("stats", serde_json::json!([[3, 1, 4, 1, 5]])),
+        ("first_big", serde_json::json!([[1, 20, 3]])),
+        ("first_big", serde_json::json!([[1, 2]])),
+        ("slices", serde_json::json!(["hello"])),
+        ("slices", serde_json::json!([{"tuple": [1, 2, 3, 4]}])),
+        ("mutate", serde_json::json!([[1, 2]])),
+        ("missing", serde_json::json!([{"a": 1}])),
+        ("out_of_range", serde_json::json!([[1]])),
+        ("unpack", serde_json::json!([{"tuple": [1, "x"]}])),
+        ("unpack", serde_json::json!([[1, 2, 3]])),
+        ("joined", serde_json::json!([["a", "bc"]])),
+        (
+            "nested",
+            serde_json::json!([{"b": {"tuple": [3]}, "a": [1, 2]}]),
+        ),
+        ("keys_list", serde_json::json!([{"z": 1, "a": 2}])),
+        ("ranges", serde_json::json!([4])),
+        ("lexi", serde_json::json!([[1, 2, 3], [1, 2]])),
+        (
+            "lexi",
+            serde_json::json!([{"tuple": [1, "a"]}, {"tuple": [1, 2]}]),
+        ),
+        ("splits", serde_json::json!([" a,b  c "])),
+        ("bad_key", serde_json::json!([{}])),
+    ];
+    let params = |entry: &str| -> Vec<&'static str> {
+        match entry {
+            "discount" => vec!["tier", "amount"],
+            "tier_of" => vec!["amount"],
+            "index_by" => vec!["rows"],
+            "counts" | "joined" => vec!["words"],
+            "pairs" | "lexi" => vec!["a", "b"],
+            "unpack" => vec!["t"],
+            "slices" | "splits" => vec!["s"],
+            "missing" | "nested" | "keys_list" | "bad_key" => vec!["d"],
+            "ranges" => vec!["n"],
+            _ => vec!["xs"],
+        }
+    };
+    let params2 = move |entry: &str| -> Vec<&'static str> {
+        if entry == "total" {
+            vec!["items"]
+        } else {
+            params(entry)
+        }
+    };
+    differential(module, &cases, &params2);
 }
 
 #[test]
@@ -2270,6 +2468,40 @@ fn enum_members_and_strings_flow_through_scenarios_and_exploration() {
             assert_eq!(changed, shipped && !partner, "{entry}: {c}");
         }
     }
+    // Lists of members are generated; loops, dict updates and sum() are simulated.
+    let s = ex
+        .iter()
+        .find(|e| e["entry"] == "shop3.api.refund_summary")
+        .unwrap();
+    let names: Vec<&str> = s["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["statuses", "channel"]);
+    let case = s["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| {
+            c["inputs"]["statuses"]["repr"]
+                == "[<Status.PAID: 2>, <Status.NEW: 1>, <Status.SHIPPED: 3>]"
+                && c["inputs"]["channel"]["repr"] == "''"
+        })
+        .unwrap();
+    assert_eq!(
+        case["before"]["result"]["repr"],
+        "{'refund': 1, 'none': 2, 'total': 3}"
+    );
+    assert_eq!(
+        case["after"]["result"]["repr"],
+        "{'refund': 2, 'none': 1, 'total': 3}"
+    );
+    assert_eq!(
+        case["after"]["result"]["json"],
+        r#"{"refund":2,"none":1,"total":3}"#
+    );
 }
 
 #[test]

@@ -35,7 +35,7 @@ ruff_text_size = "=0.0.22"
 anyhow = "1"
 clap = { version = "4", features = ["derive"], optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = { version = "3", optional = true }
 
 [dev-dependencies]

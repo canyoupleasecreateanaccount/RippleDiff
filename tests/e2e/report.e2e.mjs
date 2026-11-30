@@ -219,6 +219,19 @@ async function waitDone(page) {
   const paid = await page.evaluate(() => window.__RIPPLEDIFF__.lastRun.run);
   assert.equal(paid.before.result.text, `Refund IT'S "PARTNER"`);
   assert.equal(paid.after.result.repr, `'Refund IT\\'S "PARTNER"'`);
+  // A list input (JSON) with Enum members inside.
+  await page.selectOption('[data-testid="entry"]', 'shop3.api.refund_summary');
+  await page.selectOption('select[aria-label="statuses type"]', 'list');
+  await page.selectOption('select[aria-label="channel type"]', 'str');
+  await page.fill('[data-testid="input-statuses"]', '[{"enum": "shop3.models.Status.SHIPPED"}, {"enum": "shop3.models.Status.NEW"}');
+  assert.match(await page.textContent('.rd-scenarios'), /JSON expected/);
+  await page.fill('[data-testid="input-statuses"]', '[{"enum": "shop3.models.Status.SHIPPED"}, {"enum": "shop3.models.Status.NEW"}]');
+  await page.fill('[data-testid="input-channel"]', 'web');
+  await page.click('[data-testid="run"]');
+  await waitDone(page);
+  const summary = await page.evaluate(() => window.__RIPPLEDIFF__.lastRun.run);
+  assert.equal(summary.before.result.repr, "{'refund': 0, 'none': 2, 'total': 2}");
+  assert.equal(summary.after.result.repr, "{'refund': 1, 'none': 1, 'total': 2}");
   // Exploration in the browser gives the same cases as the CLI.
   await page.click('[data-testid="explore-all"]');
   await page.waitForFunction(() => window.__RIPPLEDIFF__.lastExplore, null, { timeout: 60000 });

@@ -26,6 +26,11 @@ for i, side in enumerate(["before", "after"]):
         good = got == want[i]
         ok &= good
         print(f"{'ok ' if good else 'BAD'} {side} {status} {channel}: {got!r}")
+    statuses = [models.Status.PAID, models.Status.SHIPPED, models.Status.NEW]
+    want = [{"refund": 1, "none": 2, "total": 3}, {"refund": 2, "none": 1, "total": 3}][i]
+    got = api.refund_summary(statuses, "web")
+    ok &= got == want
+    print(f"{'ok ' if got == want else 'BAD'} {side} refund_summary: {got!r}")
     sys.path.pop(0)
 print("PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

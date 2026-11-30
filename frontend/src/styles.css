@@ -165,3 +165,5 @@ legend { color: var(--muted); font-size: 12.5px; }
 .rd-table tbody tr:hover { background: var(--accent-bg); }
 .cmp-different td:nth-child(5) { color: var(--diff); font-weight: 600; }
 .cmp-not_comparable td:nth-child(5) { color: var(--unknown); }
+
+.rd-json { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; width: 100%; min-width: 0; resize: vertical; }

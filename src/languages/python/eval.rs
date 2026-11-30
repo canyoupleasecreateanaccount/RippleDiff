@@ -5,9 +5,10 @@
 //! chained comparisons, `not`, `and`/`or`, conditional expressions,
 //! `if/elif/else`, `return`, `raise` of a named exception, calls to
 //! functions in the snapshot (positional, keyword, literal defaults),
-//! `min`/`max`/`abs`/`len`/`str`, str values and ASCII str methods, Enum
-//! members (resolved through imports, see `enums`), `is` and `in`, and stubs
-//! for any callee symbol.
+//! the builtins in [`SIMULATED_CALLS`], str values, Enum members and module
+//! constants (resolved through imports, see `enums`), lists, tuples, dicts,
+//! `for`/`while` loops and comprehensions, `is` and `in`, and stubs for any
+//! callee symbol.
 //!
 //! Unknown values do not stop evaluation: independent values stay valid,
 //! and a value that depends on an unknown is unknown. A control decision
@@ -46,6 +47,55 @@ pub trait SimEnv {
     /// Module that defines a function symbol.
     fn module_of(&self, symbol: &str) -> Option<&str>;
 }
+
+/// Builtins and methods the evaluator computes itself (never stubbed by
+/// exploration or suggested as stubs in the report).
+pub const SIMULATED_CALLS: &[&str] = &[
+    "<builtin>.min",
+    "<builtin>.max",
+    "<builtin>.abs",
+    "<builtin>.len",
+    "<builtin>.str",
+    "<builtin>.int",
+    "<builtin>.float",
+    "<builtin>.bool",
+    "<builtin>.round",
+    "<builtin>.sum",
+    "<builtin>.any",
+    "<builtin>.all",
+    "<builtin>.sorted",
+    "<builtin>.list",
+    "<builtin>.tuple",
+    "<builtin>.dict",
+    "<builtin>.range",
+    "<builtin>.enumerate",
+    "<builtin>.zip",
+    "<builtin>.str.lower",
+    "<builtin>.str.upper",
+    "<builtin>.str.strip",
+    "<builtin>.str.lstrip",
+    "<builtin>.str.rstrip",
+    "<builtin>.str.startswith",
+    "<builtin>.str.endswith",
+    "<builtin>.str.split",
+    "<builtin>.str.replace",
+    "<builtin>.str.join",
+    "<builtin>.list.append",
+    "<builtin>.list.extend",
+    "<builtin>.list.insert",
+    "<builtin>.list.pop",
+    "<builtin>.list.index",
+    "<builtin>.list.count",
+    "<builtin>.list.copy",
+    "<builtin>.dict.get",
+    "<builtin>.dict.keys",
+    "<builtin>.dict.values",
+    "<builtin>.dict.items",
+    "<builtin>.dict.pop",
+    "<builtin>.dict.setdefault",
+    "<builtin>.dict.update",
+    "<builtin>.dict.copy",
+];
 
 /// `None` is an unknown value.
 pub type Val = Option<Value>;
@@ -112,6 +162,24 @@ enum Ctl {
     Normal,
     Return(Val),
     Blocked(String),
+    Break,
+    Continue,
+}
+
+/// What a comprehension produces.
+enum CompKind<'e> {
+    List(&'e Expr),
+    Dict(&'e Expr, &'e Expr),
+    /// `any(...)` (false) or `all(...)` (true) over a generator: lazy.
+    AnyAll(&'e Expr, bool),
+}
+
+/// How a comprehension ended.
+enum CompEnd {
+    Done,
+    /// any/all decided early.
+    Decided(bool),
+    Unknown(String),
 }
 
 struct Frame<'a> {
@@ -262,7 +330,7 @@ impl<'s> Interp<'s> {
         *n += 1;
         let occurrence = *n;
         let (status, value, reason) = match v {
-            Ok(Some(x)) => (CellStatus::Value, Some(x.clone()), None),
+            Ok(Some(x)) => (CellStatus::Value, Some(x.deep_copy()), None),
             Ok(None) => (CellStatus::Unknown, None, self.reason.clone()),
             Err(Abort::Raise { exc, msg }) => {
                 (CellStatus::Error, None, Some(format!("{exc}: {msg}")))
@@ -396,7 +464,7 @@ impl<'s> Interp<'s> {
         let out = match ctl {
             Err(e) => Err(e),
             Ok(Ctl::Return(v)) => Ok(v),
-            Ok(Ctl::Normal) => Ok(Some(Value::None)),
+            Ok(Ctl::Normal | Ctl::Break | Ctl::Continue) => Ok(Some(Value::None)),
             Ok(Ctl::Blocked(reason)) => {
                 frame.blocked = Some(reason.clone());
                 Ok(self.unknown(reason))
@@ -420,22 +488,21 @@ impl<'s> Interp<'s> {
                     self.eval(f, &s.value, depth)?;
                 }
                 Stmt::Assign(s) => {
-                    let [Expr::Name(target)] = s.targets.as_slice() else {
-                        return Ok(Ctl::Blocked(
-                            "only single-name assignment is in the simulation subset".into(),
-                        ));
-                    };
                     let id = self.id(f, "expr", s.value.range(), b'e');
                     let v = self.eval(f, &s.value, depth);
-                    self.record(
-                        f,
-                        id,
-                        NodeKind::Expression,
-                        target.id.to_string(),
-                        &v,
-                        Provenance::Computed,
-                    );
-                    f.env.insert(target.id.to_string(), v?);
+                    let label = s
+                        .targets
+                        .iter()
+                        .map(|t| f.module.text[t.range()].to_owned())
+                        .collect::<Vec<_>>()
+                        .join(" = ");
+                    self.record(f, id, NodeKind::Expression, label, &v, Provenance::Computed);
+                    let v = v?;
+                    for target in &s.targets {
+                        if let Some(ctl) = self.assign(f, target, v.clone(), depth)? {
+                            return Ok(ctl);
+                        }
+                    }
                 }
                 Stmt::AnnAssign(s) => {
                     let (Some(value), Expr::Name(target)) = (&s.value, s.target.as_ref()) else {
@@ -455,9 +522,33 @@ impl<'s> Interp<'s> {
                     );
                     f.env.insert(target.id.to_string(), v?);
                 }
+                Stmt::AugAssign(s) if matches!(s.target.as_ref(), Expr::Subscript(_)) => {
+                    let Expr::Subscript(sub) = s.target.as_ref() else {
+                        unreachable!()
+                    };
+                    let id = self.id(f, "expr", stmt.range(), b'a');
+                    let obj = self.eval(f, &sub.value, depth)?;
+                    let key = self.eval(f, &sub.slice, depth)?;
+                    let (Some(obj), Some(key)) = (obj, key) else {
+                        return Ok(Ctl::Blocked(
+                            "item update on an unknown container or key".into(),
+                        ));
+                    };
+                    let old = self.flow(value::index(&obj, &key))?;
+                    let rhs = self.eval(f, &s.value, depth);
+                    let v = rhs.and_then(|r| self.binop(s.op, old, r));
+                    let label = f.module.text[s.target.range()].to_owned();
+                    self.record(f, id, NodeKind::Expression, label, &v, Provenance::Computed);
+                    let Some(v) = v? else {
+                        return Ok(Ctl::Blocked("item update with an unknown value".into()));
+                    };
+                    if let Some(ctl) = self.store_item(&obj, key, v)? {
+                        return Ok(ctl);
+                    }
+                }
                 Stmt::AugAssign(s) => {
                     let Expr::Name(target) = s.target.as_ref() else {
-                        return Ok(Ctl::Blocked("augmented assignment to a non-name".into()));
+                        return Ok(Ctl::Blocked("augmented assignment to an attribute".into()));
                     };
                     let id = self.id(f, "expr", stmt.range(), b'a');
                     let old = match f.env.get(target.id.as_str()) {
@@ -470,7 +561,23 @@ impl<'s> Interp<'s> {
                         }
                     };
                     let rhs = self.eval(f, &s.value, depth);
-                    let v = rhs.and_then(|r| self.binop(s.op, old, r));
+                    // `items += other` extends a list in place (aliases see it).
+                    let v = match (&old, &rhs, s.op) {
+                        (Some(Value::List(l)), Ok(Some(r)), Operator::Add) => {
+                            match value::iterate(r) {
+                                Ok(more) => {
+                                    if l.borrow().len() + more.len() > value::MAX_ITEMS {
+                                        Ok(self.unknown("list grew beyond the item limit"))
+                                    } else {
+                                        l.borrow_mut().extend(more);
+                                        Ok(old.clone())
+                                    }
+                                }
+                                Err(e) => self.flow(e),
+                            }
+                        }
+                        _ => rhs.and_then(|r| self.binop(s.op, old, r)),
+                    };
                     self.record(
                         f,
                         id,
@@ -481,6 +588,96 @@ impl<'s> Interp<'s> {
                     );
                     f.env.insert(target.id.to_string(), v?);
                 }
+                Stmt::For(s) => {
+                    if s.is_async {
+                        return Ok(Ctl::Blocked(
+                            "async for is outside the simulation subset".into(),
+                        ));
+                    }
+                    let iterable = self.eval(f, &s.iter, depth)?;
+                    let Some(iterable) = iterable else {
+                        return Ok(Ctl::Blocked(
+                            "unknown iterable: the loop cannot be followed".into(),
+                        ));
+                    };
+                    let items = match value::iterate(&iterable) {
+                        Ok(items) => items,
+                        Err(flow) => {
+                            self.flow(flow)?;
+                            return Ok(Ctl::Blocked(self.reason.clone().unwrap_or_default()));
+                        }
+                    };
+                    let mut broke = false;
+                    for item in items {
+                        self.step()?;
+                        if let Some(ctl) = self.assign(f, &s.target, Some(item), depth)? {
+                            return Ok(ctl);
+                        }
+                        match self.block(f, &s.body, depth)? {
+                            Ctl::Normal | Ctl::Continue => {}
+                            Ctl::Break => {
+                                broke = true;
+                                break;
+                            }
+                            other => return Ok(other),
+                        }
+                    }
+                    if !broke {
+                        match self.block(f, &s.orelse, depth)? {
+                            Ctl::Normal => {}
+                            other => return Ok(other),
+                        }
+                    }
+                }
+                Stmt::While(s) => {
+                    let mut broke = false;
+                    loop {
+                        self.step()?;
+                        let id = self.id(f, "cond", s.test.range(), b'e');
+                        let v = self.eval(f, &s.test, depth);
+                        let rec = match &v {
+                            Ok(x) => Ok(x.as_ref().map(|x| Value::Bool(x.truthy()))),
+                            Err(Abort::Raise { exc, msg }) => Err(Abort::Raise {
+                                exc: exc.clone(),
+                                msg: msg.clone(),
+                            }),
+                            Err(Abort::Budget(r)) => Err(Abort::Budget(r.clone())),
+                        };
+                        self.record(
+                            f,
+                            id,
+                            NodeKind::Condition,
+                            "while".into(),
+                            &rec,
+                            Provenance::Computed,
+                        );
+                        match v? {
+                            Some(x) if x.truthy() => {}
+                            Some(_) => break,
+                            None => {
+                                return Ok(Ctl::Blocked(
+                                    "unknown loop condition: the loop cannot be followed".into(),
+                                ));
+                            }
+                        }
+                        match self.block(f, &s.body, depth)? {
+                            Ctl::Normal | Ctl::Continue => {}
+                            Ctl::Break => {
+                                broke = true;
+                                break;
+                            }
+                            other => return Ok(other),
+                        }
+                    }
+                    if !broke {
+                        match self.block(f, &s.orelse, depth)? {
+                            Ctl::Normal => {}
+                            other => return Ok(other),
+                        }
+                    }
+                }
+                Stmt::Break(_) => return Ok(Ctl::Break),
+                Stmt::Continue(_) => return Ok(Ctl::Continue),
                 Stmt::Return(s) => {
                     let id = self.id(f, "ret", stmt.range(), b'r');
                     let v = match &s.value {
@@ -726,13 +923,7 @@ impl<'s> Interp<'s> {
                                 ast::CmpOp::Eq => value::compare(CmpOp::Eq, l, r),
                                 ast::CmpOp::NotEq => value::compare(CmpOp::NotEq, l, r),
                                 ast::CmpOp::Is | ast::CmpOp::IsNot => value::identical(l, r),
-                                ast::CmpOp::In | ast::CmpOp::NotIn => match as_str(r) {
-                                    Some(h) => value::contains_str(l, h),
-                                    None => value::unknown(format!(
-                                        "'in' on a {} is outside the simulation subset",
-                                        r.type_name()
-                                    )),
-                                },
+                                ast::CmpOp::In | ast::CmpOp::NotIn => value::contains(l, r),
                             },
                             _ => Flow::Unknown(String::new()),
                         };
@@ -810,6 +1001,84 @@ impl<'s> Interp<'s> {
                 }
             }
             Expr::Call(call) => self.call(f, expr, call, depth),
+            Expr::List(l) => {
+                let mut items = Vec::new();
+                for e in l.elts.iter() {
+                    if matches!(e, Expr::Starred(_)) {
+                        return Ok(self.unknown("starred items are outside the simulation subset"));
+                    }
+                    let Some(v) = self.eval(f, e, depth)? else { return Ok(None) };
+                    items.push(v);
+                }
+                Ok(Some(Value::list(items)))
+            }
+            Expr::Tuple(l) => {
+                let mut items = Vec::new();
+                for e in l.elts.iter() {
+                    if matches!(e, Expr::Starred(_)) {
+                        return Ok(self.unknown("starred items are outside the simulation subset"));
+                    }
+                    let Some(v) = self.eval(f, e, depth)? else { return Ok(None) };
+                    items.push(v);
+                }
+                Ok(Some(Value::tuple(items)))
+            }
+            Expr::Dict(d) => {
+                let out = Value::dict(Vec::new());
+                let Value::Dict(cell) = &out else { unreachable!() };
+                for item in &d.items {
+                    let Some(k) = &item.key else {
+                        return Ok(self.unknown("**unpacking in a dict is outside the simulation subset"));
+                    };
+                    let Some(k) = self.eval(f, k, depth)? else { return Ok(None) };
+                    let Some(v) = self.eval(f, &item.value, depth)? else { return Ok(None) };
+                    self.flow(value::dict_set(cell, k, v))?;
+                }
+                Ok(Some(out))
+            }
+            Expr::Subscript(s) => {
+                let Some(obj) = self.eval(f, &s.value, depth)? else { return Ok(None) };
+                if let Expr::Slice(sl) = s.slice.as_ref() {
+                    let mut bound = |e: &Option<Box<Expr>>| -> R<Val> {
+                        match e {
+                            Some(e) => self.eval(f, e, depth),
+                            None => Ok(Some(Value::None)),
+                        }
+                    };
+                    let (lo, hi, st) = (bound(&sl.lower)?, bound(&sl.upper)?, bound(&sl.step)?);
+                    let (Some(lo), Some(hi), Some(st)) = (lo, hi, st) else { return Ok(None) };
+                    return self.flow(value::slice(&obj, &lo, &hi, &st));
+                }
+                let Some(key) = self.eval(f, &s.slice, depth)? else { return Ok(None) };
+                self.flow(value::index(&obj, &key))
+            }
+            Expr::ListComp(c) => {
+                let mut acc = Vec::new();
+                match self.comprehension(f, &c.generators, 0, &CompKind::List(&c.elt), &mut acc, depth)? {
+                    CompEnd::Unknown(r) => Ok(self.unknown(r)),
+                    _ => Ok(Some(Value::list(acc.into_iter().map(|(_, v)| v).collect()))),
+                }
+            }
+            Expr::DictComp(c) => {
+                let mut acc = Vec::new();
+                let Some(key) = c.key.as_deref() else {
+                    return Ok(self.unknown("dict unpacking in a comprehension is outside the simulation subset"));
+                };
+                match self.comprehension(f, &c.generators, 0, &CompKind::Dict(key, &c.value), &mut acc, depth)? {
+                    CompEnd::Unknown(r) => Ok(self.unknown(r)),
+                    _ => {
+                        let out = Value::dict(Vec::new());
+                        let Value::Dict(cell) = &out else { unreachable!() };
+                        for (k, v) in acc {
+                            self.flow(value::dict_set(cell, k, v))?;
+                        }
+                        Ok(Some(out))
+                    }
+                }
+            }
+            Expr::Generator(_) => Ok(self.unknown(
+                "generator expressions are simulated only as the argument of sum, min, max, any, all, sorted, list, tuple or str.join",
+            )),
             Expr::FString(fs) => self.fstring(f, fs, depth),
             Expr::BytesLiteral(_) => {
                 Ok(self.unknown("bytes values are outside the simulation subset"))
@@ -821,6 +1090,451 @@ impl<'s> Interp<'s> {
                     "expression {kind} is outside the simulation subset"
                 )))
             }
+        }
+    }
+
+    /// Bind `v` to an assignment target. `Some(ctl)` stops the block.
+    fn assign(&mut self, f: &mut Frame<'_>, target: &Expr, v: Val, depth: usize) -> R<Option<Ctl>> {
+        match target {
+            Expr::Name(n) => {
+                f.env.insert(n.id.to_string(), v);
+                Ok(None)
+            }
+            Expr::Tuple(_) | Expr::List(_) => {
+                let elts = match target {
+                    Expr::Tuple(x) => &x.elts,
+                    Expr::List(x) => &x.elts,
+                    _ => unreachable!(),
+                };
+                if elts.iter().any(|e| matches!(e, Expr::Starred(_))) {
+                    return Ok(Some(Ctl::Blocked(
+                        "starred assignment is outside the simulation subset".into(),
+                    )));
+                }
+                let items = match &v {
+                    Some(v) => Some(match value::iterate(v) {
+                        Ok(items) => items,
+                        Err(e) => {
+                            self.flow(e)?;
+                            return Ok(Some(Ctl::Blocked(self.reason.clone().unwrap_or_default())));
+                        }
+                    }),
+                    None => None,
+                };
+                if let Some(items) = &items
+                    && items.len() != elts.len()
+                {
+                    let msg = if items.len() > elts.len() {
+                        format!("too many values to unpack (expected {})", elts.len())
+                    } else {
+                        format!(
+                            "not enough values to unpack (expected {}, got {})",
+                            elts.len(),
+                            items.len()
+                        )
+                    };
+                    return Err(Abort::Raise {
+                        exc: "ValueError".into(),
+                        msg,
+                    });
+                }
+                for (i, e) in elts.iter().enumerate() {
+                    let item = items.as_ref().map(|x| x[i].clone());
+                    if let Some(ctl) = self.assign(f, e, item, depth)? {
+                        return Ok(Some(ctl));
+                    }
+                }
+                Ok(None)
+            }
+            Expr::Subscript(s) => {
+                let obj = self.eval(f, &s.value, depth)?;
+                let key = self.eval(f, &s.slice, depth)?;
+                match (obj, key, v) {
+                    (Some(obj), Some(key), Some(v)) => self.store_item(&obj, key, v),
+                    _ => Ok(Some(Ctl::Blocked(
+                        "item assignment with an unknown container, key or value".into(),
+                    ))),
+                }
+            }
+            _ => Ok(Some(Ctl::Blocked(format!(
+                "assignment to {} is outside the simulation subset",
+                f.module.text[target.range()].to_owned()
+            )))),
+        }
+    }
+
+    /// `obj[key] = v` for lists and dicts.
+    fn store_item(&mut self, obj: &Value, key: Value, v: Value) -> R<Option<Ctl>> {
+        match obj {
+            Value::Dict(d) => {
+                self.flow(value::dict_set(d, key, v))?;
+                Ok(None)
+            }
+            Value::List(l) => {
+                let len = l.borrow().len() as i64;
+                let i = match key {
+                    Value::Int(i) => i,
+                    Value::Bool(b) => b as i64,
+                    other => {
+                        return Err(Abort::Raise {
+                            exc: "TypeError".into(),
+                            msg: format!(
+                                "list indices must be integers or slices, not {}",
+                                other.type_name()
+                            ),
+                        });
+                    }
+                };
+                let j = if i < 0 { i + len } else { i };
+                if !(0..len).contains(&j) {
+                    return Err(Abort::Raise {
+                        exc: "IndexError".into(),
+                        msg: "list assignment index out of range".into(),
+                    });
+                }
+                l.borrow_mut()[j as usize] = v;
+                Ok(None)
+            }
+            other => Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: format!(
+                    "'{}' object does not support item assignment",
+                    other.type_name()
+                ),
+            }),
+        }
+    }
+
+    /// Evaluate comprehension generators from `idx`, collecting into `acc`
+    /// (values, or key/value pairs). Names bound by the comprehension do not
+    /// leak into the function.
+    fn comprehension(
+        &mut self,
+        f: &mut Frame<'_>,
+        gens: &[ast::Comprehension],
+        idx: usize,
+        kind: &CompKind<'_>,
+        acc: &mut Vec<(Value, Value)>,
+        depth: usize,
+    ) -> R<CompEnd> {
+        let Some(g) = gens.get(idx) else {
+            match kind {
+                CompKind::List(e) => {
+                    let Some(v) = self.eval(f, e, depth)? else {
+                        return Ok(CompEnd::Unknown(
+                            self.reason
+                                .clone()
+                                .unwrap_or_else(|| "unknown element".into()),
+                        ));
+                    };
+                    acc.push((Value::None, v));
+                }
+                CompKind::Dict(k, v) => {
+                    let (Some(k), Some(v)) = (self.eval(f, k, depth)?, self.eval(f, v, depth)?)
+                    else {
+                        return Ok(CompEnd::Unknown(
+                            self.reason.clone().unwrap_or_else(|| "unknown item".into()),
+                        ));
+                    };
+                    acc.push((k, v));
+                }
+                CompKind::AnyAll(e, all) => {
+                    let Some(v) = self.eval(f, e, depth)? else {
+                        return Ok(CompEnd::Unknown(
+                            self.reason
+                                .clone()
+                                .unwrap_or_else(|| "unknown element".into()),
+                        ));
+                    };
+                    if v.truthy() != *all {
+                        return Ok(CompEnd::Decided(!*all));
+                    }
+                }
+            }
+            if acc.len() > value::MAX_ITEMS {
+                return Ok(CompEnd::Unknown(
+                    "comprehension produced too many items".into(),
+                ));
+            }
+            return Ok(CompEnd::Done);
+        };
+        if g.is_async {
+            return Ok(CompEnd::Unknown(
+                "async comprehensions are outside the simulation subset".into(),
+            ));
+        }
+        let Some(iterable) = self.eval(f, &g.iter, depth)? else {
+            return Ok(CompEnd::Unknown(
+                self.reason
+                    .clone()
+                    .unwrap_or_else(|| "unknown iterable".into()),
+            ));
+        };
+        let items = match value::iterate(&iterable) {
+            Ok(items) => items,
+            Err(e) => {
+                self.flow(e)?;
+                return Ok(CompEnd::Unknown(self.reason.clone().unwrap_or_default()));
+            }
+        };
+        let mut names = Vec::new();
+        collect_names(&g.target, &mut names);
+        let saved: Vec<(String, Option<Val>)> = names
+            .iter()
+            .map(|n| (n.clone(), f.env.get(n).cloned()))
+            .collect();
+        let mut end = CompEnd::Done;
+        'items: for item in items {
+            self.step()?;
+            if let Some(ctl) = self.assign(f, &g.target, Some(item), depth)? {
+                end = CompEnd::Unknown(match ctl {
+                    Ctl::Blocked(r) => r,
+                    _ => "unsupported comprehension target".into(),
+                });
+                break;
+            }
+            for cond in &g.ifs {
+                match self.eval(f, cond, depth)? {
+                    Some(c) if c.truthy() => {}
+                    Some(_) => continue 'items,
+                    None => {
+                        end = CompEnd::Unknown(
+                            self.reason
+                                .clone()
+                                .unwrap_or_else(|| "unknown condition".into()),
+                        );
+                        break 'items;
+                    }
+                }
+            }
+            match self.comprehension(f, gens, idx + 1, kind, acc, depth)? {
+                CompEnd::Done => {}
+                other => {
+                    end = other;
+                    break;
+                }
+            }
+        }
+        for (n, old) in saved {
+            match old {
+                Some(v) => {
+                    f.env.insert(n, v);
+                }
+                None => {
+                    f.env.remove(&n);
+                }
+            }
+        }
+        Ok(end)
+    }
+
+    /// Items of a call's only argument when it is a generator expression.
+    fn generator_items(
+        &mut self,
+        f: &mut Frame<'_>,
+        g: &ast::ExprGenerator,
+        depth: usize,
+    ) -> R<Option<Vec<Value>>> {
+        let mut acc = Vec::new();
+        match self.comprehension(
+            f,
+            &g.generators,
+            0,
+            &CompKind::List(&g.elt),
+            &mut acc,
+            depth,
+        )? {
+            CompEnd::Unknown(r) => {
+                self.reason = Some(r);
+                Ok(None)
+            }
+            _ => Ok(Some(acc.into_iter().map(|(_, v)| v).collect())),
+        }
+    }
+
+    /// Methods of lists and dicts; `None` when `obj` is neither.
+    fn container_method(&mut self, obj: &Value, method: &str, args: &[Value]) -> Option<R<Val>> {
+        let raise = |exc: &str, msg: String| {
+            Some(Err(Abort::Raise {
+                exc: exc.into(),
+                msg,
+            }))
+        };
+        match obj {
+            Value::List(l) => Some(match (method, args) {
+                ("append", [x]) => {
+                    if l.borrow().len() >= value::MAX_ITEMS {
+                        return Some(Ok(self.unknown("list grew beyond the item limit")));
+                    }
+                    l.borrow_mut().push(x.clone());
+                    Ok(Some(Value::None))
+                }
+                ("extend", [x]) => match value::iterate(x) {
+                    Ok(more) => {
+                        if l.borrow().len() + more.len() > value::MAX_ITEMS {
+                            return Some(Ok(self.unknown("list grew beyond the item limit")));
+                        }
+                        l.borrow_mut().extend(more);
+                        Ok(Some(Value::None))
+                    }
+                    Err(e) => self.flow(e),
+                },
+                ("insert", [i, x]) => {
+                    let Value::Int(i) = i else {
+                        return Some(Ok(
+                            self.unknown("list.insert with a non-int index is outside the subset")
+                        ));
+                    };
+                    let len = l.borrow().len() as i64;
+                    let j = if *i < 0 {
+                        (i + len).max(0)
+                    } else {
+                        (*i).min(len)
+                    };
+                    l.borrow_mut().insert(j as usize, x.clone());
+                    Ok(Some(Value::None))
+                }
+                ("pop", []) => match l.borrow_mut().pop() {
+                    Some(v) => Ok(Some(v)),
+                    None => return raise("IndexError", "pop from empty list".into()),
+                },
+                ("pop", [Value::Int(i)]) => {
+                    let len = l.borrow().len() as i64;
+                    let j = if *i < 0 { i + len } else { *i };
+                    if !(0..len).contains(&j) {
+                        return raise("IndexError", "pop index out of range".into());
+                    }
+                    Ok(Some(l.borrow_mut().remove(j as usize)))
+                }
+                ("index", [x]) => {
+                    let items = l.borrow().clone();
+                    for (i, item) in items.iter().enumerate() {
+                        match value::equals(item, x) {
+                            Ok(true) => return Some(Ok(Some(Value::Int(i as i64)))),
+                            Ok(false) => {}
+                            Err(e) => return Some(self.flow(e)),
+                        }
+                    }
+                    return raise("ValueError", format!("{x} is not in list"));
+                }
+                ("count", [x]) => {
+                    let items = l.borrow().clone();
+                    let mut n = 0;
+                    for item in &items {
+                        match value::equals(item, x) {
+                            Ok(true) => n += 1,
+                            Ok(false) => {}
+                            Err(e) => return Some(self.flow(e)),
+                        }
+                    }
+                    Ok(Some(Value::Int(n)))
+                }
+                ("copy", []) => Ok(Some(Value::list(l.borrow().clone()))),
+                _ => Ok(self.unknown(format!(
+                    "list.{method}() with these arguments is outside the simulation subset"
+                ))),
+            }),
+            Value::Dict(d) => Some(match (method, args) {
+                ("get", [k]) | ("get", [k, _]) => {
+                    let found = match value::dict_find(&d.borrow(), k) {
+                        Ok(found) => found,
+                        Err(e) => return Some(self.flow(e)),
+                    };
+                    Ok(Some(match found {
+                        Some(i) => d.borrow()[i].1.clone(),
+                        None => args.get(1).cloned().unwrap_or(Value::None),
+                    }))
+                }
+                ("keys", []) => Ok(Some(Value::View(
+                    value::ViewKind::Keys,
+                    d.borrow().iter().map(|(k, _)| k.clone()).collect(),
+                ))),
+                ("values", []) => Ok(Some(Value::View(
+                    value::ViewKind::Values,
+                    d.borrow().iter().map(|(_, v)| v.clone()).collect(),
+                ))),
+                ("items", []) => Ok(Some(Value::View(
+                    value::ViewKind::Items,
+                    d.borrow()
+                        .iter()
+                        .map(|(k, v)| Value::tuple(vec![k.clone(), v.clone()]))
+                        .collect(),
+                ))),
+                ("pop", [k]) | ("pop", [k, _]) => {
+                    let found = match value::dict_find(&d.borrow(), k) {
+                        Ok(found) => found,
+                        Err(e) => return Some(self.flow(e)),
+                    };
+                    match (found, args.get(1)) {
+                        (Some(i), _) => Ok(Some(d.borrow_mut().remove(i).1)),
+                        (None, Some(default)) => Ok(Some(default.clone())),
+                        (None, None) => return raise("KeyError", k.to_string()),
+                    }
+                }
+                ("setdefault", [k]) | ("setdefault", [k, _]) => {
+                    let found = match value::dict_find(&d.borrow(), k) {
+                        Ok(found) => found,
+                        Err(e) => return Some(self.flow(e)),
+                    };
+                    match found {
+                        Some(i) => Ok(Some(d.borrow()[i].1.clone())),
+                        None => {
+                            let v = args.get(1).cloned().unwrap_or(Value::None);
+                            if let Err(e) = self.flow(value::dict_set(d, k.clone(), v.clone())) {
+                                return Some(Err(e));
+                            }
+                            Ok(Some(v))
+                        }
+                    }
+                }
+                ("update", [Value::Dict(other)]) => {
+                    let pairs = other.borrow().clone();
+                    for (k, v) in pairs {
+                        if let Err(e) = self.flow(value::dict_set(d, k, v)) {
+                            return Some(Err(e));
+                        }
+                    }
+                    Ok(Some(Value::None))
+                }
+                ("copy", []) => Ok(Some(Value::dict(d.borrow().clone()))),
+                _ => Ok(self.unknown(format!(
+                    "dict.{method}() with these arguments is outside the simulation subset"
+                ))),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Builtins that consume a whole iterable.
+    fn consume(
+        &mut self,
+        name: &str,
+        receiver: &Option<(Val, String)>,
+        items: Vec<Value>,
+    ) -> R<Val> {
+        match name {
+            "sum" => self.flow(value::sum(&items, &Value::Int(0))),
+            "min" | "max" => match items.len() {
+                0 => Err(Abort::Raise {
+                    exc: "ValueError".into(),
+                    msg: format!("{name}() iterable argument is empty"),
+                }),
+                1 => Ok(items.into_iter().next()),
+                _ => self.flow(value::min_max(name == "min", &items)),
+            },
+            "sorted" => self.flow(value::sorted(items)),
+            "list" => Ok(Some(Value::list(items))),
+            "tuple" => Ok(Some(Value::tuple(items))),
+            "join" => {
+                let sep = receiver
+                    .as_ref()
+                    .and_then(|(o, _)| o.as_ref())
+                    .and_then(as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.flow(value::join(&sep, &items))
+            }
+            other => Ok(self.unknown(format!("{other}() is outside the simulation subset"))),
         }
     }
 
@@ -928,6 +1642,50 @@ impl<'s> Interp<'s> {
         {
             receiver = Some((self.eval(f, &a.value, depth)?, a.attr.id.to_string()));
         }
+        // A generator expression as the only argument of a builtin that
+        // consumes it (any/all lazily, the others fully).
+        if let [Expr::Generator(g)] = &*call.arguments.args
+            && call.arguments.keywords.is_empty()
+        {
+            let builtin = match (&receiver, self.snap.call_targets(id).map(Vec::as_slice)) {
+                (Some((Some(obj), m)), _) if m == "join" && as_str(obj).is_some() => {
+                    Some("join".to_owned())
+                }
+                (None, Some([t])) => t.strip_prefix("<builtin>.").map(str::to_owned),
+                _ => None,
+            };
+            match builtin.as_deref() {
+                Some(name @ ("any" | "all"))
+                    if !self.stubs.contains_key(&format!("<builtin>.{name}")) =>
+                {
+                    let mut acc = Vec::new();
+                    let all = name == "all";
+                    return match self.comprehension(
+                        f,
+                        &g.generators,
+                        0,
+                        &CompKind::AnyAll(&g.elt, all),
+                        &mut acc,
+                        depth,
+                    )? {
+                        CompEnd::Done => Ok(Some(Value::Bool(all))),
+                        CompEnd::Decided(b) => Ok(Some(Value::Bool(b))),
+                        CompEnd::Unknown(r) => Ok(self.unknown(r)),
+                    };
+                }
+                Some("sum" | "min" | "max" | "sorted" | "list" | "tuple" | "join") => {
+                    let Some(items) = self.generator_items(f, g, depth)? else {
+                        return Ok(None);
+                    };
+                    return self.consume(builtin.as_deref().unwrap_or_default(), &receiver, items);
+                }
+                _ => {
+                    return Ok(
+                        self.unknown("this generator expression is outside the simulation subset")
+                    );
+                }
+            }
+        }
         let mut args = Vec::new();
         for a in call.arguments.args.iter() {
             if matches!(a, Expr::Starred(_)) {
@@ -975,6 +1733,22 @@ impl<'s> Interp<'s> {
             let s = as_str(obj).unwrap_or_default().to_owned();
             return self.flow(value::str_method(&s, method, &known));
         }
+        if let Some((Some(obj), method)) = &receiver
+            && matches!(obj, Value::List(_) | Value::Dict(_))
+        {
+            if !kwargs.is_empty() {
+                return Ok(
+                    self.unknown("keyword arguments to list/dict methods are outside the subset")
+                );
+            }
+            if args.iter().any(Option::is_none) {
+                return Ok(None);
+            }
+            let known: Vec<Value> = args.iter().flatten().cloned().collect();
+            if let Some(r) = self.container_method(obj, method, &known) {
+                return r;
+            }
+        }
         let targets = self.snap.call_targets(id).cloned().unwrap_or_default();
         let callee = match targets.as_slice() {
             [] => {
@@ -994,7 +1768,7 @@ impl<'s> Interp<'s> {
                 callee: callee.clone(),
                 args: all_args,
             });
-            return Ok(Some(v.clone()));
+            return Ok(Some(v.deep_copy()));
         }
         if let Some(builtin) = callee.strip_prefix("<builtin>.") {
             if !kwargs.is_empty() {
@@ -1007,14 +1781,61 @@ impl<'s> Interp<'s> {
             }
             let known: Vec<Value> = args.iter().flatten().cloned().collect();
             return match (builtin, known.as_slice()) {
+                ("min" | "max" | "sum" | "sorted" | "list" | "tuple", [one]) => {
+                    let items = match value::iterate(one) {
+                        Ok(items) => items,
+                        Err(e) => return self.flow(e),
+                    };
+                    self.consume(builtin, &None, items)
+                }
+                ("sum", [it, start]) => match value::iterate(it) {
+                    Ok(items) => self.flow(value::sum(&items, start)),
+                    Err(e) => self.flow(e),
+                },
                 ("min", _) => self.flow(value::min_max(true, &known)),
                 ("max", _) => self.flow(value::min_max(false, &known)),
+                ("any" | "all", [one]) => match value::iterate(one) {
+                    Ok(items) => {
+                        let all = builtin == "all";
+                        Ok(Some(Value::Bool(if all { items.iter().all(Value::truthy) } else { items.iter().any(Value::truthy) })))
+                    }
+                    Err(e) => self.flow(e),
+                },
+                ("list", []) => Ok(Some(Value::list(Vec::new()))),
+                ("tuple", []) => Ok(Some(Value::tuple(Vec::new()))),
+                ("dict", []) => Ok(Some(Value::dict(Vec::new()))),
+                ("range", _) => self.flow(value::make_range(&known)),
+                ("enumerate", [it]) | ("enumerate", [it, _]) => {
+                    let start = match known.get(1) {
+                        None => 0,
+                        Some(Value::Int(i)) => *i,
+                        Some(_) => return Ok(self.unknown("enumerate with a non-int start is outside the subset")),
+                    };
+                    match value::iterate(it) {
+                        Ok(items) => Ok(Some(Value::View(
+                            value::ViewKind::Enumerate,
+                            items.into_iter().enumerate().map(|(i, v)| Value::tuple(vec![Value::Int(start + i as i64), v])).collect(),
+                        ))),
+                        Err(e) => self.flow(e),
+                    }
+                }
+                ("zip", seqs) if !seqs.is_empty() => {
+                    let mut lists = Vec::new();
+                    for s in seqs {
+                        match value::iterate(s) {
+                            Ok(items) => lists.push(items),
+                            Err(e) => return self.flow(e),
+                        }
+                    }
+                    let n = lists.iter().map(Vec::len).min().unwrap_or(0);
+                    Ok(Some(Value::View(
+                        value::ViewKind::Zip,
+                        (0..n).map(|i| Value::tuple(lists.iter().map(|l| l[i].clone()).collect())).collect(),
+                    )))
+                }
                 ("abs", [Value::Float(x)]) => Ok(Some(Value::Float(x.abs()))),
                 ("abs", [Value::Int(i)]) => Ok(i.checked_abs().map(Value::Int).or_else(|| self.unknown("integer overflow beyond i64"))),
-                ("len", [v]) => match as_str(v) {
-                    Some(s) => Ok(Some(Value::Int(s.chars().count() as i64))),
-                    None => Ok(self.unknown(format!("len() of a {} is outside the simulation subset", v.type_name()))),
-                },
+                ("len", [v]) => self.flow(value::length(v)),
                 ("int", [v]) => self.flow(value::to_int(v)),
                 ("float", [v]) => self.flow(value::to_float(v)),
                 ("bool", [v]) => Ok(Some(Value::Bool(v.truthy()))),
@@ -1121,4 +1942,15 @@ fn local_names(def: &ast::StmtFunctionDef) -> std::collections::HashSet<String> 
     }
     v.visit_body(&def.body);
     v.0
+}
+
+/// Names bound by an assignment target.
+fn collect_names(target: &Expr, out: &mut Vec<String>) {
+    match target {
+        Expr::Name(n) => out.push(n.id.to_string()),
+        Expr::Tuple(t) => t.elts.iter().for_each(|e| collect_names(e, out)),
+        Expr::List(t) => t.elts.iter().for_each(|e| collect_names(e, out)),
+        Expr::Starred(s) => collect_names(&s.value, out),
+        _ => {}
+    }
 }

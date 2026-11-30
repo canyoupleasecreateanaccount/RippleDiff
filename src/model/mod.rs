@@ -354,6 +354,10 @@ pub struct TypedValue {
     /// The member symbol of an `enum` value, e.g. `shop.models.Color.RED`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
+    /// A `list`, `tuple` or `dict` as scenario JSON text (text keeps
+    /// `1.0` apart from `1`, which a parsed JSON number would not).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json: Option<String>,
 }
 
 impl TypedValue {
@@ -368,6 +372,12 @@ impl TypedValue {
             },
             symbol: match v {
                 Value::Enum(m) => Some(m.symbol()),
+                _ => None,
+            },
+            json: match v {
+                Value::List(_) | Value::Tuple(_) | Value::Dict(_) => {
+                    Some(crate::simulation::to_json(v).to_string())
+                }
                 _ => None,
             },
         }

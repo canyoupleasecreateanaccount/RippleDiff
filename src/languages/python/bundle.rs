@@ -49,6 +49,9 @@ pub struct BundleData {
     /// Enum classes and the import names that refer to them.
     #[serde(default)]
     pub enums: EnumIndex,
+    /// Calls the evaluator computes itself (for the report's stub list).
+    #[serde(default)]
+    pub simulated_calls: Vec<String>,
 }
 
 impl PythonSnapshot {
@@ -155,6 +158,10 @@ impl PythonSnapshot {
             methods: methods.into_iter().collect(),
             flow,
             enums: self.enums.slice(&modules_used),
+            simulated_calls: super::eval::SIMULATED_CALLS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
         }
     }
 }

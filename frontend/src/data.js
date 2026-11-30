@@ -126,9 +126,6 @@ export function simulatableFunctions(data) {
   return [...out].sort();
 }
 
-// Builtins and str methods the evaluator computes itself.
-const SIMULATED_CALLS = new Set(['min', 'max', 'abs', 'len', 'str', 'int', 'float', 'bool', 'round', 'str.lower', 'str.upper', 'str.strip', 'str.lstrip', 'str.rstrip', 'str.startswith', 'str.endswith'].map((n) => `<builtin>.${n}`));
-
 /** Callees in the slice that cannot be simulated without a stub. */
 export function stubCandidates(data, entry) {
   const out = new Set();
@@ -137,6 +134,7 @@ export function stubCandidates(data, entry) {
     if (!b) continue;
     const defined = new Set(b.scopes.map((s) => s.symbol));
     const methods = new Set(b.methods);
+    const simulated = new Set(b.simulated_calls || []);
     const reach = new Set([entry]);
     const queue = [entry];
     while (queue.length) {
@@ -145,7 +143,7 @@ export function stubCandidates(data, entry) {
         const owner = site.split(':').slice(2).join(':').split('@')[0];
         if (owner !== f) continue;
         for (const t of targets) {
-          const supported = SIMULATED_CALLS.has(t) || Boolean(b.enums?.classes?.[t]);
+          const supported = simulated.has(t) || Boolean(b.enums?.classes?.[t]);
           const exception = /^<builtin>\..*(Error|Exception|Warning)$/.test(t);
           if (defined.has(t) && !methods.has(t)) {
             if (!reach.has(t)) {

@@ -2,7 +2,8 @@
 // (float), so values are kept as {type, text} and serialized by hand:
 // floats always carry a decimal point or exponent.
 
-export const TYPES = ['float', 'int', 'bool', 'str', 'enum', 'None'];
+export const TYPES = ['float', 'int', 'bool', 'str', 'enum', 'list', 'tuple', 'dict', 'None'];
+const CONTAINERS = new Set(['list', 'tuple', 'dict']);
 const MAX_STR = 10000;
 const ENUM_SYMBOL = /^[A-Za-z_][\w.]*\.[A-Za-z_]\w*$/;
 
@@ -16,8 +17,22 @@ export function fromJson(v, source) {
   }
   if (v === 'FILL_ME') return { type: 'float', text: '' };
   if (typeof v === 'string') return { type: 'str', text: v };
-  if (v && typeof v === 'object' && typeof v.enum === 'string' && Object.keys(v).length === 1) return { type: 'enum', text: v.enum };
+  if (Array.isArray(v)) return { type: 'list', text: rawJson(v) };
+  if (v && typeof v === 'object') {
+    const keys = Object.keys(v);
+    if (keys.length === 1 && keys[0] === 'enum' && typeof v.enum === 'string') return { type: 'enum', text: v.enum };
+    if (keys.length === 1 && keys[0] === 'tuple' && Array.isArray(v.tuple)) return { type: 'tuple', text: rawJson(v.tuple) };
+    return { type: 'dict', text: rawJson(v) };
+  }
   return { type: 'invalid', text: JSON.stringify(v) };
+}
+
+/** JSON text of a value parsed by parseSpec, keeping number source text. */
+function rawJson(v) {
+  if (v && typeof v === 'object' && '__num' in v) return v.__src ?? String(v.__num);
+  if (Array.isArray(v)) return `[${v.map(rawJson).join(', ')}]`;
+  if (v && typeof v === 'object') return `{${Object.entries(v).map(([k, x]) => `${JSON.stringify(k)}: ${rawJson(x)}`).join(', ')}}`;
+  return JSON.stringify(v);
 }
 
 /** Editor value from a reported typed value ({type, repr, text?, symbol?}). */
@@ -25,6 +40,11 @@ export function editorValue(v) {
   if (!v || v.type === 'NoneType') return { type: 'None', text: '' };
   if (v.type === 'str') return { type: 'str', text: v.text ?? '' };
   if (v.type === 'enum') return { type: 'enum', text: v.symbol ?? '' };
+  if (CONTAINERS.has(v.type) && v.json != null) {
+    // Tuples come as {"tuple": [...]}; the editor shows the list inside.
+    const text = v.type === 'tuple' ? v.json.replace(/^\{"tuple":/, '').replace(/\}$/, '') : v.json;
+    return { type: v.type, text };
+  }
   return { type: v.type, text: v.repr };
 }
 
@@ -41,6 +61,18 @@ export function check(value) {
       return value.text.length <= MAX_STR ? null : `at most ${MAX_STR} characters`;
     case 'enum':
       return ENUM_SYMBOL.test(value.text) ? null : 'choose a member';
+    case 'list':
+    case 'tuple':
+    case 'dict': {
+      let parsed;
+      try {
+        parsed = JSON.parse(value.text);
+      } catch {
+        return 'JSON expected';
+      }
+      if (value.type === 'dict') return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? null : 'JSON object expected';
+      return Array.isArray(parsed) ? null : 'JSON array expected';
+    }
     case 'None':
       return null;
     default:
@@ -55,6 +87,11 @@ export function toJsonText(value) {
       return JSON.stringify(value.text);
     case 'enum':
       return `{"enum": ${JSON.stringify(t)}}`;
+    case 'list':
+    case 'dict':
+      return t;
+    case 'tuple':
+      return `{"tuple": ${t}}`;
     case 'int':
       return String(BigInt(t)).replace(/^\+/, '');
     case 'float': {

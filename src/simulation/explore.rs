@@ -17,7 +17,7 @@ use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Number, Operator, Stmt, StmtFunctionDef};
 
 use crate::languages::python::enums::dotted;
-use crate::languages::python::eval::{SimEnv, literal_default};
+use crate::languages::python::eval::{SIMULATED_CALLS, SimEnv, literal_default};
 use crate::languages::python::value::Value;
 use crate::model::{
     CaseResult, Comparison3, Exploration, ExploreCase, ExploreCounts, ExploreDimension, NodeKind,
@@ -170,24 +170,7 @@ fn boundaries(env: &dyn SimEnv, functions: &[String]) -> BTreeSet<String> {
             continue;
         }
         for t in env.call_targets(id).into_iter().flatten() {
-            let supported = matches!(
-                t.as_str(),
-                "<builtin>.min"
-                    | "<builtin>.max"
-                    | "<builtin>.abs"
-                    | "<builtin>.len"
-                    | "<builtin>.str"
-                    | "<builtin>.int"
-                    | "<builtin>.float"
-                    | "<builtin>.bool"
-                    | "<builtin>.round"
-            );
-            let str_method = t.strip_prefix("<builtin>.str.").is_some_and(|m| {
-                matches!(
-                    m,
-                    "lower" | "upper" | "strip" | "lstrip" | "rstrip" | "startswith" | "endswith"
-                )
-            });
+            let supported = SIMULATED_CALLS.contains(&t.as_str());
             let exception = t.strip_prefix("<builtin>.").is_some_and(|n| {
                 n.ends_with("Error") || n.ends_with("Exception") || n.ends_with("Warning")
             });
@@ -195,7 +178,7 @@ fn boundaries(env: &dyn SimEnv, functions: &[String]) -> BTreeSet<String> {
                 && !env.is_method(t)
                 && !is_placeholder(env.function(t).map(|f| f.0));
             let enum_class = env.enums().classes.contains_key(t);
-            if !supported && !str_method && !enum_class && !exception && !simulatable {
+            if !supported && !enum_class && !exception && !simulatable {
                 out.insert(t.clone());
             }
         }
@@ -255,6 +238,51 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
             }
             format!("literal:{}", serde_json::Value::Array(values))
         }
+        Expr::Subscript(s)
+            if dotted(&s.value).is_some_and(|p| {
+                matches!(
+                    *p.last().unwrap_or(&""),
+                    "list" | "List" | "Sequence" | "Iterable" | "Collection" | "MutableSequence"
+                )
+            }) =>
+        {
+            format!("list:{}", annotation_type(env, module, Some(&s.slice))?)
+        }
+        Expr::Subscript(s)
+            if dotted(&s.value).is_some_and(|p| {
+                matches!(*p.last().unwrap_or(&""), "dict" | "Dict" | "Mapping")
+            }) =>
+        {
+            let Expr::Tuple(kv) = s.slice.as_ref() else {
+                return Some("?".into());
+            };
+            let [k, v] = &*kv.elts else {
+                return Some("?".into());
+            };
+            let tags = [
+                annotation_type(env, module, Some(k))?,
+                annotation_type(env, module, Some(v))?,
+            ];
+            format!("dict:{}", serde_json::json!(tags))
+        }
+        Expr::Subscript(s)
+            if dotted(&s.value)
+                .is_some_and(|p| matches!(*p.last().unwrap_or(&""), "tuple" | "Tuple")) =>
+        {
+            let elts: Vec<&Expr> = match s.slice.as_ref() {
+                Expr::Tuple(t) => t.elts.iter().collect(),
+                other => vec![other],
+            };
+            if let [one, Expr::EllipsisLiteral(_)] = elts.as_slice() {
+                format!("tuples:{}", annotation_type(env, module, Some(one))?)
+            } else {
+                let tags: Option<Vec<String>> = elts
+                    .iter()
+                    .map(|e| annotation_type(env, module, Some(e)))
+                    .collect();
+                format!("tuple:{}", serde_json::json!(tags?))
+            }
+        }
         Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Optional")) => {
             format!("optional:{}", annotation_type(env, module, Some(&s.slice))?)
         }
@@ -293,6 +321,74 @@ fn candidates(
         values.insert(values.len().min(1), Value::None);
         values.truncate(cap);
         return Some(values);
+    }
+    // Containers: a few small ones built from the element candidates.
+    for (prefix, tuple) in [("list:", false), ("tuples:", true)] {
+        if let Some(inner) = ty.and_then(|t| t.strip_prefix(prefix)) {
+            let e = candidates(Some(inner), lits, 3, envs)?;
+            let make = |items: Vec<Value>| {
+                if tuple {
+                    Value::tuple(items)
+                } else {
+                    Value::list(items)
+                }
+            };
+            let mut shapes = vec![make(Vec::new())];
+            if let Some(a) = e.first() {
+                shapes.push(make(vec![a.clone()]));
+            }
+            if e.len() >= 2 {
+                shapes.push(make(vec![e[0].clone(), e[1].clone()]));
+                shapes.push(make(vec![
+                    e[1].clone(),
+                    e[0].clone(),
+                    e[e.len() - 1].clone(),
+                ]));
+            }
+            shapes.truncate(cap);
+            return Some(shapes);
+        }
+    }
+    if let Some(json) = ty.and_then(|t| t.strip_prefix("tuple:")) {
+        let tags: Vec<String> = serde_json::from_str(json).ok()?;
+        let per: Vec<Vec<Value>> = tags
+            .iter()
+            .map(|t| candidates(Some(t), lits, cap, envs))
+            .collect::<Option<_>>()?;
+        if per.iter().any(Vec::is_empty) {
+            return None;
+        }
+        let base: Vec<Value> = per.iter().map(|c| c[0].clone()).collect();
+        out.push(Value::tuple(base.clone()));
+        for (i, c) in per.iter().enumerate() {
+            for v in c.iter().skip(1) {
+                let mut items = base.clone();
+                items[i] = v.clone();
+                push(&mut out, Value::tuple(items));
+            }
+        }
+        out.truncate(cap);
+        return Some(out);
+    }
+    if let Some(json) = ty.and_then(|t| t.strip_prefix("dict:")) {
+        let tags: Vec<String> = serde_json::from_str(json).ok()?;
+        let [kt, vt] = tags.as_slice() else {
+            return None;
+        };
+        let ks = candidates(Some(kt), lits, 3, envs)?;
+        let vs = candidates(Some(vt), lits, 3, envs)?;
+        out.push(Value::dict(Vec::new()));
+        if let (Some(k), Some(v)) = (ks.first(), vs.first()) {
+            out.push(Value::dict(vec![(k.clone(), v.clone())]));
+        }
+        if ks.len() >= 2 && vs.len() >= 2 && !ks[0].same(&ks[1]) {
+            out.push(Value::dict(vec![
+                (ks[0].clone(), vs[1].clone()),
+                (ks[1].clone(), vs[0].clone()),
+            ]));
+        }
+        out.truncate(cap);
+        return Some(out);
     }
     if let Some(json) = ty.and_then(|t| t.strip_prefix("literal:")) {
         let items: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
@@ -697,6 +793,16 @@ mod tests {
         );
         let lit = candidates(Some(r#"literal:["a",2]"#), &lits, 10, &[]).unwrap();
         assert_eq!(lit, vec![Value::str("a"), Value::Int(2)]);
+        let lists = candidates(Some("list:int"), &lits, 10, &[]).unwrap();
+        assert_eq!(
+            lists.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            ["[]", "[10]", "[10, 9]", "[9, 10, 11]"]
+        );
+        let dicts = candidates(Some(r#"dict:["str","bool"]"#), &lits, 10, &[]).unwrap();
+        assert_eq!(
+            dicts.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            ["{}", "{'admin': False}", "{'admin': True, '': False}"]
+        );
         assert!(candidates(Some("list"), &lits, 10, &[]).is_none());
     }
 }

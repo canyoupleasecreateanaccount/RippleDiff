@@ -1678,7 +1678,16 @@
             "int",
             "float",
             "str",
-            "enum"
+            "enum",
+            "list",
+            "tuple",
+            "dict",
+            "range",
+            "dict_keys",
+            "dict_values",
+            "dict_items",
+            "enumerate",
+            "zip"
           ]
         },
         "repr": {
@@ -1691,6 +1700,10 @@
         "symbol": {
           "type": "string",
           "description": "The member symbol of an enum value."
+        },
+        "json": {
+          "type": "string",
+          "description": "A list, tuple or dict as scenario JSON text."
         }
       }
     }

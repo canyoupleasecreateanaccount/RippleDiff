@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/canyoupleasecreateanaccount/RippleDiff/docs/schema/scenario.schema.json",
   "title": "RippleDiff scenario",
-  "description": "Input for `ripplediff analyze --scenario`. Values are Python None, bool, int (no decimal point), float (with a decimal point), str (a JSON string) or an Enum member ({\"enum\": \"pkg.module.Class.MEMBER\"}, looked up in each version). Inputs bind by parameter name; stubs replace a callee symbol (as reported in analysis.json) with a fixed value. Version-specific maps override the shared ones.",
+  "description": "Input for `ripplediff analyze --scenario`. Values are Python None, bool, int (no decimal point), float (with a decimal point), str (a JSON string), list (array), dict (object, or {\"dict\": [[key, value], ...]} for other keys), tuple ({\"tuple\": [...]}) or an Enum member ({\"enum\": \"pkg.module.Class.MEMBER\"}, looked up in each version). Inputs bind by parameter name; stubs replace a callee symbol (as reported in analysis.json) with a fixed value. Version-specific maps override the shared ones.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -92,6 +92,12 @@
           "maxLength": 10000
         },
         {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/value"
+          }
+        },
+        {
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -103,9 +109,50 @@
               "pattern": "^[A-Za-z_][A-Za-z0-9_.]*\\.[A-Za-z_][A-Za-z0-9_]*$"
             }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tuple"
+          ],
+          "properties": {
+            "tuple": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/value"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "dict"
+          ],
+          "properties": {
+            "dict": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                  "$ref": "#/$defs/value"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/value"
+          }
         }
       ],
-      "description": "JSON integers bind as Python int, numbers with a decimal point or exponent as float, strings as str; {\"enum\": symbol} is an Enum member."
+      "description": "JSON integers bind as Python int, numbers with a decimal point or exponent as float, strings as str, arrays as list, objects as dict with str keys; {\"tuple\": [...]} is a tuple, {\"dict\": [[key, value], ...]} a dict with any keys and {\"enum\": symbol} an Enum member."
     }
   }
 }

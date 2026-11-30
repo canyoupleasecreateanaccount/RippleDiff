@@ -25,9 +25,11 @@ use crate::diff;
 use crate::error::InputError;
 use crate::languages::python::PythonSnapshot;
 use crate::languages::python::eval::{self, Abort, Interp, Limits, SimEnv, Val};
-use std::sync::Arc;
+use std::rc::Rc;
 
-use crate::languages::python::value::{EnumKind, EnumMember, MAX_STR_LEN, Value};
+use crate::languages::python::value::{
+    EnumKind, EnumMember, Flow, MAX_ITEMS, MAX_STR_LEN, Value, dict_set,
+};
 use crate::model::{
     Cell, CellComparison, CellState, CellStatus, Comparison3, NodeKind, ParamBinding, Provenance,
     ResultComparison, RunStatus, ScenarioRun, SideRun, StubCallRecord, TypedValue,
@@ -44,6 +46,8 @@ const HARD_MAX_STEPS: u64 = 1_000_000;
 const DEFAULT_MAX_DEPTH: usize = 64;
 const HARD_MAX_DEPTH: usize = 200;
 const FILL_ME: &str = "FILL_ME";
+/// One-key objects with these names are markers, not dicts.
+const RESERVED_KEYS: [&str; 3] = ["enum", "tuple", "dict"];
 
 #[derive(Deserialize, Debug, Clone, Default)]
 #[serde(deny_unknown_fields)]
@@ -92,7 +96,7 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
             let symbol = o["enum"].as_str().unwrap_or_default();
             match symbol.rsplit_once('.') {
                 // Resolved against each version when the scenario runs.
-                Some((class, name)) if !class.is_empty() && !name.is_empty() => Ok(Value::Enum(Arc::new(EnumMember {
+                Some((class, name)) if !class.is_empty() && !name.is_empty() => Ok(Value::Enum(Rc::new(EnumMember {
                     class: class.to_owned(),
                     name: name.to_owned(),
                     kind: EnumKind::Plain,
@@ -102,7 +106,41 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
                 _ => Err(InputError(format!("{what}: enum member must be a full symbol like \"pkg.module.Color.RED\"")).into()),
             }
         }
-        other => Err(InputError(format!("{what}: {other} is not a supported value (use null, true/false, an integer, a number with a decimal point, a string or {{\"enum\": \"pkg.module.Class.MEMBER\"}})")).into()),
+        serde_json::Value::Array(items) => {
+            if items.len() > MAX_ITEMS {
+                return Err(InputError(format!("{what}: more than {MAX_ITEMS} items")).into());
+            }
+            Ok(Value::list(items.iter().map(|x| json_value(x, what)).collect::<Result<_>>()?))
+        }
+        serde_json::Value::Object(o) if o.len() == 1 && o.get("tuple").is_some_and(|x| x.is_array()) => {
+            let items = o["tuple"].as_array().map(Vec::as_slice).unwrap_or_default();
+            Ok(Value::tuple(items.iter().map(|x| json_value(x, what)).collect::<Result<_>>()?))
+        }
+        serde_json::Value::Object(o) if o.len() == 1 && o.get("dict").is_some_and(|x| x.is_array()) => {
+            let out = Value::dict(Vec::new());
+            let Value::Dict(cell) = &out else { unreachable!() };
+            for pair in o["dict"].as_array().map(Vec::as_slice).unwrap_or_default() {
+                let Some([k, v]) = pair.as_array().map(Vec::as_slice).and_then(|p| <&[_; 2]>::try_from(p).ok()) else {
+                    return Err(InputError(format!("{what}: \"dict\" must be a list of [key, value] pairs")).into());
+                };
+                let flow = dict_set(cell, json_value(k, what)?, json_value(v, what)?);
+                if !matches!(flow, Flow::Value(_)) {
+                    return Err(InputError(format!("{what}: invalid dict key {k}")).into());
+                }
+            }
+            Ok(out)
+        }
+        serde_json::Value::Object(o) if !(o.len() == 1 && o.keys().all(|k| RESERVED_KEYS.contains(&k.as_str()))) => {
+            if o.len() > MAX_ITEMS {
+                return Err(InputError(format!("{what}: more than {MAX_ITEMS} items")).into());
+            }
+            Ok(Value::dict(
+                o.iter()
+                    .map(|(k, v)| Ok((Value::str(k), json_value(v, what)?)))
+                    .collect::<Result<_>>()?,
+            ))
+        }
+        other => Err(InputError(format!("{what}: {other} is not a supported value (use null, true/false, an integer, a number with a decimal point, a string, a list, an object (dict), {{\"tuple\": [...]}}, {{\"dict\": [[key, value], ...]}} or {{\"enum\": \"pkg.module.Class.MEMBER\"}})")).into()),
     }
 }
 
@@ -116,6 +154,35 @@ pub fn to_json(v: &Value) -> serde_json::Value {
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
         Value::Str(s) => serde_json::Value::String(s.to_string()),
         Value::Enum(m) => serde_json::json!({ "enum": m.symbol() }),
+        Value::List(l) => serde_json::Value::Array(l.borrow().iter().map(to_json).collect()),
+        Value::Tuple(items) => {
+            serde_json::json!({ "tuple": items.iter().map(to_json).collect::<Vec<_>>() })
+        }
+        Value::Dict(d) => {
+            let d = d.borrow();
+            let keys: Option<Vec<&str>> = d
+                .iter()
+                .map(|(k, _)| match k {
+                    Value::Str(s) => Some(&**s),
+                    _ => None,
+                })
+                .collect();
+            // A one-key object named like a marker would read back as the marker.
+            match keys {
+                Some(keys) if !(keys.len() == 1 && RESERVED_KEYS.contains(&keys[0])) => {
+                    serde_json::Value::Object(
+                        keys.iter()
+                            .zip(d.iter())
+                            .map(|(k, (_, v))| ((*k).to_owned(), to_json(v)))
+                            .collect(),
+                    )
+                }
+                _ => serde_json::json!({
+                    "dict": d.iter().map(|(k, v)| serde_json::json!([to_json(k), to_json(v)])).collect::<Vec<_>>()
+                }),
+            }
+        }
+        Value::Range(..) | Value::View(..) => serde_json::Value::String(v.to_string()),
     }
 }
 

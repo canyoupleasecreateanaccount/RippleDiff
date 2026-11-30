@@ -16,10 +16,14 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+use std::collections::BTreeSet;
+
+use analysis::value;
 use languages::python::{self, Side};
 use model::{
     AnalysisReport, Analyzer, ChangeStatus, Comparison, ComparisonMode, Completeness, Diagnostic,
-    ImpactKind, Severity, Snapshots, StaticStatus, Tool,
+    EdgeKind, ImpactKind, Severity, Snapshots, StaticStatus, Tool, ValueFlow, ValueImpact,
+    ValueNode,
 };
 
 pub const EXIT_OK: i32 = 0;
@@ -182,6 +186,122 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<AnalysisReport> {
         impacts.push(analysis::impact(&c.symbol, b, a, args.max_nodes));
     }
 
+    // Value and control impact (v0.2).
+    let mut value_impacts = Vec::new();
+    let mut scope_before: BTreeSet<String> = BTreeSet::new();
+    let mut scope_after: BTreeSet<String> = BTreeSet::new();
+    let mut flow_truncated = false;
+    for (c, impact) in changed.iter().zip(impacts.iter_mut()) {
+        let run = |snap: &python::PythonSnapshot, present: bool| {
+            present.then(|| {
+                value::traverse(&snap.flow, &snap.flow.returns_of(&c.symbol), args.max_nodes)
+            })
+        };
+        let tb = run(&before, c.before_id.is_some());
+        let ta = run(&after, c.after_id.is_some());
+        flow_truncated |=
+            tb.as_ref().is_some_and(|t| t.truncated) || ta.as_ref().is_some_and(|t| t.truncated);
+        let proven_b = tb
+            .as_ref()
+            .map(|t| value::proven_functions(&before.flow, t))
+            .unwrap_or_default();
+        let proven_a = ta
+            .as_ref()
+            .map(|t| value::proven_functions(&after.flow, t))
+            .unwrap_or_default();
+        for caller in &mut impact.callers {
+            let flow = if caller.snapshots.contains(&"after") {
+                &after.flow
+            } else {
+                &before.flow
+            };
+            caller.value_flow =
+                if proven_a.contains(&caller.symbol) || proven_b.contains(&caller.symbol) {
+                    ValueFlow::Proven
+                } else if !flow.functions.contains(&caller.symbol)
+                    || flow.incomplete.contains_key(&caller.symbol)
+                {
+                    ValueFlow::Unknown
+                } else {
+                    ValueFlow::None
+                };
+            if caller.snapshots.contains(&"before") {
+                scope_before.insert(caller.symbol.clone());
+            }
+            if caller.snapshots.contains(&"after") {
+                scope_after.insert(caller.symbol.clone());
+            }
+        }
+        if c.before_id.is_some() {
+            scope_before.insert(c.symbol.clone());
+        }
+        if c.after_id.is_some() {
+            scope_after.insert(c.symbol.clone());
+        }
+        let nodes = |snap: &python::PythonSnapshot,
+                     t: &Option<value::Traversal>,
+                     scope: &mut BTreeSet<String>|
+         -> Vec<ValueNode> {
+            let Some(t) = t else { return Vec::new() };
+            let mut v: Vec<ValueNode> = t
+                .reached
+                .iter()
+                .filter_map(|(id, r)| {
+                    let n = snap.flow.nodes.get(id)?;
+                    scope.insert(n.function.clone());
+                    Some(ValueNode {
+                        id: id.clone(),
+                        kind: n.kind,
+                        function: n.function.clone(),
+                        label: n.label.clone(),
+                        distance: r.distance,
+                        resolution: r.resolution,
+                        boundary: r.boundary,
+                    })
+                })
+                .collect();
+            v.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.id.cmp(&b.id)));
+            v
+        };
+        let before_nodes = nodes(&before, &tb, &mut scope_before);
+        let after_nodes = nodes(&after, &ta, &mut scope_after);
+        value_impacts.push(ValueImpact {
+            changed_symbol: c.symbol.clone(),
+            before: before_nodes,
+            after: after_nodes,
+            truncated: tb.as_ref().is_some_and(|t| t.truncated)
+                || ta.as_ref().is_some_and(|t| t.truncated),
+        });
+    }
+    let mut node_matches = Vec::new();
+    for function in scope_before.union(&scope_after) {
+        if before.flow.functions.contains(function) && after.flow.functions.contains(function) {
+            node_matches.extend(diff::align_flow(function, &before.flow, &after.flow));
+        }
+    }
+    let call_changes = diff::call_changes(&before.graph, &after.graph);
+    let mut scope_incomplete = 0;
+    for (side, snap, scope) in [
+        (Side::Before, &before, &scope_before),
+        (Side::After, &after, &scope_after),
+    ] {
+        for function in scope {
+            if let Some(reasons) = snap.flow.incomplete.get(function) {
+                scope_incomplete += 1;
+                diagnostics.push(Diagnostic {
+                    code: "RD401",
+                    severity: Severity::Info,
+                    message: format!(
+                        "value flow not fully modeled in {function}: {}",
+                        reasons.iter().cloned().collect::<Vec<_>>().join("; ")
+                    ),
+                    snapshot: Some(side.name()),
+                    path: None,
+                });
+            }
+        }
+    }
+
     let mut reasons = Vec::new();
     let failures = before_counts.parse_failures + after_counts.parse_failures;
     if failures > 0 {
@@ -197,6 +317,17 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<AnalysisReport> {
     if unresolved > 0 {
         reasons.push(format!("{unresolved} call site(s) with unresolved targets"));
     }
+    if scope_incomplete > 0 {
+        reasons.push(format!(
+            "value flow not fully modeled in {scope_incomplete} function(s) in scope (see RD401)"
+        ));
+    }
+    if flow_truncated {
+        reasons.push(format!(
+            "value traversal truncated at {} nodes",
+            args.max_nodes
+        ));
+    }
     if impacts.iter().any(|i| i.truncated) {
         reasons.push(format!(
             "caller traversal truncated at {} nodes",
@@ -211,8 +342,20 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<AnalysisReport> {
 
     let mut before_graph = before.graph;
     before_graph.sha = base_sha.clone();
+    add_flow(
+        &mut before_graph,
+        &before.flow,
+        &scope_before,
+        &before.callables,
+    );
     let mut after_graph = after.graph;
     after_graph.sha = head_sha.clone();
+    add_flow(
+        &mut after_graph,
+        &after.flow,
+        &scope_after,
+        &after.callables,
+    );
     Ok(AnalysisReport {
         schema_version: model::SCHEMA_VERSION,
         tool: Tool {
@@ -244,6 +387,9 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<AnalysisReport> {
         matches,
         changed_symbols: changed,
         impacts,
+        value_impacts,
+        node_matches,
+        call_changes,
         completeness: Completeness {
             static_status: if reasons.is_empty() {
                 StaticStatus::Complete
@@ -256,6 +402,58 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<AnalysisReport> {
         },
         diagnostics,
     })
+}
+
+/// Serialize the flow nodes of functions in scope, and the flow edges
+/// between serialized nodes, into a snapshot graph.
+fn add_flow(
+    graph: &mut model::SnapshotGraph,
+    flow: &value::FlowGraph,
+    scope: &BTreeSet<String>,
+    callables: &std::collections::BTreeMap<String, python::Callable>,
+) {
+    let mut included = BTreeSet::new();
+    for (id, n) in &flow.nodes {
+        if !scope.contains(&n.function) {
+            continue;
+        }
+        included.insert(id.clone());
+        graph.nodes.push(model::Node {
+            id: id.clone(),
+            kind: n.kind,
+            language: "python",
+            symbol: n.function.clone(),
+            source: Some(n.span.clone()),
+            function: callables.get(&n.function).map(|c| c.id.clone()),
+            label: Some(n.label.clone()),
+            expression: Some(n.expression.clone()),
+        });
+    }
+    for l in &flow.links {
+        if !(included.contains(&l.from) && included.contains(&l.to)) {
+            continue;
+        }
+        let tag = match l.kind {
+            EdgeKind::DefUse => "def_use",
+            EdgeKind::ControlDep => "control_dep",
+            EdgeKind::ArgToParam => "arg_to_param",
+            EdgeKind::ReturnToCall => "return_to_call",
+            EdgeKind::Calls => "calls",
+        };
+        let slot = l.slot.as_ref().map(|s| format!("#{s}")).unwrap_or_default();
+        graph.edges.push(model::Edge {
+            id: format!("{tag}:{}->{}{slot}", l.from, l.to),
+            kind: l.kind,
+            from: l.from.clone(),
+            to: l.to.clone(),
+            resolution: l.resolution,
+            callsite: None,
+            slot: l.slot.clone(),
+        });
+    }
+    graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
+    graph.edges.dedup_by(|a, b| a.id == b.id);
 }
 
 fn analyze(args: &AnalyzeArgs) -> Result<i32> {
@@ -304,6 +502,37 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
             "  {} [{status}]: {direct} direct, {transitive} transitive caller(s)",
             s.symbol
         );
+        if let Some(i) = impact {
+            let count = |f: ValueFlow| i.callers.iter().filter(|c| c.value_flow == f).count();
+            println!(
+                "    callers using the returned value: {} proven, {} none, {} unknown",
+                count(ValueFlow::Proven),
+                count(ValueFlow::None),
+                count(ValueFlow::Unknown)
+            );
+        }
+        if let Some(v) = report
+            .value_impacts
+            .iter()
+            .find(|v| v.changed_symbol == s.symbol)
+        {
+            let list = if v.after.is_empty() {
+                &v.before
+            } else {
+                &v.after
+            };
+            let functions: BTreeSet<&str> = list.iter().map(|n| n.function.as_str()).collect();
+            let conditions = list
+                .iter()
+                .filter(|n| n.kind == model::NodeKind::Condition)
+                .count();
+            println!(
+                "    value flow: {} node(s) in {} function(s), {} condition(s)",
+                list.len(),
+                functions.len(),
+                conditions
+            );
+        }
     }
     match report.completeness.static_status {
         StaticStatus::Complete => println!("Analysis: complete for the supported static model"),

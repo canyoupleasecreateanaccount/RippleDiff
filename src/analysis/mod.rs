@@ -5,6 +5,8 @@
 //! the visited set. Only one representative path per caller is kept; paths
 //! are never enumerated. External nodes are never callers.
 
+pub mod value;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::model::{Caller, Impact, ImpactKind, NodeKind, Resolution, SnapshotGraph};
@@ -28,7 +30,11 @@ fn callers_in(graph: &SnapshotGraph, target: &str, max_nodes: usize) -> Traversa
         .map(|n| (n.id.as_str(), (n.symbol.as_str(), n.kind)))
         .collect();
     let mut incoming: HashMap<&str, Vec<(&str, Resolution)>> = HashMap::new();
-    for e in &graph.edges {
+    for e in graph
+        .edges
+        .iter()
+        .filter(|e| e.kind == crate::model::EdgeKind::Calls)
+    {
         incoming
             .entry(e.to.as_str())
             .or_default()
@@ -121,6 +127,8 @@ pub fn impact(
                 resolution,
                 snapshots: Vec::new(),
                 path,
+                // Set by the caller of `impact` once value flow is known.
+                value_flow: crate::model::ValueFlow::Unknown,
             });
             if distance < entry.distance {
                 entry.distance = distance;

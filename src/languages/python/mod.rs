@@ -8,6 +8,7 @@
 //!   indexed scope whose *body* contains the site, so decorators and default
 //!   values belong to the enclosing scope, as in Python.
 
+pub mod flow;
 pub mod paths;
 
 use std::collections::{BTreeMap, HashMap};
@@ -21,9 +22,10 @@ use ruff_python_ast::{AnyNodeRef, ModModule, Stmt};
 use ruff_source_file::{LineIndex, OneIndexed};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
+use crate::analysis::value::{FlowGraph, FlowLink, FlowNodeInfo};
 use crate::model::{
-    Callsite, Counts, Diagnostic, Edge, Node, NodeKind, Resolution, Severity, SnapshotGraph, Span,
-    UnresolvedCall,
+    Callsite, Counts, Diagnostic, Edge, EdgeKind, Node, NodeKind, Resolution, Severity,
+    SnapshotGraph, Span, UnresolvedCall,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +64,7 @@ pub struct Callable {
 
 pub struct PythonSnapshot {
     pub graph: SnapshotGraph,
+    pub flow: FlowGraph,
     pub callables: BTreeMap<String, Callable>,
     pub diagnostics: Vec<Diagnostic>,
     pub counts: Counts,
@@ -743,6 +746,9 @@ pub fn analyze(
                     language: "python",
                     symbol: symbol.clone(),
                     source: c.span.clone(),
+                    function: None,
+                    label: None,
+                    expression: None,
                 },
             );
         }
@@ -812,6 +818,9 @@ pub fn analyze(
                             language: "python",
                             symbol: callee.clone(),
                             source: None,
+                            function: None,
+                            label: None,
+                            expression: None,
                         });
                         targets.push(id);
                     }
@@ -828,11 +837,12 @@ pub fn analyze(
                     id.clone(),
                     Edge {
                         id,
-                        kind: "CALLS",
+                        kind: EdgeKind::Calls,
                         from: caller_id.clone(),
                         to,
                         resolution,
-                        callsite: callsite.clone(),
+                        callsite: Some(callsite.clone()),
+                        slot: None,
                     },
                 );
             }
@@ -867,12 +877,290 @@ pub fn analyze(
         .values()
         .filter(|c| c.kind != NodeKind::Module)
         .count() as u64;
+    let flow = build_flow(&modules, &scopes, &callables, &graph, side);
+    counts.flow_functions = flow.functions.len() as u64;
+    counts.flow_incomplete_functions = flow.incomplete.len() as u64;
     Ok(PythonSnapshot {
         graph,
+        flow,
         callables,
         diagnostics,
         counts,
     })
+}
+
+struct FnInfo {
+    params: Vec<(String, String, flow::ParamKind)>,
+    returns: Vec<String>,
+    /// Defined directly in a class body and not a staticmethod: the first
+    /// parameter is bound by the call.
+    bound: bool,
+    /// Decorated with something other than staticmethod/classmethod: the
+    /// decorator may change how arguments bind.
+    decorated: bool,
+}
+
+/// Flow of every function, linked through call sites (ARG_TO_PARAM,
+/// RETURN_TO_CALL) using the CALLS edges of the snapshot graph.
+fn build_flow(
+    modules: &BTreeMap<String, ParsedModule>,
+    scopes: &[Scope],
+    callables: &BTreeMap<String, Callable>,
+    graph: &SnapshotGraph,
+    side: Side,
+) -> FlowGraph {
+    let mut g = FlowGraph::default();
+    let mut infos: HashMap<String, FnInfo> = HashMap::new();
+    let mut receivers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for scope in scopes {
+        let Some(module) = modules.get(&scope.module) else {
+            continue;
+        };
+        let Some(root) = scope_root(&module.ast, scope) else {
+            continue;
+        };
+        let AnyNodeRef::StmtFunctionDef(def) = root else {
+            continue;
+        };
+        let f = flow::build(&scope.symbol, def, root, module, side.prefix());
+        g.functions.insert(scope.symbol.clone());
+        if !f.incomplete.is_empty() {
+            g.incomplete
+                .insert(scope.symbol.clone(), f.incomplete.clone());
+        }
+        let decorator_names: Vec<String> = def
+            .decorator_list
+            .iter()
+            .map(|d| module.text[d.expression.range()].to_owned())
+            .collect();
+        let is_static = decorator_names.iter().any(|d| d == "staticmethod");
+        let base = scope.symbol.split('#').next().unwrap_or(&scope.symbol);
+        let in_class = base
+            .rsplit_once('.')
+            .and_then(|(parent, _)| callables.get(parent))
+            .is_some_and(|c| c.kind == NodeKind::Class);
+        let decorated = decorator_names
+            .iter()
+            .any(|d| d != "staticmethod" && d != "classmethod");
+        let mut returns = Vec::new();
+        for (id, n) in &f.nodes {
+            let kind = match n.kind {
+                flow::FlowKind::Parameter => NodeKind::Parameter,
+                flow::FlowKind::Expression => NodeKind::Expression,
+                flow::FlowKind::Condition => NodeKind::Condition,
+                flow::FlowKind::Return => NodeKind::Return,
+                flow::FlowKind::Callsite => NodeKind::Callsite,
+            };
+            if kind == NodeKind::Return {
+                returns.push(id.clone());
+            }
+            if n.receiver {
+                receivers.insert(id.clone());
+            }
+            g.nodes.insert(
+                id.clone(),
+                FlowNodeInfo {
+                    function: scope.symbol.clone(),
+                    kind,
+                    label: n.label.clone(),
+                    expression: n.expression.clone(),
+                    span: n.span.clone(),
+                    path: n.path.clone(),
+                    key: n.key,
+                    args: n.args.clone(),
+                },
+            );
+        }
+        for e in &f.edges {
+            g.links.push(FlowLink {
+                from: e.from.clone(),
+                to: e.to.clone(),
+                kind: match e.kind {
+                    flow::FlowEdgeKind::DefUse => EdgeKind::DefUse,
+                    flow::FlowEdgeKind::ControlDep => EdgeKind::ControlDep,
+                },
+                slot: e.slot.clone(),
+                resolution: Resolution::Resolved,
+            });
+        }
+        if let Some(c) = callables.get(&scope.symbol) {
+            infos.insert(
+                c.id.clone(),
+                FnInfo {
+                    params: f.params,
+                    returns,
+                    bound: in_class && !is_static,
+                    decorated,
+                },
+            );
+        }
+    }
+
+    // Argument slots used at each call node.
+    let mut slots: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+    for l in &g.links {
+        if l.kind == EdgeKind::DefUse
+            && let Some(s) = &l.slot
+            && g.nodes
+                .get(&l.to)
+                .is_some_and(|n| n.kind == NodeKind::Callsite)
+        {
+            slots.entry(l.to.clone()).or_default().insert(s.clone());
+        }
+    }
+    let mut linked = std::collections::BTreeSet::new();
+    let mut new_links = Vec::new();
+    let symbol_of: HashMap<&str, String> = callables
+        .iter()
+        .map(|(s, c)| (c.id.as_str(), s.clone()))
+        .collect();
+    for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
+        let Some(cs) = &e.callsite else { continue };
+        let Some(info) = infos.get(&e.to) else {
+            continue;
+        };
+        if cs.construct.starts_with("implicit:") {
+            // No call expression: the callee's return value flows into the
+            // innermost flow node around the site (an f-string in an
+            // assignment, a truth test in a condition, an operand in a return).
+            let (Some(site), Some(caller)) = (&cs.source, symbol_of.get(e.from.as_str())) else {
+                continue;
+            };
+            let container = g
+                .nodes
+                .iter()
+                .filter(|(_, n)| {
+                    n.function == *caller
+                        && n.kind != NodeKind::Parameter
+                        && crate::analysis::value::span_contains(&n.span, site)
+                })
+                .min_by_key(|(id, n)| {
+                    (
+                        n.span.end_line - n.span.start_line,
+                        n.span.end_column.abs_diff(n.span.start_column),
+                        (*id).clone(),
+                    )
+                });
+            if let Some((cid, cn)) = container {
+                let slot = if cn.kind == NodeKind::Callsite {
+                    cn.args
+                        .iter()
+                        .find(|(_, s)| crate::analysis::value::span_contains(s, site))
+                        .map(|(s, _)| s.clone())
+                } else {
+                    None
+                };
+                let res = if info.decorated {
+                    Resolution::Possible
+                } else {
+                    e.resolution
+                };
+                for r in &info.returns {
+                    new_links.push(FlowLink {
+                        from: r.clone(),
+                        to: cid.clone(),
+                        kind: EdgeKind::ReturnToCall,
+                        slot: slot.clone(),
+                        resolution: res,
+                    });
+                }
+            }
+            continue;
+        }
+        if !g.nodes.contains_key(&cs.id) {
+            continue;
+        }
+        linked.insert(cs.id.clone());
+        let base = if info.decorated {
+            Resolution::Possible
+        } else {
+            e.resolution
+        };
+        for r in &info.returns {
+            new_links.push(FlowLink {
+                from: r.clone(),
+                to: cs.id.clone(),
+                kind: EdgeKind::ReturnToCall,
+                slot: None,
+                resolution: base,
+            });
+        }
+        let positional: Vec<&(String, String, flow::ParamKind)> = info
+            .params
+            .iter()
+            .filter(|p| p.2 == flow::ParamKind::Positional)
+            .collect();
+        let find = |kind: flow::ParamKind| info.params.iter().find(|p| p.2 == kind);
+        let offset = usize::from(info.bound);
+        let has_receiver = receivers.contains(&cs.id);
+        for slot in slots.get(&cs.id).into_iter().flatten() {
+            let mut targets: Vec<(&String, Resolution)> = Vec::new();
+            if slot == "receiver" {
+                if info.bound
+                    && has_receiver
+                    && let Some(p) = positional.first()
+                {
+                    targets.push((&p.1, base));
+                }
+            } else if slot == "args[*]" || slot == "kw:*" {
+                for p in info.params.iter().filter(|p| {
+                    matches!(
+                        p.2,
+                        flow::ParamKind::Positional | flow::ParamKind::KeywordOnly
+                    )
+                }) {
+                    targets.push((&p.1, Resolution::Possible));
+                }
+            } else if let Some(i) = slot
+                .strip_prefix("args[")
+                .and_then(|s| s.strip_suffix(']'))
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                match positional.get(i + offset) {
+                    Some(p) => targets.push((&p.1, base)),
+                    None => {
+                        if let Some(p) = find(flow::ParamKind::VarArgs) {
+                            targets.push((&p.1, base));
+                        }
+                    }
+                }
+            } else if let Some(name) = slot.strip_prefix("kw:") {
+                match info.params.iter().find(|p| {
+                    p.0 == name
+                        && matches!(
+                            p.2,
+                            flow::ParamKind::Positional | flow::ParamKind::KeywordOnly
+                        )
+                }) {
+                    Some(p) => targets.push((&p.1, base)),
+                    None => {
+                        if let Some(p) = find(flow::ParamKind::VarKwargs) {
+                            targets.push((&p.1, base));
+                        }
+                    }
+                }
+            }
+            for (param, res) in targets {
+                new_links.push(FlowLink {
+                    from: cs.id.clone(),
+                    to: param.clone(),
+                    kind: EdgeKind::ArgToParam,
+                    slot: Some(slot.clone()),
+                    resolution: res,
+                });
+            }
+        }
+    }
+    g.links.extend(new_links);
+    g.links.sort();
+    g.links.dedup();
+    g.opaque_calls = g
+        .nodes
+        .iter()
+        .filter(|(id, n)| n.kind == NodeKind::Callsite && !linked.contains(*id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    g
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 # RippleDiff
 
-**Status:** pre-release, milestone v0.1 (call impact). Research milestones R0 and R1 are complete. RippleDiff is the proposed name; package name pending maintainer approval. Licensed under [Apache-2.0](LICENSE).
+**Status:** pre-release, milestone v0.2 (call impact and value flow). Research milestones R0 and R1 are complete. RippleDiff is the proposed name; package name pending maintainer approval. Licensed under [Apache-2.0](LICENSE).
 
 Interactive Behavioral Diff for Pull Requests: trace direct and indirect Python callers, data dependencies and conditions across two Git commits. Explore before/after values with interactive inputs without deploying the target service. Rust core, local-first, no LLM, portable HTML. Future languages through adapters.
 
@@ -10,16 +10,19 @@ RippleDiff is a vibe-coding project, and we say so openly. The design documents,
 
 This applies to how the tool is built, not to what it does. RippleDiff itself uses no LLM at runtime. Its results come from deterministic analysis and are checked against trusted fixtures and oracles, not taken on trust. Treat the code like any other young open-source project: read it, run the tests and report what is wrong.
 
-## What works today (v0.1)
+## What works today (v0.2)
 
 `ripplediff analyze` compares two commits of a local Git repository and writes `analysis.json`:
 
 - reads both commits as immutable snapshots (no checkout, hooks or filters), in merge-base or direct mode;
 - finds added, removed and modified modules, classes and functions; formatting-only edits are flagged, not counted;
 - builds the call graph of each snapshot with [PyCG 2.0](https://github.com/vitsalis/PyCG), with source evidence for every call site and explicit unresolved calls;
-- lists the direct and transitive callers of each changed symbol, with distance, resolution and one shortest path.
+- lists the direct and transitive callers of each changed symbol, with distance, resolution and one shortest path;
+- follows the changed function's returned value through assignments, arguments (bound to the right parameter), returns, conditions and the code they guard, including implicit calls such as `__str__` in an f-string;
+- tells for each caller whether the returned value reaches its code: `PROVEN`, `NONE` (fully modeled, value not used; side effects are not excluded) or `UNKNOWN` (flow not fully modeled, with the reason in `RD401` diagnostics);
+- aligns nodes of the two snapshots (unchanged, modified, added, removed) and lists added and removed call relations.
 
-It never imports or runs the analyzed code. Data flow, simulation, the HTML report and the Markdown summary are later milestones (see the [roadmap](docs/ROADMAP.md)).
+It never imports or runs the analyzed code. Simulation, the HTML report and the Markdown summary are later milestones (see the [roadmap](docs/ROADMAP.md)).
 
 ### Build and run
 
@@ -35,7 +38,7 @@ Options: `--comparison merge-base|direct`, `--out <dir>` (default `ripplediff-re
 
 Exit codes: `0` report written (the analysis may be partial, see `completeness`), `2` invalid input (repository, refs, missing merge-base, output directory), `3` analysis failure, `4` report write failure. A zero exit code is not a statement that the change is safe.
 
-The output format is described by [`docs/schema/analysis.schema.json`](docs/schema/analysis.schema.json) (schema 0.1, unstable before 1.0). Node ids follow [ADR 0003](docs/adr/0003-stable-node-ids.md).
+The output format is described by [`docs/schema/analysis.schema.json`](docs/schema/analysis.schema.json) (schema 0.2, unstable before 1.0). Node ids follow [ADR 0003](docs/adr/0003-stable-node-ids.md).
 
 Try it on the checkout fixture:
 
@@ -44,11 +47,13 @@ fixtures/checkout/make_repo.sh /tmp/checkout-repo
 ./target/release/ripplediff analyze --repo /tmp/checkout-repo --base HEAD~1 --comparison direct --out /tmp/checkout-report
 ```
 
-### Known limitations of v0.1
+### Known limitations of v0.2
 
 - Python only. Dynamic dispatch, `getattr`, dynamic imports and calls into code outside the snapshot appear as unresolved or external, never as guessed targets.
-- `analysis.json` contains the full graph of both snapshots: about 18 MB for a 34k-line package. A focused subgraph is planned with the HTML report (v0.4).
-- No data flow yet: a caller that ignores the changed function's return value is listed like any other caller (v0.2).
+- Value flow starts from all returns of a changed function, not only the changed expressions.
+- Object state is not tracked: a value written to an attribute or container is used (`PROVEN`) but not followed further, and the function is reported in `RD401`. Comprehensions, lambdas, `global`, `match` and `:=` are approximated or not modeled and also reported.
+- A value passed to code outside the snapshot (for example a logging call) is a boundary; the call's result is assumed to possibly depend on it (`POSSIBLE`).
+- `analysis.json` is large: it holds the full call graph of both snapshots plus flow nodes of the functions in scope, about 35 MB for a 34k-line package. A focused subgraph is planned with the HTML report (v0.4).
 
 ## Repository map
 

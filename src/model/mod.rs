@@ -1,4 +1,4 @@
-//! Public report model (`analysis.json`), schema version 0.1.
+//! Public report model (`analysis.json`), schema version 0.2.
 //!
 //! Language-neutral and serialized independently of internal indexes
 //! (SDD §8). All collections are sorted before serialization so identical
@@ -7,7 +7,7 @@
 
 use serde::Serialize;
 
-pub const SCHEMA_VERSION: &str = "0.1";
+pub const SCHEMA_VERSION: &str = "0.2";
 
 #[derive(Serialize, Debug)]
 pub struct AnalysisReport {
@@ -18,6 +18,9 @@ pub struct AnalysisReport {
     pub matches: Vec<Match>,
     pub changed_symbols: Vec<ChangedSymbol>,
     pub impacts: Vec<Impact>,
+    pub value_impacts: Vec<ValueImpact>,
+    pub node_matches: Vec<NodeMatch>,
+    pub call_changes: Vec<CallChange>,
     pub diagnostics: Vec<Diagnostic>,
     pub completeness: Completeness,
 }
@@ -75,6 +78,26 @@ pub enum NodeKind {
     Class,
     Function,
     External,
+    Parameter,
+    Expression,
+    Condition,
+    Return,
+    Callsite,
+}
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EdgeKind {
+    /// Caller to callee, with callsite evidence.
+    Calls,
+    /// Value producer to consuming expression.
+    DefUse,
+    /// Predicate to a node it guards.
+    ControlDep,
+    /// Call node to the parameter its argument binds to.
+    ArgToParam,
+    /// Return in the callee to the call node receiving the value.
+    ReturnToCall,
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -104,6 +127,15 @@ pub struct Node {
     pub symbol: String,
     /// `None` for external nodes (no source in the snapshot).
     pub source: Option<Span>,
+    /// Flow nodes only: id of the owning function.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    /// Flow nodes only: assigned name, `return`, `if`, callee text, parameter name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Flow nodes only: whitespace-collapsed source text (truncated).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -118,11 +150,17 @@ pub struct Callsite {
 #[derive(Serialize, Debug, Clone)]
 pub struct Edge {
     pub id: String,
-    pub kind: &'static str,
+    pub kind: EdgeKind,
     pub from: String,
     pub to: String,
     pub resolution: Resolution,
-    pub callsite: Callsite,
+    /// CALLS edges only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callsite: Option<Callsite>,
+    /// DEF_USE into a call node and ARG_TO_PARAM: the argument
+    /// (`args[0]`, `kw:name`, `receiver`, `args[*]`, `kw:*`, `func`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -182,6 +220,62 @@ pub struct Caller {
     /// One shortest path of node ids from this caller to the changed symbol,
     /// in the first snapshot listed.
     pub path: Vec<String>,
+    /// Whether the changed symbol's returned value reaches this caller's
+    /// code: PROVEN (a value or control dependency was found), NONE (the
+    /// caller's flow is fully modeled and the value is not used, which does
+    /// not exclude side effects), UNKNOWN (flow not fully modeled).
+    pub value_flow: ValueFlow,
+}
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ValueFlow {
+    Proven,
+    None,
+    Unknown,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ValueNode {
+    pub id: String,
+    pub kind: NodeKind,
+    /// Symbol of the function that contains the node.
+    pub function: String,
+    pub label: String,
+    /// Edges from the nearest seed (a return of the changed function).
+    pub distance: u32,
+    /// Weakest resolution along the shortest path.
+    pub resolution: Resolution,
+    /// A call whose callee is outside the modeled code, reached through an
+    /// argument: its result is assumed to possibly depend on the value.
+    pub boundary: bool,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ValueImpact {
+    pub changed_symbol: String,
+    pub before: Vec<ValueNode>,
+    pub after: Vec<ValueNode>,
+    pub truncated: bool,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct NodeMatch {
+    pub function: String,
+    pub kind: NodeKind,
+    pub before_id: Option<String>,
+    pub after_id: Option<String>,
+    pub status: ChangeStatus,
+    /// `syntax` (same syntax and order), `path` (same position, different
+    /// syntax) or `none` (added or removed).
+    pub method: &'static str,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CallChange {
+    pub caller: String,
+    pub callee: String,
+    pub status: ChangeStatus,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -224,6 +318,8 @@ pub struct Counts {
     pub callables: u64,
     pub call_edges: u64,
     pub unresolved_calls: u64,
+    pub flow_functions: u64,
+    pub flow_incomplete_functions: u64,
 }
 
 #[derive(Serialize, Debug)]

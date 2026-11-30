@@ -205,13 +205,28 @@ fn a01_checkout_callers_are_exact() {
         !text.contains("shop.other"),
         "same-name function in another module must not be linked"
     );
-    // Every edge carries callsite evidence (A08).
+    // Evidence (A08): CALLS edges carry a callsite span; flow edges connect
+    // nodes that each carry a source span.
     for side in ["before", "after"] {
+        let nodes = r["snapshots"][side]["nodes"].as_array().unwrap();
         for e in r["snapshots"][side]["edges"].as_array().unwrap() {
-            assert!(
-                e["callsite"]["source"]["start_line"].as_u64().unwrap() >= 1,
-                "edge without evidence: {e}"
-            );
+            if e["kind"] == "CALLS" {
+                assert!(
+                    e["callsite"]["source"]["start_line"].as_u64().unwrap() >= 1,
+                    "edge without evidence: {e}"
+                );
+            } else {
+                for end in ["from", "to"] {
+                    let n = nodes
+                        .iter()
+                        .find(|n| n["id"] == e[end])
+                        .expect("edge endpoint is a node");
+                    assert!(
+                        n["source"]["start_line"].as_u64().unwrap() >= 1,
+                        "node without evidence: {n}"
+                    );
+                }
+            }
         }
     }
     assert_eq!(r["completeness"]["static_status"], "complete");
@@ -592,4 +607,316 @@ fn symbol_filter_and_unknown_symbol() {
         ],
     );
     assert_eq!(res.status.code(), Some(2));
+}
+
+fn value_nodes(report: &Value, symbol: &str, side: &str) -> Vec<(String, String, String)> {
+    let v = report["value_impacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["changed_symbol"] == symbol)
+        .expect("value impact");
+    v[side]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            (
+                n["kind"].as_str().unwrap().to_owned(),
+                n["function"].as_str().unwrap().to_owned(),
+                n["id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn value_flow(report: &Value, changed: &str, caller: &str) -> String {
+    let impact = report["impacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["changed_symbol"] == changed)
+        .unwrap();
+    let c = impact["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["symbol"] == caller)
+        .unwrap_or_else(|| panic!("caller {caller}"));
+    c["value_flow"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a03_changed_return_reaches_total_shipping_branch_and_final_return() {
+    let repo = checkout_repo();
+    let out = tempfile::tempdir().unwrap();
+    analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--comparison", "direct"],
+    );
+    let r = report(out.path());
+    let ids: Vec<String> = value_nodes(&r, "shop.pricing.calculate_discount", "after")
+        .into_iter()
+        .map(|n| n.2)
+        .collect();
+    for want in [
+        "h:expr:shop.orders.calculate_total@body[0].value", // amount = discount_amount(...)
+        "h:ret:shop.orders.calculate_total@body[1]",        // return price - amount
+        "h:expr:shop.orders.create_order@body[0].value",    // total = calculate_total(...)
+        "h:cond:shop.orders.create_order@body[1].test",     // if total > 75
+        "h:expr:shop.orders.create_order@body[1].body[0].value", // shipping = 0 (control dependent)
+        "h:expr:shop.orders.create_order@body[1].elif_else_clauses[0].body[0].value", // shipping = 10
+        "h:ret:shop.api.checkout@body[0]", // final output
+    ] {
+        assert!(ids.iter().any(|i| i == want), "missing {want} in {ids:#?}");
+    }
+    assert!(
+        !ids.iter().any(|i| i.contains("shop.other")),
+        "unrelated module reached"
+    );
+    // The audit caller ignores the return: call relation only, no proven value flow.
+    assert_eq!(
+        value_flow(
+            &r,
+            "shop.pricing.calculate_discount",
+            "shop.audit.audit_discount"
+        ),
+        "NONE"
+    );
+    for c in [
+        "shop.orders.calculate_total",
+        "shop.orders.create_order",
+        "shop.api.checkout",
+    ] {
+        assert_eq!(
+            value_flow(&r, "shop.pricing.calculate_discount", c),
+            "PROVEN",
+            "{c}"
+        );
+    }
+    // The same flow exists in the base snapshot.
+    let before: Vec<String> = value_nodes(&r, "shop.pricing.calculate_discount", "before")
+        .into_iter()
+        .map(|n| n.2)
+        .collect();
+    assert!(before.contains(&"b:cond:shop.orders.create_order@body[1].test".to_owned()));
+}
+
+#[test]
+fn a04_union_shows_added_and_removed_calls_and_conditions() {
+    let repo = Repo::new();
+    repo.write("m.py", "def helper(x):\n    return x\n\n\ndef legacy(x):\n    return x\n\n\ndef rate(x):\n    if x > 10:\n        return legacy(x)\n    return x\n\n\ndef caller(x):\n    total = rate(x)\n    return total\n");
+    repo.commit("before");
+    repo.write("m.py", "def helper(x):\n    return x\n\n\ndef legacy(x):\n    return x\n\n\ndef rate(x):\n    if x >= 10:\n        return helper(x)\n    return x\n\n\ndef caller(x):\n    total = rate(x)\n    return total\n");
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let res = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--comparison", "direct"],
+    );
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let r = report(out.path());
+    assert_eq!(
+        changed(&r),
+        vec![("m.rate".to_owned(), "MODIFIED".to_owned())]
+    );
+    let calls: Vec<(String, String, String)> = r["call_changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["caller"].as_str().unwrap().into(),
+                c["callee"].as_str().unwrap().into(),
+                c["status"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert!(
+        calls.contains(&("m.rate".into(), "m.helper".into(), "ADDED".into())),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&("m.rate".into(), "m.legacy".into(), "REMOVED".into())),
+        "{calls:?}"
+    );
+    let matches = r["node_matches"].as_array().unwrap();
+    let cond = matches
+        .iter()
+        .find(|m| m["function"] == "m.rate" && m["kind"] == "CONDITION")
+        .expect("condition match");
+    assert_eq!(cond["status"], "MODIFIED");
+    assert_eq!(cond["before_id"], "b:cond:m.rate@body[0].test");
+    assert_eq!(cond["after_id"], "h:cond:m.rate@body[0].test");
+    // The impacted but unchanged caller is not marked modified.
+    assert!(
+        matches
+            .iter()
+            .filter(|m| m["function"] == "m.caller")
+            .all(|m| m["status"] == "UNCHANGED"),
+        "{matches:#?}"
+    );
+    assert_eq!(value_flow(&r, "m.rate", "m.caller"), "PROVEN");
+}
+
+#[test]
+fn removed_function_impact_comes_from_the_base_snapshot() {
+    let repo = Repo::new();
+    repo.write(
+        "m.py",
+        "def old(x):\n    return x * 2\n\n\ndef user(x):\n    y = old(x)\n    return y\n",
+    );
+    repo.commit("before");
+    repo.write("m.py", "def user(x):\n    y = x * 2\n    return y\n");
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--comparison", "direct"],
+    );
+    let r = report(out.path());
+    let c = changed(&r);
+    assert!(
+        c.contains(&("m.old".to_owned(), "REMOVED".to_owned())),
+        "{c:?}"
+    );
+    let impact = r["impacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["changed_symbol"] == "m.old")
+        .unwrap();
+    assert_eq!(impact["callers"][0]["symbol"], "m.user");
+    assert_eq!(
+        impact["callers"][0]["snapshots"],
+        serde_json::json!(["before"])
+    );
+    assert_eq!(impact["callers"][0]["value_flow"], "PROVEN");
+    assert!(value_nodes(&r, "m.old", "after").is_empty());
+    assert!(
+        value_nodes(&r, "m.old", "before")
+            .iter()
+            .any(|n| n.2 == "b:ret:m.user@body[1]")
+    );
+    assert!(
+        r["call_changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["caller"] == "m.user" && c["callee"] == "m.old" && c["status"] == "REMOVED")
+    );
+}
+
+#[test]
+fn values_follow_the_bound_argument_only() {
+    let repo = Repo::new();
+    let src = "def price(x):\n    return x + 1\n\n\ndef combine(a, b):\n    if b > 0:\n        return a\n    return 0\n\n\ndef caller(x, y):\n    return combine(y, price(x))\n";
+    repo.write("m.py", src);
+    repo.commit("before");
+    repo.write("m.py", &src.replace("x + 1", "x + 2"));
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--comparison", "direct"],
+    );
+    let r = report(out.path());
+    let ids: Vec<String> = value_nodes(&r, "m.price", "after")
+        .into_iter()
+        .map(|n| n.2)
+        .collect();
+    assert!(
+        ids.contains(&"h:param:m.combine@args.b".to_owned()),
+        "{ids:#?}"
+    );
+    assert!(
+        !ids.contains(&"h:param:m.combine@args.a".to_owned()),
+        "value must not flow into the other parameter: {ids:#?}"
+    );
+    assert!(ids.contains(&"h:cond:m.combine@body[0].test".to_owned()));
+    // Through the condition, both returns of combine are control dependent, so the
+    // final return of caller is reached.
+    assert!(
+        ids.contains(&"h:ret:m.caller@body[0]".to_owned()),
+        "{ids:#?}"
+    );
+}
+
+#[test]
+fn methods_bind_self_and_unknown_flow_is_reported() {
+    let repo = Repo::new();
+    let src = "COUNT = 0\n\n\nclass Cart:\n    def subtotal(self, n):\n        return n * 10\n\n    def total(self, n):\n        s = self.subtotal(n)\n        return s + 1\n\n    def store(self, n):\n        self.cached = self.subtotal(n)\n\n\ndef ignore():\n    cart = Cart()\n    cart.subtotal(1)\n    return 0\n\n\ndef ignore_global():\n    global COUNT\n    cart = Cart()\n    cart.subtotal(1)\n    COUNT = COUNT + 1\n";
+    repo.write("m.py", src);
+    repo.commit("before");
+    repo.write("m.py", &src.replace("n * 10", "n * 20"));
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--comparison", "direct"],
+    );
+    let r = report(out.path());
+    assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.Cart.total"), "PROVEN");
+    // store writes the value to an attribute: the value is used (PROVEN), and the
+    // write itself is a possible effect that is not tracked further (RD401).
+    assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.Cart.store"), "PROVEN");
+    assert!(
+        r["diagnostics"].as_array().unwrap().iter().any(
+            |d| d["code"] == "RD401" && d["message"].as_str().unwrap().contains("m.Cart.store")
+        )
+    );
+    // Fully modeled and the result is ignored: NONE. Not fully modeled: UNKNOWN.
+    assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.ignore"), "NONE");
+    assert_eq!(
+        value_flow(&r, "m.Cart.subtotal", "m.ignore_global"),
+        "UNKNOWN"
+    );
+    assert_eq!(r["completeness"]["static_status"], "partial");
+}
+
+#[test]
+fn implicit_calls_carry_returned_values() {
+    let repo = Repo::new();
+    let src = "def label(x):\n    return x.upper()\n\n\nclass Item:\n    def __init__(self, name):\n        self.name = name\n\n    def __str__(self):\n        return label(self.name)\n\n\ndef describe(name):\n    item = Item(name)\n    text = f\"item {item}\"\n    return text\n\n\ndef log_only(name):\n    item = Item(name)\n    print(f\"item {item}\")\n    return 0\n";
+    repo.write("m.py", src);
+    repo.commit("before");
+    repo.write("m.py", &src.replace("x.upper()", "x.lower()"));
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--comparison", "direct"],
+    );
+    let r = report(out.path());
+    // label -> Item.__str__ (explicit call) -> describe (implicit __str__ in an f-string).
+    assert_eq!(value_flow(&r, "m.label", "m.Item.__str__"), "PROVEN");
+    assert_eq!(value_flow(&r, "m.label", "m.describe"), "PROVEN");
+    let ids: Vec<String> = value_nodes(&r, "m.label", "after")
+        .into_iter()
+        .map(|n| n.2)
+        .collect();
+    assert!(
+        ids.contains(&"h:ret:m.describe@body[2]".to_owned()),
+        "{ids:#?}"
+    );
+    // Inside print(...) the value is an argument of an external call: a boundary.
+    assert_eq!(value_flow(&r, "m.label", "m.log_only"), "PROVEN");
+    let v = r["value_impacts"][0]["after"].as_array().unwrap();
+    let print = v
+        .iter()
+        .find(|n| n["id"] == "h:call:m.log_only@body[1].value")
+        .expect("print call reached");
+    assert_eq!(print["boundary"], true);
+    assert_eq!(print["resolution"], "RESOLVED");
 }

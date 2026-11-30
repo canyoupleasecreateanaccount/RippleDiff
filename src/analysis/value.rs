@@ -1,0 +1,171 @@
+//! Value and control impact (SDD §7.3, steps 3-4): forward traversal from
+//! the returns of a changed function over DEF_USE, CONTROL_DEP,
+//! RETURN_TO_CALL and ARG_TO_PARAM edges.
+//!
+//! Argument binding is slot-aware: a value that enters a call as `args[1]`
+//! continues only into the parameter bound to `args[1]`, and comes back to
+//! the call's consumers only through the callee's returns. When the callee
+//! is outside the modeled code, the call's result is assumed to possibly
+//! depend on its arguments (POSSIBLE) and the call is marked as a boundary.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use crate::model::{EdgeKind, NodeKind, Resolution, Span};
+
+#[derive(Clone, Debug)]
+pub struct FlowNodeInfo {
+    /// Symbol of the owning function.
+    pub function: String,
+    pub kind: NodeKind,
+    pub label: String,
+    pub expression: String,
+    pub span: Span,
+    pub path: String,
+    pub key: u64,
+    /// Call nodes only: (slot, span) of each argument.
+    pub args: Vec<(String, Span)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FlowLink {
+    pub from: String,
+    pub to: String,
+    pub kind: EdgeKind,
+    pub slot: Option<String>,
+    pub resolution: Resolution,
+}
+
+#[derive(Debug, Default)]
+pub struct FlowGraph {
+    pub nodes: BTreeMap<String, FlowNodeInfo>,
+    pub links: Vec<FlowLink>,
+    /// Function symbol -> reasons its flow is not fully modeled.
+    pub incomplete: BTreeMap<String, BTreeSet<String>>,
+    /// Functions with a flow model.
+    pub functions: BTreeSet<String>,
+    /// Call nodes with no modeled callee (external, class, unresolved).
+    pub opaque_calls: BTreeSet<String>,
+}
+
+/// `inner` lies within `outer` (same file assumed).
+pub fn span_contains(outer: &Span, inner: &Span) -> bool {
+    (outer.start_line, outer.start_column) <= (inner.start_line, inner.start_column)
+        && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
+}
+
+impl FlowGraph {
+    pub fn returns_of(&self, function: &str) -> Vec<String> {
+        self.nodes
+            .iter()
+            .filter(|(_, n)| n.function == function && n.kind == NodeKind::Return)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Reached {
+    pub distance: u32,
+    pub resolution: Resolution,
+    pub boundary: bool,
+    /// Reached as a value (not only as the result slot of a call whose
+    /// result nobody uses).
+    pub via_value: bool,
+}
+
+pub struct Traversal {
+    pub reached: BTreeMap<String, Reached>,
+    pub truncated: bool,
+}
+
+pub fn traverse(g: &FlowGraph, seeds: &[String], max_nodes: usize) -> Traversal {
+    let mut out_edges: HashMap<&str, Vec<&FlowLink>> = HashMap::new();
+    for l in &g.links {
+        out_edges.entry(l.from.as_str()).or_default().push(l);
+    }
+    // State: (node, slot it was entered through). A call entered through an
+    // argument slot follows ARG_TO_PARAM for that slot only.
+    let mut seen: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    let mut reached: BTreeMap<String, Reached> = BTreeMap::new();
+    let mut queue: VecDeque<(String, Option<String>, u32, Resolution)> = VecDeque::new();
+    for s in seeds {
+        queue.push_back((s.clone(), None, 0, Resolution::Resolved));
+    }
+    let mut truncated = false;
+    while let Some((node, slot, dist, res)) = queue.pop_front() {
+        if !seen.insert((node.clone(), slot.clone())) {
+            continue;
+        }
+        if reached.len() >= max_nodes && !reached.contains_key(&node) {
+            truncated = true;
+            continue;
+        }
+        let is_call = g
+            .nodes
+            .get(&node)
+            .is_some_and(|n| n.kind == NodeKind::Callsite);
+        let opaque = g.opaque_calls.contains(&node);
+        let entry = reached.entry(node.clone()).or_insert(Reached {
+            distance: dist,
+            resolution: res,
+            boundary: false,
+            via_value: false,
+        });
+        if dist < entry.distance || (dist == entry.distance && res < entry.resolution) {
+            entry.distance = dist;
+            entry.resolution = res;
+        }
+        entry.via_value |= !is_call || slot.is_some();
+        entry.boundary |= is_call && opaque && slot.is_some();
+
+        for l in out_edges.get(node.as_str()).into_iter().flatten() {
+            let next_res = res.max(l.resolution);
+            match l.kind {
+                EdgeKind::DefUse => {
+                    if is_call && slot.is_some() {
+                        // A call entered through an argument: its own result
+                        // consumers only if the callee is opaque.
+                        if opaque {
+                            queue.push_back((
+                                l.to.clone(),
+                                l.slot.clone(),
+                                dist + 1,
+                                next_res.max(Resolution::Possible),
+                            ));
+                        }
+                    } else {
+                        queue.push_back((l.to.clone(), l.slot.clone(), dist + 1, next_res));
+                    }
+                }
+                EdgeKind::ControlDep | EdgeKind::ReturnToCall => {
+                    if !(is_call && slot.is_some()) {
+                        // A RETURN_TO_CALL with a slot comes from an implicit
+                        // call inside an argument of `to`.
+                        let slot = if l.kind == EdgeKind::ReturnToCall {
+                            l.slot.clone()
+                        } else {
+                            None
+                        };
+                        queue.push_back((l.to.clone(), slot, dist + 1, next_res));
+                    }
+                }
+                EdgeKind::ArgToParam => {
+                    if slot.is_some() && l.slot == slot {
+                        queue.push_back((l.to.clone(), None, dist + 1, next_res));
+                    }
+                }
+                EdgeKind::Calls => {}
+            }
+        }
+    }
+    Traversal { reached, truncated }
+}
+
+/// Functions where the value was found in code, not only as an unused call result.
+pub fn proven_functions(g: &FlowGraph, t: &Traversal) -> BTreeSet<String> {
+    t.reached
+        .iter()
+        .filter(|(_, r)| r.via_value)
+        .filter_map(|(id, _)| g.nodes.get(id).map(|n| n.function.clone()))
+        .collect()
+}

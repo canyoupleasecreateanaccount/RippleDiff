@@ -1,5 +1,5 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
-import { buildIndex, shortSymbol } from './data.js';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { buildIndex, resultText, runFlags, shortSymbol } from './data.js';
 import { Graph } from './Graph.jsx';
 import { Inspector } from './Inspector.jsx';
 import { Scenarios, emptySpec, specFromRun } from './Scenarios.jsx';
@@ -22,10 +22,10 @@ function cellMaps(run) {
   return out;
 }
 
-export function App({ data, sim }) {
-  const index = useMemo(() => buildIndex(data), [data]);
+function ChangeSetPage({ data, index, sim, set }) {
   const report = data.report;
-  const changed = report.changed_symbols;
+  const inSet = useMemo(() => new Set(set ? set.changed_symbols : report.changed_symbols.map((c) => c.symbol)), [set, report]);
+  const changed = report.changed_symbols.filter((c) => inSet.has(c.symbol));
   const [symbol, setSymbol] = useState(() => (changed.find((c) => c.kind === 'FUNCTION') || changed[0])?.symbol || null);
   const [view, setView] = useState('value');
   const [mode, setMode] = useState('compare');
@@ -33,7 +33,10 @@ export function App({ data, sim }) {
   const [selection, setSelection] = useState(null);
   const [flowFilter, setFlowFilter] = useState({ PROVEN: true, NONE: true, UNKNOWN: true });
   const [changeFilter, setChangeFilter] = useState('all');
-  const saved = useMemo(() => (report.scenario_runs || []).map((run) => ({ key: `report:${run.scenario_id}`, run })), [report]);
+  const saved = useMemo(() => {
+    const ids = set ? new Set(set.scenarios) : null;
+    return (report.scenario_runs || []).filter((run) => !ids || ids.has(run.scenario_id)).map((run) => ({ key: `report:${run.scenario_id}`, run }));
+  }, [report, set]);
   const [active, setActive] = useState(saved[0] || null);
   const [editor, setEditorState] = useState(() => {
     if (saved[0]) return specFromRun(data, saved[0].run);
@@ -105,21 +108,8 @@ export function App({ data, sim }) {
     setView('callers');
     selectIds(ids);
   };
-  const comp = report.comparison;
   return (
     <div className="rd-app">
-      <header className="rd-header">
-        <div>
-          <h1>RippleDiff</h1>
-          <span className="rd-muted">before <code>{short(comp.base_sha)}</code> → after <code>{short(comp.head_sha)}</code> ({comp.mode})</span>
-        </div>
-        <div className="rd-header-right">
-          <span className={`rd-badge ${report.completeness.static_status === 'complete' ? 'b-same' : 'b-unknown'}`} title={report.completeness.reasons.join('\n')}>
-            analysis {report.completeness.static_status}
-          </span>
-          <span className="rd-muted rd-warn">Contains source code and values from the repository. Share it like the code itself. Static impact is not a verification of runtime behavior.</span>
-        </div>
-      </header>
 
       <nav className="rd-sidebar" aria-label="Changes">
         <h2>Changed symbols</h2>
@@ -208,6 +198,138 @@ export function App({ data, sim }) {
         nextRev={nextRev}
         onSelectNode={selectIds}
       />
+    </div>
+  );
+}
+
+function useRoute() {
+  const parse = () => {
+    const h = decodeURIComponent(window.location.hash || '');
+    const m = /^#\/change\/(.+)$/.exec(h);
+    return m ? { page: 'change', id: m[1] } : { page: h === '#/' ? 'overview' : 'default' };
+  };
+  const [route, setRoute] = useState(parse);
+  useEffect(() => {
+    const on = () => setRoute(parse());
+    window.addEventListener('hashchange', on);
+    return () => window.removeEventListener('hashchange', on);
+  }, []);
+  return route;
+}
+
+const href = (set) => `#/change/${encodeURIComponent(set.id)}`;
+
+function Header({ report, sets, current }) {
+  const comp = report.comparison;
+  const i = current ? sets.findIndex((s) => s.id === current.id) : -1;
+  return (
+    <header className="rd-header">
+      <div className="rd-header-left">
+        <h1>RippleDiff</h1>
+        <span className="rd-muted">before <code>{short(comp.base_sha)}</code> → after <code>{short(comp.head_sha)}</code> ({comp.mode})</span>
+        <nav className="rd-crumbs" aria-label="Pages">
+          <a href="#/" aria-current={current ? undefined : 'page'} data-testid="nav-overview">Overview ({sets.length} change set{sets.length === 1 ? '' : 's'})</a>
+          {current && (
+            <>
+              <span aria-hidden="true"> / </span>
+              <strong data-testid="page-title">{current.title}</strong>
+              {sets.length > 1 && (
+                <span className="rd-pager">
+                  {i > 0 ? <a href={href(sets[i - 1])} aria-label="Previous change set">‹ prev</a> : <span className="rd-muted">‹ prev</span>}
+                  {' '}{i + 1}/{sets.length}{' '}
+                  {i < sets.length - 1 ? <a href={href(sets[i + 1])} aria-label="Next change set">next ›</a> : <span className="rd-muted">next ›</span>}
+                </span>
+              )}
+            </>
+          )}
+        </nav>
+      </div>
+      <div className="rd-header-right">
+        <span className={`rd-badge ${report.completeness.static_status === 'complete' ? 'b-same' : 'b-unknown'}`} title={report.completeness.reasons.join('\n')}>
+          analysis {report.completeness.static_status}
+        </span>
+        <span className="rd-muted rd-warn">Contains source code and values from the repository. Share it like the code itself. Static impact is not a verification of runtime behavior.</span>
+      </div>
+    </header>
+  );
+}
+
+function Overview({ report, sets }) {
+  const runs = new Map((report.scenario_runs || []).map((r) => [r.scenario_id, r]));
+  const status = new Map(report.changed_symbols.map((c) => [c.symbol, c.status]));
+  return (
+    <main className="rd-overview" aria-label="Overview">
+      <h2>Change sets</h2>
+      <p className="rd-muted">Changes whose impact overlaps (shared callers or shared value flow) are reviewed together. Independent changes get their own page.</p>
+      {!sets.length && <p>No changed symbols.</p>}
+      <table className="rd-table rd-sets" data-testid="change-sets">
+        <thead>
+          <tr><th>Change set</th><th>Changed</th><th>Callers</th><th>Value flow</th><th>Conditions reached</th><th>Scenarios</th></tr>
+        </thead>
+        <tbody>
+          {sets.map((s) => {
+            const rs = s.scenarios.map((id) => runs.get(id)).filter(Boolean);
+            const branch = rs.filter((r) => runFlags(r).branchChanged).length;
+            const output = rs.filter((r) => runFlags(r).outputChanged).length;
+            return (
+              <tr key={s.id} onClick={() => { window.location.hash = href(s).slice(1); }}>
+                <td><a href={href(s)}>{s.title}</a></td>
+                <td>
+                  {s.changed_symbols.map((c) => (
+                    <div key={c}><span className={`rd-badge b-${(status.get(c) || '').toLowerCase()}`}>{(status.get(c) || '').toLowerCase()}</span> {shortSymbol(c)}</div>
+                  ))}
+                </td>
+                <td>{s.direct_callers} direct, {s.transitive_callers} transitive</td>
+                <td>
+                  <span className="rd-badge b-proven">{s.proven} proven</span>
+                  <span className="rd-badge b-none">{s.none} none</span>
+                  {s.unknown > 0 && <span className="rd-badge b-unknown">{s.unknown} unknown</span>}
+                </td>
+                <td>{s.conditions}</td>
+                <td>
+                  {rs.length ? (
+                    <>
+                      {rs.length} run{rs.length === 1 ? '' : 's'}
+                      {branch > 0 && <span className="rd-badge b-branch">{branch} branch changed</span>}
+                      {output > 0 && <span className="rd-badge b-output">{output} output changed</span>}
+                      <div className="rd-muted">{rs.slice(0, 3).map((r) => `${r.scenario_id}: ${resultText(r.before)} → ${resultText(r.after)}`).join('; ')}</div>
+                    </>
+                  ) : <span className="rd-muted">none</span>}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      {report.call_changes.length > 0 && (
+        <details>
+          <summary>All call changes ({report.call_changes.length})</summary>
+          <ul className="rd-list">
+            {report.call_changes.map((c) => (
+              <li key={`${c.caller}-${c.callee}-${c.status}`}><span className={`rd-badge b-${c.status.toLowerCase()}`}>{c.status.toLowerCase()}</span> {c.caller} → {c.callee}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </main>
+  );
+}
+
+export function App({ data, sim }) {
+  const index = useMemo(() => buildIndex(data), [data]);
+  const report = data.report;
+  const sets = report.change_sets || [];
+  const route = useRoute();
+  let current = null;
+  if (route.page === 'change') current = sets.find((s) => s.id === route.id) || null;
+  // With a single change set there is nothing to choose: open it directly.
+  if (route.page === 'default' && sets.length === 1) current = sets[0];
+  const unknownId = route.page === 'change' && !current;
+  return (
+    <div className="rd-shell">
+      <Header report={report} sets={sets} current={current} />
+      {unknownId && <p className="rd-error" role="alert">No change set {route.id} in this report.</p>}
+      {current ? <ChangeSetPage key={current.id} data={data} index={index} sim={sim} set={current} /> : <Overview report={report} sets={sets} />}
     </div>
   );
 }

@@ -1,5 +1,5 @@
 // End-to-end test of report.html in Chromium, offline, from file://.
-// Usage: node report.e2e.mjs <checkout report.html> <checkout analysis.json> <injection report.html> <work dir>
+// Usage: node report.e2e.mjs <checkout report.html> <checkout analysis.json> <injection report.html> <work dir> <change-sets report.html>
 // Exit 77 when Playwright is not available (the Rust test treats it as skipped).
 import { createRequire } from 'node:module';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -14,7 +14,7 @@ try {
   process.exit(77);
 }
 
-const [checkoutHtml, analysisJson, injectionHtml, work] = process.argv.slice(2);
+const [checkoutHtml, analysisJson, injectionHtml, work, setsHtml] = process.argv.slice(2);
 const native = JSON.parse(readFileSync(analysisJson, 'utf8'));
 const browser = await chromium.launch();
 
@@ -34,7 +34,7 @@ async function open(file) {
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
   page.on('dialog', async (d) => { dialogs.push(d.message()); await d.dismiss(); });
   await page.goto('file://' + file);
-  await page.waitForSelector('[data-testid="changed"]');
+  await page.waitForSelector('[data-testid="changed"], [data-testid="change-sets"]');
   return { ctx, page, blocked, errors, dialogs };
 }
 
@@ -140,6 +140,40 @@ async function waitDone(page) {
   assert.match(text, /<\/script><img src=x onerror=alert\(1\)>/, 'hostile string is shown as text');
   assert.equal(await page.locator('img').count(), 0, 'no element injected');
   assert.deepEqual(dialogs, [], 'no script executed');
+  assert.deepEqual(blocked, []);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+}
+
+// ---- independent change sets get their own pages ----
+{
+  const { ctx, page, blocked, errors } = await open(setsHtml);
+  // Several sets: the report opens on the overview.
+  const rows = page.locator('[data-testid="change-sets"] tbody tr');
+  assert.equal(await rows.count(), 2);
+  const overview = await page.textContent('[data-testid="change-sets"]');
+  assert.match(overview, /m\.price and 1 more/);
+  assert.match(overview, /m\.tax/);
+  assert.match(overview, /1 run/);
+  // Open the tax set: only its change and its scenario are on the page.
+  await page.click('[data-testid="change-sets"] >> text=m.tax');
+  await page.waitForSelector('[data-testid="changed"]');
+  assert.match(page.url(), /#\/change\/m\.tax$/);
+  assert.equal(await page.textContent('[data-testid="page-title"]'), 'm.tax');
+  const changed = await page.textContent('[data-testid="changed"]');
+  assert.match(changed, /m\.tax/);
+  assert.doesNotMatch(changed, /m\.price/);
+  assert.match(await page.textContent('[data-testid="runs"]'), /inv/);
+  // Back returns to the overview; a direct link opens the other set.
+  await page.goBack();
+  await page.waitForSelector('[data-testid="change-sets"]');
+  await page.goto(page.url().replace(/#.*$/, '') + '#/change/m.price');
+  await page.waitForSelector('[data-testid="changed"]');
+  const other = await page.textContent('[data-testid="changed"]');
+  assert.match(other, /m\.price/);
+  assert.match(other, /m\.label/);
+  assert.doesNotMatch(other, /m\.tax/);
+  assert.match(await page.textContent('[data-testid="runs"]'), /No saved scenarios/);
   assert.deepEqual(blocked, []);
   assert.deepEqual(errors, []);
   await ctx.close();

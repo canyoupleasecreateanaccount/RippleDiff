@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/canyoupleasecreateanaccount/RippleDiff/docs/schema/analysis.schema.json",
   "title": "RippleDiff analysis.json",
-  "description": "Schema version 0.3 (unstable before 1.0). Node ids follow ADR 0003; spans use repository-relative paths, 1-based lines, 1-based UTF-8 byte columns, end exclusive.",
+  "description": "Schema version 0.4 (unstable before 1.0). Node ids follow ADR 0003; spans use repository-relative paths, 1-based lines, 1-based UTF-8 byte columns, end exclusive.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -18,11 +18,12 @@
     "value_impacts",
     "node_matches",
     "call_changes",
-    "scenario_runs"
+    "scenario_runs",
+    "change_sets"
   ],
   "properties": {
     "schema_version": {
-      "const": "0.3"
+      "const": "0.4"
     },
     "tool": {
       "type": "object",
@@ -971,6 +972,78 @@
             }
           },
           "assumptions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "change_sets": {
+      "type": "array",
+      "description": "Independent groups of changes whose impact scopes overlap.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "title",
+          "changed_symbols",
+          "scope_functions",
+          "direct_callers",
+          "transitive_callers",
+          "proven",
+          "none",
+          "unknown",
+          "conditions",
+          "scenarios"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "changed_symbols": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          },
+          "scope_functions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "direct_callers": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "transitive_callers": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "proven": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "none": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unknown": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "conditions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "scenarios": {
             "type": "array",
             "items": {
               "type": "string"

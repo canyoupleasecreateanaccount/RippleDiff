@@ -93,6 +93,49 @@ fn injection_report(dir: &Path) -> PathBuf {
     out
 }
 
+/// Two independent change sets (price+label share a caller; tax is separate),
+/// with a scenario for the tax set.
+fn change_sets_report(dir: &Path) -> PathBuf {
+    let repo = dir.join("sets");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let before = "def price(x):\n    return x + 1\n\n\ndef order(x):\n    p = price(x)\n    return p\n\n\ndef tax(x):\n    return x * 2\n\n\ndef invoice(x):\n    t = tax(x)\n    if t > 5:\n        return t\n    return 0\n\n\ndef label(x):\n    return x\n\n\ndef page(x):\n    return price(x) + label(x)\n";
+    let after = before
+        .replace("x + 1", "x + 2")
+        .replace("x * 2", "x * 3")
+        .replace(
+            "    return x\n\n\ndef page",
+            "    return x + 0\n\n\ndef page",
+        );
+    std::fs::write(repo.join("m.py"), before).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "before"]);
+    std::fs::write(repo.join("m.py"), after).unwrap();
+    git(&repo, &["commit", "-q", "-am", "after"]);
+    let scenario = dir.join("inv.json");
+    std::fs::write(
+        &scenario,
+        r#"{"scenario_version": "0.1", "id": "inv", "entry": "m.invoice", "inputs": {"x": 2}}"#,
+    )
+    .unwrap();
+    let out = dir.join("sets-report");
+    let res = Command::new(BIN)
+        .args(["analyze", "--repo"])
+        .arg(&repo)
+        .args(["--base", "HEAD~1", "--comparison", "direct", "--out"])
+        .arg(&out)
+        .arg("--scenario")
+        .arg(&scenario)
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    out
+}
+
 #[test]
 fn report_html_is_self_contained_and_escaped() {
     let dir = tempfile::tempdir().unwrap();
@@ -127,12 +170,14 @@ fn report_html_end_to_end_in_a_browser() {
     let dir = tempfile::tempdir().unwrap();
     let checkout = checkout_report(dir.path());
     let hostile = injection_report(dir.path());
+    let sets = change_sets_report(dir.path());
     let res = Command::new("node")
         .arg(root().join("tests/e2e/report.e2e.mjs"))
         .arg(checkout.join("report.html"))
         .arg(checkout.join("analysis.json"))
         .arg(hostile.join("report.html"))
         .arg(dir.path())
+        .arg(sets.join("report.html"))
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&res.stdout);

@@ -5,6 +5,7 @@
 //! the visited set. Only one representative path per caller is kept; paths
 //! are never enumerated. External nodes are never callers.
 
+pub mod change_sets;
 pub mod value;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};

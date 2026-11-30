@@ -1482,3 +1482,57 @@ fn evaluator_matches_cpython() {
         }
     }
 }
+
+#[test]
+fn independent_changes_become_separate_change_sets() {
+    let before = "def price(x):\n    return x + 1\n\n\ndef order(x):\n    p = price(x)\n    return p\n\n\ndef tax(x):\n    return x * 2\n\n\ndef invoice(x):\n    t = tax(x)\n    return t\n\n\ndef label(x):\n    return x\n\n\ndef page(x):\n    return price(x) + label(x)\n";
+    // Two unrelated changes (price, tax) plus label, which shares the caller `page` with price.
+    let after = before
+        .replace("x + 1", "x + 2")
+        .replace("x * 2", "x * 3")
+        .replace(
+            "    return x\n\n\ndef page",
+            "    return x + 0\n\n\ndef page",
+        );
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let s = write_scenario(
+        out.path(),
+        "s.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "inv", "entry": "m.invoice", "inputs": {"x": 2}}),
+    );
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &[s]);
+    let sets = r["change_sets"].as_array().unwrap();
+    assert_eq!(sets.len(), 2, "{sets:#?}");
+    let find = |sym: &str| {
+        sets.iter()
+            .find(|s| {
+                s["changed_symbols"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c == sym)
+            })
+            .unwrap()
+    };
+    let a = find("m.price");
+    assert_eq!(
+        a["changed_symbols"],
+        serde_json::json!(["m.label", "m.price"]),
+        "price and label share the caller page"
+    );
+    assert_eq!(
+        a["id"], "m.price",
+        "named after the change with the most callers"
+    );
+    let b = find("m.tax");
+    assert_eq!(b["changed_symbols"], serde_json::json!(["m.tax"]));
+    assert_eq!(
+        b["scenarios"],
+        serde_json::json!(["inv"]),
+        "the scenario belongs to the set of its entry"
+    );
+    assert!(a["scenarios"].as_array().unwrap().is_empty());
+    assert_eq!(b["direct_callers"], 1);
+    assert_eq!(b["proven"], 1);
+}

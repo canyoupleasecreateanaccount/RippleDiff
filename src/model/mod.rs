@@ -1,4 +1,4 @@
-//! Public report model (`analysis.json`), schema version 0.3.
+//! Public report model (`analysis.json`), schema version 0.4.
 //!
 //! Language-neutral and serialized independently of internal indexes
 //! (SDD §8). All collections are sorted before serialization so identical
@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: &str = "0.3";
+pub const SCHEMA_VERSION: &str = "0.4";
 
 #[derive(Serialize, Debug)]
 pub struct AnalysisReport {
@@ -23,6 +23,8 @@ pub struct AnalysisReport {
     pub call_changes: Vec<CallChange>,
     /// Results of scenarios passed with `--scenario`; empty otherwise.
     pub scenario_runs: Vec<ScenarioRun>,
+    /// Independent groups of changes (overlapping impact scopes); one page each in report.html.
+    pub change_sets: Vec<ChangeSet>,
     pub diagnostics: Vec<Diagnostic>,
     pub completeness: Completeness,
 }
@@ -460,4 +462,25 @@ pub struct ScenarioRun {
     pub comparisons: Vec<CellComparison>,
     /// What the results rely on: stubs, defaults, differing stub calls.
     pub assumptions: Vec<String>,
+}
+
+/// Changed symbols whose impact scopes overlap, reviewed together.
+#[derive(Serialize, Debug, Clone)]
+pub struct ChangeSet {
+    /// Stable id: the primary changed symbol (a changed function with the most callers).
+    pub id: String,
+    pub title: String,
+    pub changed_symbols: Vec<String>,
+    /// Changed symbols, their callers and the functions their values reach.
+    pub scope_functions: Vec<String>,
+    pub direct_callers: u32,
+    pub transitive_callers: u32,
+    /// Callers by value flow (strongest over the set's changed symbols).
+    pub proven: u32,
+    pub none: u32,
+    pub unknown: u32,
+    /// Conditions the changed values reach.
+    pub conditions: u32,
+    /// Scenario runs whose entry is in this set's scope.
+    pub scenarios: Vec<String>,
 }

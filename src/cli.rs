@@ -516,6 +516,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         prune(&mut before_graph, &keep_before);
         prune(&mut after_graph, &keep_after);
     }
+    let change_sets =
+        analysis::change_sets::group(&changed, &impacts, &value_impacts, &scenario_runs);
     let report = AnalysisReport {
         schema_version: model::SCHEMA_VERSION,
         tool: Tool {
@@ -550,6 +552,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         value_impacts,
         node_matches,
         call_changes,
+        change_sets,
         scenario_runs,
         completeness: Completeness {
             static_status: if reasons.is_empty() {
@@ -648,6 +651,18 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
         .filter(|s| s.kind != model::NodeKind::Module)
         .collect();
     println!("Changed callables: {}", callables.len());
+    if report.change_sets.len() > 1 {
+        println!(
+            "Change sets: {} independent ({})",
+            report.change_sets.len(),
+            report
+                .change_sets
+                .iter()
+                .map(|s| s.title.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
     for s in &report.changed_symbols {
         let status = match s.status {
             ChangeStatus::Added => "added",

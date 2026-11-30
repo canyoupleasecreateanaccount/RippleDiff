@@ -57,14 +57,21 @@ button.rd-active, button[aria-pressed="true"] { background: var(--accent-bg); bo
 input, select { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--border); border-radius: 5px; padding: 3px 6px; }
 input[aria-invalid="true"] { border-color: var(--removed); }
 
+.rd-shell { min-height: 100%; display: flex; flex-direction: column; }
 .rd-app {
   display: grid;
-  min-height: 100%;
+  flex: 1;
   grid-template-columns: 290px minmax(0, 1fr) 400px;
-  grid-template-rows: auto minmax(420px, 62vh) auto;
-  grid-template-areas: "header header header" "side main insp" "scen scen scen";
+  grid-template-rows: minmax(420px, 62vh) auto;
+  grid-template-areas: "side main insp" "scen scen scen";
 }
-.rd-header { grid-area: header; display: flex; justify-content: space-between; gap: 16px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel); flex-wrap: wrap; }
+.rd-header-left { display: flex; flex-direction: column; gap: 2px; }
+.rd-crumbs { font-size: 13px; }
+.rd-crumbs a { color: var(--accent); }
+.rd-pager { margin-left: 12px; }
+.rd-overview { padding: 8px 16px 24px; }
+.rd-sets td { vertical-align: top; }
+.rd-header { display: flex; justify-content: space-between; gap: 16px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel); flex-wrap: wrap; }
 .rd-header-right { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .rd-warn { max-width: 520px; font-size: 12.5px; }
 .rd-sidebar { grid-area: side; overflow: auto; padding: 4px 12px 12px; border-right: 1px solid var(--border); background: var(--panel); }
@@ -72,7 +79,7 @@ input[aria-invalid="true"] { border-color: var(--removed); }
 .rd-inspector { grid-area: insp; overflow: auto; padding: 4px 14px 14px; border-left: 1px solid var(--border); background: var(--panel); }
 .rd-scenarios { grid-area: scen; display: grid; grid-template-columns: minmax(0, 420px) minmax(0, 1fr); gap: 20px; padding: 8px 16px 24px; border-top: 1px solid var(--border); background: var(--panel); }
 @media (max-width: 1100px) {
-  .rd-app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto 70vh auto auto; grid-template-areas: "header" "side" "main" "insp" "scen"; }
+  .rd-app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 70vh auto auto; grid-template-areas: "side" "main" "insp" "scen"; }
   .rd-sidebar, .rd-inspector { border: none; border-bottom: 1px solid var(--border); max-height: 50vh; }
   .rd-scenarios { grid-template-columns: minmax(0, 1fr); }
 }

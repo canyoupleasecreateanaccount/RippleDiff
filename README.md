@@ -21,6 +21,7 @@ This applies to how the tool is built, not to what it does. RippleDiff itself us
 - follows the changed function's returned value through assignments, arguments (bound to the right parameter), returns, conditions and the code they guard, including implicit calls such as `__str__` in an f-string;
 - tells for each caller whether the returned value reaches its code: `PROVEN`, `NONE` (fully modeled, value not used; side effects are not excluded) or `UNKNOWN` (flow not fully modeled, with the reason in `RD401` diagnostics);
 - aligns nodes of the two snapshots (unchanged, modified, added, removed) and lists added and removed call relations;
+- groups changed symbols into independent change sets (`change_sets` in `analysis.json`);
 - on request (`--scenario`), evaluates an entry function in both versions with your inputs and stubs, records every intermediate value and branch, and compares them: `SAME`, `DIFFERENT` or `NOT_COMPARABLE`, with `NOT_EXECUTED` branches and execution status changes shown explicitly.
 
 - writes `report.html`, one offline file with the interactive report (see below).
@@ -31,6 +32,7 @@ It never imports or runs the analyzed code: simulation walks the syntax tree wit
 
 `report.html` opens from disk in a browser with no network access and no server:
 
+- pages: a pull request can contain unrelated changes, so changes whose impact overlaps (shared callers or shared value flow) form a change set, and each change set has its own page (`#/change/<symbol>`, linkable, browser back works); an overview lists them with callers, value flow, conditions reached and scenario results; with one change set the report opens on it directly;
 - changed symbols and their callers, filtered by change status and by value flow (proven, none, unknown);
 - a graph of the value flow or the callers in Before, Compare (added and removed nodes and edges marked) or After mode, with scenario values on the nodes (`30.0 → 20.0`, `False → True`);
 - an inspector with the old and new source of the selected node, its id, location, call evidence and the reason when flow is not fully modeled;

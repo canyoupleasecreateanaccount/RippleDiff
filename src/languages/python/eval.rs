@@ -857,7 +857,7 @@ impl<'s> Interp<'s> {
                     .snap
                     .enums()
                     .resolve(&f.module_name, &[n.id.as_str()])
-                    .and_then(|full| self.snap.enums().constant(&full))
+                    .and_then(|full| self.snap.enums().constant(&full).or_else(|| stdlib_constant(&full)))
                 {
                     Some(v) => Ok(Some(v)),
                     None => Ok(self.unknown(format!(
@@ -991,7 +991,7 @@ impl<'s> Interp<'s> {
                     if let Some(v) = self.snap.enums().member_by_symbol(&full) {
                         return Ok(Some(v));
                     }
-                    if let Some(v) = self.snap.enums().constant(&full) {
+                    if let Some(v) = self.snap.enums().constant(&full).or_else(|| stdlib_constant(&full)) {
                         return Ok(Some(v));
                     }
                     if let Some((class, name)) = full.rsplit_once('.')
@@ -1038,7 +1038,21 @@ impl<'s> Interp<'s> {
                         msg: format!("'{}' object has no attribute '{attr}'", o.class_name()),
                     });
                 }
+                let int = |v: i64| Ok(Some(Value::Int(v)));
                 match (&obj, a.attr.id.as_str()) {
+                    (Value::Date(d), "year") => int(d.year as i64),
+                    (Value::Date(d), "month") => int(d.month as i64),
+                    (Value::Date(d), "day") => int(d.day as i64),
+                    (Value::DateTime(d), "year") => int(d.date.year as i64),
+                    (Value::DateTime(d), "month") => int(d.date.month as i64),
+                    (Value::DateTime(d), "day") => int(d.date.day as i64),
+                    (Value::DateTime(d), "hour") => int(d.hour as i64),
+                    (Value::DateTime(d), "minute") => int(d.minute as i64),
+                    (Value::DateTime(d), "second") => int(d.second as i64),
+                    (Value::DateTime(d), "microsecond") => int(d.micro as i64),
+                    (Value::TimeDelta(d), "days") => int(d.days),
+                    (Value::TimeDelta(d), "seconds") => int(d.seconds),
+                    (Value::TimeDelta(d), "microseconds") => int(d.micro),
                     (Value::Enum(m), "name") => Ok(Some(Value::str(&m.name))),
                     (Value::Enum(m), "value") => match &m.value {
                         Some(v) => Ok(Some(v.clone())),
@@ -1963,6 +1977,12 @@ impl<'s> Interp<'s> {
             .filter(|p| !f.env.contains_key(p[0]) && !f.locals.contains(p[0]))
             .and_then(|p| self.snap.enums().resolve(&f.module_name, &p))
             .filter(|full| self.snap.enums().records.contains_key(full));
+        let stdlib_call = dotted(&call.func)
+            .filter(|p| !f.env.contains_key(p[0]) && !f.locals.contains(p[0]))
+            .and_then(|p| self.snap.enums().resolve(&f.module_name, &p))
+            .filter(|full| {
+                STDLIB_CALLS.contains(&full.as_str()) || CLOCK_CALLS.contains(&full.as_str())
+            });
         if matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == "isinstance" && !f.env.contains_key("isinstance"))
             && let Some(r) = self.isinstance(f, call, depth)?
         {
@@ -1971,6 +1991,7 @@ impl<'s> Interp<'s> {
         let mut receiver = None;
         if enum_class.is_none()
             && record_class.is_none()
+            && stdlib_call.is_none()
             && let Expr::Attribute(a) = call.func.as_ref()
         {
             receiver = Some((self.eval(f, &a.value, depth)?, a.attr.id.to_string()));
@@ -2035,6 +2056,52 @@ impl<'s> Interp<'s> {
         }
         if let Some(class) = record_class {
             return self.construct(&class, args, kwargs, depth);
+        }
+        if let Some(name) = stdlib_call {
+            if CLOCK_CALLS.contains(&name.as_str()) {
+                return match self.stubs.get(&name) {
+                    Some(v) => {
+                        self.stub_calls.push(StubCall {
+                            callsite: id.to_owned(),
+                            callee: name.clone(),
+                            args: Vec::new(),
+                        });
+                        Ok(Some(v.deep_copy()))
+                    }
+                    None => Ok(self.unknown(format!(
+                        "{name}() reads the clock; stub {name} to supply a value"
+                    ))),
+                };
+            }
+            if args.iter().any(Option::is_none) || kwargs.iter().any(|(_, v)| v.is_none()) {
+                return Ok(None);
+            }
+            let args: Vec<Value> = args.into_iter().flatten().collect();
+            let kwargs: Vec<(String, Value)> = kwargs
+                .into_iter()
+                .map(|(k, v)| (k, v.unwrap_or(Value::None)))
+                .collect();
+            return self.flow(stdlib_construct(&name, &args, &kwargs));
+        }
+        if let Some((
+            Some(
+                obj @ (Value::Decimal(_)
+                | Value::Date(_)
+                | Value::DateTime(_)
+                | Value::TimeDelta(_)),
+            ),
+            method,
+        )) = &receiver
+        {
+            if args.iter().any(Option::is_none) || kwargs.iter().any(|(_, v)| v.is_none()) {
+                return Ok(None);
+            }
+            let args: Vec<Value> = args.into_iter().flatten().collect();
+            let kwargs: Vec<(String, Value)> = kwargs
+                .into_iter()
+                .map(|(k, v)| (k, v.unwrap_or(Value::None)))
+                .collect();
+            return self.flow(special_method(obj, method, &args, &kwargs));
         }
         if let Some((Some(Value::Object(o)), method)) = &receiver {
             let found = self
@@ -2212,6 +2279,8 @@ impl<'s> Interp<'s> {
                     )))
                 }
                 ("abs", [Value::Float(x)]) => Ok(Some(Value::Float(x.abs()))),
+                ("abs", [Value::Decimal(d)]) => self.flow(value::dec_flow(d.abs())),
+                ("abs", [Value::TimeDelta(td)]) => self.flow(if td.days < 0 { value::negate(&known[0]) } else { value::Flow::Value(known[0].clone()) }),
                 ("abs", [Value::Int(i)]) => Ok(i.checked_abs().map(Value::Int).or_else(|| self.unknown("integer overflow beyond i64"))),
                 ("len", [v]) => self.flow(value::length(v)),
                 ("int", [v]) => self.flow(value::to_int(v)),
@@ -2330,5 +2399,317 @@ fn collect_names(target: &Expr, out: &mut Vec<String>) {
         Expr::List(t) => t.elts.iter().for_each(|e| collect_names(e, out)),
         Expr::Starred(s) => collect_names(&s.value, out),
         _ => {}
+    }
+}
+
+/// Constructors from `decimal` and `datetime` the evaluator models.
+pub const STDLIB_CALLS: &[&str] = &[
+    "decimal.Decimal",
+    "datetime.date",
+    "datetime.datetime",
+    "datetime.timedelta",
+    "datetime.date.fromisoformat",
+    "datetime.datetime.fromisoformat",
+];
+
+/// Methods of Decimal and datetime values the evaluator computes.
+pub const STDLIB_METHODS: &[&str] = &[
+    "decimal.Decimal.quantize",
+    "decimal.Decimal.normalize",
+    "decimal.Decimal.is_zero",
+    "datetime.date.weekday",
+    "datetime.date.isoweekday",
+    "datetime.date.isoformat",
+    "datetime.date.toordinal",
+    "datetime.date.strftime",
+    "datetime.date.replace",
+    "datetime.datetime.date",
+    "datetime.datetime.weekday",
+    "datetime.datetime.isoweekday",
+    "datetime.datetime.isoformat",
+    "datetime.datetime.strftime",
+    "datetime.datetime.replace",
+    "datetime.timedelta.total_seconds",
+];
+
+/// Calls that read the clock: they need a stub with this name.
+pub const CLOCK_CALLS: &[&str] = &[
+    "datetime.date.today",
+    "datetime.datetime.now",
+    "datetime.datetime.today",
+    "datetime.datetime.utcnow",
+];
+
+/// `decimal.ROUND_HALF_UP` and friends are plain strings.
+fn stdlib_constant(full: &str) -> Option<Value> {
+    let name = full.strip_prefix("decimal.")?;
+    super::decimal::Rounding::from_name(name).map(|_| Value::str(name))
+}
+
+fn kw_ints(
+    args: &[Value],
+    kwargs: &[(String, Value)],
+    names: &[&str],
+) -> Result<Vec<Option<i64>>, Flow> {
+    let mut out = vec![None; names.len()];
+    if args.len() > names.len() {
+        return Err(value::raise("TypeError", "too many arguments"));
+    }
+    let as_int = |v: &Value| -> Result<i64, Flow> {
+        match v {
+            Value::Int(i) => Ok(*i),
+            Value::Bool(b) => Ok(*b as i64),
+            Value::Float(_) => Err(value::unknown(
+                "float arguments here are outside the simulation subset",
+            )),
+            other => Err(value::raise(
+                "TypeError",
+                &format!(
+                    "'{}' object cannot be interpreted as an integer",
+                    other.type_name()
+                ),
+            )),
+        }
+    };
+    for (i, a) in args.iter().enumerate() {
+        out[i] = Some(as_int(a)?);
+    }
+    for (k, v) in kwargs {
+        let Some(i) = names.iter().position(|n| n == k) else {
+            return Err(value::raise(
+                "TypeError",
+                &format!("'{k}' is an invalid keyword argument"),
+            ));
+        };
+        if out[i].is_some() {
+            return Err(value::raise(
+                "TypeError",
+                &format!("argument for function given by name ('{k}') and position"),
+            ));
+        }
+        out[i] = Some(as_int(v)?);
+    }
+    Ok(out)
+}
+
+pub fn stdlib_construct(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Flow {
+    use super::dates::{Date, DateTime, TimeDelta};
+    use super::decimal::Dec;
+    let bad = |msg: String| value::raise("ValueError", &msg);
+    match name {
+        "decimal.Decimal" => {
+            if !kwargs.is_empty() {
+                return value::unknown("Decimal(context=...) is outside the simulation subset");
+            }
+            match args {
+                [] => value::dec_flow(Ok(Dec::zero())),
+                [Value::Str(s)] => value::dec_flow(Dec::parse(s)),
+                [Value::Int(i)] => value::dec_flow(Ok(Dec::from_i64(*i))),
+                [Value::Bool(b)] => value::dec_flow(Ok(Dec::from_i64(*b as i64))),
+                [Value::Float(x)] => value::dec_flow(Dec::from_f64(*x)),
+                [d @ Value::Decimal(_)] => Flow::Value(d.clone()),
+                [other] => value::raise(
+                    "TypeError",
+                    &format!(
+                        "conversion from {} to Decimal is not supported",
+                        other.type_name()
+                    ),
+                ),
+                _ => value::raise("TypeError", "Decimal() takes at most 2 arguments"),
+            }
+        }
+        "datetime.date" => match kw_ints(args, kwargs, &["year", "month", "day"]) {
+            Ok(v) => match (v[0], v[1], v[2]) {
+                (Some(y), Some(m), Some(d)) => match Date::new(y, m, d) {
+                    Ok(d) => Flow::Value(Value::Date(d)),
+                    Err(e) => bad(e),
+                },
+                _ => value::raise("TypeError", "date() missing required argument"),
+            },
+            Err(e) => e,
+        },
+        "datetime.datetime" => match kw_ints(
+            args,
+            kwargs,
+            &[
+                "year",
+                "month",
+                "day",
+                "hour",
+                "minute",
+                "second",
+                "microsecond",
+            ],
+        ) {
+            Ok(v) => match (v[0], v[1], v[2]) {
+                (Some(y), Some(m), Some(d)) => match Date::new(y, m, d).and_then(|date| {
+                    DateTime::new(
+                        date,
+                        v[3].unwrap_or(0),
+                        v[4].unwrap_or(0),
+                        v[5].unwrap_or(0),
+                        v[6].unwrap_or(0),
+                    )
+                }) {
+                    Ok(d) => Flow::Value(Value::DateTime(d)),
+                    Err(e) => bad(e),
+                },
+                _ => value::raise("TypeError", "datetime() missing required argument"),
+            },
+            Err(e) => e,
+        },
+        "datetime.timedelta" => match kw_ints(args, kwargs, &super::enums::TIMEDELTA_ARGS) {
+            Ok(v) => {
+                let vals: [i64; 7] = std::array::from_fn(|i| v[i].unwrap_or(0));
+                match TimeDelta::from_us(super::enums::timedelta_us(&vals)) {
+                    Some(td) => Flow::Value(Value::TimeDelta(td)),
+                    None => value::raise(
+                        "OverflowError",
+                        "days=1000000000; must have magnitude <= 999999999",
+                    ),
+                }
+            }
+            Err(e) => e,
+        },
+        "datetime.date.fromisoformat" | "datetime.datetime.fromisoformat" => match args {
+            [Value::Str(s)] if kwargs.is_empty() => {
+                if name.ends_with("date.fromisoformat") {
+                    match Date::parse(s) {
+                        Ok(d) => Flow::Value(Value::Date(d)),
+                        Err(e) => bad(e),
+                    }
+                } else {
+                    match DateTime::parse(s) {
+                        Ok(d) => Flow::Value(Value::DateTime(d)),
+                        Err(e) => bad(e),
+                    }
+                }
+            }
+            _ => value::unknown(
+                "fromisoformat with these arguments is outside the simulation subset",
+            ),
+        },
+        _ => value::unknown(format!("{name}() is outside the simulation subset")),
+    }
+}
+
+/// Methods of Decimal, date, datetime and timedelta values.
+fn special_method(obj: &Value, method: &str, args: &[Value], kwargs: &[(String, Value)]) -> Flow {
+    use super::dates::DateTime;
+    use super::decimal::Rounding;
+    let no_kwargs = kwargs.is_empty();
+    match (obj, method, args) {
+        (Value::Decimal(d), "quantize", [Value::Decimal(e)]) => {
+            let mode = match kwargs {
+                [] => Rounding::HalfEven,
+                [(k, Value::Str(r))] if k == "rounding" => match Rounding::from_name(r) {
+                    Some(m) => m,
+                    None => {
+                        return value::raise(
+                            "TypeError",
+                            "valid values for rounding are: [ROUND_CEILING, ROUND_FLOOR, ROUND_UP, ROUND_DOWN, ROUND_HALF_UP, ROUND_HALF_DOWN, ROUND_HALF_EVEN, ROUND_05UP]",
+                        );
+                    }
+                },
+                _ => {
+                    return value::unknown(
+                        "quantize arguments other than rounding= are outside the subset",
+                    );
+                }
+            };
+            value::dec_flow(d.quantize(e.exp, mode))
+        }
+        (Value::Decimal(d), "normalize", []) if no_kwargs => value::dec_flow(d.normalize()),
+        (Value::Decimal(d), "is_zero", []) if no_kwargs => Flow::Value(Value::Bool(d.is_zero())),
+        (Value::Date(d), "weekday", []) if no_kwargs => Flow::Value(Value::Int(d.weekday())),
+        (Value::Date(d), "isoweekday", []) if no_kwargs => Flow::Value(Value::Int(d.weekday() + 1)),
+        (Value::Date(d), "isoformat", []) if no_kwargs => Flow::Value(Value::str(&d.to_string())),
+        (Value::Date(d), "toordinal", []) if no_kwargs => Flow::Value(Value::Int(d.ordinal())),
+        (Value::DateTime(d), "date", []) if no_kwargs => Flow::Value(Value::Date(d.date)),
+        (Value::DateTime(d), "weekday", []) if no_kwargs => {
+            Flow::Value(Value::Int(d.date.weekday()))
+        }
+        (Value::DateTime(d), "isoweekday", []) if no_kwargs => {
+            Flow::Value(Value::Int(d.date.weekday() + 1))
+        }
+        (Value::DateTime(d), "isoformat", []) if no_kwargs => {
+            Flow::Value(Value::str(&d.to_string().replacen(' ', "T", 1)))
+        }
+        (Value::Date(_) | Value::DateTime(_), "strftime", [Value::Str(fmt)]) if no_kwargs => {
+            let dt = match obj {
+                Value::Date(d) => DateTime {
+                    date: *d,
+                    hour: 0,
+                    minute: 0,
+                    second: 0,
+                    micro: 0,
+                },
+                Value::DateTime(d) => *d,
+                _ => unreachable!(),
+            };
+            match super::dates::strftime(dt, fmt) {
+                Some(s) => Flow::Value(Value::str(&s)),
+                None => value::unknown(format!(
+                    "strftime format {fmt:?} is outside the simulation subset"
+                )),
+            }
+        }
+        (Value::Date(d), "replace", []) => match kw_ints(&[], kwargs, &["year", "month", "day"]) {
+            Ok(v) => match super::dates::Date::new(
+                v[0].unwrap_or(d.year as i64),
+                v[1].unwrap_or(d.month as i64),
+                v[2].unwrap_or(d.day as i64),
+            ) {
+                Ok(n) => Flow::Value(Value::Date(n)),
+                Err(e) => value::raise("ValueError", &e),
+            },
+            Err(e) => e,
+        },
+        (Value::DateTime(d), "replace", []) => {
+            match kw_ints(
+                &[],
+                kwargs,
+                &[
+                    "year",
+                    "month",
+                    "day",
+                    "hour",
+                    "minute",
+                    "second",
+                    "microsecond",
+                ],
+            ) {
+                Ok(v) => match super::dates::Date::new(
+                    v[0].unwrap_or(d.date.year as i64),
+                    v[1].unwrap_or(d.date.month as i64),
+                    v[2].unwrap_or(d.date.day as i64),
+                )
+                .and_then(|date| {
+                    DateTime::new(
+                        date,
+                        v[3].unwrap_or(d.hour as i64),
+                        v[4].unwrap_or(d.minute as i64),
+                        v[5].unwrap_or(d.second as i64),
+                        v[6].unwrap_or(d.micro as i64),
+                    )
+                }) {
+                    Ok(n) => Flow::Value(Value::DateTime(n)),
+                    Err(e) => value::raise("ValueError", &e),
+                },
+                Err(e) => e,
+            }
+        }
+        (Value::TimeDelta(td), "total_seconds", []) if no_kwargs => {
+            let us = td.total_us();
+            if us.abs() < (1 << 53) {
+                Flow::Value(Value::Float(us as f64 / 1e6))
+            } else {
+                value::unknown("total_seconds() beyond exact float division")
+            }
+        }
+        _ => value::unknown(format!(
+            "{}.{method}() with these arguments is outside the simulation subset",
+            obj.type_name()
+        )),
     }
 }

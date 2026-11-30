@@ -232,6 +232,26 @@ async function waitDone(page) {
   const summary = await page.evaluate(() => window.__RIPPLEDIFF__.lastRun.run);
   assert.equal(summary.before.result.repr, "{'refund': 0, 'none': 2, 'total': 2}");
   assert.equal(summary.after.result.repr, "{'refund': 1, 'none': 1, 'total': 2}");
+  // Decimal and date inputs.
+  await page.selectOption('[data-testid="entry"]', 'shop3.api.refund_fee');
+  await page.selectOption('select[aria-label="amount type"]', 'decimal');
+  await page.fill('[data-testid="input-amount"]', '10.10');
+  await page.selectOption('select[aria-label="status type"]', 'enum');
+  await page.selectOption('[data-testid="input-status"]', 'shop3.models.Status.SHIPPED');
+  await page.click('[data-testid="run"]');
+  await waitDone(page);
+  const fee = await page.evaluate(() => window.__RIPPLEDIFF__.lastRun.run);
+  assert.equal(fee.before.result.repr, "Decimal('0.00')");
+  assert.equal(fee.after.result.repr, "Decimal('0.51')");
+  await page.selectOption('[data-testid="entry"]', 'shop3.api.refund_deadline');
+  await page.selectOption('select[aria-label="order_date type"]', 'date');
+  await page.fill('[data-testid="input-order_date"]', '2024-01-31');
+  await page.selectOption('select[aria-label="status type"]', 'enum');
+  await page.selectOption('[data-testid="input-status"]', 'shop3.models.Status.SHIPPED');
+  await page.click('[data-testid="run"]');
+  await waitDone(page);
+  const deadline = await page.evaluate(() => window.__RIPPLEDIFF__.lastRun.run);
+  assert.equal(deadline.after.result.repr, 'datetime.date(2024, 3, 1)');
   // Exploration in the browser gives the same cases as the CLI.
   await page.click('[data-testid="explore-all"]');
   await page.waitForFunction(() => window.__RIPPLEDIFF__.lastExplore, null, { timeout: 60000 });

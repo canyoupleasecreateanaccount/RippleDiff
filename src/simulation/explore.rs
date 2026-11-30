@@ -16,8 +16,14 @@ use anyhow::Result;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Number, Operator, Stmt, StmtFunctionDef};
 
+use crate::languages::python::dates::{Date, DateTime, TimeDelta};
+use crate::languages::python::decimal::Dec;
 use crate::languages::python::enums::{FieldDefault, RecordDef, RecordKind, dotted};
-use crate::languages::python::eval::{SIMULATED_CALLS, SimEnv, literal_default};
+use crate::languages::python::eval::{
+    CLOCK_CALLS, SIMULATED_CALLS, STDLIB_CALLS, STDLIB_METHODS, SimEnv, literal_default,
+    stdlib_construct,
+};
+use crate::languages::python::value::Flow;
 use crate::languages::python::value::{Object, ObjectKind, Value};
 use crate::model::{
     CaseResult, Comparison3, Exploration, ExploreCase, ExploreCounts, ExploreDimension, NodeKind,
@@ -36,6 +42,8 @@ struct Literals {
     strs: Vec<String>,
     /// `strs[..compared]` appear in comparisons.
     compared: usize,
+    /// Decimal, date, datetime and timedelta constants of the code.
+    special: Vec<Value>,
 }
 
 impl Visitor<'_> for Literals {
@@ -101,11 +109,30 @@ impl Visitor<'_> for Literals {
     }
 }
 
-/// Name and attribute chains read in a function body.
-struct Names(Vec<Vec<String>>);
+/// Name and attribute chains read in a function body, and calls with only
+/// literal arguments (`date(2024, 1, 1)`, `Decimal("0.2")`).
+/// A call with literal arguments: callee chain, positional and keyword values.
+type LiteralCall = (Vec<String>, Vec<Value>, Vec<(String, Value)>);
+
+struct Names(Vec<Vec<String>>, Vec<LiteralCall>);
 
 impl Visitor<'_> for Names {
     fn visit_expr(&mut self, expr: &Expr) {
+        if let Expr::Call(c) = expr
+            && let Some(parts) = dotted(&c.func)
+        {
+            let args: Option<Vec<Value>> = c.arguments.args.iter().map(literal_default).collect();
+            let kwargs: Option<Vec<(String, Value)>> = c
+                .arguments
+                .keywords
+                .iter()
+                .map(|k| Some((k.arg.as_ref()?.id.to_string(), literal_default(&k.value)?)))
+                .collect();
+            if let (Some(args), Some(kwargs)) = (args, kwargs) {
+                self.1
+                    .push((parts.into_iter().map(str::to_owned).collect(), args, kwargs));
+            }
+        }
         if matches!(expr, Expr::Name(_) | Expr::Attribute(_))
             && let Some(parts) = dotted(expr)
         {
@@ -129,6 +156,11 @@ impl Literals {
                 if f.is_finite() && !self.floats.iter().any(|x| x.to_bits() == f.to_bits()) =>
             {
                 self.floats.push(*f);
+            }
+            Value::Decimal(_) | Value::Date(_) | Value::DateTime(_) | Value::TimeDelta(_) => {
+                if !self.special.iter().any(|x| x.same(v)) {
+                    self.special.push(v.clone());
+                }
             }
             Value::Str(s) if !self.strs.iter().any(|x| **x == **s) => {
                 // Constants are usually compared against: put them first.
@@ -170,7 +202,9 @@ fn boundaries(env: &dyn SimEnv, functions: &[String]) -> BTreeSet<String> {
             continue;
         }
         for t in env.call_targets(id).into_iter().flatten() {
-            let supported = SIMULATED_CALLS.contains(&t.as_str());
+            let supported = SIMULATED_CALLS.contains(&t.as_str())
+                || STDLIB_CALLS.contains(&t.as_str())
+                || STDLIB_METHODS.contains(&t.as_str());
             let exception = t.strip_prefix("<builtin>.").is_some_and(|n| {
                 n.ends_with("Error") || n.ends_with("Exception") || n.ends_with("Warning")
             });
@@ -460,6 +494,156 @@ fn candidates(
             out = vec![Value::Bool(false), Value::Bool(true)];
         }
         Some("str") => strs(&mut out),
+        Some("Decimal") => {
+            for v in &lits.special {
+                if let Value::Decimal(d) = v {
+                    // The boundary and one unit of its last digit either side.
+                    let unit = Dec {
+                        neg: false,
+                        coef: 1u32.into(),
+                        exp: d.exp,
+                    };
+                    push(&mut out, v.clone());
+                    for n in [d.sub(&unit), d.add(&unit)].into_iter().flatten() {
+                        push(&mut out, Value::Decimal(std::rc::Rc::new(n)));
+                    }
+                }
+            }
+            for &l in &lits.ints {
+                push(&mut out, Value::Decimal(std::rc::Rc::new(Dec::from_i64(l))));
+            }
+            for s in ["0", "0.01", "1", "-1", "100"] {
+                if let Ok(d) = Dec::parse(s) {
+                    push(&mut out, Value::Decimal(std::rc::Rc::new(d)));
+                }
+            }
+        }
+        Some("date") => {
+            for v in &lits.special {
+                let d = match v {
+                    Value::Date(d) => *d,
+                    Value::DateTime(d) => d.date,
+                    _ => continue,
+                };
+                push(&mut out, Value::Date(d));
+                for n in [d.add_days(-1), d.add_days(1)].into_iter().flatten() {
+                    push(&mut out, Value::Date(n));
+                }
+            }
+            // Offsets the code adds (`due + timedelta(days=14)`) from the
+            // first date: the boundary and a day either side.
+            let anchor = out.first().and_then(|v| match v {
+                Value::Date(d) => Some(*d),
+                _ => None,
+            });
+            let anchor = anchor.unwrap_or(Date {
+                year: 2024,
+                month: 1,
+                day: 1,
+            });
+            push(&mut out, Value::Date(anchor));
+            for v in &lits.special {
+                if let Value::TimeDelta(td) = v {
+                    for k in [0, -1, 1] {
+                        if let Some(n) = anchor.add_days(td.days + k) {
+                            push(&mut out, Value::Date(n));
+                        }
+                    }
+                }
+            }
+            for (y, m, d) in [(2024, 2, 29), (2024, 12, 31)] {
+                push(
+                    &mut out,
+                    Value::Date(Date {
+                        year: y,
+                        month: m,
+                        day: d,
+                    }),
+                );
+            }
+        }
+        Some("datetime") => {
+            let second = TimeDelta {
+                days: 0,
+                seconds: 1,
+                micro: 0,
+            };
+            let minus = TimeDelta {
+                days: -1,
+                seconds: 86_399,
+                micro: 0,
+            };
+            for v in &lits.special {
+                let dt = match v {
+                    Value::DateTime(d) => *d,
+                    Value::Date(d) => DateTime {
+                        date: *d,
+                        hour: 0,
+                        minute: 0,
+                        second: 0,
+                        micro: 0,
+                    },
+                    _ => continue,
+                };
+                push(&mut out, Value::DateTime(dt));
+                for n in [dt.checked_add(minus), dt.checked_add(second)]
+                    .into_iter()
+                    .flatten()
+                {
+                    push(&mut out, Value::DateTime(n));
+                }
+            }
+            for (date, h) in [
+                (
+                    Date {
+                        year: 2024,
+                        month: 1,
+                        day: 1,
+                    },
+                    0,
+                ),
+                (
+                    Date {
+                        year: 2024,
+                        month: 6,
+                        day: 30,
+                    },
+                    23,
+                ),
+            ] {
+                push(
+                    &mut out,
+                    Value::DateTime(DateTime {
+                        date,
+                        hour: h,
+                        minute: 0,
+                        second: 0,
+                        micro: 0,
+                    }),
+                );
+            }
+        }
+        Some("timedelta") => {
+            let day = |n: i64| TimeDelta::from_us(n as i128 * 86_400_000_000);
+            for v in &lits.special {
+                if let Value::TimeDelta(td) = v {
+                    push(&mut out, v.clone());
+                    for n in [
+                        td.total_us() - 86_400_000_000,
+                        td.total_us() + 86_400_000_000,
+                    ] {
+                        if let Some(n) = TimeDelta::from_us(n) {
+                            push(&mut out, Value::TimeDelta(n));
+                        }
+                    }
+                }
+            }
+            for n in [0, 1, -1, 30] {
+                if let Some(td) = day(n) {
+                    push(&mut out, Value::TimeDelta(td));
+                }
+            }
+        }
         Some("None") => out = vec![Value::None],
         None => {
             // Unannotated: mix both numeric kinds.
@@ -706,7 +890,9 @@ pub fn explore(
         floats: Vec::new(),
         strs: Vec::new(),
         compared: 0,
+        special: Vec::new(),
     };
+    let mut clocks: BTreeSet<String> = BTreeSet::new();
     let mut functions: BTreeSet<String> = BTreeSet::new();
     for env in [before, after] {
         for f in closure(env, entry) {
@@ -714,14 +900,25 @@ pub fn explore(
                 lits.visit_body(&def.body);
                 // Module constants the function reads are boundaries too.
                 let module = env.module_of(&f).unwrap_or_default();
-                let mut names = Names(Vec::new());
+                let mut names = Names(Vec::new(), Vec::new());
                 names.visit_body(&def.body);
                 for parts in names.0 {
                     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-                    if let Some(v) = env
-                        .enums()
-                        .resolve(module, &parts)
-                        .and_then(|full| env.enums().constant(&full))
+                    let full = env.enums().resolve(module, &parts);
+                    if let Some(v) = full.as_deref().and_then(|full| env.enums().constant(full)) {
+                        lits.add(&v);
+                    }
+                    if let Some(full) = full
+                        && CLOCK_CALLS.contains(&full.as_str())
+                    {
+                        clocks.insert(full);
+                    }
+                }
+                for (parts, args, kwargs) in names.1 {
+                    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+                    if let Some(full) = env.enums().resolve(module, &parts)
+                        && STDLIB_CALLS.contains(&full.as_str())
+                        && let Flow::Value(v) = stdlib_construct(&full, &args, &kwargs)
                     {
                         lits.add(&v);
                     }
@@ -765,6 +962,23 @@ pub fn explore(
     let fns: Vec<String> = functions.into_iter().collect();
     let mut stubs: BTreeSet<String> = boundaries(before, &fns);
     stubs.extend(boundaries(after, &fns));
+    // The clock is a boundary too: `date.today()` gets date values.
+    for c in &clocks {
+        stubs.remove(c);
+        let values = match fixed_stubs.get(c) {
+            Some(v) => vec![v.clone()],
+            None => {
+                let ty = if c == "datetime.date.today" {
+                    "date"
+                } else {
+                    "datetime"
+                };
+                candidates(Some(ty), &lits, MAX_VALUES_PER_STUB, &[after, before])
+                    .unwrap_or_default()
+            }
+        };
+        dims.push((c.clone(), "stub", values));
+    }
     for s in stubs {
         let values = match fixed_stubs.get(&s) {
             Some(v) => vec![v.clone()],
@@ -908,6 +1122,7 @@ mod tests {
             floats: vec![500.0],
             strs: vec!["admin".into()],
             compared: 1,
+            special: Vec::new(),
         };
         let ints = candidates(Some("int"), &lits, 10, &[]).unwrap();
         for v in [9, 10, 11, 500, 501] {

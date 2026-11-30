@@ -4,6 +4,7 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ## Unreleased (0.5.0-dev)
 
+- `decimal.Decimal` (28-digit default context, CPython exponent rules, `quantize` with all rounding modes) and naive `date`, `datetime`, `timedelta`; constants of these types; scenario values, exploration candidates (boundaries from constants and offsets) and clock calls as stub dimensions; editor fields. Checked against CPython (25 cases). New dependencies: `num-bigint`, `num-integer`, `num-traits` (MIT/Apache-2.0).
 - Objects: dataclasses, NamedTuples and plain classes (constructors, attributes, methods, properties, class constants, inheritance, `isinstance`), scenario objects `{"object": ..., "fields": ...}`, exploration of record parameters field by field, and object fields in the report editor; slice bundles include the methods of classes a function names. Checked against CPython (21 cases).
 - Lists, tuples, dicts, ranges, `for`/`while` loops, comprehensions and the common builtins and methods on them, with Python aliasing; container module constants; container scenario values (JSON arrays, objects, `{"tuple": ...}`, `{"dict": ...}`), exploration of `list[T]`, `tuple[...]`, `dict[K, V]`, and JSON fields in the report editor. Checked against CPython 3.13 (30 cases). One list of simulated calls is shared by exploration and the report.
 - `int()`, `float()`, `bool()`, `round()` (with ndigits), f-strings (`!s`, `!r`, specs `d` and `.Nf`) and `Literal[...]` annotations in exploration; checked against CPython.

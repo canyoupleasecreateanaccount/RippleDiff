@@ -33,6 +33,10 @@ ruff_python_parser = "=0.0.22"
 ruff_source_file = "=0.0.22"
 ruff_text_size = "=0.0.22"
 anyhow = "1"
+# Exact decimal coefficients for `decimal.Decimal` (28-digit context).
+num-bigint = { version = "0.4", default-features = false, features = ["std"] }
+num-integer = { version = "0.1", default-features = false, features = ["std"] }
+num-traits = { version = "0.2", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

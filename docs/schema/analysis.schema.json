@@ -1695,7 +1695,11 @@
             "dict_items",
             "enumerate",
             "zip",
-            "object"
+            "object",
+            "decimal",
+            "date",
+            "datetime",
+            "timedelta"
           ]
         },
         "repr": {
@@ -1703,7 +1707,7 @@
         },
         "text": {
           "type": "string",
-          "description": "The characters of a str value."
+          "description": "The characters of a str value, or str() of a Decimal, date, datetime or timedelta."
         },
         "symbol": {
           "type": "string",

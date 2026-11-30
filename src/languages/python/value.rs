@@ -7,6 +7,9 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
+use super::dates::{self, Date, DateTime, TimeDelta};
+use super::decimal::{Dec, DecError, Rounding};
+
 /// How an Enum class compares: a plain `Enum` member equals only itself;
 /// `IntEnum`/`StrEnum` (and `int`/`str` mixins) behave like their value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -59,6 +62,10 @@ pub enum Value {
     View(ViewKind, Rc<[Value]>),
     /// An instance of a class from the analyzed code.
     Object(Rc<Object>),
+    Decimal(Rc<Dec>),
+    Date(Date),
+    DateTime(DateTime),
+    TimeDelta(TimeDelta),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +235,10 @@ impl Value {
             Value::Range(..) => "range",
             Value::View(k, _) => k.name(),
             Value::Object(o) => o.class_name(),
+            Value::Decimal(_) => "Decimal",
+            Value::Date(_) => "date",
+            Value::DateTime(_) => "datetime",
+            Value::TimeDelta(_) => "timedelta",
         }
     }
 
@@ -246,6 +257,10 @@ impl Value {
             Value::Range(..) => "range",
             Value::View(k, _) => k.name(),
             Value::Object(_) => "object",
+            Value::Decimal(_) => "decimal",
+            Value::Date(_) => "date",
+            Value::DateTime(_) => "datetime",
+            Value::TimeDelta(_) => "timedelta",
         }
     }
 
@@ -269,6 +284,9 @@ impl Value {
             // a NamedTuple is a tuple.
             Value::Object(o) if o.kind == ObjectKind::NamedTuple => !o.fields.is_empty(),
             Value::Object(_) => true,
+            Value::Decimal(d) => !d.is_zero(),
+            Value::Date(_) | Value::DateTime(_) => true,
+            Value::TimeDelta(td) => !td.is_zero(),
         }
     }
 
@@ -417,6 +435,10 @@ fn repr_at(v: &Value, depth: usize) -> String {
                 .join(", ")
         ),
         Value::Object(o) => format!("<{} object>", o.class),
+        Value::Decimal(d) => format!("Decimal('{}')", d.to_sci_string()),
+        Value::Date(d) => dates::date_repr(*d),
+        Value::DateTime(d) => dates::datetime_repr(*d),
+        Value::TimeDelta(d) => dates::timedelta_repr(*d),
         other => ScalarRepr(other).to_string(),
     }
 }
@@ -461,6 +483,10 @@ pub fn to_str(v: &Value) -> Option<String> {
         // str() of a dataclass/NamedTuple is its repr; a plain object's
         // repr has an address, which is not reproducible.
         Value::Object(o) if o.kind == ObjectKind::Plain => None,
+        Value::Decimal(d) => Some(d.to_sci_string()),
+        Value::Date(d) => Some(d.to_string()),
+        Value::DateTime(d) => Some(d.to_string()),
+        Value::TimeDelta(d) => Some(d.to_string()),
         other => Some(other.to_string()),
     }
 }
@@ -547,6 +573,9 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
         (Err(e), _) | (_, Err(e)) => return e,
     };
     if let Some(flow) = container_binop(op, ua, ub) {
+        return flow;
+    }
+    if let Some(flow) = special_binop(op, ua, ub) {
         return flow;
     }
     match (ua, ub) {
@@ -706,6 +735,9 @@ pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
     if matches!(a, Value::Object(_)) || matches!(b, Value::Object(_)) {
         return compare_objects(op, a, b, 0);
     }
+    if let Some(flow) = special_compare(op, a, b) {
+        return flow;
+    }
     if is_container(a) || is_container(b) {
         return compare_containers(op, a, b, 0);
     }
@@ -784,6 +816,14 @@ pub fn negate(v: &Value) -> Flow {
         Err(e) => return e,
     };
     match v {
+        Value::Decimal(d) => dec_flow(d.negate()),
+        Value::TimeDelta(td) => match TimeDelta::from_us(-td.total_us()) {
+            Some(n) => Flow::Value(Value::TimeDelta(n)),
+            None => raise(
+                "OverflowError",
+                "days=1000000000; must have magnitude <= 999999999",
+            ),
+        },
         Value::Float(f) => Flow::Value(Value::Float(-f)),
         Value::Int(_) | Value::Bool(_) => match as_int(v).and_then(i64::checked_neg) {
             Some(i) => Flow::Value(Value::Int(i)),
@@ -880,6 +920,40 @@ pub fn format_value(v: &Value, spec: &str) -> Flow {
         Ok(_) => v,
         Err(e) => return e,
     };
+    if let Value::Decimal(d) = v {
+        if let Some(digits) = spec.strip_prefix('.').and_then(|s| s.strip_suffix('f'))
+            && let Ok(n) = digits.parse::<usize>()
+            && n <= 50
+        {
+            return Flow::Value(Value::str(&d.format_fixed(n)));
+        }
+        if !spec.is_empty() {
+            return unknown(format!(
+                "Decimal format spec {spec:?} is outside the simulation subset"
+            ));
+        }
+    }
+    if let Value::Date(_) | Value::DateTime(_) = v
+        && !spec.is_empty()
+    {
+        let dt = match v {
+            Value::Date(d) => DateTime {
+                date: *d,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                micro: 0,
+            },
+            Value::DateTime(dt) => *dt,
+            _ => unreachable!(),
+        };
+        return match dates::strftime(dt, spec) {
+            Some(s) => Flow::Value(Value::str(&s)),
+            None => unknown(format!(
+                "strftime format {spec:?} is outside the simulation subset"
+            )),
+        };
+    }
     if spec.is_empty() {
         return match to_str(v) {
             Some(s) => Flow::Value(Value::str(&s)),
@@ -942,6 +1016,10 @@ pub fn to_int(v: &Value) -> Flow {
         Err(e) => return e,
     };
     match v {
+        Value::Decimal(d) => match d.to_i64(Rounding::Down) {
+            Some(i) => Flow::Value(Value::Int(i)),
+            None => unknown("integer overflow beyond i64 (CPython has arbitrary precision)"),
+        },
         Value::Int(_) | Value::Bool(_) => Flow::Value(Value::Int(as_int(v).unwrap_or(0))),
         Value::Float(f) if f.is_nan() => raise("ValueError", "cannot convert float NaN to integer"),
         Value::Float(f) if f.is_infinite() => {
@@ -992,6 +1070,7 @@ pub fn to_float(v: &Value) -> Flow {
         Err(e) => return e,
     };
     match v {
+        Value::Decimal(d) => Flow::Value(Value::Float(d.to_f64())),
         Value::Float(f) => Flow::Value(Value::Float(*f)),
         Value::Int(_) | Value::Bool(_) => match as_float(v) {
             Ok(f) => Flow::Value(Value::Float(f)),
@@ -1084,6 +1163,11 @@ pub fn round_value(v: &Value, ndigits: Option<&Value>) -> Flow {
         },
     };
     match (v, nd) {
+        (Value::Decimal(d), None) => match d.to_i64(Rounding::HalfEven) {
+            Some(i) => Flow::Value(Value::Int(i)),
+            None => unknown("integer overflow beyond i64 (CPython has arbitrary precision)"),
+        },
+        (Value::Decimal(d), Some(n)) => dec_flow(d.quantize(-n, Rounding::HalfEven)),
         (Value::Int(_) | Value::Bool(_), None) => Flow::Value(Value::Int(as_int(v).unwrap_or(0))),
         (Value::Int(_) | Value::Bool(_), Some(n)) if n >= 0 => {
             Flow::Value(Value::Int(as_int(v).unwrap_or(0)))
@@ -1830,4 +1914,197 @@ fn compare_objects_unsupported(op: CmpOp, a: &Value, b: &Value) -> Flow {
             b.type_name()
         ),
     )
+}
+
+/// A Decimal result as a flow.
+pub fn dec_flow(r: Result<Dec, DecError>) -> Flow {
+    match r {
+        Ok(d) => Flow::Value(Value::Decimal(Rc::new(d))),
+        Err(DecError::Raise(exc, msg)) => raise(exc, &msg),
+        Err(DecError::Unknown(why)) => unknown(why),
+    }
+}
+
+/// An int or Decimal as a Decimal (`None` for other values).
+fn as_dec(v: &Value) -> Option<Dec> {
+    match v {
+        Value::Decimal(d) => Some((**d).clone()),
+        Value::Int(_) | Value::Bool(_) => as_int(v).map(Dec::from_i64),
+        _ => None,
+    }
+}
+
+fn is_special(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Decimal(_) | Value::Date(_) | Value::DateTime(_) | Value::TimeDelta(_)
+    )
+}
+
+fn td_flow(us: i128) -> Flow {
+    match TimeDelta::from_us(us) {
+        Some(td) => Flow::Value(Value::TimeDelta(td)),
+        None => raise(
+            "OverflowError",
+            "days=1000000000; must have magnitude <= 999999999",
+        ),
+    }
+}
+
+fn special_binop(op: BinOp, a: &Value, b: &Value) -> Option<Flow> {
+    if !is_special(a) && !is_special(b) {
+        return None;
+    }
+    let out_of_range = || raise("OverflowError", "date value out of range");
+    Some(match (op, a, b) {
+        (_, Value::Decimal(_), _) | (_, _, Value::Decimal(_)) => match (as_dec(a), as_dec(b)) {
+            (Some(x), Some(y)) => match op {
+                BinOp::Add => dec_flow(x.add(&y)),
+                BinOp::Sub => dec_flow(x.sub(&y)),
+                BinOp::Mul => dec_flow(x.mul(&y)),
+                BinOp::Div => dec_flow(x.div(&y)),
+                BinOp::FloorDiv => dec_flow(x.divmod(&y).map(|r| r.0)),
+                BinOp::Mod => dec_flow(x.divmod(&y).map(|r| r.1)),
+            },
+            _ => raise(
+                "TypeError",
+                &format!(
+                    "unsupported operand type(s) for {}: '{}' and '{}'",
+                    op.symbol(),
+                    if matches!(a, Value::Decimal(_)) {
+                        "decimal.Decimal"
+                    } else {
+                        a.type_name()
+                    },
+                    if matches!(b, Value::Decimal(_)) {
+                        "decimal.Decimal"
+                    } else {
+                        b.type_name()
+                    }
+                ),
+            ),
+        },
+        (BinOp::Add, Value::Date(d), Value::TimeDelta(td))
+        | (BinOp::Add, Value::TimeDelta(td), Value::Date(d)) => match d.add_days(td.days) {
+            Some(r) => Flow::Value(Value::Date(r)),
+            None => out_of_range(),
+        },
+        (BinOp::Sub, Value::Date(d), Value::TimeDelta(td)) => match d.add_days(-td.days) {
+            Some(r) => Flow::Value(Value::Date(r)),
+            None => out_of_range(),
+        },
+        (BinOp::Sub, Value::Date(x), Value::Date(y)) => {
+            td_flow((x.ordinal() - y.ordinal()) as i128 * 86_400_000_000)
+        }
+        (BinOp::Add, Value::DateTime(d), Value::TimeDelta(td))
+        | (BinOp::Add, Value::TimeDelta(td), Value::DateTime(d)) => match d.checked_add(*td) {
+            Some(r) => Flow::Value(Value::DateTime(r)),
+            None => out_of_range(),
+        },
+        (BinOp::Sub, Value::DateTime(d), Value::TimeDelta(td)) => {
+            match TimeDelta::from_us(-td.total_us()).and_then(|n| d.checked_add(n)) {
+                Some(r) => Flow::Value(Value::DateTime(r)),
+                None => out_of_range(),
+            }
+        }
+        (BinOp::Sub, Value::DateTime(x), Value::DateTime(y)) => match x.diff(*y) {
+            Some(td) => Flow::Value(Value::TimeDelta(td)),
+            None => raise(
+                "OverflowError",
+                "days=1000000000; must have magnitude <= 999999999",
+            ),
+        },
+        (BinOp::Add, Value::TimeDelta(x), Value::TimeDelta(y)) => {
+            td_flow(x.total_us() + y.total_us())
+        }
+        (BinOp::Sub, Value::TimeDelta(x), Value::TimeDelta(y)) => {
+            td_flow(x.total_us() - y.total_us())
+        }
+        (BinOp::Mul, Value::TimeDelta(x), n) | (BinOp::Mul, n, Value::TimeDelta(x))
+            if as_int(n).is_some() =>
+        {
+            td_flow(x.total_us() * as_int(n).unwrap_or(0) as i128)
+        }
+        (BinOp::Mul, Value::TimeDelta(_), Value::Float(_))
+        | (BinOp::Mul, Value::Float(_), Value::TimeDelta(_)) => {
+            unknown("timedelta times float is outside the simulation subset")
+        }
+        (BinOp::Div, Value::TimeDelta(x), Value::TimeDelta(y)) => {
+            let (p, q) = (x.total_us(), y.total_us());
+            if q == 0 {
+                raise("ZeroDivisionError", "division by zero")
+            } else if p.abs() < (1 << 53) && q.abs() < (1 << 53) {
+                Flow::Value(Value::Float(p as f64 / q as f64))
+            } else {
+                unknown("timedelta ratio beyond exact float division")
+            }
+        }
+        (BinOp::Div, Value::TimeDelta(x), n) if as_int(n).is_some() => match as_int(n).unwrap_or(0)
+        {
+            0 => raise("ZeroDivisionError", "division by zero"),
+            k => td_flow(dates::div_round_half_even(x.total_us(), k as i128)),
+        },
+        (BinOp::FloorDiv, Value::TimeDelta(x), n) if as_int(n).is_some() => {
+            match as_int(n).unwrap_or(0) {
+                0 => raise("ZeroDivisionError", "integer division or modulo by zero"),
+                k => td_flow(x.total_us().div_euclid(k as i128)),
+            }
+        }
+        (BinOp::FloorDiv, Value::TimeDelta(x), Value::TimeDelta(y)) => match y.total_us() {
+            0 => raise("ZeroDivisionError", "integer division or modulo by zero"),
+            q => match i64::try_from(x.total_us().div_euclid(q)) {
+                Ok(v) => Flow::Value(Value::Int(v)),
+                Err(_) => unknown("integer overflow beyond i64"),
+            },
+        },
+        (BinOp::Mod, Value::TimeDelta(x), Value::TimeDelta(y)) => match y.total_us() {
+            0 => raise("ZeroDivisionError", "integer division or modulo by zero"),
+            q => td_flow(
+                x.total_us().rem_euclid(q)
+                    + if q < 0 && x.total_us().rem_euclid(q) != 0 {
+                        q
+                    } else {
+                        0
+                    },
+            ),
+        },
+        _ => unsupported(op, a, b),
+    })
+}
+
+fn special_compare(op: CmpOp, a: &Value, b: &Value) -> Option<Flow> {
+    if !is_special(a) && !is_special(b) {
+        return None;
+    }
+    let ordering = matches!(op, CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE);
+    let result =
+        |eq: bool| Flow::Value(Value::Bool(if matches!(op, CmpOp::Eq) { eq } else { !eq }));
+    let by =
+        |o: std::cmp::Ordering| Flow::Value(Value::Bool(ordered(op, o, std::cmp::Ordering::Equal)));
+    Some(match (a, b) {
+        (Value::Decimal(_), _) | (_, Value::Decimal(_)) => {
+            let conv = |v: &Value| -> Option<Result<Dec, Flow>> {
+                match v {
+                    Value::Float(f) if f.is_nan() => Some(Err(unknown(
+                        "comparing Decimal with nan is outside the subset",
+                    ))),
+                    Value::Float(f) => Some(
+                        Dec::from_f64(*f).map_err(|_| unknown("float outside the Decimal model")),
+                    ),
+                    other => as_dec(other).map(Ok),
+                }
+            };
+            match (conv(a), conv(b)) {
+                (Some(Ok(x)), Some(Ok(y))) => by(x.cmp_value(&y)),
+                (Some(Err(e)), _) | (_, Some(Err(e))) => e,
+                _ if ordering => compare_objects_unsupported(op, a, b),
+                _ => result(false),
+            }
+        }
+        (Value::Date(x), Value::Date(y)) => by(x.cmp(y)),
+        (Value::DateTime(x), Value::DateTime(y)) => by(x.cmp(y)),
+        (Value::TimeDelta(x), Value::TimeDelta(y)) => by(x.cmp(y)),
+        _ if ordering => compare_objects_unsupported(op, a, b),
+        _ => result(false),
+    })
 }

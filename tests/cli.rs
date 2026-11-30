@@ -1453,7 +1453,7 @@ fn differential(module: &str, cases: &[(&str, Value)], params: &dyn Fn(&str) -> 
     std::fs::write(out.path().join("m.py"), module).unwrap();
     for (i, (entry, args)) in cases.iter().enumerate() {
         let script = format!(
-            "import enum, json, m\nimport dataclasses, re\ndef mk(cls, fields):\n    if dataclasses.is_dataclass(cls):\n        o = object.__new__(cls)\n        for f in dataclasses.fields(cls):\n            object.__setattr__(o, f.name, fields[f.name] if f.name in fields else f.default)\n        return o\n    if issubclass(cls, tuple):\n        return cls(**fields)\n    o = object.__new__(cls)\n    for k, v in fields.items():\n        setattr(o, k, v)\n    return o\ndef conv(a):\n    if isinstance(a, dict):\n        if 'object' in a:\n            return mk(getattr(m, a['object'].split('.')[1]), {{k: conv(v) for k, v in a.get('fields', {{}}).items()}})\n        if list(a) == ['enum']:\n            _, c, n = a['enum'].split('.')\n            return getattr(getattr(m, c), n)\n        if list(a) == ['tuple']:\n            return tuple(conv(x) for x in a['tuple'])\n        if list(a) == ['dict']:\n            return {{conv(k): conv(v) for k, v in a['dict']}}\n        return {{k: conv(v) for k, v in a.items()}}\n    if isinstance(a, list):\n        return [conv(x) for x in a]\n    return a\ntry:\n    r = m.{entry}(*[conv(a) for a in json.loads({:?})])\n    t = 'enum' if isinstance(r, enum.Enum) else 'object' if type(r).__module__ == 'm' else type(r).__name__\n    print(json.dumps(['VALUE', t, re.sub(r' at 0x[0-9a-f]+', '', repr(r))]))\nexcept Exception as e:\n    print(json.dumps(['ERROR', type(e).__name__, '']))\n",
+            "import enum, json, m\nimport dataclasses, re\ndef mk(cls, fields):\n    if dataclasses.is_dataclass(cls):\n        o = object.__new__(cls)\n        for f in dataclasses.fields(cls):\n            object.__setattr__(o, f.name, fields[f.name] if f.name in fields else f.default)\n        return o\n    if issubclass(cls, tuple):\n        return cls(**fields)\n    o = object.__new__(cls)\n    for k, v in fields.items():\n        setattr(o, k, v)\n    return o\ndef conv(a):\n    if isinstance(a, dict):\n        if 'object' in a:\n            return mk(getattr(m, a['object'].split('.')[1]), {{k: conv(v) for k, v in a.get('fields', {{}}).items()}})\n        if list(a) == ['decimal']:\n            import decimal\n            return decimal.Decimal(a['decimal'])\n        if list(a) == ['date']:\n            import datetime\n            return datetime.date.fromisoformat(a['date'])\n        if list(a) == ['datetime']:\n            import datetime\n            return datetime.datetime.fromisoformat(a['datetime'])\n        if list(a) == ['timedelta']:\n            import datetime\n            return datetime.timedelta(**a['timedelta'])\n        if list(a) == ['enum']:\n            _, c, n = a['enum'].split('.')\n            return getattr(getattr(m, c), n)\n        if list(a) == ['tuple']:\n            return tuple(conv(x) for x in a['tuple'])\n        if list(a) == ['dict']:\n            return {{conv(k): conv(v) for k, v in a['dict']}}\n        return {{k: conv(v) for k, v in a.items()}}\n    if isinstance(a, list):\n        return [conv(x) for x in a]\n    return a\ntry:\n    r = m.{entry}(*[conv(a) for a in json.loads({:?})])\n    t = 'enum' if isinstance(r, enum.Enum) else 'object' if type(r).__module__ == 'm' else 'decimal' if type(r).__name__ == 'Decimal' else type(r).__name__\n    print(json.dumps(['VALUE', t, re.sub(r' at 0x[0-9a-f]+', '', repr(r))]))\nexcept Exception as e:\n    print(json.dumps(['ERROR', type(e).__name__, '']))\n",
             args.to_string()
         );
         let py = Command::new("python3")
@@ -2237,6 +2237,151 @@ def special(p):
     differential(module, &cases, &params);
 }
 
+/// decimal.Decimal and datetime values against CPython.
+#[test]
+fn decimal_and_dates_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"from datetime import date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+
+VAT = Decimal("0.20")
+GRACE = timedelta(days=14)
+CUTOFF = date(2024, 3, 1)
+
+
+def gross(net):
+    return (net * (1 + VAT)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def split(total, n):
+    return total / n, total // n, total % n
+
+
+def thirds():
+    return Decimal(1) / Decimal(3)
+
+
+def exact(x):
+    return Decimal(x)
+
+
+def mixed(a, b):
+    return a + b
+
+
+def compare(a):
+    return a == 1, a > 0.5, a == Decimal("1.00"), str(a), float(a), int(a), round(a), round(a, 1)
+
+
+def fmt(a):
+    return f"{a:.2f} / {a}"
+
+
+def bad(s):
+    return Decimal(s)
+
+
+def zero_div(a):
+    return a / Decimal(0)
+
+
+def money_sum(xs):
+    return sum(xs, Decimal("0"))
+
+
+def due(start):
+    return start + GRACE
+
+
+def late(paid):
+    return paid > CUTOFF, (paid - CUTOFF).days
+
+
+def stamp(t):
+    return t + timedelta(hours=1, minutes=30), t.isoformat(), t.date(), t.strftime("%Y/%m/%d %H:%M")
+
+
+def spans(a, b):
+    d = b - a
+    return d, d.total_seconds(), d / timedelta(hours=1), d // 2, -d, abs(-d), str(d)
+
+
+def bad_date(m):
+    return date(2023, m, 29)
+
+
+def parts(d):
+    return d.year, d.month, d.day, d.weekday(), d.isoweekday(), d.replace(day=1), str(d)
+
+
+def month_end(d):
+    first = d.replace(day=1)
+    nxt = (first + timedelta(days=32)).replace(day=1)
+    return nxt - timedelta(days=1)
+"#;
+    let dec = |s: &str| serde_json::json!({"decimal": s});
+    let cases: Vec<(&str, Value)> = vec![
+        ("gross", serde_json::json!([dec("10.125")])),
+        ("gross", serde_json::json!([dec("99.99")])),
+        ("split", serde_json::json!([dec("-7.5"), 2])),
+        ("thirds", serde_json::json!([])),
+        ("exact", serde_json::json!([0.1])),
+        ("exact", serde_json::json!(["1.10"])),
+        ("mixed", serde_json::json!([dec("1.10"), 2])),
+        ("mixed", serde_json::json!([dec("1.10"), 0.5])),
+        ("compare", serde_json::json!([dec("1.0")])),
+        ("compare", serde_json::json!([dec("2.45")])),
+        ("fmt", serde_json::json!([dec("2.675")])),
+        ("fmt", serde_json::json!([dec("1E+3")])),
+        ("bad", serde_json::json!(["1.2.3"])),
+        ("zero_div", serde_json::json!([dec("1")])),
+        (
+            "money_sum",
+            serde_json::json!([[dec("0.10"), dec("0.20"), dec("0.30")]]),
+        ),
+        ("due", serde_json::json!([{"date": "2024-02-20"}])),
+        ("late", serde_json::json!([{"date": "2024-03-15"}])),
+        (
+            "stamp",
+            serde_json::json!([{"datetime": "2024-12-31T23:00:00"}]),
+        ),
+        (
+            "spans",
+            serde_json::json!([{"datetime": "2024-01-01T08:00:00"}, {"datetime": "2024-01-02T09:30:15"}]),
+        ),
+        (
+            "spans",
+            serde_json::json!([{"datetime": "2024-01-02T00:00:00"}, {"datetime": "2024-01-01T00:00:00.000001"}]),
+        ),
+        ("bad_date", serde_json::json!([2])),
+        ("bad_date", serde_json::json!([13])),
+        ("parts", serde_json::json!([{"date": "2024-02-29"}])),
+        ("month_end", serde_json::json!([{"date": "2024-02-10"}])),
+        ("month_end", serde_json::json!([{"date": "2023-12-31"}])),
+    ];
+    let params = |entry: &str| -> Vec<&'static str> {
+        match entry {
+            "gross" => vec!["net"],
+            "split" => vec!["total", "n"],
+            "thirds" => vec![],
+            "exact" => vec!["x"],
+            "mixed" | "spans" => vec!["a", "b"],
+            "bad" => vec!["s"],
+            "money_sum" => vec!["xs"],
+            "due" => vec!["start"],
+            "late" => vec!["paid"],
+            "stamp" => vec!["t"],
+            "bad_date" => vec!["m"],
+            "parts" | "month_end" => vec!["d"],
+            _ => vec!["a"],
+        }
+    };
+    differential(module, &cases, &params);
+}
+
 #[test]
 fn independent_changes_become_separate_change_sets() {
     let before = "def price(x):\n    return x + 1\n\n\ndef order(x):\n    p = price(x)\n    return p\n\n\ndef tax(x):\n    return x * 2\n\n\ndef invoice(x):\n    t = tax(x)\n    return t\n\n\ndef label(x):\n    return x\n\n\ndef page(x):\n    return price(x) + label(x)\n";
@@ -2785,4 +2930,75 @@ fn exploration_uses_module_constants_as_boundaries() {
         .map(|c| c["inputs"]["qty"]["repr"].as_str().unwrap())
         .collect();
     assert_eq!(changed, ["10"]);
+}
+
+#[test]
+fn exploration_covers_decimal_dates_and_the_clock() {
+    let before = "from datetime import date, timedelta\nfrom decimal import Decimal\n\nLIMIT = Decimal(\"100.00\")\n\n\ndef fee(amount: Decimal) -> Decimal:\n    if amount >= LIMIT:\n        return Decimal(\"0\")\n    return Decimal(\"4.99\")\n\n\ndef overdue(due: date) -> bool:\n    return date.today() > due + timedelta(days=14)\n";
+    let after = before
+        .replace("amount >= LIMIT", "amount > LIMIT")
+        .replace("days=14", "days=7");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let schema: Value = serde_json::from_str(
+        &std::fs::read_to_string(root().join("docs/schema/analysis.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let errors: Vec<String> = validator
+        .iter_errors(&r)
+        .map(|e| format!("{} at {}", e, e.instance_path()))
+        .collect();
+    assert!(errors.is_empty(), "schema errors: {errors:#?}");
+    let ex = r["explorations"].as_array().unwrap();
+    let get = |n: &str| ex.iter().find(|e| e["entry"] == n).unwrap();
+    let fee = get("m.fee");
+    let amounts: Vec<&str> = fee["dimensions"][0]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["repr"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        &amounts[..3],
+        ["Decimal('100.00')", "Decimal('99.99')", "Decimal('100.01')"],
+        "{amounts:?}"
+    );
+    let changed: Vec<&str> = fee["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["output_changed"] == true)
+        .map(|c| c["inputs"]["amount"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(changed, ["100.00"]);
+    // date.today() becomes a stub dimension with dates around the constants.
+    let od = get("m.overdue");
+    let dims: Vec<(&str, &str)> = od["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["name"].as_str().unwrap(), d["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(dims, [("due", "input"), ("datetime.date.today", "stub")]);
+    assert!(od["counts"]["output_changed"].as_u64().unwrap() > 0);
+    for c in od["cases"].as_array().unwrap() {
+        assert_eq!(c["unknown"], false, "{c}");
+    }
 }

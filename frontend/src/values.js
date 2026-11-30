@@ -2,7 +2,10 @@
 // (float), so values are kept as {type, text} and serialized by hand:
 // floats always carry a decimal point or exponent.
 
-export const TYPES = ['float', 'int', 'bool', 'str', 'enum', 'list', 'tuple', 'dict', 'object', 'None'];
+export const TYPES = ['float', 'int', 'bool', 'str', 'enum', 'decimal', 'date', 'datetime', 'timedelta', 'list', 'tuple', 'dict', 'object', 'None'];
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const DATETIME = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d{3}|\.\d{6})?)?$/;
+const DECIMAL = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const CONTAINERS = new Set(['list', 'tuple', 'dict', 'object']);
 const MAX_STR = 10000;
 const ENUM_SYMBOL = /^[A-Za-z_][\w.]*\.[A-Za-z_]\w*$/;
@@ -22,6 +25,8 @@ export function fromJson(v, source) {
     const keys = Object.keys(v);
     if (keys.length === 1 && keys[0] === 'enum' && typeof v.enum === 'string') return { type: 'enum', text: v.enum };
     if (keys.length === 1 && keys[0] === 'tuple' && Array.isArray(v.tuple)) return { type: 'tuple', text: rawJson(v.tuple) };
+    if (keys.length === 1 && ['decimal', 'date', 'datetime'].includes(keys[0]) && typeof v[keys[0]] === 'string') return { type: keys[0], text: v[keys[0]] };
+    if (keys.length === 1 && keys[0] === 'timedelta' && v.timedelta && typeof v.timedelta === 'object') return { type: 'timedelta', text: rawJson(v.timedelta) };
     if (typeof v.object === 'string' && keys.every((k) => k === 'object' || k === 'fields')) return { type: 'object', text: rawJson(v) };
     return { type: 'dict', text: rawJson(v) };
   }
@@ -41,6 +46,8 @@ export function editorValue(v) {
   if (!v || v.type === 'NoneType') return { type: 'None', text: '' };
   if (v.type === 'str') return { type: 'str', text: v.text ?? '' };
   if (v.type === 'enum') return { type: 'enum', text: v.symbol ?? '' };
+  if (['decimal', 'date', 'datetime'].includes(v.type)) return { type: v.type, text: v.text ?? '' };
+  if (v.type === 'timedelta' && v.json != null) return { type: 'timedelta', text: v.json.replace(/^\{"timedelta":/, '').replace(/\}$/, '') };
   if (CONTAINERS.has(v.type) && v.json != null) {
     // Tuples come as {"tuple": [...]}; the editor shows the list inside.
     const text = v.type === 'tuple' ? v.json.replace(/^\{"tuple":/, '').replace(/\}$/, '') : v.json;
@@ -62,6 +69,20 @@ export function check(value) {
       return value.text.length <= MAX_STR ? null : `at most ${MAX_STR} characters`;
     case 'enum':
       return ENUM_SYMBOL.test(value.text) ? null : 'choose a member';
+    case 'decimal':
+      return DECIMAL.test(value.text.trim()) ? null : 'decimal number expected';
+    case 'date':
+      return DATE.test(value.text.trim()) ? null : 'YYYY-MM-DD expected';
+    case 'datetime':
+      return DATETIME.test(value.text.trim()) ? null : 'YYYY-MM-DDTHH:MM:SS expected';
+    case 'timedelta': {
+      try {
+        const parsed = JSON.parse(value.text);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? null : '{"days": ..., "seconds": ...} expected';
+      } catch {
+        return '{"days": ..., "seconds": ...} expected';
+      }
+    }
     case 'list':
     case 'tuple':
     case 'dict': {
@@ -95,6 +116,12 @@ export function toJsonText(value) {
       return t;
     case 'tuple':
       return `{"tuple": ${t}}`;
+    case 'decimal':
+    case 'date':
+    case 'datetime':
+      return `{"${value.type}": ${JSON.stringify(t)}}`;
+    case 'timedelta':
+      return `{"timedelta": ${t}}`;
     case 'int':
       return String(BigInt(t)).replace(/^\+/, '');
     case 'float': {

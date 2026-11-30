@@ -348,7 +348,8 @@ pub struct TypedValue {
     #[serde(rename = "type")]
     pub ty: &'static str,
     pub repr: String,
-    /// The characters of a `str` value (`repr` adds quotes and escapes).
+    /// The characters of a `str` value (`repr` adds quotes and escapes), or
+    /// `str()` of a Decimal, date, datetime or timedelta.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// The member symbol of an `enum` value, e.g. `shop.models.Color.RED`.
@@ -368,6 +369,9 @@ impl TypedValue {
             repr: v.to_string(),
             text: match v {
                 Value::Str(s) => Some(s.to_string()),
+                Value::Decimal(_) | Value::Date(_) | Value::DateTime(_) | Value::TimeDelta(_) => {
+                    crate::languages::python::value::to_str(v)
+                }
                 _ => None,
             },
             symbol: match v {
@@ -376,9 +380,14 @@ impl TypedValue {
                 _ => None,
             },
             json: match v {
-                Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Object(_) => {
-                    Some(crate::simulation::to_json(v).to_string())
-                }
+                Value::List(_)
+                | Value::Tuple(_)
+                | Value::Dict(_)
+                | Value::Object(_)
+                | Value::Decimal(_)
+                | Value::Date(_)
+                | Value::DateTime(_)
+                | Value::TimeDelta(_) => Some(crate::simulation::to_json(v).to_string()),
                 _ => None,
             },
         }

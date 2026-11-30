@@ -36,6 +36,12 @@ for i, side in enumerate(["before", "after"]):
     got = api.refund_amount(order)
     ok &= got == want
     print(f"{'ok ' if got == want else 'BAD'} {side} refund_amount: {got!r}")
+    import datetime
+    import decimal
+    got = (api.refund_deadline(datetime.date(2024, 1, 31), models.Status.SHIPPED), api.refund_fee(decimal.Decimal("10.10"), models.Status.SHIPPED))
+    want = [(datetime.date(2024, 1, 31), decimal.Decimal("0.00")), (datetime.date(2024, 3, 1), decimal.Decimal("0.51"))][i]
+    ok &= got == want
+    print(f"{'ok ' if got == want else 'BAD'} {side} refund_deadline/refund_fee: {got!r}")
     sys.path.pop(0)
 print("PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

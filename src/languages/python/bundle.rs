@@ -179,6 +179,8 @@ impl PythonSnapshot {
             enums: self.enums.slice(&modules_used),
             simulated_calls: super::eval::SIMULATED_CALLS
                 .iter()
+                .chain(super::eval::STDLIB_CALLS)
+                .chain(super::eval::STDLIB_METHODS)
                 .map(|s| (*s).to_owned())
                 .collect(),
         }

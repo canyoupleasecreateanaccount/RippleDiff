@@ -34,6 +34,13 @@ pub enum Lit {
     List(Vec<Lit>),
     Tuple(Vec<Lit>),
     Dict(Vec<(Lit, Lit)>),
+    /// `Decimal` by its string form.
+    Decimal(String),
+    Date(i32, u32, u32),
+    /// Year, month, day, hour, minute, second, microsecond.
+    DateTime([i64; 7]),
+    /// Days, seconds, microseconds.
+    TimeDelta([i64; 3]),
 }
 
 impl Lit {
@@ -50,6 +57,34 @@ impl Lit {
             Lit::Dict(items) => {
                 Value::dict(items.iter().map(|(k, v)| (k.value(), v.value())).collect())
             }
+            Lit::Decimal(s) => match super::decimal::Dec::parse(s) {
+                Ok(d) => Value::Decimal(Rc::new(d)),
+                Err(_) => Value::None,
+            },
+            Lit::Date(y, m, d) => Value::Date(super::dates::Date {
+                year: *y,
+                month: *m,
+                day: *d,
+            }),
+            Lit::DateTime(p) => {
+                let date = super::dates::Date {
+                    year: p[0] as i32,
+                    month: p[1] as u32,
+                    day: p[2] as u32,
+                };
+                Value::DateTime(super::dates::DateTime {
+                    date,
+                    hour: p[3] as u32,
+                    minute: p[4] as u32,
+                    second: p[5] as u32,
+                    micro: p[6] as u32,
+                })
+            }
+            Lit::TimeDelta(p) => Value::TimeDelta(super::dates::TimeDelta {
+                days: p[0],
+                seconds: p[1],
+                micro: p[2],
+            }),
         }
     }
 }
@@ -254,18 +289,23 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
 
 /// Value of a constant expression: literals, unary and binary operators,
 /// and earlier constants of the same module.
-fn const_eval(expr: &Expr, known: &BTreeMap<String, Lit>) -> Option<Value> {
+fn const_eval(
+    expr: &Expr,
+    known: &BTreeMap<String, Lit>,
+    aliases: &BTreeMap<String, String>,
+) -> Option<Value> {
     use super::value::{BinOp, Flow, binop, negate};
     if let Some(l) = literal(expr) {
         return Some(l.value());
     }
     let flow = match expr {
+        Expr::Call(c) => return const_call(c, aliases),
         Expr::Name(n) => return known.get(n.id.as_str()).map(Lit::value),
         Expr::List(l) => {
             let items = l
                 .elts
                 .iter()
-                .map(|e| const_eval(e, known))
+                .map(|e| const_eval(e, known, aliases))
                 .collect::<Option<Vec<_>>>()?;
             return (items.len() <= super::value::MAX_ITEMS).then(|| Value::list(items));
         }
@@ -273,7 +313,7 @@ fn const_eval(expr: &Expr, known: &BTreeMap<String, Lit>) -> Option<Value> {
             let items = l
                 .elts
                 .iter()
-                .map(|e| const_eval(e, known))
+                .map(|e| const_eval(e, known, aliases))
                 .collect::<Option<Vec<_>>>()?;
             return (items.len() <= super::value::MAX_ITEMS).then(|| Value::tuple(items));
         }
@@ -281,8 +321,8 @@ fn const_eval(expr: &Expr, known: &BTreeMap<String, Lit>) -> Option<Value> {
             let out = Value::dict(Vec::new());
             let Value::Dict(cell) = &out else { return None };
             for item in &d.items {
-                let k = const_eval(item.key.as_ref()?, known)?;
-                let v = const_eval(&item.value, known)?;
+                let k = const_eval(item.key.as_ref()?, known, aliases)?;
+                let v = const_eval(&item.value, known, aliases)?;
                 if !matches!(super::value::dict_set(cell, k, v), Flow::Value(_)) {
                     return None;
                 }
@@ -290,7 +330,7 @@ fn const_eval(expr: &Expr, known: &BTreeMap<String, Lit>) -> Option<Value> {
             return Some(out);
         }
         Expr::UnaryOp(u) => {
-            let v = const_eval(&u.operand, known)?;
+            let v = const_eval(&u.operand, known, aliases)?;
             match u.op {
                 UnaryOp::USub => negate(&v),
                 UnaryOp::Not => Flow::Value(Value::Bool(!v.truthy())),
@@ -309,8 +349,8 @@ fn const_eval(expr: &Expr, known: &BTreeMap<String, Lit>) -> Option<Value> {
             };
             binop(
                 op,
-                &const_eval(&b.left, known)?,
-                &const_eval(&b.right, known)?,
+                &const_eval(&b.left, known, aliases)?,
+                &const_eval(&b.right, known, aliases)?,
             )
         }
         _ => return None,
@@ -351,12 +391,24 @@ impl Lit {
                     .map(|(k, v)| Some((Lit::from_value(k)?, Lit::from_value(v)?)))
                     .collect::<Option<_>>()?,
             ),
+            Value::Decimal(d) => Lit::Decimal(d.to_sci_string()),
+            Value::Date(d) => Lit::Date(d.year, d.month, d.day),
+            Value::DateTime(d) => Lit::DateTime([
+                d.date.year as i64,
+                d.date.month as i64,
+                d.date.day as i64,
+                d.hour as i64,
+                d.minute as i64,
+                d.second as i64,
+                d.micro as i64,
+            ]),
+            Value::TimeDelta(d) => Lit::TimeDelta([d.days, d.seconds, d.micro]),
             Value::Enum(_) | Value::Range(..) | Value::View(..) | Value::Object(_) => return None,
         })
     }
 }
 
-fn module_constants(m: &ParsedModule) -> BTreeMap<String, Lit> {
+fn module_constants(m: &ParsedModule, aliases: &BTreeMap<String, String>) -> BTreeMap<String, Lit> {
     use ruff_python_ast::visitor::Visitor;
     let mut stores = Stores::default();
     stores.visit_body(&m.ast.body);
@@ -376,7 +428,10 @@ fn module_constants(m: &ParsedModule) -> BTreeMap<String, Lit> {
         if stores.counts.get(name) != Some(&1) || stores.unsafe_names.contains(name) {
             continue;
         }
-        if let Some(lit) = const_eval(value, &out).as_ref().and_then(Lit::from_value) {
+        if let Some(lit) = const_eval(value, &out, aliases)
+            .as_ref()
+            .and_then(Lit::from_value)
+        {
             out.insert(name.to_owned(), lit);
         }
     }
@@ -504,8 +559,10 @@ impl EnumIndex {
     pub fn build(modules: &BTreeMap<String, ParsedModule>) -> EnumIndex {
         let mut index = EnumIndex::default();
         for (name, m) in modules {
-            index.aliases.insert(name.clone(), module_aliases(name, m));
-            for (k, v) in module_constants(m) {
+            let aliases = module_aliases(name, m);
+            let constants = module_constants(m, &aliases);
+            index.aliases.insert(name.clone(), aliases);
+            for (k, v) in constants {
                 index.constants.insert(format!("{name}.{k}"), v);
             }
         }
@@ -1049,4 +1106,91 @@ fn text_of(module: &str, expr: &Expr) -> String {
         }
         _ => "?".into(),
     }
+}
+
+/// Constant calls: `Decimal("0.2")`, `date(2024, 1, 1)`, `datetime(...)`,
+/// `timedelta(days=14)` with literal arguments.
+fn const_call(c: &ast::ExprCall, aliases: &BTreeMap<String, String>) -> Option<Value> {
+    let parts = dotted(&c.func)?;
+    let (first, rest) = parts.split_first()?;
+    let full = std::iter::once(aliases.get(*first)?.as_str())
+        .chain(rest.iter().copied())
+        .collect::<Vec<_>>()
+        .join(".");
+    let args: Vec<Lit> = c
+        .arguments
+        .args
+        .iter()
+        .map(literal)
+        .collect::<Option<_>>()?;
+    let kwargs: Vec<(String, Lit)> = c
+        .arguments
+        .keywords
+        .iter()
+        .map(|k| Some((k.arg.as_ref()?.id.to_string(), literal(&k.value)?)))
+        .collect::<Option<_>>()?;
+    let ints = |v: &[Lit]| -> Option<Vec<i64>> {
+        v.iter()
+            .map(|l| match l {
+                Lit::Int(i) => Some(*i),
+                _ => None,
+            })
+            .collect()
+    };
+    match full.as_str() {
+        "decimal.Decimal" if kwargs.is_empty() => match args.as_slice() {
+            [Lit::Str(s)] => super::decimal::Dec::parse(s)
+                .ok()
+                .map(|d| Value::Decimal(Rc::new(d))),
+            [Lit::Int(i)] => Some(Value::Decimal(Rc::new(super::decimal::Dec::from_i64(*i)))),
+            _ => None,
+        },
+        "datetime.date" if kwargs.is_empty() => match ints(&args)?.as_slice() {
+            [y, m, d] => super::dates::Date::new(*y, *m, *d).ok().map(Value::Date),
+            _ => None,
+        },
+        "datetime.datetime" if kwargs.is_empty() => {
+            let v = ints(&args)?;
+            if !(3..=7).contains(&v.len()) {
+                return None;
+            }
+            let at = |i: usize| v.get(i).copied().unwrap_or(0);
+            let date = super::dates::Date::new(v[0], v[1], v[2]).ok()?;
+            super::dates::DateTime::new(date, at(3), at(4), at(5), at(6))
+                .ok()
+                .map(Value::DateTime)
+        }
+        "datetime.timedelta" => {
+            let mut vals = [0i64; 7];
+            for (i, a) in ints(&args)?.into_iter().enumerate() {
+                *vals.get_mut(i)? = a;
+            }
+            for (k, l) in kwargs {
+                let i = TIMEDELTA_ARGS.iter().position(|n| *n == k)?;
+                let Lit::Int(v) = l else { return None };
+                vals[i] = v;
+            }
+            super::dates::TimeDelta::from_us(timedelta_us(&vals)).map(Value::TimeDelta)
+        }
+        _ => None,
+    }
+}
+
+/// `timedelta` parameters in positional order.
+pub const TIMEDELTA_ARGS: [&str; 7] = [
+    "days",
+    "seconds",
+    "microseconds",
+    "milliseconds",
+    "minutes",
+    "hours",
+    "weeks",
+];
+
+/// Total microseconds of `timedelta(*v)` with int arguments.
+pub fn timedelta_us(v: &[i64; 7]) -> i128 {
+    let [days, seconds, micro, milli, minutes, hours, weeks] = v.map(i128::from);
+    ((weeks * 7 + days) * 86_400 + hours * 3600 + minutes * 60 + seconds) * 1_000_000
+        + milli * 1000
+        + micro
 }

@@ -47,7 +47,15 @@ const DEFAULT_MAX_DEPTH: usize = 64;
 const HARD_MAX_DEPTH: usize = 200;
 const FILL_ME: &str = "FILL_ME";
 /// One-key objects with these names are markers, not dicts.
-const RESERVED_KEYS: [&str; 3] = ["enum", "tuple", "dict"];
+const RESERVED_KEYS: [&str; 7] = [
+    "enum",
+    "tuple",
+    "dict",
+    "decimal",
+    "date",
+    "datetime",
+    "timedelta",
+];
 
 #[derive(Deserialize, Debug, Clone, Default)]
 #[serde(deny_unknown_fields)]
@@ -138,6 +146,38 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
                 unresolved: true,
             })))
         }
+        serde_json::Value::Object(o) if o.len() == 1 && o.get("decimal").is_some_and(|x| x.is_string()) => {
+            match crate::languages::python::decimal::Dec::parse(o["decimal"].as_str().unwrap_or_default()) {
+                Ok(d) => Ok(Value::Decimal(Rc::new(d))),
+                Err(_) => Err(InputError(format!("{what}: invalid Decimal {}", o["decimal"])).into()),
+            }
+        }
+        serde_json::Value::Object(o) if o.len() == 1 && o.get("date").is_some_and(|x| x.is_string()) => {
+            match crate::languages::python::dates::Date::parse(o["date"].as_str().unwrap_or_default()) {
+                Ok(d) => Ok(Value::Date(d)),
+                Err(e) => Err(InputError(format!("{what}: {e} (expected YYYY-MM-DD)")).into()),
+            }
+        }
+        serde_json::Value::Object(o) if o.len() == 1 && o.get("datetime").is_some_and(|x| x.is_string()) => {
+            match crate::languages::python::dates::DateTime::parse(o["datetime"].as_str().unwrap_or_default()) {
+                Ok(d) => Ok(Value::DateTime(d)),
+                Err(e) => Err(InputError(format!("{what}: {e} (expected YYYY-MM-DDTHH:MM:SS)")).into()),
+            }
+        }
+        serde_json::Value::Object(o) if o.len() == 1 && o.get("timedelta").is_some_and(|x| x.is_object()) => {
+            let mut vals = [0i64; 7];
+            for (k, x) in o["timedelta"].as_object().into_iter().flatten() {
+                let i = crate::languages::python::enums::TIMEDELTA_ARGS.iter().position(|n| n == k);
+                match (i, x.as_i64()) {
+                    (Some(i), Some(v)) => vals[i] = v,
+                    _ => return Err(InputError(format!("{what}: timedelta fields are integer days, seconds, microseconds, milliseconds, minutes, hours or weeks")).into()),
+                }
+            }
+            match crate::languages::python::dates::TimeDelta::from_us(crate::languages::python::enums::timedelta_us(&vals)) {
+                Some(td) => Ok(Value::TimeDelta(td)),
+                None => Err(InputError(format!("{what}: timedelta out of range")).into()),
+            }
+        }
         serde_json::Value::Object(o) if o.len() == 1 && o.get("tuple").is_some_and(|x| x.is_array()) => {
             let items = o["tuple"].as_array().map(Vec::as_slice).unwrap_or_default();
             Ok(Value::tuple(items.iter().map(|x| json_value(x, what)).collect::<Result<_>>()?))
@@ -213,6 +253,14 @@ pub fn to_json(v: &Value) -> serde_json::Value {
             }
         }
         Value::Range(..) | Value::View(..) => serde_json::Value::String(v.to_string()),
+        Value::Decimal(d) => serde_json::json!({ "decimal": d.to_sci_string() }),
+        Value::Date(d) => serde_json::json!({ "date": d.to_string() }),
+        Value::DateTime(d) => {
+            serde_json::json!({ "datetime": d.to_string().replacen(' ', "T", 1) })
+        }
+        Value::TimeDelta(d) => serde_json::json!({
+            "timedelta": { "days": d.days, "seconds": d.seconds, "microseconds": d.micro }
+        }),
         Value::Object(o) => serde_json::json!({
             "object": o.class,
             "fields": serde_json::Value::Object(

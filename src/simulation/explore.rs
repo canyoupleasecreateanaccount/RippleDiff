@@ -291,6 +291,14 @@ pub fn explore(
         counts: ExploreCounts::default(),
         cases: Vec::new(),
     };
+    if before.is_method(entry) || after.is_method(entry) {
+        return Ok(skipped(
+            "methods need an object; write a scenario for a caller".into(),
+        ));
+    }
+    if before.function(entry).is_none() && after.function(entry).is_none() {
+        return Ok(skipped("not a function that can be simulated".into()));
+    }
     // Parameters: union of both versions, annotation from the newer one.
     let mut params: Vec<(String, Option<String>, Option<Value>)> = Vec::new();
     for env in [after, before] {

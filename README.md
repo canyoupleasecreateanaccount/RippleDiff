@@ -40,7 +40,8 @@ It never imports or runs the analyzed code: simulation walks the syntax tree wit
 - a scenario editor: change inputs and stubs, and both versions are recomputed in the browser by the same evaluator compiled to WebAssembly; results are tagged with a revision, so values of an older edit are never shown as current;
 - a comparison table (differences, branches, all) and a sweep that runs a scenario for many values of one input;
 - case filters on saved scenarios and sweep results: show only cases where a branch changed or the output changed;
-- scenario import (loaded into the editor, never run automatically) and export as JSON.
+- scenario import (loaded into the editor, never run automatically) and export as JSON;
+- **Explore all functions**: one button generates values for every function on the page, runs both versions and shows, per function, how many cases changed the output, the branch or the exception; which input values trigger the changes; and each case, which opens in the editor.
 
 The page has a Content-Security-Policy that blocks network access; repository text is embedded as inert JSON and rendered as text. It contains source code and values from the repository: share it like the code itself. `--no-html` skips it.
 
@@ -54,7 +55,7 @@ cargo build --release
 ./target/release/ripplediff analyze --repo . --base a1b2c3 --head d4e5f6 --comparison direct --out ./report
 ```
 
-Options: `--artifact-url <https URL>` (link in `summary.md`), `--strict` (exit code 5 when the analysis is partial), `--comparison merge-base|direct`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files), `--symbol <name>`, `--source-root <dir>` (for `src/` layouts), `--max-nodes <n>`, `--scenario <file>` (repeatable), `--graph scope|full` (default `scope`: only the symbols in scope and their direct callees), `--no-html`.
+Options: `--artifact-url <https URL>` (link in `summary.md`), `--strict` (exit code 5 when the analysis is partial), `--comparison merge-base|direct`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files), `--symbol <name>`, `--source-root <dir>` (for `src/` layouts), `--max-nodes <n>`, `--scenario <file>` (repeatable), `--graph scope|full` (default `scope`: only the symbols in scope and their direct callees), `--explore` (generate cases for every function in scope, see below), `--explore-cases <n>`, `--no-html`.
 
 Exit codes: `0` report written (the analysis may be partial, see `completeness`), `2` invalid input (repository, refs, missing merge-base, output directory, scenario), `3` analysis failure, `4` report write failure, `5` analysis partial with `--strict`. A zero exit code is not a statement that the change is safe.
 
@@ -92,6 +93,10 @@ A scenario names an entry function, its inputs and stubs for calls that cannot b
 `ripplediff scenario-template --repo . --base origin/main --entry shop.api.checkout` writes a skeleton with the entry's parameters and the boundary calls that need a stub (`FILL_ME` placeholders). Run scenarios with `analyze --scenario <file>`; results are in `scenario_runs` of `analysis.json`, one line per scenario on stdout.
 
 Rules: integers bind as `int`, numbers with a decimal point as `float`. Inputs are shared by both versions unless `inputs_before` / `inputs_after` override them. A parameter without input uses its literal default; otherwise it stays unknown, never invented. A call without a stub to code outside the subset makes dependent values `UNKNOWN`; independent values stay valid. Stubs and defaults are listed as assumptions. The checkout fixture has four ready scenarios in `fixtures/checkout/scenarios/`.
+
+### Exploration
+
+`analyze --explore` writes scenarios for you. For every function of each change set it builds values per parameter from the annotation and the code: numeric literals the function and its callees compare against, their neighbours (`9, 10, 11` for `qty > 10`), literal defaults, and `0`, `1`, `-1`; calls that cannot be simulated get a few stub values (values from `--scenario` stubs stay fixed). Small grids run in full, larger ones as one-factor-at-a-time plus a seeded sample, at most `--explore-cases` cases (64) per function, so the output is deterministic. Each case is marked `output_changed`, `branch_changed`, `error_changed` or `unknown`. Only `int`, `float`, `bool` and unannotated parameters are generated; functions with other parameter types, `*args` or methods are listed as skipped. The report runs the same exploration in the browser with the button "Explore all functions".
 
 Simulation subset: `int`, `float`, `bool`, `None`; arithmetic, comparisons (chained), `not`, `and`/`or`, conditional expressions; assignments (`=`, `+=`, annotated); `if/elif/else`, `return`, `raise`; calls to functions in the snapshot with positional, keyword and literal-default arguments; `min`, `max`, `abs`. Loops, strings, containers, objects and methods are outside it and give `UNKNOWN` with a reason (stub a method to supply its value). Semantics are tested against CPython.
 

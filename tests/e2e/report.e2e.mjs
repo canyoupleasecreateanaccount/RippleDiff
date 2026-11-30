@@ -3,7 +3,7 @@
 // Exit 77 when Playwright is not available (the Rust test treats it as skipped).
 import { createRequire } from 'node:module';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import assert from 'node:assert/strict';
 
 let chromium;
@@ -164,6 +164,25 @@ async function waitDone(page) {
   assert.match(changed, /m\.tax/);
   assert.doesNotMatch(changed, /m\.price/);
   assert.match(await page.textContent('[data-testid="runs"]'), /inv/);
+  // Explore: CLI results are shown first; the browser rerun gives the same cases.
+  const sets = JSON.parse(readFileSync(join(dirname(setsHtml), 'analysis.json'), 'utf8'));
+  assert.match(await page.textContent('[data-testid="explore-summary"]'), /2 of 2 function\(s\).*CLI run/);
+  await page.click('[data-testid="explore-all"]');
+  await page.waitForFunction(() => window.__RIPPLEDIFF__.lastExplore, null, { timeout: 60000 });
+  const explored = await page.evaluate(() => window.__RIPPLEDIFF__.lastExplore);
+  assert.deepEqual(Object.keys(explored).sort(), ['m.invoice', 'm.tax']);
+  for (const ex of sets.explorations.filter((x) => x.entry in explored)) {
+    assert.equal(JSON.stringify(explored[ex.entry]), JSON.stringify(ex), `browser exploration of ${ex.entry} matches the CLI`);
+  }
+  assert.doesNotMatch(await page.textContent('[data-testid="explore-summary"]'), /CLI run/);
+  await page.click('[data-testid="explore-table"] tr[data-entry="m.invoice"]');
+  await page.click('[data-testid="explore-filter-branch_changed"]');
+  const cases = await page.textContent('[data-testid="explore-cases"]');
+  assert.match(cases, /branch/);
+  await page.locator('[data-testid="explore-open"]').first().click();
+  await waitDone(page);
+  assert.equal(await page.inputValue('[data-testid="entry"]'), 'm.invoice');
+  assert.match(await page.textContent('[data-testid="active-run"]'), /branch changed/);
   // Back returns to the overview; a direct link opens the other set.
   await page.goBack();
   await page.waitForSelector('[data-testid="change-sets"]');

@@ -4,6 +4,9 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ## Unreleased (0.5.0-dev)
 
+- Input exploration: `analyze --explore` (and the report button "Explore all functions") generates values for every function of a change set (boundary numbers from the code and their neighbours, defaults, stub values), runs each case on both versions and lists the cases where the output, a branch or an exception differs, with the input values that trigger them. Schema 0.5 adds `explorations`; `--explore-cases <n>` caps cases per function (default 64).
+- Callees in `impacts`: functions after the changed one that receive the changed value; value flow now starts from every changed node, not only returns.
+- Pipeline fixture: a change in the middle of a call chain (`fixtures/pipeline/`, checked against CPython by `check_oracle.py`).
 - `summary.md`: compact Markdown with one section per change set and small sanitized Mermaid diagrams, for pull request comments and CI job summaries; `--artifact-url` links the report.
 - `--strict`: exit code 5 when the analysis is partial (reports are still written).
 - CI examples for GitHub Actions and Jenkins (`examples/ci/`); repository CI and a manual release build workflow (no publishing).

@@ -31,7 +31,7 @@ self.onmessage = async (msg) => {
       self.postMessage({ type: 'ready' });
     } else if (m.type === 'run') {
       const t = performance.now();
-      const r = call('simulate', m.specText);
+      const r = call(m.fn === 'explore' ? 'explore' : 'simulate', m.specText);
       self.postMessage({ type: 'result', rev: m.rev, ms: performance.now() - t, run: r.code === 0 ? r.json : null, error: r.code === 0 ? null : r.json.error });
     }
   } catch (e) {
@@ -42,6 +42,7 @@ self.onmessage = async (msg) => {
 
 export const SIM_ABI = 1;
 const TIMEOUT_MS = 3000;
+const EXPLORE_TIMEOUT_MS = 20000;
 
 export class Simulator {
   constructor(wasmBase64, bundles) {
@@ -92,12 +93,18 @@ export class Simulator {
   }
 
   /** Run a scenario (JSON text, see specToJson); resolves with {rev, run, error, ms}. */
-  async run(specText, rev) {
+  async run(specText, rev, fn = 'simulate') {
     await this.start();
     return new Promise((resolve) => {
-      const timer = setTimeout(() => this.restart(), TIMEOUT_MS);
+      const timer = setTimeout(() => this.restart(), fn === 'explore' ? EXPLORE_TIMEOUT_MS : TIMEOUT_MS);
       this.pending.set(rev, { rev, resolve, timer });
-      this.worker.postMessage({ type: 'run', rev, specText });
+      this.worker.postMessage({ type: 'run', rev, specText, fn });
     });
+  }
+
+  /** Generate and run cases for the scenario's entry (its stubs stay fixed);
+   * resolves with {rev, run: exploration, error, ms}. */
+  explore(specText, rev) {
+    return this.run(specText, rev, 'explore');
   }
 }

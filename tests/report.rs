@@ -94,7 +94,7 @@ fn injection_report(dir: &Path) -> PathBuf {
 }
 
 /// Two independent change sets (price+label share a caller; tax is separate),
-/// with a scenario for the tax set.
+/// with a scenario for the tax set and CLI exploration.
 fn change_sets_report(dir: &Path) -> PathBuf {
     let repo = dir.join("sets");
     std::fs::create_dir_all(&repo).unwrap();
@@ -126,6 +126,7 @@ fn change_sets_report(dir: &Path) -> PathBuf {
         .arg(&out)
         .arg("--scenario")
         .arg(&scenario)
+        .arg("--explore")
         .output()
         .unwrap();
     assert!(

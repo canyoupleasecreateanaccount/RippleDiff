@@ -1,7 +1,8 @@
 //! wasm32 entry points for report.html (no imports, plain C ABI).
 //!
 //! The page loads the two slice bundles once (`load`) and then runs
-//! scenarios (`simulate`) as the reviewer edits inputs. Input and output are
+//! scenarios (`simulate`) as the reviewer edits inputs, or generates cases
+//! for one function (`explore`). Input and output are
 //! UTF-8 JSON in linear memory: the caller writes with `alloc`, reads the
 //! result at `output_ptr()` / `output_len()`. Nothing here can reach the
 //! host: the module imports no functions.
@@ -97,6 +98,45 @@ pub extern "C" fn simulate(ptr: *mut u8, len: usize) -> i32 {
         let Some((b, a)) = guard.as_ref() else { return error("bundles are not loaded") };
         match simulation::run(&spec, b, a) {
             Ok(run) => match serde_json::to_string(&run) {
+                Ok(json) => {
+                    set_output(json);
+                    0
+                }
+                Err(e) => error(e),
+            },
+            Err(e) => error(format!("{e:#}")),
+        }
+    })
+}
+
+/// Input: a scenario whose `entry` is the function to explore; its `stubs`
+/// stay fixed and its inputs are ignored. Output: an exploration as in
+/// analysis.json, or `{"error": ...}`. Returns 0 on success.
+#[unsafe(no_mangle)]
+pub extern "C" fn explore(ptr: *mut u8, len: usize) -> i32 {
+    let text = match take_input(ptr, len) {
+        Ok(t) => t,
+        Err(e) => return error(e),
+    };
+    let spec = match simulation::parse(&text, "from the report") {
+        Ok(s) => s,
+        Err(e) => return error(format!("{e:#}")),
+    };
+    let mut fixed = std::collections::BTreeMap::new();
+    for (k, v) in &spec.stubs {
+        match simulation::value_of(v) {
+            Ok(val) => {
+                fixed.insert(k.clone(), val);
+            }
+            Err(e) => return error(format!("stub {k}: {e:#}")),
+        }
+    }
+    BUNDLES.with(|s| {
+        let guard = s.borrow();
+        let Some((b, a)) = guard.as_ref() else { return error("bundles are not loaded") };
+        let max = simulation::explore::DEFAULT_MAX_CASES;
+        match simulation::explore::explore(b, a, &spec.entry, &fixed, max) {
+            Ok(ex) => match serde_json::to_string(&ex) {
                 Ok(json) => {
                     set_output(json);
                     0

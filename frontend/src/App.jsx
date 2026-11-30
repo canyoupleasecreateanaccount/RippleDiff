@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { buildIndex, resultText, runFlags, shortSymbol } from './data.js';
 import { Graph } from './Graph.jsx';
 import { Inspector } from './Inspector.jsx';
+import { Explore } from './Explore.jsx';
 import { Scenarios, emptySpec, specFromRun } from './Scenarios.jsx';
 import { specToJson } from './values.js';
 
@@ -197,6 +198,18 @@ function ChangeSetPage({ data, index, sim, set }) {
         onEdit={onEdit}
         nextRev={nextRev}
         onSelectNode={selectIds}
+      />
+
+      <Explore
+        data={data}
+        sim={sim}
+        set={set}
+        editor={editor}
+        nextRev={nextRev}
+        onOpenCase={(spec) => {
+          setEditor(spec, true);
+          document.querySelector('.rd-scenarios')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }}
       />
     </div>
   );

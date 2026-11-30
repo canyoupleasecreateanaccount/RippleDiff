@@ -18,6 +18,7 @@ Screenshots of the checkout fixture report (one change set, four scenarios) and 
 10. **Scenario editor**: entry function, typed inputs, stubs for calls that cannot be simulated, Run, Export and Import JSON, and the run status.
 11. **Comparison of the active scenario**: every node before and after (differences, branches or all), and the assumptions (stubs, defaults).
 12. **Sweep**: run the scenario for many values of one input and keep the cases where the branch or the output changed.
+13. **Explore all functions** (below the scenarios; not in the screenshot yet): one button generates cases for every function on the page and runs them on both versions. The table shows per function how many cases changed the output, the branch, the exception, or stayed unknown (results from `--explore` are shown until you rerun). Click a function to see which input values trigger changes (`10 · 4/4`: all 4 cases with `qty=10` changed) and the cases, with a filter; **Open** loads a case into the editor and runs it.
 
 ## Overview page (several change sets)
 

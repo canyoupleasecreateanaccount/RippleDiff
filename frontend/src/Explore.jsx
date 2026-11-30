@@ -1,0 +1,217 @@
+import { useMemo, useState } from 'react';
+import { shortSymbol, simulatableFunctions } from './data.js';
+import { check, specToJson } from './values.js';
+
+// "Explore all functions": generate values for every function of the change
+// set, run each case on both versions in the simulator and list the cases
+// whose output, branch or exception differs. Results embedded by
+// `ripplediff analyze --explore` are shown until the reviewer reruns.
+
+const MAX_ROWS = 200;
+const FLAGS = [
+  ['changed', 'any change'],
+  ['output_changed', 'output changed'],
+  ['branch_changed', 'branch changed'],
+  ['error_changed', 'error changed'],
+  ['unknown', 'unknown'],
+  ['all', 'all cases'],
+];
+
+function caseResult(r) {
+  if (r.status === 'VALUE' && r.result) return r.result.repr;
+  if (r.status === 'ERROR') return r.reason ? `ERROR (${r.reason})` : 'ERROR';
+  return r.status;
+}
+
+function changedCase(c) {
+  return c.output_changed || c.branch_changed || c.error_changed;
+}
+
+function matches(filter, c) {
+  if (filter === 'all') return true;
+  if (filter === 'changed') return changedCase(c);
+  return c[filter];
+}
+
+function editorValue(v) {
+  if (v.type === 'NoneType') return { type: 'None', text: '' };
+  return { type: v.type, text: v.repr };
+}
+
+function pairs(map) {
+  return Object.entries(map).map(([k, v]) => `${k}=${v.repr}`).join(', ');
+}
+
+/** Values that trigger a change: for each dimension, how many of the cases
+ * using a value changed. Sorted so the values that always change come first. */
+function triggers(ex) {
+  const out = [];
+  for (const d of ex.dimensions) {
+    const stats = new Map();
+    for (const c of ex.cases) {
+      const v = (d.kind === 'input' ? c.inputs : c.stubs)[d.name];
+      if (!v) continue;
+      const s = stats.get(v.repr) || { value: v.repr, total: 0, changed: 0 };
+      s.total += 1;
+      if (changedCase(c)) s.changed += 1;
+      stats.set(v.repr, s);
+    }
+    const values = [...stats.values()].filter((s) => s.changed > 0).sort((a, b) => b.changed / b.total - a.changed / a.total || b.changed - a.changed);
+    out.push({ name: d.name, kind: d.kind, values, all: stats.size });
+  }
+  return out;
+}
+
+export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
+  const functions = useMemo(() => {
+    const known = new Set(simulatableFunctions(data));
+    const scope = set ? set.scope_functions : [...known];
+    return scope.filter((f) => known.has(f)).sort();
+  }, [data, set]);
+  const embedded = useMemo(() => {
+    const m = new Map();
+    for (const ex of data.report.explorations || []) if (functions.includes(ex.entry)) m.set(ex.entry, ex);
+    return m;
+  }, [data, functions]);
+  const [results, setResults] = useState(embedded);
+  const [errors, setErrors] = useState(new Map());
+  const [busy, setBusy] = useState(null);
+  const [selected, setSelected] = useState(null);
+  const [filter, setFilter] = useState('changed');
+
+  const fixedStubs = () => {
+    const stubs = {};
+    for (const [k, v] of Object.entries(editor.stubs || {})) if (!check(v)) stubs[k] = v;
+    return stubs;
+  };
+
+  const exploreAll = async () => {
+    const stubs = fixedStubs();
+    const next = new Map();
+    const errs = new Map();
+    for (let i = 0; i < functions.length; i++) {
+      const entry = functions[i];
+      setBusy({ done: i, total: functions.length, entry });
+      const text = specToJson({ id: 'explore', entry, inputs: {}, stubs });
+      const res = await sim.explore(text, nextRev());
+      if (res.run) next.set(entry, res.run);
+      else errs.set(entry, res.error || 'failed');
+      setResults(new Map(next));
+      setErrors(new Map(errs));
+    }
+    setBusy(null);
+    window.__RIPPLEDIFF__.lastExplore = Object.fromEntries(next);
+    const first = [...next.values()].find((ex) => ex.cases.some(changedCase));
+    setSelected(first ? first.entry : null);
+  };
+
+  const open = (ex, c, i) => {
+    const inputs = {};
+    for (const [k, v] of Object.entries(c.inputs)) inputs[k] = editorValue(v);
+    const stubs = {};
+    for (const [k, v] of Object.entries(c.stubs)) stubs[k] = editorValue(v);
+    onOpenCase({ id: `${ex.entry.split('.').pop()}-case-${i + 1}`, entry: ex.entry, inputs, stubs });
+  };
+
+  const rows = [...results.values()];
+  const withChanges = rows.filter((ex) => ex.cases.some(changedCase));
+  const current = selected && results.get(selected);
+  const shown = current ? current.cases.map((c, i) => [c, i]).filter(([c]) => matches(filter, c)) : [];
+
+  return (
+    <section className="rd-explore" aria-label="Explore all functions">
+      <div className="rd-row">
+        <h2>Explore all functions</h2>
+        <button onClick={exploreAll} disabled={!sim.available() || Boolean(busy) || !functions.length} data-testid="explore-all">
+          {busy ? `Running ${busy.done + 1}/${busy.total}…` : 'Explore all functions'}
+        </button>
+      </div>
+      <p className="rd-muted">
+        Generates values for every function on this page (boundary numbers found in the code and their neighbours,
+        defaults, values for calls that cannot be simulated), runs each case on both versions and keeps the cases that
+        differ. Stub values filled in the scenario editor stay fixed. Only int, float and bool parameters are generated.
+      </p>
+      {busy && <p className="rd-muted" role="status">Exploring {shortSymbol(busy.entry)}…</p>}
+      {rows.length > 0 && (
+        <>
+          <p role="status" data-testid="explore-summary">
+            {withChanges.length} of {rows.length} function(s) behave differently for at least one case
+            {embedded.size > 0 && results === embedded ? ' (results from the CLI run)' : ''}.
+          </p>
+          <table className="rd-table" data-testid="explore-table">
+            <thead>
+              <tr><th>Function</th><th>Cases</th><th>Output changed</th><th>Branch changed</th><th>Error changed</th><th>Unknown</th></tr>
+            </thead>
+            <tbody>
+              {rows.map((ex) => (
+                <tr key={ex.entry} className={selected === ex.entry ? 'rd-selected' : ''} tabIndex={0}
+                  onClick={() => setSelected(ex.entry)} onKeyDown={(e) => e.key === 'Enter' && setSelected(ex.entry)} data-entry={ex.entry}>
+                  <td title={ex.entry}>{shortSymbol(ex.entry)}</td>
+                  {ex.skipped ? (
+                    <td colSpan={5} className="rd-muted">skipped: {ex.skipped}</td>
+                  ) : (
+                    <>
+                      <td>{ex.cases.length}{ex.combinations > ex.cases.length ? ` of ${ex.combinations}` : ''}</td>
+                      <td className={ex.counts.output_changed ? 'rd-hot' : ''}>{ex.counts.output_changed}</td>
+                      <td className={ex.counts.branch_changed ? 'rd-hot' : ''}>{ex.counts.branch_changed}</td>
+                      <td className={ex.counts.error_changed ? 'rd-hot' : ''}>{ex.counts.error_changed}</td>
+                      <td>{ex.counts.unknown}</td>
+                    </>
+                  )}
+                </tr>
+              ))}
+              {[...errors.entries()].map(([entry, err]) => (
+                <tr key={entry}><td>{shortSymbol(entry)}</td><td colSpan={5} className="rd-error">{err}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+      {!rows.length && !busy && <p className="rd-muted">Not explored yet.</p>}
+
+      {current && !current.skipped && (
+        <div data-testid="explore-cases">
+          <h3>{current.entry}</h3>
+          <div className="rd-triggers">
+            {triggers(current).map((t) => (
+              <p key={t.name}>
+                <strong>{t.name}</strong> <span className="rd-muted">({t.kind})</span>:{' '}
+                {t.values.length ? t.values.map((v) => (
+                  <span key={v.value} className="rd-badge b-output" title={`${v.changed} of ${v.total} cases with this value changed`}>{v.value} · {v.changed}/{v.total}</span>
+                )) : <span className="rd-muted">no value changes the behaviour</span>}
+              </p>
+            ))}
+          </div>
+          <div className="rd-chips" role="radiogroup" aria-label="Explore filter">
+            {FLAGS.map(([k, label]) => (
+              <label key={k}><input type="radio" name="explore-filter" checked={filter === k} onChange={() => setFilter(k)} data-testid={`explore-filter-${k}`} /> {label}</label>
+            ))}
+          </div>
+          <table className="rd-table">
+            <thead><tr><th>#</th><th>Inputs</th><th>Stubs</th><th>Before</th><th>After</th><th>Flags</th><th /></tr></thead>
+            <tbody>
+              {shown.slice(0, MAX_ROWS).map(([c, i]) => (
+                <tr key={i}>
+                  <td>{i + 1}</td>
+                  <td>{pairs(c.inputs)}</td>
+                  <td>{pairs(c.stubs)}</td>
+                  <td>{caseResult(c.before)}</td>
+                  <td>{caseResult(c.after)}</td>
+                  <td>
+                    {c.output_changed && <span className="rd-badge b-output">output</span>}
+                    {c.branch_changed && <span className="rd-badge b-branch">branch</span>}
+                    {c.error_changed && <span className="rd-badge b-removed">error</span>}
+                    {c.unknown && <span className="rd-badge b-unknown">unknown</span>}
+                  </td>
+                  <td><button onClick={() => open(current, c, i)} data-testid="explore-open">Open</button></td>
+                </tr>
+              ))}
+              {!shown.length && <tr><td colSpan={7} className="rd-muted">No case matches the filter.</td></tr>}
+            </tbody>
+          </table>
+          {shown.length > MAX_ROWS && <p className="rd-muted">Showing the first {MAX_ROWS} of {shown.length} cases.</p>}
+        </div>
+      )}
+    </section>
+  );
+}

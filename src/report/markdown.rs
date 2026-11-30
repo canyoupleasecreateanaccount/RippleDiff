@@ -251,6 +251,32 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                 );
             }
         }
+        let explored: Vec<_> = report
+            .explorations
+            .iter()
+            .filter(|e| set.scope_functions.contains(&e.entry) && e.skipped.is_none())
+            .collect();
+        if !explored.is_empty() {
+            let cases: usize = explored.iter().map(|e| e.cases.len()).sum();
+            let _ = writeln!(
+                out,
+                "- Explored {} function(s) with {cases} generated case(s):",
+                explored.len()
+            );
+            for e in explored {
+                let c = &e.counts;
+                let _ = writeln!(
+                    out,
+                    "  - {}: output changed in {}, branch changed in {}, errors changed in {}, unknown {} of {}",
+                    code(&e.entry),
+                    c.output_changed,
+                    c.branch_changed,
+                    c.error_changed,
+                    c.unknown,
+                    e.cases.len()
+                );
+            }
+        }
         let _ = writeln!(out, "\n{}\n", diagram(report, set));
     }
     if !report.call_changes.is_empty() {

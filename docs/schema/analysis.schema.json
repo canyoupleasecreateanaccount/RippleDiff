@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/canyoupleasecreateanaccount/RippleDiff/docs/schema/analysis.schema.json",
   "title": "RippleDiff analysis.json",
-  "description": "Schema version 0.4 (unstable before 1.0). Node ids follow ADR 0003; spans use repository-relative paths, 1-based lines, 1-based UTF-8 byte columns, end exclusive.",
+  "description": "Schema version 0.5 (unstable before 1.0). Node ids follow ADR 0003; spans use repository-relative paths, 1-based lines, 1-based UTF-8 byte columns, end exclusive.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -19,11 +19,12 @@
     "node_matches",
     "call_changes",
     "scenario_runs",
-    "change_sets"
+    "change_sets",
+    "explorations"
   ],
   "properties": {
     "schema_version": {
-      "const": "0.4"
+      "const": "0.5"
     },
     "tool": {
       "type": "object",
@@ -192,6 +193,7 @@
         "required": [
           "changed_symbol",
           "callers",
+          "callees",
           "truncated"
         ],
         "properties": {
@@ -249,6 +251,29 @@
                     "$ref": "#/$defs/id"
                   },
                   "minItems": 2
+                },
+                "value_flow": {
+                  "enum": [
+                    "PROVEN",
+                    "NONE",
+                    "UNKNOWN"
+                  ]
+                }
+              }
+            }
+          },
+          "callees": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "symbol",
+                "value_flow"
+              ],
+              "properties": {
+                "symbol": {
+                  "type": "string"
                 },
                 "value_flow": {
                   "enum": [
@@ -1122,6 +1147,212 @@
         },
         "after": {
           "$ref": "#/$defs/counts"
+        }
+      }
+    },
+    "explorations": {
+      "description": "Automatically generated before/after cases per entry function (--explore).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "entry",
+          "skipped",
+          "dimensions",
+          "combinations",
+          "counts",
+          "cases"
+        ],
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "skipped": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dimensions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "kind",
+                "values"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "input",
+                    "stub"
+                  ]
+                },
+                "values": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/typed_value"
+                  }
+                }
+              }
+            }
+          },
+          "combinations": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "counts": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "same",
+              "output_changed",
+              "branch_changed",
+              "error_changed",
+              "unknown"
+            ],
+            "properties": {
+              "same": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "output_changed": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "branch_changed": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "error_changed": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "unknown": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "cases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "inputs",
+                "stubs",
+                "before",
+                "after",
+                "output_changed",
+                "branch_changed",
+                "error_changed",
+                "unknown"
+              ],
+              "properties": {
+                "inputs": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "$ref": "#/$defs/typed_value"
+                  }
+                },
+                "stubs": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "$ref": "#/$defs/typed_value"
+                  }
+                },
+                "before": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "status",
+                    "result",
+                    "reason"
+                  ],
+                  "properties": {
+                    "status": {
+                      "enum": [
+                        "VALUE",
+                        "ERROR",
+                        "UNKNOWN",
+                        "ABSENT"
+                      ]
+                    },
+                    "result": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/$defs/typed_value"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                },
+                "after": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "status",
+                    "result",
+                    "reason"
+                  ],
+                  "properties": {
+                    "status": {
+                      "enum": [
+                        "VALUE",
+                        "ERROR",
+                        "UNKNOWN",
+                        "ABSENT"
+                      ]
+                    },
+                    "result": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/$defs/typed_value"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                },
+                "output_changed": {
+                  "type": "boolean"
+                },
+                "branch_changed": {
+                  "type": "boolean"
+                },
+                "error_changed": {
+                  "type": "boolean"
+                },
+                "unknown": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
         }
       }
     }

@@ -13,6 +13,8 @@
 //! - Before/after cells are paired by node alignment and compared:
 //!   SAME / DIFFERENT / NOT_COMPARABLE, with status changes first-class.
 
+pub mod explore;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -84,6 +86,11 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
         serde_json::Value::String(s) if s == FILL_ME => Err(InputError(format!("{what} is not filled in (still {FILL_ME})")).into()),
         other => Err(InputError(format!("{what}: {other} is not a supported value (use null, true/false, an integer or a number with a decimal point)")).into()),
     }
+}
+
+/// A scenario JSON value as a simulation value.
+pub fn value_of(v: &serde_json::Value) -> Result<Value> {
+    json_value(v, "value")
 }
 
 fn values(

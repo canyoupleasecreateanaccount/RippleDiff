@@ -1,0 +1,6 @@
+{
+  "scenario_version": "0.1",
+  "id": "qty-10",
+  "entry": "shop2.api.place_order",
+  "inputs": {"qty": 10, "price": 20.0}
+}

@@ -148,6 +148,7 @@ pub fn impact(
     Impact {
         changed_symbol: changed_symbol.to_owned(),
         callers,
+        callees: Vec::new(),
         truncated,
     }
 }

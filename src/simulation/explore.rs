@@ -1,0 +1,486 @@
+//! Automatic exploration: generate scenarios for an entry function and run
+//! them in both versions to find where behavior diverges.
+//!
+//! Candidate values per parameter come from its annotation (`int`, `float`,
+//! `bool`; unannotated parameters get numbers) and from the numeric
+//! constants in the entry and every function it reaches, with their
+//! neighbors, because divergences cluster at boundaries (`qty >= 10` gives
+//! 9, 10, 11). Calls that cannot be simulated become stub dimensions.
+//! Combinations are chosen deterministically: every value once with the
+//! others at their first value, then pseudo-random combinations from a
+//! fixed seed, up to a limit. Nothing here is random between runs.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use anyhow::Result;
+use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_python_ast::{Expr, Number, StmtFunctionDef};
+
+use crate::languages::python::eval::{SimEnv, literal_default};
+use crate::languages::python::value::Value;
+use crate::model::{
+    CaseResult, Comparison3, Exploration, ExploreCase, ExploreCounts, ExploreDimension, NodeKind,
+    RunStatus, TypedValue,
+};
+
+use super::{SCENARIO_VERSION, ScenarioLimits, ScenarioSpec};
+
+pub const DEFAULT_MAX_CASES: usize = 64;
+const MAX_VALUES_PER_INPUT: usize = 10;
+const MAX_VALUES_PER_STUB: usize = 4;
+
+struct Literals {
+    ints: BTreeSet<i64>,
+    floats: Vec<f64>,
+}
+
+impl Visitor<'_> for Literals {
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let Expr::NumberLiteral(n) = expr {
+            match &n.value {
+                Number::Int(i) => {
+                    if let Some(v) = i.as_i64() {
+                        self.ints.insert(v);
+                    }
+                }
+                Number::Float(f) => {
+                    if f.is_finite() && !self.floats.iter().any(|x| x.to_bits() == f.to_bits()) {
+                        self.floats.push(*f);
+                    }
+                }
+                Number::Complex { .. } => {}
+            }
+        }
+        walk_expr(self, expr);
+    }
+}
+
+/// Functions reachable from `entry` through resolved calls, in both snapshots.
+fn closure(env: &dyn SimEnv, entry: &str) -> Vec<String> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut todo = vec![entry.to_owned()];
+    while let Some(f) = todo.pop() {
+        if !seen.insert(f.clone()) {
+            continue;
+        }
+        for (id, n) in &env.flow().nodes {
+            if n.function == f && n.kind == NodeKind::Callsite {
+                for t in env.call_targets(id).into_iter().flatten() {
+                    if env.function(t).is_some() && !env.is_method(t) {
+                        todo.push(t.clone());
+                    }
+                }
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// Calls in the slice that the evaluator cannot run: they need a stub.
+fn boundaries(env: &dyn SimEnv, functions: &[String]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let set: BTreeSet<&String> = functions.iter().collect();
+    for (id, n) in &env.flow().nodes {
+        if n.kind != NodeKind::Callsite || !set.contains(&n.function) {
+            continue;
+        }
+        for t in env.call_targets(id).into_iter().flatten() {
+            let supported = matches!(
+                t.as_str(),
+                "<builtin>.min" | "<builtin>.max" | "<builtin>.abs"
+            );
+            let exception = t.strip_prefix("<builtin>.").is_some_and(|n| {
+                n.ends_with("Error") || n.ends_with("Exception") || n.ends_with("Warning")
+            });
+            let simulatable = env.function(t).is_some()
+                && !env.is_method(t)
+                && !is_placeholder(env.function(t).map(|f| f.0));
+            if !supported && !exception && !simulatable {
+                out.insert(t.clone());
+            }
+        }
+    }
+    out
+}
+
+/// A body that only raises, passes or is `...`: an integration placeholder.
+fn is_placeholder(def: Option<&StmtFunctionDef>) -> bool {
+    use ruff_python_ast::Stmt;
+    let Some(def) = def else { return false };
+    let body: Vec<&Stmt> = def
+        .body
+        .iter()
+        .filter(
+            |s| !matches!(s, Stmt::Expr(e) if matches!(e.value.as_ref(), Expr::StringLiteral(_))),
+        )
+        .collect();
+    !body.is_empty()
+        && body.iter().all(|s| match s {
+            Stmt::Raise(_) | Stmt::Pass(_) => true,
+            Stmt::Expr(e) => matches!(e.value.as_ref(), Expr::EllipsisLiteral(_)),
+            _ => false,
+        })
+}
+
+fn annotation_name(expr: Option<&Expr>) -> Option<String> {
+    match expr? {
+        Expr::Name(n) => Some(n.id.to_string()),
+        Expr::Attribute(a) => Some(a.attr.id.to_string()),
+        Expr::StringLiteral(s) => Some(s.value.to_str().to_owned()),
+        _ => Some("?".to_owned()),
+    }
+}
+
+fn push(list: &mut Vec<Value>, v: Value) {
+    if !list.iter().any(|x| x.same(v)) {
+        list.push(v);
+    }
+}
+
+/// Candidate values for a type name; `None` when the type is outside the subset.
+fn candidates(ty: Option<&str>, lits: &Literals, cap: usize) -> Option<Vec<Value>> {
+    let mut out = Vec::new();
+    let ints = |out: &mut Vec<Value>| {
+        for &l in &lits.ints {
+            for v in [l, l.saturating_sub(1), l.saturating_add(1)] {
+                push(out, Value::Int(v));
+            }
+        }
+        for f in &lits.floats {
+            if f.abs() < 1e15 {
+                let base = f.floor() as i64;
+                push(out, Value::Int(base));
+                push(out, Value::Int(base + 1));
+            }
+        }
+        for v in [0, 1, -1, 2, 100] {
+            push(out, Value::Int(v));
+        }
+    };
+    let floats = |out: &mut Vec<Value>| {
+        for &f in &lits.floats {
+            push(out, Value::Float(f));
+        }
+        for &l in &lits.ints {
+            if l.unsigned_abs() < (1 << 53) {
+                push(out, Value::Float(l as f64));
+            }
+        }
+        for v in [0.0, 1.0, -1.0, 0.5, 100.0] {
+            push(out, Value::Float(v));
+        }
+    };
+    match ty {
+        Some("int") => ints(&mut out),
+        Some("float") => floats(&mut out),
+        Some("bool") => {
+            out = vec![Value::Bool(false), Value::Bool(true)];
+        }
+        None => {
+            // Unannotated: mix both numeric kinds.
+            let (mut i, mut f) = (Vec::new(), Vec::new());
+            ints(&mut i);
+            floats(&mut f);
+            for k in 0..i.len().max(f.len()) {
+                if let Some(v) = i.get(k) {
+                    push(&mut out, *v);
+                }
+                if let Some(v) = f.get(k) {
+                    push(&mut out, *v);
+                }
+            }
+        }
+        Some(_) => return None,
+    }
+    out.truncate(cap);
+    Some(out)
+}
+
+fn typed(v: Value) -> TypedValue {
+    TypedValue {
+        ty: v.type_name(),
+        repr: v.to_string(),
+    }
+}
+
+fn json(v: Value) -> serde_json::Value {
+    match v {
+        Value::None => serde_json::Value::Null,
+        Value::Bool(b) => serde_json::Value::Bool(b),
+        Value::Int(i) => serde_json::json!(i),
+        Value::Float(f) => serde_json::Number::from_f64(f)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+    }
+}
+
+/// Deterministic choice of index vectors: all of them when few enough,
+/// otherwise each value once (others at index 0), then a fixed-seed LCG.
+fn combinations(sizes: &[usize], max: usize) -> Vec<Vec<usize>> {
+    let total = sizes
+        .iter()
+        .try_fold(1usize, |acc, &s| acc.checked_mul(s.max(1)));
+    if let Some(t) = total
+        && t <= max
+    {
+        let mut out = Vec::with_capacity(t);
+        for mut k in 0..t {
+            let mut idx = vec![0; sizes.len()];
+            for (d, &s) in sizes.iter().enumerate() {
+                idx[d] = k % s.max(1);
+                k /= s.max(1);
+            }
+            out.push(idx);
+        }
+        return out;
+    }
+    let mut seen: HashSet<Vec<usize>> = HashSet::new();
+    let mut out = Vec::new();
+    let mut add = |idx: Vec<usize>, out: &mut Vec<Vec<usize>>| {
+        if out.len() < max && seen.insert(idx.clone()) {
+            out.push(idx);
+        }
+    };
+    add(vec![0; sizes.len()], &mut out);
+    for (d, &s) in sizes.iter().enumerate() {
+        for v in 1..s {
+            let mut idx = vec![0; sizes.len()];
+            idx[d] = v;
+            add(idx, &mut out);
+        }
+    }
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut attempts = 0;
+    while out.len() < max && attempts < max * 20 {
+        attempts += 1;
+        let idx = sizes
+            .iter()
+            .map(|&s| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 33) as usize) % s.max(1)
+            })
+            .collect();
+        add(idx, &mut out);
+    }
+    out
+}
+
+fn case_result(s: &crate::model::SideRun) -> CaseResult {
+    CaseResult {
+        status: s.status,
+        result: s.result.clone(),
+        reason: s.reason.clone(),
+    }
+}
+
+/// Explore `entry`. `fixed_stubs` are stub values to keep (for example from
+/// saved scenarios); other boundary calls are explored as dimensions.
+pub fn explore(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    entry: &str,
+    fixed_stubs: &BTreeMap<String, Value>,
+    max_cases: usize,
+) -> Result<Exploration> {
+    let skipped = |reason: String| Exploration {
+        entry: entry.to_owned(),
+        skipped: Some(reason),
+        dimensions: Vec::new(),
+        combinations: 0,
+        counts: ExploreCounts::default(),
+        cases: Vec::new(),
+    };
+    // Parameters: union of both versions, annotation from the newer one.
+    let mut params: Vec<(String, Option<String>, Option<Value>)> = Vec::new();
+    for env in [after, before] {
+        if let Some((def, _, _)) = env.function(entry) {
+            let p = &def.parameters;
+            if p.vararg.is_some() || p.kwarg.is_some() {
+                return Ok(skipped("takes *args or **kwargs".into()));
+            }
+            for pd in p
+                .posonlyargs
+                .iter()
+                .chain(p.args.iter())
+                .chain(p.kwonlyargs.iter())
+            {
+                let name = pd.parameter.name.id.to_string();
+                if !params.iter().any(|x| x.0 == name) {
+                    let default = pd.default.as_deref().and_then(literal_default);
+                    params.push((
+                        name,
+                        annotation_name(pd.parameter.annotation.as_deref()),
+                        default,
+                    ));
+                }
+            }
+        }
+    }
+    if before.function(entry).is_none() && after.function(entry).is_none() {
+        return Ok(skipped("not a function in either version".into()));
+    }
+    let mut lits = Literals {
+        ints: BTreeSet::new(),
+        floats: Vec::new(),
+    };
+    let mut functions: BTreeSet<String> = BTreeSet::new();
+    for env in [before, after] {
+        for f in closure(env, entry) {
+            if let Some((def, _, _)) = env.function(&f) {
+                lits.visit_body(&def.body);
+            }
+            functions.insert(f);
+        }
+    }
+    let mut dims: Vec<(String, &'static str, Vec<Value>)> = Vec::new();
+    for (name, ty, default) in &params {
+        let Some(mut values) = candidates(ty.as_deref(), &lits, MAX_VALUES_PER_INPUT) else {
+            return Ok(skipped(format!(
+                "parameter '{name}' has type {} outside the simulation subset",
+                ty.as_deref().unwrap_or("?")
+            )));
+        };
+        if let Some(d) = default {
+            values.retain(|v| !v.same(*d));
+            values.insert(0, *d);
+            values.truncate(MAX_VALUES_PER_INPUT);
+        }
+        dims.push((name.clone(), "input", values));
+    }
+    let fns: Vec<String> = functions.into_iter().collect();
+    let mut stubs: BTreeSet<String> = boundaries(before, &fns);
+    stubs.extend(boundaries(after, &fns));
+    for s in stubs {
+        let values = match fixed_stubs.get(&s) {
+            Some(v) => vec![*v],
+            None => {
+                let ret = [after, before]
+                    .iter()
+                    .find_map(|e| e.function(&s))
+                    .map(|(d, _, _)| annotation_name(d.returns.as_deref()));
+                candidates(ret.flatten().as_deref(), &lits, MAX_VALUES_PER_STUB)
+                    .unwrap_or_else(|| vec![Value::Float(0.0), Value::Float(1.0)])
+            }
+        };
+        dims.push((s, "stub", values));
+    }
+    let sizes: Vec<usize> = dims.iter().map(|d| d.2.len()).collect();
+    let total = sizes
+        .iter()
+        .fold(1u64, |acc, &s| acc.saturating_mul(s.max(1) as u64));
+    let mut counts = ExploreCounts::default();
+    let mut cases = Vec::new();
+    for (k, idx) in combinations(&sizes, max_cases.max(1))
+        .into_iter()
+        .enumerate()
+    {
+        let mut inputs = BTreeMap::new();
+        let mut stub_values = BTreeMap::new();
+        let mut spec_inputs = BTreeMap::new();
+        let mut spec_stubs = BTreeMap::new();
+        for ((name, kind, values), &i) in dims.iter().zip(&idx) {
+            let v = values[i];
+            if *kind == "input" {
+                inputs.insert(name.clone(), typed(v));
+                spec_inputs.insert(name.clone(), json(v));
+            } else {
+                stub_values.insert(name.clone(), typed(v));
+                spec_stubs.insert(name.clone(), json(v));
+            }
+        }
+        let spec = ScenarioSpec {
+            scenario_version: SCENARIO_VERSION.into(),
+            id: format!("explore-{k}"),
+            entry: entry.to_owned(),
+            inputs: spec_inputs,
+            inputs_before: BTreeMap::new(),
+            inputs_after: BTreeMap::new(),
+            stubs: spec_stubs,
+            stubs_before: BTreeMap::new(),
+            stubs_after: BTreeMap::new(),
+            limits: ScenarioLimits::default(),
+        };
+        let run = super::run(&spec, before, after)?;
+        let branch_changed = run.comparisons.iter().any(|c| {
+            (c.kind == NodeKind::Condition && c.comparison == Comparison3::Different)
+                || c.status_changed
+        });
+        let output_changed =
+            run.result.comparison == Comparison3::Different || run.result.status_changed;
+        let error_changed = match (run.before.status, run.after.status) {
+            (RunStatus::Error, RunStatus::Error) => run.before.reason != run.after.reason,
+            (RunStatus::Error, _) | (_, RunStatus::Error) => true,
+            _ => false,
+        };
+        let unknown = matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
+            || matches!(run.after.status, RunStatus::Unknown | RunStatus::Absent);
+        counts.output_changed += u32::from(output_changed);
+        counts.branch_changed += u32::from(branch_changed);
+        counts.error_changed += u32::from(error_changed);
+        counts.unknown += u32::from(unknown);
+        counts.same += u32::from(!output_changed && !branch_changed && !error_changed && !unknown);
+        cases.push(ExploreCase {
+            inputs,
+            stubs: stub_values,
+            before: case_result(&run.before),
+            after: case_result(&run.after),
+            output_changed,
+            branch_changed,
+            error_changed,
+            unknown,
+        });
+    }
+    Ok(Exploration {
+        entry: entry.to_owned(),
+        skipped: None,
+        dimensions: dims
+            .into_iter()
+            .map(|(name, kind, values)| ExploreDimension {
+                name,
+                kind,
+                values: values.into_iter().map(typed).collect(),
+            })
+            .collect(),
+        combinations: total,
+        counts,
+        cases,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combinations_are_complete_when_small_and_cover_every_value_when_large() {
+        assert_eq!(combinations(&[2, 3], 10).len(), 6);
+        let c = combinations(&[10, 10, 10], 40);
+        assert_eq!(c.len(), 40);
+        for d in 0..3 {
+            for v in 0..10 {
+                assert!(
+                    c.iter().any(|idx| idx[d] == v),
+                    "value {v} of dimension {d} not covered"
+                );
+            }
+        }
+        assert_eq!(combinations(&[10, 10, 10], 40), c, "deterministic");
+    }
+
+    #[test]
+    fn boundary_literals_produce_neighbors() {
+        let lits = Literals {
+            ints: BTreeSet::from([10]),
+            floats: vec![500.0],
+        };
+        let ints = candidates(Some("int"), &lits, 10).unwrap();
+        for v in [9, 10, 11, 500, 501] {
+            assert!(
+                ints.iter().any(|x| x.same(Value::Int(v))),
+                "{v} missing from {ints:?}"
+            );
+        }
+        assert!(candidates(Some("str"), &lits, 10).is_none());
+    }
+}

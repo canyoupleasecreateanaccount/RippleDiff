@@ -1616,3 +1616,210 @@ fn summary_markdown_strict_and_artifact_url() {
     );
     assert_eq!(complete.status.code(), Some(0));
 }
+
+/// fixtures/pipeline: place_order -> bulk_discount (changed, in the middle) -> cap.
+fn pipeline_repo() -> Repo {
+    let repo = Repo::new();
+    repo.copy_tree(&root().join("fixtures/pipeline/before"));
+    repo.commit("before");
+    repo.clear();
+    repo.copy_tree(&root().join("fixtures/pipeline/after"));
+    repo.commit("after");
+    repo
+}
+
+#[test]
+fn intermediate_change_reaches_callers_and_callees() {
+    let repo = pipeline_repo();
+    let out = tempfile::tempdir().unwrap();
+    let scen: Vec<PathBuf> = ["qty-10", "qty-11"]
+        .iter()
+        .map(|s| root().join(format!("fixtures/pipeline/scenarios/{s}.json")))
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &scen);
+    assert_eq!(
+        changed(&r),
+        vec![(
+            "shop2.discounts.bulk_discount".to_owned(),
+            "MODIFIED".to_owned()
+        )]
+    );
+    // Before it: its callers use the result.
+    assert_eq!(
+        callers(&r, "shop2.discounts.bulk_discount", "DIRECT"),
+        ["shop2.api.place_order", "shop2.reports.preview"]
+    );
+    assert_eq!(
+        value_flow(&r, "shop2.discounts.bulk_discount", "shop2.api.place_order"),
+        "PROVEN"
+    );
+    // After it: the changed value is passed on to cap, into `amount` only.
+    let impact = &r["impacts"][0];
+    assert_eq!(
+        impact["callees"],
+        serde_json::json!([{"symbol": "shop2.limits.cap", "value_flow": "PROVEN"}])
+    );
+    let ids: Vec<String> = value_nodes(&r, "shop2.discounts.bulk_discount", "after")
+        .into_iter()
+        .map(|n| n.2)
+        .collect();
+    for want in [
+        "h:param:shop2.limits.cap@args.amount",
+        "h:cond:shop2.limits.cap@body[0].test",
+        "h:cond:shop2.api.place_order@body[2].test",
+        "h:ret:shop2.reports.preview@body[0]",
+    ] {
+        assert!(ids.iter().any(|i| i == want), "missing {want}: {ids:#?}");
+    }
+    assert!(
+        !ids.iter()
+            .any(|i| i == "h:param:shop2.limits.cap@args.limit"),
+        "the unchanged argument must not be reached"
+    );
+    // The function before it (subtotal) is not affected by the change.
+    assert!(!ids.iter().any(|i| i.contains("shop2.pricing")));
+    // Scenarios match fixtures/pipeline/check_oracle.py.
+    let runs = r["scenario_runs"].as_array().unwrap();
+    let q10 = runs.iter().find(|s| s["scenario_id"] == "qty-10").unwrap();
+    assert_eq!(
+        (
+            q10["before"]["result"]["repr"].as_str(),
+            q10["after"]["result"]["repr"].as_str()
+        ),
+        (Some("205.0"), Some("225.0"))
+    );
+    assert_eq!(
+        cell(
+            q10,
+            "before",
+            "b:cond:shop2.discounts.bulk_discount@body[0].test"
+        ),
+        val("True")
+    );
+    assert_eq!(
+        cell(
+            q10,
+            "after",
+            "h:cond:shop2.discounts.bulk_discount@body[0].test"
+        ),
+        val("False")
+    );
+    let q11 = runs.iter().find(|s| s["scenario_id"] == "qty-11").unwrap();
+    assert_eq!(
+        (
+            q11["before"]["result"]["repr"].as_str(),
+            q11["after"]["result"]["repr"].as_str()
+        ),
+        (Some("520.0"), Some("492.5"))
+    );
+    assert_eq!(
+        cell(q11, "after", "h:cond:shop2.api.place_order@body[2].test"),
+        val("False"),
+        "both totals stay below 500"
+    );
+}
+
+#[test]
+fn explore_generates_cases_for_every_function_in_scope() {
+    let repo = pipeline_repo();
+    let out = tempfile::tempdir().unwrap();
+    let (a, b) = (out.path().join("a"), out.path().join("b"));
+    let flags = [
+        "--base",
+        "HEAD~1",
+        "--comparison",
+        "direct",
+        "--explore",
+        "--no-html",
+    ];
+    let o = analyze(&repo, &a, &flags);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    analyze(&repo, &b, &flags);
+    let ta = std::fs::read(a.join("analysis.json")).unwrap();
+    assert_eq!(
+        ta,
+        std::fs::read(b.join("analysis.json")).unwrap(),
+        "exploration is deterministic"
+    );
+    let r: Value = serde_json::from_slice(&ta).unwrap();
+    let schema: Value = serde_json::from_str(
+        &std::fs::read_to_string(root().join("docs/schema/analysis.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let errors: Vec<String> = validator
+        .iter_errors(&r)
+        .map(|e| format!("{} at {}", e, e.instance_path()))
+        .collect();
+    assert!(errors.is_empty(), "schema errors: {errors:#?}");
+    let ex = r["explorations"].as_array().unwrap();
+    let entries: Vec<&str> = ex.iter().map(|e| e["entry"].as_str().unwrap()).collect();
+    assert_eq!(
+        entries,
+        [
+            "shop2.api.place_order",
+            "shop2.discounts.bulk_discount",
+            "shop2.limits.cap",
+            "shop2.reports.preview"
+        ]
+    );
+    let get = |name: &str| ex.iter().find(|e| e["entry"] == name).unwrap();
+    // The boundary literal 10 and its neighbours are generated for qty.
+    let bulk = get("shop2.discounts.bulk_discount");
+    let qty = bulk["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "qty")
+        .unwrap();
+    let reprs: Vec<&str> = qty["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["repr"].as_str().unwrap())
+        .collect();
+    for want in ["9", "10", "11"] {
+        assert!(reprs.contains(&want), "qty values {reprs:?}");
+    }
+    // qty == 10 takes another branch after the change; 9 does not.
+    let cases = bulk["cases"].as_array().unwrap();
+    let at = |q: &str, amount: &str| {
+        cases
+            .iter()
+            .find(|c| c["inputs"]["qty"]["repr"] == q && c["inputs"]["amount"]["repr"] == amount)
+    };
+    let c10 = at("10", "100.0").expect("case qty=10 amount=100.0");
+    assert_eq!(
+        (
+            c10["branch_changed"].as_bool(),
+            c10["output_changed"].as_bool()
+        ),
+        (Some(true), Some(true))
+    );
+    assert_eq!(
+        (
+            c10["before"]["result"]["repr"].as_str(),
+            c10["after"]["result"]["repr"].as_str()
+        ),
+        (Some("90.0"), Some("100.0"))
+    );
+    let c9 = at("9", "100.0").expect("case qty=9 amount=100.0");
+    assert_eq!(
+        (
+            c9["branch_changed"].as_bool(),
+            c9["output_changed"].as_bool()
+        ),
+        (Some(false), Some(false))
+    );
+    assert!(bulk["counts"]["branch_changed"].as_u64().unwrap() > 0);
+    // The caller sees the change too; the unchanged callee never does.
+    assert!(
+        get("shop2.api.place_order")["counts"]["output_changed"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(get("shop2.limits.cap")["counts"]["output_changed"], 0);
+    let summary = std::fs::read_to_string(a.join("summary.md")).unwrap();
+    assert!(summary.contains("Explored"), "{summary}");
+}

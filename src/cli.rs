@@ -115,7 +115,17 @@ pub struct AnalyzeArgs {
     /// Exit with code 5 when the analysis is partial (after writing the reports).
     #[arg(long)]
     pub strict: bool,
+    /// Generate scenarios automatically for every function in the change sets
+    /// and run them in both versions (values from annotations and code constants).
+    #[arg(long)]
+    pub explore: bool,
+    /// Most generated cases per function with --explore.
+    #[arg(long, default_value_t = simulation::explore::DEFAULT_MAX_CASES)]
+    pub explore_cases: usize,
 }
+
+/// Most functions explored with --explore.
+const MAX_EXPLORED_FUNCTIONS: usize = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum GraphArg {
@@ -352,13 +362,35 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let mut scope_after: BTreeSet<String> = BTreeSet::new();
     let mut flow_truncated = false;
     for (c, impact) in changed.iter().zip(impacts.iter_mut()) {
-        let run = |snap: &python::PythonSnapshot, present: bool| {
+        // Seeds (SDD §7.3 step 1): the returns of the changed function plus every
+        // node of it that changed, so a changed value passed on to a callee is
+        // followed too, not only what the function returns.
+        let aligned = if c.before_id.is_some() && c.after_id.is_some() {
+            diff::align_flow(&c.symbol, &before.flow, &after.flow)
+        } else {
+            Vec::new()
+        };
+        let changed_nodes = |side: Side| -> Vec<String> {
+            aligned
+                .iter()
+                .filter(|m| m.status != ChangeStatus::Unchanged)
+                .filter_map(|m| match side {
+                    Side::Before => m.before_id.clone(),
+                    Side::After => m.after_id.clone(),
+                })
+                .collect()
+        };
+        let run = |snap: &python::PythonSnapshot, present: bool, side: Side| {
             present.then(|| {
-                value::traverse(&snap.flow, &snap.flow.returns_of(&c.symbol), args.max_nodes)
+                let mut seeds = snap.flow.returns_of(&c.symbol);
+                seeds.extend(changed_nodes(side));
+                seeds.sort();
+                seeds.dedup();
+                value::traverse(&snap.flow, &seeds, args.max_nodes)
             })
         };
-        let tb = run(&before, c.before_id.is_some());
-        let ta = run(&after, c.after_id.is_some());
+        let tb = run(&before, c.before_id.is_some(), Side::Before);
+        let ta = run(&after, c.after_id.is_some(), Side::After);
         flow_truncated |=
             tb.as_ref().is_some_and(|t| t.truncated) || ta.as_ref().is_some_and(|t| t.truncated);
         let proven_b = tb
@@ -391,6 +423,50 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             if caller.snapshots.contains(&"after") {
                 scope_after.insert(caller.symbol.clone());
             }
+        }
+        // Callees of the changed function: does the changed value reach them?
+        let (snap, own, proven) = if c.after_id.is_some() {
+            (&after, c.after_id.clone(), &proven_a)
+        } else {
+            (&before, c.before_id.clone(), &proven_b)
+        };
+        if let Some(own) = own {
+            let symbol_of: std::collections::HashMap<&str, (&str, model::NodeKind)> = snap
+                .graph
+                .nodes
+                .iter()
+                .map(|n| (n.id.as_str(), (n.symbol.as_str(), n.kind)))
+                .collect();
+            let mut callees: BTreeSet<String> = BTreeSet::new();
+            for e in snap
+                .graph
+                .edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Calls && e.from == own)
+            {
+                if let Some((s, model::NodeKind::Function)) = symbol_of.get(e.to.as_str()) {
+                    callees.insert((*s).to_owned());
+                }
+            }
+            impact.callees = callees
+                .into_iter()
+                .filter(|s| s != &c.symbol)
+                .map(|s| {
+                    let value_flow = if proven.contains(&s) {
+                        ValueFlow::Proven
+                    } else if !snap.flow.functions.contains(&s)
+                        || snap.flow.incomplete.contains_key(&s)
+                    {
+                        ValueFlow::Unknown
+                    } else {
+                        ValueFlow::None
+                    };
+                    model::Callee {
+                        symbol: s,
+                        value_flow,
+                    }
+                })
+                .collect();
         }
         if c.before_id.is_some() {
             scope_before.insert(c.symbol.clone());
@@ -500,6 +576,53 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     diagnostics.sort();
     diagnostics.dedup();
 
+    let change_sets =
+        analysis::change_sets::group(&changed, &impacts, &value_impacts, &scenario_runs);
+    let mut explorations = Vec::new();
+    if args.explore {
+        // Stub values from saved scenarios are kept fixed.
+        let mut fixed = std::collections::BTreeMap::new();
+        for spec in &specs {
+            for (k, v) in spec.stubs.iter() {
+                if let Ok(val) = simulation::value_of(v) {
+                    fixed.insert(k.clone(), val);
+                }
+            }
+        }
+        let mut entries: BTreeSet<String> = BTreeSet::new();
+        for set in &change_sets {
+            for f in &set.scope_functions {
+                let has_flow =
+                    before.flow.functions.contains(f) || after.flow.functions.contains(f);
+                if has_flow && !before.is_method(f) && !after.is_method(f) {
+                    entries.insert(f.clone());
+                }
+            }
+        }
+        if entries.len() > MAX_EXPLORED_FUNCTIONS {
+            diagnostics.push(Diagnostic {
+                code: "RD501",
+                severity: Severity::Info,
+                message: format!(
+                    "explored the first {MAX_EXPLORED_FUNCTIONS} of {} functions",
+                    entries.len()
+                ),
+                snapshot: None,
+                path: None,
+            });
+        }
+        for entry in entries.into_iter().take(MAX_EXPLORED_FUNCTIONS) {
+            explorations.push(simulation::explore::explore(
+                &before,
+                &after,
+                &entry,
+                &fixed,
+                args.explore_cases,
+            )?);
+        }
+        diagnostics.sort();
+        diagnostics.dedup();
+    }
     let changed_symbols: BTreeSet<String> = changed.iter().map(|c| c.symbol.clone()).collect();
     let keep_before: BTreeSet<String> = scope_before.union(&changed_symbols).cloned().collect();
     let keep_after: BTreeSet<String> = scope_after.union(&changed_symbols).cloned().collect();
@@ -524,8 +647,6 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         prune(&mut before_graph, &keep_before);
         prune(&mut after_graph, &keep_after);
     }
-    let change_sets =
-        analysis::change_sets::group(&changed, &impacts, &value_impacts, &scenario_runs);
     let report = AnalysisReport {
         schema_version: model::SCHEMA_VERSION,
         tool: Tool {
@@ -561,6 +682,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         node_matches,
         call_changes,
         change_sets,
+        explorations,
         scenario_runs,
         completeness: Completeness {
             static_status: if reasons.is_empty() {

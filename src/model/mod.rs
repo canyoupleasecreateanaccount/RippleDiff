@@ -1,13 +1,15 @@
-//! Public report model (`analysis.json`), schema version 0.4.
+//! Public report model (`analysis.json`), schema version 0.5.
 //!
 //! Language-neutral and serialized independently of internal indexes
 //! (SDD §8). All collections are sorted before serialization so identical
 //! inputs give byte-identical output (N01). The JSON Schema lives in
 //! `docs/schema/analysis.schema.json`; it is unstable before 1.0.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: &str = "0.4";
+pub const SCHEMA_VERSION: &str = "0.5";
 
 #[derive(Serialize, Debug)]
 pub struct AnalysisReport {
@@ -25,6 +27,8 @@ pub struct AnalysisReport {
     pub scenario_runs: Vec<ScenarioRun>,
     /// Independent groups of changes (overlapping impact scopes); one page each in report.html.
     pub change_sets: Vec<ChangeSet>,
+    /// Automatic exploration results (`--explore`); empty otherwise.
+    pub explorations: Vec<Exploration>,
     pub diagnostics: Vec<Diagnostic>,
     pub completeness: Completeness,
 }
@@ -286,6 +290,9 @@ pub struct CallChange {
 pub struct Impact {
     pub changed_symbol: String,
     pub callers: Vec<Caller>,
+    /// Functions the changed symbol calls directly, and whether a changed
+    /// value reaches them (through arguments).
+    pub callees: Vec<Callee>,
     /// True when the traversal stopped at `max_nodes`.
     pub truncated: bool,
 }
@@ -483,4 +490,62 @@ pub struct ChangeSet {
     pub conditions: u32,
     /// Scenario runs whose entry is in this set's scope.
     pub scenarios: Vec<String>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct Callee {
+    pub symbol: String,
+    pub value_flow: ValueFlow,
+}
+
+/// One input or stub explored automatically, with the values tried.
+#[derive(Serialize, Debug, Clone)]
+pub struct ExploreDimension {
+    pub name: String,
+    /// `input` (a parameter of the entry) or `stub` (a call that cannot be simulated).
+    pub kind: &'static str,
+    pub values: Vec<TypedValue>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct CaseResult {
+    pub status: RunStatus,
+    pub result: Option<TypedValue>,
+    pub reason: Option<String>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ExploreCase {
+    pub inputs: BTreeMap<String, TypedValue>,
+    pub stubs: BTreeMap<String, TypedValue>,
+    pub before: CaseResult,
+    pub after: CaseResult,
+    pub output_changed: bool,
+    pub branch_changed: bool,
+    /// An exception in only one version, or different exceptions.
+    pub error_changed: bool,
+    /// Either version could not be evaluated (unknown or absent).
+    pub unknown: bool,
+}
+
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct ExploreCounts {
+    pub same: u32,
+    pub output_changed: u32,
+    pub branch_changed: u32,
+    pub error_changed: u32,
+    pub unknown: u32,
+}
+
+/// Automatically generated scenarios for one entry function.
+#[derive(Serialize, Debug, Clone)]
+pub struct Exploration {
+    pub entry: String,
+    /// Why the entry was not explored (for example a parameter of an unsupported type).
+    pub skipped: Option<String>,
+    pub dimensions: Vec<ExploreDimension>,
+    /// Number of value combinations; only `cases.len()` of them were run.
+    pub combinations: u64,
+    pub counts: ExploreCounts,
+    pub cases: Vec<ExploreCase>,
 }

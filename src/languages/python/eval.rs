@@ -119,6 +119,8 @@ struct Frame<'a> {
     root: AnyNodeRef<'a>,
     module: &'a ParsedModule,
     module_name: String,
+    /// Names assigned anywhere in the function (Python makes them local).
+    locals: std::collections::HashSet<String>,
     env: HashMap<String, Val>,
     blocked: Option<String>,
 }
@@ -295,6 +297,7 @@ impl<'s> Interp<'s> {
             root,
             module,
             module_name: self.snap.module_of(symbol).unwrap_or_default().to_owned(),
+            locals: local_names(def),
             env: HashMap::new(),
             blocked: None,
         };
@@ -618,10 +621,22 @@ impl<'s> Interp<'s> {
                     }
                     Ok(v.clone())
                 }
-                None => Ok(self.unknown(format!(
-                    "name '{}' is not a local of {} (globals and imports are not modeled)",
-                    n.id, f.symbol
+                None if f.locals.contains(n.id.as_str()) => Ok(self.unknown(format!(
+                    "local '{}' is read before it is assigned on this path",
+                    n.id
                 ))),
+                None => match self
+                    .snap
+                    .enums()
+                    .resolve(&f.module_name, &[n.id.as_str()])
+                    .and_then(|full| self.snap.enums().constant(&full))
+                {
+                    Some(v) => Ok(Some(v)),
+                    None => Ok(self.unknown(format!(
+                        "name '{}' is not a local of {} or a module constant",
+                        n.id, f.symbol
+                    ))),
+                },
             },
             Expr::BinOp(b) => {
                 let l = self.eval(f, &b.left, depth)?;
@@ -748,9 +763,13 @@ impl<'s> Interp<'s> {
             Expr::Attribute(a) => {
                 if let Some(parts) = dotted(expr)
                     && !f.env.contains_key(parts[0])
+                    && !f.locals.contains(parts[0])
                     && let Some(full) = self.snap.enums().resolve(&f.module_name, &parts)
                 {
                     if let Some(v) = self.snap.enums().member_by_symbol(&full) {
+                        return Ok(Some(v));
+                    }
+                    if let Some(v) = self.snap.enums().constant(&full) {
                         return Ok(Some(v));
                     }
                     if let Some((class, name)) = full.rsplit_once('.')
@@ -836,7 +855,7 @@ impl<'s> Interp<'s> {
         // Python evaluates the callee expression, then arguments left to right.
         // `Color(value)`: look up an Enum member by value.
         let enum_class = dotted(&call.func)
-            .filter(|p| !f.env.contains_key(p[0]))
+            .filter(|p| !f.env.contains_key(p[0]) && !f.locals.contains(p[0]))
             .and_then(|p| self.snap.enums().resolve(&f.module_name, &p))
             .filter(|full| self.snap.enums().classes.contains_key(full));
         let mut receiver = None;
@@ -973,4 +992,64 @@ fn member_of(x: &Value, items: &[Val]) -> Flow {
         }
     }
     Flow::Value(Value::Bool(false))
+}
+
+/// Parameters and names stored anywhere in a function body (not in nested
+/// functions or classes).
+fn local_names(def: &ast::StmtFunctionDef) -> std::collections::HashSet<String> {
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    struct V(std::collections::HashSet<String>);
+    impl<'a> Visitor<'a> for V {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::FunctionDef(f) => {
+                    self.0.insert(f.name.id.to_string());
+                }
+                Stmt::ClassDef(c) => {
+                    self.0.insert(c.name.id.to_string());
+                }
+                Stmt::Import(i) => {
+                    for a in &i.names {
+                        let local = a.asname.as_ref().map_or_else(
+                            || a.name.id.split('.').next().unwrap_or("").to_owned(),
+                            |n| n.id.to_string(),
+                        );
+                        self.0.insert(local);
+                    }
+                }
+                Stmt::ImportFrom(f) => {
+                    for a in &f.names {
+                        self.0
+                            .insert(a.asname.as_ref().unwrap_or(&a.name).id.to_string());
+                    }
+                }
+                Stmt::Global(g) => {
+                    // Declared global: reads go to the module, which may change it.
+                    self.0.extend(g.names.iter().map(|n| n.id.to_string()));
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Name(n) if n.ctx == ast::ExprContext::Store => {
+                    self.0.insert(n.id.to_string());
+                }
+                Expr::Lambda(_) => {}
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    let mut v = V(std::collections::HashSet::new());
+    let p = &def.parameters;
+    for pd in p
+        .posonlyargs
+        .iter()
+        .chain(p.args.iter())
+        .chain(p.kwonlyargs.iter())
+    {
+        v.0.insert(pd.parameter.name.id.to_string());
+    }
+    v.visit_body(&def.body);
+    v.0
 }

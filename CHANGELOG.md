@@ -4,6 +4,7 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ## Unreleased (0.5.0-dev)
 
+- Module constants: top-level names assigned once to constant expressions are known values in simulation (also through imports) and boundaries in exploration; reassigned, `global` or deleted names stay unknown, as do locals read before assignment.
 - `str` values and Enum members in the evaluator, scenarios, exploration and the report editor: comparisons, `is`, `in`, `len`, `str`, ASCII str methods; Enum classes, members (`auto()`, aliases), `.name`, `.value` and `Class(value)` resolved through imports without running code. Checked against CPython (31 cases). Typed values gain `text` (str) and `symbol` (Enum member). New fixture `fixtures/orders/` (an Enum condition widened in a helper).
 - Input exploration: `analyze --explore` (and the report button "Explore all functions") generates values for every function of a change set (boundary numbers from the code and their neighbours, defaults, stub values), runs each case on both versions and lists the cases where the output, a branch or an exception differs, with the input values that trigger them. Schema 0.5 adds `explorations`; `--explore-cases <n>` caps cases per function (default 64).
 - Callees in `impacts`: functions after the changed one that receive the changed value; value flow now starts from every changed node, not only returns.

@@ -101,6 +101,45 @@ impl Visitor<'_> for Literals {
     }
 }
 
+/// Name and attribute chains read in a function body.
+struct Names(Vec<Vec<String>>);
+
+impl Visitor<'_> for Names {
+    fn visit_expr(&mut self, expr: &Expr) {
+        if matches!(expr, Expr::Name(_) | Expr::Attribute(_))
+            && let Some(parts) = dotted(expr)
+        {
+            let parts: Vec<String> = parts.into_iter().map(str::to_owned).collect();
+            if !self.0.contains(&parts) {
+                self.0.push(parts);
+            }
+            return;
+        }
+        walk_expr(self, expr);
+    }
+}
+
+impl Literals {
+    fn add(&mut self, v: &Value) {
+        match v {
+            Value::Int(i) => {
+                self.ints.insert(*i);
+            }
+            Value::Float(f)
+                if f.is_finite() && !self.floats.iter().any(|x| x.to_bits() == f.to_bits()) =>
+            {
+                self.floats.push(*f);
+            }
+            Value::Str(s) if !self.strs.iter().any(|x| **x == **s) => {
+                // Constants are usually compared against: put them first.
+                self.strs.insert(self.compared, s.to_string());
+                self.compared += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Functions reachable from `entry` through resolved calls, in both snapshots.
 fn closure(env: &dyn SimEnv, entry: &str) -> Vec<String> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -446,6 +485,20 @@ pub fn explore(
         for f in closure(env, entry) {
             if let Some((def, _, _)) = env.function(&f) {
                 lits.visit_body(&def.body);
+                // Module constants the function reads are boundaries too.
+                let module = env.module_of(&f).unwrap_or_default();
+                let mut names = Names(Vec::new());
+                names.visit_body(&def.body);
+                for parts in names.0 {
+                    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+                    if let Some(v) = env
+                        .enums()
+                        .resolve(module, &parts)
+                        .and_then(|full| env.enums().constant(&full))
+                    {
+                        lits.add(&v);
+                    }
+                }
             }
             functions.insert(f);
         }

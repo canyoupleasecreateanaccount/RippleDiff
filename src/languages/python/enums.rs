@@ -1,4 +1,9 @@
-//! Enum classes of a snapshot and the names that refer to them.
+//! Names a function can read without running module code: Enum classes
+//! and module constants of a snapshot, and the imports that refer to them.
+//!
+//! A module constant is a top-level name assigned exactly once, directly in
+//! the module body, to a literal or an expression of literals and earlier
+//! constants, and never declared `global` or deleted anywhere in the module.
 //!
 //! An Enum class is a module-level class whose bases resolve to
 //! `enum.Enum`, `enum.IntEnum` or `enum.StrEnum` (optionally with an `int`
@@ -62,8 +67,160 @@ pub struct EnumDef {
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
 pub struct EnumIndex {
     pub classes: BTreeMap<String, EnumDef>,
+    /// Module constants by full symbol (`pkg.config.MAX_TOTAL`).
+    #[serde(default)]
+    pub constants: BTreeMap<String, Lit>,
     #[serde(default)]
     aliases: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// Names stored at module scope (not inside defs or classes) with their
+/// store count, and names declared `global` or deleted anywhere.
+#[derive(Default)]
+struct Stores {
+    counts: BTreeMap<String, u32>,
+    unsafe_names: std::collections::BTreeSet<String>,
+    depth: u32,
+}
+
+impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::Global(g) => {
+                self.unsafe_names
+                    .extend(g.names.iter().map(|n| n.id.to_string()));
+            }
+            Stmt::Delete(d) => {
+                for t in &d.targets {
+                    if let Expr::Name(n) = t {
+                        self.unsafe_names.insert(n.id.to_string());
+                    }
+                }
+            }
+            Stmt::Import(i) if self.depth == 0 => {
+                for a in &i.names {
+                    let local = a.asname.as_ref().map_or_else(
+                        || a.name.id.split('.').next().unwrap_or("").to_owned(),
+                        |n| n.id.to_string(),
+                    );
+                    *self.counts.entry(local).or_default() += 1;
+                }
+            }
+            Stmt::ImportFrom(f) if self.depth == 0 => {
+                for a in &f.names {
+                    let local = a.asname.as_ref().unwrap_or(&a.name).id.to_string();
+                    *self.counts.entry(local).or_default() += 1;
+                }
+            }
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {
+                if self.depth == 0 {
+                    let name = match stmt {
+                        Stmt::FunctionDef(f) => f.name.id.to_string(),
+                        Stmt::ClassDef(c) => c.name.id.to_string(),
+                        _ => unreachable!(),
+                    };
+                    *self.counts.entry(name).or_default() += 1;
+                }
+                self.depth += 1;
+                ruff_python_ast::visitor::walk_stmt(self, stmt);
+                self.depth -= 1;
+                return;
+            }
+            _ => {}
+        }
+        ruff_python_ast::visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.depth == 0
+            && let Expr::Name(n) = expr
+            && n.ctx == ast::ExprContext::Store
+        {
+            *self.counts.entry(n.id.to_string()).or_default() += 1;
+        }
+        ruff_python_ast::visitor::walk_expr(self, expr);
+    }
+}
+
+/// Value of a constant expression: literals, unary and binary operators,
+/// and earlier constants of the same module.
+fn const_eval(expr: &Expr, known: &BTreeMap<String, Lit>) -> Option<Value> {
+    use super::value::{BinOp, Flow, binop, negate};
+    if let Some(l) = literal(expr) {
+        return Some(l.value());
+    }
+    let flow = match expr {
+        Expr::Name(n) => return known.get(n.id.as_str()).map(Lit::value),
+        Expr::UnaryOp(u) => {
+            let v = const_eval(&u.operand, known)?;
+            match u.op {
+                UnaryOp::USub => negate(&v),
+                UnaryOp::Not => Flow::Value(Value::Bool(!v.truthy())),
+                _ => return None,
+            }
+        }
+        Expr::BinOp(b) => {
+            let op = match b.op {
+                ast::Operator::Add => BinOp::Add,
+                ast::Operator::Sub => BinOp::Sub,
+                ast::Operator::Mult => BinOp::Mul,
+                ast::Operator::Div => BinOp::Div,
+                ast::Operator::FloorDiv => BinOp::FloorDiv,
+                ast::Operator::Mod => BinOp::Mod,
+                _ => return None,
+            };
+            binop(
+                op,
+                &const_eval(&b.left, known)?,
+                &const_eval(&b.right, known)?,
+            )
+        }
+        _ => return None,
+    };
+    match flow {
+        Flow::Value(v) => Some(v),
+        _ => None,
+    }
+}
+
+impl Lit {
+    pub fn from_value(v: &Value) -> Option<Lit> {
+        Some(match v {
+            Value::None => Lit::None,
+            Value::Bool(b) => Lit::Bool(*b),
+            Value::Int(i) => Lit::Int(*i),
+            Value::Float(f) => Lit::Float(*f),
+            Value::Str(s) => Lit::Str(s.to_string()),
+            Value::Enum(_) => return None,
+        })
+    }
+}
+
+fn module_constants(m: &ParsedModule) -> BTreeMap<String, Lit> {
+    use ruff_python_ast::visitor::Visitor;
+    let mut stores = Stores::default();
+    stores.visit_body(&m.ast.body);
+    let mut out = BTreeMap::new();
+    for stmt in &m.ast.body {
+        let (name, value) = match stmt {
+            Stmt::Assign(a) => match a.targets.as_slice() {
+                [Expr::Name(n)] => (n.id.as_str(), a.value.as_ref()),
+                _ => continue,
+            },
+            Stmt::AnnAssign(a) => match (a.target.as_ref(), &a.value) {
+                (Expr::Name(n), Some(v)) => (n.id.as_str(), v.as_ref()),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if stores.counts.get(name) != Some(&1) || stores.unsafe_names.contains(name) {
+            continue;
+        }
+        if let Some(lit) = const_eval(value, &out).as_ref().and_then(Lit::from_value) {
+            out.insert(name.to_owned(), lit);
+        }
+    }
+    out
 }
 
 fn is_package(m: &ParsedModule) -> bool {
@@ -125,6 +282,16 @@ fn module_aliases(name: &str, m: &ParsedModule) -> BTreeMap<String, String> {
             Stmt::ClassDef(c) => {
                 out.insert(c.name.id.to_string(), format!("{name}.{}", c.name.id));
             }
+            Stmt::Assign(a) => {
+                if let [Expr::Name(n)] = a.targets.as_slice() {
+                    out.insert(n.id.to_string(), format!("{name}.{}", n.id));
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                if let Expr::Name(n) = a.target.as_ref() {
+                    out.insert(n.id.to_string(), format!("{name}.{}", n.id));
+                }
+            }
             _ => {}
         }
     }
@@ -178,6 +345,9 @@ impl EnumIndex {
         let mut index = EnumIndex::default();
         for (name, m) in modules {
             index.aliases.insert(name.clone(), module_aliases(name, m));
+            for (k, v) in module_constants(m) {
+                index.constants.insert(format!("{name}.{k}"), v);
+            }
         }
         // Classes whose bases include an Enum class found so far; repeat so
         // that a subclass of an Enum defined later is found too.
@@ -204,18 +374,25 @@ impl EnumIndex {
         index
     }
 
-    /// The part a slice bundle needs: all classes, the names of `modules`,
-    /// and the names of modules that re-export an Enum class.
+    /// The part a slice bundle needs: all classes and constants, the names
+    /// of `modules`, and the names of modules that re-export one of them.
     pub fn slice(&self, modules: &std::collections::BTreeSet<&str>) -> EnumIndex {
-        if self.classes.is_empty() {
+        if self.classes.is_empty() && self.constants.is_empty() {
             return EnumIndex::default();
         }
+        let targets: std::collections::BTreeSet<&str> = self
+            .classes
+            .keys()
+            .chain(self.constants.keys())
+            .map(String::as_str)
+            .collect();
+        let owners: std::collections::BTreeSet<&str> = targets
+            .iter()
+            .filter_map(|t| t.rsplit_once('.').map(|x| x.0))
+            .collect();
         let reexports = |a: &BTreeMap<String, String>| {
-            a.values().any(|target| {
-                self.classes
-                    .keys()
-                    .any(|c| c == target || c.starts_with(&format!("{target}.")))
-            })
+            a.values()
+                .any(|t| targets.contains(t.as_str()) || owners.contains(t.as_str()))
         };
         let aliases = self
             .aliases
@@ -225,8 +402,14 @@ impl EnumIndex {
             .collect();
         EnumIndex {
             classes: self.classes.clone(),
+            constants: self.constants.clone(),
             aliases,
         }
+    }
+
+    /// The value of a module constant by full symbol.
+    pub fn constant(&self, symbol: &str) -> Option<Value> {
+        self.constants.get(symbol).map(Lit::value)
     }
 
     fn enum_kind(&self, module: &str, c: &ast::StmtClassDef) -> Option<(EnumKind, bool)> {
@@ -268,7 +451,10 @@ impl EnumIndex {
             .join(".");
         // `pkg.Color` where pkg/__init__.py imports Color from a submodule.
         for _ in 0..8 {
-            if self.classes.contains_key(&full) || self.split_member(&full).is_some() {
+            if self.classes.contains_key(&full)
+                || self.constants.contains_key(&full)
+                || self.split_member(&full).is_some()
+            {
                 return Some(full);
             }
             let segs: Vec<&str> = full.split('.').collect();

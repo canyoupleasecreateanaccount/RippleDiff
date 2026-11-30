@@ -1671,6 +1671,83 @@ def pick(c):
     differential(module, &cases, &params);
 }
 
+/// Module constants against CPython, and names that are not constants.
+#[test]
+fn module_constants_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"LIMIT = 10
+RATE: float = 0.1 * 2
+NAME = "gold"
+NEG = -LIMIT + 3
+COUNTER = 0
+TWICE = 1
+TWICE = 2
+
+
+def over(x):
+    return x >= LIMIT
+
+
+def fee(x):
+    return x * RATE + NEG
+
+
+def tier(name):
+    if name == NAME:
+        return LIMIT * 2
+    return LIMIT
+
+
+def bump():
+    global COUNTER
+    COUNTER += 1
+
+
+def counter():
+    return COUNTER
+
+
+def twice():
+    return TWICE
+
+
+def shadow(x):
+    if x:
+        LIMIT = 5
+    return LIMIT
+"#;
+    let cases: Vec<(&str, Value)> = vec![
+        ("over", serde_json::json!([10])),
+        ("over", serde_json::json!([9])),
+        ("fee", serde_json::json!([3])),
+        ("tier", serde_json::json!(["gold"])),
+        ("tier", serde_json::json!(["silver"])),
+        ("shadow", serde_json::json!([1])),
+    ];
+    let params = |entry: &str| -> Vec<&'static str> {
+        match entry {
+            "tier" => vec!["name"],
+            _ => vec!["x"],
+        }
+    };
+    differential(module, &cases, &params);
+    // Reassigned or `global` names are not constants; a local assigned later
+    // in the function is not the module constant.
+    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
+    let out = tempfile::tempdir().unwrap();
+    let files: Vec<PathBuf> = [("counter", serde_json::json!({})), ("twice", serde_json::json!({})), ("shadow", serde_json::json!({"x": 0}))]
+        .iter()
+        .map(|(e, inputs)| write_scenario(out.path(), &format!("{e}.json"), &serde_json::json!({"scenario_version": "0.1", "id": e, "entry": format!("m.{e}"), "inputs": inputs})))
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    for run in r["scenario_runs"].as_array().unwrap() {
+        assert_eq!(run["after"]["status"], "UNKNOWN", "{}", run["scenario_id"]);
+    }
+}
+
 #[test]
 fn independent_changes_become_separate_change_sets() {
     let before = "def price(x):\n    return x + 1\n\n\ndef order(x):\n    p = price(x)\n    return p\n\n\ndef tax(x):\n    return x * 2\n\n\ndef invoice(x):\n    t = tax(x)\n    return t\n\n\ndef label(x):\n    return x\n\n\ndef page(x):\n    return price(x) + label(x)\n";
@@ -2106,4 +2183,44 @@ fn enum_members_and_strings_flow_through_scenarios_and_exploration() {
             assert_eq!(changed, shipped && !partner, "{entry}: {c}");
         }
     }
+}
+
+#[test]
+fn exploration_uses_module_constants_as_boundaries() {
+    let before = "LIMIT = 10\n\n\ndef bulk(qty: int) -> bool:\n    return qty >= LIMIT\n";
+    let after = "LIMIT = 10\n\n\ndef bulk(qty: int) -> bool:\n    return qty > LIMIT\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = &r["explorations"][0];
+    let qty: Vec<&str> = ex["dimensions"][0]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["repr"].as_str().unwrap())
+        .collect();
+    assert_eq!(&qty[..3], ["10", "9", "11"], "{qty:?}");
+    let changed: Vec<&str> = ex["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["output_changed"] == true)
+        .map(|c| c["inputs"]["qty"]["repr"].as_str().unwrap())
+        .collect();
+    assert_eq!(changed, ["10"]);
 }

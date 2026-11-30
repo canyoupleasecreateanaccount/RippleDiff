@@ -61,7 +61,16 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
   const functions = useMemo(() => {
     const known = new Set(simulatableFunctions(data));
     const scope = set ? set.scope_functions : [...known];
-    return scope.filter((f) => known.has(f)).sort();
+    // The changed functions, their callers and the callees that receive a
+    // changed value (the same choice as `ripplediff analyze --explore`).
+    const changed = new Set(set ? set.changed_symbols : data.report.changed_symbols.map((c) => c.symbol));
+    const relevant = new Set(changed);
+    for (const i of data.report.impacts) {
+      if (!changed.has(i.changed_symbol)) continue;
+      for (const c of i.callers) relevant.add(c.symbol);
+      for (const c of i.callees || []) relevant.add(c.symbol);
+    }
+    return scope.filter((f) => known.has(f) && relevant.has(f)).sort();
   }, [data, set]);
   const embedded = useMemo(() => {
     const m = new Map();
@@ -124,7 +133,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
       <p className="rd-muted">
         Generates values for every function on this page (boundary numbers found in the code and their neighbours,
         defaults, values for calls that cannot be simulated), runs each case on both versions and keeps the cases that
-        differ. Stub values filled in the scenario editor stay fixed. Values are generated for int, float, bool, str, Enum and Optional parameters.
+        differ. Stub values filled in the scenario editor stay fixed. Values are generated from parameter annotations (numbers, str, Enum, Decimal, dates, containers, dataclasses, unions).
       </p>
       {busy && <p className="rd-muted" role="status">Exploring {shortSymbol(busy.entry)}…</p>}
       {rows.length > 0 && (

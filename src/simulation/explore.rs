@@ -18,7 +18,7 @@ use ruff_python_ast::{Expr, Number, Operator, Stmt, StmtFunctionDef};
 
 use crate::languages::python::dates::{Date, DateTime, TimeDelta};
 use crate::languages::python::decimal::Dec;
-use crate::languages::python::enums::{FieldDefault, RecordDef, RecordKind, dotted};
+use crate::languages::python::enums::{FieldDefault, Lit, RecordDef, RecordKind, dotted};
 use crate::languages::python::eval::{
     CLOCK_CALLS, SIMULATED_CALLS, STDLIB_CALLS, STDLIB_METHODS, SimEnv, literal_default,
     stdlib_construct,
@@ -202,8 +202,10 @@ fn boundaries(env: &dyn SimEnv, functions: &[String]) -> BTreeSet<String> {
             continue;
         }
         for t in env.call_targets(id).into_iter().flatten() {
-            let supported = SIMULATED_CALLS.contains(&t.as_str())
+            let supported = crate::languages::python::eval::is_gettext(t)
+                || SIMULATED_CALLS.contains(&t.as_str())
                 || STDLIB_CALLS.contains(&t.as_str())
+                || crate::languages::python::eval::MATH_CALLS.contains(&t.as_str())
                 || STDLIB_METHODS.contains(&t.as_str());
             let exception = t.strip_prefix("<builtin>.").is_some_and(|n| {
                 n.ends_with("Error") || n.ends_with("Exception") || n.ends_with("Warning")
@@ -252,6 +254,22 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
     let named = |parts: Vec<&str>| -> String {
         match env.enums().resolve(module, &parts) {
             Some(full) if env.enums().classes.contains_key(&full) => format!("enum:{full}"),
+            // `NumberOrString: TypeAlias = "float | str"`: the alias text.
+            Some(full)
+                if matches!(env.enums().constants.get(&full), Some(Lit::Str(_)))
+                    && ALIAS_DEPTH.with(|d| d.get()) < 4 =>
+            {
+                let Some(Lit::Str(text)) = env.enums().constants.get(&full) else {
+                    unreachable!()
+                };
+                let alias_module = full.rsplit_once('.').map_or(module, |x| x.0).to_owned();
+                ALIAS_DEPTH.with(|d| d.set(d.get() + 1));
+                let tag = ruff_python_parser::parse_expression(text)
+                    .ok()
+                    .and_then(|parsed| annotation_type(env, &alias_module, Some(parsed.expr())));
+                ALIAS_DEPTH.with(|d| d.set(d.get() - 1));
+                tag.unwrap_or_else(|| "?".into())
+            }
             Some(full)
                 if env
                     .enums()
@@ -268,7 +286,13 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
             Some(parts) => named(parts),
             None => "?".into(),
         },
-        Expr::StringLiteral(s) => named(s.value.to_str().split('.').collect()),
+        // A string annotation (`"float | str"`, `"Order"`) is parsed.
+        Expr::StringLiteral(s) => match ruff_python_parser::parse_expression(s.value.to_str()) {
+            Ok(parsed) if !matches!(parsed.expr(), Expr::StringLiteral(_)) => {
+                annotation_type(env, module, Some(parsed.expr()))?
+            }
+            _ => "?".into(),
+        },
         Expr::NoneLiteral(_) => "None".into(),
         Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Literal")) => {
             // `Literal["a", "b"]`: exactly these values (as scenario JSON).
@@ -337,8 +361,35 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
             (Expr::NoneLiteral(_), other) | (other, Expr::NoneLiteral(_)) => {
                 format!("optional:{}", annotation_type(env, module, Some(other))?)
             }
-            _ => "?".into(),
+            (l, r) => {
+                let tags = [
+                    annotation_type(env, module, Some(l))?,
+                    annotation_type(env, module, Some(r))?,
+                ];
+                format!("union:{}", serde_json::json!(tags))
+            }
         },
+        Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Union")) => {
+            let items: Vec<&Expr> = match s.slice.as_ref() {
+                Expr::Tuple(t) => t.elts.iter().collect(),
+                other => vec![other],
+            };
+            let none = items.iter().any(|e| matches!(e, Expr::NoneLiteral(_)));
+            let tags: Option<Vec<String>> = items
+                .iter()
+                .filter(|e| !matches!(e, Expr::NoneLiteral(_)))
+                .map(|e| annotation_type(env, module, Some(e)))
+                .collect();
+            let inner = match tags?.as_slice() {
+                [one] => one.clone(),
+                many => format!("union:{}", serde_json::json!(many)),
+            };
+            if none {
+                format!("optional:{inner}")
+            } else {
+                inner
+            }
+        }
         _ => "?".into(),
     })
 }
@@ -433,6 +484,26 @@ fn candidates(
                 (ks[0].clone(), vs[1].clone()),
                 (ks[1].clone(), vs[0].clone()),
             ]));
+        }
+        out.truncate(cap);
+        return Some(out);
+    }
+    if let Some(json) = ty.and_then(|t| t.strip_prefix("union:")) {
+        // Members interleaved, so every type is tried early.
+        let tags: Vec<String> = serde_json::from_str(json).ok()?;
+        let parts: Vec<Vec<Value>> = tags
+            .iter()
+            .filter_map(|t| candidates(Some(t), lits, cap, envs))
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        for k in 0..cap {
+            for p in &parts {
+                if let Some(v) = p.get(k) {
+                    push(&mut out, v.clone());
+                }
+            }
         }
         out.truncate(cap);
         return Some(out);
@@ -638,7 +709,16 @@ fn candidates(
                     }
                 }
             }
-            for n in [0, 1, -1, 30] {
+            // Zero, a second, an hour and a day either way: negative
+            // intervals shorter than a day normalize to days=-1 plus seconds,
+            // a classic source of bugs.
+            let second = 1_000_000i128;
+            for us in [0, second, -second, 3600 * second, -3600 * second] {
+                if let Some(td) = TimeDelta::from_us(us) {
+                    push(&mut out, Value::TimeDelta(td));
+                }
+            }
+            for n in [1, -1, 30] {
                 if let Some(td) = day(n) {
                     push(&mut out, Value::TimeDelta(td));
                 }
@@ -682,6 +762,8 @@ fn json(v: &Value) -> serde_json::Value {
 }
 
 thread_local! {
+    /// Nesting of type alias expansion.
+    static ALIAS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Nesting of record candidates (a record field of a record type...).
     static RECORD_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

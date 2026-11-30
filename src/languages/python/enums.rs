@@ -104,6 +104,12 @@ pub struct EnumDef {
     #[serde(default)]
     pub mixin: bool,
     pub members: Vec<MemberDef>,
+    /// Functions defined in the class body (`__lt__`, ...).
+    #[serde(default)]
+    pub methods: Vec<String>,
+    /// Decorated with `functools.total_ordering`.
+    #[serde(default)]
+    pub total_ordering: bool,
 }
 
 /// Enum classes (by canonical symbol) and, per module, what its top-level
@@ -403,7 +409,11 @@ impl Lit {
                 d.micro as i64,
             ]),
             Value::TimeDelta(d) => Lit::TimeDelta([d.days, d.seconds, d.micro]),
-            Value::Enum(_) | Value::Range(..) | Value::View(..) | Value::Object(_) => return None,
+            Value::Enum(_)
+            | Value::Range(..)
+            | Value::View(..)
+            | Value::Object(_)
+            | Value::Class(_) => return None,
         })
     }
 }
@@ -579,6 +589,20 @@ impl EnumIndex {
                         {
                             let mut def = members(kind, c);
                             def.mixin = mixin;
+                            def.methods = c
+                                .body
+                                .iter()
+                                .filter_map(|s| match s {
+                                    Stmt::FunctionDef(f) => Some(f.name.id.to_string()),
+                                    _ => None,
+                                })
+                                .collect();
+                            def.total_ordering = c.decorator_list.iter().any(|d| {
+                                dotted(&d.expression)
+                                    .and_then(|p| index.resolve(name, &p))
+                                    .as_deref()
+                                    == Some("functools.total_ordering")
+                            });
                             index.classes.insert(symbol, def);
                         }
                     }
@@ -893,10 +917,16 @@ impl EnumIndex {
     pub fn resolve(&self, module: &str, parts: &[&str]) -> Option<String> {
         let (first, rest) = parts.split_first()?;
         let base = self.aliases.get(module)?.get(*first)?;
-        let mut full = std::iter::once(base.as_str())
+        let full = std::iter::once(base.as_str())
             .chain(rest.iter().copied())
             .collect::<Vec<_>>()
             .join(".");
+        Some(self.resolve_dotted(full))
+    }
+
+    /// Follow re-exports of a full dotted name (`pkg.Color` imported in
+    /// `pkg/__init__.py` from `pkg.models`).
+    pub fn resolve_dotted(&self, mut full: String) -> String {
         // `pkg.Color` where pkg/__init__.py imports Color from a submodule.
         for _ in 0..8 {
             if self.classes.contains_key(&full)
@@ -904,7 +934,7 @@ impl EnumIndex {
                 || self.records.contains_key(&full)
                 || self.split_member(&full).is_some()
             {
-                return Some(full);
+                return full;
             }
             let segs: Vec<&str> = full.split('.').collect();
             let mut next = None;
@@ -926,7 +956,7 @@ impl EnumIndex {
                 _ => break,
             }
         }
-        Some(full)
+        full
     }
 
     fn split_member<'a>(&self, full: &'a str) -> Option<(&'a str, &'a str)> {
@@ -1061,6 +1091,8 @@ fn members(kind: EnumKind, c: &ast::StmtClassDef) -> EnumDef {
         kind,
         mixin: false,
         members: out,
+        methods: Vec::new(),
+        total_ordering: false,
     }
 }
 
@@ -1193,4 +1225,41 @@ pub fn timedelta_us(v: &[i64; 7]) -> i128 {
     ((weeks * 7 + days) * 86_400 + hours * 3600 + minutes * 60 + seconds) * 1_000_000
         + milli * 1000
         + micro
+}
+
+/// Names an `import` or `from ... import` statement binds (local name ->
+/// absolute dotted target), for imports inside function bodies.
+pub fn import_aliases(module: &str, package: bool, stmt: &Stmt) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    match stmt {
+        Stmt::Import(i) => {
+            for a in &i.names {
+                let full = a.name.id.to_string();
+                match &a.asname {
+                    Some(as_) => out.push((as_.id.to_string(), full)),
+                    None => {
+                        let first = full.split('.').next().unwrap_or(&full).to_owned();
+                        out.push((first.clone(), first));
+                    }
+                }
+            }
+        }
+        Stmt::ImportFrom(f) => {
+            if let Some(base) = absolute(
+                module,
+                package,
+                f.level,
+                f.module.as_ref().map(|x| x.id.as_str()),
+            ) {
+                for a in &f.names {
+                    if a.name.id.as_str() != "*" {
+                        let local = a.asname.as_ref().unwrap_or(&a.name).id.to_string();
+                        out.push((local, format!("{base}.{}", a.name.id)));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }

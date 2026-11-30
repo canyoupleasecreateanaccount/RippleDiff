@@ -2382,6 +2382,162 @@ def month_end(d):
     differential(module, &cases, &params);
 }
 
+/// Constructs found missing on a real project, against CPython.
+#[test]
+fn real_world_constructs_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"import gettext
+from enum import Enum
+from functools import total_ordering
+
+
+@total_ordering
+class Unit(Enum):
+    SECONDS = 2
+    MINUTES = 3
+    HOURS = 4
+
+    def __lt__(self, other):
+        if self.__class__ is other.__class__:
+            return self.value < other.value
+        return NotImplemented
+
+
+def unit_of(name):
+    u = Unit[name.upper()]
+    return u, u > Unit.SECONDS, u <= Unit.MINUTES, u >= Unit.HOURS, u < Unit.HOURS
+
+
+def local_import(n):
+    import datetime as dt
+    from decimal import Decimal
+
+    return dt.timedelta(seconds=n), Decimal(n) / 4, isinstance(n, int)
+
+
+def parse(value):
+    try:
+        x = int(value)
+    except (ValueError, TypeError):
+        return "bad"
+    else:
+        x = x * 2
+    finally:
+        pass
+    return x
+
+
+def nested(a, b):
+    try:
+        try:
+            return a / b
+        except ZeroDivisionError:
+            raise
+    except ArithmeticError:
+        return "arith"
+
+
+def lookup(d, k):
+    try:
+        return d[k]
+    except LookupError:
+        return None
+
+
+def not_caught(a):
+    try:
+        return int(a)
+    except KeyError:
+        return "never"
+
+
+def finally_wins(a):
+    try:
+        return a
+    finally:
+        return "finally"
+
+
+def fdiv(a, b):
+    return a // b, a % b
+
+
+def months(days):
+    return int(days // 30.5)
+
+
+def fmt(n, x, s):
+    return "%d item(s), %.2f, %s, %r, %5d|%-5s|%05.1f, 100%%" % (n, x, s, s, n, s, x)
+
+
+def fmt_one(n):
+    return "%d seconds" % n
+
+
+def fmt_bad(n):
+    return "%d %d" % (n,)
+
+
+def fmt_extra(n):
+    return "%d" % (n, n)
+
+
+def tr(n):
+    t = gettext.NullTranslations()
+    return t.ngettext("%d hour", "%d hours", n) % n, t.gettext("a moment")
+"#;
+    let cases: Vec<(&str, Value)> = vec![
+        ("unit_of", serde_json::json!(["minutes"])),
+        ("unit_of", serde_json::json!(["seconds"])),
+        ("unit_of", serde_json::json!(["days"])),
+        ("local_import", serde_json::json!([90])),
+        ("parse", serde_json::json!(["21"])),
+        ("parse", serde_json::json!(["x"])),
+        ("nested", serde_json::json!([1, 0])),
+        ("nested", serde_json::json!([1.0, 4])),
+        ("lookup", serde_json::json!([{"a": 1}, "b"])),
+        ("lookup", serde_json::json!([[1, 2], 5])),
+        ("not_caught", serde_json::json!(["x"])),
+        ("finally_wins", serde_json::json!([1])),
+        ("fdiv", serde_json::json!([-7.5, 2])),
+        ("fdiv", serde_json::json!([7.5, -2.0])),
+        ("fdiv", serde_json::json!([1.0, 0.1])),
+        ("fdiv", serde_json::json!([-0.0, 3.0])),
+        ("fdiv", serde_json::json!([1.0, 0.0])),
+        ("months", serde_json::json!([200])),
+        ("fmt", serde_json::json!([3, 2.675, "it's"])),
+        ("fmt", serde_json::json!([-42, -0.05, "x"])),
+        ("fmt_one", serde_json::json!([5.9])),
+        ("fmt_one", serde_json::json!(["5"])),
+        ("fmt_bad", serde_json::json!([1])),
+        ("fmt_extra", serde_json::json!([1])),
+        ("tr", serde_json::json!([1])),
+        ("tr", serde_json::json!([3])),
+    ];
+    let params = |entry: &str| -> Vec<&'static str> {
+        match entry {
+            "unit_of" => vec!["name"],
+            "parse" | "finally_wins" | "not_caught" => vec!["a"],
+            "nested" | "fdiv" => vec!["a", "b"],
+            "lookup" => vec!["d", "k"],
+            "months" => vec!["days"],
+            "fmt" => vec!["n", "x", "s"],
+            _ => vec!["n"],
+        }
+    };
+    let params2 = move |entry: &str| -> Vec<&'static str> {
+        if entry == "parse" {
+            vec!["value"]
+        } else {
+            params(entry)
+        }
+    };
+    differential(module, &cases, &params2);
+}
+
 #[test]
 fn independent_changes_become_separate_change_sets() {
     let before = "def price(x):\n    return x + 1\n\n\ndef order(x):\n    p = price(x)\n    return p\n\n\ndef tax(x):\n    return x * 2\n\n\ndef invoice(x):\n    t = tax(x)\n    return t\n\n\ndef label(x):\n    return x\n\n\ndef page(x):\n    return price(x) + label(x)\n";

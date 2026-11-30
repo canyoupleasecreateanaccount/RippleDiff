@@ -252,7 +252,9 @@ pub fn to_json(v: &Value) -> serde_json::Value {
                 }),
             }
         }
-        Value::Range(..) | Value::View(..) => serde_json::Value::String(v.to_string()),
+        Value::Range(..) | Value::View(..) | Value::Class(_) => {
+            serde_json::Value::String(v.to_string())
+        }
         Value::Decimal(d) => serde_json::json!({ "decimal": d.to_sci_string() }),
         Value::Date(d) => serde_json::json!({ "date": d.to_string() }),
         Value::DateTime(d) => {
@@ -558,6 +560,7 @@ fn run_side(
             .min(HARD_MAX_DEPTH),
     };
     let out = Interp::new(snap, &stubs, limits).run(&spec.entry, params);
+    diagnostics.extend(out.notes.iter().cloned());
     let (status, result, reason, raw_result) = match &out.result {
         Ok(Some(v)) => (RunStatus::Value, Some(typed(v)), None, Ok(Some(v.clone()))),
         Ok(None) => (

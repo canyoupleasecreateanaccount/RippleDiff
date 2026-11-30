@@ -66,6 +66,8 @@ pub enum Value {
     Date(Date),
     DateTime(DateTime),
     TimeDelta(TimeDelta),
+    /// A class of the analyzed code used as a value (`x.__class__`).
+    Class(Rc<str>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +241,7 @@ impl Value {
             Value::Date(_) => "date",
             Value::DateTime(_) => "datetime",
             Value::TimeDelta(_) => "timedelta",
+            Value::Class(_) => "type",
         }
     }
 
@@ -261,6 +264,7 @@ impl Value {
             Value::Date(_) => "date",
             Value::DateTime(_) => "datetime",
             Value::TimeDelta(_) => "timedelta",
+            Value::Class(_) => "type",
         }
     }
 
@@ -287,6 +291,7 @@ impl Value {
             Value::Decimal(d) => !d.is_zero(),
             Value::Date(_) | Value::DateTime(_) => true,
             Value::TimeDelta(td) => !td.is_zero(),
+            Value::Class(_) => true,
         }
     }
 
@@ -439,6 +444,7 @@ fn repr_at(v: &Value, depth: usize) -> String {
         Value::Date(d) => dates::date_repr(*d),
         Value::DateTime(d) => dates::datetime_repr(*d),
         Value::TimeDelta(d) => dates::timedelta_repr(*d),
+        Value::Class(c) => format!("<class '{c}'>"),
         other => ScalarRepr(other).to_string(),
     }
 }
@@ -587,7 +593,7 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
                 BinOp::Add => unknown(format!(
                     "strings longer than {MAX_STR_LEN} bytes are outside the subset"
                 )),
-                BinOp::Mod => unknown("%-formatting is outside the simulation subset"),
+                BinOp::Mod => percent_format(x, b),
                 _ => unsupported(op, a, b),
             };
         }
@@ -605,8 +611,8 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
                 ),
             );
         }
-        (Value::Str(_), _) if matches!(op, BinOp::Mod) => {
-            return unknown("%-formatting is outside the simulation subset");
+        (Value::Str(s), _) if matches!(op, BinOp::Mod) => {
+            return percent_format(s, b);
         }
         (x, y) if !is_number(x) || !is_number(y) => return unsupported(op, a, b),
         _ => {}
@@ -655,8 +661,40 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
         BinOp::Mul => Flow::Value(Value::Float(x * y)),
         BinOp::Div if y == 0.0 => raise("ZeroDivisionError", "float division by zero"),
         BinOp::Div => Flow::Value(Value::Float(x / y)),
+        BinOp::FloorDiv | BinOp::Mod if y == 0.0 => raise(
+            "ZeroDivisionError",
+            if matches!(op, BinOp::FloorDiv) {
+                "float floor division by zero"
+            } else {
+                "float modulo by zero"
+            },
+        ),
         BinOp::FloorDiv | BinOp::Mod => {
-            unknown("float floor division and modulo are outside the subset")
+            // CPython's float_divmod.
+            let mut m = x % y;
+            let mut div = (x - m) / y;
+            if m != 0.0 {
+                if (y < 0.0) != (m < 0.0) {
+                    m += y;
+                    div -= 1.0;
+                }
+            } else {
+                m = 0.0f64.copysign(y);
+            }
+            let floordiv = if div != 0.0 {
+                let mut fd = div.floor();
+                if div - fd > 0.5 {
+                    fd += 1.0;
+                }
+                fd
+            } else {
+                0.0f64.copysign(x / y)
+            };
+            Flow::Value(Value::Float(if matches!(op, BinOp::FloorDiv) {
+                floordiv
+            } else {
+                m
+            }))
         }
     }
 }
@@ -738,6 +776,12 @@ pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
     if let Some(flow) = special_compare(op, a, b) {
         return flow;
     }
+    if matches!(a, Value::Class(_)) || matches!(b, Value::Class(_)) {
+        if ordering {
+            return compare_objects_unsupported(op, a, b);
+        }
+        return result(matches!((a, b), (Value::Class(x), Value::Class(y)) if x == y));
+    }
     if is_container(a) || is_container(b) {
         return compare_containers(op, a, b, 0);
     }
@@ -776,6 +820,7 @@ pub fn identical(a: &Value, b: &Value) -> Flow {
             Flow::Value(Value::Bool(x.class == y.class && x.name == y.name))
         }
         (Value::Object(x), Value::Object(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
+        (Value::Class(x), Value::Class(y)) => Flow::Value(Value::Bool(x == y)),
         (Value::List(x), Value::List(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
         (Value::Dict(x), Value::Dict(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
         (Value::None | Value::Bool(_) | Value::Enum(_), _)
@@ -1219,7 +1264,9 @@ fn too_long() -> Flow {
 }
 
 fn container_binop(op: BinOp, a: &Value, b: &Value) -> Option<Flow> {
-    if !is_container(a) && !is_container(b) {
+    if (!is_container(a) && !is_container(b))
+        || (matches!(op, BinOp::Mod) && matches!(a, Value::Str(_)))
+    {
         return None;
     }
     let repeat = |items: Vec<Value>, n: i64, tuple: bool| -> Flow {
@@ -2107,4 +2154,250 @@ fn special_compare(op: CmpOp, a: &Value, b: &Value) -> Option<Flow> {
         _ if ordering => compare_objects_unsupported(op, a, b),
         _ => result(false),
     })
+}
+
+/// `fmt % args` (printf-style) for the conversions d i u s r f F x X o %,
+/// with flags `-+ 0#`, width and precision.
+pub fn percent_format(fmt: &str, args: &Value) -> Flow {
+    if fmt.contains("%(") {
+        return unknown("%-formatting with a mapping is outside the simulation subset");
+    }
+    let items: Vec<Value> = match args {
+        Value::Tuple(items) => items.to_vec(),
+        other => vec![other.clone()],
+    };
+    let single_mapping = matches!(args, Value::Dict(_));
+    let mut out = String::new();
+    let mut used = 0;
+    let mut chars = fmt.chars().peekable();
+    let mut conversions = 0;
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let mut flags = String::new();
+        while let Some(&f) = chars.peek() {
+            if "-+ 0#".contains(f) {
+                flags.push(f);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let mut width = String::new();
+        while let Some(&d) = chars.peek() {
+            if d.is_ascii_digit() {
+                width.push(d);
+                chars.next();
+            } else if d == '*' {
+                return unknown("'*' width in %-formatting is outside the subset");
+            } else {
+                break;
+            }
+        }
+        let mut precision: Option<usize> = None;
+        if chars.peek() == Some(&'.') {
+            chars.next();
+            let mut p = String::new();
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_digit() {
+                    p.push(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            precision = Some(p.parse().unwrap_or(0));
+        }
+        while matches!(chars.peek(), Some('h' | 'l' | 'L')) {
+            chars.next();
+        }
+        let Some(conv) = chars.next() else {
+            return raise("ValueError", "incomplete format");
+        };
+        if conv == '%' {
+            out.push('%');
+            continue;
+        }
+        conversions += 1;
+        let Some(arg) = items.get(used) else {
+            return raise("TypeError", "not enough arguments for format string");
+        };
+        used += 1;
+        let width: usize = width.parse().unwrap_or(0);
+        let left = flags.contains('-');
+        let numeric = matches!(conv, 'd' | 'i' | 'u' | 'f' | 'F' | 'x' | 'X' | 'o');
+        let (sign, body): (String, String) = match conv {
+            'd' | 'i' | 'u' | 'x' | 'X' | 'o' => {
+                let n = match arg {
+                    Value::Int(i) => *i as i128,
+                    Value::Bool(b) => *b as i128,
+                    Value::Float(f) if f.is_nan() => {
+                        return raise("ValueError", "cannot convert float NaN to integer");
+                    }
+                    Value::Float(f) if f.is_infinite() => {
+                        return raise("OverflowError", "cannot convert float infinity to integer");
+                    }
+                    Value::Float(f) if f.abs() < 9.2e18 && matches!(conv, 'd' | 'i' | 'u') => {
+                        f.trunc() as i128
+                    }
+                    Value::Decimal(d) if matches!(conv, 'd' | 'i' | 'u') => {
+                        match d.to_i64(Rounding::Down) {
+                            Some(i) => i as i128,
+                            None => return unknown("integer overflow beyond i64"),
+                        }
+                    }
+                    Value::Enum(m) if m.kind == EnumKind::Int => match &m.value {
+                        Some(Value::Int(i)) => *i as i128,
+                        _ => return unknown("value of the IntEnum member is not known"),
+                    },
+                    other => {
+                        return raise(
+                            "TypeError",
+                            &format!(
+                                "%{conv} format: {} is required, not {}",
+                                if matches!(conv, 'd' | 'i' | 'u') {
+                                    "a real number"
+                                } else {
+                                    "an integer"
+                                },
+                                other.type_name()
+                            ),
+                        );
+                    }
+                };
+                let mag = n.unsigned_abs();
+                let mut digits = match conv {
+                    'x' => format!("{mag:x}"),
+                    'X' => format!("{mag:X}"),
+                    'o' => format!("{mag:o}"),
+                    _ => mag.to_string(),
+                };
+                if let Some(p) = precision
+                    && digits.len() < p
+                {
+                    digits = format!("{}{digits}", "0".repeat(p - digits.len()));
+                }
+                if flags.contains('#') {
+                    digits = match conv {
+                        'x' => format!("0x{digits}"),
+                        'X' => format!("0X{digits}"),
+                        'o' => format!("0o{digits}"),
+                        _ => digits,
+                    };
+                }
+                let sign = if n < 0 {
+                    "-"
+                } else if flags.contains('+') {
+                    "+"
+                } else if flags.contains(' ') {
+                    " "
+                } else {
+                    ""
+                };
+                (sign.to_owned(), digits)
+            }
+            'f' | 'F' => {
+                let x = match arg {
+                    Value::Float(f) => *f,
+                    Value::Int(_) | Value::Bool(_) => match as_float(arg) {
+                        Ok(f) => f,
+                        Err(e) => return e,
+                    },
+                    Value::Decimal(d) => d.to_f64(),
+                    other => {
+                        return raise(
+                            "TypeError",
+                            &format!("must be real number, not {}", other.type_name()),
+                        );
+                    }
+                };
+                let p = precision.unwrap_or(6);
+                let body = if x.is_nan() {
+                    "nan".to_owned()
+                } else if x.is_infinite() {
+                    "inf".to_owned()
+                } else {
+                    format!("{:.p$}", x.abs())
+                };
+                let body = if conv == 'F' {
+                    body.to_uppercase()
+                } else {
+                    body
+                };
+                let body = if flags.contains('#') && p == 0 && x.is_finite() {
+                    format!("{body}.")
+                } else {
+                    body
+                };
+                let neg = x.is_sign_negative() && !x.is_nan();
+                let sign = if neg {
+                    "-"
+                } else if flags.contains('+') {
+                    "+"
+                } else if flags.contains(' ') {
+                    " "
+                } else {
+                    ""
+                };
+                (sign.to_owned(), body)
+            }
+            's' | 'r' | 'a' => {
+                let mut s = match conv {
+                    's' => match to_str(arg) {
+                        Some(s) => s,
+                        None => {
+                            return unknown(format!(
+                                "str() of {arg} is outside the simulation subset"
+                            ));
+                        }
+                    },
+                    _ => {
+                        let r = arg.to_string();
+                        if conv == 'a' && !r.is_ascii() {
+                            return unknown("%a of non-ASCII text is outside the subset");
+                        }
+                        r
+                    }
+                };
+                if let Some(p) = precision {
+                    s = s.chars().take(p).collect();
+                }
+                (String::new(), s)
+            }
+            other => {
+                return unknown(format!(
+                    "%{other} in %-formatting is outside the simulation subset"
+                ));
+            }
+        };
+        let len = sign.chars().count() + body.chars().count();
+        let pad = width.saturating_sub(len);
+        if left {
+            out.push_str(&sign);
+            out.push_str(&body);
+            out.push_str(&" ".repeat(pad));
+        } else if flags.contains('0') && numeric && !body.starts_with(['n', 'i', 'N', 'I']) {
+            out.push_str(&sign);
+            out.push_str(&"0".repeat(pad));
+            out.push_str(&body);
+        } else {
+            out.push_str(&" ".repeat(pad));
+            out.push_str(&sign);
+            out.push_str(&body);
+        }
+        if out.len() > MAX_STR_LEN {
+            return unknown(format!(
+                "strings longer than {MAX_STR_LEN} bytes are outside the subset"
+            ));
+        }
+    }
+    if used < items.len() && !(single_mapping && conversions == 0) {
+        return raise(
+            "TypeError",
+            "not all arguments converted during string formatting",
+        );
+    }
+    Flow::Value(Value::str(&out))
 }

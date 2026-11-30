@@ -60,6 +60,7 @@ pub const SIMULATED_CALLS: &[&str] = &[
     "<builtin>.float",
     "<builtin>.bool",
     "<builtin>.round",
+    "<builtin>.isinstance",
     "<builtin>.sum",
     "<builtin>.any",
     "<builtin>.all",
@@ -153,6 +154,7 @@ pub struct RunResult {
     pub stub_calls: Vec<StubCall>,
     /// Function symbol -> blocked in at least one invocation.
     pub entered: BTreeMap<String, bool>,
+    pub notes: std::collections::BTreeSet<String>,
 }
 
 type R<T> = Result<T, Abort>;
@@ -189,6 +191,10 @@ struct Frame<'a> {
     module_name: String,
     /// Names assigned anywhere in the function (Python makes them local).
     locals: std::collections::HashSet<String>,
+    /// Names bound by `import` statements inside the function.
+    imports: HashMap<String, String>,
+    /// The exception an `except` block is handling (for a bare `raise`).
+    handling: Option<(String, String)>,
     env: HashMap<String, Val>,
     blocked: Option<String>,
 }
@@ -205,6 +211,8 @@ pub struct Interp<'s> {
     /// Why the most recent unknown value is unknown.
     reason: Option<String>,
     path_cache: HashMap<(String, u32, u32, u8), String>,
+    /// Assumptions the run relied on (for example untranslated gettext).
+    notes: std::collections::BTreeSet<String>,
 }
 
 fn literal(expr: &Expr) -> Option<Value> {
@@ -244,6 +252,7 @@ impl<'s> Interp<'s> {
             occurrences: HashMap::new(),
             reason: None,
             path_cache: HashMap::new(),
+            notes: std::collections::BTreeSet::new(),
         }
     }
 
@@ -264,6 +273,7 @@ impl<'s> Interp<'s> {
             cells: self.cells,
             stub_calls: self.stub_calls,
             entered: self.entered,
+            notes: self.notes,
         }
     }
 
@@ -366,6 +376,8 @@ impl<'s> Interp<'s> {
             module,
             module_name: self.snap.module_of(symbol).unwrap_or_default().to_owned(),
             locals: local_names(def),
+            imports: HashMap::new(),
+            handling: None,
             env: HashMap::new(),
             blocked: None,
         };
@@ -777,6 +789,102 @@ impl<'s> Interp<'s> {
                         }
                     }
                 }
+                Stmt::Import(_) | Stmt::ImportFrom(_) => {
+                    let package = f.module.path.ends_with("__init__.py");
+                    for (local, target) in
+                        super::enums::import_aliases(&f.module_name, package, stmt)
+                    {
+                        f.imports.insert(local, target);
+                    }
+                }
+                Stmt::Try(s) => {
+                    if s.is_star {
+                        return Ok(Ctl::Blocked(
+                            "except* is outside the simulation subset".into(),
+                        ));
+                    }
+                    let outcome: R<Ctl> = match self.block(f, &s.body, depth) {
+                        Ok(Ctl::Normal) => self.block(f, &s.orelse, depth),
+                        Ok(other) => Ok(other),
+                        Err(Abort::Raise { exc, msg }) => {
+                            let mut handled = None;
+                            for h in &s.handlers {
+                                let ast::ExceptHandler::ExceptHandler(h) = h;
+                                let names: Vec<String> = match h.type_.as_deref() {
+                                    None => Vec::new(),
+                                    Some(Expr::Tuple(t)) => t
+                                        .elts
+                                        .iter()
+                                        .map(|e| f.module.text[e.range()].to_owned())
+                                        .collect(),
+                                    Some(e) => vec![f.module.text[e.range()].to_owned()],
+                                };
+                                let matched = if h.type_.is_none() {
+                                    Some(true)
+                                } else {
+                                    let mut m = Some(false);
+                                    for n in &names {
+                                        match exception_matches(&exc, n) {
+                                            Some(true) => {
+                                                m = Some(true);
+                                                break;
+                                            }
+                                            Some(false) => {}
+                                            None => m = None,
+                                        }
+                                    }
+                                    m
+                                };
+                                match matched {
+                                    Some(true) => {
+                                        handled = Some(h);
+                                        break;
+                                    }
+                                    Some(false) => {}
+                                    None => {
+                                        return Ok(Ctl::Blocked(format!(
+                                            "cannot tell whether {exc} is caught by except {}",
+                                            names.join(", ")
+                                        )));
+                                    }
+                                }
+                            }
+                            match handled {
+                                Some(h) => {
+                                    if let Some(name) = &h.name {
+                                        // Exception objects are not modeled.
+                                        f.env.insert(name.id.to_string(), None);
+                                    }
+                                    let saved = f.handling.replace((exc, msg));
+                                    let r = self.block(f, &h.body, depth);
+                                    f.handling = saved;
+                                    r
+                                }
+                                None => Err(Abort::Raise { exc, msg }),
+                            }
+                        }
+                        Err(budget) => return Err(budget),
+                    };
+                    if s.finalbody.is_empty() {
+                        match outcome? {
+                            Ctl::Normal => {}
+                            other => return Ok(other),
+                        }
+                    } else {
+                        match self.block(f, &s.finalbody, depth)? {
+                            Ctl::Normal => match outcome? {
+                                Ctl::Normal => {}
+                                other => return Ok(other),
+                            },
+                            // return/break in finally overrides the try outcome.
+                            other => return Ok(other),
+                        }
+                    }
+                }
+                Stmt::Raise(r) if r.exc.is_none() && f.handling.is_some() => {
+                    let (exc, msg) = f.handling.clone().unwrap_or_default();
+                    return Err(Abort::Raise { exc, msg });
+                }
                 Stmt::Raise(r) => {
                     let (exc, msg) = match r.exc.as_deref() {
                         Some(Expr::Call(c)) => {
@@ -849,7 +957,7 @@ impl<'s> Interp<'s> {
                     }
                     Ok(v.clone())
                 }
-                None if f.locals.contains(n.id.as_str()) => Ok(self.unknown(format!(
+                None if f.locals.contains(n.id.as_str()) && !f.imports.contains_key(n.id.as_str()) => Ok(self.unknown(format!(
                     "local '{}' is read before it is assigned on this path",
                     n.id
                 ))),
@@ -945,7 +1053,15 @@ impl<'s> Interp<'s> {
                         (None, found)
                     } else {
                         let right = self.eval(f, right_expr, depth)?;
+                        let custom = match (&left, &right) {
+                            (Some(l), Some(r)) => self.enum_order(op, l, r, depth)?,
+                            _ => None,
+                        };
                         let outcome = match (&left, &right) {
+                            _ if custom.is_some() => match custom.clone().flatten() {
+                                Some(v) => Flow::Value(v),
+                                None => Flow::Unknown(self.reason.clone().unwrap_or_else(|| "custom comparison result is unknown".into())),
+                            },
                             (Some(l), Some(r)) => match op {
                                 ast::CmpOp::Lt => value::compare(CmpOp::Lt, l, r),
                                 ast::CmpOp::LtE => value::compare(CmpOp::LtE, l, r),
@@ -984,9 +1100,8 @@ impl<'s> Interp<'s> {
             }
             Expr::Attribute(a) => {
                 if let Some(parts) = dotted(expr)
-                    && !f.env.contains_key(parts[0])
-                    && !f.locals.contains(parts[0])
-                    && let Some(full) = self.snap.enums().resolve(&f.module_name, &parts)
+                    && !shadowed(f, parts[0])
+                    && let Some(full) = self.resolve_in(f, &parts)
                 {
                     if let Some(v) = self.snap.enums().member_by_symbol(&full) {
                         return Ok(Some(v));
@@ -1012,7 +1127,9 @@ impl<'s> Interp<'s> {
                 }
                 let obj = self.eval(f, &a.value, depth)?;
                 let Some(obj) = obj else { return Ok(None) };
-                if let Value::Object(o) = &obj {
+                if let Value::Object(o) = &obj
+                    && a.attr.id.as_str() != "__class__"
+                {
                     let attr = a.attr.id.as_str();
                     if let Some(v) = o.get(attr) {
                         return Ok(Some(v));
@@ -1040,6 +1157,8 @@ impl<'s> Interp<'s> {
                 }
                 let int = |v: i64| Ok(Some(Value::Int(v)));
                 match (&obj, a.attr.id.as_str()) {
+                    (Value::Enum(m), "__class__") => Ok(Some(Value::Class(m.class.as_str().into()))),
+                    (Value::Object(o), "__class__") => Ok(Some(Value::Class(o.class.as_str().into()))),
                     (Value::Date(d), "year") => int(d.year as i64),
                     (Value::Date(d), "month") => int(d.month as i64),
                     (Value::Date(d), "day") => int(d.day as i64),
@@ -1114,6 +1233,19 @@ impl<'s> Interp<'s> {
                 Ok(Some(out))
             }
             Expr::Subscript(s) => {
+                // `Color["RED"]`: a member by name.
+                if let Some(parts) = dotted(&s.value)
+                    && !shadowed(f, parts[0])
+                    && let Some(class) = self.resolve_in(f, &parts)
+                    && self.snap.enums().classes.contains_key(&class)
+                {
+                    let Some(key) = self.eval(f, &s.slice, depth)? else { return Ok(None) };
+                    let found = as_str(&key).and_then(|k| self.snap.enums().member(&class, k));
+                    return match found {
+                        Some(m) => Ok(Some(m)),
+                        None => Err(Abort::Raise { exc: "KeyError".into(), msg: key.to_string() }),
+                    };
+                }
                 let Some(obj) = self.eval(f, &s.value, depth)? else { return Ok(None) };
                 if let Expr::Slice(sl) = s.slice.as_ref() {
                     let mut bound = |e: &Option<Box<Expr>>| -> R<Val> {
@@ -1260,6 +1392,73 @@ impl<'s> Interp<'s> {
                 f.module.text[target.range()].to_owned()
             )))),
         }
+    }
+
+    /// Resolve a name chain with the function's own imports first.
+    fn resolve_in(&self, f: &Frame<'_>, parts: &[&str]) -> Option<String> {
+        if let Some(target) = f.imports.get(parts[0]) {
+            let full = std::iter::once(target.as_str())
+                .chain(parts[1..].iter().copied())
+                .collect::<Vec<_>>()
+                .join(".");
+            return Some(self.snap.enums().resolve_dotted(full));
+        }
+        self.snap.enums().resolve(&f.module_name, parts)
+    }
+
+    /// Ordering of Enum members whose class defines comparison methods
+    /// (directly or through `functools.total_ordering`). `None` when the
+    /// default rules apply; `Some(None)` when the result is unknown.
+    fn enum_order(
+        &mut self,
+        op: &ast::CmpOp,
+        l: &Value,
+        r: &Value,
+        depth: usize,
+    ) -> R<Option<Val>> {
+        let Value::Enum(m) = l else { return Ok(None) };
+        let Some(def) = self.snap.enums().classes.get(&m.class).cloned() else {
+            return Ok(None);
+        };
+        let name = match op {
+            ast::CmpOp::Lt => "__lt__",
+            ast::CmpOp::LtE => "__le__",
+            ast::CmpOp::Gt => "__gt__",
+            ast::CmpOp::GtE => "__ge__",
+            _ => return Ok(None),
+        };
+        let class = m.class.clone();
+        let call = |me: &mut Self, method: &str| -> R<Val> {
+            let symbol = format!("{class}.{method}");
+            me.invoke(
+                &symbol,
+                Binding::Call {
+                    args: vec![Some(l.clone()), Some(r.clone())],
+                    kwargs: Vec::new(),
+                },
+                depth + 1,
+            )
+        };
+        if def.methods.iter().any(|x| x == name) {
+            return Ok(Some(call(self, name)?.map(|v| Value::Bool(v.truthy()))));
+        }
+        if !(def.total_ordering && def.methods.iter().any(|x| x == "__lt__")) {
+            return Ok(None);
+        }
+        // functools.total_ordering derived from __lt__.
+        let Some(lt) = call(self, "__lt__")? else {
+            return Ok(Some(None));
+        };
+        let eq = match value::equals(l, r) {
+            Ok(b) => b,
+            Err(_) => return Ok(Some(None)),
+        };
+        let v = match name {
+            "__gt__" => !lt.truthy() && !eq,
+            "__le__" => lt.truthy() || eq,
+            _ => !lt.truthy(),
+        };
+        Ok(Some(Some(Value::Bool(v))))
     }
 
     fn set_attr(&mut self, o: &std::rc::Rc<value::Object>, name: &str, v: Value) -> R<()> {
@@ -1455,15 +1654,22 @@ impl<'s> Interp<'s> {
                     parts[0],
                     "int" | "float" | "str" | "bool" | "list" | "tuple" | "dict"
                 )
-                && self.snap.enums().resolve(&f.module_name, &parts).is_none()
+                && self.resolve_in(f, &parts).is_none()
             {
                 names.push(parts[0].to_owned());
                 continue;
             }
-            match self.snap.enums().resolve(&f.module_name, &parts) {
+            match self.resolve_in(f, &parts) {
                 Some(full)
                     if self.snap.enums().records.contains_key(&full)
-                        || self.snap.enums().classes.contains_key(&full) =>
+                        || self.snap.enums().classes.contains_key(&full)
+                        || matches!(
+                            full.as_str(),
+                            "datetime.date"
+                                | "datetime.datetime"
+                                | "datetime.timedelta"
+                                | "decimal.Decimal"
+                        ) =>
                 {
                     names.push(full)
                 }
@@ -1484,6 +1690,11 @@ impl<'s> Interp<'s> {
                 | ("list", Value::List(_))
                 | ("dict", Value::Dict(_)) => true,
                 ("tuple", Value::Tuple(_)) => true,
+                ("datetime.timedelta", Value::TimeDelta(_))
+                | ("decimal.Decimal", Value::Decimal(_)) => true,
+                // datetime is a subclass of date.
+                ("datetime.date", Value::Date(_) | Value::DateTime(_))
+                | ("datetime.datetime", Value::DateTime(_)) => true,
                 ("tuple", Value::Object(o)) => o.kind == value::ObjectKind::NamedTuple,
                 (class, Value::Enum(m)) => m.class == class,
                 (class, Value::Object(o)) => {
@@ -1970,18 +2181,20 @@ impl<'s> Interp<'s> {
         // Python evaluates the callee expression, then arguments left to right.
         // `Color(value)`: look up an Enum member by value.
         let enum_class = dotted(&call.func)
-            .filter(|p| !f.env.contains_key(p[0]) && !f.locals.contains(p[0]))
-            .and_then(|p| self.snap.enums().resolve(&f.module_name, &p))
+            .filter(|p| !shadowed(f, p[0]))
+            .and_then(|p| self.resolve_in(f, &p))
             .filter(|full| self.snap.enums().classes.contains_key(full));
         let record_class = dotted(&call.func)
-            .filter(|p| !f.env.contains_key(p[0]) && !f.locals.contains(p[0]))
-            .and_then(|p| self.snap.enums().resolve(&f.module_name, &p))
+            .filter(|p| !shadowed(f, p[0]))
+            .and_then(|p| self.resolve_in(f, &p))
             .filter(|full| self.snap.enums().records.contains_key(full));
         let stdlib_call = dotted(&call.func)
-            .filter(|p| !f.env.contains_key(p[0]) && !f.locals.contains(p[0]))
-            .and_then(|p| self.snap.enums().resolve(&f.module_name, &p))
+            .filter(|p| !shadowed(f, p[0]))
+            .and_then(|p| self.resolve_in(f, &p))
             .filter(|full| {
-                STDLIB_CALLS.contains(&full.as_str()) || CLOCK_CALLS.contains(&full.as_str())
+                STDLIB_CALLS.contains(&full.as_str())
+                    || CLOCK_CALLS.contains(&full.as_str())
+                    || MATH_CALLS.contains(&full.as_str())
             });
         if matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == "isinstance" && !f.env.contains_key("isinstance"))
             && let Some(r) = self.isinstance(f, call, depth)?
@@ -2195,6 +2408,34 @@ impl<'s> Interp<'s> {
             }
         }
         let targets = self.snap.call_targets(id).cloned().unwrap_or_default();
+        if !targets.is_empty()
+            && targets.iter().all(|t| gettext_kind(t).is_some())
+            && kwargs.is_empty()
+            && !targets.iter().any(|t| self.stubs.contains_key(t))
+        {
+            if args.iter().any(Option::is_none) {
+                return Ok(None);
+            }
+            let known: Vec<Value> = args.iter().flatten().cloned().collect();
+            let kind = gettext_kind(&targets[0]).unwrap_or("gettext");
+            let picked = match (kind, known.as_slice()) {
+                ("gettext", [m]) | ("pgettext", [_, m]) => Some(m.clone()),
+                ("ngettext", [s, p, n]) | ("npgettext", [_, s, p, n]) => {
+                    match value::equals(n, &Value::Int(1)) {
+                        Ok(true) => Some(s.clone()),
+                        Ok(false) => Some(p.clone()),
+                        Err(e) => return self.flow(e),
+                    }
+                }
+                _ => None,
+            };
+            if let Some(v) = picked {
+                self.notes.insert(
+                    "gettext calls return the untranslated text (no locale is active); stub them to model a translation".into(),
+                );
+                return Ok(Some(v));
+            }
+        }
         let callee = match targets.as_slice() {
             [] => {
                 return Ok(self.unknown(format!(
@@ -2432,6 +2673,18 @@ pub const STDLIB_METHODS: &[&str] = &[
     "datetime.timedelta.total_seconds",
 ];
 
+/// Functions of the `math` module the evaluator computes.
+pub const MATH_CALLS: &[&str] = &[
+    "math.ceil",
+    "math.floor",
+    "math.trunc",
+    "math.isfinite",
+    "math.isinf",
+    "math.isnan",
+    "math.fabs",
+    "math.sqrt",
+];
+
 /// Calls that read the clock: they need a stub with this name.
 pub const CLOCK_CALLS: &[&str] = &[
     "datetime.date.today",
@@ -2442,6 +2695,14 @@ pub const CLOCK_CALLS: &[&str] = &[
 
 /// `decimal.ROUND_HALF_UP` and friends are plain strings.
 fn stdlib_constant(full: &str) -> Option<Value> {
+    match full {
+        "math.pi" => return Some(Value::Float(std::f64::consts::PI)),
+        "math.e" => return Some(Value::Float(std::f64::consts::E)),
+        "math.tau" => return Some(Value::Float(std::f64::consts::TAU)),
+        "math.inf" => return Some(Value::Float(f64::INFINITY)),
+        "math.nan" => return Some(Value::Float(f64::NAN)),
+        _ => {}
+    }
     let name = full.strip_prefix("decimal.")?;
     super::decimal::Rounding::from_name(name).map(|_| Value::str(name))
 }
@@ -2496,6 +2757,9 @@ pub fn stdlib_construct(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
     use super::dates::{Date, DateTime, TimeDelta};
     use super::decimal::Dec;
     let bad = |msg: String| value::raise("ValueError", &msg);
+    if let Some(func) = name.strip_prefix("math.") {
+        return math_call(func, args, kwargs);
+    }
     match name {
         "decimal.Decimal" => {
             if !kwargs.is_empty() {
@@ -2711,5 +2975,160 @@ fn special_method(obj: &Value, method: &str, args: &[Value], kwargs: &[(String, 
             "{}.{method}() with these arguments is outside the simulation subset",
             obj.type_name()
         )),
+    }
+}
+
+/// Whether a name is bound to a value in the frame (so it is not a module
+/// or class reference).
+fn shadowed(f: &Frame<'_>, name: &str) -> bool {
+    f.env.contains_key(name) || (f.locals.contains(name) && !f.imports.contains_key(name))
+}
+
+/// gettext functions and methods that, with no locale active, return the
+/// source text.
+fn gettext_kind(target: &str) -> Option<&'static str> {
+    let method = target
+        .strip_prefix("gettext.NullTranslations.")
+        .or_else(|| target.strip_prefix("gettext.GNUTranslations."))
+        .or_else(|| target.strip_prefix("gettext."))?;
+    match method {
+        "gettext" => Some("gettext"),
+        "ngettext" => Some("ngettext"),
+        "pgettext" => Some("pgettext"),
+        "npgettext" => Some("npgettext"),
+        _ => None,
+    }
+}
+
+/// Parents of builtin exceptions (and those the evaluator raises).
+fn exception_parents(name: &str) -> &'static [&'static str] {
+    match name {
+        "ZeroDivisionError" | "OverflowError" | "FloatingPointError" => &["ArithmeticError"],
+        "KeyError" | "IndexError" => &["LookupError"],
+        "UnicodeError" => &["ValueError"],
+        "RecursionError" | "NotImplementedError" => &["RuntimeError"],
+        "ModuleNotFoundError" => &["ImportError"],
+        "FileNotFoundError" | "PermissionError" | "TimeoutError" => &["OSError"],
+        "FrozenInstanceError" => &["AttributeError"],
+        "DivisionByZero" => &["DecimalException", "ZeroDivisionError"],
+        "InvalidOperation" => &["DecimalException"],
+        "DecimalException" => &["ArithmeticError"],
+        "ArithmeticError" | "LookupError" | "ValueError" | "TypeError" | "AttributeError"
+        | "RuntimeError" | "ImportError" | "OSError" | "NameError" | "AssertionError"
+        | "StopIteration" => &["Exception"],
+        _ => &[],
+    }
+}
+
+fn is_known_exception(name: &str) -> bool {
+    !exception_parents(name).is_empty() || matches!(name, "Exception" | "BaseException")
+}
+
+/// Whether an exception named `raised` is caught by `except handler`;
+/// `None` when the hierarchy of a user-defined exception decides it.
+fn exception_matches(raised: &str, handler: &str) -> Option<bool> {
+    let raised = raised.rsplit('.').next().unwrap_or(raised);
+    let handler = handler.rsplit('.').next().unwrap_or(handler);
+    if raised == handler || handler == "BaseException" {
+        return Some(true);
+    }
+    if !is_known_exception(raised) {
+        // A user-defined exception: caught by Exception, otherwise unknown.
+        return if handler == "Exception" {
+            Some(true)
+        } else {
+            None
+        };
+    }
+    let mut todo = vec![raised];
+    while let Some(e) = todo.pop() {
+        for p in exception_parents(e) {
+            if *p == handler {
+                return Some(true);
+            }
+            todo.push(p);
+        }
+    }
+    if is_known_exception(handler) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// gettext calls modeled without a locale (for the report's stub list).
+pub const GETTEXT_CALLS: &[&str] = &[
+    "gettext.gettext",
+    "gettext.ngettext",
+    "gettext.pgettext",
+    "gettext.npgettext",
+    "gettext.NullTranslations.gettext",
+    "gettext.NullTranslations.ngettext",
+    "gettext.NullTranslations.pgettext",
+    "gettext.NullTranslations.npgettext",
+    "gettext.GNUTranslations.gettext",
+    "gettext.GNUTranslations.ngettext",
+    "gettext.GNUTranslations.pgettext",
+    "gettext.GNUTranslations.npgettext",
+];
+
+/// Whether a call target is a gettext function modeled without a locale.
+pub fn is_gettext(target: &str) -> bool {
+    gettext_kind(target).is_some()
+}
+
+fn math_call(func: &str, args: &[Value], kwargs: &[(String, Value)]) -> Flow {
+    let [x] = args else {
+        return value::raise(
+            "TypeError",
+            &format!(
+                "math.{func}() takes exactly one argument ({} given)",
+                args.len()
+            ),
+        );
+    };
+    if !kwargs.is_empty() {
+        return value::raise(
+            "TypeError",
+            &format!("math.{func}() takes no keyword arguments"),
+        );
+    }
+    if let (Value::Int(_) | Value::Bool(_), "ceil" | "floor" | "trunc") = (x, func) {
+        return value::to_int(x);
+    }
+    let f = match x {
+        Value::Float(f) => *f,
+        Value::Int(i) if i.unsigned_abs() <= 1 << 53 => *i as f64,
+        Value::Bool(b) => *b as i64 as f64,
+        Value::Int(_) => return value::unknown("int too large for exact float conversion"),
+        other => {
+            return value::raise(
+                "TypeError",
+                &format!("must be real number, not {}", other.type_name()),
+            );
+        }
+    };
+    let to_int = |f: f64| -> Flow {
+        if f.is_nan() {
+            value::raise("ValueError", "cannot convert float NaN to integer")
+        } else if f.is_infinite() {
+            value::raise("OverflowError", "cannot convert float infinity to integer")
+        } else if f.abs() < 9.2e18 {
+            Flow::Value(Value::Int(f as i64))
+        } else {
+            value::unknown("integer overflow beyond i64 (CPython has arbitrary precision)")
+        }
+    };
+    match func {
+        "ceil" => to_int(f.ceil()),
+        "floor" => to_int(f.floor()),
+        "trunc" => to_int(f.trunc()),
+        "isfinite" => Flow::Value(Value::Bool(f.is_finite())),
+        "isinf" => Flow::Value(Value::Bool(f.is_infinite())),
+        "isnan" => Flow::Value(Value::Bool(f.is_nan())),
+        "fabs" => Flow::Value(Value::Float(f.abs())),
+        "sqrt" if f < 0.0 => value::raise("ValueError", "math domain error"),
+        "sqrt" => Flow::Value(Value::Float(f.sqrt())),
+        _ => value::unknown(format!("math.{func}() is outside the simulation subset")),
     }
 }

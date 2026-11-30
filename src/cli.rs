@@ -591,7 +591,17 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         }
         let mut entries: BTreeSet<String> = BTreeSet::new();
         for set in &change_sets {
-            for f in &set.scope_functions {
+            // The changed functions, their callers and the callees that
+            // receive a changed value: not everything else in scope.
+            let mut relevant: BTreeSet<&String> = set.changed_symbols.iter().collect();
+            for i in impacts
+                .iter()
+                .filter(|i| set.changed_symbols.contains(&i.changed_symbol))
+            {
+                relevant.extend(i.callers.iter().map(|c| &c.symbol));
+                relevant.extend(i.callees.iter().map(|c| &c.symbol));
+            }
+            for f in set.scope_functions.iter().filter(|f| relevant.contains(f)) {
                 let has_flow =
                     before.flow.functions.contains(f) || after.flow.functions.contains(f);
                 if has_flow && !before.is_method(f) && !after.is_method(f) {

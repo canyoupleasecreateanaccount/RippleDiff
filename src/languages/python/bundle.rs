@@ -98,6 +98,16 @@ impl PythonSnapshot {
             {
                 records.push(owner.to_owned());
             }
+            // Enum classes with methods (custom ordering): their methods run
+            // when members are compared.
+            for e in self.enums_named_in(&f) {
+                for m in &self.enums.classes[&e].methods {
+                    let symbol = format!("{e}.{m}");
+                    if scope_of.contains_key(symbol.as_str()) && !closure.contains(&symbol) {
+                        queue.push_back(symbol);
+                    }
+                }
+            }
             while let Some(r) = records.pop() {
                 if !records_seen.insert(r.clone()) {
                     continue;
@@ -181,6 +191,8 @@ impl PythonSnapshot {
                 .iter()
                 .chain(super::eval::STDLIB_CALLS)
                 .chain(super::eval::STDLIB_METHODS)
+                .chain(super::eval::GETTEXT_CALLS)
+                .chain(super::eval::MATH_CALLS)
                 .map(|s| (*s).to_owned())
                 .collect(),
         }
@@ -188,8 +200,23 @@ impl PythonSnapshot {
 }
 
 impl PythonSnapshot {
+    /// Enum classes with methods that a function's body names.
+    fn enums_named_in(&self, function: &str) -> Vec<String> {
+        self.named_in(function, |full| {
+            self.enums
+                .classes
+                .get(full)
+                .is_some_and(|c| !c.methods.is_empty())
+        })
+    }
+
     /// Record classes that a function's body or annotations name.
     fn records_named_in(&self, function: &str) -> Vec<String> {
+        self.named_in(function, |full| self.enums.records.contains_key(full))
+    }
+
+    /// Classes a function's body or annotations name that satisfy `keep`.
+    fn named_in(&self, function: &str, keep: impl Fn(&str) -> bool) -> Vec<String> {
         use ruff_python_ast::visitor::{Visitor, walk_expr};
         struct Names(Vec<Vec<String>>);
         impl Visitor<'_> for Names {
@@ -236,7 +263,7 @@ impl PythonSnapshot {
             // `a.b.C.method` resolves through its prefixes too.
             for n in (1..=parts.len()).rev() {
                 if let Some(full) = self.enums.resolve(&module, &parts[..n])
-                    && self.enums.records.contains_key(&full)
+                    && keep(&full)
                 {
                     out.push(full);
                     break;

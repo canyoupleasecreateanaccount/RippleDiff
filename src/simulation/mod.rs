@@ -93,8 +93,12 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
         serde_json::Value::Null => Ok(Value::None),
         serde_json::Value::Bool(b) => Ok(Value::Bool(*b)),
         serde_json::Value::Number(n) if n.is_i64() => Ok(Value::Int(n.as_i64().unwrap_or_default())),
-        serde_json::Value::Number(n) if n.is_u64() => {
-            Err(InputError(format!("{what}: integer beyond the supported range (64-bit signed)")).into())
+        serde_json::Value::Number(n) if n.is_u64() => Ok(crate::languages::python::value::int_value(n.as_u64().unwrap_or(0).into())),
+        serde_json::Value::Object(o) if o.len() == 1 && o.get("int").is_some_and(|x| x.is_string()) => {
+            match o["int"].as_str().unwrap_or_default().parse::<num_bigint::BigInt>() {
+                Ok(b) => Ok(crate::languages::python::value::int_value(b)),
+                Err(_) => Err(InputError(format!("{what}: \"int\" must be decimal digits")).into()),
+            }
         }
         serde_json::Value::Number(n) => Ok(Value::Float(n.as_f64().unwrap_or(f64::NAN))),
         serde_json::Value::String(s) if s == FILL_ME => Err(InputError(format!("{what} is not filled in (still {FILL_ME})")).into()),
@@ -144,6 +148,7 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
                 fields: Vec::new(),
                 attrs: std::cell::RefCell::new(attrs),
                 unresolved: true,
+                custom: false,
             })))
         }
         serde_json::Value::Object(o) if o.len() == 1 && o.get("decimal").is_some_and(|x| x.is_string()) => {
@@ -252,10 +257,15 @@ pub fn to_json(v: &Value) -> serde_json::Value {
                 }),
             }
         }
-        Value::Range(..) | Value::View(..) | Value::Class(_) => {
+        Value::Range(..) | Value::View(..) | Value::Class(_) | Value::Func(_) => {
             serde_json::Value::String(v.to_string())
         }
+        Value::New(n) => serde_json::json!({
+            "new": n.class,
+            "args": serde_json::Value::Object(n.args.iter().map(|(k, v)| (k.clone(), to_json(v))).collect()),
+        }),
         Value::Decimal(d) => serde_json::json!({ "decimal": d.to_sci_string() }),
+        Value::BigInt(b) => serde_json::json!({ "int": b.to_string() }),
         Value::Date(d) => serde_json::json!({ "date": d.to_string() }),
         Value::DateTime(d) => {
             serde_json::json!({ "datetime": d.to_string().replacen(' ', "T", 1) })
@@ -359,6 +369,7 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
                 },
                 attrs: std::cell::RefCell::new(attrs),
                 unresolved: false,
+                custom: env.enums().is_custom(&o.class),
             })))
         }
         other => Ok(other.clone()),
@@ -533,11 +544,31 @@ fn run_side(
         });
         params.push((name, v, prov, reason));
     }
-    if p.vararg.is_some() || p.kwarg.is_some() {
-        diagnostics.push(format!(
-            "{} takes *args or **kwargs, which are outside the simulation subset",
-            spec.entry
-        ));
+    // *args and **kwargs take an input of the same name (a list or tuple,
+    // a dict); without one they are empty.
+    for (name, tuple) in [(p.vararg.as_ref(), true), (p.kwarg.as_ref(), false)]
+        .into_iter()
+        .filter_map(|(n, t)| n.map(|n| (n.name.id.to_string(), t)))
+    {
+        let Some(v) = inputs.get(&name) else { continue };
+        let v = match (tuple, v) {
+            (true, Value::List(l)) => Value::tuple(l.borrow().clone()),
+            (true, Value::Tuple(_)) | (false, Value::Dict(_)) => v.clone(),
+            _ => {
+                diagnostics.push(format!(
+                    "input {name:?} must be a {}",
+                    if tuple { "list or tuple" } else { "dict" }
+                ));
+                continue;
+            }
+        };
+        let v = resolve(snap, &v).ok();
+        bindings.push(ParamBinding {
+            parameter: name.clone(),
+            value: v.as_ref().map(typed),
+            provenance: provenance(eval::Provenance::Input),
+        });
+        params.push((name, v, eval::Provenance::Input, None));
     }
     let names: BTreeSet<&String> = params.iter().map(|p| &p.0).collect();
     for k in inputs.keys().filter(|k| !names.contains(k)) {

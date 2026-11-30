@@ -36,6 +36,8 @@ pub enum Lit {
     Dict(Vec<(Lit, Lit)>),
     /// `Decimal` by its string form.
     Decimal(String),
+    /// An int beyond i64, as decimal digits.
+    BigInt(String),
     Date(i32, u32, u32),
     /// Year, month, day, hour, minute, second, microsecond.
     DateTime([i64; 7]),
@@ -57,6 +59,9 @@ impl Lit {
             Lit::Dict(items) => {
                 Value::dict(items.iter().map(|(k, v)| (k.value(), v.value())).collect())
             }
+            Lit::BigInt(s) => s
+                .parse::<num_bigint::BigInt>()
+                .map_or(Value::None, super::value::int_value),
             Lit::Decimal(s) => match super::decimal::Dec::parse(s) {
                 Ok(d) => Value::Decimal(Rc::new(d)),
                 Err(_) => Value::None,
@@ -173,25 +178,27 @@ pub struct RecordDef {
     pub methods: BTreeMap<String, String>,
     /// Class-level constants (`RATE = 0.2` in the body).
     pub class_attrs: BTreeMap<String, Lit>,
-    /// Why instances cannot be simulated (custom `__eq__`, unknown base...).
+    /// Why instances cannot be simulated (custom `__getattr__`, unknown base...).
     pub opaque: Option<String>,
+    /// Decorated with `functools.total_ordering`.
+    #[serde(default)]
+    pub total_ordering: bool,
 }
 
 /// Dunder methods whose presence changes behavior the evaluator models
 /// itself (comparison, truthiness, attribute access, arithmetic...).
 fn behavior_dunder(name: &str) -> bool {
-    name.starts_with("__")
-        && name.ends_with("__")
-        && !matches!(
-            name,
-            "__init__"
-                | "__post_init__"
-                | "__repr__"
-                | "__str__"
-                | "__hash__"
-                | "__init_subclass__"
-        )
+    // Attribute protocol and object creation change what every access means.
+    matches!(
+        name,
+        "__getattr__" | "__getattribute__" | "__setattr__" | "__delattr__" | "__new__"
+    )
 }
+
+/// Dunders the evaluator calls instead of its own rules.
+pub const CUSTOM_DUNDERS: &[&str] = &[
+    "__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__", "__hash__", "__bool__", "__len__",
+];
 
 /// Names stored at module scope (not inside defs or classes) with their
 /// store count, and names declared `global` or deleted anywhere.
@@ -351,6 +358,7 @@ fn const_eval(
                 ast::Operator::Div => BinOp::Div,
                 ast::Operator::FloorDiv => BinOp::FloorDiv,
                 ast::Operator::Mod => BinOp::Mod,
+                ast::Operator::Pow => BinOp::Pow,
                 _ => return None,
             };
             binop(
@@ -398,6 +406,7 @@ impl Lit {
                     .collect::<Option<_>>()?,
             ),
             Value::Decimal(d) => Lit::Decimal(d.to_sci_string()),
+            Value::BigInt(b) => Lit::BigInt(b.to_string()),
             Value::Date(d) => Lit::Date(d.year, d.month, d.day),
             Value::DateTime(d) => Lit::DateTime([
                 d.date.year as i64,
@@ -413,7 +422,9 @@ impl Lit {
             | Value::Range(..)
             | Value::View(..)
             | Value::Object(_)
-            | Value::Class(_) => return None,
+            | Value::Class(_)
+            | Value::Func(_)
+            | Value::New(_) => return None,
         })
     }
 }
@@ -506,6 +517,9 @@ fn module_aliases(name: &str, m: &ParsedModule) -> BTreeMap<String, String> {
             }
             Stmt::ClassDef(c) => {
                 out.insert(c.name.id.to_string(), format!("{name}.{}", c.name.id));
+            }
+            Stmt::FunctionDef(f) => {
+                out.insert(f.name.id.to_string(), format!("{name}.{}", f.name.id));
             }
             Stmt::Assign(a) => {
                 if let [Expr::Name(n)] = a.targets.as_slice() {
@@ -694,6 +708,7 @@ impl EnumIndex {
             methods: BTreeMap::new(),
             class_attrs: BTreeMap::new(),
             opaque: None,
+            total_ordering: false,
         };
         for d in &c.decorator_list {
             let (func, kwargs) = match &d.expression {
@@ -724,6 +739,8 @@ impl EnumIndex {
                         _ => {}
                     }
                 }
+            } else if matches!(resolved.as_deref(), Some("functools.total_ordering")) {
+                def.total_ordering = true;
             } else {
                 def.opaque = Some("class decorators other than @dataclass".into());
             }
@@ -830,6 +847,13 @@ impl EnumIndex {
             }
         }
         None
+    }
+
+    /// Whether instances use custom comparison, hashing, truthiness or length.
+    pub fn is_custom(&self, class: &str) -> bool {
+        CUSTOM_DUNDERS
+            .iter()
+            .any(|d| self.find_method(class, d).is_some())
     }
 
     /// A class-level constant, own class first.

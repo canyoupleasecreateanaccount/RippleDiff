@@ -823,6 +823,9 @@ fn make_record(class: &str, def: &RecordDef, values: Vec<Value>) -> Value {
                 .collect(),
         ),
         unresolved: false,
+        custom: crate::languages::python::enums::CUSTOM_DUNDERS
+            .iter()
+            .any(|d| def.methods.contains_key(*d)),
     }))
 }
 
@@ -849,6 +852,79 @@ fn record_candidates(
         }
     }
     Some(out)
+}
+
+/// A type tag for an unannotated parameter from how the function uses it:
+/// str methods or comparisons with strings make it a str, `.get()` or
+/// string subscripts a dict, `.append()` a list. `None` when unclear.
+fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
+    struct Votes<'a> {
+        param: &'a str,
+        str_: u32,
+        dict: u32,
+        list: u32,
+    }
+    impl Visitor<'_> for Votes<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            let is_param = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == self.param);
+            match expr {
+                Expr::Call(c) => {
+                    if let Expr::Attribute(a) = c.func.as_ref()
+                        && is_param(&a.value)
+                    {
+                        match a.attr.id.as_str() {
+                            "split" | "rsplit" | "strip" | "lstrip" | "rstrip" | "lower"
+                            | "upper" | "startswith" | "endswith" | "find" | "rfind"
+                            | "replace" | "partition" | "rpartition" | "isdigit" | "isalpha"
+                            | "encode" | "format" | "join" | "splitlines" | "title"
+                            | "casefold" | "removeprefix" | "removesuffix" | "zfill" => {
+                                self.str_ += 2
+                            }
+                            "get" | "items" | "keys" | "values" | "setdefault" | "update" => {
+                                self.dict += 2
+                            }
+                            "append" | "extend" | "insert" | "sort" => self.list += 2,
+                            _ => {}
+                        }
+                    }
+                }
+                Expr::Subscript(s) if is_param(&s.value) => {
+                    if matches!(s.slice.as_ref(), Expr::StringLiteral(_)) {
+                        self.dict += 1;
+                    }
+                }
+                Expr::Compare(c) => {
+                    let operands: Vec<&Expr> = c.operands.iter().collect();
+                    if operands.iter().any(|e| is_param(e))
+                        && operands.iter().any(|e| matches!(e, Expr::StringLiteral(_)))
+                    {
+                        self.str_ += 1;
+                    }
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut v = Votes {
+        param,
+        str_: 0,
+        dict: 0,
+        list: 0,
+    };
+    v.visit_body(&def.body);
+    let best = v.str_.max(v.dict).max(v.list);
+    if best == 0 {
+        None
+    } else if best == v.str_ && v.str_ > v.dict && v.str_ > v.list {
+        Some("str".into())
+    } else if best == v.dict && v.dict > v.list {
+        Some(r#"dict:["str","str"]"#.into())
+    } else if best == v.list {
+        Some("list:str".into())
+    } else {
+        None
+    }
 }
 
 /// Deterministic choice of index vectors: all of them when few enough,
@@ -943,9 +1019,6 @@ pub fn explore(
         let module = env.module_of(entry).unwrap_or_default().to_owned();
         if let Some((def, _, _)) = env.function(entry) {
             let p = &def.parameters;
-            if p.vararg.is_some() || p.kwarg.is_some() {
-                return Ok(skipped("takes *args or **kwargs".into()));
-            }
             for pd in p
                 .posonlyargs
                 .iter()
@@ -956,8 +1029,9 @@ pub fn explore(
                 if !params.iter().any(|x| x.0 == name) {
                     let default = pd.default.as_deref().and_then(literal_default);
                     params.push((
-                        name,
-                        annotation_type(env, &module, pd.parameter.annotation.as_deref()),
+                        name.clone(),
+                        annotation_type(env, &module, pd.parameter.annotation.as_deref())
+                            .or_else(|| infer_from_usage(def, &name)),
                         default,
                     ));
                 }

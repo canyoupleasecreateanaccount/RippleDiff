@@ -1453,7 +1453,7 @@ fn differential(module: &str, cases: &[(&str, Value)], params: &dyn Fn(&str) -> 
     std::fs::write(out.path().join("m.py"), module).unwrap();
     for (i, (entry, args)) in cases.iter().enumerate() {
         let script = format!(
-            "import enum, json, m\nimport dataclasses, re\ndef mk(cls, fields):\n    if dataclasses.is_dataclass(cls):\n        o = object.__new__(cls)\n        for f in dataclasses.fields(cls):\n            object.__setattr__(o, f.name, fields[f.name] if f.name in fields else f.default)\n        return o\n    if issubclass(cls, tuple):\n        return cls(**fields)\n    o = object.__new__(cls)\n    for k, v in fields.items():\n        setattr(o, k, v)\n    return o\ndef conv(a):\n    if isinstance(a, dict):\n        if 'object' in a:\n            return mk(getattr(m, a['object'].split('.')[1]), {{k: conv(v) for k, v in a.get('fields', {{}}).items()}})\n        if list(a) == ['decimal']:\n            import decimal\n            return decimal.Decimal(a['decimal'])\n        if list(a) == ['date']:\n            import datetime\n            return datetime.date.fromisoformat(a['date'])\n        if list(a) == ['datetime']:\n            import datetime\n            return datetime.datetime.fromisoformat(a['datetime'])\n        if list(a) == ['timedelta']:\n            import datetime\n            return datetime.timedelta(**a['timedelta'])\n        if list(a) == ['enum']:\n            _, c, n = a['enum'].split('.')\n            return getattr(getattr(m, c), n)\n        if list(a) == ['tuple']:\n            return tuple(conv(x) for x in a['tuple'])\n        if list(a) == ['dict']:\n            return {{conv(k): conv(v) for k, v in a['dict']}}\n        return {{k: conv(v) for k, v in a.items()}}\n    if isinstance(a, list):\n        return [conv(x) for x in a]\n    return a\ntry:\n    r = m.{entry}(*[conv(a) for a in json.loads({:?})])\n    t = 'enum' if isinstance(r, enum.Enum) else 'object' if type(r).__module__ == 'm' else 'decimal' if type(r).__name__ == 'Decimal' else type(r).__name__\n    print(json.dumps(['VALUE', t, re.sub(r' at 0x[0-9a-f]+', '', repr(r))]))\nexcept Exception as e:\n    print(json.dumps(['ERROR', type(e).__name__, '']))\n",
+            "import enum, json, m\nimport dataclasses, re\ndef mk(cls, fields):\n    if dataclasses.is_dataclass(cls):\n        o = object.__new__(cls)\n        for f in dataclasses.fields(cls):\n            object.__setattr__(o, f.name, fields[f.name] if f.name in fields else f.default)\n        return o\n    if issubclass(cls, tuple):\n        return cls(**fields)\n    o = object.__new__(cls)\n    for k, v in fields.items():\n        setattr(o, k, v)\n    return o\ndef conv(a):\n    if isinstance(a, dict):\n        if 'object' in a:\n            return mk(getattr(m, a['object'].split('.')[1]), {{k: conv(v) for k, v in a.get('fields', {{}}).items()}})\n        if list(a) == ['int']:\n            return int(a['int'])\n        if list(a) == ['decimal']:\n            import decimal\n            return decimal.Decimal(a['decimal'])\n        if list(a) == ['date']:\n            import datetime\n            return datetime.date.fromisoformat(a['date'])\n        if list(a) == ['datetime']:\n            import datetime\n            return datetime.datetime.fromisoformat(a['datetime'])\n        if list(a) == ['timedelta']:\n            import datetime\n            return datetime.timedelta(**a['timedelta'])\n        if list(a) == ['enum']:\n            _, c, n = a['enum'].split('.')\n            return getattr(getattr(m, c), n)\n        if list(a) == ['tuple']:\n            return tuple(conv(x) for x in a['tuple'])\n        if list(a) == ['dict']:\n            return {{conv(k): conv(v) for k, v in a['dict']}}\n        return {{k: conv(v) for k, v in a.items()}}\n    if isinstance(a, list):\n        return [conv(x) for x in a]\n    return a\ntry:\n    r = m.{entry}(*[conv(a) for a in json.loads({:?})])\n    t = 'enum' if isinstance(r, enum.Enum) else 'object' if type(r).__module__ == 'm' else 'decimal' if type(r).__name__ == 'Decimal' else type(r).__name__\n    print(json.dumps(['VALUE', t, re.sub(r' at 0x[0-9a-f]+', '', repr(r))]))\nexcept Exception as e:\n    print(json.dumps(['ERROR', type(e).__name__, '']))\n",
             args.to_string()
         );
         let py = Command::new("python3")
@@ -2536,6 +2536,237 @@ def tr(n):
         }
     };
     differential(module, &cases, &params2);
+}
+
+/// Big ints, argument binding, more str methods and walrus, against CPython.
+#[test]
+fn second_pilot_constructs_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"LIMIT = 10 ** 30
+POWERS = [10 ** x for x in (3, 6, 100)]
+
+
+def big(n):
+    x = n * 10 ** 20
+    return x, x // 7, x % 7, -x, x > LIMIT, x == 10 ** 20 * n, str(x), abs(-x), x > 1.5e20, sum([x, x])
+
+
+def huge_pow():
+    return 2 ** 100, (-3) ** 41, 2 ** -1, len(str(10 ** 255))
+
+
+def parse_int(s):
+    return int(s) + 1
+
+
+def fmt(n):
+    return "%d|%s" % (n * 10 ** 25, n * 10 ** 25)
+
+
+def kw(a, b=2, *rest, c, d=4, **extra):
+    return a, b, rest, c, d, extra
+
+
+def call_kw(xs, opts):
+    return kw(*xs, c=3, **opts)
+
+
+def call_missing():
+    return kw(1)
+
+
+def call_bad():
+    return kw(1, c=1, c2=5, b=3, **{"b": 9})
+
+
+def walrus(s):
+    if (i := s.find("=")) != -1:
+        return s[:i].strip(" '"), s[i + 1:].strip("\"' ")
+    return s, i
+
+
+def strs(s):
+    return (s.partition(";"), s.rpartition(";"), s.count("a"), s.rfind("a"), s.zfill(8), s.center(9, "*"),
+            s.ljust(7, "."), s.title(), s.capitalize(), s.isdigit(), s.split(";", 1), s.rsplit(";", 1),
+            s.removeprefix("ab"), "1;2\r\n3".splitlines())
+
+
+def index_err(s):
+    return s.index("zz")
+"#;
+    let cases: Vec<(&str, Value)> = vec![
+        ("big", serde_json::json!([3])),
+        ("big", serde_json::json!([-2])),
+        ("huge_pow", serde_json::json!([])),
+        (
+            "parse_int",
+            serde_json::json!(["123456789012345678901234567890"]),
+        ),
+        ("fmt", serde_json::json!([7])),
+        ("call_kw", serde_json::json!([[1, 2, 5, 6], {"z": 1}])),
+        ("call_kw", serde_json::json!([[1], {}])),
+        ("call_missing", serde_json::json!([])),
+        ("call_bad", serde_json::json!([])),
+        ("walrus", serde_json::json!(["charset = 'utf-8'"])),
+        ("walrus", serde_json::json!(["text/html"])),
+        ("strs", serde_json::json!(["ab;cab;a"])),
+        ("strs", serde_json::json!(["-42"])),
+        ("index_err", serde_json::json!(["abc"])),
+    ];
+    let params = |entry: &str| -> Vec<&'static str> {
+        match entry {
+            "big" | "fmt" => vec!["n"],
+            "call_kw" => vec!["xs", "opts"],
+            "huge_pow" | "call_missing" | "call_bad" => vec![],
+            _ => vec!["s"],
+        }
+    };
+    differential(module, &cases, &params);
+}
+
+/// Decorators, closures, custom dunders and classmethods, against CPython.
+#[test]
+fn decorators_and_dunders_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"from functools import total_ordering, wraps
+
+
+def checked(op):
+    @wraps(op)
+    def wrapper(self, other):
+        if not isinstance(other, (type(self), tuple)):
+            return NotImplemented
+        if isinstance(other, tuple):
+            other = type(self)(*other)
+        return op(self, other)
+
+    return wrapper
+
+
+def twice(fn):
+    def inner(x):
+        return fn(fn(x))
+
+    return inner
+
+
+@twice
+def inc(x):
+    return x + 1
+
+
+def adder(n):
+    def add(x):
+        return x + n
+
+    return add
+
+
+@total_ordering
+class Ver:
+    def __init__(self, major, minor=0):
+        self.major = major
+        self.minor = minor
+
+    @classmethod
+    def parse(cls, s):
+        a, b = s.split(".")
+        return cls(int(a), int(b))
+
+    @staticmethod
+    def zero():
+        return Ver(0)
+
+    def key(self):
+        return (self.major, self.minor)
+
+    @checked
+    def __eq__(self, other):
+        return self.key() == other.key()
+
+    @checked
+    def __lt__(self, other):
+        return self.key() < other.key()
+
+    def __hash__(self):
+        return hash(self.key())
+
+    def __str__(self):
+        return f"{self.major}.{self.minor}"
+
+    def __repr__(self):
+        return f"Ver({self.major}, {self.minor})"
+
+    def __getitem__(self, i):
+        return self.key()[i]
+
+    def __len__(self):
+        return 2
+
+    def __add__(self, other):
+        if isinstance(other, int):
+            return Ver(self.major, self.minor + other)
+        return NotImplemented
+
+    def __radd__(self, other):
+        return self.__add__(other)
+
+
+class Empty:
+    def __bool__(self):
+        return False
+
+
+def compare(a, b):
+    x, y = Ver.parse(a), Ver.parse(b)
+    return x < y, x <= y, x > y, x >= y, x == y, x != y, x == (1, 2), str(x), repr(y), f"{x}!", x[1], len(x)
+
+
+def bad_compare(a):
+    return Ver.parse(a) < "1.2"
+
+
+def arith(a):
+    v = Ver.parse(a)
+    return str(v + 3), str(5 + v), str(Ver.zero())
+
+
+def bad_arith(a):
+    return Ver.parse(a) + "x"
+
+
+def closures(n):
+    f = adder(n)
+    return f(10), inc(n), getattr(Ver.parse("1.2"), "minor"), hasattr(Ver(1), "nope"), type(n).__name__
+
+
+def truth():
+    return bool(Empty()), "yes" if Empty() else "no", not Ver(1)
+"#;
+    let cases: Vec<(&str, Value)> = vec![
+        ("compare", serde_json::json!(["1.2", "1.10"])),
+        ("compare", serde_json::json!(["2.0", "2.0"])),
+        ("bad_compare", serde_json::json!(["1.2"])),
+        ("arith", serde_json::json!(["1.2"])),
+        ("bad_arith", serde_json::json!(["1.2"])),
+        ("closures", serde_json::json!([5])),
+        ("truth", serde_json::json!([])),
+    ];
+    let params = |entry: &str| -> Vec<&'static str> {
+        match entry {
+            "compare" => vec!["a", "b"],
+            "closures" => vec!["n"],
+            "truth" => vec![],
+            _ => vec!["a"],
+        }
+    };
+    differential(module, &cases, &params);
 }
 
 #[test]

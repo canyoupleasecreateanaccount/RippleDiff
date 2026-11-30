@@ -61,6 +61,11 @@ pub const SIMULATED_CALLS: &[&str] = &[
     "<builtin>.bool",
     "<builtin>.round",
     "<builtin>.isinstance",
+    "<builtin>.type",
+    "<builtin>.getattr",
+    "<builtin>.hasattr",
+    "<builtin>.callable",
+    "<builtin>.repr",
     "<builtin>.sum",
     "<builtin>.any",
     "<builtin>.all",
@@ -81,6 +86,32 @@ pub const SIMULATED_CALLS: &[&str] = &[
     "<builtin>.str.split",
     "<builtin>.str.replace",
     "<builtin>.str.join",
+    "<builtin>.str.find",
+    "<builtin>.str.rfind",
+    "<builtin>.str.index",
+    "<builtin>.str.rindex",
+    "<builtin>.str.count",
+    "<builtin>.str.partition",
+    "<builtin>.str.rpartition",
+    "<builtin>.str.isdigit",
+    "<builtin>.str.isalpha",
+    "<builtin>.str.isalnum",
+    "<builtin>.str.isspace",
+    "<builtin>.str.islower",
+    "<builtin>.str.isupper",
+    "<builtin>.str.isdecimal",
+    "<builtin>.str.isnumeric",
+    "<builtin>.str.capitalize",
+    "<builtin>.str.title",
+    "<builtin>.str.swapcase",
+    "<builtin>.str.removeprefix",
+    "<builtin>.str.removesuffix",
+    "<builtin>.str.zfill",
+    "<builtin>.str.ljust",
+    "<builtin>.str.rjust",
+    "<builtin>.str.center",
+    "<builtin>.str.rsplit",
+    "<builtin>.str.splitlines",
     "<builtin>.list.append",
     "<builtin>.list.extend",
     "<builtin>.list.insert",
@@ -213,6 +244,12 @@ pub struct Interp<'s> {
     path_cache: HashMap<(String, u32, u32, u8), String>,
     /// Assumptions the run relied on (for example untranslated gettext).
     notes: std::collections::BTreeSet<String>,
+    /// The next `invoke` calls the `def` itself (not its decorated form).
+    raw_next: bool,
+    /// Closure variables for the next `invoke`.
+    pending_capture: Option<Vec<(String, Val)>>,
+    /// Call depth of the function being evaluated (for dunder calls).
+    depth_now: usize,
 }
 
 fn literal(expr: &Expr) -> Option<Value> {
@@ -253,6 +290,9 @@ impl<'s> Interp<'s> {
             reason: None,
             path_cache: HashMap::new(),
             notes: std::collections::BTreeSet::new(),
+            raw_next: false,
+            pending_capture: None,
+            depth_now: 0,
         }
     }
 
@@ -367,9 +407,58 @@ impl<'s> Interp<'s> {
                 msg: "maximum recursion depth exceeded".into(),
             });
         }
+        let raw = std::mem::take(&mut self.raw_next);
+        let captured = self.pending_capture.take();
         let Some((def, root, module)) = self.snap.function(symbol) else {
             return Ok(self.unknown(format!("no source for {symbol}")));
         };
+        if captured.is_none()
+            && let Some((owner, _)) = symbol.rsplit_once('.')
+            && self.snap.function(owner).is_some()
+            && !self.snap.is_method(symbol)
+        {
+            // A nested function needs the variables of its enclosing call.
+            return Ok(self.unknown(format!(
+                "{symbol} is a nested function called without its enclosing scope"
+            )));
+        }
+        if !raw
+            && def
+                .decorator_list
+                .iter()
+                .any(|d| !is_method_kind_decorator(&d.expression))
+        {
+            // Call what the decorators made of the function.
+            let module_name = self.snap.module_of(symbol).unwrap_or_default().to_owned();
+            let mut value = Value::Func(std::rc::Rc::new(value::FuncVal {
+                symbol: symbol.to_owned(),
+                captured: Vec::new(),
+                bound: None,
+                raw: true,
+            }));
+            for d in def.decorator_list.iter().rev() {
+                if is_method_kind_decorator(&d.expression) {
+                    continue;
+                }
+                match self.decorate_static(&module_name, &d.expression, value, depth)? {
+                    Some(v) => value = v,
+                    None => {
+                        let text = module.text[d.expression.range()].to_owned();
+                        return Ok(self.unknown(format!(
+                            "decorator @{text} is outside the simulation subset"
+                        )));
+                    }
+                }
+            }
+            let (args, kwargs) = match binding {
+                Binding::Call { args, kwargs } => (args, kwargs),
+                Binding::Named(values) => (
+                    Vec::new(),
+                    values.into_iter().map(|(k, v, _, _)| (k, v)).collect(),
+                ),
+            };
+            return self.call_value(&value, args, kwargs, depth);
+        }
         let mut frame = Frame {
             symbol: symbol.to_owned(),
             root,
@@ -383,73 +472,143 @@ impl<'s> Interp<'s> {
         };
         self.entered.entry(symbol.to_owned()).or_insert(false);
         let p = &def.parameters;
-        if p.vararg.is_some() || p.kwarg.is_some() || !p.kwonlyargs.is_empty() {
-            frame.blocked = Some(format!(
-                "{symbol}: *args, **kwargs and keyword-only parameters are outside the subset"
-            ));
-            self.entered.insert(symbol.to_owned(), true);
-            let reason = frame.blocked.clone().unwrap_or_default();
-            return Ok(self.unknown(reason));
-        }
-        let all: Vec<&ast::ParameterWithDefault> =
+        let positional: Vec<&ast::ParameterWithDefault> =
             p.posonlyargs.iter().chain(p.args.iter()).collect();
+        let keyword_only: Vec<&ast::ParameterWithDefault> = p.kwonlyargs.iter().collect();
+        let vararg = p.vararg.as_ref().map(|v| v.name.id.to_string());
+        let kwarg = p.kwarg.as_ref().map(|v| v.name.id.to_string());
         let mut bound: Vec<(String, Val, Provenance, Option<String>)> = Vec::new();
+        let short = symbol.rsplit('.').next().unwrap_or(symbol).to_owned();
+        let type_error = |msg: String| Abort::Raise {
+            exc: "TypeError".into(),
+            msg,
+        };
         match binding {
-            Binding::Named(values) => bound = values,
-            Binding::Call { args, kwargs } => {
-                if args.len() > all.len() {
-                    return Err(Abort::Raise {
-                        exc: "TypeError".into(),
-                        msg: format!(
-                            "{symbol}() takes {} positional arguments but {} were given",
-                            all.len(),
-                            args.len()
-                        ),
-                    });
-                }
-                for (pd, v) in all.iter().zip(args) {
+            Binding::Named(values) => {
+                bound = values;
+                // A scenario may leave *args and **kwargs out: they are empty.
+                if let Some(v) = &vararg
+                    && !bound.iter().any(|b| &b.0 == v)
+                {
                     bound.push((
-                        pd.parameter.name.id.to_string(),
-                        v,
+                        v.clone(),
+                        Some(Value::tuple(Vec::new())),
+                        Provenance::Default,
+                        None,
+                    ));
+                }
+                if let Some(k) = &kwarg
+                    && !bound.iter().any(|b| &b.0 == k)
+                {
+                    bound.push((
+                        k.clone(),
+                        Some(Value::dict(Vec::new())),
+                        Provenance::Default,
+                        None,
+                    ));
+                }
+            }
+            Binding::Call { args, kwargs } => {
+                let mut extra = Vec::new();
+                for (i, v) in args.into_iter().enumerate() {
+                    match positional.get(i) {
+                        Some(pd) => bound.push((
+                            pd.parameter.name.id.to_string(),
+                            v,
+                            Provenance::Computed,
+                            None,
+                        )),
+                        None if vararg.is_some() => extra.push(v),
+                        None => {
+                            return Err(type_error(format!(
+                                "{short}() takes {} positional arguments but more were given",
+                                positional.len()
+                            )));
+                        }
+                    }
+                }
+                if let Some(v) = &vararg {
+                    let items: Option<Vec<Value>> = extra.into_iter().collect();
+                    bound.push((
+                        v.clone(),
+                        items.map(Value::tuple),
                         Provenance::Computed,
                         None,
                     ));
                 }
+                let mut rest: Vec<(Value, Value)> = Vec::new();
+                let mut rest_known = true;
                 for (name, v) in kwargs {
-                    if !all.iter().any(|pd| pd.parameter.name.id.as_str() == name) {
-                        return Err(Abort::Raise {
-                            exc: "TypeError".into(),
-                            msg: format!("{symbol}() got an unexpected keyword argument '{name}'"),
-                        });
+                    let posonly = p
+                        .posonlyargs
+                        .iter()
+                        .any(|pd| pd.parameter.name.id.as_str() == name);
+                    let named = !posonly
+                        && (positional
+                            .iter()
+                            .any(|pd| pd.parameter.name.id.as_str() == name)
+                            || keyword_only
+                                .iter()
+                                .any(|pd| pd.parameter.name.id.as_str() == name));
+                    if named {
+                        if bound.iter().any(|b| b.0 == name) {
+                            return Err(type_error(format!(
+                                "{short}() got multiple values for argument '{name}'"
+                            )));
+                        }
+                        bound.push((name, v, Provenance::Computed, None));
+                    } else if kwarg.is_some() {
+                        match v {
+                            Some(v) => rest.push((Value::str(&name), v)),
+                            None => rest_known = false,
+                        }
+                    } else if posonly {
+                        return Err(type_error(format!(
+                            "{short}() got some positional-only arguments passed as keyword arguments: '{name}'"
+                        )));
+                    } else {
+                        return Err(type_error(format!(
+                            "{short}() got an unexpected keyword argument '{name}'"
+                        )));
                     }
-                    if bound.iter().any(|b| b.0 == name) {
-                        return Err(Abort::Raise {
-                            exc: "TypeError".into(),
-                            msg: format!("{symbol}() got multiple values for argument '{name}'"),
-                        });
-                    }
-                    bound.push((name, v, Provenance::Computed, None));
                 }
-                for pd in &all {
+                if let Some(k) = &kwarg {
+                    bound.push((
+                        k.clone(),
+                        rest_known.then(|| Value::dict(rest)),
+                        Provenance::Computed,
+                        None,
+                    ));
+                }
+                for pd in positional.iter().chain(keyword_only.iter()) {
                     let name = pd.parameter.name.id.to_string();
                     if bound.iter().any(|b| b.0 == name) {
                         continue;
                     }
-                    match pd.default.as_deref().map(|d| (d, literal(d))) {
-                        Some((_, Some(v))) => {
-                            bound.push((name, Some(v), Provenance::Default, None))
-                        }
-                        Some((_, None)) => bound.push((
-                            name.clone(),
-                            None,
-                            Provenance::Default,
-                            Some(format!("non-literal default for '{name}' is not evaluated")),
-                        )),
+                    match pd.default.as_deref() {
+                        Some(d) => match self.default_value(&frame, d) {
+                            Some(v) => bound.push((name, Some(v), Provenance::Default, None)),
+                            None => bound.push((
+                                name.clone(),
+                                None,
+                                Provenance::Default,
+                                Some(format!(
+                                    "the default of '{name}' is not a literal or a constant"
+                                )),
+                            )),
+                        },
                         None => {
-                            return Err(Abort::Raise {
-                                exc: "TypeError".into(),
-                                msg: format!("{symbol}() missing required argument: '{name}'"),
-                            });
+                            let kind = if keyword_only
+                                .iter()
+                                .any(|k| k.parameter.name.id == pd.parameter.name.id)
+                            {
+                                "keyword-only argument"
+                            } else {
+                                "positional argument"
+                            };
+                            return Err(type_error(format!(
+                                "{short}() missing 1 required {kind}: '{name}'"
+                            )));
                         }
                     }
                 }
@@ -472,7 +631,12 @@ impl<'s> Interp<'s> {
             );
             frame.env.insert(name, v);
         }
+        for (name, v) in captured.into_iter().flatten() {
+            frame.env.entry(name).or_insert(v);
+        }
+        let outer_depth = std::mem::replace(&mut self.depth_now, depth);
         let ctl = self.block(&mut frame, &def.body, depth);
+        self.depth_now = outer_depth;
         let out = match ctl {
             Err(e) => Err(e),
             Ok(Ctl::Return(v)) => Ok(v),
@@ -496,6 +660,22 @@ impl<'s> Interp<'s> {
             }
             match stmt {
                 Stmt::Pass(_) => {}
+                Stmt::FunctionDef(d) => {
+                    let name = d.name.id.to_string();
+                    let captured: Vec<(String, Val)> =
+                        f.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    let mut value = Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                        symbol: format!("{}.{name}", f.symbol),
+                        captured,
+                        bound: None,
+                        raw: true,
+                    })));
+                    for dec in d.decorator_list.iter().rev() {
+                        let Some(v) = value.clone() else { break };
+                        value = self.decorate_in_frame(f, &dec.expression, v, depth)?;
+                    }
+                    f.env.insert(name, value);
+                }
                 Stmt::Expr(s) => {
                     self.eval(f, &s.value, depth)?;
                 }
@@ -678,6 +858,10 @@ impl<'s> Interp<'s> {
                         self.step()?;
                         let id = self.id(f, "cond", s.test.range(), b'e');
                         let v = self.eval(f, &s.test, depth);
+                        let v = match v {
+                            Ok(x) => self.truth_value(x),
+                            e => e,
+                        };
                         let rec = match &v {
                             Ok(x) => Ok(x.as_ref().map(|x| Value::Bool(x.truthy()))),
                             Err(Abort::Raise { exc, msg }) => Err(Abort::Raise {
@@ -750,6 +934,10 @@ impl<'s> Interp<'s> {
                             Some(t) => {
                                 let id = self.id(f, "cond", t.range(), b'e');
                                 let v = self.eval(f, t, depth);
+                                let v = match v {
+                                    Ok(x) => self.truth_value(x),
+                                    e => e,
+                                };
                                 let truth = v
                                     .as_ref()
                                     .ok()
@@ -926,12 +1114,16 @@ impl<'s> Interp<'s> {
             Operator::Div => BinOp::Div,
             Operator::FloorDiv => BinOp::FloorDiv,
             Operator::Mod => BinOp::Mod,
+            Operator::Pow => BinOp::Pow,
             other => {
                 return Ok(self.unknown(format!(
                     "operator {other:?} is outside the simulation subset"
                 )));
             }
         };
+        if let Some(r) = self.object_binop(op, &l, &r)? {
+            return Ok(r);
+        }
         self.flow(value::binop(op, &l, &r))
     }
 
@@ -968,6 +1160,7 @@ impl<'s> Interp<'s> {
                     .and_then(|full| self.snap.enums().constant(&full).or_else(|| stdlib_constant(&full)))
                 {
                     Some(v) => Ok(Some(v)),
+                    None if self.name_value(f, n.id.as_str()).is_some() => Ok(self.name_value(f, n.id.as_str())),
                     None => Ok(self.unknown(format!(
                         "name '{}' is not a local of {} or a module constant",
                         n.id, f.symbol
@@ -983,7 +1176,7 @@ impl<'s> Interp<'s> {
                 let v = self.eval(f, &u.operand, depth)?;
                 let Some(v) = v else { return Ok(None) };
                 match u.op {
-                    UnaryOp::Not => Ok(Some(Value::Bool(!v.truthy()))),
+                    UnaryOp::Not => Ok(self.truth_value(Some(v))?.map(|b| Value::Bool(!b.truthy()))),
                     UnaryOp::USub => self.flow(value::negate(&v)),
                     UnaryOp::UAdd => match v {
                         Value::Int(_) | Value::Bool(_) | Value::Float(_) => {
@@ -1011,9 +1204,15 @@ impl<'s> Interp<'s> {
                         }
                         return Ok(None);
                     };
+                    let Some(tv) = self.truth_value(Some(v))? else {
+                        if i + 1 < b.values.len() {
+                            f.blocked = Some("unknown truth value: short-circuit cannot be decided".into());
+                        }
+                        return Ok(None);
+                    };
                     let stop = match b.op {
-                        ast::BoolOp::And => !v.truthy(),
-                        ast::BoolOp::Or => v.truthy(),
+                        ast::BoolOp::And => !tv.truthy(),
+                        ast::BoolOp::Or => tv.truthy(),
                     };
                     if stop {
                         break;
@@ -1054,6 +1253,9 @@ impl<'s> Interp<'s> {
                     } else {
                         let right = self.eval(f, right_expr, depth)?;
                         let custom = match (&left, &right) {
+                            (Some(l), Some(r)) if is_custom_object(l) || is_custom_object(r) => {
+                                Some(self.object_compare(op, l, r)?)
+                            }
                             (Some(l), Some(r)) => self.enum_order(op, l, r, depth)?,
                             _ => None,
                         };
@@ -1070,6 +1272,12 @@ impl<'s> Interp<'s> {
                                 ast::CmpOp::Eq => value::compare(CmpOp::Eq, l, r),
                                 ast::CmpOp::NotEq => value::compare(CmpOp::NotEq, l, r),
                                 ast::CmpOp::Is | ast::CmpOp::IsNot => value::identical(l, r),
+                                ast::CmpOp::In | ast::CmpOp::NotIn if has_method(self.snap, r, "__contains__") => {
+                                    match self.call_dunder(r, "__contains__", vec![Some(l.clone())])? {
+                                        Some(v) => Flow::Value(Value::Bool(v.truthy())),
+                                        None => Flow::Unknown(self.reason.clone().unwrap_or_default()),
+                                    }
+                                }
                                 ast::CmpOp::In | ast::CmpOp::NotIn => value::contains(l, r),
                             },
                             _ => Flow::Unknown(String::new()),
@@ -1127,6 +1335,33 @@ impl<'s> Interp<'s> {
                 }
                 let obj = self.eval(f, &a.value, depth)?;
                 let Some(obj) = obj else { return Ok(None) };
+                if let Value::Func(fv) = &obj {
+                    return match a.attr.id.as_str() {
+                        "__name__" | "__qualname__" => Ok(Some(Value::str(fv.symbol.rsplit('.').next().unwrap_or(&fv.symbol)))),
+                        other => Ok(self.unknown(format!("attribute .{other} of a function is outside the simulation subset"))),
+                    };
+                }
+                if let Value::Class(c) = &obj {
+                    let attr = a.attr.id.as_str();
+                    if attr == "__name__" {
+                        return Ok(Some(Value::str(c.rsplit('.').next().unwrap_or(c))));
+                    }
+                    if let Some(v) = self.snap.enums().class_attr(c, attr) {
+                        return Ok(Some(v));
+                    }
+                    if let Some((symbol, kind)) = self.snap.enums().find_method(c, attr).map(|(s, k)| (s, k.to_owned())) {
+                        return Ok(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                            symbol,
+                            captured: Vec::new(),
+                            bound: (kind == "classmethod").then(|| obj.clone()),
+                            raw: false,
+                        }))));
+                    }
+                    if let Some(m) = self.snap.enums().member(c, attr) {
+                        return Ok(Some(m));
+                    }
+                    return Ok(self.unknown(format!("attribute .{attr} of class {c} is outside the simulation subset")));
+                }
                 if let Value::Object(o) = &obj
                     && a.attr.id.as_str() != "__class__"
                 {
@@ -1143,9 +1378,17 @@ impl<'s> Interp<'s> {
                                 depth + 1,
                             );
                         }
-                        return Ok(self.unknown(format!(
-                            "the bound method {attr} as a value is outside the simulation subset"
-                        )));
+                        let bound = if kind == "classmethod" {
+                            Value::Class(o.class.as_str().into())
+                        } else {
+                            obj.clone()
+                        };
+                        return Ok(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                            symbol,
+                            captured: Vec::new(),
+                            bound: (kind != "staticmethod").then_some(bound),
+                            raw: false,
+                        }))));
                     }
                     if let Some(v) = self.snap.enums().class_attr(&o.class, attr) {
                         return Ok(Some(v));
@@ -1187,6 +1430,7 @@ impl<'s> Interp<'s> {
             }
             Expr::If(i) => {
                 let t = self.eval(f, &i.test, depth)?;
+                let t = self.truth_value(t)?;
                 match t {
                     Some(t) if t.truthy() => self.eval(f, &i.body, depth),
                     Some(_) => self.eval(f, &i.orelse, depth),
@@ -1259,6 +1503,9 @@ impl<'s> Interp<'s> {
                     return self.flow(value::slice(&obj, &lo, &hi, &st));
                 }
                 let Some(key) = self.eval(f, &s.slice, depth)? else { return Ok(None) };
+                if has_method(self.snap, &obj, "__getitem__") {
+                    return self.call_dunder(&obj, "__getitem__", vec![Some(key)]);
+                }
                 self.flow(value::index(&obj, &key))
             }
             Expr::ListComp(c) => {
@@ -1284,6 +1531,16 @@ impl<'s> Interp<'s> {
                         Ok(Some(out))
                     }
                 }
+            }
+            Expr::Named(n) => {
+                let v = self.eval(f, &n.value, depth)?;
+                if let Some(ctl) = self.assign(f, &n.target, v.clone(), depth)? {
+                    if let Ctl::Blocked(r) = ctl {
+                        f.blocked = Some(r);
+                    }
+                    return Ok(None);
+                }
+                Ok(v)
             }
             Expr::Generator(_) => Ok(self.unknown(
                 "generator expressions are simulated only as the argument of sum, min, max, any, all, sorted, list, tuple or str.join",
@@ -1390,6 +1647,450 @@ impl<'s> Interp<'s> {
             _ => Ok(Some(Ctl::Blocked(format!(
                 "assignment to {} is outside the simulation subset",
                 f.module.text[target.range()].to_owned()
+            )))),
+        }
+    }
+
+    /// A parameter default that can be known without running module code:
+    /// a literal, a tuple of literals, or a module constant / Enum member.
+    fn default_value(&self, f: &Frame<'_>, d: &Expr) -> Option<Value> {
+        if let Some(v) = literal(d) {
+            return Some(v);
+        }
+        match d {
+            Expr::Tuple(t) => t
+                .elts
+                .iter()
+                .map(|e| self.default_value(f, e))
+                .collect::<Option<Vec<_>>>()
+                .map(Value::tuple),
+            Expr::Name(_) | Expr::Attribute(_) => {
+                let parts = dotted(d)?;
+                let full = self.snap.enums().resolve(&f.module_name, &parts)?;
+                self.snap
+                    .enums()
+                    .constant(&full)
+                    .or_else(|| self.snap.enums().member_by_symbol(&full))
+                    .or_else(|| stdlib_constant(&full))
+            }
+            _ => None,
+        }
+    }
+
+    /// Call a dunder method of an object value.
+    fn call_dunder(&mut self, obj: &Value, name: &str, args: Vec<Val>) -> R<Val> {
+        let class = match obj {
+            Value::Object(o) => o.class.clone(),
+            Value::Enum(m) => m.class.clone(),
+            _ => return Ok(None),
+        };
+        let Some((symbol, _)) = self.snap.enums().find_method(&class, name) else {
+            return Ok(None);
+        };
+        let mut all = vec![Some(obj.clone())];
+        all.extend(args);
+        let depth = self.depth_now;
+        self.invoke(
+            &symbol,
+            Binding::Call {
+                args: all,
+                kwargs: Vec::new(),
+            },
+            depth + 1,
+        )
+    }
+
+    /// The truth of a value, calling `__bool__` or `__len__` of objects.
+    fn truth_value(&mut self, v: Val) -> R<Val> {
+        let Some(v) = v else { return Ok(None) };
+        if has_method(self.snap, &v, "__bool__") {
+            return Ok(self
+                .call_dunder(&v, "__bool__", Vec::new())?
+                .map(|b| Value::Bool(b.truthy())));
+        }
+        if has_method(self.snap, &v, "__len__") {
+            return Ok(self
+                .call_dunder(&v, "__len__", Vec::new())?
+                .map(|n| Value::Bool(n.truthy())));
+        }
+        Ok(Some(v))
+    }
+
+    /// `str(obj)` / `repr(obj)` through `__str__` and `__repr__`.
+    fn str_of(&mut self, v: &Value, repr: bool) -> R<Option<String>> {
+        let method = if !repr && has_method(self.snap, v, "__str__") {
+            Some("__str__")
+        } else if has_method(self.snap, v, "__repr__") {
+            Some("__repr__")
+        } else {
+            None
+        };
+        match method {
+            Some(m) => match self.call_dunder(v, m, Vec::new())? {
+                Some(Value::Str(s)) => Ok(Some(s.to_string())),
+                Some(other) => Err(Abort::Raise {
+                    exc: "TypeError".into(),
+                    msg: format!("{m} returned non-string (type {})", other.type_name()),
+                }),
+                None => Ok(None),
+            },
+            None if repr => Ok(Some(v.to_string())),
+            None => match value::to_str(v) {
+                Some(s) => Ok(Some(s)),
+                None => {
+                    self.reason = Some(format!("str() of {v} is outside the simulation subset"));
+                    Ok(None)
+                }
+            },
+        }
+    }
+
+    /// Rich comparison with objects that define comparison methods,
+    /// including reflected methods, `NotImplemented`, the default `__ne__`
+    /// and `functools.total_ordering`.
+    fn object_compare(&mut self, op: &ast::CmpOp, l: &Value, r: &Value) -> R<Val> {
+        let (name, reflected) = match op {
+            ast::CmpOp::Lt => ("__lt__", "__gt__"),
+            ast::CmpOp::LtE => ("__le__", "__ge__"),
+            ast::CmpOp::Gt => ("__gt__", "__lt__"),
+            ast::CmpOp::GtE => ("__ge__", "__le__"),
+            ast::CmpOp::Eq => ("__eq__", "__eq__"),
+            ast::CmpOp::NotEq => ("__ne__", "__ne__"),
+            _ => return Ok(None),
+        };
+        let not_implemented = |v: &Value| matches!(v, Value::Class(c) if &**c == "NotImplemented");
+        let first = self.rich_call(l, name, r)?;
+        match first {
+            Some(None) => return Ok(None),
+            Some(Some(v)) if !not_implemented(&v) => return Ok(Some(v)),
+            _ => {}
+        }
+        let second = self.rich_call(r, reflected, l)?;
+        match second {
+            Some(None) => return Ok(None),
+            Some(Some(v)) if !not_implemented(&v) => return Ok(Some(v)),
+            _ => {}
+        }
+        let same = matches!(value::identical(l, r), Flow::Value(Value::Bool(true)));
+        match op {
+            ast::CmpOp::Eq => Ok(Some(Value::Bool(same))),
+            ast::CmpOp::NotEq => Ok(Some(Value::Bool(!same))),
+            _ => Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: format!(
+                    "'{}' not supported between instances of '{}' and '{}'",
+                    match op {
+                        ast::CmpOp::Lt => "<",
+                        ast::CmpOp::LtE => "<=",
+                        ast::CmpOp::Gt => ">",
+                        _ => ">=",
+                    },
+                    l.type_name(),
+                    r.type_name()
+                ),
+            }),
+        }
+    }
+
+    /// One rich comparison method of `a` (derived where Python derives it):
+    /// `None` when `a` has no such method.
+    fn rich_call(&mut self, a: &Value, name: &str, b: &Value) -> R<Option<Val>> {
+        if has_method(self.snap, a, name) {
+            return Ok(Some(self.call_dunder(a, name, vec![Some(b.clone())])?));
+        }
+        // object.__ne__ inverts __eq__.
+        if name == "__ne__" && has_method(self.snap, a, "__eq__") {
+            let eq = self.call_dunder(a, "__eq__", vec![Some(b.clone())])?;
+            return Ok(Some(eq.map(|v| match v {
+                Value::Class(c) if &*c == "NotImplemented" => Value::Class(c),
+                other => Value::Bool(!other.truthy()),
+            })));
+        }
+        let Value::Object(o) = a else { return Ok(None) };
+        let total = self
+            .snap
+            .enums()
+            .record_def(&o.class)
+            .is_some_and(|r| r.total_ordering);
+        if !total
+            || !has_method(self.snap, a, "__lt__")
+            || !matches!(name, "__gt__" | "__le__" | "__ge__")
+        {
+            return Ok(None);
+        }
+        let Some(lt) = self.call_dunder(a, "__lt__", vec![Some(b.clone())])? else {
+            return Ok(Some(None));
+        };
+        if matches!(&lt, Value::Class(c) if &**c == "NotImplemented") {
+            return Ok(Some(Some(lt)));
+        }
+        let eq = match self.object_compare(&ast::CmpOp::Eq, a, b)? {
+            Some(v) => v.truthy(),
+            None => return Ok(Some(None)),
+        };
+        Ok(Some(Some(Value::Bool(match name {
+            "__gt__" => !lt.truthy() && !eq,
+            "__le__" => lt.truthy() || eq,
+            _ => !lt.truthy(),
+        }))))
+    }
+
+    /// Arithmetic with objects that define `__add__`, `__radd__`, ...
+    fn object_binop(&mut self, op: BinOp, l: &Value, r: &Value) -> R<Option<Val>> {
+        if !matches!(l, Value::Object(_)) && !matches!(r, Value::Object(_)) {
+            return Ok(None);
+        }
+        let (name, rname) = match op {
+            BinOp::Add => ("__add__", "__radd__"),
+            BinOp::Sub => ("__sub__", "__rsub__"),
+            BinOp::Mul => ("__mul__", "__rmul__"),
+            BinOp::Div => ("__truediv__", "__rtruediv__"),
+            BinOp::FloorDiv => ("__floordiv__", "__rfloordiv__"),
+            BinOp::Mod => ("__mod__", "__rmod__"),
+            BinOp::Pow => ("__pow__", "__rpow__"),
+        };
+        let not_implemented = |v: &Value| matches!(v, Value::Class(c) if &**c == "NotImplemented");
+        if has_method(self.snap, l, name) {
+            match self.call_dunder(l, name, vec![Some(r.clone())])? {
+                Some(v) if not_implemented(&v) => {}
+                other => return Ok(Some(other)),
+            }
+        }
+        if has_method(self.snap, r, rname) {
+            match self.call_dunder(r, rname, vec![Some(l.clone())])? {
+                Some(v) if not_implemented(&v) => {}
+                other => return Ok(Some(other)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// A module-level name as a value: a function, a class, or a builtin type.
+    fn name_value(&self, f: &Frame<'_>, name: &str) -> Val {
+        if let Some(full) = self.resolve_in(f, &[name]) {
+            if self.snap.function(&full).is_some() && !self.snap.is_method(&full) {
+                return Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                    symbol: full,
+                    captured: Vec::new(),
+                    bound: None,
+                    raw: false,
+                })));
+            }
+            if self.snap.enums().records.contains_key(&full)
+                || self.snap.enums().classes.contains_key(&full)
+            {
+                return Some(Value::Class(full.as_str().into()));
+            }
+            return None;
+        }
+        matches!(
+            name,
+            "int"
+                | "float"
+                | "str"
+                | "bool"
+                | "list"
+                | "tuple"
+                | "dict"
+                | "bytes"
+                | "object"
+                | "set"
+                | "NotImplemented"
+        )
+        .then(|| Value::Class(name.into()))
+    }
+
+    /// Call a function or class held in a value.
+    fn call_value(
+        &mut self,
+        fv: &Value,
+        args: Vec<Val>,
+        kwargs: Vec<(String, Val)>,
+        depth: usize,
+    ) -> R<Val> {
+        match fv {
+            Value::Func(func) => {
+                let mut all = Vec::new();
+                if let Some(b) = &func.bound {
+                    all.push(Some(b.clone()));
+                }
+                all.extend(args);
+                self.raw_next = func.raw;
+                self.pending_capture = Some(func.captured.clone());
+                self.invoke(&func.symbol, Binding::Call { args: all, kwargs }, depth + 1)
+            }
+            Value::Class(c) if self.snap.enums().records.contains_key(&**c) => {
+                self.construct(c, args, kwargs, depth)
+            }
+            Value::Class(c) if self.snap.enums().classes.contains_key(&**c) => {
+                let [Some(v)] = args.as_slice() else {
+                    return Ok(None);
+                };
+                match self.snap.enums().by_value(c, v) {
+                    Ok(m) => Ok(Some(m)),
+                    Err(Some(msg)) => Err(Abort::Raise {
+                        exc: "ValueError".into(),
+                        msg,
+                    }),
+                    Err(None) => Ok(None),
+                }
+            }
+            Value::Class(c) => {
+                if args.iter().any(Option::is_none) || !kwargs.is_empty() {
+                    return Ok(None);
+                }
+                let known: Vec<Value> = args.into_iter().flatten().collect();
+                let flow = match (&**c, known.as_slice()) {
+                    ("int", [v]) => value::to_int(v),
+                    ("float", [v]) => value::to_float(v),
+                    ("str", [v]) => match value::to_str(v) {
+                        Some(s) => Flow::Value(Value::str(&s)),
+                        None => {
+                            Flow::Unknown(format!("str() of {v} is outside the simulation subset"))
+                        }
+                    },
+                    ("bool", [v]) => Flow::Value(Value::Bool(v.truthy())),
+                    ("list", []) => Flow::Value(Value::list(Vec::new())),
+                    ("dict", []) => Flow::Value(Value::dict(Vec::new())),
+                    ("tuple", []) => Flow::Value(Value::tuple(Vec::new())),
+                    ("list" | "tuple", [v]) => match value::iterate(v) {
+                        Ok(items) => Flow::Value(if &**c == "list" {
+                            Value::list(items)
+                        } else {
+                            Value::tuple(items)
+                        }),
+                        Err(e) => e,
+                    },
+                    _ => Flow::Unknown(format!(
+                        "calling {c}() this way is outside the simulation subset"
+                    )),
+                };
+                self.flow(flow)
+            }
+            other => Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: format!("'{}' object is not callable", other.type_name()),
+            }),
+        }
+    }
+
+    /// Apply a decorator written at module or class level.
+    fn decorate_static(&mut self, module: &str, expr: &Expr, func: Value, depth: usize) -> R<Val> {
+        let (head, call) = match expr {
+            Expr::Call(c) => (c.func.as_ref(), Some(c)),
+            other => (other, None),
+        };
+        let full = dotted(head).and_then(|p| self.snap.enums().resolve(module, &p));
+        if full.as_deref().is_some_and(is_identity_decorator) {
+            return Ok(Some(func));
+        }
+        let Some(full) = full.filter(|s| self.snap.function(s).is_some()) else {
+            return Ok(None);
+        };
+        let factory = Value::Func(std::rc::Rc::new(value::FuncVal {
+            symbol: full,
+            captured: Vec::new(),
+            bound: None,
+            raw: false,
+        }));
+        let decorator = match call {
+            None => factory,
+            Some(c) => {
+                // `@retry(3)`: arguments must be literals or module constants.
+                let mut args = Vec::new();
+                for a in c.arguments.args.iter() {
+                    let v = literal(a).or_else(|| {
+                        let parts = dotted(a)?;
+                        let s = self.snap.enums().resolve(module, &parts)?;
+                        self.snap.enums().constant(&s)
+                    });
+                    match v {
+                        Some(v) => args.push(Some(v)),
+                        None => return Ok(None),
+                    }
+                }
+                let mut kwargs = Vec::new();
+                for k in c.arguments.keywords.iter() {
+                    match (&k.arg, literal(&k.value)) {
+                        (Some(n), Some(v)) => kwargs.push((n.id.to_string(), Some(v))),
+                        _ => return Ok(None),
+                    }
+                }
+                match self.call_value(&factory, args, kwargs, depth)? {
+                    Some(d) => d,
+                    None => return Ok(None),
+                }
+            }
+        };
+        self.call_value(&decorator, vec![Some(func)], Vec::new(), depth)
+    }
+
+    /// Apply a decorator inside a function body (nested defs).
+    fn decorate_in_frame(
+        &mut self,
+        f: &mut Frame<'_>,
+        expr: &Expr,
+        func: Value,
+        depth: usize,
+    ) -> R<Val> {
+        let head = match expr {
+            Expr::Call(c) => c.func.as_ref(),
+            other => other,
+        };
+        if dotted(head)
+            .filter(|p| !shadowed(f, p[0]))
+            .and_then(|p| self.resolve_in(f, &p))
+            .as_deref()
+            .is_some_and(is_identity_decorator)
+        {
+            return Ok(Some(func));
+        }
+        let Some(decorator) = self.eval(f, expr, depth)? else {
+            return Ok(None);
+        };
+        self.call_value(&decorator, vec![Some(func)], Vec::new(), depth)
+    }
+
+    /// `getattr(obj, name)`: `None` when absent, `Some(None)` when unknown.
+    fn get_attribute(&mut self, obj: &Value, name: &str, depth: usize) -> R<Option<Val>> {
+        match obj {
+            Value::Object(o) => {
+                if let Some(v) = o.get(name) {
+                    return Ok(Some(Some(v)));
+                }
+                if let Some((symbol, kind)) = self
+                    .snap
+                    .enums()
+                    .find_method(&o.class, name)
+                    .map(|(s, k)| (s, k.to_owned()))
+                {
+                    if kind == "property" {
+                        return Ok(Some(self.invoke(
+                            &symbol,
+                            Binding::Call {
+                                args: vec![Some(obj.clone())],
+                                kwargs: Vec::new(),
+                            },
+                            depth + 1,
+                        )?));
+                    }
+                    return Ok(Some(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                        symbol,
+                        captured: Vec::new(),
+                        bound: (kind != "staticmethod").then(|| obj.clone()),
+                        raw: false,
+                    })))));
+                }
+                Ok(self.snap.enums().class_attr(&o.class, name).map(Some))
+            }
+            Value::Func(fv) if matches!(name, "__name__" | "__qualname__") => Ok(Some(Some(
+                Value::str(fv.symbol.rsplit('.').next().unwrap_or(&fv.symbol)),
+            ))),
+            Value::Enum(m) if name == "name" => Ok(Some(Some(Value::str(&m.name)))),
+            Value::Enum(m) if name == "value" => Ok(Some(m.value.clone())),
+            _ => Ok(Some(self.unknown(format!(
+                "getattr on a {} is outside the simulation subset",
+                obj.type_name()
             )))),
         }
     }
@@ -1514,6 +2215,7 @@ impl<'s> Interp<'s> {
             },
             attrs: std::cell::RefCell::new(Vec::new()),
             unresolved: false,
+            custom: self.snap.enums().is_custom(class),
         });
         if def.kind == RecordKind::Plain {
             let init = self
@@ -1643,9 +2345,11 @@ impl<'s> Interp<'s> {
             other => vec![other],
         };
         let mut names = Vec::new();
+        let mut dynamic = false;
         for e in exprs {
-            let Some(parts) = dotted(e) else {
-                return Ok(None);
+            let Some(parts) = dotted(e).filter(|p| !shadowed(f, p[0])) else {
+                dynamic = true;
+                break;
             };
             if parts.len() == 1
                 && !f.env.contains_key(parts[0])
@@ -1673,7 +2377,32 @@ impl<'s> Interp<'s> {
                 {
                     names.push(full)
                 }
-                _ => return Ok(None),
+                _ => {
+                    dynamic = true;
+                    break;
+                }
+            }
+        }
+        if dynamic {
+            // `isinstance(x, cls)` with classes held in values.
+            names.clear();
+            let Some(tv) = self.eval(f, types, depth)? else {
+                return Ok(Some(None));
+            };
+            let items = match &tv {
+                Value::Tuple(items) => items.to_vec(),
+                other => vec![other.clone()],
+            };
+            for it in items {
+                match it {
+                    Value::Class(c) => names.push(c.to_string()),
+                    _ => {
+                        return Ok(Some(self.unknown(format!(
+                            "isinstance() with {} as a type is outside the simulation subset",
+                            it.type_name()
+                        ))));
+                    }
+                }
             }
         }
         let Some(v) = self.eval(f, x, depth)? else {
@@ -1690,6 +2419,7 @@ impl<'s> Interp<'s> {
                 | ("list", Value::List(_))
                 | ("dict", Value::Dict(_)) => true,
                 ("tuple", Value::Tuple(_)) => true,
+                ("object", _) => true,
                 ("datetime.timedelta", Value::TimeDelta(_))
                 | ("decimal.Decimal", Value::Decimal(_)) => true,
                 // datetime is a subclass of date.
@@ -1842,7 +2572,8 @@ impl<'s> Interp<'s> {
                 break;
             }
             for cond in &g.ifs {
-                match self.eval(f, cond, depth)? {
+                let c = self.eval(f, cond, depth)?;
+                match self.truth_value(c)? {
                     Some(c) if c.truthy() => {}
                     Some(_) => continue 'items,
                     None => {
@@ -2118,6 +2849,20 @@ impl<'s> Interp<'s> {
                         let Some(v) = self.eval(f, &i.expression, depth)? else {
                             return Ok(None);
                         };
+                        let v = match (&v, i.conversion) {
+                            (
+                                Value::Object(_),
+                                ast::ConversionFlag::None
+                                | ast::ConversionFlag::Str
+                                | ast::ConversionFlag::Repr,
+                            ) => {
+                                match self.str_of(&v, i.conversion == ast::ConversionFlag::Repr)? {
+                                    Some(s) => Value::str(&s),
+                                    None => return Ok(None),
+                                }
+                            }
+                            _ => v,
+                        };
                         let v = match i.conversion {
                             ast::ConversionFlag::None => v,
                             ast::ConversionFlag::Str => match value::to_str(&v) {
@@ -2196,6 +2941,16 @@ impl<'s> Interp<'s> {
                     || CLOCK_CALLS.contains(&full.as_str())
                     || MATH_CALLS.contains(&full.as_str())
             });
+        // A callee that is a value: a local holding a function or class,
+        // or an expression such as `make()(x)`.
+        let callee_value = match call.func.as_ref() {
+            Expr::Name(n) if shadowed(f, n.id.as_str()) => Some(self.eval(f, &call.func, depth)?),
+            Expr::Call(_) | Expr::Subscript(_) => Some(self.eval(f, &call.func, depth)?),
+            _ => None,
+        };
+        if let Some(None) = callee_value {
+            return Ok(None);
+        }
         if matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == "isinstance" && !f.env.contains_key("isinstance"))
             && let Some(r) = self.isinstance(f, call, depth)?
         {
@@ -2255,20 +3010,87 @@ impl<'s> Interp<'s> {
         }
         let mut args = Vec::new();
         for a in call.arguments.args.iter() {
-            if matches!(a, Expr::Starred(_)) {
-                return Ok(self.unknown("*args at a call site is outside the simulation subset"));
+            if let Expr::Starred(st) = a {
+                // f(*items): the items become positional arguments.
+                let Some(it) = self.eval(f, &st.value, depth)? else {
+                    return Ok(None);
+                };
+                match value::iterate(&it) {
+                    Ok(items) => args.extend(items.into_iter().map(Some)),
+                    Err(e) => return self.flow(e),
+                }
+                continue;
             }
             args.push(self.eval(f, a, depth)?);
         }
         let mut kwargs = Vec::new();
         for k in call.arguments.keywords.iter() {
             let Some(name) = &k.arg else {
-                return Ok(self.unknown("**kwargs at a call site is outside the simulation subset"));
+                // f(**mapping): str keys become keyword arguments.
+                let Some(m) = self.eval(f, &k.value, depth)? else {
+                    return Ok(None);
+                };
+                let Value::Dict(d) = &m else {
+                    return Err(Abort::Raise {
+                        exc: "TypeError".into(),
+                        msg: format!("argument after ** must be a mapping, not {}", m.type_name()),
+                    });
+                };
+                for (key, v) in d.borrow().iter() {
+                    let Some(key) = as_str(key) else {
+                        return Err(Abort::Raise {
+                            exc: "TypeError".into(),
+                            msg: "keywords must be strings".into(),
+                        });
+                    };
+                    if kwargs.iter().any(|(n, _): &(String, Val)| n == key) {
+                        return Err(Abort::Raise {
+                            exc: "TypeError".into(),
+                            msg: format!("got multiple values for keyword argument '{key}'"),
+                        });
+                    }
+                    kwargs.push((key.to_owned(), Some(v.clone())));
+                }
+                continue;
             };
             kwargs.push((name.id.to_string(), self.eval(f, &k.value, depth)?));
         }
+        if let Some(Some(fv)) = callee_value {
+            return self.call_value(&fv, args, kwargs, depth);
+        }
         if let Some(class) = record_class {
             return self.construct(&class, args, kwargs, depth);
+        }
+        if let Some((Some(cv @ (Value::Class(_) | Value::Func(_))), method)) = &receiver {
+            // `cls.create(...)`, `Version.parse(...)`, `func.attr(...)`.
+            if let Value::Class(c) = cv {
+                let found = self
+                    .snap
+                    .enums()
+                    .find_method(c, method)
+                    .map(|(s, k)| (s, k.to_owned()));
+                if let Some((symbol, kind)) = found {
+                    let mut all = Vec::new();
+                    if kind == "classmethod" {
+                        all.push(Some(cv.clone()));
+                    }
+                    all.extend(args);
+                    return self.invoke(&symbol, Binding::Call { args: all, kwargs }, depth + 1);
+                }
+            }
+            return Ok(self.unknown(format!(
+                "calling .{method} of {} is outside the simulation subset",
+                cv.type_name()
+            )));
+        }
+        if let Some(name) = dotted(&call.func)
+            .filter(|p| !shadowed(f, p[0]))
+            .and_then(|p| self.resolve_in(f, &p))
+            .filter(|full| full == "warnings.warn")
+        {
+            self.notes
+                .insert(format!("{name}() calls are not modeled; they return None"));
+            return Ok(Some(Value::None));
         }
         if let Some(name) = stdlib_call {
             if CLOCK_CALLS.contains(&name.as_str()) {
@@ -2335,8 +3157,13 @@ impl<'s> Interp<'s> {
                 return Ok(Some(v.deep_copy()));
             }
             return match found {
-                Some((symbol, kind)) if kind.is_empty() => {
+                Some((symbol, kind)) if kind.is_empty() || kind == "decorated" => {
                     let mut all = vec![Some(Value::Object(o.clone()))];
+                    all.extend(args);
+                    self.invoke(&symbol, Binding::Call { args: all, kwargs }, depth + 1)
+                }
+                Some((symbol, kind)) if kind == "classmethod" => {
+                    let mut all = vec![Some(Value::Class(o.class.as_str().into()))];
                     all.extend(args);
                     self.invoke(&symbol, Binding::Call { args: all, kwargs }, depth + 1)
                 }
@@ -2347,6 +3174,9 @@ impl<'s> Interp<'s> {
                     "calling a {kind} method is outside the simulation subset"
                 ))),
                 None => match o.get(method) {
+                    Some(v @ (Value::Func(_) | Value::Class(_))) => {
+                        self.call_value(&v, args, kwargs, depth)
+                    }
                     Some(_) => {
                         Ok(self
                             .unknown("calling an attribute value is outside the simulation subset"))
@@ -2436,6 +3266,17 @@ impl<'s> Interp<'s> {
                 return Ok(Some(v));
             }
         }
+        // A name that resolves to a module-level function is called as
+        // written (the call graph may point into a decorator's wrapper);
+        // otherwise, when the call graph has no target, resolve the name.
+        let fallback = dotted(&call.func)
+            .filter(|p| !shadowed(f, p[0]))
+            .and_then(|p| self.resolve_in(f, &p))
+            .filter(|full| self.snap.function(full).is_some() && !self.snap.is_method(full));
+        let targets = match fallback {
+            Some(full) => vec![full],
+            None => targets,
+        };
         let callee = match targets.as_slice() {
             [] => {
                 return Ok(self.unknown(format!(
@@ -2519,11 +3360,40 @@ impl<'s> Interp<'s> {
                         (0..n).map(|i| Value::tuple(lists.iter().map(|l| l[i].clone()).collect())).collect(),
                     )))
                 }
+                ("type", [v]) => Ok(Some(Value::Class(class_of(v).into()))),
+                ("callable", [v]) => Ok(Some(Value::Bool(matches!(v, Value::Func(_) | Value::Class(_))))),
+                ("getattr" | "hasattr", [obj, Value::Str(name)]) | ("getattr", [obj, Value::Str(name), _]) => {
+                    let found = self.get_attribute(obj, name, depth)?;
+                    match (builtin, found) {
+                        ("hasattr", Some(Some(_))) => Ok(Some(Value::Bool(true))),
+                        ("hasattr", Some(None)) => Ok(None),
+                        ("hasattr", None) => Ok(Some(Value::Bool(false))),
+                        (_, Some(v)) => Ok(v),
+                        (_, None) => match known.get(2) {
+                            Some(d) => Ok(Some(d.clone())),
+                            None => Err(Abort::Raise {
+                                exc: "AttributeError".into(),
+                                msg: format!("'{}' object has no attribute '{name}'", obj.type_name()),
+                            }),
+                        },
+                    }
+                }
                 ("abs", [Value::Float(x)]) => Ok(Some(Value::Float(x.abs()))),
                 ("abs", [Value::Decimal(d)]) => self.flow(value::dec_flow(d.abs())),
                 ("abs", [Value::TimeDelta(td)]) => self.flow(if td.days < 0 { value::negate(&known[0]) } else { value::Flow::Value(known[0].clone()) }),
-                ("abs", [Value::Int(i)]) => Ok(i.checked_abs().map(Value::Int).or_else(|| self.unknown("integer overflow beyond i64"))),
+                ("abs", [Value::Int(i)]) => Ok(Some(match i.checked_abs() {
+                    Some(a) => Value::Int(a),
+                    None => value::int_value(num_traits::Signed::abs(&num_bigint::BigInt::from(*i))),
+                })),
+                ("abs", [Value::BigInt(b)]) => Ok(Some(value::int_value(num_traits::Signed::abs(&**b)))),
+                ("len", [v]) if has_method(self.snap, v, "__len__") => self.call_dunder(v, "__len__", Vec::new()),
                 ("len", [v]) => self.flow(value::length(v)),
+                ("str" | "repr", [v @ Value::Object(_)]) => match self.str_of(v, builtin == "repr")? {
+                    Some(s) => Ok(Some(Value::str(&s))),
+                    None => Ok(None),
+                },
+                ("repr", [v]) => Ok(Some(Value::str(&v.to_string()))),
+                ("bool", [v @ Value::Object(_)]) => self.truth_value(Some(v.clone())),
                 ("int", [v]) => self.flow(value::to_int(v)),
                 ("float", [v]) => self.flow(value::to_float(v)),
                 ("bool", [v]) => Ok(Some(Value::Bool(v.truthy()))),
@@ -2538,7 +3408,26 @@ impl<'s> Interp<'s> {
         }
         if self.snap.function(&callee).is_some() {
             if self.snap.is_method(&callee) {
-                return Ok(self.unknown(format!("method {callee} needs an object, which is outside the simulation subset; stub it to supply a value")));
+                let owner = callee
+                    .rsplit_once('.')
+                    .map(|x| x.0.to_owned())
+                    .unwrap_or_default();
+                let kind = self.snap.enums().record_def(&owner).and_then(|r| {
+                    r.methods
+                        .get(callee.rsplit('.').next().unwrap_or(""))
+                        .cloned()
+                });
+                match kind.as_deref() {
+                    Some("staticmethod") => {
+                        return self.invoke(&callee, Binding::Call { args, kwargs }, depth + 1);
+                    }
+                    Some("classmethod") => {
+                        let mut all = vec![Some(Value::Class(owner.as_str().into()))];
+                        all.extend(args);
+                        return self.invoke(&callee, Binding::Call { args: all, kwargs }, depth + 1);
+                    }
+                    _ => return Ok(self.unknown(format!("method {callee} needs an object, which is outside the simulation subset; stub it to supply a value"))),
+                }
             }
             return self.invoke(&callee, Binding::Call { args, kwargs }, depth + 1);
         }
@@ -3131,4 +4020,56 @@ fn math_call(func: &str, args: &[Value], kwargs: &[(String, Value)]) -> Flow {
         "sqrt" => Flow::Value(Value::Float(f.sqrt())),
         _ => value::unknown(format!("math.{func}() is outside the simulation subset")),
     }
+}
+
+/// Decorators that only choose the kind of a method.
+fn is_method_kind_decorator(expr: &Expr) -> bool {
+    matches!(
+        dotted(expr).as_deref(),
+        Some(["property" | "staticmethod" | "classmethod"])
+            | Some([.., "setter" | "getter" | "deleter"])
+    )
+}
+
+/// Decorators that return the function unchanged for the evaluator.
+fn is_identity_decorator(full: &str) -> bool {
+    matches!(
+        full,
+        "functools.wraps"
+            | "functools.lru_cache"
+            | "functools.cache"
+            | "abc.abstractmethod"
+            | "typing.overload"
+            | "typing.final"
+            | "typing.override"
+            | "typing_extensions.override"
+            | "typing_extensions.final"
+            | "typing.no_type_check"
+    )
+}
+
+/// `type(v)` as a class name.
+fn class_of(v: &Value) -> String {
+    match v {
+        Value::Object(o) => o.class.clone(),
+        Value::Enum(m) => m.class.clone(),
+        Value::Decimal(_) => "decimal.Decimal".into(),
+        Value::Date(_) => "datetime.date".into(),
+        Value::DateTime(_) => "datetime.datetime".into(),
+        Value::TimeDelta(_) => "datetime.timedelta".into(),
+        Value::None => "NoneType".into(),
+        other => other.type_name().to_owned(),
+    }
+}
+
+/// An object whose class defines a method `name` (own or inherited).
+fn has_method(snap: &dyn SimEnv, v: &Value, name: &str) -> bool {
+    match v {
+        Value::Object(o) => snap.enums().find_method(&o.class, name).is_some(),
+        _ => false,
+    }
+}
+
+fn is_custom_object(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if o.custom)
 }

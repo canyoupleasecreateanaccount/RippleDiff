@@ -7,6 +7,10 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
+use num_bigint::BigInt;
+use num_integer::Integer;
+use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
+
 use super::dates::{self, Date, DateTime, TimeDelta};
 use super::decimal::{Dec, DecError, Rounding};
 
@@ -68,6 +72,57 @@ pub enum Value {
     TimeDelta(TimeDelta),
     /// A class of the analyzed code used as a value (`x.__class__`).
     Class(Rc<str>),
+    /// An int outside the i64 range (CPython ints are unbounded); values
+    /// that fit are always `Int`.
+    BigInt(Rc<BigInt>),
+    /// A function of the analyzed code as a value (nested defs, decorators,
+    /// bound methods).
+    Func(Rc<FuncVal>),
+    /// A scenario input built by calling a class: `{"new": ..., "args": ...}`.
+    New(Rc<NewVal>),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct FuncVal {
+    /// Scope symbol of the `def`.
+    pub symbol: String,
+    /// Variables of the enclosing function when the `def` ran.
+    pub captured: Vec<(String, Option<Value>)>,
+    /// `self` (or `cls`) of a bound method.
+    pub bound: Option<Value>,
+    /// Call the `def` itself, not what its decorators made of it.
+    pub raw: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct NewVal {
+    pub class: String,
+    pub args: Vec<(String, Value)>,
+}
+
+/// Most decimal digits of an int the evaluator builds.
+pub const MAX_INT_DIGITS: u64 = 20_000;
+
+/// An int value, as `Int` when it fits.
+pub fn int_value(b: BigInt) -> Value {
+    match b.to_i64() {
+        Some(i) => Value::Int(i),
+        None => Value::BigInt(Rc::new(b)),
+    }
+}
+
+/// Any int-like value (bool, int, big int) as a big integer.
+pub fn as_bigint(v: &Value) -> Option<BigInt> {
+    match v {
+        Value::Int(i) => Some(BigInt::from(*i)),
+        Value::Bool(b) => Some(BigInt::from(*b as i64)),
+        Value::BigInt(b) => Some((**b).clone()),
+        _ => None,
+    }
+}
+
+fn is_intlike(v: &Value) -> bool {
+    matches!(v, Value::Int(_) | Value::Bool(_) | Value::BigInt(_))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +145,9 @@ pub struct Object {
     pub attrs: RefCell<Vec<(String, Value)>>,
     /// Set by a scenario before the class is looked up in a version.
     pub unresolved: bool,
+    /// The class defines comparison, hashing, truthiness or length
+    /// methods, which the evaluator calls; value-level rules do not apply.
+    pub custom: bool,
 }
 
 impl PartialEq for Object {
@@ -218,6 +276,7 @@ impl Value {
                         .collect(),
                 ),
                 unresolved: o.unresolved,
+                custom: o.custom,
             })),
             other => other.clone(),
         }
@@ -242,6 +301,10 @@ impl Value {
             Value::DateTime(_) => "datetime",
             Value::TimeDelta(_) => "timedelta",
             Value::Class(_) => "type",
+            Value::BigInt(_) => "int",
+            Value::Func(f) if f.bound.is_some() => "method",
+            Value::Func(_) => "function",
+            Value::New(n) => n.class.rsplit('.').next().unwrap_or(&n.class),
         }
     }
 
@@ -265,6 +328,9 @@ impl Value {
             Value::DateTime(_) => "datetime",
             Value::TimeDelta(_) => "timedelta",
             Value::Class(_) => "type",
+            Value::BigInt(_) => "int",
+            Value::Func(_) => "function",
+            Value::New(_) => "object",
         }
     }
 
@@ -292,6 +358,8 @@ impl Value {
             Value::Date(_) | Value::DateTime(_) => true,
             Value::TimeDelta(td) => !td.is_zero(),
             Value::Class(_) => true,
+            Value::BigInt(_) => true,
+            Value::Func(_) | Value::New(_) => true,
         }
     }
 
@@ -445,6 +513,17 @@ fn repr_at(v: &Value, depth: usize) -> String {
         Value::DateTime(d) => dates::datetime_repr(*d),
         Value::TimeDelta(d) => dates::timedelta_repr(*d),
         Value::Class(c) => format!("<class '{c}'>"),
+        Value::BigInt(b) => b.to_string(),
+        Value::Func(f) => format!("<function {}>", f.symbol),
+        Value::New(n) => format!(
+            "{}({})",
+            n.class,
+            n.args
+                .iter()
+                .map(|(k, v)| format!("{k}={}", repr_at(v, depth + 1)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         other => ScalarRepr(other).to_string(),
     }
 }
@@ -507,7 +586,10 @@ fn as_int(v: &Value) -> Option<i64> {
 }
 
 fn is_number(v: &Value) -> bool {
-    matches!(v, Value::Int(_) | Value::Bool(_) | Value::Float(_))
+    matches!(
+        v,
+        Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::BigInt(_)
+    )
 }
 
 const EXACT_F64_INT: i64 = 1 << 53;
@@ -517,6 +599,7 @@ const EXACT_F64_INT: i64 = 1 << 53;
 fn as_float(v: &Value) -> Result<f64, Flow> {
     match v {
         Value::Float(f) => Ok(*f),
+        Value::BigInt(_) => Err(unknown("int too large for exact float conversion")),
         _ => match as_int(v) {
             Some(i) if i.abs() <= EXACT_F64_INT => Ok(i as f64),
             Some(_) => Err(unknown("int too large for exact float conversion")),
@@ -536,6 +619,7 @@ pub enum BinOp {
     Div,
     FloorDiv,
     Mod,
+    Pow,
 }
 
 impl BinOp {
@@ -547,6 +631,7 @@ impl BinOp {
             BinOp::Div => "/",
             BinOp::FloorDiv => "//",
             BinOp::Mod => "%",
+            BinOp::Pow => "**",
         }
     }
 }
@@ -618,8 +703,15 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
         _ => {}
     }
     let (a, b) = (ua, ub);
+    if is_intlike(a) && is_intlike(b) {
+        return int_binop(op, a, b);
+    }
+    if matches!(op, BinOp::Pow) {
+        return unknown("float powers are outside the simulation subset");
+    }
     if let (Some(x), Some(y)) = (as_int(a), as_int(b)) {
         let r = match op {
+            BinOp::Pow => None,
             BinOp::Add => x.checked_add(y),
             BinOp::Sub => x.checked_sub(y),
             BinOp::Mul => x.checked_mul(y),
@@ -661,6 +753,7 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
         BinOp::Mul => Flow::Value(Value::Float(x * y)),
         BinOp::Div if y == 0.0 => raise("ZeroDivisionError", "float division by zero"),
         BinOp::Div => Flow::Value(Value::Float(x / y)),
+        BinOp::Pow => unknown("float powers are outside the simulation subset"),
         BinOp::FloorDiv | BinOp::Mod if y == 0.0 => raise(
             "ZeroDivisionError",
             if matches!(op, BinOp::FloorDiv) {
@@ -776,6 +869,12 @@ pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
     if let Some(flow) = special_compare(op, a, b) {
         return flow;
     }
+    if matches!(a, Value::Func(_)) || matches!(b, Value::Func(_)) {
+        if ordering {
+            return compare_objects_unsupported(op, a, b);
+        }
+        return result(matches!(identical(a, b), Flow::Value(Value::Bool(true))));
+    }
     if matches!(a, Value::Class(_)) || matches!(b, Value::Class(_)) {
         if ordering {
             return compare_objects_unsupported(op, a, b);
@@ -796,6 +895,24 @@ pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
             };
         }
         _ => {}
+    }
+    if matches!(a, Value::BigInt(_)) || matches!(b, Value::BigInt(_)) {
+        return match (as_bigint(a), as_bigint(b), a, b) {
+            (Some(x), Some(y), _, _) => Flow::Value(Value::Bool(ordered(op, x, y))),
+            (Some(x), None, _, Value::Float(f)) => match cmp_int_float(&x, *f) {
+                Some(o) => Flow::Value(Value::Bool(ordered(op, o, std::cmp::Ordering::Equal))),
+                None => Flow::Value(Value::Bool(matches!(op, CmpOp::NotEq))),
+            },
+            (None, Some(y), Value::Float(f), _) => match cmp_int_float(&y, *f) {
+                Some(o) => Flow::Value(Value::Bool(ordered(
+                    op,
+                    o.reverse(),
+                    std::cmp::Ordering::Equal,
+                ))),
+                None => Flow::Value(Value::Bool(matches!(op, CmpOp::NotEq))),
+            },
+            _ => unknown("comparison with a big int is outside the subset"),
+        };
     }
     let r = if let (Some(x), Some(y)) = (as_int(a), as_int(b)) {
         ordered(op, x, y)
@@ -821,6 +938,9 @@ pub fn identical(a: &Value, b: &Value) -> Flow {
         }
         (Value::Object(x), Value::Object(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
         (Value::Class(x), Value::Class(y)) => Flow::Value(Value::Bool(x == y)),
+        (Value::Func(x), Value::Func(y)) => Flow::Value(Value::Bool(
+            Rc::ptr_eq(x, y) || (x.symbol == y.symbol && x.bound.is_none() && y.bound.is_none()),
+        )),
         (Value::List(x), Value::List(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
         (Value::Dict(x), Value::Dict(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
         (Value::None | Value::Bool(_) | Value::Enum(_), _)
@@ -870,9 +990,10 @@ pub fn negate(v: &Value) -> Flow {
             ),
         },
         Value::Float(f) => Flow::Value(Value::Float(-f)),
+        Value::BigInt(b) => Flow::Value(int_value(-(**b).clone())),
         Value::Int(_) | Value::Bool(_) => match as_int(v).and_then(i64::checked_neg) {
             Some(i) => Flow::Value(Value::Int(i)),
-            None => unknown("integer overflow beyond i64"),
+            None => Flow::Value(int_value(-BigInt::from(as_int(v).unwrap_or(0)))),
         },
         other => raise(
             "TypeError",
@@ -914,6 +1035,7 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                 .map(Value::str)
                 .collect(),
         )),
+        ("split", [Value::None]) if ascii => str_method(s, "split", &[]),
         ("split", [sep]) => match as_str(sep) {
             Some("") => raise("ValueError", "empty separator"),
             Some(sep) => Flow::Value(Value::list(s.split(sep).map(Value::str).collect())),
@@ -936,6 +1058,221 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
             Ok(items) => join(s, &items),
             Err(e) => e,
         },
+        ("strip" | "lstrip" | "rstrip", [Value::None]) if ascii => str_method(s, method, &[]),
+        ("strip" | "lstrip" | "rstrip", [c]) => match as_str(c) {
+            Some(chars) => {
+                let set = |ch: char| chars.contains(ch);
+                Flow::Value(Value::str(match method {
+                    "strip" => s.trim_matches(set),
+                    "lstrip" => s.trim_start_matches(set),
+                    _ => s.trim_end_matches(set),
+                }))
+            }
+            None => raise("TypeError", &format!("{method} arg must be None or str")),
+        },
+        ("find" | "rfind" | "index" | "rindex" | "count", [sub]) => {
+            let Some(sub) = as_str(sub) else {
+                return raise(
+                    "TypeError",
+                    &format!("must be str, not {}", sub.type_name()),
+                );
+            };
+            let chars_before = |byte: usize| s[..byte].chars().count() as i64;
+            match method {
+                "count" if sub.is_empty() => Flow::Value(Value::Int(s.chars().count() as i64 + 1)),
+                "count" => Flow::Value(Value::Int(s.matches(sub).count() as i64)),
+                _ => {
+                    let pos = if method.starts_with('r') {
+                        s.rfind(sub)
+                    } else {
+                        s.find(sub)
+                    };
+                    match (pos, method) {
+                        (Some(b), _) => Flow::Value(Value::Int(chars_before(b))),
+                        (None, "find" | "rfind") => Flow::Value(Value::Int(-1)),
+                        (None, _) => raise("ValueError", "substring not found"),
+                    }
+                }
+            }
+        }
+        ("partition" | "rpartition", [sep]) => match as_str(sep) {
+            Some("") => raise("ValueError", "empty separator"),
+            Some(sep) => {
+                let found = if method == "partition" {
+                    s.find(sep)
+                } else {
+                    s.rfind(sep)
+                };
+                let parts = match found {
+                    Some(i) => vec![&s[..i], sep, &s[i + sep.len()..]],
+                    None if method == "partition" => vec![s, "", ""],
+                    None => vec!["", "", s],
+                };
+                Flow::Value(Value::tuple(parts.into_iter().map(Value::str).collect()))
+            }
+            None => raise(
+                "TypeError",
+                &format!("must be str, not {}", sep.type_name()),
+            ),
+        },
+        (
+            "isdigit" | "isalpha" | "isalnum" | "isspace" | "islower" | "isupper" | "isdecimal"
+            | "isnumeric",
+            [],
+        ) if ascii => {
+            let r = match method {
+                "isdigit" | "isdecimal" | "isnumeric" => {
+                    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+                }
+                "isalpha" => !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic()),
+                "isalnum" => !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()),
+                "isspace" => !s.is_empty() && s.chars().all(is_py_ascii_space),
+                "islower" => {
+                    s.bytes().any(|b| b.is_ascii_lowercase())
+                        && !s.bytes().any(|b| b.is_ascii_uppercase())
+                }
+                _ => {
+                    s.bytes().any(|b| b.is_ascii_uppercase())
+                        && !s.bytes().any(|b| b.is_ascii_lowercase())
+                }
+            };
+            Flow::Value(Value::Bool(r))
+        }
+        ("capitalize", []) if ascii => {
+            let mut out = s.to_ascii_lowercase();
+            if let Some(f) = out.get_mut(0..1) {
+                f.make_ascii_uppercase();
+            }
+            Flow::Value(Value::str(&out))
+        }
+        ("title", []) if ascii => {
+            let mut out = String::with_capacity(s.len());
+            let mut prev_cased = false;
+            for c in s.chars() {
+                out.push(if prev_cased {
+                    c.to_ascii_lowercase()
+                } else {
+                    c.to_ascii_uppercase()
+                });
+                prev_cased = c.is_ascii_alphabetic();
+            }
+            Flow::Value(Value::str(&out))
+        }
+        ("swapcase", []) if ascii => Flow::Value(Value::str(
+            &s.chars()
+                .map(|c| {
+                    if c.is_ascii_uppercase() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        c.to_ascii_uppercase()
+                    }
+                })
+                .collect::<String>(),
+        )),
+        ("removeprefix", [x]) => match as_str(x) {
+            Some(x) => Flow::Value(Value::str(s.strip_prefix(x).unwrap_or(s))),
+            None => raise("TypeError", "removeprefix() argument must be str"),
+        },
+        ("removesuffix", [x]) => match as_str(x) {
+            Some(x) => Flow::Value(Value::str(s.strip_suffix(x).unwrap_or(s))),
+            None => raise("TypeError", "removesuffix() argument must be str"),
+        },
+        ("zfill" | "ljust" | "rjust" | "center", [Value::Int(w), rest @ ..]) if rest.len() <= 1 => {
+            let fill = match rest {
+                [] => ' ',
+                [f] => match as_str(f) {
+                    Some(f) if f.chars().count() == 1 => f.chars().next().unwrap_or(' '),
+                    _ => {
+                        return raise(
+                            "TypeError",
+                            "The fill character must be exactly one character long",
+                        );
+                    }
+                },
+                _ => unreachable!(),
+            };
+            let len = s.chars().count() as i64;
+            let pad = (*w - len).max(0) as usize;
+            if pad > MAX_STR_LEN {
+                return unknown(format!(
+                    "strings longer than {MAX_STR_LEN} bytes are outside the subset"
+                ));
+            }
+            let fills = |n: usize| std::iter::repeat_n(fill, n).collect::<String>();
+            let out = match method {
+                "zfill" => {
+                    let (sign, body) = match s.as_bytes().first() {
+                        Some(b'+' | b'-') => (&s[..1], &s[1..]),
+                        _ => ("", s),
+                    };
+                    format!("{sign}{}{body}", "0".repeat(pad))
+                }
+                "ljust" => format!("{s}{}", fills(pad)),
+                "rjust" => format!("{}{s}", fills(pad)),
+                _ => {
+                    let left = pad / 2 + (pad & (*w as usize) & 1);
+                    format!("{}{s}{}", fills(left), fills(pad - left))
+                }
+            };
+            Flow::Value(Value::str(&out))
+        }
+        ("split" | "rsplit", [sep, Value::Int(max)]) => {
+            let max = if *max < 0 { usize::MAX } else { *max as usize };
+            match sep {
+                Value::None if ascii => {
+                    // Whitespace split with a limit.
+                    let words: Vec<&str> = s
+                        .split(is_py_ascii_space)
+                        .filter(|x| !x.is_empty())
+                        .collect();
+                    if words.len() <= max + 1 {
+                        return Flow::Value(Value::list(
+                            words.into_iter().map(Value::str).collect(),
+                        ));
+                    }
+                    unknown("split(None, maxsplit) beyond the limit is outside the subset")
+                }
+                other => match as_str(other) {
+                    Some("") => raise("ValueError", "empty separator"),
+                    Some(sep) => {
+                        let parts: Vec<&str> = if method == "split" {
+                            s.splitn(max.saturating_add(1), sep).collect()
+                        } else {
+                            let mut v: Vec<&str> = s.rsplitn(max.saturating_add(1), sep).collect();
+                            v.reverse();
+                            v
+                        };
+                        Flow::Value(Value::list(parts.into_iter().map(Value::str).collect()))
+                    }
+                    None => unknown("split with this separator is outside the subset"),
+                },
+            }
+        }
+        ("rsplit", []) => str_method(s, "split", &[]),
+        ("rsplit", [sep]) => str_method(s, "rsplit", &[sep.clone(), Value::Int(-1)]),
+        ("splitlines", []) if ascii => {
+            let mut out = Vec::new();
+            let mut cur = String::new();
+            let mut chars = s.chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\r' => {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                        out.push(Value::str(&std::mem::take(&mut cur)));
+                    }
+                    '\n' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' => {
+                        out.push(Value::str(&std::mem::take(&mut cur)))
+                    }
+                    c => cur.push(c),
+                }
+            }
+            if !cur.is_empty() {
+                out.push(Value::str(&cur));
+            }
+            Flow::Value(Value::list(out))
+        }
         ("startswith", [p]) => match as_str(p) {
             Some(p) => Flow::Value(Value::Bool(s.starts_with(p))),
             None => unknown("startswith with a non-str argument is outside the subset"),
@@ -1010,6 +1347,7 @@ pub fn format_value(v: &Value, spec: &str) -> Flow {
             Value::Int(_) | Value::Bool(_) => {
                 Flow::Value(Value::str(&as_int(v).unwrap_or(0).to_string()))
             }
+            Value::BigInt(b) => Flow::Value(Value::str(&b.to_string())),
             other => raise(
                 "ValueError",
                 &format!(
@@ -1061,6 +1399,7 @@ pub fn to_int(v: &Value) -> Flow {
         Err(e) => return e,
     };
     match v {
+        Value::BigInt(_) => Flow::Value(v.clone()),
         Value::Decimal(d) => match d.to_i64(Rounding::Down) {
             Some(i) => Flow::Value(Value::Int(i)),
             None => unknown("integer overflow beyond i64 (CPython has arbitrary precision)"),
@@ -1071,7 +1410,10 @@ pub fn to_int(v: &Value) -> Flow {
             raise("OverflowError", "cannot convert float infinity to integer")
         }
         Value::Float(f) if f.abs() < 9.2e18 => Flow::Value(Value::Int(f.trunc() as i64)),
-        Value::Float(_) => unknown("integer overflow beyond i64 (CPython has arbitrary precision)"),
+        Value::Float(f) => match BigInt::from_f64(f.trunc()) {
+            Some(b) => Flow::Value(int_value(b)),
+            None => unknown("int() of this float is outside the subset"),
+        },
         Value::Str(s) => {
             let t = s.trim_matches(is_py_ascii_space);
             if !s.is_ascii() {
@@ -1093,9 +1435,17 @@ pub fn to_int(v: &Value) -> Flow {
                     &format!("invalid literal for int() with base 10: {}", str_repr(s)),
                 );
             }
-            match digits.replace('_', "").parse::<i64>() {
-                Ok(n) => Flow::Value(Value::Int(sign * n)),
-                Err(_) => unknown("integer overflow beyond i64 (CPython has arbitrary precision)"),
+            let digits = digits.replace('_', "");
+            if digits.len() as u64 > MAX_INT_DIGITS.min(4300) {
+                // CPython limits str -> int conversion to 4300 digits by default.
+                return raise(
+                    "ValueError",
+                    "Exceeds the limit (4300 digits) for integer string conversion",
+                );
+            }
+            match digits.parse::<BigInt>() {
+                Ok(n) => Flow::Value(int_value(if sign < 0 { -n } else { n })),
+                Err(_) => unknown("int() of this string is outside the subset"),
             }
         }
         other => raise(
@@ -1208,6 +1558,8 @@ pub fn round_value(v: &Value, ndigits: Option<&Value>) -> Flow {
         },
     };
     match (v, nd) {
+        (Value::BigInt(_), None) => Flow::Value(v.clone()),
+        (Value::BigInt(_), Some(n)) if n >= 0 => Flow::Value(v.clone()),
         (Value::Decimal(d), None) => match d.to_i64(Rounding::HalfEven) {
             Some(i) => Flow::Value(Value::Int(i)),
             None => unknown("integer overflow beyond i64 (CPython has arbitrary precision)"),
@@ -1427,6 +1779,10 @@ fn check_hashable(v: &Value) -> Result<(), Flow> {
             &format!("unhashable type: '{}'", v.type_name()),
         )),
         Value::Tuple(items) => items.iter().try_for_each(check_hashable),
+        Value::Object(o) if o.custom => Err(unknown(
+            "hashing an object with custom __eq__/__hash__ is outside the subset",
+        )),
+        Value::Func(_) | Value::Class(_) => Ok(()),
         Value::Object(o) if o.kind == ObjectKind::NamedTuple => o
             .field_values()
             .unwrap_or_default()
@@ -1793,11 +2149,8 @@ pub fn sum(items: &[Value], start: &Value) -> Flow {
             };
             acc = match acc.checked_add(x) {
                 Some(a) => a,
-                None => {
-                    return unknown(
-                        "integer overflow beyond i64 (CPython has arbitrary precision)",
-                    );
-                }
+                // Beyond i64: the generic loop below continues with big ints.
+                None => break,
             };
             i += 1;
         }
@@ -1907,6 +2260,11 @@ fn named_tuple_items(v: &Value) -> Option<Vec<Value>> {
 }
 
 fn compare_objects(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
+    if matches!(a, Value::Object(o) if o.custom) || matches!(b, Value::Object(o) if o.custom) {
+        return unknown(
+            "comparing objects with custom comparison methods here is outside the subset",
+        );
+    }
     let ordering = matches!(op, CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE);
     let result =
         |eq: bool| Flow::Value(Value::Bool(if matches!(op, CmpOp::Eq) { eq } else { !eq }));
@@ -1977,6 +2335,14 @@ fn as_dec(v: &Value) -> Option<Dec> {
     match v {
         Value::Decimal(d) => Some((**d).clone()),
         Value::Int(_) | Value::Bool(_) => as_int(v).map(Dec::from_i64),
+        Value::BigInt(b) => {
+            let neg = b.is_negative();
+            Some(Dec {
+                neg,
+                coef: b.magnitude().clone(),
+                exp: 0,
+            })
+        }
         _ => None,
     }
 }
@@ -2012,6 +2378,7 @@ fn special_binop(op: BinOp, a: &Value, b: &Value) -> Option<Flow> {
                 BinOp::Div => dec_flow(x.div(&y)),
                 BinOp::FloorDiv => dec_flow(x.divmod(&y).map(|r| r.0)),
                 BinOp::Mod => dec_flow(x.divmod(&y).map(|r| r.1)),
+                BinOp::Pow => unknown("Decimal powers are outside the simulation subset"),
             },
             _ => raise(
                 "TypeError",
@@ -2229,6 +2596,21 @@ pub fn percent_format(fmt: &str, args: &Value) -> Flow {
         let left = flags.contains('-');
         let numeric = matches!(conv, 'd' | 'i' | 'u' | 'f' | 'F' | 'x' | 'X' | 'o');
         let (sign, body): (String, String) = match conv {
+            'd' | 'i' | 'u' if matches!(arg, Value::BigInt(_)) => {
+                let Value::BigInt(b) = arg else {
+                    unreachable!()
+                };
+                let sign = if b.is_negative() {
+                    "-"
+                } else if flags.contains('+') {
+                    "+"
+                } else if flags.contains(' ') {
+                    " "
+                } else {
+                    ""
+                };
+                (sign.to_owned(), b.magnitude().to_string())
+            }
             'd' | 'i' | 'u' | 'x' | 'X' | 'o' => {
                 let n = match arg {
                     Value::Int(i) => *i as i128,
@@ -2400,4 +2782,105 @@ pub fn percent_format(fmt: &str, args: &Value) -> Flow {
         );
     }
     Flow::Value(Value::str(&out))
+}
+
+/// Exact comparison of an int with a float (`None` for NaN).
+fn cmp_int_float(x: &BigInt, f: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if f.is_nan() {
+        return None;
+    }
+    if f.is_infinite() {
+        return Some(if f > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    let fl = BigInt::from_f64(f.floor())?;
+    Some(match x.cmp(&fl) {
+        Ordering::Equal if f.fract() != 0.0 => Ordering::Less,
+        o => o,
+    })
+}
+
+/// Arithmetic on ints of any size, with CPython's floor semantics.
+fn int_binop(op: BinOp, a: &Value, b: &Value) -> Flow {
+    // Fast path on i64 without overflow.
+    if let (Some(x), Some(y)) = (as_int(a), as_int(b)) {
+        let r = match op {
+            BinOp::Add => x.checked_add(y),
+            BinOp::Sub => x.checked_sub(y),
+            BinOp::Mul => x.checked_mul(y),
+            _ => None,
+        };
+        if let Some(r) = r {
+            return Flow::Value(Value::Int(r));
+        }
+    }
+    let (Some(x), Some(y)) = (as_bigint(a), as_bigint(b)) else {
+        return unsupported(op, a, b);
+    };
+    let too_big = |v: &BigInt| v.bits() > MAX_INT_DIGITS * 10 / 3;
+    let out = match op {
+        BinOp::Add => x + y,
+        BinOp::Sub => x - y,
+        BinOp::Mul => {
+            if x.bits() + y.bits() > MAX_INT_DIGITS * 10 / 3 {
+                return unknown("ints longer than 20000 digits are outside the subset");
+            }
+            x * y
+        }
+        BinOp::FloorDiv | BinOp::Mod if y.is_zero() => {
+            return raise("ZeroDivisionError", "integer division or modulo by zero");
+        }
+        BinOp::FloorDiv => x.div_floor(&y),
+        BinOp::Mod => x.mod_floor(&y),
+        BinOp::Div if y.is_zero() => return raise("ZeroDivisionError", "division by zero"),
+        BinOp::Div => {
+            // Exact when both convert exactly; otherwise outside the model.
+            let exact = |v: &BigInt| v.abs() <= BigInt::from(1i64 << 53);
+            return if exact(&x) && exact(&y) {
+                Flow::Value(Value::Float(
+                    x.to_f64().unwrap_or(0.0) / y.to_f64().unwrap_or(1.0),
+                ))
+            } else {
+                unknown("true division of big ints is outside the subset")
+            };
+        }
+        BinOp::Pow => {
+            if y.is_negative() {
+                return if x.is_zero() {
+                    raise("ZeroDivisionError", "zero to a negative power")
+                } else if x.abs() == BigInt::from(1) {
+                    let odd = y.is_odd();
+                    Flow::Value(Value::Float(if x.is_negative() && odd {
+                        -1.0
+                    } else {
+                        1.0
+                    }))
+                } else if let (Some(e), true) = (y.abs().to_i32(), x.magnitude().count_ones() == 1)
+                {
+                    // A power of two to a negative power is exact.
+                    let bits = (x.magnitude().bits() - 1) as i32;
+                    let mag = 2f64.powi(-(bits * e));
+                    let neg = x.is_negative() && y.is_odd();
+                    Flow::Value(Value::Float(if neg { -mag } else { mag }))
+                } else {
+                    unknown("int to a negative power (a float) is outside the subset")
+                };
+            }
+            let Some(e) = y.to_u32() else {
+                return unknown("this power is outside the subset");
+            };
+            if (x.bits() as f64) * (e as f64) > (MAX_INT_DIGITS * 10 / 3) as f64 {
+                return unknown("ints longer than 20000 digits are outside the subset");
+            }
+            num_traits::pow::Pow::pow(&x, e)
+        }
+    };
+    if too_big(&out) {
+        return unknown("ints longer than 20000 digits are outside the subset");
+    }
+    Flow::Value(int_value(out))
 }

@@ -604,7 +604,10 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             for f in set.scope_functions.iter().filter(|f| relevant.contains(f)) {
                 let has_flow =
                     before.flow.functions.contains(f) || after.flow.functions.contains(f);
-                if has_flow && !before.is_method(f) && !after.is_method(f) {
+                let callable = (!before.is_method(f) && !after.is_method(f))
+                    || simulation::explore::method_kind(&after, f).is_some()
+                    || simulation::explore::method_kind(&before, f).is_some();
+                if has_flow && callable {
                     entries.insert(f.clone());
                 }
             }

@@ -66,6 +66,9 @@ pub const SIMULATED_CALLS: &[&str] = &[
     "<builtin>.hasattr",
     "<builtin>.callable",
     "<builtin>.repr",
+    "<builtin>.slice",
+    "<builtin>.filter",
+    "<builtin>.map",
     "<builtin>.sum",
     "<builtin>.any",
     "<builtin>.all",
@@ -302,7 +305,31 @@ impl<'s> Interp<'s> {
         entry: &str,
         params: Vec<(String, Val, Provenance, Option<String>)>,
     ) -> RunResult {
-        let result = self.invoke(entry, Binding::Named(params), 0);
+        // `{"new": ...}` inputs: build the object with its constructor.
+        let mut ready = Vec::new();
+        let mut failed = None;
+        for (name, v, prov, reason) in params {
+            if let Some(Value::New(n)) = &v {
+                let kwargs = n
+                    .args
+                    .iter()
+                    .map(|(k, x)| (k.clone(), Some(x.clone())))
+                    .collect();
+                match self.construct(&n.class, Vec::new(), kwargs, 0) {
+                    Ok(obj) => ready.push((name, obj, prov, reason)),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            } else {
+                ready.push((name, v, prov, reason));
+            }
+        }
+        let result = match failed {
+            Some(e) => Err(e),
+            None => self.invoke(entry, Binding::Named(ready), 0),
+        };
         let result_reason = match &result {
             Ok(None) => self.reason.clone(),
             _ => None,
@@ -435,6 +462,9 @@ impl<'s> Interp<'s> {
                 captured: Vec::new(),
                 bound: None,
                 raw: true,
+                lambda: None,
+                partial: Vec::new(),
+                partial_kwargs: Vec::new(),
             }));
             for d in def.decorator_list.iter().rev() {
                 if is_method_kind_decorator(&d.expression) {
@@ -669,6 +699,9 @@ impl<'s> Interp<'s> {
                         captured,
                         bound: None,
                         raw: true,
+                        lambda: None,
+                        partial: Vec::new(),
+                        partial_kwargs: Vec::new(),
                     })));
                     for dec in d.decorator_list.iter().rev() {
                         let Some(v) = value.clone() else { break };
@@ -901,6 +934,138 @@ impl<'s> Interp<'s> {
                             Ctl::Normal => {}
                             other => return Ok(other),
                         }
+                    }
+                }
+                Stmt::Assert(s) => {
+                    let v = self.eval(f, &s.test, depth)?;
+                    match self.truth_value(v)? {
+                        Some(b) if b.truthy() => {}
+                        Some(_) => {
+                            let msg = match s.msg.as_deref() {
+                                Some(m) => match self.eval(f, m, depth)? {
+                                    Some(v) => value::to_str(&v).unwrap_or_default(),
+                                    None => String::new(),
+                                },
+                                None => String::new(),
+                            };
+                            return Err(Abort::Raise {
+                                exc: "AssertionError".into(),
+                                msg,
+                            });
+                        }
+                        None => {
+                            return Ok(Ctl::Blocked(
+                                "unknown assertion: the outcome cannot be chosen".into(),
+                            ));
+                        }
+                    }
+                }
+                Stmt::Delete(s) => {
+                    for target in &s.targets {
+                        match target {
+                            Expr::Name(n) => {
+                                if f.env.remove(n.id.as_str()).is_none() {
+                                    return Ok(Ctl::Blocked(format!(
+                                        "del of '{}' that is not a known local",
+                                        n.id
+                                    )));
+                                }
+                            }
+                            Expr::Subscript(sub) => {
+                                let obj = self.eval(f, &sub.value, depth)?;
+                                let key = self.eval(f, &sub.slice, depth)?;
+                                match (obj, key) {
+                                    (Some(Value::Dict(d)), Some(k)) => {
+                                        let found = match value::dict_find(&d.borrow(), &k) {
+                                            Ok(found) => found,
+                                            Err(e) => {
+                                                self.flow(e)?;
+                                                return Ok(Ctl::Blocked(
+                                                    self.reason.clone().unwrap_or_default(),
+                                                ));
+                                            }
+                                        };
+                                        match found {
+                                            Some(i) => {
+                                                d.borrow_mut().remove(i);
+                                            }
+                                            None => {
+                                                return Err(Abort::Raise {
+                                                    exc: "KeyError".into(),
+                                                    msg: k.to_string(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    (Some(Value::List(l)), Some(Value::Int(i))) => {
+                                        let len = l.borrow().len() as i64;
+                                        let j = if i < 0 { i + len } else { i };
+                                        if !(0..len).contains(&j) {
+                                            return Err(Abort::Raise {
+                                                exc: "IndexError".into(),
+                                                msg: "list assignment index out of range".into(),
+                                            });
+                                        }
+                                        l.borrow_mut().remove(j as usize);
+                                    }
+                                    _ => {
+                                        return Ok(Ctl::Blocked(
+                                            "del of this item is outside the simulation subset"
+                                                .into(),
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Ok(Ctl::Blocked(
+                                    "del of this target is outside the simulation subset".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Stmt::With(s) if !s.is_async => {
+                    // Context managers defined in the analyzed code.
+                    let mut managers = Vec::new();
+                    for item in &s.items {
+                        let Some(cm) = self.eval(f, &item.context_expr, depth)? else {
+                            return Ok(Ctl::Blocked("unknown context manager".into()));
+                        };
+                        if !(has_method(self.snap, &cm, "__enter__")
+                            && has_method(self.snap, &cm, "__exit__"))
+                        {
+                            return Ok(Ctl::Blocked(format!(
+                                "with on a {} is outside the simulation subset",
+                                cm.type_name()
+                            )));
+                        }
+                        let entered = self.call_dunder(&cm, "__enter__", Vec::new())?;
+                        if let Some(target) = &item.optional_vars
+                            && let Some(ctl) = self.assign(f, target, entered, depth)?
+                        {
+                            return Ok(ctl);
+                        }
+                        managers.push(cm);
+                    }
+                    let outcome = self.block(f, &s.body, depth);
+                    let raised = matches!(outcome, Err(Abort::Raise { .. }));
+                    for cm in managers.iter().rev() {
+                        let args = if raised {
+                            // Exception objects are not modeled: __exit__ sees unknowns.
+                            vec![None, None, None]
+                        } else {
+                            vec![Some(Value::None), Some(Value::None), Some(Value::None)]
+                        };
+                        let suppress = self.call_dunder(cm, "__exit__", args)?;
+                        if raised && suppress.as_ref().is_none_or(|v| v.truthy()) {
+                            return Ok(Ctl::Blocked(
+                                "whether __exit__ suppresses the exception is unknown".into(),
+                            ));
+                        }
+                    }
+                    match outcome? {
+                        Ctl::Normal => {}
+                        other => return Ok(other),
                     }
                 }
                 Stmt::Break(_) => return Ok(Ctl::Break),
@@ -1355,6 +1520,9 @@ impl<'s> Interp<'s> {
                             captured: Vec::new(),
                             bound: (kind == "classmethod").then(|| obj.clone()),
                             raw: false,
+                            lambda: None,
+                            partial: Vec::new(),
+                            partial_kwargs: Vec::new(),
                         }))));
                     }
                     if let Some(m) = self.snap.enums().member(c, attr) {
@@ -1388,6 +1556,9 @@ impl<'s> Interp<'s> {
                             captured: Vec::new(),
                             bound: (kind != "staticmethod").then_some(bound),
                             raw: false,
+                            lambda: None,
+                            partial: Vec::new(),
+                            partial_kwargs: Vec::new(),
                         }))));
                     }
                     if let Some(v) = self.snap.enums().class_attr(&o.class, attr) {
@@ -1399,6 +1570,14 @@ impl<'s> Interp<'s> {
                     });
                 }
                 let int = |v: i64| Ok(Some(Value::Int(v)));
+                if let Value::Slice(s) = &obj {
+                    match a.attr.id.as_str() {
+                        "start" => return Ok(Some(s[0].clone())),
+                        "stop" => return Ok(Some(s[1].clone())),
+                        "step" => return Ok(Some(s[2].clone())),
+                        _ => {}
+                    }
+                }
                 match (&obj, a.attr.id.as_str()) {
                     (Value::Enum(m), "__class__") => Ok(Some(Value::Class(m.class.as_str().into()))),
                     (Value::Object(o), "__class__") => Ok(Some(Value::Class(o.class.as_str().into()))),
@@ -1531,6 +1710,18 @@ impl<'s> Interp<'s> {
                         Ok(Some(out))
                     }
                 }
+            }
+            Expr::Lambda(l) => {
+                let captured: Vec<(String, Val)> = f.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                Ok(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                    symbol: format!("{}.<lambda>", f.symbol),
+                    captured,
+                    bound: None,
+                    raw: true,
+                    lambda: Some((f.symbol.clone(), u32::from(l.range.start()), u32::from(l.range.end()))),
+                    partial: Vec::new(),
+                    partial_kwargs: Vec::new(),
+                }))))
             }
             Expr::Named(n) => {
                 let v = self.eval(f, &n.value, depth)?;
@@ -1874,6 +2065,9 @@ impl<'s> Interp<'s> {
                     captured: Vec::new(),
                     bound: None,
                     raw: false,
+                    lambda: None,
+                    partial: Vec::new(),
+                    partial_kwargs: Vec::new(),
                 })));
             }
             if self.snap.enums().records.contains_key(&full)
@@ -1893,6 +2087,9 @@ impl<'s> Interp<'s> {
                 | "tuple"
                 | "dict"
                 | "bytes"
+                | "slice"
+                | "frozenset"
+                | "type"
                 | "object"
                 | "set"
                 | "NotImplemented"
@@ -1909,12 +2106,22 @@ impl<'s> Interp<'s> {
         depth: usize,
     ) -> R<Val> {
         match fv {
+            Value::Func(func) if func.lambda.is_some() => {
+                self.call_lambda(func, args, kwargs, depth)
+            }
             Value::Func(func) => {
                 let mut all = Vec::new();
                 if let Some(b) = &func.bound {
                     all.push(Some(b.clone()));
                 }
+                all.extend(func.partial.iter().cloned());
                 all.extend(args);
+                let mut kwargs = kwargs;
+                for (k, v) in &func.partial_kwargs {
+                    if !kwargs.iter().any(|(n, _)| n == k) {
+                        kwargs.push((k.clone(), v.clone()));
+                    }
+                }
                 self.raw_next = func.raw;
                 self.pending_capture = Some(func.captured.clone());
                 self.invoke(&func.symbol, Binding::Call { args: all, kwargs }, depth + 1)
@@ -1974,6 +2181,91 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// Call a lambda: bind its parameters and evaluate its body in the
+    /// function that contains it.
+    fn call_lambda(
+        &mut self,
+        func: &value::FuncVal,
+        args: Vec<Val>,
+        kwargs: Vec<(String, Val)>,
+        depth: usize,
+    ) -> R<Val> {
+        let Some((owner, start, end)) = func.lambda.clone() else {
+            return Ok(None);
+        };
+        let snap = self.snap;
+        let Some((_, root, module)) = snap.function(&owner) else {
+            return Ok(self.unknown("lambda without its function"));
+        };
+        let range = TextRange::new(start.into(), end.into());
+        let Some(lambda) = find_lambda(root, range) else {
+            return Ok(self.unknown("lambda not found"));
+        };
+        if depth >= self.limits.max_depth {
+            return Err(Abort::Raise {
+                exc: "RecursionError".into(),
+                msg: "maximum recursion depth exceeded".into(),
+            });
+        }
+        // The body's cells and call sites belong to the enclosing function.
+        let mut frame = Frame {
+            symbol: owner.clone(),
+            root,
+            module,
+            module_name: snap.module_of(&owner).unwrap_or_default().to_owned(),
+            locals: std::collections::HashSet::new(),
+            imports: HashMap::new(),
+            handling: None,
+            env: func.captured.iter().cloned().collect(),
+            blocked: None,
+        };
+        let mut all = func.partial.clone();
+        all.extend(args);
+        let params: Vec<&ast::ParameterWithDefault> = match &lambda.parameters {
+            Some(p) => {
+                if p.vararg.is_some() || p.kwarg.is_some() {
+                    return Ok(self.unknown(
+                        "lambda with *args or **kwargs is outside the simulation subset",
+                    ));
+                }
+                p.posonlyargs
+                    .iter()
+                    .chain(p.args.iter())
+                    .chain(p.kwonlyargs.iter())
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        if all.len() > params.len() {
+            return Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: "<lambda>() takes fewer positional arguments".into(),
+            });
+        }
+        for (i, pd) in params.iter().enumerate() {
+            let name = pd.parameter.name.id.to_string();
+            frame.locals.insert(name.clone());
+            let v = if let Some(v) = all.get(i) {
+                v.clone()
+            } else if let Some((_, v)) = kwargs
+                .iter()
+                .chain(func.partial_kwargs.iter())
+                .find(|(k, _)| *k == name)
+            {
+                v.clone()
+            } else if let Some(d) = pd.default.as_deref() {
+                literal(d)
+            } else {
+                return Err(Abort::Raise {
+                    exc: "TypeError".into(),
+                    msg: format!("<lambda>() missing 1 required positional argument: '{name}'"),
+                });
+            };
+            frame.env.insert(name, v);
+        }
+        self.eval(&mut frame, &lambda.body, depth + 1)
+    }
+
     /// Apply a decorator written at module or class level.
     fn decorate_static(&mut self, module: &str, expr: &Expr, func: Value, depth: usize) -> R<Val> {
         let (head, call) = match expr {
@@ -1992,6 +2284,9 @@ impl<'s> Interp<'s> {
             captured: Vec::new(),
             bound: None,
             raw: false,
+            lambda: None,
+            partial: Vec::new(),
+            partial_kwargs: Vec::new(),
         }));
         let decorator = match call {
             None => factory,
@@ -2079,6 +2374,9 @@ impl<'s> Interp<'s> {
                         captured: Vec::new(),
                         bound: (kind != "staticmethod").then(|| obj.clone()),
                         raw: false,
+                        lambda: None,
+                        partial: Vec::new(),
+                        partial_kwargs: Vec::new(),
                     })))));
                 }
                 Ok(self.snap.enums().class_attr(&o.class, name).map(Some))
@@ -2420,6 +2718,7 @@ impl<'s> Interp<'s> {
                 | ("dict", Value::Dict(_)) => true,
                 ("tuple", Value::Tuple(_)) => true,
                 ("object", _) => true,
+                ("slice", Value::Slice(_)) => true,
                 ("datetime.timedelta", Value::TimeDelta(_))
                 | ("decimal.Decimal", Value::Decimal(_)) => true,
                 // datetime is a subclass of date.
@@ -2964,6 +3263,15 @@ impl<'s> Interp<'s> {
         {
             receiver = Some((self.eval(f, &a.value, depth)?, a.attr.id.to_string()));
         }
+        if let [_, value_expr] = &*call.arguments.args
+            && dotted(&call.func)
+                .filter(|p| !shadowed(f, p[0]))
+                .and_then(|p| self.resolve_in(f, &p))
+                .as_deref()
+                == Some("typing.cast")
+        {
+            return self.eval(f, value_expr, depth);
+        }
         // A generator expression as the only argument of a builtin that
         // consumes it (any/all lazily, the others fully).
         if let [Expr::Generator(g)] = &*call.arguments.args
@@ -3083,10 +3391,51 @@ impl<'s> Interp<'s> {
                 cv.type_name()
             )));
         }
-        if let Some(name) = dotted(&call.func)
+        let resolved_name = dotted(&call.func)
             .filter(|p| !shadowed(f, p[0]))
-            .and_then(|p| self.resolve_in(f, &p))
-            .filter(|full| full == "warnings.warn")
+            .and_then(|p| self.resolve_in(f, &p));
+        match resolved_name.as_deref() {
+            Some("functools.partial") => {
+                let mut it = args.into_iter();
+                return match it.next().flatten() {
+                    Some(Value::Func(func)) => {
+                        let mut nf = value::FuncVal {
+                            symbol: func.symbol.clone(),
+                            captured: func.captured.clone(),
+                            bound: func.bound.clone(),
+                            raw: func.raw,
+                            lambda: func.lambda.clone(),
+                            partial: func.partial.clone(),
+                            partial_kwargs: func.partial_kwargs.clone(),
+                        };
+                        nf.partial.extend(it);
+                        nf.partial_kwargs.extend(kwargs);
+                        Ok(Some(Value::Func(std::rc::Rc::new(nf))))
+                    }
+                    _ => Ok(self.unknown(
+                        "functools.partial of this callable is outside the simulation subset",
+                    )),
+                };
+            }
+            Some("operator.index") => {
+                return match args.as_slice() {
+                    [Some(v @ (Value::Int(_) | Value::BigInt(_)))] => Ok(Some(v.clone())),
+                    [Some(Value::Bool(b))] => Ok(Some(Value::Int(*b as i64))),
+                    [Some(other)] => Err(Abort::Raise {
+                        exc: "TypeError".into(),
+                        msg: format!(
+                            "'{}' object cannot be interpreted as an integer",
+                            other.type_name()
+                        ),
+                    }),
+                    _ => Ok(None),
+                };
+            }
+            _ => {}
+        }
+        if let Some(name) = resolved_name
+            .as_ref()
+            .filter(|full| *full == "warnings.warn")
         {
             self.notes
                 .insert(format!("{name}() calls are not modeled; they return None"));
@@ -3224,6 +3573,47 @@ impl<'s> Interp<'s> {
         if let Some((Some(obj), method)) = &receiver
             && matches!(obj, Value::List(_) | Value::Dict(_))
         {
+            // d.update(other, key=value): keywords become str keys.
+            if let (Value::Dict(d), "update") = (obj, method.as_str())
+                && args.len() <= 1
+            {
+                if args
+                    .iter()
+                    .chain(kwargs.iter().map(|(_, v)| v))
+                    .any(Option::is_none)
+                {
+                    return Ok(None);
+                }
+                if let Some(Some(other)) = args.first() {
+                    let pairs: Vec<(Value, Value)> = match other {
+                        Value::Dict(o) => o.borrow().clone(),
+                        it => match value::iterate(it) {
+                            Ok(items) => {
+                                let mut out = Vec::new();
+                                for item in items {
+                                    match item.seq_items().as_deref() {
+                                        Some([k, v]) => out.push((k.clone(), v.clone())),
+                                        _ => {
+                                            return Ok(
+                                                self.unknown("dict.update() needs key/value pairs")
+                                            );
+                                        }
+                                    }
+                                }
+                                out
+                            }
+                            Err(e) => return self.flow(e),
+                        },
+                    };
+                    for (k, v) in pairs {
+                        self.flow(value::dict_set(d, k, v))?;
+                    }
+                }
+                for (k, v) in kwargs {
+                    self.flow(value::dict_set(d, Value::str(&k), v.unwrap_or(Value::None)))?;
+                }
+                return Ok(Some(Value::None));
+            }
             if !kwargs.is_empty() {
                 return Ok(
                     self.unknown("keyword arguments to list/dict methods are outside the subset")
@@ -3275,6 +3665,21 @@ impl<'s> Interp<'s> {
             .filter(|full| self.snap.function(full).is_some() && !self.snap.is_method(full));
         let targets = match fallback {
             Some(full) => vec![full],
+            None if targets.is_empty() => match call.func.as_ref() {
+                // A builtin the call graph did not record.
+                Expr::Name(n)
+                    if !shadowed(f, n.id.as_str())
+                        && self.resolve_in(f, &[n.id.as_str()]).is_none() =>
+                {
+                    let b = format!("<builtin>.{}", n.id);
+                    if SIMULATED_CALLS.contains(&b.as_str()) {
+                        vec![b]
+                    } else {
+                        targets
+                    }
+                }
+                _ => targets,
+            },
             None => targets,
         };
         let callee = match targets.as_slice() {
@@ -3296,6 +3701,140 @@ impl<'s> Interp<'s> {
                 args: all_args,
             });
             return Ok(Some(v.deep_copy()));
+        }
+        if callee == "<builtin>.dict" && args.len() <= 1 {
+            // dict(), dict(mapping), dict(pairs), dict(key=value).
+            if args
+                .iter()
+                .chain(kwargs.iter().map(|(_, v)| v))
+                .any(Option::is_none)
+            {
+                return Ok(None);
+            }
+            let out = Value::dict(Vec::new());
+            let Value::Dict(cell) = &out else {
+                unreachable!()
+            };
+            if let Some(Some(src)) = args.first() {
+                let pairs: Vec<(Value, Value)> = match src {
+                    Value::Dict(o) => o.borrow().clone(),
+                    it => match value::iterate(it) {
+                        Ok(items) => {
+                            let mut v = Vec::new();
+                            for item in items {
+                                match item.seq_items().as_deref() {
+                                    Some([k, x]) => v.push((k.clone(), x.clone())),
+                                    _ => return Ok(self.unknown("dict() needs key/value pairs")),
+                                }
+                            }
+                            v
+                        }
+                        Err(e) => return self.flow(e),
+                    },
+                };
+                for (k, v) in pairs {
+                    self.flow(value::dict_set(cell, k, v))?;
+                }
+            }
+            for (k, v) in kwargs {
+                self.flow(value::dict_set(
+                    cell,
+                    Value::str(&k),
+                    v.unwrap_or(Value::None),
+                ))?;
+            }
+            return Ok(Some(out));
+        }
+        if matches!(
+            callee.as_str(),
+            "<builtin>.sorted" | "<builtin>.min" | "<builtin>.max"
+        ) && args.len() == 1
+            && !kwargs.is_empty()
+            && kwargs
+                .iter()
+                .all(|(k, _)| matches!(k.as_str(), "key" | "reverse" | "default"))
+        {
+            // sorted(xs, key=..., reverse=...), min/max(xs, key=..., default=...).
+            if args
+                .iter()
+                .chain(kwargs.iter().map(|(_, v)| v))
+                .any(Option::is_none)
+            {
+                return Ok(None);
+            }
+            let items = match value::iterate(args[0].as_ref().unwrap_or(&Value::None)) {
+                Ok(items) => items,
+                Err(e) => return self.flow(e),
+            };
+            let get = |n: &str| {
+                kwargs
+                    .iter()
+                    .find(|(k, _)| k == n)
+                    .and_then(|(_, v)| v.clone())
+            };
+            let key = get("key").filter(|k| !matches!(k, Value::None));
+            let mut keyed = Vec::new();
+            for item in items {
+                let k = match &key {
+                    Some(kf) => {
+                        match self.call_value(kf, vec![Some(item.clone())], Vec::new(), depth)? {
+                            Some(k) => k,
+                            None => return Ok(None),
+                        }
+                    }
+                    None => item.clone(),
+                };
+                keyed.push((k, item));
+            }
+            let builtin = callee.trim_start_matches("<builtin>.");
+            if builtin != "sorted" {
+                if keyed.is_empty() {
+                    return match get("default") {
+                        Some(d) => Ok(Some(d)),
+                        None => Err(Abort::Raise {
+                            exc: "ValueError".into(),
+                            msg: format!("{builtin}() iterable argument is empty"),
+                        }),
+                    };
+                }
+                let mut best = 0;
+                for i in 1..keyed.len() {
+                    let op = if builtin == "min" {
+                        value::CmpOp::Lt
+                    } else {
+                        value::CmpOp::Gt
+                    };
+                    match self.flow(value::compare(op, &keyed[i].0, &keyed[best].0))? {
+                        Some(b) if b.truthy() => best = i,
+                        Some(_) => {}
+                        None => return Ok(None),
+                    }
+                }
+                return Ok(Some(keyed.swap_remove(best).1));
+            }
+            // Stable insertion sort on keys (reverse keeps equal items in order).
+            let reverse = get("reverse").is_some_and(|r| r.truthy());
+            for i in 1..keyed.len() {
+                let mut j = i;
+                while j > 0 {
+                    let (a, b) = if reverse {
+                        (&keyed[j - 1].0, &keyed[j].0)
+                    } else {
+                        (&keyed[j].0, &keyed[j - 1].0)
+                    };
+                    match self.flow(value::compare(value::CmpOp::Lt, a, b))? {
+                        Some(v) if v.truthy() => {
+                            keyed.swap(j, j - 1);
+                            j -= 1;
+                        }
+                        Some(_) => break,
+                        None => return Ok(None),
+                    }
+                }
+            }
+            return Ok(Some(Value::list(
+                keyed.into_iter().map(|(_, v)| v).collect(),
+            )));
         }
         if let Some(builtin) = callee.strip_prefix("<builtin>.") {
             if !kwargs.is_empty() {
@@ -3361,6 +3900,30 @@ impl<'s> Interp<'s> {
                     )))
                 }
                 ("type", [v]) => Ok(Some(Value::Class(class_of(v).into()))),
+                ("slice", [stop]) => Ok(Some(Value::Slice(std::rc::Rc::new([Value::None, stop.clone(), Value::None])))),
+                ("slice", [a, b]) => Ok(Some(Value::Slice(std::rc::Rc::new([a.clone(), b.clone(), Value::None])))),
+                ("slice", [a, b, c]) => Ok(Some(Value::Slice(std::rc::Rc::new([a.clone(), b.clone(), c.clone()])))),
+                ("filter" | "map", [func, it]) => {
+                    let items = match value::iterate(it) {
+                        Ok(items) => items,
+                        Err(e) => return self.flow(e),
+                    };
+                    let mut out = Vec::new();
+                    for item in items {
+                        let r = match func {
+                            Value::None => Some(item.clone()),
+                            fv => self.call_value(fv, vec![Some(item.clone())], Vec::new(), depth)?,
+                        };
+                        let Some(r) = r else { return Ok(None) };
+                        if builtin == "map" {
+                            out.push(r);
+                        } else if self.truth_value(Some(r))?.is_some_and(|b| b.truthy()) {
+                            out.push(item);
+                        }
+                    }
+                    let kind = if builtin == "map" { value::ViewKind::Map } else { value::ViewKind::Filter };
+                    Ok(Some(Value::View(kind, out.into())))
+                }
                 ("callable", [v]) => Ok(Some(Value::Bool(matches!(v, Value::Func(_) | Value::Class(_))))),
                 ("getattr" | "hasattr", [obj, Value::Str(name)]) | ("getattr", [obj, Value::Str(name), _]) => {
                     let found = self.get_attribute(obj, name, depth)?;
@@ -4072,4 +4635,30 @@ fn has_method(snap: &dyn SimEnv, v: &Value, name: &str) -> bool {
 
 fn is_custom_object(v: &Value) -> bool {
     matches!(v, Value::Object(o) if o.custom)
+}
+
+/// The lambda expression at `range` inside a function.
+fn find_lambda(root: AnyNodeRef<'_>, range: TextRange) -> Option<&ast::ExprLambda> {
+    use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
+    struct Finder<'a> {
+        range: TextRange,
+        found: Option<&'a ast::ExprLambda>,
+    }
+    impl<'a> SourceOrderVisitor<'a> for Finder<'a> {
+        fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
+            if self.found.is_some() || !node.range().contains_range(self.range) {
+                return TraversalSignal::Skip;
+            }
+            if let AnyNodeRef::ExprLambda(l) = node
+                && l.range == self.range
+            {
+                self.found = Some(l);
+                return TraversalSignal::Skip;
+            }
+            TraversalSignal::Traverse
+        }
+    }
+    let mut f = Finder { range, found: None };
+    root.visit_source_order(&mut f);
+    f.found
 }

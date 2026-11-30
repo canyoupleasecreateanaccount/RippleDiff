@@ -2769,6 +2769,123 @@ def truth():
     differential(module, &cases, &params);
 }
 
+/// Lambdas, functools.partial, slices, filter/map and key functions, against CPython.
+#[test]
+fn lambdas_and_iteration_helpers_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"import operator
+from functools import partial
+from typing import Iterable, cast
+
+
+def scale(x, factor=2, offset=0):
+    return x * factor + offset
+
+
+class P:
+    def __init__(self, v):
+        self._v = v
+
+    @property
+    def v(self):
+        return self._v
+
+    @v.setter
+    def v(self, value):
+        raise AttributeError("read only")
+
+
+def helpers(xs):
+    keep = tuple(filter(lambda p: p is not None, cast(Iterable, xs)))
+    doubled = list(map(lambda p: p * 2, keep))
+    s = slice(1, None)
+    by_neg = sorted(keep, key=lambda p: -p)
+    rev = sorted(keep, reverse=True)
+    smallest = min(keep, key=lambda p: abs(p - 3), default=None)
+    triple = partial(scale, factor=3)
+    return keep, doubled, keep[s], s.start, by_neg, rev, smallest, triple(2), triple(2, offset=1), operator.index(5)
+
+
+def prop(v):
+    return P(v).v, getattr(P(v), "v")
+
+
+def empty_min():
+    return min([], key=lambda p: p)
+"#;
+    let cases: Vec<(&str, Value)> = vec![
+        ("helpers", serde_json::json!([[4, null, 1, 5, null, 3]])),
+        ("prop", serde_json::json!([7])),
+        ("empty_min", serde_json::json!([])),
+    ];
+    let params = |entry: &str| -> Vec<&'static str> {
+        match entry {
+            "helpers" => vec!["xs"],
+            "prop" => vec!["v"],
+            _ => vec![],
+        }
+    };
+    differential(module, &cases, &params);
+}
+
+/// assert, del and with on context managers of the analyzed code, against CPython.
+#[test]
+fn assert_del_with_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"class Recorder:
+    def __init__(self):
+        self.log = []
+
+    def __enter__(self):
+        self.log.append("enter")
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.log.append("exit")
+        return False
+
+
+def checked(x):
+    assert x > 0, "must be positive"
+    return x
+
+
+def drop(d, k):
+    del d[k]
+    items = [1, 2, 3]
+    del items[-1]
+    return d, items
+
+
+def managed(n):
+    r = Recorder()
+    with r as rec:
+        rec.log.append(n)
+    return r.log
+"#;
+    let cases: Vec<(&str, Value)> = vec![
+        ("checked", serde_json::json!([3])),
+        ("checked", serde_json::json!([-1])),
+        ("drop", serde_json::json!([{"a": 1, "b": 2}, "a"])),
+        ("drop", serde_json::json!([{"a": 1}, "z"])),
+        ("managed", serde_json::json!([7])),
+    ];
+    let params = |entry: &str| -> Vec<&'static str> {
+        match entry {
+            "drop" => vec!["d", "k"],
+            "managed" => vec!["n"],
+            _ => vec!["x"],
+        }
+    };
+    differential(module, &cases, &params);
+}
+
 #[test]
 fn independent_changes_become_separate_change_sets() {
     let before = "def price(x):\n    return x + 1\n\n\ndef order(x):\n    p = price(x)\n    return p\n\n\ndef tax(x):\n    return x * 2\n\n\ndef invoice(x):\n    t = tax(x)\n    return t\n\n\ndef label(x):\n    return x\n\n\ndef page(x):\n    return price(x) + label(x)\n";

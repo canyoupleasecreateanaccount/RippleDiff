@@ -219,13 +219,54 @@ fn boundaries(env: &dyn SimEnv, functions: &[String]) -> BTreeSet<String> {
                 && (!env.is_method(t) || record_method)
                 && !is_placeholder(env.function(t).map(|f| f.0));
             let enum_class = env.enums().classes.contains_key(t);
-            if !supported && !enum_class && !exception && !simulatable {
+            // Builtins and standard library calls the evaluator does not model
+            // stay unknown: arbitrary stub values would make up results.
+            let stdlib = t.starts_with("<builtin>.")
+                || STDLIB_MODULES
+                    .iter()
+                    .any(|m| t.starts_with(&format!("{m}.")));
+            if !supported && !enum_class && !exception && !simulatable && !stdlib {
                 out.insert(t.clone());
             }
         }
     }
     out
 }
+
+/// Standard library modules: their unmodeled calls are never stubbed by
+/// exploration.
+const STDLIB_MODULES: &[&str] = &[
+    "typing",
+    "operator",
+    "functools",
+    "itertools",
+    "collections",
+    "re",
+    "os",
+    "sys",
+    "math",
+    "inspect",
+    "warnings",
+    "copy",
+    "json",
+    "string",
+    "enum",
+    "abc",
+    "types",
+    "datetime",
+    "decimal",
+    "time",
+    "calendar",
+    "io",
+    "struct",
+    "bisect",
+    "heapq",
+    "contextlib",
+    "dataclasses",
+    "numbers",
+    "fractions",
+    "logging",
+];
 
 /// A body that only raises, passes or is `...`: an integration placeholder.
 fn is_placeholder(def: Option<&StmtFunctionDef>) -> bool {
@@ -254,6 +295,20 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
     let named = |parts: Vec<&str>| -> String {
         match env.enums().resolve(module, &parts) {
             Some(full) if env.enums().classes.contains_key(&full) => format!("enum:{full}"),
+            // `String = Union[str, bytes]`: a module-level alias.
+            Some(full)
+                if env.enums().type_aliases.contains_key(&full)
+                    && ALIAS_DEPTH.with(|d| d.get()) < 4 =>
+            {
+                let text = env.enums().type_aliases[&full].clone();
+                let alias_module = full.rsplit_once('.').map_or(module, |x| x.0).to_owned();
+                ALIAS_DEPTH.with(|d| d.set(d.get() + 1));
+                let tag = ruff_python_parser::parse_expression(&text)
+                    .ok()
+                    .and_then(|parsed| annotation_type(env, &alias_module, Some(parsed.expr())));
+                ALIAS_DEPTH.with(|d| d.set(d.get() - 1));
+                tag.unwrap_or_else(|| "?".into())
+            }
             // `NumberOrString: TypeAlias = "float | str"`: the alias text.
             Some(full)
                 if matches!(env.enums().constants.get(&full), Some(Lit::Str(_)))
@@ -278,7 +333,12 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
             {
                 format!("record:{full}")
             }
-            _ => parts.last().map_or("?", |p| p).to_owned(),
+            _ => match *parts.last().unwrap_or(&"?") {
+                // Protocols that int/float satisfy.
+                "SupportsInt" | "SupportsIndex" => "int".to_owned(),
+                "SupportsFloat" => "float".to_owned(),
+                other => other.to_owned(),
+            },
         }
     };
     Some(match expr {
@@ -1005,10 +1065,18 @@ pub fn explore(
         counts: ExploreCounts::default(),
         cases: Vec::new(),
     };
+    // A method gets `self` from its class's constructor.
+    let mut self_class: Option<String> = None;
     if before.is_method(entry) || after.is_method(entry) {
-        return Ok(skipped(
-            "methods need an object; write a scenario for a caller".into(),
-        ));
+        match method_kind(after, entry).or_else(|| method_kind(before, entry)) {
+            Some(MethodKind::Instance(class)) => self_class = Some(class),
+            Some(MethodKind::Static) => {}
+            None => {
+                return Ok(skipped(
+                    "this method's class or kind is outside the simulation subset; write a scenario for a caller".into(),
+                ));
+            }
+        }
     }
     if before.function(entry).is_none() && after.function(entry).is_none() {
         return Ok(skipped("not a function that can be simulated".into()));
@@ -1026,6 +1094,15 @@ pub fn explore(
                 .chain(p.kwonlyargs.iter())
             {
                 let name = pd.parameter.name.id.to_string();
+                let is_self = self_class.is_some()
+                    && p.posonlyargs
+                        .iter()
+                        .chain(p.args.iter())
+                        .next()
+                        .is_some_and(|first| first.parameter.name.id == pd.parameter.name.id);
+                if is_self {
+                    continue;
+                }
                 if !params.iter().any(|x| x.0 == name) {
                     let default = pd.default.as_deref().and_then(literal_default);
                     params.push((
@@ -1087,6 +1164,89 @@ pub fn explore(
     // Record parameters are explored field by field (`order.status`, ...),
     // so that field values combine like separate inputs.
     let mut groups: Vec<(String, String, RecordDef, Vec<usize>)> = Vec::new();
+    // `self` of a method: dataclass fields, or the constructor's parameters.
+    // (parameter, class, constructor argument -> dimension index)
+    let mut ctor_group: Option<CtorGroup> = None;
+    if let Some(class) = &self_class {
+        let self_name = [after, before]
+            .iter()
+            .find_map(|e| {
+                let (d, _, _) = e.function(entry)?;
+                let p = &d.parameters;
+                p.posonlyargs
+                    .iter()
+                    .chain(p.args.iter())
+                    .next()
+                    .map(|x| x.parameter.name.id.to_string())
+            })
+            .unwrap_or_else(|| "self".into());
+        let def = [after, before]
+            .iter()
+            .find_map(|e| e.enums().record_def(class).cloned());
+        match def {
+            Some(def) if def.kind != RecordKind::Plain => {
+                let Some((def, per)) = record_fields(class, &lits, &[after, before]) else {
+                    return Ok(skipped(format!(
+                        "fields of {class} have types outside the simulation subset"
+                    )));
+                };
+                let mut idx = Vec::new();
+                for (f, values) in def.fields.iter().zip(per) {
+                    idx.push(dims.len());
+                    dims.push((format!("{self_name}.{}", f.name), "field", values));
+                }
+                groups.push((self_name, class.clone(), def, idx));
+            }
+            Some(_) => {
+                let mut args = Vec::new();
+                let ctor = [after, before].iter().find_map(|e| {
+                    let (symbol, _) = e.enums().find_method(class, "__init__")?;
+                    let (d, _, _) = e.function(&symbol)?;
+                    Some((*e, symbol, d))
+                });
+                if let Some((env, symbol, d)) = ctor {
+                    let module = env.module_of(&symbol).unwrap_or_default().to_owned();
+                    lits.visit_body(&d.body);
+                    let p = &d.parameters;
+                    for pd in p
+                        .posonlyargs
+                        .iter()
+                        .chain(p.args.iter())
+                        .skip(1)
+                        .chain(p.kwonlyargs.iter())
+                    {
+                        let pname = pd.parameter.name.id.to_string();
+                        let ty = annotation_type(env, &module, pd.parameter.annotation.as_deref())
+                            .or_else(|| infer_from_usage(d, &pname));
+                        let default = pd.default.as_deref().and_then(literal_default);
+                        let Some(mut values) =
+                            candidates(ty.as_deref(), &lits, 4, &[after, before])
+                        else {
+                            if default.is_some() {
+                                continue;
+                            }
+                            return Ok(skipped(format!(
+                                "constructor parameter '{pname}' of {class} has a type outside the simulation subset"
+                            )));
+                        };
+                        if let Some(dv) = default {
+                            values.retain(|v| !v.same(&dv));
+                            values.insert(0, dv);
+                            values.truncate(4);
+                        }
+                        args.push((pname.clone(), dims.len()));
+                        dims.push((format!("{self_name}.{pname}"), "field", values));
+                    }
+                }
+                ctor_group = Some((self_name, class.clone(), args));
+            }
+            None => {
+                return Ok(skipped(format!(
+                    "{class} is not a class that can be simulated"
+                )));
+            }
+        }
+    }
     for (name, ty, default) in &params {
         if default.is_none()
             && let Some(class) = ty.as_deref().and_then(|t| t.strip_prefix("record:"))
@@ -1182,6 +1342,17 @@ pub fn explore(
                 spec_stubs.insert(name.clone(), json(&v));
             }
         }
+        if let Some((param, class, args)) = &ctor_group {
+            let v = Value::New(std::rc::Rc::new(crate::languages::python::value::NewVal {
+                class: class.clone(),
+                args: args
+                    .iter()
+                    .map(|(n, d)| (n.clone(), dims[*d].2[idx[*d]].clone()))
+                    .collect(),
+            }));
+            inputs.insert(param.clone(), typed(&v));
+            spec_inputs.insert(param.clone(), json(&v));
+        }
         for (param, class, def, field_dims) in &groups {
             let values: Vec<Value> = field_dims
                 .iter()
@@ -1208,15 +1379,24 @@ pub fn explore(
             (c.kind == NodeKind::Condition && c.comparison == Comparison3::Different)
                 || c.status_changed
         });
-        let output_changed =
-            run.result.comparison == Comparison3::Different || run.result.status_changed;
-        let error_changed = match (run.before.status, run.after.status) {
-            (RunStatus::Error, RunStatus::Error) => run.before.reason != run.after.reason,
-            (RunStatus::Error, _) | (_, RunStatus::Error) => true,
-            _ => false,
-        };
         let unknown = matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
             || matches!(run.after.status, RunStatus::Unknown | RunStatus::Absent);
+        let output_changed = !unknown
+            && (run.result.comparison == Comparison3::Different || run.result.status_changed);
+        // The exception type, not its message, decides an error change; a
+        // version where the function is absent or unknown is not compared.
+        let exc_type = |r: &Option<String>| {
+            r.as_deref()
+                .map(|s| s.split(':').next().unwrap_or(s).to_owned())
+        };
+        let error_changed = !unknown
+            && match (run.before.status, run.after.status) {
+                (RunStatus::Error, RunStatus::Error) => {
+                    exc_type(&run.before.reason) != exc_type(&run.after.reason)
+                }
+                (RunStatus::Error, _) | (_, RunStatus::Error) => true,
+                _ => false,
+            };
         counts.output_changed += u32::from(output_changed);
         counts.branch_changed += u32::from(branch_changed);
         counts.error_changed += u32::from(error_changed);
@@ -1249,6 +1429,32 @@ pub fn explore(
         counts,
         cases,
     })
+}
+
+/// `self` built by a constructor: parameter, class, argument dimensions.
+type CtorGroup = (String, String, Vec<(String, usize)>);
+
+/// How a method can be explored.
+pub enum MethodKind {
+    /// Needs an instance of this class.
+    Instance(String),
+    /// A static method: called like a function.
+    Static,
+}
+
+/// The kind of a method whose class the evaluator models; `None` for
+/// classmethods, properties and methods of classes it cannot model.
+pub fn method_kind(env: &dyn SimEnv, symbol: &str) -> Option<MethodKind> {
+    let (owner, name) = symbol.rsplit_once('.')?;
+    let def = env.enums().record_def(owner)?;
+    if def.opaque.is_some() {
+        return None;
+    }
+    match def.methods.get(name)?.as_str() {
+        "" | "decorated" => Some(MethodKind::Instance(owner.to_owned())),
+        "staticmethod" => Some(MethodKind::Static),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

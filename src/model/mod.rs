@@ -377,6 +377,7 @@ impl TypedValue {
             symbol: match v {
                 Value::Enum(m) => Some(m.symbol()),
                 Value::Object(o) => Some(o.class.clone()),
+                Value::New(n) => Some(n.class.clone()),
                 _ => None,
             },
             json: match v {
@@ -384,6 +385,7 @@ impl TypedValue {
                 | Value::Tuple(_)
                 | Value::Dict(_)
                 | Value::Object(_)
+                | Value::New(_)
                 | Value::Decimal(_)
                 | Value::Date(_)
                 | Value::DateTime(_)

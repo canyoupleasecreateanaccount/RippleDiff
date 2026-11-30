@@ -125,6 +125,20 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
             Ok(Value::list(items.iter().map(|x| json_value(x, what)).collect::<Result<_>>()?))
         }
         serde_json::Value::Object(o)
+            if o.get("new").is_some_and(|x| x.is_string())
+                && o.keys().all(|k| k == "new" || k == "args")
+                && o.get("args").is_none_or(|x| x.is_object()) =>
+        {
+            let mut args = Vec::new();
+            for (k, x) in o.get("args").and_then(|x| x.as_object()).into_iter().flatten() {
+                args.push((k.clone(), json_value(x, what)?));
+            }
+            Ok(Value::New(Rc::new(crate::languages::python::value::NewVal {
+                class: o["new"].as_str().unwrap_or_default().to_owned(),
+                args,
+            })))
+        }
+        serde_json::Value::Object(o)
             if o.get("object").is_some_and(|x| x.is_string())
                 && o.keys().all(|k| k == "object" || k == "fields")
                 && o.get("fields").is_none_or(|x| x.is_object()) =>
@@ -203,7 +217,8 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
         }
         serde_json::Value::Object(o)
             if !(o.len() == 1 && o.keys().all(|k| RESERVED_KEYS.contains(&k.as_str())))
-                && !o.contains_key("object") =>
+                && !o.contains_key("object")
+                && !o.contains_key("new") =>
         {
             if o.len() > MAX_ITEMS {
                 return Err(InputError(format!("{what}: more than {MAX_ITEMS} items")).into());
@@ -257,7 +272,7 @@ pub fn to_json(v: &Value) -> serde_json::Value {
                 }),
             }
         }
-        Value::Range(..) | Value::View(..) | Value::Class(_) | Value::Func(_) => {
+        Value::Range(..) | Value::View(..) | Value::Class(_) | Value::Func(_) | Value::Slice(_) => {
             serde_json::Value::String(v.to_string())
         }
         Value::New(n) => serde_json::json!({
@@ -310,6 +325,21 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
                 .map(|(k, x)| Ok((resolve(env, k)?, resolve(env, x)?)))
                 .collect::<Result<_, String>>()?,
         )),
+        Value::New(n) => {
+            if env.enums().record_def(&n.class).is_none() {
+                return Err(format!("class {} is not defined in this version", n.class));
+            }
+            Ok(Value::New(Rc::new(
+                crate::languages::python::value::NewVal {
+                    class: n.class.clone(),
+                    args: n
+                        .args
+                        .iter()
+                        .map(|(k, x)| Ok((k.clone(), resolve(env, x)?)))
+                        .collect::<Result<_, String>>()?,
+                },
+            )))
+        }
         Value::Object(o) if o.unresolved => {
             let Some(def) = env.enums().record_def(&o.class) else {
                 return Err(format!("class {} is not defined in this version", o.class));

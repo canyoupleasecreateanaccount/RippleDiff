@@ -80,6 +80,8 @@ pub enum Value {
     Func(Rc<FuncVal>),
     /// A scenario input built by calling a class: `{"new": ..., "args": ...}`.
     New(Rc<NewVal>),
+    /// `slice(start, stop, step)`.
+    Slice(Rc<[Value; 3]>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -92,6 +94,11 @@ pub struct FuncVal {
     pub bound: Option<Value>,
     /// Call the `def` itself, not what its decorators made of it.
     pub raw: bool,
+    /// A lambda: the function that contains it and its source range.
+    pub lambda: Option<(String, u32, u32)>,
+    /// Arguments bound by `functools.partial`.
+    pub partial: Vec<Option<Value>>,
+    pub partial_kwargs: Vec<(String, Option<Value>)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -190,6 +197,8 @@ pub enum ViewKind {
     Items,
     Enumerate,
     Zip,
+    Map,
+    Filter,
 }
 
 impl ViewKind {
@@ -200,6 +209,8 @@ impl ViewKind {
             ViewKind::Items => "dict_items",
             ViewKind::Enumerate => "enumerate",
             ViewKind::Zip => "zip",
+            ViewKind::Map => "map",
+            ViewKind::Filter => "filter",
         }
     }
 }
@@ -305,6 +316,7 @@ impl Value {
             Value::Func(f) if f.bound.is_some() => "method",
             Value::Func(_) => "function",
             Value::New(n) => n.class.rsplit('.').next().unwrap_or(&n.class),
+            Value::Slice(_) => "slice",
         }
     }
 
@@ -331,6 +343,7 @@ impl Value {
             Value::BigInt(_) => "int",
             Value::Func(_) => "function",
             Value::New(_) => "object",
+            Value::Slice(_) => "slice",
         }
     }
 
@@ -359,7 +372,7 @@ impl Value {
             Value::TimeDelta(td) => !td.is_zero(),
             Value::Class(_) => true,
             Value::BigInt(_) => true,
-            Value::Func(_) | Value::New(_) => true,
+            Value::Func(_) | Value::New(_) | Value::Slice(_) => true,
         }
     }
 
@@ -515,6 +528,12 @@ fn repr_at(v: &Value, depth: usize) -> String {
         Value::Class(c) => format!("<class '{c}'>"),
         Value::BigInt(b) => b.to_string(),
         Value::Func(f) => format!("<function {}>", f.symbol),
+        Value::Slice(s) => format!(
+            "slice({}, {}, {})",
+            repr_at(&s[0], depth + 1),
+            repr_at(&s[1], depth + 1),
+            repr_at(&s[2], depth + 1)
+        ),
         Value::New(n) => format!(
             "{}({})",
             n.class,
@@ -1992,6 +2011,9 @@ pub fn index(v: &Value, key: &Value) -> Flow {
     };
     if let Some(items) = named_tuple_items(v) {
         return index(&Value::tuple(items), key);
+    }
+    if let Value::Slice(s) = key {
+        return slice(v, &s[0], &s[1], &s[2]);
     }
     let seq_index = |len: usize, what: &str| -> Result<usize, Flow> {
         match as_int(key) {

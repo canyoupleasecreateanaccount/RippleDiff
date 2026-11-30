@@ -128,6 +128,10 @@ pub struct EnumIndex {
     /// Classes whose instances can be simulated, by full symbol.
     #[serde(default)]
     pub records: BTreeMap<String, RecordDef>,
+    /// Module-level type aliases (`String = Union[str, bytes]`) as
+    /// annotation text, for exploration.
+    #[serde(default)]
+    pub type_aliases: BTreeMap<String, String>,
     #[serde(default)]
     aliases: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -312,7 +316,64 @@ fn const_eval(
         return Some(l.value());
     }
     let flow = match expr {
-        Expr::Call(c) => return const_call(c, aliases),
+        Expr::Call(c) => {
+            // tuple(...), list(...), len(...), sorted(...) of constants.
+            if let Expr::Name(n) = c.func.as_ref()
+                && !aliases.contains_key(n.id.as_str())
+                && c.arguments.keywords.is_empty()
+                && let [arg] = &*c.arguments.args
+                && matches!(
+                    n.id.as_str(),
+                    "tuple" | "list" | "len" | "sorted" | "frozenset" | "set"
+                )
+            {
+                let v = const_eval(arg, known, aliases)?;
+                let items = super::value::iterate(&v).ok()?;
+                return match n.id.as_str() {
+                    "tuple" => Some(Value::tuple(items)),
+                    "list" => Some(Value::list(items)),
+                    "len" => Some(Value::Int(items.len() as i64)),
+                    "sorted" => match super::value::sorted(items) {
+                        Flow::Value(v) => Some(v),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+            }
+            return const_call(c, aliases);
+        }
+        Expr::ListComp(lc) => {
+            let [g] = &*lc.generators else { return None };
+            let Expr::Name(var) = &g.target else {
+                return None;
+            };
+            let items = super::value::iterate(&const_eval(&g.iter, known, aliases)?).ok()?;
+            let mut out = Vec::new();
+            for item in items {
+                let mut scope = known.clone();
+                scope.insert(var.id.to_string(), Lit::from_value(&item)?);
+                let mut keep = true;
+                for cond in &g.ifs {
+                    keep &= const_eval(cond, &scope, aliases)?.truthy();
+                }
+                if keep {
+                    out.push(const_eval(&lc.elt, &scope, aliases)?);
+                }
+            }
+            return (out.len() <= super::value::MAX_ITEMS).then(|| Value::list(out));
+        }
+        Expr::Subscript(s) => {
+            let obj = const_eval(&s.value, known, aliases)?;
+            if let Expr::Slice(sl) = s.slice.as_ref() {
+                let b = |e: &Option<Box<Expr>>| match e {
+                    Some(e) => const_eval(e, known, aliases),
+                    None => Some(Value::None),
+                };
+                super::value::slice(&obj, &b(&sl.lower)?, &b(&sl.upper)?, &b(&sl.step)?)
+            } else {
+                super::value::index(&obj, &const_eval(&s.slice, known, aliases)?)
+            }
+        }
         Expr::Name(n) => return known.get(n.id.as_str()).map(Lit::value),
         Expr::List(l) => {
             let items = l
@@ -424,7 +485,8 @@ impl Lit {
             | Value::Object(_)
             | Value::Class(_)
             | Value::Func(_)
-            | Value::New(_) => return None,
+            | Value::New(_)
+            | Value::Slice(_) => return None,
         })
     }
 }
@@ -585,6 +647,45 @@ impl EnumIndex {
         for (name, m) in modules {
             let aliases = module_aliases(name, m);
             let constants = module_constants(m, &aliases);
+            for stmt in &m.ast.body {
+                let (target, value) = match stmt {
+                    Stmt::Assign(a) => match a.targets.as_slice() {
+                        [Expr::Name(n)] => (n.id.as_str(), a.value.as_ref()),
+                        _ => continue,
+                    },
+                    Stmt::AnnAssign(a) => match (a.target.as_ref(), &a.value) {
+                        (Expr::Name(n), Some(v)) => (n.id.as_str(), v.as_ref()),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                let typing = match value {
+                    Expr::Subscript(s) => dotted(&s.value).is_some_and(|p| {
+                        matches!(
+                            *p.last().unwrap_or(&""),
+                            "Union"
+                                | "Optional"
+                                | "List"
+                                | "Dict"
+                                | "Tuple"
+                                | "Sequence"
+                                | "Mapping"
+                                | "Literal"
+                                | "list"
+                                | "dict"
+                                | "tuple"
+                                | "Iterable"
+                        )
+                    }),
+                    Expr::BinOp(b) => b.op == ast::Operator::BitOr,
+                    _ => false,
+                };
+                if typing {
+                    index
+                        .type_aliases
+                        .insert(format!("{name}.{target}"), text_of(name, value));
+                }
+            }
             index.aliases.insert(name.clone(), aliases);
             for (k, v) in constants {
                 index.constants.insert(format!("{name}.{k}"), v);
@@ -695,6 +796,28 @@ impl EnumIndex {
         index
     }
 
+    /// A class-body constant: a literal or an expression of literals,
+    /// earlier class constants and module constants.
+    fn class_const(
+        &self,
+        module: &str,
+        class_attrs: &BTreeMap<String, Lit>,
+        expr: &Expr,
+    ) -> Option<Lit> {
+        let empty = BTreeMap::new();
+        let aliases = self.aliases.get(module).unwrap_or(&empty);
+        let mut known: BTreeMap<String, Lit> = BTreeMap::new();
+        for (k, full) in aliases {
+            if let Some(v) = self.constants.get(full) {
+                known.insert(k.clone(), v.clone());
+            }
+        }
+        known.extend(class_attrs.iter().map(|(k, v)| (k.clone(), v.clone())));
+        const_eval(expr, &known, aliases)
+            .as_ref()
+            .and_then(Lit::from_value)
+    }
+
     /// What the evaluator knows about a class definition.
     fn record(&self, module: &str, c: &ast::StmtClassDef) -> RecordDef {
         let mut def = RecordDef {
@@ -787,7 +910,12 @@ impl EnumIndex {
                             _ => kind = "decorated".into(),
                         }
                     }
-                    def.methods.insert(name, kind);
+                    // A setter or deleter does not replace its property.
+                    if !(kind == "setter"
+                        && def.methods.get(&name).is_some_and(|k| k == "property"))
+                    {
+                        def.methods.insert(name, kind);
+                    }
                 }
                 Stmt::AnnAssign(a) => {
                     let Expr::Name(n) = a.target.as_ref() else {
@@ -795,13 +923,21 @@ impl EnumIndex {
                     };
                     let ann = &text_of(module, a.annotation.as_ref());
                     if ann.starts_with("ClassVar") || ann.contains(".ClassVar") {
-                        if let Some(v) = a.value.as_deref().and_then(literal) {
+                        if let Some(v) = a
+                            .value
+                            .as_deref()
+                            .and_then(|v| self.class_const(module, &def.class_attrs, v))
+                        {
                             def.class_attrs.insert(n.id.to_string(), v);
                         }
                         continue;
                     }
                     if def.kind == RecordKind::Plain {
-                        if let Some(v) = a.value.as_deref().and_then(literal) {
+                        if let Some(v) = a
+                            .value
+                            .as_deref()
+                            .and_then(|v| self.class_const(module, &def.class_attrs, v))
+                        {
                             def.class_attrs.insert(n.id.to_string(), v);
                         }
                         continue;
@@ -818,7 +954,7 @@ impl EnumIndex {
                 }
                 Stmt::Assign(a) => {
                     if let [Expr::Name(n)] = a.targets.as_slice()
-                        && let Some(v) = literal(&a.value)
+                        && let Some(v) = self.class_const(module, &def.class_attrs, &a.value)
                     {
                         def.class_attrs.insert(n.id.to_string(), v);
                     }
@@ -899,6 +1035,7 @@ impl EnumIndex {
             classes: self.classes.clone(),
             constants: self.constants.clone(),
             records: self.records.clone(),
+            type_aliases: self.type_aliases.clone(),
             aliases,
         }
     }
@@ -956,6 +1093,7 @@ impl EnumIndex {
             if self.classes.contains_key(&full)
                 || self.constants.contains_key(&full)
                 || self.records.contains_key(&full)
+                || self.type_aliases.contains_key(&full)
                 || self.split_member(&full).is_some()
             {
                 return full;

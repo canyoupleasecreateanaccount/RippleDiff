@@ -482,7 +482,7 @@ Evaluate graph precision and recall on annotated expected edges separately for r
 
 ## 17. Open-source and distribution design
 
-Open-source is a product requirement, not an optional future business tier. The project is developed publicly from day one. Every change must be checked for private material and third-party redistribution obligations before it is committed. Public development does not authorize publication of package releases or private analyzed reports. All V1 core functionality is available without subscription or API key. License: Apache-2.0, approved by the maintainer (see `LICENSE`); dependency review remains required before release. No assignment of copyright holder without confirmation. Before release: LICENSE, required NOTICE/attribution, third-party license inventory, contributor guide, code of conduct, security reporting route, changelog, issue/PR templates and dependency policy. Do not copy or vendor unverified code. Record transitive Rust/npm/runtime and embedded asset licenses. Use cargo-deny and suitable frontend audit/SBOM tools; their outputs are evidence, not legal clearance. Do not use restrictive/commercial components as required dependencies without compatible rights and owner approval.
+Open-source is a product requirement, not an optional future business tier. The project is developed publicly from day one. Every change must be checked for private material and third-party redistribution obligations before it is committed. Public development does not authorize publication of package releases or private analyzed reports. All V1 core functionality is available without subscription or API key. License: Apache-2.0, approved by the maintainer (see `LICENSE`); dependency review remains required before release. Copyright holder: Yurii Abramenko (confirmed by the maintainer). Before release: LICENSE, required NOTICE/attribution, third-party license inventory, contributor guide, code of conduct, security reporting route, changelog, issue/PR templates and dependency policy. Do not copy or vendor unverified code. Record transitive Rust/npm/runtime and embedded asset licenses. Use cargo-deny and suitable frontend audit/SBOM tools; their outputs are evidence, not legal clearance. Do not use restrictive/commercial components as required dependencies without compatible rights and owner approval.
 
 Proposed install:
 
@@ -520,7 +520,7 @@ All IDs are roadmap targets, not released versions. Gate failure must generate a
 | Dynamic Python dispatch, effects and class state | Inherent limits | Explicit possible/unresolved, bounded supported subset |
 | High-degree shared method produces huge impact | Inherent | Focused graph, budgets, expansion, diagnostics |
 | Name availability | RippleDiff proposed; registry status unknown | Confirm maintainer choice, PyPI, crates.io, GitHub namespace and relevant trademarks before reserving or publishing |
-| OSS license/copyright | Apache-2.0 approved; copyright holder pending | Dependency audit and NOTICE before release |
+| OSS license/copyright | Apache-2.0 approved; copyright holder Yurii Abramenko (NOTICE) | Dependency audit done (cargo-deny); NOTICE added |
 | Platform compatibility and speed | Not measured | CI matrix and benchmark on documented hardware |
 | Confidential source in report | Material risk | Local defaults, source minimization, authorized artifacts only |
 | External stub differing across revisions | Comparability risk | Explicit assumption mapping and callsite/argument evidence |

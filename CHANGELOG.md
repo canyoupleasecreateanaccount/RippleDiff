@@ -9,6 +9,7 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 - CI examples for GitHub Actions and Jenkins (`examples/ci/`); repository CI and a manual release build workflow (no publishing).
 - Python wheels with Maturin (`bindings = "bin"`), with LICENSE, NOTICE and a CycloneDX SBOM.
 - Reproducible report assets without local paths.
+- Copyright holder recorded in NOTICE and package metadata: Yurii Abramenko.
 - Open-source files: CONTRIBUTING, SECURITY, CODE_OF_CONDUCT, NOTICE, issue and pull request templates, `deny.toml`.
 
 ## 0.4.0-dev

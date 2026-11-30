@@ -1,6 +1,6 @@
 # Open-source and release policy
 
-The maintainer intends RippleDiff to be open source and usable by anyone, including commercial users. No account or paid LLM/API is required by V1. The project is licensed under Apache-2.0 (approved by the maintainer, see `LICENSE`); copyright holder and release authority are pending. The license does not grant rights to third-party code.
+The maintainer intends RippleDiff to be open source and usable by anyone, including commercial users. No account or paid LLM/API is required by V1. The project is licensed under Apache-2.0 (approved by the maintainer, see `LICENSE`); the copyright holder is Yurii Abramenko (see `NOTICE`); release authority rests with the maintainer, and packages are not published yet. The license does not grant rights to third-party code.
 
 The repository is public from day one. Every change must be checked for private material before it is committed, and applicable third-party attribution requirements must be satisfied. Do not wait until v1.0 to establish a license and contribution terms. Package publication and stable release are separate decisions.
 

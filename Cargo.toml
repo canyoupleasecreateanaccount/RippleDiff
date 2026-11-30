@@ -4,6 +4,7 @@ version = "0.5.0-dev"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
+authors = ["Yurii Abramenko"]
 description = "Interactive behavioral diff for pull requests: change impact across two Git commits."
 repository = "https://github.com/canyoupleasecreateanaccount/RippleDiff"
 publish = false

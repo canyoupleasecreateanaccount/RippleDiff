@@ -8,6 +8,7 @@ dynamic = ["version"]
 description = "Interactive behavioral diff for pull requests: change impact, value flow and before/after scenarios for Python, without running the code."
 readme = "README.md"
 license = "Apache-2.0"
+authors = [{ name = "Yurii Abramenko" }]
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.9"
 keywords = ["code review", "pull request", "static analysis", "impact analysis", "diff"]

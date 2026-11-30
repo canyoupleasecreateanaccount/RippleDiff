@@ -1,0 +1,18 @@
+[package]
+name = "sim-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Disposable R1 spike: paired scenario evaluation with Monty and a bounded Ruff-AST evaluator."
+
+[dependencies]
+monty = "=1.7.0"
+monty-types = "=1.7.0"
+ruff_python_ast = "=0.0.22"
+ruff_python_parser = "=0.0.22"
+ruff_source_file = "=0.0.22"
+ruff_text_size = "=0.0.22"
+serde_json = "1"
+
+[workspace]

@@ -138,5 +138,5 @@ What this shows:
 ## Outcome
 
 - [ADR 0001](../../docs/adr/0001-engine-selection.md): PyCG 2.0 + Ruff `=0.0.22`; own CFG and def-use. **Accepted.**
-- [ADR 0003](../../docs/adr/0003-stable-node-ids.md): stable node IDs and coordinates. **Proposed.**
-- R0 is complete once ADR 0003 is reviewed. Next is R1 (simulator: Monty vs bounded Ruff-AST evaluator, ADR 0002).
+- [ADR 0003](../../docs/adr/0003-stable-node-ids.md): stable node IDs and coordinates. **Accepted.**
+- R0 is complete. Next is R1 (simulator: Monty vs bounded Ruff-AST evaluator, ADR 0002).

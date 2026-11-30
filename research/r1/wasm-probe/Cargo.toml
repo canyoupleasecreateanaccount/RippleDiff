@@ -1,0 +1,32 @@
+[package]
+name = "wasm-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Disposable R1 spike: the same slice runner compiled to wasm32 with either engine, for size and browser checks."
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+evaluator = []
+monty = ["dep:monty", "dep:monty-types"]
+
+[dependencies]
+monty = { version = "=1.7.0", optional = true }
+monty-types = { version = "=1.7.0", optional = true }
+ruff_python_ast = "=0.0.22"
+ruff_python_parser = "=0.0.22"
+ruff_source_file = "=0.0.22"
+ruff_text_size = "=0.0.22"
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

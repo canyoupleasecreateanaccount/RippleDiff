@@ -1,0 +1,902 @@
+[
+  {
+    "entry": "short_circuit_and",
+    "args": [
+      0
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "int",
+        "repr": "0"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "0",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 1133,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "0",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "short_circuit_and",
+    "args": [
+      1
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "int",
+        "repr": "5"
+      },
+      "stub_calls": 1
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "5",
+          "type": "int"
+        }
+      },
+      "stub_calls": 1
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 959,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "5",
+          "type": "int"
+        }
+      },
+      "stub_calls": 1
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "short_circuit_or",
+    "args": [
+      0
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "int",
+        "repr": "5"
+      },
+      "stub_calls": 1
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "5",
+          "type": "int"
+        }
+      },
+      "stub_calls": 1
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 938,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "5",
+          "type": "int"
+        }
+      },
+      "stub_calls": 1
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "short_circuit_or",
+    "args": [
+      3
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "int",
+        "repr": "3"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "3",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 973,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "3",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "or_returns_operand",
+    "args": [
+      0,
+      2.5
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "float",
+        "repr": "2.5"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "2.5",
+          "type": "float"
+        }
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 928,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "2.5",
+          "type": "float"
+        }
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "chained",
+    "args": [
+      2
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "bool",
+        "repr": "True"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "True",
+          "type": "bool"
+        }
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 1133,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "True",
+          "type": "bool"
+        }
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "chained",
+    "args": [
+      5
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "bool",
+        "repr": "False"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "False",
+          "type": "bool"
+        }
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 1162,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "False",
+          "type": "bool"
+        }
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "true_division",
+    "args": [
+      7,
+      2
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "float",
+        "repr": "3.5"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "3.5",
+          "type": "float"
+        }
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 993,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "3.5",
+          "type": "float"
+        }
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "floor_and_mod",
+    "args": [
+      -7,
+      2
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "int",
+        "repr": "-39"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "-39",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 939,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "-39",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "zero_division",
+    "args": [
+      0
+    ],
+    "cpython": {
+      "status": "ERROR",
+      "exc": "ZeroDivisionError",
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "exc": "ZeroDivisionError",
+        "msg": "division by zero",
+        "status": "ERROR"
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 1069,
+      "outcome": {
+        "exc": "ZeroDivisionError",
+        "msg": "division by zero",
+        "status": "ERROR"
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "bool_arithmetic",
+    "args": [
+      1
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "int",
+        "repr": "2"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "2",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 1017,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "2",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "float_sum",
+    "args": [
+      0.1
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "float",
+        "repr": "0.30000000000000004"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "0.30000000000000004",
+          "type": "float"
+        }
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 1305,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "0.30000000000000004",
+          "type": "float"
+        }
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "big_int",
+    "args": [
+      10000000000
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "int",
+        "repr": "100000000000000000000"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "reason": "integer overflow beyond i64 (CPython has arbitrary precision)",
+        "status": "UNKNOWN"
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "UNKNOWN",
+    "monty": {
+      "micros": 949,
+      "outcome": {
+        "reason": "int beyond i64 returned by Monty",
+        "status": "UNKNOWN"
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "UNKNOWN"
+  },
+  {
+    "entry": "recursion",
+    "args": [
+      0
+    ],
+    "cpython": {
+      "status": "ERROR",
+      "exc": "RecursionError",
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "exc": "RecursionError",
+        "msg": "maximum recursion depth exceeded",
+        "status": "ERROR"
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 991,
+      "outcome": {
+        "exc": "RecursionError",
+        "msg": "maximum recursion depth exceeded",
+        "status": "ERROR"
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "loop_sum",
+    "args": [
+      4
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "int",
+        "repr": "10"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "reason": "statement \"While\" is outside the subset",
+        "status": "UNKNOWN"
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "UNKNOWN",
+    "monty": {
+      "micros": 959,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "10",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "infinite_loop",
+    "args": [
+      0
+    ],
+    "cpython": {
+      "status": "TIMEOUT"
+    },
+    "evaluator": {
+      "outcome": {
+        "reason": "statement \"While\" is outside the subset",
+        "status": "UNKNOWN"
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "UNKNOWN",
+    "monty": {
+      "micros": 35338,
+      "outcome": {
+        "reason": "suspension budget of 10000 exceeded",
+        "status": "UNKNOWN"
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "UNKNOWN"
+  },
+  {
+    "entry": "busy_loop",
+    "args": [
+      0
+    ],
+    "cpython": {
+      "status": "TIMEOUT"
+    },
+    "evaluator": {
+      "outcome": {
+        "reason": "statement \"While\" is outside the subset",
+        "status": "UNKNOWN"
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "UNKNOWN",
+    "monty": {
+      "micros": 501435,
+      "outcome": {
+        "exc": "TimeoutError",
+        "msg": "turn time limit exceeded: 500.180179ms > 500ms",
+        "status": "ERROR"
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "defaults",
+    "args": [
+      2
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "int",
+        "repr": "6"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "6",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 1832,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "6",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "none_ordering",
+    "args": [
+      null
+    ],
+    "cpython": {
+      "status": "ERROR",
+      "exc": "TypeError",
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "exc": "TypeError",
+        "msg": "'<' not supported between instances involving 'NoneType'",
+        "status": "ERROR"
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 908,
+      "outcome": {
+        "exc": "TypeError",
+        "msg": "'<' not supported between instances of 'NoneType' and 'int'",
+        "status": "ERROR"
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "min_tie",
+    "args": [
+      1
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "int",
+        "repr": "1"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "1",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 943,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "1",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "conditional_expression",
+    "args": [
+      -3
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "int",
+        "repr": "3"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "3",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 810,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "3",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "lazy_branch",
+    "args": [
+      1
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "int",
+        "repr": "1"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "1",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 1140,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "1",
+          "type": "int"
+        }
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "lazy_branch",
+    "args": [
+      0
+    ],
+    "cpython": {
+      "status": "ERROR",
+      "exc": "NameError",
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "reason": "name 'undefined_name' is not a local of semantics.lazy_branch",
+        "status": "UNKNOWN"
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "UNKNOWN",
+    "monty": {
+      "micros": 1100,
+      "outcome": {
+        "exc": "NameError",
+        "msg": "name 'undefined_name' is not defined",
+        "status": "ERROR"
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "string_value",
+    "args": [
+      0
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "str",
+        "repr": "'x'"
+      },
+      "stub_calls": 0
+    },
+    "evaluator": {
+      "outcome": {
+        "reason": "expression StringLiteral is outside the subset",
+        "status": "UNKNOWN"
+      },
+      "stub_calls": 0
+    },
+    "evaluator_verdict": "UNKNOWN",
+    "monty": {
+      "micros": 985,
+      "outcome": {
+        "reason": "value of type str is outside the subset",
+        "status": "UNKNOWN"
+      },
+      "stub_calls": 0
+    },
+    "monty_verdict": "UNKNOWN"
+  },
+  {
+    "entry": "elif_chain",
+    "args": [
+      0
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "float",
+        "repr": "0.0"
+      },
+      "stub_calls": 1
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "0.0",
+          "type": "float"
+        }
+      },
+      "stub_calls": 1
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 1184,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "0.0",
+          "type": "float"
+        }
+      },
+      "stub_calls": 1
+    },
+    "monty_verdict": "MATCH"
+  },
+  {
+    "entry": "elif_chain",
+    "args": [
+      7
+    ],
+    "cpython": {
+      "status": "VALUE",
+      "value": {
+        "type": "float",
+        "repr": "2.5"
+      },
+      "stub_calls": 1
+    },
+    "evaluator": {
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "2.5",
+          "type": "float"
+        }
+      },
+      "stub_calls": 1
+    },
+    "evaluator_verdict": "MATCH",
+    "monty": {
+      "micros": 861,
+      "outcome": {
+        "status": "VALUE",
+        "value": {
+          "repr": "2.5",
+          "type": "float"
+        }
+      },
+      "stub_calls": 1
+    },
+    "monty_verdict": "MATCH"
+  }
+]

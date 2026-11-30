@@ -1,6 +1,6 @@
 # ADR 0003: Stable node IDs and source coordinates
 
-**Status:** PROPOSED (awaiting maintainer review)
+**Status:** ACCEPTED (approved by the maintainer, 2026-11-30)
 **Date:** 2026-11-29
 **Evidence:** [research/r0/REPORT.md](../../research/r0/REPORT.md), section "PyCG as a library"
 
@@ -74,4 +74,4 @@ Examples for the checkout fixture:
 
 ## Review
 
-- [ ] Maintainer approval
+- [x] Maintainer approval (2026-11-30)

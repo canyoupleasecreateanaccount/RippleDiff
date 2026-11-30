@@ -1,5 +1,8 @@
 __pycache__/
 *.pyc
 target/
+target-*/
+pkg-monty/
 node_modules/
 /ripplediff-report/
+research/r1/out/

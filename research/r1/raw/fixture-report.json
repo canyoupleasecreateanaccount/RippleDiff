@@ -1,0 +1,606 @@
+[
+  {
+    "after": {
+      "evaluator": {
+        "status": "VALUE",
+        "value": {
+          "repr": "82.0",
+          "type": "float"
+        }
+      },
+      "monty": {
+        "status": "VALUE",
+        "value": {
+          "repr": "82.0",
+          "type": "float"
+        }
+      }
+    },
+    "before": {
+      "evaluator": {
+        "status": "VALUE",
+        "value": {
+          "repr": "82.0",
+          "type": "float"
+        }
+      },
+      "monty": {
+        "status": "VALUE",
+        "value": {
+          "repr": "82.0",
+          "type": "float"
+        }
+      }
+    },
+    "discount": 0.3,
+    "micros": {
+      "after": {
+        "evaluator": 30,
+        "monty": 752
+      },
+      "before": {
+        "evaluator": 120,
+        "monty": 4685
+      }
+    },
+    "paired": [
+      {
+        "after": "0.2",
+        "before": null,
+        "comparison": "NOT_COMPARABLE",
+        "func": "shop.pricing.calculate_discount",
+        "kind": "call",
+        "label": "<builtin>.min"
+      },
+      {
+        "after": "20.0",
+        "before": "30.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.pricing.calculate_discount",
+        "kind": "return",
+        "label": ""
+      },
+      {
+        "after": "20.0",
+        "before": "30.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.calculate_total",
+        "kind": "call",
+        "label": "shop.pricing.calculate_discount"
+      },
+      {
+        "after": "20.0",
+        "before": "30.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.calculate_total",
+        "kind": "assign",
+        "label": "amount"
+      },
+      {
+        "after": "80.0",
+        "before": "70.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.calculate_total",
+        "kind": "return",
+        "label": ""
+      },
+      {
+        "after": "80.0",
+        "before": "70.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.create_order",
+        "kind": "call",
+        "label": "shop.orders.calculate_total"
+      },
+      {
+        "after": "80.0",
+        "before": "70.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.create_order",
+        "kind": "assign",
+        "label": "total"
+      },
+      {
+        "after": "True",
+        "before": "False",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.create_order",
+        "kind": "cond",
+        "label": "if"
+      },
+      {
+        "after": "0",
+        "before": "10",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.create_order",
+        "kind": "assign",
+        "label": "shipping"
+      },
+      {
+        "after": "80.0",
+        "before": "80.0",
+        "comparison": "SAME",
+        "func": "shop.orders.create_order",
+        "kind": "return",
+        "label": ""
+      },
+      {
+        "after": "80.0",
+        "before": "80.0",
+        "comparison": "SAME",
+        "func": "shop.api.checkout",
+        "kind": "call",
+        "label": "shop.orders.create_order"
+      },
+      {
+        "after": "2",
+        "before": "2",
+        "comparison": "SAME",
+        "func": "shop.api.checkout",
+        "kind": "call",
+        "label": "shop.external.get_fee"
+      },
+      {
+        "after": "82.0",
+        "before": "82.0",
+        "comparison": "SAME",
+        "func": "shop.api.checkout",
+        "kind": "return",
+        "label": ""
+      }
+    ]
+  },
+  {
+    "after": {
+      "evaluator": {
+        "status": "VALUE",
+        "value": {
+          "repr": "82.0",
+          "type": "float"
+        }
+      },
+      "monty": {
+        "status": "VALUE",
+        "value": {
+          "repr": "82.0",
+          "type": "float"
+        }
+      }
+    },
+    "before": {
+      "evaluator": {
+        "status": "VALUE",
+        "value": {
+          "repr": "72.0",
+          "type": "float"
+        }
+      },
+      "monty": {
+        "status": "VALUE",
+        "value": {
+          "repr": "72.0",
+          "type": "float"
+        }
+      }
+    },
+    "discount": 0.4,
+    "micros": {
+      "after": {
+        "evaluator": 9,
+        "monty": 281
+      },
+      "before": {
+        "evaluator": 18,
+        "monty": 296
+      }
+    },
+    "paired": [
+      {
+        "after": "0.2",
+        "before": null,
+        "comparison": "NOT_COMPARABLE",
+        "func": "shop.pricing.calculate_discount",
+        "kind": "call",
+        "label": "<builtin>.min"
+      },
+      {
+        "after": "20.0",
+        "before": "40.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.pricing.calculate_discount",
+        "kind": "return",
+        "label": ""
+      },
+      {
+        "after": "20.0",
+        "before": "40.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.calculate_total",
+        "kind": "call",
+        "label": "shop.pricing.calculate_discount"
+      },
+      {
+        "after": "20.0",
+        "before": "40.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.calculate_total",
+        "kind": "assign",
+        "label": "amount"
+      },
+      {
+        "after": "80.0",
+        "before": "60.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.calculate_total",
+        "kind": "return",
+        "label": ""
+      },
+      {
+        "after": "80.0",
+        "before": "60.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.create_order",
+        "kind": "call",
+        "label": "shop.orders.calculate_total"
+      },
+      {
+        "after": "80.0",
+        "before": "60.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.create_order",
+        "kind": "assign",
+        "label": "total"
+      },
+      {
+        "after": "True",
+        "before": "False",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.create_order",
+        "kind": "cond",
+        "label": "if"
+      },
+      {
+        "after": "0",
+        "before": "10",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.create_order",
+        "kind": "assign",
+        "label": "shipping"
+      },
+      {
+        "after": "80.0",
+        "before": "70.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.create_order",
+        "kind": "return",
+        "label": ""
+      },
+      {
+        "after": "80.0",
+        "before": "70.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.api.checkout",
+        "kind": "call",
+        "label": "shop.orders.create_order"
+      },
+      {
+        "after": "2",
+        "before": "2",
+        "comparison": "SAME",
+        "func": "shop.api.checkout",
+        "kind": "call",
+        "label": "shop.external.get_fee"
+      },
+      {
+        "after": "82.0",
+        "before": "72.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.api.checkout",
+        "kind": "return",
+        "label": ""
+      }
+    ]
+  },
+  {
+    "after": {
+      "evaluator": {
+        "status": "VALUE",
+        "value": {
+          "repr": "92.0",
+          "type": "float"
+        }
+      },
+      "monty": {
+        "status": "VALUE",
+        "value": {
+          "repr": "92.0",
+          "type": "float"
+        }
+      }
+    },
+    "before": {
+      "evaluator": {
+        "status": "VALUE",
+        "value": {
+          "repr": "92.0",
+          "type": "float"
+        }
+      },
+      "monty": {
+        "status": "VALUE",
+        "value": {
+          "repr": "92.0",
+          "type": "float"
+        }
+      }
+    },
+    "discount": 0.1,
+    "micros": {
+      "after": {
+        "evaluator": 9,
+        "monty": 270
+      },
+      "before": {
+        "evaluator": 14,
+        "monty": 306
+      }
+    },
+    "paired": [
+      {
+        "after": "0.1",
+        "before": null,
+        "comparison": "NOT_COMPARABLE",
+        "func": "shop.pricing.calculate_discount",
+        "kind": "call",
+        "label": "<builtin>.min"
+      },
+      {
+        "after": "10.0",
+        "before": "10.0",
+        "comparison": "SAME",
+        "func": "shop.pricing.calculate_discount",
+        "kind": "return",
+        "label": ""
+      },
+      {
+        "after": "10.0",
+        "before": "10.0",
+        "comparison": "SAME",
+        "func": "shop.orders.calculate_total",
+        "kind": "call",
+        "label": "shop.pricing.calculate_discount"
+      },
+      {
+        "after": "10.0",
+        "before": "10.0",
+        "comparison": "SAME",
+        "func": "shop.orders.calculate_total",
+        "kind": "assign",
+        "label": "amount"
+      },
+      {
+        "after": "90.0",
+        "before": "90.0",
+        "comparison": "SAME",
+        "func": "shop.orders.calculate_total",
+        "kind": "return",
+        "label": ""
+      },
+      {
+        "after": "90.0",
+        "before": "90.0",
+        "comparison": "SAME",
+        "func": "shop.orders.create_order",
+        "kind": "call",
+        "label": "shop.orders.calculate_total"
+      },
+      {
+        "after": "90.0",
+        "before": "90.0",
+        "comparison": "SAME",
+        "func": "shop.orders.create_order",
+        "kind": "assign",
+        "label": "total"
+      },
+      {
+        "after": "True",
+        "before": "True",
+        "comparison": "SAME",
+        "func": "shop.orders.create_order",
+        "kind": "cond",
+        "label": "if"
+      },
+      {
+        "after": "0",
+        "before": "0",
+        "comparison": "SAME",
+        "func": "shop.orders.create_order",
+        "kind": "assign",
+        "label": "shipping"
+      },
+      {
+        "after": "90.0",
+        "before": "90.0",
+        "comparison": "SAME",
+        "func": "shop.orders.create_order",
+        "kind": "return",
+        "label": ""
+      },
+      {
+        "after": "90.0",
+        "before": "90.0",
+        "comparison": "SAME",
+        "func": "shop.api.checkout",
+        "kind": "call",
+        "label": "shop.orders.create_order"
+      },
+      {
+        "after": "2",
+        "before": "2",
+        "comparison": "SAME",
+        "func": "shop.api.checkout",
+        "kind": "call",
+        "label": "shop.external.get_fee"
+      },
+      {
+        "after": "92.0",
+        "before": "92.0",
+        "comparison": "SAME",
+        "func": "shop.api.checkout",
+        "kind": "return",
+        "label": ""
+      }
+    ]
+  },
+  {
+    "after": {
+      "evaluator": {
+        "status": "VALUE",
+        "value": {
+          "repr": "82.0",
+          "type": "float"
+        }
+      },
+      "monty": {
+        "status": "VALUE",
+        "value": {
+          "repr": "82.0",
+          "type": "float"
+        }
+      }
+    },
+    "before": {
+      "evaluator": {
+        "status": "VALUE",
+        "value": {
+          "repr": "87.0",
+          "type": "float"
+        }
+      },
+      "monty": {
+        "status": "VALUE",
+        "value": {
+          "repr": "87.0",
+          "type": "float"
+        }
+      }
+    },
+    "discount": 0.25,
+    "micros": {
+      "after": {
+        "evaluator": 9,
+        "monty": 273
+      },
+      "before": {
+        "evaluator": 12,
+        "monty": 384
+      }
+    },
+    "paired": [
+      {
+        "after": "0.2",
+        "before": null,
+        "comparison": "NOT_COMPARABLE",
+        "func": "shop.pricing.calculate_discount",
+        "kind": "call",
+        "label": "<builtin>.min"
+      },
+      {
+        "after": "20.0",
+        "before": "25.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.pricing.calculate_discount",
+        "kind": "return",
+        "label": ""
+      },
+      {
+        "after": "20.0",
+        "before": "25.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.calculate_total",
+        "kind": "call",
+        "label": "shop.pricing.calculate_discount"
+      },
+      {
+        "after": "20.0",
+        "before": "25.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.calculate_total",
+        "kind": "assign",
+        "label": "amount"
+      },
+      {
+        "after": "80.0",
+        "before": "75.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.calculate_total",
+        "kind": "return",
+        "label": ""
+      },
+      {
+        "after": "80.0",
+        "before": "75.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.create_order",
+        "kind": "call",
+        "label": "shop.orders.calculate_total"
+      },
+      {
+        "after": "80.0",
+        "before": "75.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.create_order",
+        "kind": "assign",
+        "label": "total"
+      },
+      {
+        "after": "True",
+        "before": "False",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.create_order",
+        "kind": "cond",
+        "label": "if"
+      },
+      {
+        "after": "0",
+        "before": "10",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.create_order",
+        "kind": "assign",
+        "label": "shipping"
+      },
+      {
+        "after": "80.0",
+        "before": "85.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.orders.create_order",
+        "kind": "return",
+        "label": ""
+      },
+      {
+        "after": "80.0",
+        "before": "85.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.api.checkout",
+        "kind": "call",
+        "label": "shop.orders.create_order"
+      },
+      {
+        "after": "2",
+        "before": "2",
+        "comparison": "SAME",
+        "func": "shop.api.checkout",
+        "kind": "call",
+        "label": "shop.external.get_fee"
+      },
+      {
+        "after": "82.0",
+        "before": "87.0",
+        "comparison": "DIFFERENT",
+        "func": "shop.api.checkout",
+        "kind": "return",
+        "label": ""
+      }
+    ]
+  }
+]

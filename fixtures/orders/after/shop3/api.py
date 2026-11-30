@@ -15,3 +15,9 @@ def refund_summary(statuses: list[models.Status], channel: str) -> dict[str, int
         counts[key] += 1
     counts["total"] = sum(counts.values())
     return counts
+
+
+def refund_amount(order: models.Order) -> float:
+    if can_refund(order.status, order.channel):
+        return order.refundable_amount()
+    return 0.0

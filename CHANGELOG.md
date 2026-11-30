@@ -4,6 +4,7 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ## Unreleased (0.5.0-dev)
 
+- Objects: dataclasses, NamedTuples and plain classes (constructors, attributes, methods, properties, class constants, inheritance, `isinstance`), scenario objects `{"object": ..., "fields": ...}`, exploration of record parameters field by field, and object fields in the report editor; slice bundles include the methods of classes a function names. Checked against CPython (21 cases).
 - Lists, tuples, dicts, ranges, `for`/`while` loops, comprehensions and the common builtins and methods on them, with Python aliasing; container module constants; container scenario values (JSON arrays, objects, `{"tuple": ...}`, `{"dict": ...}`), exploration of `list[T]`, `tuple[...]`, `dict[K, V]`, and JSON fields in the report editor. Checked against CPython 3.13 (30 cases). One list of simulated calls is shared by exploration and the report.
 - `int()`, `float()`, `bool()`, `round()` (with ndigits), f-strings (`!s`, `!r`, specs `d` and `.Nf`) and `Literal[...]` annotations in exploration; checked against CPython.
 - Module constants: top-level names assigned once to constant expressions are known values in simulation (also through imports) and boundaries in exploration; reassigned, `global` or deleted names stay unknown, as do locals read before assignment.

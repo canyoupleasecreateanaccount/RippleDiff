@@ -31,6 +31,11 @@ for i, side in enumerate(["before", "after"]):
     got = api.refund_summary(statuses, "web")
     ok &= got == want
     print(f"{'ok ' if got == want else 'BAD'} {side} refund_summary: {got!r}")
+    order = models.Order(models.Status.SHIPPED, 40.0)
+    want = [0.0, 40.0][i]
+    got = api.refund_amount(order)
+    ok &= got == want
+    print(f"{'ok ' if got == want else 'BAD'} {side} refund_amount: {got!r}")
     sys.path.pop(0)
 print("PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

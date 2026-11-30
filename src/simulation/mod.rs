@@ -112,6 +112,32 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
             }
             Ok(Value::list(items.iter().map(|x| json_value(x, what)).collect::<Result<_>>()?))
         }
+        serde_json::Value::Object(o)
+            if o.get("object").is_some_and(|x| x.is_string())
+                && o.keys().all(|k| k == "object" || k == "fields")
+                && o.get("fields").is_none_or(|x| x.is_object()) =>
+        {
+            let class = o["object"].as_str().unwrap_or_default();
+            if class.is_empty() || class.starts_with('.') || class.ends_with('.') {
+                return Err(InputError(format!("{what}: \"object\" must be a class symbol like \"pkg.models.Order\"")).into());
+            }
+            let mut attrs = Vec::new();
+            if let Some(fields) = o.get("fields").and_then(|x| x.as_object()) {
+                for (k, x) in fields {
+                    attrs.push((k.clone(), json_value(x, what)?));
+                }
+            }
+            Ok(Value::Object(Rc::new(crate::languages::python::value::Object {
+                class: class.to_owned(),
+                kind: crate::languages::python::value::ObjectKind::Plain,
+                frozen: false,
+                eq: false,
+                order: false,
+                fields: Vec::new(),
+                attrs: std::cell::RefCell::new(attrs),
+                unresolved: true,
+            })))
+        }
         serde_json::Value::Object(o) if o.len() == 1 && o.get("tuple").is_some_and(|x| x.is_array()) => {
             let items = o["tuple"].as_array().map(Vec::as_slice).unwrap_or_default();
             Ok(Value::tuple(items.iter().map(|x| json_value(x, what)).collect::<Result<_>>()?))
@@ -130,7 +156,10 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
             }
             Ok(out)
         }
-        serde_json::Value::Object(o) if !(o.len() == 1 && o.keys().all(|k| RESERVED_KEYS.contains(&k.as_str()))) => {
+        serde_json::Value::Object(o)
+            if !(o.len() == 1 && o.keys().all(|k| RESERVED_KEYS.contains(&k.as_str())))
+                && !o.contains_key("object") =>
+        {
             if o.len() > MAX_ITEMS {
                 return Err(InputError(format!("{what}: more than {MAX_ITEMS} items")).into());
             }
@@ -167,32 +196,121 @@ pub fn to_json(v: &Value) -> serde_json::Value {
                     _ => None,
                 })
                 .collect();
-            // A one-key object named like a marker would read back as the marker.
+            // An object shaped like a marker would read back as the marker.
+            let marker = |keys: &[&str]| {
+                (keys.len() == 1 && RESERVED_KEYS.contains(&keys[0])) || keys.contains(&"object")
+            };
             match keys {
-                Some(keys) if !(keys.len() == 1 && RESERVED_KEYS.contains(&keys[0])) => {
-                    serde_json::Value::Object(
-                        keys.iter()
-                            .zip(d.iter())
-                            .map(|(k, (_, v))| ((*k).to_owned(), to_json(v)))
-                            .collect(),
-                    )
-                }
+                Some(keys) if !marker(&keys) => serde_json::Value::Object(
+                    keys.iter()
+                        .zip(d.iter())
+                        .map(|(k, (_, v))| ((*k).to_owned(), to_json(v)))
+                        .collect(),
+                ),
                 _ => serde_json::json!({
                     "dict": d.iter().map(|(k, v)| serde_json::json!([to_json(k), to_json(v)])).collect::<Vec<_>>()
                 }),
             }
         }
         Value::Range(..) | Value::View(..) => serde_json::Value::String(v.to_string()),
+        Value::Object(o) => serde_json::json!({
+            "object": o.class,
+            "fields": serde_json::Value::Object(
+                o.attrs.borrow().iter().map(|(k, v)| (k.clone(), to_json(v))).collect()
+            ),
+        }),
     }
 }
 
-/// An Enum member from a scenario, looked up in one version.
+/// Enum members and objects from a scenario, looked up in one version
+/// (also inside containers).
 fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
+    use crate::languages::python::enums::{FieldDefault, RecordKind};
+    use crate::languages::python::value::{Object, ObjectKind};
     match v {
         Value::Enum(m) => env
             .enums()
             .member_by_symbol(&m.symbol())
             .ok_or_else(|| format!("enum member {} is not defined in this version", m.symbol())),
+        Value::List(l) => Ok(Value::list(
+            l.borrow()
+                .iter()
+                .map(|x| resolve(env, x))
+                .collect::<Result<_, _>>()?,
+        )),
+        Value::Tuple(items) => Ok(Value::tuple(
+            items
+                .iter()
+                .map(|x| resolve(env, x))
+                .collect::<Result<_, _>>()?,
+        )),
+        Value::Dict(d) => Ok(Value::dict(
+            d.borrow()
+                .iter()
+                .map(|(k, x)| Ok((resolve(env, k)?, resolve(env, x)?)))
+                .collect::<Result<_, String>>()?,
+        )),
+        Value::Object(o) if o.unresolved => {
+            let Some(def) = env.enums().record_def(&o.class) else {
+                return Err(format!("class {} is not defined in this version", o.class));
+            };
+            if let Some(why) = &def.opaque {
+                return Err(format!(
+                    "instances of {} are outside the simulation subset ({why})",
+                    o.class
+                ));
+            }
+            let given: Vec<(String, Value)> = o
+                .attrs
+                .borrow()
+                .iter()
+                .map(|(k, x)| Ok((k.clone(), resolve(env, x)?)))
+                .collect::<Result<_, String>>()?;
+            let mut attrs = Vec::new();
+            let fields: Vec<String> = def.fields.iter().map(|f| f.name.clone()).collect();
+            if def.kind != RecordKind::Plain {
+                for (k, _) in &given {
+                    if !fields.contains(k) {
+                        return Err(format!("{} has no field '{k}'", o.class));
+                    }
+                }
+                for f in &def.fields {
+                    let value = match given.iter().find(|(k, _)| *k == f.name) {
+                        Some((_, x)) => x.clone(),
+                        None => match &f.default {
+                            FieldDefault::Literal(l) => Value::from_json_lit(l),
+                            _ => {
+                                return Err(format!(
+                                    "field '{}' of {} has no value",
+                                    f.name, o.class
+                                ));
+                            }
+                        },
+                    };
+                    attrs.push((f.name.clone(), value));
+                }
+            } else {
+                attrs = given;
+            }
+            Ok(Value::Object(Rc::new(Object {
+                class: o.class.clone(),
+                kind: match def.kind {
+                    RecordKind::Dataclass => ObjectKind::Dataclass,
+                    RecordKind::NamedTuple => ObjectKind::NamedTuple,
+                    RecordKind::Plain => ObjectKind::Plain,
+                },
+                frozen: def.frozen,
+                eq: def.eq,
+                order: def.order,
+                fields: if def.kind == RecordKind::Plain {
+                    Vec::new()
+                } else {
+                    fields
+                },
+                attrs: std::cell::RefCell::new(attrs),
+                unresolved: false,
+            })))
+        }
         other => Ok(other.clone()),
     }
 }

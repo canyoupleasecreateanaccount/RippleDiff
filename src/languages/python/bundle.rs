@@ -77,6 +77,7 @@ impl PythonSnapshot {
             .cloned()
             .collect();
         let mut call_targets = BTreeMap::new();
+        let mut records_seen: BTreeSet<String> = BTreeSet::new();
         while let Some(f) = queue.pop_front() {
             if !closure.insert(f.clone()) {
                 continue;
@@ -84,11 +85,31 @@ impl PythonSnapshot {
             for (id, targets) in sites_by_fn.get(f.as_str()).into_iter().flatten() {
                 call_targets.insert((*id).clone(), (*targets).clone());
                 for t in targets.iter() {
-                    if scope_of.contains_key(t.as_str())
-                        && !closure.contains(t)
-                        && !self.is_method(t)
-                    {
+                    if scope_of.contains_key(t.as_str()) && !closure.contains(t) {
                         queue.push_back(t.clone());
+                    }
+                }
+            }
+            // Classes the function names (constructors, annotations, method
+            // owners): all their methods can run on an instance.
+            let mut records: Vec<String> = self.records_named_in(&f);
+            if let Some((owner, _)) = f.rsplit_once('.')
+                && self.enums.records.contains_key(owner)
+            {
+                records.push(owner.to_owned());
+            }
+            while let Some(r) = records.pop() {
+                if !records_seen.insert(r.clone()) {
+                    continue;
+                }
+                let Some(def) = self.enums.records.get(&r) else {
+                    continue;
+                };
+                records.extend(def.bases.iter().cloned());
+                for m in def.methods.keys() {
+                    let symbol = format!("{r}.{m}");
+                    if scope_of.contains_key(symbol.as_str()) && !closure.contains(&symbol) {
+                        queue.push_back(symbol);
                     }
                 }
             }
@@ -123,11 +144,9 @@ impl PythonSnapshot {
             })
             .collect();
         let mut methods: BTreeSet<String> = BTreeSet::new();
-        for targets in call_targets.values() {
-            for t in targets {
-                if self.is_method(t) {
-                    methods.insert(t.clone());
-                }
+        for t in call_targets.values().flatten().chain(closure.iter()) {
+            if self.is_method(t) {
+                methods.insert(t.clone());
             }
         }
         let mut flow = FlowGraph::default();
@@ -163,6 +182,68 @@ impl PythonSnapshot {
                 .map(|s| (*s).to_owned())
                 .collect(),
         }
+    }
+}
+
+impl PythonSnapshot {
+    /// Record classes that a function's body or annotations name.
+    fn records_named_in(&self, function: &str) -> Vec<String> {
+        use ruff_python_ast::visitor::{Visitor, walk_expr};
+        struct Names(Vec<Vec<String>>);
+        impl Visitor<'_> for Names {
+            fn visit_expr(&mut self, expr: &ruff_python_ast::Expr) {
+                if let Some(parts) = super::enums::dotted(expr) {
+                    self.0.push(parts.into_iter().map(str::to_owned).collect());
+                    if !matches!(expr, ruff_python_ast::Expr::Attribute(_)) {
+                        return;
+                    }
+                }
+                walk_expr(self, expr);
+            }
+        }
+        let Some((def, _, _)) = self.function(function) else {
+            return Vec::new();
+        };
+        let Some(module) = self
+            .scopes
+            .iter()
+            .find(|s| s.symbol == function)
+            .map(|s| s.module.clone())
+        else {
+            return Vec::new();
+        };
+        let mut names = Names(Vec::new());
+        names.visit_body(&def.body);
+        let p = &def.parameters;
+        for pd in p
+            .posonlyargs
+            .iter()
+            .chain(p.args.iter())
+            .chain(p.kwonlyargs.iter())
+        {
+            if let Some(a) = pd.parameter.annotation.as_deref() {
+                names.visit_expr(a);
+            }
+        }
+        if let Some(r) = def.returns.as_deref() {
+            names.visit_expr(r);
+        }
+        let mut out = Vec::new();
+        for parts in names.0 {
+            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+            // `a.b.C.method` resolves through its prefixes too.
+            for n in (1..=parts.len()).rev() {
+                if let Some(full) = self.enums.resolve(&module, &parts[..n])
+                    && self.enums.records.contains_key(&full)
+                {
+                    out.push(full);
+                    break;
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
     }
 }
 

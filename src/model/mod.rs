@@ -354,7 +354,7 @@ pub struct TypedValue {
     /// The member symbol of an `enum` value, e.g. `shop.models.Color.RED`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
-    /// A `list`, `tuple` or `dict` as scenario JSON text (text keeps
+    /// A `list`, `tuple`, `dict` or object as scenario JSON text (text keeps
     /// `1.0` apart from `1`, which a parsed JSON number would not).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub json: Option<String>,
@@ -372,10 +372,11 @@ impl TypedValue {
             },
             symbol: match v {
                 Value::Enum(m) => Some(m.symbol()),
+                Value::Object(o) => Some(o.class.clone()),
                 _ => None,
             },
             json: match v {
-                Value::List(_) | Value::Tuple(_) | Value::Dict(_) => {
+                Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Object(_) => {
                     Some(crate::simulation::to_json(v).to_string())
                 }
                 _ => None,
@@ -536,7 +537,8 @@ pub struct Callee {
 #[derive(Serialize, Debug, Clone)]
 pub struct ExploreDimension {
     pub name: String,
-    /// `input` (a parameter of the entry) or `stub` (a call that cannot be simulated).
+    /// `input` (a parameter of the entry), `field` (`param.field` of a record
+    /// parameter) or `stub` (a call that cannot be simulated).
     pub kind: &'static str,
     pub values: Vec<TypedValue>,
 }
@@ -551,6 +553,9 @@ pub struct CaseResult {
 #[derive(Serialize, Debug, Clone)]
 pub struct ExploreCase {
     pub inputs: BTreeMap<String, TypedValue>,
+    /// Values of `field` dimensions (`order.status`), also part of `inputs`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, TypedValue>,
     pub stubs: BTreeMap<String, TypedValue>,
     pub before: CaseResult,
     pub after: CaseResult,

@@ -147,12 +147,35 @@
         },
         {
           "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "object"
+          ],
+          "properties": {
+            "object": {
+              "type": "string"
+            },
+            "fields": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/value"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "not": {
+            "required": [
+              "object"
+            ]
+          },
           "additionalProperties": {
             "$ref": "#/$defs/value"
           }
         }
       ],
-      "description": "JSON integers bind as Python int, numbers with a decimal point or exponent as float, strings as str, arrays as list, objects as dict with str keys; {\"tuple\": [...]} is a tuple, {\"dict\": [[key, value], ...]} a dict with any keys and {\"enum\": symbol} an Enum member."
+      "description": "JSON integers bind as Python int, numbers with a decimal point or exponent as float, strings as str, arrays as list, objects as dict with str keys; {\"tuple\": [...]} is a tuple, {\"dict\": [[key, value], ...]} a dict with any keys and {\"enum\": symbol} an Enum member. {\"object\": class, \"fields\": {...}} is an instance whose attributes are set directly (no __init__ runs)."
     }
   }
 }

@@ -16,9 +16,9 @@ use anyhow::Result;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Number, Operator, Stmt, StmtFunctionDef};
 
-use crate::languages::python::enums::dotted;
+use crate::languages::python::enums::{FieldDefault, RecordDef, RecordKind, dotted};
 use crate::languages::python::eval::{SIMULATED_CALLS, SimEnv, literal_default};
-use crate::languages::python::value::Value;
+use crate::languages::python::value::{Object, ObjectKind, Value};
 use crate::model::{
     CaseResult, Comparison3, Exploration, ExploreCase, ExploreCounts, ExploreDimension, NodeKind,
     RunStatus, TypedValue,
@@ -174,8 +174,13 @@ fn boundaries(env: &dyn SimEnv, functions: &[String]) -> BTreeSet<String> {
             let exception = t.strip_prefix("<builtin>.").is_some_and(|n| {
                 n.ends_with("Error") || n.ends_with("Exception") || n.ends_with("Warning")
             });
+            let record_method = t.rsplit_once('.').is_some_and(|(owner, _)| {
+                env.enums()
+                    .record_def(owner)
+                    .is_some_and(|r| r.opaque.is_none())
+            });
             let simulatable = env.function(t).is_some()
-                && !env.is_method(t)
+                && (!env.is_method(t) || record_method)
                 && !is_placeholder(env.function(t).map(|f| f.0));
             let enum_class = env.enums().classes.contains_key(t);
             if !supported && !enum_class && !exception && !simulatable {
@@ -213,6 +218,14 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
     let named = |parts: Vec<&str>| -> String {
         match env.enums().resolve(module, &parts) {
             Some(full) if env.enums().classes.contains_key(&full) => format!("enum:{full}"),
+            Some(full)
+                if env
+                    .enums()
+                    .record_def(&full)
+                    .is_some_and(|r| r.opaque.is_none() && r.kind != RecordKind::Plain) =>
+            {
+                format!("record:{full}")
+            }
             _ => parts.last().map_or("?", |p| p).to_owned(),
         }
     };
@@ -390,6 +403,9 @@ fn candidates(
         out.truncate(cap);
         return Some(out);
     }
+    if let Some(class) = ty.and_then(|t| t.strip_prefix("record:")) {
+        return record_candidates(class, lits, cap, envs);
+    }
     if let Some(json) = ty.and_then(|t| t.strip_prefix("literal:")) {
         let items: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
         for item in &items {
@@ -479,6 +495,94 @@ fn typed(v: &Value) -> TypedValue {
 
 fn json(v: &Value) -> serde_json::Value {
     super::to_json(v)
+}
+
+thread_local! {
+    /// Nesting of record candidates (a record field of a record type...).
+    static RECORD_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Candidate values per field of a dataclass or NamedTuple (the default
+/// first when it has one).
+fn record_fields(
+    class: &str,
+    lits: &Literals,
+    envs: &[&dyn SimEnv],
+) -> Option<(RecordDef, Vec<Vec<Value>>)> {
+    let (env, def) = envs
+        .iter()
+        .find_map(|e| e.enums().record_def(class).map(|d| (*e, d.clone())))?;
+    if RECORD_DEPTH.with(|d| d.get()) >= 2 {
+        return None;
+    }
+    RECORD_DEPTH.with(|d| d.set(d.get() + 1));
+    let per: Option<Vec<Vec<Value>>> = def
+        .fields
+        .iter()
+        .map(|f| {
+            let tag = f.annotation.as_deref().and_then(|a| {
+                let parsed = ruff_python_parser::parse_expression(a).ok()?;
+                annotation_type(env, &def.module, Some(parsed.expr()))
+            });
+            let mut values = candidates(tag.as_deref(), lits, 4, envs)?;
+            if let FieldDefault::Literal(l) = &f.default {
+                let d = Value::from_json_lit(l);
+                values.retain(|v| !v.same(&d));
+                values.insert(0, d);
+                values.truncate(4);
+            }
+            (!values.is_empty()).then_some(values)
+        })
+        .collect();
+    RECORD_DEPTH.with(|d| d.set(d.get() - 1));
+    Some((def, per?))
+}
+
+fn make_record(class: &str, def: &RecordDef, values: Vec<Value>) -> Value {
+    Value::Object(std::rc::Rc::new(Object {
+        class: class.to_owned(),
+        kind: match def.kind {
+            RecordKind::NamedTuple => ObjectKind::NamedTuple,
+            _ => ObjectKind::Dataclass,
+        },
+        frozen: def.frozen,
+        eq: def.eq,
+        order: def.order,
+        fields: def.fields.iter().map(|f| f.name.clone()).collect(),
+        attrs: std::cell::RefCell::new(
+            def.fields
+                .iter()
+                .map(|f| f.name.clone())
+                .zip(values)
+                .collect(),
+        ),
+        unresolved: false,
+    }))
+}
+
+/// Instances of a dataclass or NamedTuple nested in another value: every
+/// field at its first value, then one field varied at a time. (A record
+/// parameter is explored field by field instead, see `explore`.)
+fn record_candidates(
+    class: &str,
+    lits: &Literals,
+    cap: usize,
+    envs: &[&dyn SimEnv],
+) -> Option<Vec<Value>> {
+    let (def, per) = record_fields(class, lits, envs)?;
+    let base: Vec<Value> = per.iter().map(|c| c[0].clone()).collect();
+    let mut out = vec![make_record(class, &def, base.clone())];
+    for (i, c) in per.iter().enumerate() {
+        for v in c.iter().skip(1) {
+            if out.len() >= cap {
+                return Some(out);
+            }
+            let mut values = base.clone();
+            values[i] = v.clone();
+            out.push(make_record(class, &def, values));
+        }
+    }
+    Some(out)
 }
 
 /// Deterministic choice of index vectors: all of them when few enough,
@@ -627,7 +731,22 @@ pub fn explore(
         }
     }
     let mut dims: Vec<(String, &'static str, Vec<Value>)> = Vec::new();
+    // Record parameters are explored field by field (`order.status`, ...),
+    // so that field values combine like separate inputs.
+    let mut groups: Vec<(String, String, RecordDef, Vec<usize>)> = Vec::new();
     for (name, ty, default) in &params {
+        if default.is_none()
+            && let Some(class) = ty.as_deref().and_then(|t| t.strip_prefix("record:"))
+            && let Some((def, per)) = record_fields(class, &lits, &[after, before])
+        {
+            let mut idx = Vec::new();
+            for (f, values) in def.fields.iter().zip(per) {
+                idx.push(dims.len());
+                dims.push((format!("{name}.{}", f.name), "field", values));
+            }
+            groups.push((name.clone(), class.to_owned(), def, idx));
+            continue;
+        }
         let Some(mut values) =
             candidates(ty.as_deref(), &lits, MAX_VALUES_PER_INPUT, &[after, before])
         else {
@@ -678,17 +797,29 @@ pub fn explore(
     {
         let mut inputs = BTreeMap::new();
         let mut stub_values = BTreeMap::new();
+        let mut field_values = BTreeMap::new();
         let mut spec_inputs = BTreeMap::new();
         let mut spec_stubs = BTreeMap::new();
         for ((name, kind, values), &i) in dims.iter().zip(&idx) {
             let v = values[i].clone();
-            if *kind == "input" {
+            if *kind == "field" {
+                field_values.insert(name.clone(), typed(&v));
+            } else if *kind == "input" {
                 inputs.insert(name.clone(), typed(&v));
                 spec_inputs.insert(name.clone(), json(&v));
             } else {
                 stub_values.insert(name.clone(), typed(&v));
                 spec_stubs.insert(name.clone(), json(&v));
             }
+        }
+        for (param, class, def, field_dims) in &groups {
+            let values: Vec<Value> = field_dims
+                .iter()
+                .map(|&d| dims[d].2[idx[d]].clone())
+                .collect();
+            let v = make_record(class, def, values);
+            inputs.insert(param.clone(), typed(&v));
+            spec_inputs.insert(param.clone(), json(&v));
         }
         let spec = ScenarioSpec {
             scenario_version: SCENARIO_VERSION.into(),
@@ -723,6 +854,7 @@ pub fn explore(
         counts.same += u32::from(!output_changed && !branch_changed && !error_changed && !unknown);
         cases.push(ExploreCase {
             inputs,
+            fields: field_values,
             stubs: stub_values,
             before: case_result(&run.before),
             after: case_result(&run.after),

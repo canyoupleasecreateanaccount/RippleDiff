@@ -1191,6 +1191,7 @@
                 "kind": {
                   "enum": [
                     "input",
+                    "field",
                     "stub"
                   ]
                 },
@@ -1349,6 +1350,12 @@
                 },
                 "unknown": {
                   "type": "boolean"
+                },
+                "fields": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "$ref": "#/$defs/typed_value"
+                  }
                 }
               }
             }
@@ -1687,7 +1694,8 @@
             "dict_values",
             "dict_items",
             "enumerate",
-            "zip"
+            "zip",
+            "object"
           ]
         },
         "repr": {
@@ -1699,11 +1707,11 @@
         },
         "symbol": {
           "type": "string",
-          "description": "The member symbol of an enum value."
+          "description": "The member symbol of an enum value, or the class of an object."
         },
         "json": {
           "type": "string",
-          "description": "A list, tuple or dict as scenario JSON text."
+          "description": "A list, tuple, dict or object as scenario JSON text."
         }
       }
     }

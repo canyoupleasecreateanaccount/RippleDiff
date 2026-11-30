@@ -37,6 +37,7 @@ function ValueField({ name, value, onChange, testid, members = [] }) {
     if (type === 'bool') return { type, text: 'False' };
     if (type === 'enum') return { type, text: members.some((m) => m.symbol === value.text) ? value.text : members[0]?.symbol || '' };
     if (type === 'dict') return { type, text: '{}' };
+    if (type === 'object') return { type, text: '{"object": "", "fields": {}}' };
     if (type === 'list' || type === 'tuple') return { type, text: value.type === 'list' || value.type === 'tuple' ? value.text : '[]' };
     return { type, text: value.type === 'enum' || value.type === 'bool' ? '' : value.text };
   };
@@ -56,7 +57,7 @@ function ValueField({ name, value, onChange, testid, members = [] }) {
           {!members.some((m) => m.symbol === value.text) && <option value={value.text}>{value.text || 'choose…'}</option>}
           {members.map((m) => <option key={m.symbol} value={m.symbol} title={m.title}>{m.label}</option>)}
         </select>
-      ) : ['list', 'tuple', 'dict'].includes(value.type) ? (
+      ) : ['list', 'tuple', 'dict', 'object'].includes(value.type) ? (
         <textarea id={testid} data-testid={testid} className="rd-json" rows={2} spellCheck={false} value={value.text} aria-invalid={Boolean(err)} onChange={(e) => onChange({ ...value, text: e.target.value })} />
       ) : value.type === 'str' ? (
         <input id={testid} data-testid={testid} value={value.text} aria-invalid={Boolean(err)} onChange={(e) => onChange({ ...value, text: e.target.value })} />

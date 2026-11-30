@@ -546,9 +546,40 @@ impl<'s> Interp<'s> {
                         return Ok(ctl);
                     }
                 }
+                Stmt::AugAssign(s) if matches!(s.target.as_ref(), Expr::Attribute(_)) => {
+                    let Expr::Attribute(at) = s.target.as_ref() else {
+                        unreachable!()
+                    };
+                    let id = self.id(f, "expr", stmt.range(), b'a');
+                    let Some(Value::Object(o)) = self.eval(f, &at.value, depth)? else {
+                        return Ok(Ctl::Blocked("augmented assignment to an attribute of an unknown or non-object value".into()));
+                    };
+                    let Some(old) = o.get(at.attr.id.as_str()) else {
+                        return Err(Abort::Raise {
+                            exc: "AttributeError".into(),
+                            msg: format!(
+                                "'{}' object has no attribute '{}'",
+                                o.class_name(),
+                                at.attr.id
+                            ),
+                        });
+                    };
+                    let rhs = self.eval(f, &s.value, depth);
+                    let v = rhs.and_then(|r| self.binop(s.op, Some(old), r));
+                    let label = f.module.text[s.target.range()].to_owned();
+                    self.record(f, id, NodeKind::Expression, label, &v, Provenance::Computed);
+                    let Some(v) = v? else {
+                        return Ok(Ctl::Blocked(
+                            "attribute update with an unknown value".into(),
+                        ));
+                    };
+                    self.set_attr(&o, at.attr.id.as_str(), v)?;
+                }
                 Stmt::AugAssign(s) => {
                     let Expr::Name(target) = s.target.as_ref() else {
-                        return Ok(Ctl::Blocked("augmented assignment to an attribute".into()));
+                        return Ok(Ctl::Blocked(
+                            "augmented assignment to this target is outside the subset".into(),
+                        ));
                     };
                     let id = self.id(f, "expr", stmt.range(), b'a');
                     let old = match f.env.get(target.id.as_str()) {
@@ -964,6 +995,12 @@ impl<'s> Interp<'s> {
                         return Ok(Some(v));
                     }
                     if let Some((class, name)) = full.rsplit_once('.')
+                        && self.snap.enums().records.contains_key(class)
+                        && let Some(v) = self.snap.enums().class_attr(class, name)
+                    {
+                        return Ok(Some(v));
+                    }
+                    if let Some((class, name)) = full.rsplit_once('.')
                         && self.snap.enums().classes.contains_key(class)
                     {
                         let short = class.rsplit('.').next().unwrap_or(class);
@@ -975,6 +1012,32 @@ impl<'s> Interp<'s> {
                 }
                 let obj = self.eval(f, &a.value, depth)?;
                 let Some(obj) = obj else { return Ok(None) };
+                if let Value::Object(o) = &obj {
+                    let attr = a.attr.id.as_str();
+                    if let Some(v) = o.get(attr) {
+                        return Ok(Some(v));
+                    }
+                    let found = self.snap.enums().find_method(&o.class, attr).map(|(s, k)| (s, k.to_owned()));
+                    if let Some((symbol, kind)) = found {
+                        if kind == "property" {
+                            return self.invoke(
+                                &symbol,
+                                Binding::Call { args: vec![Some(obj.clone())], kwargs: Vec::new() },
+                                depth + 1,
+                            );
+                        }
+                        return Ok(self.unknown(format!(
+                            "the bound method {attr} as a value is outside the simulation subset"
+                        )));
+                    }
+                    if let Some(v) = self.snap.enums().class_attr(&o.class, attr) {
+                        return Ok(Some(v));
+                    }
+                    return Err(Abort::Raise {
+                        exc: "AttributeError".into(),
+                        msg: format!("'{}' object has no attribute '{attr}'", o.class_name()),
+                    });
+                }
                 match (&obj, a.attr.id.as_str()) {
                     (Value::Enum(m), "name") => Ok(Some(Value::str(&m.name))),
                     (Value::Enum(m), "value") => match &m.value {
@@ -1156,11 +1219,271 @@ impl<'s> Interp<'s> {
                     ))),
                 }
             }
+            Expr::Attribute(a) => {
+                let obj = self.eval(f, &a.value, depth)?;
+                match (obj, v) {
+                    (Some(Value::Object(o)), Some(v)) => {
+                        self.set_attr(&o, a.attr.id.as_str(), v)?;
+                        Ok(None)
+                    }
+                    (Some(other), Some(_)) if !matches!(other, Value::Object(_)) => {
+                        Err(Abort::Raise {
+                            exc: "AttributeError".into(),
+                            msg: format!(
+                                "'{}' object has no attribute '{}' and no __dict__ for setting new attributes",
+                                other.type_name(),
+                                a.attr.id
+                            ),
+                        })
+                    }
+                    _ => Ok(Some(Ctl::Blocked(
+                        "attribute assignment with an unknown object or value".into(),
+                    ))),
+                }
+            }
             _ => Ok(Some(Ctl::Blocked(format!(
                 "assignment to {} is outside the simulation subset",
                 f.module.text[target.range()].to_owned()
             )))),
         }
+    }
+
+    fn set_attr(&mut self, o: &std::rc::Rc<value::Object>, name: &str, v: Value) -> R<()> {
+        match o.kind {
+            value::ObjectKind::NamedTuple => Err(Abort::Raise {
+                exc: "AttributeError".into(),
+                msg: format!("can't set attribute '{name}'"),
+            }),
+            value::ObjectKind::Dataclass if o.frozen => Err(Abort::Raise {
+                exc: "FrozenInstanceError".into(),
+                msg: format!("cannot assign to field '{name}'"),
+            }),
+            _ => {
+                o.set(name, v);
+                Ok(())
+            }
+        }
+    }
+
+    /// `Class(args)` for a class of the snapshot.
+    fn construct(
+        &mut self,
+        class: &str,
+        args: Vec<Val>,
+        kwargs: Vec<(String, Val)>,
+        depth: usize,
+    ) -> R<Val> {
+        use super::enums::{FieldDefault, RecordKind};
+        let Some(def) = self.snap.enums().record_def(class).cloned() else {
+            return Ok(self.unknown(format!("class {class} is not defined")));
+        };
+        if let Some(why) = &def.opaque {
+            return Ok(self.unknown(format!(
+                "instances of {class} are outside the simulation subset ({why})"
+            )));
+        }
+        let short = class.rsplit('.').next().unwrap_or(class).to_owned();
+        let kind = match def.kind {
+            RecordKind::Dataclass => value::ObjectKind::Dataclass,
+            RecordKind::NamedTuple => value::ObjectKind::NamedTuple,
+            RecordKind::Plain => value::ObjectKind::Plain,
+        };
+        let obj = std::rc::Rc::new(value::Object {
+            class: class.to_owned(),
+            kind,
+            frozen: def.frozen,
+            eq: def.eq,
+            order: def.order,
+            fields: if def.kind == RecordKind::Plain {
+                Vec::new()
+            } else {
+                def.fields.iter().map(|f| f.name.clone()).collect()
+            },
+            attrs: std::cell::RefCell::new(Vec::new()),
+            unresolved: false,
+        });
+        if def.kind == RecordKind::Plain {
+            let init = self
+                .snap
+                .enums()
+                .find_method(class, "__init__")
+                .map(|(s, _)| s);
+            match init {
+                Some(symbol) => {
+                    let mut all = vec![Some(Value::Object(obj.clone()))];
+                    all.extend(args);
+                    let r = self.invoke(&symbol, Binding::Call { args: all, kwargs }, depth + 1)?;
+                    if r.is_none() {
+                        return Ok(None);
+                    }
+                }
+                None if args.is_empty() && kwargs.is_empty() => {}
+                None => {
+                    return Err(Abort::Raise {
+                        exc: "TypeError".into(),
+                        msg: format!("{short}() takes no arguments"),
+                    });
+                }
+            }
+            return Ok(Some(Value::Object(obj)));
+        }
+        let what = if def.kind == RecordKind::NamedTuple {
+            "__new__"
+        } else {
+            "__init__"
+        };
+        if args.len() > def.fields.len() {
+            return Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: format!(
+                    "{short}.{what}() takes {} positional arguments but {} were given",
+                    def.fields.len() + 1,
+                    args.len() + 1
+                ),
+            });
+        }
+        let mut values: Vec<Option<Val>> = vec![None; def.fields.len()];
+        for (i, a) in args.into_iter().enumerate() {
+            values[i] = Some(a);
+        }
+        for (name, v) in kwargs {
+            let Some(i) = def.fields.iter().position(|f| f.name == name) else {
+                return Err(Abort::Raise {
+                    exc: "TypeError".into(),
+                    msg: format!("{short}.{what}() got an unexpected keyword argument '{name}'"),
+                });
+            };
+            if values[i].is_some() {
+                return Err(Abort::Raise {
+                    exc: "TypeError".into(),
+                    msg: format!("{short}.{what}() got multiple values for argument '{name}'"),
+                });
+            }
+            values[i] = Some(v);
+        }
+        let mut attrs = Vec::new();
+        for (fd, v) in def.fields.iter().zip(values) {
+            let v = match (v, &fd.default) {
+                (Some(v), _) => v,
+                (None, FieldDefault::Literal(l)) => Some(Value::from_json_lit(l)),
+                (None, FieldDefault::Opaque) => {
+                    return Ok(self.unknown(format!(
+                        "the default of {short}.{} is not a literal",
+                        fd.name
+                    )));
+                }
+                (None, FieldDefault::Required) => {
+                    return Err(Abort::Raise {
+                        exc: "TypeError".into(),
+                        msg: format!(
+                            "{short}.{what}() missing 1 required positional argument: '{}'",
+                            fd.name
+                        ),
+                    });
+                }
+            };
+            let Some(v) = v else {
+                return Ok(self.unknown(format!("field '{}' of {short} is unknown", fd.name)));
+            };
+            attrs.push((fd.name.clone(), v));
+        }
+        *obj.attrs.borrow_mut() = attrs;
+        if def.kind == RecordKind::Dataclass
+            && let Some((symbol, "")) = self
+                .snap
+                .enums()
+                .find_method(class, "__post_init__")
+                .map(|(s, k)| (s, k.to_owned()))
+                .as_ref()
+                .map(|(s, k)| (s.clone(), k.as_str()))
+        {
+            let r = self.invoke(
+                &symbol,
+                Binding::Call {
+                    args: vec![Some(Value::Object(obj.clone()))],
+                    kwargs: Vec::new(),
+                },
+                depth + 1,
+            )?;
+            if r.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Value::Object(obj)))
+    }
+
+    /// `isinstance(x, T)` for builtin types and classes of the snapshot.
+    fn isinstance(
+        &mut self,
+        f: &mut Frame<'_>,
+        call: &ast::ExprCall,
+        depth: usize,
+    ) -> R<Option<Val>> {
+        let [x, types] = &*call.arguments.args else {
+            return Ok(None);
+        };
+        if !call.arguments.keywords.is_empty() {
+            return Ok(None);
+        }
+        let exprs: Vec<&Expr> = match types {
+            Expr::Tuple(t) => t.elts.iter().collect(),
+            other => vec![other],
+        };
+        let mut names = Vec::new();
+        for e in exprs {
+            let Some(parts) = dotted(e) else {
+                return Ok(None);
+            };
+            if parts.len() == 1
+                && !f.env.contains_key(parts[0])
+                && !f.locals.contains(parts[0])
+                && matches!(
+                    parts[0],
+                    "int" | "float" | "str" | "bool" | "list" | "tuple" | "dict"
+                )
+                && self.snap.enums().resolve(&f.module_name, &parts).is_none()
+            {
+                names.push(parts[0].to_owned());
+                continue;
+            }
+            match self.snap.enums().resolve(&f.module_name, &parts) {
+                Some(full)
+                    if self.snap.enums().records.contains_key(&full)
+                        || self.snap.enums().classes.contains_key(&full) =>
+                {
+                    names.push(full)
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some(v) = self.eval(f, x, depth)? else {
+            return Ok(Some(None));
+        };
+        let is = |name: &str| -> bool {
+            match (name, &v) {
+                ("int", Value::Int(_) | Value::Bool(_)) => true,
+                ("int", Value::Enum(m)) => m.kind == value::EnumKind::Int,
+                ("str", Value::Str(_)) => true,
+                ("str", Value::Enum(m)) => m.kind == value::EnumKind::Str,
+                ("float", Value::Float(_))
+                | ("bool", Value::Bool(_))
+                | ("list", Value::List(_))
+                | ("dict", Value::Dict(_)) => true,
+                ("tuple", Value::Tuple(_)) => true,
+                ("tuple", Value::Object(o)) => o.kind == value::ObjectKind::NamedTuple,
+                (class, Value::Enum(m)) => m.class == class,
+                (class, Value::Object(o)) => {
+                    o.class == class
+                        || self
+                            .snap
+                            .enums()
+                            .record_def(&o.class)
+                            .is_some_and(|r| r.bases.iter().any(|b| b == class))
+                }
+                _ => false,
+            }
+        };
+        Ok(Some(Some(Value::Bool(names.iter().any(|n| is(n))))))
     }
 
     /// `obj[key] = v` for lists and dicts.
@@ -1636,8 +1959,18 @@ impl<'s> Interp<'s> {
             .filter(|p| !f.env.contains_key(p[0]) && !f.locals.contains(p[0]))
             .and_then(|p| self.snap.enums().resolve(&f.module_name, &p))
             .filter(|full| self.snap.enums().classes.contains_key(full));
+        let record_class = dotted(&call.func)
+            .filter(|p| !f.env.contains_key(p[0]) && !f.locals.contains(p[0]))
+            .and_then(|p| self.snap.enums().resolve(&f.module_name, &p))
+            .filter(|full| self.snap.enums().records.contains_key(full));
+        if matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == "isinstance" && !f.env.contains_key("isinstance"))
+            && let Some(r) = self.isinstance(f, call, depth)?
+        {
+            return Ok(r);
+        }
         let mut receiver = None;
         if enum_class.is_none()
+            && record_class.is_none()
             && let Expr::Attribute(a) = call.func.as_ref()
         {
             receiver = Some((self.eval(f, &a.value, depth)?, a.attr.id.to_string()));
@@ -1699,6 +2032,51 @@ impl<'s> Interp<'s> {
                 return Ok(self.unknown("**kwargs at a call site is outside the simulation subset"));
             };
             kwargs.push((name.id.to_string(), self.eval(f, &k.value, depth)?));
+        }
+        if let Some(class) = record_class {
+            return self.construct(&class, args, kwargs, depth);
+        }
+        if let Some((Some(Value::Object(o)), method)) = &receiver {
+            let found = self
+                .snap
+                .enums()
+                .find_method(&o.class, method)
+                .map(|(s, k)| (s, k.to_owned()));
+            if let Some((symbol, _)) = &found
+                && let Some(v) = self.stubs.get(symbol)
+            {
+                let mut all_args = args.clone();
+                all_args.extend(kwargs.iter().map(|(_, v)| v.clone()));
+                self.stub_calls.push(StubCall {
+                    callsite: id.to_owned(),
+                    callee: symbol.clone(),
+                    args: all_args,
+                });
+                return Ok(Some(v.deep_copy()));
+            }
+            return match found {
+                Some((symbol, kind)) if kind.is_empty() => {
+                    let mut all = vec![Some(Value::Object(o.clone()))];
+                    all.extend(args);
+                    self.invoke(&symbol, Binding::Call { args: all, kwargs }, depth + 1)
+                }
+                Some((symbol, kind)) if kind == "staticmethod" => {
+                    self.invoke(&symbol, Binding::Call { args, kwargs }, depth + 1)
+                }
+                Some((_, kind)) => Ok(self.unknown(format!(
+                    "calling a {kind} method is outside the simulation subset"
+                ))),
+                None => match o.get(method) {
+                    Some(_) => {
+                        Ok(self
+                            .unknown("calling an attribute value is outside the simulation subset"))
+                    }
+                    None => Err(Abort::Raise {
+                        exc: "AttributeError".into(),
+                        msg: format!("'{}' object has no attribute '{method}'", o.class_name()),
+                    }),
+                },
+            };
         }
         if let Some(class) = enum_class {
             if !kwargs.is_empty() || args.len() != 1 {

@@ -1453,7 +1453,7 @@ fn differential(module: &str, cases: &[(&str, Value)], params: &dyn Fn(&str) -> 
     std::fs::write(out.path().join("m.py"), module).unwrap();
     for (i, (entry, args)) in cases.iter().enumerate() {
         let script = format!(
-            "import enum, json, m\ndef conv(a):\n    if isinstance(a, dict):\n        if list(a) == ['enum']:\n            _, c, n = a['enum'].split('.')\n            return getattr(getattr(m, c), n)\n        if list(a) == ['tuple']:\n            return tuple(conv(x) for x in a['tuple'])\n        if list(a) == ['dict']:\n            return {{conv(k): conv(v) for k, v in a['dict']}}\n        return {{k: conv(v) for k, v in a.items()}}\n    if isinstance(a, list):\n        return [conv(x) for x in a]\n    return a\ntry:\n    r = m.{entry}(*[conv(a) for a in json.loads({:?})])\n    t = 'enum' if isinstance(r, enum.Enum) else type(r).__name__\n    print(json.dumps(['VALUE', t, repr(r)]))\nexcept Exception as e:\n    print(json.dumps(['ERROR', type(e).__name__, '']))\n",
+            "import enum, json, m\nimport dataclasses, re\ndef mk(cls, fields):\n    if dataclasses.is_dataclass(cls):\n        o = object.__new__(cls)\n        for f in dataclasses.fields(cls):\n            object.__setattr__(o, f.name, fields[f.name] if f.name in fields else f.default)\n        return o\n    if issubclass(cls, tuple):\n        return cls(**fields)\n    o = object.__new__(cls)\n    for k, v in fields.items():\n        setattr(o, k, v)\n    return o\ndef conv(a):\n    if isinstance(a, dict):\n        if 'object' in a:\n            return mk(getattr(m, a['object'].split('.')[1]), {{k: conv(v) for k, v in a.get('fields', {{}}).items()}})\n        if list(a) == ['enum']:\n            _, c, n = a['enum'].split('.')\n            return getattr(getattr(m, c), n)\n        if list(a) == ['tuple']:\n            return tuple(conv(x) for x in a['tuple'])\n        if list(a) == ['dict']:\n            return {{conv(k): conv(v) for k, v in a['dict']}}\n        return {{k: conv(v) for k, v in a.items()}}\n    if isinstance(a, list):\n        return [conv(x) for x in a]\n    return a\ntry:\n    r = m.{entry}(*[conv(a) for a in json.loads({:?})])\n    t = 'enum' if isinstance(r, enum.Enum) else 'object' if type(r).__module__ == 'm' else type(r).__name__\n    print(json.dumps(['VALUE', t, re.sub(r' at 0x[0-9a-f]+', '', repr(r))]))\nexcept Exception as e:\n    print(json.dumps(['ERROR', type(e).__name__, '']))\n",
             args.to_string()
         );
         let py = Command::new("python3")
@@ -2033,6 +2033,210 @@ def bad_key(d):
     differential(module, &cases, &params2);
 }
 
+/// Dataclasses, NamedTuples, plain classes, methods and properties against CPython.
+#[test]
+fn objects_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"from dataclasses import dataclass
+from typing import NamedTuple
+
+
+@dataclass
+class Item:
+    price: float
+    qty: int = 1
+
+    def total(self) -> float:
+        return self.price * self.qty
+
+
+@dataclass(frozen=True, order=True)
+class Money:
+    amount: int
+    currency: str = "EUR"
+
+
+class Point(NamedTuple):
+    x: int
+    y: int = 0
+
+
+class Cart:
+    FEE = 2.5
+
+    def __init__(self, items, vip=False):
+        self.items = items
+        self.vip = vip
+
+    @property
+    def subtotal(self):
+        return sum(i.total() for i in self.items)
+
+    def total(self):
+        t = self.subtotal + self.FEE
+        if self.vip:
+            t = t * 0.9
+        return round(t, 2)
+
+    def add(self, item):
+        self.items.append(item)
+        return len(self.items)
+
+
+@dataclass
+class Order:
+    items: list
+    discount: float = 0.0
+
+    def __post_init__(self):
+        if self.discount < 0:
+            raise ValueError("negative discount")
+
+
+class Special(Item):
+    pass
+
+
+def item_total(it):
+    return it.total()
+
+
+def make_item(p, q):
+    return Item(p, q)
+
+
+def make_item_kw(p):
+    return Item(qty=3, price=p)
+
+
+def missing_arg():
+    return Item()
+
+
+def money_cmp(a, b):
+    return a < b, a == b, a
+
+
+def frozen_set(m):
+    m.amount = 5
+    return m
+
+
+def point_ops(p):
+    x, y = p
+    return p == (x, y), p[1], len(p), p
+
+
+def cart_total(items, vip):
+    return Cart(items, vip).total()
+
+
+def cart_add(items):
+    c = Cart(items)
+    n = c.add(Item(1.0))
+    return n, len(items)
+
+
+def order_bad():
+    return Order([], -1.0)
+
+
+def order_ok(d):
+    return Order([1], d)
+
+
+def identity(a):
+    b = a
+    return b is a, Item(1.0) == Item(1.0), Item(1.0) is Item(1.0)
+
+
+def isinst(x):
+    return isinstance(x, Item), isinstance(x, (int, str)), isinstance(x, tuple)
+
+
+def unhashable(i):
+    return {i: 1}
+
+
+def class_attr():
+    return Cart.FEE
+
+
+def no_attr(it):
+    return it.color
+
+
+def bump(it):
+    it.qty += 1
+    return it
+
+
+def special(p):
+    s = Special(p, 2)
+    return s.total(), isinstance(s, Item), s
+"#;
+    let item =
+        |p: f64, q: i64| serde_json::json!({"object": "m.Item", "fields": {"price": p, "qty": q}});
+    let cases: Vec<(&str, Value)> = vec![
+        ("item_total", serde_json::json!([item(9.5, 2)])),
+        ("make_item", serde_json::json!([1.5, 4])),
+        ("make_item_kw", serde_json::json!([2.0])),
+        ("missing_arg", serde_json::json!([])),
+        (
+            "money_cmp",
+            serde_json::json!([{"object": "m.Money", "fields": {"amount": 3}}, {"object": "m.Money", "fields": {"amount": 3, "currency": "USD"}}]),
+        ),
+        (
+            "frozen_set",
+            serde_json::json!([{"object": "m.Money", "fields": {"amount": 3}}]),
+        ),
+        (
+            "point_ops",
+            serde_json::json!([{"object": "m.Point", "fields": {"x": 4}}]),
+        ),
+        (
+            "cart_total",
+            serde_json::json!([[item(10.0, 2), item(0.5, 3)], true]),
+        ),
+        ("cart_total", serde_json::json!([[], false])),
+        ("cart_add", serde_json::json!([[item(1.0, 1)]])),
+        ("order_bad", serde_json::json!([])),
+        ("order_ok", serde_json::json!([0.5])),
+        ("identity", serde_json::json!([item(1.0, 1)])),
+        ("isinst", serde_json::json!([item(1.0, 1)])),
+        (
+            "isinst",
+            serde_json::json!([{"object": "m.Point", "fields": {"x": 1, "y": 2}}]),
+        ),
+        ("isinst", serde_json::json!(["s"])),
+        ("unhashable", serde_json::json!([item(1.0, 1)])),
+        ("class_attr", serde_json::json!([])),
+        ("no_attr", serde_json::json!([item(1.0, 1)])),
+        ("bump", serde_json::json!([item(1.0, 1)])),
+        ("special", serde_json::json!([3.0])),
+    ];
+    let params = |entry: &str| -> Vec<&'static str> {
+        match entry {
+            "make_item" => vec!["p", "q"],
+            "money_cmp" => vec!["a", "b"],
+            "cart_total" => vec!["items", "vip"],
+            "missing_arg" | "order_bad" | "class_attr" => vec![],
+            "item_total" | "no_attr" | "bump" => vec!["it"],
+            "unhashable" => vec!["i"],
+            "identity" => vec!["a"],
+            "isinst" => vec!["x"],
+            "frozen_set" => vec!["m"],
+            "order_ok" => vec!["d"],
+            "cart_add" => vec!["items"],
+            _ => vec!["p"],
+        }
+    };
+    differential(module, &cases, &params);
+}
+
 #[test]
 fn independent_changes_become_separate_change_sets() {
     let before = "def price(x):\n    return x + 1\n\n\ndef order(x):\n    p = price(x)\n    return p\n\n\ndef tax(x):\n    return x * 2\n\n\ndef invoice(x):\n    t = tax(x)\n    return t\n\n\ndef label(x):\n    return x\n\n\ndef page(x):\n    return price(x) + label(x)\n";
@@ -2502,6 +2706,45 @@ fn enum_members_and_strings_flow_through_scenarios_and_exploration() {
         case["after"]["result"]["json"],
         r#"{"refund":2,"none":1,"total":3}"#
     );
+    // A dataclass parameter is explored field by field; its method runs.
+    let a = ex
+        .iter()
+        .find(|e| e["entry"] == "shop3.api.refund_amount")
+        .unwrap();
+    let names: Vec<(&str, &str)> = a["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["name"].as_str().unwrap(), d["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("order.status", "field"),
+            ("order.total", "field"),
+            ("order.channel", "field")
+        ]
+    );
+    assert_eq!(
+        a["cases"].as_array().unwrap().len(),
+        48,
+        "4 x 4 x 3 combinations run in full"
+    );
+    for c in a["cases"].as_array().unwrap() {
+        let f = &c["fields"];
+        let want = f["order.status"]["repr"] == "<Status.SHIPPED: 3>"
+            && f["order.channel"]["repr"] != "'partner'"
+            && matches!(f["order.total"]["repr"].as_str(), Some("1.0" | "0.5"));
+        assert_eq!(c["output_changed"].as_bool(), Some(want), "{c}");
+    }
+    let shipped = a["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["output_changed"] == true)
+        .unwrap();
+    assert_eq!(shipped["inputs"]["order"]["type"], "object");
+    assert_eq!(shipped["inputs"]["order"]["symbol"], "shop3.models.Order");
 }
 
 #[test]

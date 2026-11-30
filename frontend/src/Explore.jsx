@@ -44,7 +44,7 @@ function triggers(ex) {
   for (const d of ex.dimensions) {
     const stats = new Map();
     for (const c of ex.cases) {
-      const v = (d.kind === 'input' ? c.inputs : c.stubs)[d.name];
+      const v = (d.kind === 'input' ? c.inputs : d.kind === 'field' ? c.fields || {} : c.stubs)[d.name];
       if (!v) continue;
       const s = stats.get(v.repr) || { value: v.repr, total: 0, changed: 0 };
       s.total += 1;

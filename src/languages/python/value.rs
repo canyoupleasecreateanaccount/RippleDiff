@@ -57,6 +57,63 @@ pub enum Value {
     Range(i64, i64, i64),
     /// An iterable-only snapshot: dict views, `enumerate`, `zip`.
     View(ViewKind, Rc<[Value]>),
+    /// An instance of a class from the analyzed code.
+    Object(Rc<Object>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectKind {
+    Dataclass,
+    NamedTuple,
+    Plain,
+}
+
+/// An instance: class symbol and attributes in definition order.
+#[derive(Debug)]
+pub struct Object {
+    pub class: String,
+    pub kind: ObjectKind,
+    pub frozen: bool,
+    pub eq: bool,
+    pub order: bool,
+    /// Fields shown by the generated repr (dataclass and NamedTuple).
+    pub fields: Vec<String>,
+    pub attrs: RefCell<Vec<(String, Value)>>,
+    /// Set by a scenario before the class is looked up in a version.
+    pub unresolved: bool,
+}
+
+impl PartialEq for Object {
+    fn eq(&self, other: &Object) -> bool {
+        self.class == other.class && *self.attrs.borrow() == *other.attrs.borrow()
+    }
+}
+
+impl Object {
+    pub fn get(&self, name: &str) -> Option<Value> {
+        self.attrs
+            .borrow()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    }
+
+    pub fn set(&self, name: &str, v: Value) {
+        let mut attrs = self.attrs.borrow_mut();
+        match attrs.iter_mut().find(|(k, _)| k == name) {
+            Some(slot) => slot.1 = v,
+            None => attrs.push((name.to_owned(), v)),
+        }
+    }
+
+    /// Values of the generated fields, in order.
+    pub fn field_values(&self) -> Option<Vec<Value>> {
+        self.fields.iter().map(|f| self.get(f)).collect()
+    }
+
+    pub fn class_name(&self) -> &str {
+        self.class.rsplit('.').next().unwrap_or(&self.class)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +194,22 @@ impl Value {
                     .collect(),
             ),
             Value::Tuple(items) => Value::tuple(items.iter().map(Value::deep_copy).collect()),
+            Value::Object(o) => Value::Object(Rc::new(Object {
+                class: o.class.clone(),
+                kind: o.kind,
+                frozen: o.frozen,
+                eq: o.eq,
+                order: o.order,
+                fields: o.fields.clone(),
+                attrs: RefCell::new(
+                    o.attrs
+                        .borrow()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.deep_copy()))
+                        .collect(),
+                ),
+                unresolved: o.unresolved,
+            })),
             other => other.clone(),
         }
     }
@@ -154,6 +227,7 @@ impl Value {
             Value::Dict(_) => "dict",
             Value::Range(..) => "range",
             Value::View(k, _) => k.name(),
+            Value::Object(o) => o.class_name(),
         }
     }
 
@@ -171,6 +245,7 @@ impl Value {
             Value::Dict(_) => "dict",
             Value::Range(..) => "range",
             Value::View(k, _) => k.name(),
+            Value::Object(_) => "object",
         }
     }
 
@@ -190,6 +265,10 @@ impl Value {
             Value::Dict(d) => !d.borrow().is_empty(),
             Value::Range(..) => range_len(self) > 0,
             Value::View(_, items) => !items.is_empty(),
+            // Classes with __bool__/__len__ are opaque, so instances are true;
+            // a NamedTuple is a tuple.
+            Value::Object(o) if o.kind == ObjectKind::NamedTuple => !o.fields.is_empty(),
+            Value::Object(_) => true,
         }
     }
 
@@ -213,6 +292,14 @@ impl Value {
             (Value::List(a), Value::List(b)) => seq(&a.borrow(), &b.borrow()),
             (Value::Tuple(a), Value::Tuple(b)) => seq(a, b),
             (Value::View(ka, a), Value::View(kb, b)) => ka == kb && seq(a, b),
+            (Value::Object(a), Value::Object(b)) => {
+                let (x, y) = (a.attrs.borrow(), b.attrs.borrow());
+                a.class == b.class
+                    && x.len() == y.len()
+                    && x.iter()
+                        .zip(y.iter())
+                        .all(|((ka, va), (kb, vb))| ka == kb && va.same_at(vb, depth + 1))
+            }
             (Value::Dict(a), Value::Dict(b)) => {
                 let (a, b) = (a.borrow(), b.borrow());
                 a.len() == b.len()
@@ -317,6 +404,19 @@ fn repr_at(v: &Value, depth: usize) -> String {
             format!("{}([{}])", k.name(), join_repr(items, depth))
         }
         Value::View(k, _) => format!("<{} object>", k.name()),
+        Value::Object(o) if o.kind != ObjectKind::Plain => format!(
+            "{}({})",
+            o.class_name(),
+            o.fields
+                .iter()
+                .map(|f| match o.get(f) {
+                    Some(v) => format!("{f}={}", repr_at(&v, depth + 1)),
+                    None => format!("{f}=?"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Object(o) => format!("<{} object>", o.class),
         other => ScalarRepr(other).to_string(),
     }
 }
@@ -358,6 +458,9 @@ pub fn to_str(v: &Value) -> Option<String> {
             _ => m.value.as_ref().and_then(to_str),
         },
         Value::View(ViewKind::Enumerate | ViewKind::Zip, _) => None,
+        // str() of a dataclass/NamedTuple is its repr; a plain object's
+        // repr has an address, which is not reproducible.
+        Value::Object(o) if o.kind == ObjectKind::Plain => None,
         other => Some(other.to_string()),
     }
 }
@@ -600,6 +703,9 @@ pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
         (Ok(x), Ok(y)) => (x, y),
         (Err(e), _) | (_, Err(e)) => return e,
     };
+    if matches!(a, Value::Object(_)) || matches!(b, Value::Object(_)) {
+        return compare_objects(op, a, b, 0);
+    }
     if is_container(a) || is_container(b) {
         return compare_containers(op, a, b, 0);
     }
@@ -637,6 +743,9 @@ pub fn identical(a: &Value, b: &Value) -> Flow {
         (Value::Enum(x), Value::Enum(y)) => {
             Flow::Value(Value::Bool(x.class == y.class && x.name == y.name))
         }
+        (Value::Object(x), Value::Object(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
+        (Value::List(x), Value::List(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
+        (Value::Dict(x), Value::Dict(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
         (Value::None | Value::Bool(_) | Value::Enum(_), _)
         | (_, Value::None | Value::Bool(_) | Value::Enum(_)) => Flow::Value(Value::Bool(false)),
         (x, y) if std::mem::discriminant(x) != std::mem::discriminant(y) => {
@@ -1166,7 +1275,9 @@ fn equals_at(a: &Value, b: &Value, depth: usize) -> Result<bool, Flow> {
         (Ok(x), Ok(y)) => (x, y),
         (Err(e), _) | (_, Err(e)) => return Err(e),
     };
-    let flow = if is_container(ua) || is_container(ub) {
+    let flow = if matches!(ua, Value::Object(_)) || matches!(ub, Value::Object(_)) {
+        compare_objects(CmpOp::Eq, ua, ub, depth)
+    } else if is_container(ua) || is_container(ub) {
         compare_containers(CmpOp::Eq, ua, ub, depth)
     } else {
         compare(CmpOp::Eq, a, b)
@@ -1185,6 +1296,16 @@ fn check_hashable(v: &Value) -> Result<(), Flow> {
             &format!("unhashable type: '{}'", v.type_name()),
         )),
         Value::Tuple(items) => items.iter().try_for_each(check_hashable),
+        Value::Object(o) if o.kind == ObjectKind::NamedTuple => o
+            .field_values()
+            .unwrap_or_default()
+            .iter()
+            .try_for_each(check_hashable),
+        // A dataclass with eq=True and frozen=False sets __hash__ to None.
+        Value::Object(o) if o.kind == ObjectKind::Dataclass && o.eq && !o.frozen => Err(raise(
+            "TypeError",
+            &format!("unhashable type: '{}'", o.class_name()),
+        )),
         _ => Ok(()),
     }
 }
@@ -1269,6 +1390,9 @@ pub fn make_range(args: &[Value]) -> Flow {
 /// The items `for x in v` visits (a snapshot).
 pub fn iterate(v: &Value) -> Result<Vec<Value>, Flow> {
     let v = v.underlying()?;
+    if let Some(items) = named_tuple_items(v) {
+        return Ok(items);
+    }
     match v {
         Value::List(l) => Ok(l.borrow().clone()),
         Value::Tuple(items) | Value::View(_, items) => Ok(items.to_vec()),
@@ -1299,6 +1423,9 @@ pub fn length(v: &Value) -> Flow {
         Ok(u) => u,
         Err(e) => return e,
     };
+    if let Some(items) = named_tuple_items(v) {
+        return Flow::Value(Value::Int(items.len() as i64));
+    }
     let n = match v {
         Value::Str(s) => s.chars().count() as i64,
         Value::List(l) => l.borrow().len() as i64,
@@ -1376,6 +1503,9 @@ pub fn index(v: &Value, key: &Value) -> Flow {
         Ok(u) => u,
         Err(e) => return e,
     };
+    if let Some(items) = named_tuple_items(v) {
+        return index(&Value::tuple(items), key);
+    }
     let seq_index = |len: usize, what: &str| -> Result<usize, Flow> {
         match as_int(key) {
             Some(i) => norm_index(i, len)
@@ -1533,7 +1663,9 @@ pub fn sum(items: &[Value], start: &Value) -> Flow {
             acc = match acc.checked_add(x) {
                 Some(a) => a,
                 None => {
-                    return unknown("integer overflow beyond i64 (CPython has arbitrary precision)");
+                    return unknown(
+                        "integer overflow beyond i64 (CPython has arbitrary precision)",
+                    );
                 }
             };
             i += 1;
@@ -1633,4 +1765,69 @@ pub fn join(sep: &str, items: &[Value]) -> Flow {
         ));
     }
     Flow::Value(Value::str(&out))
+}
+
+/// Fields of a NamedTuple instance, which behaves as a tuple.
+fn named_tuple_items(v: &Value) -> Option<Vec<Value>> {
+    match v {
+        Value::Object(o) if o.kind == ObjectKind::NamedTuple => o.field_values(),
+        _ => None,
+    }
+}
+
+fn compare_objects(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
+    let ordering = matches!(op, CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE);
+    let result =
+        |eq: bool| Flow::Value(Value::Bool(if matches!(op, CmpOp::Eq) { eq } else { !eq }));
+    // A NamedTuple compares as a tuple, also with plain tuples.
+    if let (Some(x), Some(y)) = (
+        named_tuple_items(a).or_else(|| match a {
+            Value::Tuple(t) => Some(t.to_vec()),
+            _ => None,
+        }),
+        named_tuple_items(b).or_else(|| match b {
+            Value::Tuple(t) => Some(t.to_vec()),
+            _ => None,
+        }),
+    ) {
+        return compare_containers(op, &Value::tuple(x), &Value::tuple(y), depth + 1);
+    }
+    match (a, b) {
+        (Value::Object(x), Value::Object(y))
+            if x.kind == ObjectKind::Dataclass && x.class == y.class && (x.eq || x.order) =>
+        {
+            if ordering && !x.order {
+                return compare_objects_unsupported(op, a, b);
+            }
+            if !ordering && !x.eq {
+                return result(Rc::ptr_eq(x, y));
+            }
+            match (x.field_values(), y.field_values()) {
+                (Some(fx), Some(fy)) => {
+                    compare_containers(op, &Value::tuple(fx), &Value::tuple(fy), depth + 1)
+                }
+                _ => unknown("an instance has unset fields"),
+            }
+        }
+        (Value::Object(x), Value::Object(y)) if !ordering => result(Rc::ptr_eq(x, y)),
+        _ if ordering => compare_objects_unsupported(op, a, b),
+        _ => result(false),
+    }
+}
+
+fn compare_objects_unsupported(op: CmpOp, a: &Value, b: &Value) -> Flow {
+    let sym = match op {
+        CmpOp::Lt => "<",
+        CmpOp::LtE => "<=",
+        CmpOp::Gt => ">",
+        _ => ">=",
+    };
+    raise(
+        "TypeError",
+        &format!(
+            "'{sym}' not supported between instances of '{}' and '{}'",
+            a.type_name(),
+            b.type_name()
+        ),
+    )
 }

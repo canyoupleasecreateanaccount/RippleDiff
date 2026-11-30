@@ -2,8 +2,8 @@
 // (float), so values are kept as {type, text} and serialized by hand:
 // floats always carry a decimal point or exponent.
 
-export const TYPES = ['float', 'int', 'bool', 'str', 'enum', 'list', 'tuple', 'dict', 'None'];
-const CONTAINERS = new Set(['list', 'tuple', 'dict']);
+export const TYPES = ['float', 'int', 'bool', 'str', 'enum', 'list', 'tuple', 'dict', 'object', 'None'];
+const CONTAINERS = new Set(['list', 'tuple', 'dict', 'object']);
 const MAX_STR = 10000;
 const ENUM_SYMBOL = /^[A-Za-z_][\w.]*\.[A-Za-z_]\w*$/;
 
@@ -22,6 +22,7 @@ export function fromJson(v, source) {
     const keys = Object.keys(v);
     if (keys.length === 1 && keys[0] === 'enum' && typeof v.enum === 'string') return { type: 'enum', text: v.enum };
     if (keys.length === 1 && keys[0] === 'tuple' && Array.isArray(v.tuple)) return { type: 'tuple', text: rawJson(v.tuple) };
+    if (typeof v.object === 'string' && keys.every((k) => k === 'object' || k === 'fields')) return { type: 'object', text: rawJson(v) };
     return { type: 'dict', text: rawJson(v) };
   }
   return { type: 'invalid', text: JSON.stringify(v) };
@@ -71,6 +72,7 @@ export function check(value) {
         return 'JSON expected';
       }
       if (value.type === 'dict') return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? null : 'JSON object expected';
+      if (value.type === 'object') return parsed && typeof parsed.object === 'string' ? null : '{"object": "pkg.Class", "fields": {...}} expected';
       return Array.isArray(parsed) ? null : 'JSON array expected';
     }
     case 'None':
@@ -89,6 +91,7 @@ export function toJsonText(value) {
       return `{"enum": ${JSON.stringify(t)}}`;
     case 'list':
     case 'dict':
+    case 'object':
       return t;
     case 'tuple':
       return `{"tuple": ${t}}`;

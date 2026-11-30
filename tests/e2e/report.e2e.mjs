@@ -1,0 +1,149 @@
+// End-to-end test of report.html in Chromium, offline, from file://.
+// Usage: node report.e2e.mjs <checkout report.html> <checkout analysis.json> <injection report.html> <work dir>
+// Exit 77 when Playwright is not available (the Rust test treats it as skipped).
+import { createRequire } from 'node:module';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import assert from 'node:assert/strict';
+
+let chromium;
+try {
+  ({ chromium } = createRequire(import.meta.url)('playwright'));
+} catch {
+  console.log('playwright not available');
+  process.exit(77);
+}
+
+const [checkoutHtml, analysisJson, injectionHtml, work] = process.argv.slice(2);
+const native = JSON.parse(readFileSync(analysisJson, 'utf8'));
+const browser = await chromium.launch();
+
+async function open(file) {
+  const ctx = await browser.newContext({ viewport: { width: 1500, height: 1100 }, acceptDownloads: true });
+  const blocked = [];
+  await ctx.route('**/*', (r) => {
+    const u = r.request().url();
+    if (/^(file|blob|data):/.test(u)) return r.continue();
+    blocked.push(u);
+    return r.abort();
+  });
+  const page = await ctx.newPage();
+  const errors = [];
+  const dialogs = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+  page.on('dialog', async (d) => { dialogs.push(d.message()); await d.dismiss(); });
+  await page.goto('file://' + file);
+  await page.waitForSelector('[data-testid="changed"]');
+  return { ctx, page, blocked, errors, dialogs };
+}
+
+/** Comparable part of a scenario run (ids and digests differ by design). */
+function core(run) {
+  const { scenario_id, input_digest, ...rest } = run;
+  void scenario_id; void input_digest;
+  return JSON.stringify(rest);
+}
+
+async function setDiscount(page, text) {
+  await page.fill('[data-testid="input-discount"]', text);
+}
+
+async function waitDone(page) {
+  await page.waitForFunction(() => /Done in/.test(document.querySelector('[data-testid="live-status"]').textContent), null, { timeout: 15000 });
+}
+
+// ---- checkout report ----
+{
+  const { ctx, page, blocked, errors } = await open(checkoutHtml);
+  assert.match(await page.textContent('[data-testid="changed"]'), /shop\.pricing\.calculate_discount/);
+
+  // Inspector shows the caller's source.
+  await page.click('[data-testid="callers"] >> text=orders.create_order');
+  await page.waitForSelector('.rd-inspector .rd-source');
+  assert.match(await page.textContent('.rd-inspector'), /if total > 75:/);
+
+  // Live run equals the native run of the same scenario.
+  await setDiscount(page, '0.25');
+  await page.click('[data-testid="run"]');
+  await waitDone(page);
+  assert.match(await page.textContent('[data-testid="active-run"]'), /87\.0 → 82\.0/);
+  const live = await page.evaluate(() => window.__RIPPLEDIFF__.lastRun.run);
+  const native25 = native.scenario_runs.find((r) => r.scenario_id === 'checkout-25');
+  assert.equal(core(live), core(native25), 'browser simulation must equal the native run');
+
+  // No stale results: the last edit wins.
+  await setDiscount(page, '0.1');
+  await setDiscount(page, '0.4');
+  await waitDone(page);
+  await page.waitForFunction(() => window.__RIPPLEDIFF__.lastRun.run.before.result.repr === '72.0');
+  assert.match(await page.textContent('[data-testid="active-run"]'), /72\.0 → 82\.0/);
+
+  // Sweep discount over [0, 0.5] and filter the cases.
+  await page.selectOption('[data-testid="sweep-input"]', 'discount');
+  await page.fill('[data-testid="sweep-from"]', '0');
+  await page.fill('[data-testid="sweep-to"]', '0.5');
+  await page.fill('[data-testid="sweep-count"]', '51');
+  await page.click('[data-testid="sweep-run"]');
+  await page.waitForFunction(() => /51 of 51/.test(document.querySelector('[data-testid="sweep-summary"]')?.textContent || ''), null, { timeout: 30000 });
+  let expectBranch = 0, expectOutput = 0;
+  for (let i = 0; i < 51; i++) {
+    const d = Number((0.5 * i / 50).toPrecision(12));
+    const tb = 100.0 - 100.0 * d, ta = 100.0 - 100.0 * Math.min(d, 0.2);
+    const fb = tb + (tb > 75 ? 0 : 10) + 2, fa = ta + (ta > 75 ? 0 : 10) + 2;
+    if ((tb > 75) !== (ta > 75)) expectBranch++;
+    if (fb !== fa) expectOutput++;
+  }
+  const rows = async () => page.locator('[data-testid="sweep-table"] tbody tr').count();
+  await page.check('[data-testid="sweep-filter-output"]');
+  assert.equal(await rows(), expectOutput, 'output-changed cases');
+  await page.uncheck('[data-testid="sweep-filter-output"]');
+  await page.check('[data-testid="sweep-filter-branch"]');
+  assert.equal(await rows(), expectBranch, 'branch-changed cases');
+  assert.ok(expectBranch > 0 && expectOutput > 0 && expectOutput < 51);
+
+  // Saved scenarios filter.
+  await page.check('[data-testid="runs-filter-output"]');
+  const saved = await page.textContent('[data-testid="runs"]');
+  assert.match(saved, /checkout-40/);
+  assert.match(saved, /checkout-25/);
+  assert.doesNotMatch(saved, /checkout-10/);
+  assert.doesNotMatch(saved, /checkout-30/);
+
+  // Import loads the editor without running; export writes the edited scenario.
+  const revBefore = await page.evaluate(() => window.__RIPPLEDIFF__.lastRun.rev);
+  const file = join(work, 'import.json');
+  writeFileSync(file, JSON.stringify({ scenario_version: '0.1', id: 'imported', entry: 'shop.api.checkout', inputs: { price: 100.0, discount: 0.35 }, stubs: { 'shop.external.get_fee': 3 } }, null, 2).replace('"price": 100', '"price": 100.0'));
+  await page.setInputFiles('[data-testid="import"]', file);
+  await page.waitForFunction(() => document.querySelector('[data-testid="input-discount"]').value === '0.35');
+  assert.equal(await page.inputValue('[data-testid="input-price"]'), '100.0');
+  await page.waitForTimeout(400);
+  assert.equal(await page.evaluate(() => window.__RIPPLEDIFF__.lastRun.rev), revBefore, 'import must not run the scenario');
+  const [download] = await Promise.all([page.waitForEvent('download'), page.click('text=Export JSON')]);
+  const exported = readFileSync(await download.path(), 'utf8');
+  assert.match(exported, /"discount": 0\.35/);
+  assert.match(exported, /"price": 100\.0/);
+  assert.match(exported, /"shop\.external\.get_fee": 3\b/);
+
+  assert.deepEqual(blocked, [], 'no network requests');
+  assert.deepEqual(errors, [], 'no page errors');
+  await ctx.close();
+}
+
+// ---- hostile strings stay inert ----
+{
+  const { ctx, page, blocked, errors, dialogs } = await open(injectionHtml);
+  await page.click('[data-testid="callers"] button >> nth=0');
+  await page.waitForSelector('.rd-inspector .rd-source');
+  await page.waitForTimeout(300);
+  const text = await page.textContent('body');
+  assert.match(text, /<\/script><img src=x onerror=alert\(1\)>/, 'hostile string is shown as text');
+  assert.equal(await page.locator('img').count(), 0, 'no element injected');
+  assert.deepEqual(dialogs, [], 'no script executed');
+  assert.deepEqual(blocked, []);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+}
+
+await browser.close();
+console.log('E2E PASS');

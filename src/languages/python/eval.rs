@@ -21,10 +21,25 @@ use std::collections::{BTreeMap, HashMap};
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Number, Operator, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
 
+use super::ParsedModule;
 use super::paths::find_path;
 use super::value::{self, BinOp, CmpOp, Flow, Value};
-use super::{ParsedModule, PythonSnapshot};
+use crate::analysis::value::FlowGraph;
 use crate::model::NodeKind;
+
+/// What the evaluator needs from a snapshot: a full analysis
+/// (`PythonSnapshot`) or a slice bundle embedded in a report (`SimBundle`).
+pub trait SimEnv {
+    /// Id prefix of the snapshot (ADR 0003): `b` or `h`.
+    fn prefix(&self) -> &'static str;
+    fn function(
+        &self,
+        symbol: &str,
+    ) -> Option<(&ast::StmtFunctionDef, AnyNodeRef<'_>, &ParsedModule)>;
+    fn is_method(&self, symbol: &str) -> bool;
+    fn call_targets(&self, callsite: &str) -> Option<&Vec<String>>;
+    fn flow(&self) -> &FlowGraph;
+}
 
 /// `None` is an unknown value.
 pub type Val = Option<Value>;
@@ -102,7 +117,7 @@ struct Frame<'a> {
 }
 
 pub struct Interp<'s> {
-    snap: &'s PythonSnapshot,
+    snap: &'s dyn SimEnv,
     stubs: &'s HashMap<String, Value>,
     limits: Limits,
     steps: u64,
@@ -139,11 +154,7 @@ pub fn literal_default(expr: &Expr) -> Option<Value> {
 }
 
 impl<'s> Interp<'s> {
-    pub fn new(
-        snap: &'s PythonSnapshot,
-        stubs: &'s HashMap<String, Value>,
-        limits: Limits,
-    ) -> Self {
+    pub fn new(snap: &'s dyn SimEnv, stubs: &'s HashMap<String, Value>, limits: Limits) -> Self {
         Interp {
             snap,
             stubs,
@@ -224,7 +235,7 @@ impl<'s> Interp<'s> {
 
     fn snap_prefix(&self) -> &'static str {
         // Ids are scoped to the snapshot they were computed in (ADR 0003).
-        self.snap.prefix
+        self.snap.prefix()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -741,7 +752,7 @@ impl<'s> Interp<'s> {
             };
             kwargs.push((name.id.to_string(), self.eval(f, &k.value, depth)?));
         }
-        let targets = self.snap.call_targets.get(id).cloned().unwrap_or_default();
+        let targets = self.snap.call_targets(id).cloned().unwrap_or_default();
         let callee = match targets.as_slice() {
             [] => {
                 return Ok(self.unknown(format!(

@@ -1,0 +1,791 @@
+//! The `ripplediff` command line (feature `cli`).
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+
+use std::collections::BTreeSet;
+
+use crate::analysis::value;
+use crate::languages::python::{self, Side};
+use crate::model::{self};
+use crate::model::{
+    AnalysisReport, Analyzer, ChangeStatus, Comparison, ComparisonMode, Completeness, Diagnostic,
+    EdgeKind, ImpactKind, Severity, Snapshots, StaticStatus, Tool, ValueFlow, ValueImpact,
+    ValueNode,
+};
+use crate::{analysis, diff, git, report, simulation};
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_INPUT: i32 = 2;
+pub const EXIT_ANALYSIS: i32 = 3;
+pub const EXIT_REPORT: i32 = 4;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "ripplediff",
+    version,
+    about = "Change impact across two Git commits. Static analysis never runs the analyzed code."
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Analyze the change between two commits and write analysis.json.
+    Analyze(AnalyzeArgs),
+    /// Write a scenario skeleton for an entry function (inputs and boundary
+    /// stubs to fill in) to stdout or a file.
+    ScenarioTemplate(TemplateArgs),
+}
+
+#[derive(clap::Args, Debug)]
+pub struct TemplateArgs {
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+    #[arg(long)]
+    pub base: String,
+    #[arg(long, default_value = "HEAD")]
+    pub head: String,
+    #[arg(long, value_enum, default_value_t = ModeArg::MergeBase)]
+    pub comparison: ModeArg,
+    #[arg(long, default_value = ".")]
+    pub source_root: String,
+    /// Canonical symbol of the entry function (for example shop.api.checkout).
+    #[arg(long)]
+    pub entry: String,
+    /// Write to this file instead of stdout (refuses to overwrite).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ModeArg {
+    /// Compare head with merge-base(base, head): the contribution of a PR.
+    MergeBase,
+    /// Compare the two commits as given.
+    Direct,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct AnalyzeArgs {
+    /// Path to the Git repository.
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+    /// Base ref (for example origin/main).
+    #[arg(long)]
+    pub base: String,
+    /// Head ref.
+    #[arg(long, default_value = "HEAD")]
+    pub head: String,
+    #[arg(long, value_enum, default_value_t = ModeArg::MergeBase)]
+    pub comparison: ModeArg,
+    /// Output directory (created if missing; must not contain unrelated files).
+    #[arg(long, default_value = "ripplediff-report")]
+    pub out: PathBuf,
+    /// Only report impact for this changed symbol (canonical dotted name).
+    #[arg(long)]
+    pub symbol: Option<String>,
+    /// Directory, relative to the repository root, that Python imports resolve from.
+    #[arg(long, default_value = ".")]
+    pub source_root: String,
+    /// Stop each caller traversal after this many nodes and mark it truncated.
+    #[arg(long, default_value_t = 100_000)]
+    pub max_nodes: usize,
+    /// Run this scenario file in both versions (repeatable). Simulation
+    /// evaluates the supported subset on the syntax tree; it never runs the
+    /// analyzed code.
+    #[arg(long = "scenario")]
+    pub scenarios: Vec<PathBuf>,
+    /// `scope`: only changed symbols, their callers, functions the value
+    /// reaches and their direct callees. `full`: the whole call graph.
+    #[arg(long, value_enum, default_value_t = GraphArg::Scope)]
+    pub graph: GraphArg,
+    /// Do not write report.html.
+    #[arg(long)]
+    pub no_html: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum GraphArg {
+    Scope,
+    Full,
+}
+
+/// A built report plus the slice bundles the HTML report embeds.
+pub struct Built {
+    pub report: AnalysisReport,
+    pub bundles: (python::bundle::BundleData, python::bundle::BundleData),
+}
+
+/// Keep nodes owned by `symbols`, the direct CALLS targets of those nodes,
+/// and the edges between kept nodes.
+fn prune(graph: &mut model::SnapshotGraph, symbols: &BTreeSet<String>) {
+    let mut keep: BTreeSet<String> = graph
+        .nodes
+        .iter()
+        .filter(|n| symbols.contains(&n.symbol))
+        .map(|n| n.id.clone())
+        .collect();
+    let targets: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Calls && keep.contains(&e.from))
+        .map(|e| e.to.clone())
+        .collect();
+    keep.extend(targets);
+    graph.nodes.retain(|n| keep.contains(&n.id));
+    graph
+        .edges
+        .retain(|e| keep.contains(&e.from) && keep.contains(&e.to));
+    graph.unresolved_calls.retain(|u| keep.contains(&u.caller));
+}
+
+/// Run the CLI and return the process exit code.
+pub fn run(cli: Cli) -> i32 {
+    let outcome = match cli.command {
+        Command::Analyze(args) => analyze(&args),
+        Command::ScenarioTemplate(args) => scenario_template(&args),
+    };
+    {
+        match outcome {
+            Ok(code) => code,
+            Err(e) => {
+                let code = if e.downcast_ref::<git::InputError>().is_some() {
+                    EXIT_INPUT
+                } else if e.downcast_ref::<ReportError>().is_some() {
+                    EXIT_REPORT
+                } else {
+                    EXIT_ANALYSIS
+                };
+                eprintln!("error: {e:#}");
+                code
+            }
+        }
+    }
+}
+
+struct Loaded {
+    mode: ComparisonMode,
+    requested_base_sha: String,
+    base_sha: String,
+    head_sha: String,
+    before_snap: git::Snapshot,
+    after_snap: git::Snapshot,
+    before: python::PythonSnapshot,
+    after: python::PythonSnapshot,
+}
+
+fn load(
+    repo: &std::path::Path,
+    base: &str,
+    head: &str,
+    comparison: ModeArg,
+    source_root: &str,
+) -> Result<Loaded> {
+    git::check_repository(repo)?;
+    let requested_base_sha = git::resolve_commit(repo, base)?;
+    let head_sha = git::resolve_commit(repo, head)?;
+    let (mode, base_sha) = match comparison {
+        ModeArg::MergeBase => (
+            ComparisonMode::MergeBase,
+            git::merge_base(repo, &requested_base_sha, &head_sha)?,
+        ),
+        ModeArg::Direct => (ComparisonMode::Direct, requested_base_sha.clone()),
+    };
+    let before_snap = git::export_python(repo, &base_sha)?;
+    let after_snap = git::export_python(repo, &head_sha)?;
+    let before = python::analyze(
+        before_snap.dir.path(),
+        &before_snap.files,
+        source_root,
+        Side::Before,
+    )?;
+    let after = python::analyze(
+        after_snap.dir.path(),
+        &after_snap.files,
+        source_root,
+        Side::After,
+    )?;
+    Ok(Loaded {
+        mode,
+        requested_base_sha,
+        base_sha,
+        head_sha,
+        before_snap,
+        after_snap,
+        before,
+        after,
+    })
+}
+
+fn scenario_template(args: &TemplateArgs) -> Result<i32> {
+    if let Some(out) = &args.out
+        && out.exists()
+    {
+        return Err(git::InputError(format!(
+            "{} already exists; choose a new file",
+            out.display()
+        ))
+        .into());
+    }
+    let l = load(
+        &args.repo,
+        &args.base,
+        &args.head,
+        args.comparison,
+        &args.source_root,
+    )?;
+    let spec = simulation::template(&args.entry, &l.before, &l.after)?;
+    let text = serde_json::to_string_pretty(&spec)? + "\n";
+    match &args.out {
+        Some(path) => {
+            std::fs::write(path, text)
+                .map_err(|e| ReportError(format!("cannot write {}: {e}", path.display())))?;
+            eprintln!(
+                "wrote {}; replace every FILL_ME before running it with --scenario",
+                path.display()
+            );
+        }
+        None => print!("{text}"),
+    }
+    Ok(EXIT_OK)
+}
+
+#[derive(Debug)]
+struct ReportError(String);
+
+impl std::fmt::Display for ReportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReportError {}
+
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(12)]
+}
+
+pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
+    let specs = args
+        .scenarios
+        .iter()
+        .map(|p| simulation::load(p))
+        .collect::<Result<Vec<_>>>()?;
+    let Loaded {
+        mode,
+        requested_base_sha,
+        base_sha,
+        head_sha,
+        before_snap,
+        after_snap,
+        before,
+        after,
+    } = load(
+        &args.repo,
+        &args.base,
+        &args.head,
+        args.comparison,
+        &args.source_root,
+    )?;
+    let mut scenario_runs = Vec::new();
+    for spec in &specs {
+        scenario_runs.push(simulation::run(spec, &before, &after)?);
+    }
+
+    let mut diagnostics: Vec<Diagnostic> = before
+        .diagnostics
+        .iter()
+        .chain(&after.diagnostics)
+        .cloned()
+        .collect();
+    let mut before_counts = before.counts.clone();
+    let mut after_counts = after.counts.clone();
+    for (snap, side, counts) in [
+        (&before_snap, Side::Before, &mut before_counts),
+        (&after_snap, Side::After, &mut after_counts),
+    ] {
+        counts.skipped_files = snap.stats.skipped.len() as u64;
+        for (path, reason) in &snap.stats.skipped {
+            diagnostics.push(Diagnostic {
+                code: "RD001",
+                severity: Severity::Warning,
+                message: format!("skipped: {reason}"),
+                snapshot: Some(side.name()),
+                path: Some(path.clone()),
+            });
+        }
+    }
+
+    let (matches, mut changed) = diff::compare(&before, &after);
+    if let Some(symbol) = &args.symbol {
+        if !changed.iter().any(|c| &c.symbol == symbol) {
+            return Err(git::InputError(format!(
+                "--symbol {symbol} is not a changed symbol in this comparison"
+            ))
+            .into());
+        }
+        changed.retain(|c| &c.symbol == symbol);
+    }
+    let mut impacts = Vec::new();
+    for c in &changed {
+        let b = c.before_id.as_deref().map(|id| (&before.graph, id));
+        let a = c.after_id.as_deref().map(|id| (&after.graph, id));
+        impacts.push(analysis::impact(&c.symbol, b, a, args.max_nodes));
+    }
+
+    // Value and control impact (v0.2).
+    let mut value_impacts = Vec::new();
+    let mut scope_before: BTreeSet<String> = BTreeSet::new();
+    let mut scope_after: BTreeSet<String> = BTreeSet::new();
+    let mut flow_truncated = false;
+    for (c, impact) in changed.iter().zip(impacts.iter_mut()) {
+        let run = |snap: &python::PythonSnapshot, present: bool| {
+            present.then(|| {
+                value::traverse(&snap.flow, &snap.flow.returns_of(&c.symbol), args.max_nodes)
+            })
+        };
+        let tb = run(&before, c.before_id.is_some());
+        let ta = run(&after, c.after_id.is_some());
+        flow_truncated |=
+            tb.as_ref().is_some_and(|t| t.truncated) || ta.as_ref().is_some_and(|t| t.truncated);
+        let proven_b = tb
+            .as_ref()
+            .map(|t| value::proven_functions(&before.flow, t))
+            .unwrap_or_default();
+        let proven_a = ta
+            .as_ref()
+            .map(|t| value::proven_functions(&after.flow, t))
+            .unwrap_or_default();
+        for caller in &mut impact.callers {
+            let flow = if caller.snapshots.contains(&"after") {
+                &after.flow
+            } else {
+                &before.flow
+            };
+            caller.value_flow =
+                if proven_a.contains(&caller.symbol) || proven_b.contains(&caller.symbol) {
+                    ValueFlow::Proven
+                } else if !flow.functions.contains(&caller.symbol)
+                    || flow.incomplete.contains_key(&caller.symbol)
+                {
+                    ValueFlow::Unknown
+                } else {
+                    ValueFlow::None
+                };
+            if caller.snapshots.contains(&"before") {
+                scope_before.insert(caller.symbol.clone());
+            }
+            if caller.snapshots.contains(&"after") {
+                scope_after.insert(caller.symbol.clone());
+            }
+        }
+        if c.before_id.is_some() {
+            scope_before.insert(c.symbol.clone());
+        }
+        if c.after_id.is_some() {
+            scope_after.insert(c.symbol.clone());
+        }
+        let nodes = |snap: &python::PythonSnapshot,
+                     t: &Option<value::Traversal>,
+                     scope: &mut BTreeSet<String>|
+         -> Vec<ValueNode> {
+            let Some(t) = t else { return Vec::new() };
+            let mut v: Vec<ValueNode> = t
+                .reached
+                .iter()
+                .filter_map(|(id, r)| {
+                    let n = snap.flow.nodes.get(id)?;
+                    scope.insert(n.function.clone());
+                    Some(ValueNode {
+                        id: id.clone(),
+                        kind: n.kind,
+                        function: n.function.clone(),
+                        label: n.label.clone(),
+                        distance: r.distance,
+                        resolution: r.resolution,
+                        boundary: r.boundary,
+                    })
+                })
+                .collect();
+            v.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.id.cmp(&b.id)));
+            v
+        };
+        let before_nodes = nodes(&before, &tb, &mut scope_before);
+        let after_nodes = nodes(&after, &ta, &mut scope_after);
+        value_impacts.push(ValueImpact {
+            changed_symbol: c.symbol.clone(),
+            before: before_nodes,
+            after: after_nodes,
+            truncated: tb.as_ref().is_some_and(|t| t.truncated)
+                || ta.as_ref().is_some_and(|t| t.truncated),
+        });
+    }
+    let mut node_matches = Vec::new();
+    for function in scope_before.union(&scope_after) {
+        if before.flow.functions.contains(function) && after.flow.functions.contains(function) {
+            node_matches.extend(diff::align_flow(function, &before.flow, &after.flow));
+        }
+    }
+    let call_changes = diff::call_changes(&before.graph, &after.graph);
+    let mut scope_incomplete = 0;
+    for (side, snap, scope) in [
+        (Side::Before, &before, &scope_before),
+        (Side::After, &after, &scope_after),
+    ] {
+        for function in scope {
+            if let Some(reasons) = snap.flow.incomplete.get(function) {
+                scope_incomplete += 1;
+                diagnostics.push(Diagnostic {
+                    code: "RD401",
+                    severity: Severity::Info,
+                    message: format!(
+                        "value flow not fully modeled in {function}: {}",
+                        reasons.iter().cloned().collect::<Vec<_>>().join("; ")
+                    ),
+                    snapshot: Some(side.name()),
+                    path: None,
+                });
+            }
+        }
+    }
+
+    let mut reasons = Vec::new();
+    let failures = before_counts.parse_failures + after_counts.parse_failures;
+    if failures > 0 {
+        reasons.push(format!("{failures} Python file(s) could not be parsed"));
+    }
+    let skipped = before_counts.skipped_files + after_counts.skipped_files;
+    if skipped > 0 {
+        reasons.push(format!(
+            "{skipped} Python file(s) skipped (symlink, submodule, size or path)"
+        ));
+    }
+    let unresolved = before_counts.unresolved_calls + after_counts.unresolved_calls;
+    if unresolved > 0 {
+        reasons.push(format!("{unresolved} call site(s) with unresolved targets"));
+    }
+    if scope_incomplete > 0 {
+        reasons.push(format!(
+            "value flow not fully modeled in {scope_incomplete} function(s) in scope (see RD401)"
+        ));
+    }
+    if flow_truncated {
+        reasons.push(format!(
+            "value traversal truncated at {} nodes",
+            args.max_nodes
+        ));
+    }
+    if impacts.iter().any(|i| i.truncated) {
+        reasons.push(format!(
+            "caller traversal truncated at {} nodes",
+            args.max_nodes
+        ));
+    }
+    if diagnostics.iter().any(|d| d.code == "RD302") {
+        reasons.push("some call sites could not be mapped to source".into());
+    }
+    diagnostics.sort();
+    diagnostics.dedup();
+
+    let changed_symbols: BTreeSet<String> = changed.iter().map(|c| c.symbol.clone()).collect();
+    let keep_before: BTreeSet<String> = scope_before.union(&changed_symbols).cloned().collect();
+    let keep_after: BTreeSet<String> = scope_after.union(&changed_symbols).cloned().collect();
+    let bundles = (before.bundle(&keep_before), after.bundle(&keep_after));
+    let mut before_graph = before.graph;
+    before_graph.sha = base_sha.clone();
+    add_flow(
+        &mut before_graph,
+        &before.flow,
+        &scope_before,
+        &before.callables,
+    );
+    let mut after_graph = after.graph;
+    after_graph.sha = head_sha.clone();
+    add_flow(
+        &mut after_graph,
+        &after.flow,
+        &scope_after,
+        &after.callables,
+    );
+    if args.graph == GraphArg::Scope {
+        prune(&mut before_graph, &keep_before);
+        prune(&mut after_graph, &keep_after);
+    }
+    let report = AnalysisReport {
+        schema_version: model::SCHEMA_VERSION,
+        tool: Tool {
+            name: "ripplediff",
+            version: env!("CARGO_PKG_VERSION"),
+            analyzers: vec![
+                Analyzer {
+                    name: "pycg",
+                    version: "2.0.0@b9c8fdfc6ce1b62ed2c3c46a4b6d93b321edcd1f",
+                },
+                Analyzer {
+                    name: "ruff_python_parser",
+                    version: "0.0.22",
+                },
+            ],
+        },
+        comparison: Comparison {
+            mode,
+            requested_base: args.base.clone(),
+            requested_head: args.head.clone(),
+            base_sha,
+            head_sha,
+            requested_base_sha,
+        },
+        snapshots: Snapshots {
+            before: before_graph,
+            after: after_graph,
+        },
+        matches,
+        changed_symbols: changed,
+        impacts,
+        value_impacts,
+        node_matches,
+        call_changes,
+        scenario_runs,
+        completeness: Completeness {
+            static_status: if reasons.is_empty() {
+                StaticStatus::Complete
+            } else {
+                StaticStatus::Partial
+            },
+            reasons,
+            before: before_counts,
+            after: after_counts,
+        },
+        diagnostics,
+    };
+    Ok(Built { report, bundles })
+}
+
+/// Serialize the flow nodes of functions in scope, and the flow edges
+/// between serialized nodes, into a snapshot graph.
+fn add_flow(
+    graph: &mut model::SnapshotGraph,
+    flow: &value::FlowGraph,
+    scope: &BTreeSet<String>,
+    callables: &std::collections::BTreeMap<String, python::Callable>,
+) {
+    let mut included = BTreeSet::new();
+    for (id, n) in &flow.nodes {
+        if !scope.contains(&n.function) {
+            continue;
+        }
+        included.insert(id.clone());
+        graph.nodes.push(model::Node {
+            id: id.clone(),
+            kind: n.kind,
+            language: "python",
+            symbol: n.function.clone(),
+            source: Some(n.span.clone()),
+            function: callables.get(&n.function).map(|c| c.id.clone()),
+            label: Some(n.label.clone()),
+            expression: Some(n.expression.clone()),
+        });
+    }
+    for l in &flow.links {
+        if !(included.contains(&l.from) && included.contains(&l.to)) {
+            continue;
+        }
+        let tag = match l.kind {
+            EdgeKind::DefUse => "def_use",
+            EdgeKind::ControlDep => "control_dep",
+            EdgeKind::ArgToParam => "arg_to_param",
+            EdgeKind::ReturnToCall => "return_to_call",
+            EdgeKind::Calls => "calls",
+        };
+        let slot = l.slot.as_ref().map(|s| format!("#{s}")).unwrap_or_default();
+        graph.edges.push(model::Edge {
+            id: format!("{tag}:{}->{}{slot}", l.from, l.to),
+            kind: l.kind,
+            from: l.from.clone(),
+            to: l.to.clone(),
+            resolution: l.resolution,
+            callsite: None,
+            slot: l.slot.clone(),
+        });
+    }
+    graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
+    graph.edges.dedup_by(|a, b| a.id == b.id);
+}
+
+fn analyze(args: &AnalyzeArgs) -> Result<i32> {
+    report::prepare_output(&args.out)?;
+    let Built { report, bundles } = build_report(args)?;
+    let path = report::write_json(&args.out, &report).map_err(|e| ReportError(format!("{e:#}")))?;
+    let html = if args.no_html {
+        None
+    } else {
+        Some(
+            report::html::write(&args.out, &report, &bundles.0, &bundles.1)
+                .map_err(|e| ReportError(format!("{e:#}")))?,
+        )
+    };
+
+    let c = &report.comparison;
+    println!(
+        "RippleDiff {}: before {} -> after {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        short(&c.base_sha),
+        short(&c.head_sha),
+        match c.mode {
+            ComparisonMode::MergeBase => "merge-base",
+            ComparisonMode::Direct => "direct",
+        }
+    );
+    let callables: Vec<_> = report
+        .changed_symbols
+        .iter()
+        .filter(|s| s.kind != model::NodeKind::Module)
+        .collect();
+    println!("Changed callables: {}", callables.len());
+    for s in &report.changed_symbols {
+        let status = match s.status {
+            ChangeStatus::Added => "added",
+            ChangeStatus::Removed => "removed",
+            ChangeStatus::Modified => "modified",
+            ChangeStatus::Unchanged => "unchanged",
+        };
+        let impact = report.impacts.iter().find(|i| i.changed_symbol == s.symbol);
+        let (direct, transitive) = impact.map_or((0, 0), |i| {
+            (
+                i.callers
+                    .iter()
+                    .filter(|c| c.kind == ImpactKind::Direct)
+                    .count(),
+                i.callers
+                    .iter()
+                    .filter(|c| c.kind == ImpactKind::Transitive)
+                    .count(),
+            )
+        });
+        println!(
+            "  {} [{status}]: {direct} direct, {transitive} transitive caller(s)",
+            s.symbol
+        );
+        if let Some(i) = impact {
+            let count = |f: ValueFlow| i.callers.iter().filter(|c| c.value_flow == f).count();
+            println!(
+                "    callers using the returned value: {} proven, {} none, {} unknown",
+                count(ValueFlow::Proven),
+                count(ValueFlow::None),
+                count(ValueFlow::Unknown)
+            );
+        }
+        if let Some(v) = report
+            .value_impacts
+            .iter()
+            .find(|v| v.changed_symbol == s.symbol)
+        {
+            let list = if v.after.is_empty() {
+                &v.before
+            } else {
+                &v.after
+            };
+            let functions: BTreeSet<&str> = list.iter().map(|n| n.function.as_str()).collect();
+            let conditions = list
+                .iter()
+                .filter(|n| n.kind == model::NodeKind::Condition)
+                .count();
+            println!(
+                "    value flow: {} node(s) in {} function(s), {} condition(s)",
+                list.len(),
+                functions.len(),
+                conditions
+            );
+        }
+    }
+    match report.completeness.static_status {
+        StaticStatus::Complete => println!("Analysis: complete for the supported static model"),
+        StaticStatus::Partial => println!(
+            "Analysis: partial ({})",
+            report.completeness.reasons.join("; ")
+        ),
+    }
+    for s in &report.scenario_runs {
+        let show = |r: &model::SideRun| match (&r.status, &r.result) {
+            (model::RunStatus::Value, Some(v)) => v.repr.clone(),
+            (status, _) => format!("{status:?}").to_uppercase(),
+        };
+        let differ = s
+            .comparisons
+            .iter()
+            .filter(|c| c.comparison == model::Comparison3::Different)
+            .count();
+        let changed_status = s.comparisons.iter().filter(|c| c.status_changed).count();
+        let not_comparable = s
+            .comparisons
+            .iter()
+            .filter(|c| c.comparison == model::Comparison3::NotComparable)
+            .count();
+        println!(
+            "Scenario {}: before {} -> after {} (result {:?}); {differ} value(s) differ, {changed_status} execution status change(s), {not_comparable} not comparable",
+            s.scenario_id,
+            show(&s.before),
+            show(&s.after),
+            s.result.comparison
+        );
+    }
+    println!("Report: {}", path.display());
+    if let Some(h) = &html {
+        println!("Interactive report: {}", h.display());
+    }
+    println!("Static impact is not a verification of runtime behavior.");
+    Ok(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::languages::python::bundle::{BundleData, SimBundle};
+
+    /// Simulation on a JSON round-tripped slice bundle (as embedded in
+    /// report.html) must equal simulation on the full snapshot.
+    #[test]
+    fn bundle_simulation_equals_snapshot_simulation() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let status = std::process::Command::new(root.join("fixtures/checkout/make_repo.sh"))
+            .arg(&repo)
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        let l = load(&repo, "HEAD~1", "HEAD", ModeArg::Direct, ".").unwrap();
+        let entry: BTreeSet<String> = ["shop.api.checkout".to_owned()].into();
+        let roundtrip = |b: BundleData| {
+            SimBundle::from_data(serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap())
+                .unwrap()
+        };
+        let bb = roundtrip(l.before.bundle(&entry));
+        let ba = roundtrip(l.after.bundle(&entry));
+        for d in ["10", "25", "30", "40"] {
+            let spec = simulation::load(
+                &root.join(format!("fixtures/checkout/scenarios/discount-{d}.json")),
+            )
+            .unwrap();
+            let native =
+                serde_json::to_value(simulation::run(&spec, &l.before, &l.after).unwrap()).unwrap();
+            let bundled = serde_json::to_value(simulation::run(&spec, &bb, &ba).unwrap()).unwrap();
+            assert_eq!(native, bundled, "discount {d}");
+        }
+        // The bundle carries only the slice: the unrelated module is not included.
+        let data = l.after.bundle(&entry);
+        assert!(
+            data.modules
+                .iter()
+                .all(|m| m.name != "shop.other" && m.name != "shop.audit"),
+            "{:?}",
+            data.modules.iter().map(|m| &m.name).collect::<Vec<_>>()
+        );
+    }
+}

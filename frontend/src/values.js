@@ -1,0 +1,93 @@
+// Typed scenario values. JSON alone cannot tell 100 (int) from 100.0
+// (float), so values are kept as {type, text} and serialized by hand:
+// floats always carry a decimal point or exponent.
+
+export const TYPES = ['float', 'int', 'bool', 'None'];
+
+export function fromJson(v, source) {
+  if (v === null) return { type: 'None', text: '' };
+  if (typeof v === 'boolean') return { type: 'bool', text: v ? 'True' : 'False' };
+  if (typeof v === 'number') {
+    const s = source != null ? String(source) : String(v);
+    const isFloat = /[.eE]/.test(s) || (source == null && !Number.isInteger(v));
+    return { type: isFloat ? 'float' : 'int', text: s };
+  }
+  if (v === 'FILL_ME') return { type: 'float', text: '' };
+  return { type: 'invalid', text: String(v) };
+}
+
+/** Validation message, or null when the value is valid. */
+export function check(value) {
+  switch (value.type) {
+    case 'int':
+      return /^-?\d+$/.test(value.text.trim()) ? null : 'whole number expected';
+    case 'float':
+      return value.text.trim() !== '' && /^-?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/.test(value.text.trim()) ? null : 'number expected';
+    case 'bool':
+      return value.text === 'True' || value.text === 'False' ? null : 'True or False';
+    case 'None':
+      return null;
+    default:
+      return 'unsupported value';
+  }
+}
+
+export function toJsonText(value) {
+  const t = value.text.trim();
+  switch (value.type) {
+    case 'int':
+      return String(BigInt(t)).replace(/^\+/, '');
+    case 'float': {
+      const n = Number(t);
+      if (!Number.isFinite(n)) throw new Error('finite number expected');
+      const s = String(n);
+      return /[.eE]/.test(s) ? s : `${s}.0`;
+    }
+    case 'bool':
+      return value.text === 'True' ? 'true' : 'false';
+    default:
+      return 'null';
+  }
+}
+
+function mapText(map) {
+  const keys = Object.keys(map).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}: ${toJsonText(map[k])}`).join(', ')}}`;
+}
+
+/** Scenario JSON text from the editor state. Throws on invalid values. */
+export function specToJson(spec) {
+  for (const [group, map] of [['input', spec.inputs], ['stub', spec.stubs]]) {
+    for (const [k, v] of Object.entries(map)) {
+      const err = check(v);
+      if (err) throw new Error(`${group} ${k}: ${err}`);
+    }
+  }
+  return `{\n  "scenario_version": "0.1",\n  "id": ${JSON.stringify(spec.id)},\n  "entry": ${JSON.stringify(spec.entry)},\n  "inputs": ${mapText(spec.inputs)},\n  "stubs": ${mapText(spec.stubs)}\n}\n`;
+}
+
+/** Parse a scenario file, keeping int/float distinctions where the browser
+ * exposes number source text (JSON.parse reviver `context.source`). */
+export function parseSpec(text) {
+  let obj;
+  try {
+    obj = JSON.parse(text, function (key, value, ctx) {
+      if (typeof value === 'number' && ctx && typeof ctx.source === 'string') return { __num: value, __src: ctx.source };
+      return value;
+    });
+  } catch (e) {
+    throw new Error(`invalid JSON: ${e.message}`);
+  }
+  if (!obj || obj.scenario_version !== '0.1') throw new Error('scenario_version must be "0.1"');
+  for (const extra of ['inputs_before', 'inputs_after', 'stubs_before', 'stubs_after']) {
+    if (obj[extra] && Object.keys(obj[extra]).length) throw new Error(`${extra} is not supported in the report editor; run it with --scenario`);
+  }
+  const conv = (m) => {
+    const out = {};
+    for (const [k, v] of Object.entries(m || {})) {
+      out[k] = v && typeof v === 'object' && '__num' in v ? fromJson(v.__num, v.__src) : fromJson(v);
+    }
+    return out;
+  };
+  return { id: String(obj.id || 'imported'), entry: String(obj.entry || ''), inputs: conv(obj.inputs), stubs: conv(obj.stubs) };
+}

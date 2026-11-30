@@ -1,0 +1,146 @@
+//! report.html: static checks, and the browser end-to-end test
+//! (tests/e2e/report.e2e.mjs) when Node.js and Playwright are available.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const BIN: &str = env!("CARGO_BIN_EXE_ripplediff");
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+fn checkout_report(dir: &Path) -> PathBuf {
+    let repo = dir.join("checkout");
+    assert!(
+        Command::new(root().join("fixtures/checkout/make_repo.sh"))
+            .arg(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let out = dir.join("checkout-report");
+    let mut cmd = Command::new(BIN);
+    cmd.args(["analyze", "--repo"])
+        .arg(&repo)
+        .args(["--base", "HEAD~1", "--comparison", "direct", "--out"])
+        .arg(&out);
+    for d in ["30", "40", "10", "25"] {
+        cmd.arg("--scenario")
+            .arg(root().join(format!("fixtures/checkout/scenarios/discount-{d}.json")));
+    }
+    let res = cmd.output().unwrap();
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    out
+}
+
+const HOSTILE: &str = "</script><img src=x onerror=alert(1)>";
+
+fn injection_report(dir: &Path) -> PathBuf {
+    let repo = dir.join("hostile");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let src = |n: i32| {
+        format!(
+            "LABEL = \"{HOSTILE}\"\n\n\ndef price(x):\n    \"\"\"{HOSTILE}\"\"\"\n    return x + {n}\n\n\ndef caller(x):\n    note = \"{HOSTILE}\"\n    total = price(x)\n    return total\n"
+        )
+    };
+    std::fs::write(repo.join("m.py"), src(1)).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "before"]);
+    std::fs::write(repo.join("m.py"), src(2)).unwrap();
+    git(&repo, &["commit", "-q", "-am", "after"]);
+    let out = dir.join("hostile-report");
+    let res = Command::new(BIN)
+        .args(["analyze", "--repo"])
+        .arg(&repo)
+        .args(["--base", "HEAD~1", "--comparison", "direct", "--out"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    out
+}
+
+#[test]
+fn report_html_is_self_contained_and_escaped() {
+    let dir = tempfile::tempdir().unwrap();
+    for out in [checkout_report(dir.path()), injection_report(dir.path())] {
+        let html = std::fs::read_to_string(out.join("report.html")).unwrap();
+        assert!(html.contains("http-equiv=\"Content-Security-Policy\""));
+        assert!(html.contains("connect-src 'none'"));
+        // Exactly the three script elements we write (data, wasm, app), each at
+        // the start of a line. (The app's own code contains a "<script>" string
+        // literal, which is inert because it cannot close an element.)
+        assert_eq!(
+            html.matches("\n<script").count(),
+            3,
+            "unexpected script elements"
+        );
+        assert_eq!(
+            html.to_ascii_lowercase().matches("</script").count(),
+            3,
+            "embedded text closed a script element"
+        );
+        assert!(!html.contains("<script src"), "no external scripts");
+        assert!(!html.contains("<link"), "no external stylesheets");
+    }
+}
+
+#[test]
+fn report_html_end_to_end_in_a_browser() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("node not available; skipping browser test");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = checkout_report(dir.path());
+    let hostile = injection_report(dir.path());
+    let res = Command::new("node")
+        .arg(root().join("tests/e2e/report.e2e.mjs"))
+        .arg(checkout.join("report.html"))
+        .arg(checkout.join("analysis.json"))
+        .arg(hostile.join("report.html"))
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    if res.status.code() == Some(77) {
+        eprintln!("playwright not available; skipping browser test");
+        return;
+    }
+    assert!(res.status.success(), "E2E failed:\n{stdout}\n{stderr}");
+    assert!(stdout.contains("E2E PASS"), "{stdout}");
+}

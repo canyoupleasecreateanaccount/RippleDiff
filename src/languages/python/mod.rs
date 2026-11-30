@@ -8,17 +8,23 @@
 //!   indexed scope whose *body* contains the site, so decorators and default
 //!   values belong to the enclosing scope, as in Python.
 
+pub mod bundle;
 pub mod eval;
 pub mod flow;
 pub mod paths;
 pub mod value;
 
 use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "cli")]
 use std::ffi::OsString;
+#[cfg(feature = "cli")]
 use std::path::Path;
 
+#[cfg(feature = "cli")]
 use anyhow::{Result, anyhow};
+#[cfg(feature = "cli")]
 use pycg_analysis::results::{Construct, RolePart};
+#[cfg(feature = "cli")]
 use pycg_analysis::{Cap, Order, Request, analyse};
 use ruff_python_ast::{AnyNodeRef, ModModule, Stmt};
 use ruff_source_file::{LineIndex, OneIndexed};
@@ -79,11 +85,12 @@ pub struct PythonSnapshot {
     pub counts: Counts,
 }
 
-pub(crate) struct ParsedModule {
-    path: String,
-    text: String,
-    index: LineIndex,
-    ast: ModModule,
+/// A parsed module of a snapshot (fields are crate-internal).
+pub struct ParsedModule {
+    pub(crate) path: String,
+    pub(crate) text: String,
+    pub(crate) index: LineIndex,
+    pub(crate) ast: ModModule,
 }
 
 impl ParsedModule {
@@ -548,6 +555,7 @@ fn parse_site(site: &str) -> Option<Site> {
     ))
 }
 
+#[cfg(feature = "cli")]
 fn role_text(parts: &[RolePart]) -> String {
     parts
         .iter()
@@ -567,6 +575,7 @@ fn role_text(parts: &[RolePart]) -> String {
         .join(":")
 }
 
+#[cfg(feature = "cli")]
 fn construct_name(c: &Construct) -> String {
     match c {
         Construct::Call => "call".into(),
@@ -614,6 +623,7 @@ fn diag(
 
 /// Analyze one exported snapshot. `files` are repository-relative `.py`
 /// paths; only those under `source_root` are analyzed.
+#[cfg(feature = "cli")]
 pub fn analyze(
     dir: &Path,
     files: &[String],
@@ -915,6 +925,31 @@ pub fn analyze(
         diagnostics,
         counts,
     })
+}
+
+impl eval::SimEnv for PythonSnapshot {
+    fn prefix(&self) -> &'static str {
+        self.prefix
+    }
+    fn function(
+        &self,
+        symbol: &str,
+    ) -> Option<(
+        &ruff_python_ast::StmtFunctionDef,
+        AnyNodeRef<'_>,
+        &ParsedModule,
+    )> {
+        PythonSnapshot::function(self, symbol)
+    }
+    fn is_method(&self, symbol: &str) -> bool {
+        PythonSnapshot::is_method(self, symbol)
+    }
+    fn call_targets(&self, callsite: &str) -> Option<&Vec<String>> {
+        self.call_targets.get(callsite)
+    }
+    fn flow(&self) -> &FlowGraph {
+        &self.flow
+    }
 }
 
 impl PythonSnapshot {

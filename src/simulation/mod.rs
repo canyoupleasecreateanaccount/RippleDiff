@@ -20,9 +20,9 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::diff;
-use crate::git::InputError;
+use crate::error::InputError;
 use crate::languages::python::PythonSnapshot;
-use crate::languages::python::eval::{self, Abort, Interp, Limits, Val};
+use crate::languages::python::eval::{self, Abort, Interp, Limits, SimEnv, Val};
 use crate::languages::python::value::Value;
 use crate::model::{
     Cell, CellComparison, CellState, CellStatus, Comparison3, NodeKind, ParamBinding, Provenance,
@@ -33,6 +33,8 @@ use crate::model::{
 type NodePair = (String, NodeKind, String, Option<String>, Option<String>);
 
 pub const SCENARIO_VERSION: &str = "0.1";
+/// Interface version between report.html and the simulator wasm module.
+pub const SIM_ABI: u32 = 1;
 const DEFAULT_MAX_STEPS: u64 = 100_000;
 const HARD_MAX_STEPS: u64 = 1_000_000;
 const DEFAULT_MAX_DEPTH: usize = 64;
@@ -96,12 +98,16 @@ fn values(
 pub fn load(path: &Path) -> Result<ScenarioSpec> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| InputError(format!("cannot read scenario {}: {e}", path.display())))?;
-    let spec: ScenarioSpec = serde_json::from_str(&text)
-        .map_err(|e| InputError(format!("invalid scenario {}: {e}", path.display())))?;
+    parse(&text, &path.display().to_string())
+}
+
+/// Parse and validate a scenario; `origin` names it in error messages.
+pub fn parse(text: &str, origin: &str) -> Result<ScenarioSpec> {
+    let spec: ScenarioSpec = serde_json::from_str(text)
+        .map_err(|e| InputError(format!("invalid scenario {origin}: {e}")))?;
     if spec.scenario_version != SCENARIO_VERSION {
         return Err(InputError(format!(
-            "scenario {}: unsupported scenario_version {:?} (expected {SCENARIO_VERSION:?})",
-            path.display(),
+            "scenario {origin}: unsupported scenario_version {:?} (expected {SCENARIO_VERSION:?})",
             spec.scenario_version
         ))
         .into());
@@ -114,12 +120,11 @@ pub fn load(path: &Path) -> Result<ScenarioSpec> {
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     if !valid_id {
         return Err(InputError(format!(
-            "scenario {}: id must be 1-100 characters of letters, digits, '.', '_' or '-'",
-            path.display()
+            "scenario {origin}: id must be 1-100 characters of letters, digits, '.', '_' or '-'"
         ))
         .into());
     }
-    // Validate every value now, so errors name the file.
+    // Validate every value now, so errors name the scenario.
     for (map, what) in [
         (&spec.inputs, "input"),
         (&spec.inputs_before, "input_before"),
@@ -128,7 +133,7 @@ pub fn load(path: &Path) -> Result<ScenarioSpec> {
         (&spec.stubs_before, "stub_before"),
         (&spec.stubs_after, "stub_after"),
     ] {
-        values(map, what).with_context(|| format!("scenario {}", path.display()))?;
+        values(map, what).with_context(|| format!("scenario {origin}"))?;
     }
     Ok(spec)
 }
@@ -167,7 +172,7 @@ struct SideOutcome {
 
 fn run_side(
     spec: &ScenarioSpec,
-    snap: &PythonSnapshot,
+    snap: &dyn SimEnv,
     side_inputs: &BTreeMap<String, serde_json::Value>,
     side_stubs: &BTreeMap<String, serde_json::Value>,
 ) -> Result<SideOutcome> {
@@ -297,7 +302,7 @@ fn run_side(
         .collect();
     // Nodes of entered functions that produced no value.
     let seen: BTreeSet<&str> = out.cells.iter().map(|c| c.id.as_str()).collect();
-    for (id, n) in &snap.flow.nodes {
+    for (id, n) in &snap.flow().nodes {
         let Some(blocked) = out.entered.get(&n.function) else {
             continue;
         };
@@ -392,11 +397,7 @@ fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Compa
     }
 }
 
-pub fn run(
-    spec: &ScenarioSpec,
-    before: &PythonSnapshot,
-    after: &PythonSnapshot,
-) -> Result<ScenarioRun> {
+pub fn run(spec: &ScenarioSpec, before: &dyn SimEnv, after: &dyn SimEnv) -> Result<ScenarioRun> {
     let b = run_side(spec, before, &spec.inputs_before, &spec.stubs_before)?;
     let a = run_side(spec, after, &spec.inputs_after, &spec.stubs_after)?;
 
@@ -404,24 +405,28 @@ pub fn run(
     let functions: BTreeSet<&String> = b.entered.keys().chain(a.entered.keys()).collect();
     let mut pairs: Vec<NodePair> = Vec::new();
     for f in functions {
-        let in_b = before.flow.functions.contains(f);
-        let in_a = after.flow.functions.contains(f);
+        let in_b = before.flow().functions.contains(f);
+        let in_a = after.flow().functions.contains(f);
         if in_b && in_a {
-            for m in diff::align_flow(f, &before.flow, &after.flow) {
+            for m in diff::align_flow(f, before.flow(), after.flow()) {
                 let label = m
                     .after_id
                     .as_ref()
-                    .and_then(|i| after.flow.nodes.get(i))
-                    .or_else(|| m.before_id.as_ref().and_then(|i| before.flow.nodes.get(i)))
+                    .and_then(|i| after.flow().nodes.get(i))
+                    .or_else(|| {
+                        m.before_id
+                            .as_ref()
+                            .and_then(|i| before.flow().nodes.get(i))
+                    })
                     .map(|n| n.label.clone())
                     .unwrap_or_default();
                 pairs.push((f.clone(), m.kind, label, m.before_id, m.after_id));
             }
         } else {
             let (g, is_b) = if in_b {
-                (&before.flow, true)
+                (before.flow(), true)
             } else {
-                (&after.flow, false)
+                (after.flow(), false)
             };
             for (id, n) in g.nodes.iter().filter(|(_, n)| &n.function == f) {
                 let (bi, ai) = if is_b {

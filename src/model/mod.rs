@@ -5,7 +5,7 @@
 //! inputs give byte-identical output (N01). The JSON Schema lives in
 //! `docs/schema/analysis.schema.json`; it is unstable before 1.0.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: &str = "0.3";
 
@@ -73,7 +73,7 @@ pub struct SnapshotGraph {
     pub unresolved_calls: Vec<UnresolvedCall>,
 }
 
-#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum NodeKind {
     Module,
@@ -112,7 +112,7 @@ pub enum Resolution {
 
 /// Repository-relative UTF-8 path; lines from 1; columns from 1 in UTF-8
 /// bytes; end exclusive (SDD §8.1, ADR 0003).
-#[derive(Serialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Span {
     pub path: String,
     pub start_line: u64,

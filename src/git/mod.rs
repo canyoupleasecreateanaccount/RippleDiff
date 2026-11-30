@@ -15,17 +15,7 @@ use anyhow::{Context, Result, bail};
 /// Files larger than this are skipped and reported (SDD §14, parsing DoS).
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
-/// An input problem the user can fix (exit code 2).
-#[derive(Debug)]
-pub struct InputError(pub String);
-
-impl std::fmt::Display for InputError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for InputError {}
+pub use crate::error::InputError;
 
 fn git_command(repo: &Path) -> Command {
     let mut cmd = Command::new("git");

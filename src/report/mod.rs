@@ -1,4 +1,6 @@
-//! Writing reports. v0.1 writes `analysis.json` only.
+//! Writing reports: `analysis.json` and the offline `report.html`.
+
+pub mod html;
 
 use std::path::{Path, PathBuf};
 

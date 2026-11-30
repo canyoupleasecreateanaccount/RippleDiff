@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::model::{EdgeKind, NodeKind, Resolution, Span};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FlowNodeInfo {
     /// Symbol of the owning function.
     pub function: String,
@@ -35,9 +35,12 @@ pub struct FlowLink {
     pub resolution: Resolution,
 }
 
-#[derive(Debug, Default)]
+/// Serialized (in a slice bundle) without links: simulation needs nodes,
+/// functions and incompleteness only.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct FlowGraph {
     pub nodes: BTreeMap<String, FlowNodeInfo>,
+    #[serde(skip)]
     pub links: Vec<FlowLink>,
     /// Function symbol -> reasons its flow is not fully modeled.
     pub incomplete: BTreeMap<String, BTreeSet<String>>,

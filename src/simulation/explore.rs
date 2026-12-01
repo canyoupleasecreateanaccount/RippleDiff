@@ -251,7 +251,10 @@ fn boundaries(env: &dyn SimEnv, functions: &[String]) -> BTreeSet<String> {
                 || STDLIB_MODULES
                     .iter()
                     .any(|m| t.starts_with(&format!("{m}.")));
-            if !supported && !enum_class && !exception && !simulatable && !stdlib {
+            // `__init__` and other dunders shape objects: a stub would leave
+            // them half-built.
+            let dunder = t.rsplit('.').next().is_some_and(|n| n.starts_with("__"));
+            if !supported && !enum_class && !exception && !simulatable && !stdlib && !dunder {
                 out.insert(t.clone());
             }
         }
@@ -493,6 +496,11 @@ fn candidates(
     cap: usize,
     envs: &[&dyn SimEnv],
 ) -> Option<Vec<Value>> {
+    // `Any`, `object` and annotations we cannot read: as if unannotated.
+    let ty = match ty {
+        Some("Any" | "object" | "?") => None,
+        t => t,
+    };
     let mut out = Vec::new();
     let strs = |out: &mut Vec<Value>| {
         for s in &lits.strs {
@@ -1091,6 +1099,7 @@ pub fn explore(
     // round, as long as the stub cannot hide the change itself.
     let mut extra: BTreeSet<String> = BTreeSet::new();
     let mut found = Vec::new();
+    SPENT.with(|s| s.set(0));
     let mut best = explore_round(
         before,
         after,
@@ -1101,7 +1110,10 @@ pub fn explore(
         &mut found,
     )?;
     for _ in 0..MAX_STUB_ROUNDS {
-        if best.skipped.is_some() || best.counts.unknown == 0 {
+        if best.skipped.is_some()
+            || best.counts.unknown == 0
+            || SPENT.with(|s| s.get()) > MAX_EXPLORE_STEPS / 2
+        {
             break;
         }
         let dims: BTreeSet<&str> = best.dimensions.iter().map(|d| d.name.as_str()).collect();
@@ -1140,6 +1152,36 @@ pub fn explore(
         }
     }
     Ok(best)
+}
+
+/// Functions in tests, examples, docs or benchmarks (by module and name).
+pub fn is_test_or_example(symbol: &str) -> bool {
+    let parts: Vec<&str> = symbol.split('.').collect();
+    parts.iter().any(|p| {
+        matches!(
+            *p,
+            "tests"
+                | "test"
+                | "testing"
+                | "conftest"
+                | "examples"
+                | "example"
+                | "docs"
+                | "benchmarks"
+                | "benchmark"
+        ) || p.starts_with("test_")
+            || p.ends_with("_test")
+            || p.ends_with("_tests")
+    })
+}
+
+/// Evaluation steps one exploration may spend over all its cases and
+/// rounds (both versions); the remaining cases are not run.
+const MAX_EXPLORE_STEPS: u64 = 4_000_000;
+
+thread_local! {
+    /// Steps spent by the current exploration.
+    static SPENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Rounds of stubbing calls whose result was unknown.
@@ -1218,8 +1260,22 @@ fn explore_round(
             }
         }
     }
-    if before.function(entry).is_none() && after.function(entry).is_none() {
-        return Ok(skipped("not a function that can be simulated".into()));
+    match (
+        before.function(entry).is_some(),
+        after.function(entry).is_some(),
+    ) {
+        (false, false) => return Ok(skipped("not a function that can be simulated".into())),
+        (false, true) => {
+            return Ok(skipped(
+                "added by this change: there is no old version to compare; its callers are explored".into(),
+            ));
+        }
+        (true, false) => {
+            return Ok(skipped(
+                "removed by this change: there is no new version to compare; its callers are explored".into(),
+            ));
+        }
+        (true, true) => {}
     }
     // Parameters: union of both versions, annotation from the newer one.
     let mut params: Vec<(String, Option<String>, Option<Value>)> = Vec::new();
@@ -1569,7 +1625,11 @@ fn explore_round(
             stubs_after: BTreeMap::new(),
             limits: ScenarioLimits::default(),
         };
+        if SPENT.with(|s| s.get()) > MAX_EXPLORE_STEPS {
+            break;
+        }
         let run = super::run(&spec, before, after)?;
+        SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
         for s in run
             .before
             .unknown_calls
@@ -1580,12 +1640,15 @@ fn explore_round(
                 found.push(s.clone());
             }
         }
-        let branch_changed = run.comparisons.iter().any(|c| {
-            (c.kind == NodeKind::Condition && c.comparison == Comparison3::Different)
-                || c.status_changed
-        });
         let unknown = matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
             || matches!(run.after.status, RunStatus::Unknown | RunStatus::Absent);
+        // A run that stops at an unknown value has no path to compare: what
+        // happens after that point is not known.
+        let branch_changed = !unknown
+            && run.comparisons.iter().any(|c| {
+                (c.kind == NodeKind::Condition && c.comparison == Comparison3::Different)
+                    || c.status_changed
+            });
         let output_changed = !unknown
             && (run.result.comparison == Comparison3::Different || run.result.status_changed);
         // The exception type, not its message, decides an error change; a

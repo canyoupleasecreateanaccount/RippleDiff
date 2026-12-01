@@ -4,6 +4,7 @@
 //! Semantics were checked against CPython in R1 (`research/r1/probes`).
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt;
 use std::rc::Rc;
 
@@ -157,9 +158,25 @@ pub struct Object {
     pub custom: bool,
 }
 
+thread_local! {
+    /// Nesting of object comparisons: objects can refer to each other
+    /// (`app.ctx = ctx; ctx.app = app`), so equality stops at a depth.
+    static EQ_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl PartialEq for Object {
     fn eq(&self, other: &Object) -> bool {
-        self.class == other.class && *self.attrs.borrow() == *other.attrs.borrow()
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        let depth = EQ_DEPTH.with(|d| d.get());
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        EQ_DEPTH.with(|d| d.set(depth + 1));
+        let r = self.class == other.class && *self.attrs.borrow() == *other.attrs.borrow();
+        EQ_DEPTH.with(|d| d.set(depth));
+        r
     }
 }
 
@@ -377,38 +394,67 @@ impl Value {
     }
 
     /// Exact equality of value *and* type, for comparing engines and oracle.
+    /// Objects, lists and dicts may refer to themselves: a pair of containers
+    /// already being compared counts as equal (the rest of the comparison
+    /// decides), so cyclic values compare structurally and in linear time.
     pub fn same(&self, other: &Value) -> bool {
-        self.same_at(other, 0)
+        self.same_at(other, 0, &mut HashSet::new())
     }
 
-    fn same_at(&self, other: &Value, depth: usize) -> bool {
+    fn same_at(&self, other: &Value, depth: usize, seen: &mut HashSet<(usize, usize)>) -> bool {
         if depth > MAX_DEPTH {
             return false;
         }
-        let seq = |a: &[Value], b: &[Value]| {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_at(y, depth + 1))
+        let seq = |a: &[Value], b: &[Value], seen: &mut HashSet<(usize, usize)>| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_at(y, depth + 1, seen))
         };
         match (self, other) {
             (Value::Float(a), Value::Float(b)) => {
                 a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
             }
             (Value::Enum(a), Value::Enum(b)) => a.class == b.class && a.name == b.name,
-            (Value::List(a), Value::List(b)) => seq(&a.borrow(), &b.borrow()),
-            (Value::Tuple(a), Value::Tuple(b)) => seq(a, b),
-            (Value::View(ka, a), Value::View(kb, b)) => ka == kb && seq(a, b),
+            (Value::List(a), Value::List(b)) => {
+                if Rc::ptr_eq(a, b)
+                    || !seen.insert((
+                        Rc::as_ptr(a) as *const u8 as usize,
+                        Rc::as_ptr(b) as *const u8 as usize,
+                    ))
+                {
+                    return true;
+                }
+                seq(&a.borrow(), &b.borrow(), seen)
+            }
+            (Value::Tuple(a), Value::Tuple(b)) => seq(a, b, seen),
+            (Value::View(ka, a), Value::View(kb, b)) => ka == kb && seq(a, b, seen),
             (Value::Object(a), Value::Object(b)) => {
+                if Rc::ptr_eq(a, b)
+                    || !seen.insert((
+                        Rc::as_ptr(a) as *const u8 as usize,
+                        Rc::as_ptr(b) as *const u8 as usize,
+                    ))
+                {
+                    return true;
+                }
                 let (x, y) = (a.attrs.borrow(), b.attrs.borrow());
                 a.class == b.class
                     && x.len() == y.len()
                     && x.iter()
                         .zip(y.iter())
-                        .all(|((ka, va), (kb, vb))| ka == kb && va.same_at(vb, depth + 1))
+                        .all(|((ka, va), (kb, vb))| ka == kb && va.same_at(vb, depth + 1, seen))
             }
             (Value::Dict(a), Value::Dict(b)) => {
+                if Rc::ptr_eq(a, b)
+                    || !seen.insert((
+                        Rc::as_ptr(a) as *const u8 as usize,
+                        Rc::as_ptr(b) as *const u8 as usize,
+                    ))
+                {
+                    return true;
+                }
                 let (a, b) = (a.borrow(), b.borrow());
                 a.len() == b.len()
                     && a.iter().zip(b.iter()).all(|((ka, va), (kb, vb))| {
-                        ka.same_at(kb, depth + 1) && va.same_at(vb, depth + 1)
+                        ka.same_at(kb, depth + 1, seen) && va.same_at(vb, depth + 1, seen)
                     })
             }
             (a, b) => a == b,
@@ -2905,4 +2951,30 @@ fn int_binop(op: BinOp, a: &Value, b: &Value) -> Flow {
         return unknown("ints longer than 20000 digits are outside the subset");
     }
     Flow::Value(int_value(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cyclic_values_compare_structurally() {
+        // a = [1]; a.append(a) in two independent runs.
+        let make = |last: i64| {
+            let a = Value::list(vec![Value::Int(1)]);
+            if let Value::List(cell) = &a {
+                cell.borrow_mut().push(a.clone());
+                cell.borrow_mut().push(Value::Int(last));
+            }
+            a
+        };
+        assert!(make(2).same(&make(2)));
+        assert!(!make(2).same(&make(3)));
+        // Break the cycles so the test does not leak.
+        for v in [make(2), make(3)] {
+            if let Value::List(cell) = &v {
+                cell.borrow_mut().clear();
+            }
+        }
+    }
 }

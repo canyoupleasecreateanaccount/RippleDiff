@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::value;
 use crate::languages::python::{self, Side};
@@ -589,26 +589,43 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 }
             }
         }
-        let mut entries: BTreeSet<String> = BTreeSet::new();
+        // Changed functions first, then the callees and callers they reach.
+        let mut entries: BTreeMap<String, u8> = BTreeMap::new();
         for set in &change_sets {
             // The changed functions, their callers and the callees that
             // receive a changed value: not everything else in scope.
-            let mut relevant: BTreeSet<&String> = set.changed_symbols.iter().collect();
+            let mut relevant: BTreeMap<&String, u8> =
+                set.changed_symbols.iter().map(|s| (s, 0)).collect();
             for i in impacts
                 .iter()
                 .filter(|i| set.changed_symbols.contains(&i.changed_symbol))
             {
-                relevant.extend(i.callers.iter().map(|c| &c.symbol));
-                relevant.extend(i.callees.iter().map(|c| &c.symbol));
+                for c in &i.callees {
+                    relevant.entry(&c.symbol).or_insert(1);
+                }
+                for c in &i.callers {
+                    relevant.entry(&c.symbol).or_insert(2);
+                }
             }
-            for f in set.scope_functions.iter().filter(|f| relevant.contains(f)) {
+            for f in set
+                .scope_functions
+                .iter()
+                .filter(|f| relevant.contains_key(f))
+            {
+                // Tests, examples and benchmarks exercise the code; they are
+                // not behavior to compare.
+                if simulation::explore::is_test_or_example(f) {
+                    continue;
+                }
                 let has_flow =
                     before.flow.functions.contains(f) || after.flow.functions.contains(f);
                 let callable = (!before.is_method(f) && !after.is_method(f))
                     || simulation::explore::method_kind(&after, f).is_some()
                     || simulation::explore::method_kind(&before, f).is_some();
                 if has_flow && callable {
-                    entries.insert(f.clone());
+                    let p = relevant[f];
+                    let e = entries.entry(f.clone()).or_insert(p);
+                    *e = (*e).min(p);
                 }
             }
         }
@@ -624,7 +641,15 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 path: None,
             });
         }
-        for entry in entries.into_iter().take(MAX_EXPLORED_FUNCTIONS) {
+        let mut entries: Vec<(String, u8)> = entries.into_iter().collect();
+        entries.sort_by_key(|(_, p)| *p);
+        let mut entries: Vec<String> = entries
+            .into_iter()
+            .map(|(f, _)| f)
+            .take(MAX_EXPLORED_FUNCTIONS)
+            .collect();
+        entries.sort();
+        for entry in entries {
             explorations.push(simulation::explore::explore(
                 &before,
                 &after,

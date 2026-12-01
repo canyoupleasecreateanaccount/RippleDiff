@@ -3568,3 +3568,57 @@ fn exploration_stubs_calls_whose_result_is_unknown() {
         "{ex:#}"
     );
 }
+
+/// Defaults of a nested `def` are evaluated when the `def` runs.
+#[test]
+fn nested_def_defaults_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"def store(getter_func, data):
+    return getter_func(data)
+
+
+def collect(items, k):
+    out = []
+    for x in items:
+        def getter(val, x=x, scale=k * 2):
+            return val + x + scale
+
+        out.append(store(getter_func=getter, data=1))
+    return out
+"#;
+    let cases: Vec<(&str, Value)> = vec![
+        ("collect", serde_json::json!([[1, 2], 3])),
+        ("collect", serde_json::json!([[], 3])),
+    ];
+    differential(module, &cases, &|_| vec!["items", "k"]);
+}
+
+/// A container changed with an unknown value, or passed to a function that
+/// stops early, is not read afterwards as if it were complete.
+#[test]
+fn stale_containers_make_the_result_unknown() {
+    let module = "def fill(out, v):\n    out.append(1)\n    if v.missing:\n        out.append(2)\n\n\ndef via_call(k):\n    out = []\n    fill(out, k)\n    return out\n\n\ndef via_append(k):\n    out = []\n    out.append(unknown_source(k))\n    return out\n\n\ndef unaffected(k):\n    total = k + 1\n    return total\n";
+    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
+    let out = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    for (i, entry) in ["via_call", "via_append", "unaffected"].iter().enumerate() {
+        files.push(write_scenario(
+            out.path(),
+            &format!("c{i}.json"),
+            &serde_json::json!({"scenario_version": "0.1", "id": format!("c{i}"), "entry": format!("m.{entry}"), "inputs": {"k": 3}}),
+        ));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let status = |i: usize| {
+        r["scenario_runs"][i]["after"]["status"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_ne!(status(0), "VALUE", "{}", r["scenario_runs"][0]["after"]);
+    assert_eq!(status(1), "UNKNOWN", "{}", r["scenario_runs"][1]["after"]);
+    assert_eq!(status(2), "VALUE");
+}

@@ -24,6 +24,23 @@ function caseResult(r) {
   return r.status;
 }
 
+/** Results that print the same but differ (Unicode normalization, a float
+ * shown alike): escape non-ASCII characters so the difference shows. */
+function shownResults(c) {
+  const b = caseResult(c.before);
+  const a = caseResult(c.after);
+  if (b !== a || !c.output_changed) return [b, a];
+  const esc = (s) => s.replace(/[^\x20-\x7e]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return [esc(b), esc(a)];
+}
+
+// Tests, examples and benchmarks exercise the code: not behavior to compare
+// (the same rule as `ripplediff analyze --explore`).
+const NON_PRODUCT = new Set(['tests', 'test', 'testing', 'conftest', 'examples', 'example', 'docs', 'benchmarks', 'benchmark']);
+function isTestOrExample(symbol) {
+  return symbol.split('.').some((p) => NON_PRODUCT.has(p) || p.startsWith('test_') || p.endsWith('_test') || p.endsWith('_tests'));
+}
+
 function changedCase(c) {
   return c.output_changed || c.branch_changed || c.error_changed;
 }
@@ -71,7 +88,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
       for (const c of i.callers) relevant.add(c.symbol);
       for (const c of i.callees || []) relevant.add(c.symbol);
     }
-    return scope.filter((f) => known.has(f) && relevant.has(f)).sort();
+    return scope.filter((f) => known.has(f) && relevant.has(f) && !isTestOrExample(f)).sort();
   }, [data, set]);
   const embedded = useMemo(() => {
     const m = new Map();
@@ -223,8 +240,8 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                   <td>{i + 1}</td>
                   <td>{pairs(c.inputs)}</td>
                   <td>{pairs(c.stubs)}</td>
-                  <td>{caseResult(c.before)}</td>
-                  <td>{caseResult(c.after)}</td>
+                  <td>{shownResults(c)[0]}</td>
+                  <td>{shownResults(c)[1]}</td>
                   <td>
                     {c.output_changed && <span className="rd-badge b-output">output</span>}
                     {c.branch_changed && <span className="rd-badge b-branch">branch</span>}

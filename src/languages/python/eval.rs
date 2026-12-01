@@ -192,6 +192,8 @@ pub struct RunResult {
     /// Functions whose call produced an unknown result: a stub for one of
     /// them lets the run go on.
     pub unknown_calls: Vec<String>,
+    /// Evaluation steps the run took.
+    pub steps: u64,
 }
 
 type R<T> = Result<T, Abort>;
@@ -258,6 +260,8 @@ pub struct Interp<'s> {
     depth_now: usize,
     /// Functions whose call produced an unknown result (stub candidates).
     unknown_calls: Vec<String>,
+    /// The function that just returned stopped at an unknown construct.
+    frame_blocked: bool,
 }
 
 fn literal(expr: &Expr) -> Option<Value> {
@@ -302,6 +306,7 @@ impl<'s> Interp<'s> {
             pending_capture: None,
             depth_now: 0,
             unknown_calls: Vec::new(),
+            frame_blocked: false,
         }
     }
 
@@ -348,6 +353,7 @@ impl<'s> Interp<'s> {
             entered: self.entered,
             notes: self.notes,
             unknown_calls: self.unknown_calls,
+            steps: self.steps,
         }
     }
 
@@ -446,7 +452,33 @@ impl<'s> Interp<'s> {
                 args.iter().any(Option::is_none) || kwargs.iter().any(|(_, v)| v.is_none())
             }
         };
+        // `self` of `__init__` is the object being built: when `__init__`
+        // stops, the constructor's result is unknown, so only the other
+        // arguments matter.
+        let skip = usize::from(symbol.ends_with(".__init__"));
+        let mutable_arg = match &binding {
+            Binding::Named(ps) => ps.iter().any(|p| p.1.as_ref().is_some_and(is_mutable)),
+            Binding::Call { args, kwargs } => args
+                .iter()
+                .skip(skip)
+                .flatten()
+                .chain(kwargs.iter().filter_map(|(_, v)| v.as_ref()))
+                .any(is_mutable),
+        };
+        self.frame_blocked = false;
         let r = self.invoke_body(symbol, binding, depth);
+        if depth > 0
+            && mutable_arg
+            && std::mem::take(&mut self.frame_blocked)
+            && matches!(r, Ok(None))
+        {
+            // It may have changed the objects it received only partly: the
+            // caller cannot go on with them.
+            return Err(Abort::Budget(format!(
+                "{symbol} stopped before finishing ({}) after receiving a mutable object, so that object's state is unknown",
+                self.reason.clone().unwrap_or_default()
+            )));
+        }
         if depth > 0
             && matches!(r, Ok(None))
             && (unknown_arg || self.unknown_calls.len() == before)
@@ -650,7 +682,15 @@ impl<'s> Interp<'s> {
                     if bound.iter().any(|b| b.0 == name) {
                         continue;
                     }
+                    let evaluated = captured.iter().flatten().find_map(|(k, v)| {
+                        (k.strip_prefix(DEFAULT_KEY) == Some(name.as_str()))
+                            .then(|| v.clone())
+                            .flatten()
+                    });
                     match pd.default.as_deref() {
+                        Some(_) if evaluated.is_some() => {
+                            bound.push((name, evaluated, Provenance::Default, None))
+                        }
                         Some(d) => match self.default_value(&frame, d) {
                             Some(v) => bound.push((name, Some(v), Provenance::Default, None)),
                             None => bound.push((
@@ -697,7 +737,9 @@ impl<'s> Interp<'s> {
             frame.env.insert(name, v);
         }
         for (name, v) in captured.into_iter().flatten() {
-            frame.env.entry(name).or_insert(v);
+            if !name.starts_with(DEFAULT_KEY) {
+                frame.env.entry(name).or_insert(v);
+            }
         }
         let outer_depth = std::mem::replace(&mut self.depth_now, depth);
         let ctl = self.block(&mut frame, &def.body, depth);
@@ -711,6 +753,7 @@ impl<'s> Interp<'s> {
                 Ok(self.unknown(reason))
             }
         };
+        self.frame_blocked = frame.blocked.is_some();
         if frame.blocked.is_some() {
             self.entered.insert(symbol.to_owned(), true);
         }
@@ -727,8 +770,25 @@ impl<'s> Interp<'s> {
                 Stmt::Pass(_) => {}
                 Stmt::FunctionDef(d) => {
                     let name = d.name.id.to_string();
-                    let captured: Vec<(String, Val)> =
+                    let mut captured: Vec<(String, Val)> =
                         f.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    // Defaults are evaluated when the `def` runs
+                    // (`def getter(val, x=x)` binds the loop's current x).
+                    let p = &d.parameters;
+                    for pd in p
+                        .posonlyargs
+                        .iter()
+                        .chain(p.args.iter())
+                        .chain(p.kwonlyargs.iter())
+                    {
+                        if let Some(expr) = pd.default.as_deref()
+                            && literal(expr).is_none()
+                            && let Some(v) = self.eval(f, expr, depth)?
+                        {
+                            captured
+                                .push((format!("{DEFAULT_KEY}{}", pd.parameter.name.id), Some(v)));
+                        }
+                    }
                     let mut value = Some(Value::Func(std::rc::Rc::new(value::FuncVal {
                         symbol: format!("{}.{name}", f.symbol),
                         captured,
@@ -745,7 +805,16 @@ impl<'s> Interp<'s> {
                     f.env.insert(name, value);
                 }
                 Stmt::Expr(s) => {
-                    self.eval(f, &s.value, depth)?;
+                    // A call whose result is unknown may not have finished
+                    // its side effects: stop rather than continue with state
+                    // that may be stale.
+                    if self.eval(f, &s.value, depth)?.is_none() && has_call(&s.value) {
+                        let why = self
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "a call has an unknown result".into());
+                        return Ok(Ctl::Blocked(why));
+                    }
                 }
                 Stmt::Assign(s) => {
                     let id = self.id(f, "expr", s.value.range(), b'e');
@@ -3250,6 +3319,19 @@ impl<'s> Interp<'s> {
         let id = self.id(f, "call", expr.range(), b'c');
         let label = f.module.text[call.func.range()].to_owned();
         let v = self.call_inner(f, &id, call, depth);
+        // `out.append(x)` with an unknown `x` (or an unmodeled mutation):
+        // the receiver's contents are no longer known, so the function stops
+        // at the next statement instead of reading stale contents.
+        if matches!(v, Ok(None))
+            && let Expr::Attribute(a) = call.func.as_ref()
+            && MUTATING_METHODS.contains(&a.attr.id.as_str())
+            && f.blocked.is_none()
+        {
+            f.blocked = Some(format!(
+                "{} changed a container with an unknown value; its contents are unknown",
+                f.module.text[call.func.range()].to_owned()
+            ));
+        }
         let prov = if self.stub_calls.last().is_some_and(|s| s.callsite == id)
             && v.as_ref().is_ok_and(|x| x.is_some())
         {
@@ -4534,6 +4616,11 @@ fn is_known_exception(name: &str) -> bool {
 /// Whether an exception named `raised` is caught by `except handler`;
 /// `None` when the hierarchy of a user-defined exception decides it.
 fn exception_matches(raised: &str, handler: &str) -> Option<bool> {
+    // Old names of OSError.
+    let handler = match handler {
+        "IOError" | "EnvironmentError" | "socket.error" | "select.error" | "os.error" => "OSError",
+        h => h,
+    };
     let raised = raised.rsplit('.').next().unwrap_or(raised);
     let handler = handler.rsplit('.').next().unwrap_or(handler);
     if raised == handler || handler == "BaseException" {
@@ -4556,11 +4643,9 @@ fn exception_matches(raised: &str, handler: &str) -> Option<bool> {
             todo.push(p);
         }
     }
-    if is_known_exception(handler) {
-        Some(false)
-    } else {
-        None
-    }
+    // A builtin exception is caught only by builtin ancestors: a class of
+    // the analyzed code (even `class MyError(ValueError)`) never catches it.
+    Some(false)
 }
 
 /// gettext calls modeled without a locale (for the report's stub list).
@@ -4650,6 +4735,63 @@ fn is_method_kind_decorator(expr: &Expr) -> bool {
 }
 
 /// Decorators that return the function unchanged for the evaluator.
+/// Captured-variable key prefix for defaults evaluated when a nested `def` ran.
+const DEFAULT_KEY: &str = "\u{0}default:";
+
+/// Methods that change their receiver.
+const MUTATING_METHODS: &[&str] = &[
+    "append",
+    "extend",
+    "insert",
+    "remove",
+    "pop",
+    "popitem",
+    "clear",
+    "update",
+    "setdefault",
+    "add",
+    "discard",
+    "sort",
+    "reverse",
+    "appendleft",
+    "extendleft",
+    "popleft",
+    "__setitem__",
+    "__delitem__",
+    "difference_update",
+    "intersection_update",
+    "symmetric_difference_update",
+];
+
+/// A value whose contents a callee can change.
+fn is_mutable(v: &Value) -> bool {
+    match v {
+        Value::List(_) | Value::Dict(_) => true,
+        Value::Object(o) => !o.frozen,
+        _ => false,
+    }
+}
+
+/// The expression contains a call (or a `yield`/`await`).
+fn has_call(e: &Expr) -> bool {
+    use ruff_python_ast::visitor::{Visitor, walk_expr};
+    struct Calls(bool);
+    impl Visitor<'_> for Calls {
+        fn visit_expr(&mut self, e: &Expr) {
+            match e {
+                Expr::Call(_) | Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Await(_) => {
+                    self.0 = true
+                }
+                Expr::Lambda(_) => {}
+                _ => walk_expr(self, e),
+            }
+        }
+    }
+    let mut c = Calls(false);
+    c.visit_expr(e);
+    c.0
+}
+
 fn is_identity_decorator(full: &str) -> bool {
     matches!(
         full,

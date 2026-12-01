@@ -469,6 +469,9 @@ pub struct SideRun {
     /// Functions whose call produced an unknown result (for exploration).
     #[serde(skip)]
     pub unknown_calls: Vec<String>,
+    /// Evaluation steps (for exploration budgets).
+    #[serde(skip)]
+    pub steps: u64,
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]

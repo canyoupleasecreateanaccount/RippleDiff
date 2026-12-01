@@ -526,6 +526,7 @@ fn run_side(
                 stub_calls: Vec::new(),
                 diagnostics,
                 unknown_calls: Vec::new(),
+                steps: 0,
             },
             raw: Vec::new(),
             entered: BTreeMap::new(),
@@ -708,6 +709,7 @@ fn run_side(
             stub_calls,
             diagnostics,
             unknown_calls: out.unknown_calls.clone(),
+            steps: out.steps,
         },
         raw: out.cells,
         entered: out.entered,
@@ -741,6 +743,13 @@ fn state_of(
 
 fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Comparison3, bool) {
     match (b, a) {
+        // Function objects compare by identity in Python: two versions'
+        // functions are never "equal", and a rename is not a behavior change.
+        (Some((CellStatus::Value, Some(x))), Some((CellStatus::Value, Some(y))))
+            if matches!(x, Value::Func(_)) && matches!(y, Value::Func(_)) =>
+        {
+            (Comparison3::NotComparable, false)
+        }
         (Some((CellStatus::Value, Some(x))), Some((CellStatus::Value, Some(y)))) => (
             if x.same(&y) {
                 Comparison3::Same

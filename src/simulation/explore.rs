@@ -1760,6 +1760,56 @@ mod tests {
     }
 
     #[test]
+    fn every_type_tag_gets_candidates_of_that_type() {
+        let lits = Literals {
+            ints: BTreeSet::from([3]),
+            floats: vec![2.5],
+            strs: vec!["on".into(), "off".into()],
+            compared: 2,
+            special: Vec::new(),
+        };
+        let check = |tag: &str, ty: &str| {
+            let values = candidates(Some(tag), &lits, 6, &[]).unwrap_or_else(|| panic!("{tag}"));
+            assert!(!values.is_empty(), "{tag}");
+            assert!(
+                values.iter().any(|v| v.type_name() == ty),
+                "{tag}: {values:?} has no {ty}"
+            );
+        };
+        check("int", "int");
+        check("float", "float");
+        check("bool", "bool");
+        check("str", "str");
+        check("Decimal", "Decimal");
+        check("date", "date");
+        check("datetime", "datetime");
+        check("timedelta", "timedelta");
+        check("list:int", "list");
+        check("tuples:str", "tuple");
+        check(r#"tuple:["int","str"]"#, "tuple");
+        check(r#"dict:["str","int"]"#, "dict");
+        check(r#"union:["int","str"]"#, "str");
+        check(r#"union:["int","str"]"#, "int");
+        check(r#"literal:["a","b"]"#, "str");
+        check("optional:int", "NoneType");
+        check("Any", "int");
+        // Unannotated: numbers and only the strings the code compares against.
+        let untyped = candidates(None, &lits, 10, &[]).unwrap();
+        assert!(untyped.iter().any(|v| v.same(&Value::str("on"))));
+        assert!(candidates(Some("SomeClass"), &lits, 4, &[]).is_none());
+    }
+
+    #[test]
+    fn test_and_example_functions_are_recognized() {
+        assert!(is_test_or_example("tests.test_api.test_get"));
+        assert!(is_test_or_example("pkg.conftest.fixture"));
+        assert!(is_test_or_example("examples.demo.main"));
+        assert!(is_test_or_example("pkg.module_test.helper"));
+        assert!(!is_test_or_example("pkg.testimony.parse"));
+        assert!(!is_test_or_example("requests.api.get"));
+    }
+
+    #[test]
     fn boundary_literals_produce_neighbors() {
         let lits = Literals {
             ints: BTreeSet::from([10]),

@@ -216,6 +216,7 @@ pub enum ViewKind {
     Zip,
     Map,
     Filter,
+    Reversed,
 }
 
 impl ViewKind {
@@ -228,6 +229,7 @@ impl ViewKind {
             ViewKind::Zip => "zip",
             ViewKind::Map => "map",
             ViewKind::Filter => "filter",
+            ViewKind::Reversed => "reversed",
         }
     }
 }
@@ -566,6 +568,14 @@ fn repr_at(v: &Value, depth: usize) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Value::Object(o) if o.class.starts_with(EXCEPTION_PREFIX) => match o.get("args") {
+            Some(Value::Tuple(args)) if args.len() == 1 => {
+                format!("{}({})", o.class_name(), repr_at(&args[0], depth + 1))
+            }
+            Some(args @ Value::Tuple(_)) if !args.truthy() => format!("{}()", o.class_name()),
+            Some(args) => format!("{}{}", o.class_name(), repr_at(&args, depth + 1)),
+            None => format!("{}()", o.class_name()),
+        },
         Value::Object(o) => format!("<{} object>", o.class),
         Value::Decimal(d) => format!("Decimal('{}')", d.to_sci_string()),
         Value::Date(d) => dates::date_repr(*d),
@@ -632,6 +642,13 @@ pub fn to_str(v: &Value) -> Option<String> {
         Value::View(ViewKind::Enumerate | ViewKind::Zip, _) => None,
         // str() of a dataclass/NamedTuple is its repr; a plain object's
         // repr has an address, which is not reproducible.
+        // str() of a builtin exception: its message.
+        Value::Object(o) if o.class.starts_with(EXCEPTION_PREFIX) => match o.get("args") {
+            Some(Value::Tuple(args)) if args.is_empty() => Some(String::new()),
+            Some(Value::Tuple(args)) if args.len() == 1 => to_str(&args[0]),
+            Some(args) => Some(args.to_string()),
+            None => Some(String::new()),
+        },
         Value::Object(o) if o.kind == ObjectKind::Plain => None,
         Value::Decimal(d) => Some(d.to_sci_string()),
         Value::Date(d) => Some(d.to_string()),
@@ -639,6 +656,92 @@ pub fn to_str(v: &Value) -> Option<String> {
         Value::TimeDelta(d) => Some(d.to_string()),
         other => Some(other.to_string()),
     }
+}
+
+/// `&`, `|`, `^`, `<<`, `>>` on ints and bools.
+pub fn bitop(op: &str, a: &Value, b: &Value) -> Flow {
+    let int = |v: &Value| -> Option<BigInt> {
+        match v {
+            Value::Int(i) => Some(BigInt::from(*i)),
+            Value::Bool(b) => Some(BigInt::from(*b as i64)),
+            Value::BigInt(b) => Some((**b).clone()),
+            _ => None,
+        }
+    };
+    let (Some(x), Some(y)) = (int(a), int(b)) else {
+        return raise(
+            "TypeError",
+            &format!(
+                "unsupported operand type(s) for {op}: '{}' and '{}'",
+                a.type_name(),
+                b.type_name()
+            ),
+        );
+    };
+    // bool & bool stays a bool.
+    if let (Value::Bool(p), Value::Bool(q)) = (a, b) {
+        match op {
+            "&" => return Flow::Value(Value::Bool(*p & *q)),
+            "|" => return Flow::Value(Value::Bool(*p | *q)),
+            "^" => return Flow::Value(Value::Bool(*p ^ *q)),
+            _ => {}
+        }
+    }
+    let r = match op {
+        "&" => x & y,
+        "|" => x | y,
+        "^" => x ^ y,
+        "<<" | ">>" => {
+            if y.is_negative() {
+                return raise("ValueError", "negative shift count");
+            }
+            let Some(n) = y.to_usize() else {
+                return unknown("shift count too large for the simulation");
+            };
+            if op == "<<" {
+                if n > 4096 {
+                    return unknown("shift count too large for the simulation");
+                }
+                x << n
+            } else {
+                // Python's >> floors (arithmetic shift).
+                if n > 100_000 {
+                    if x.is_negative() {
+                        BigInt::from(-1)
+                    } else {
+                        BigInt::from(0)
+                    }
+                } else {
+                    x >> n
+                }
+            }
+        }
+        _ => return unknown(format!("operator {op} is outside the simulation subset")),
+    };
+    Flow::Value(int_value(r))
+}
+
+/// Class prefix of builtin exception instances (`except ValueError as e`).
+pub const EXCEPTION_PREFIX: &str = "<exception>.";
+
+/// A builtin exception instance with one message argument (none if empty).
+pub fn exception_object(name: &str, msg: &str) -> Value {
+    let args = if msg.is_empty() {
+        Value::tuple(Vec::new())
+    } else {
+        Value::tuple(vec![Value::str(msg)])
+    };
+    Value::Object(Rc::new(Object {
+        class: format!("{EXCEPTION_PREFIX}{name}"),
+        kind: ObjectKind::Plain,
+        frozen: false,
+        eq: false,
+        order: false,
+        fields: Vec::new(),
+        attrs: RefCell::new(vec![("args".into(), args)]),
+        unresolved: false,
+        custom: false,
+    }))
 }
 
 /// Integer view of int and bool (bool is a subclass of int in Python).
@@ -1089,7 +1192,7 @@ pub fn min_max(is_min: bool, items: &[Value]) -> Flow {
 pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
     let ascii = s.is_ascii();
     match (method, args) {
-        ("lower", []) if ascii => Flow::Value(Value::str(&s.to_ascii_lowercase())),
+        ("lower" | "casefold", []) if ascii => Flow::Value(Value::str(&s.to_ascii_lowercase())),
         ("upper", []) if ascii => Flow::Value(Value::str(&s.to_ascii_uppercase())),
         ("strip", []) if ascii => Flow::Value(Value::str(s.trim_matches(is_py_ascii_space))),
         ("lstrip", []) if ascii => Flow::Value(Value::str(s.trim_start_matches(is_py_ascii_space))),
@@ -1109,6 +1212,23 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
         ("replace", [a, b]) => match (as_str(a), as_str(b)) {
             (Some(a), Some(b)) if !a.is_empty() => {
                 let out = s.replace(a, b);
+                if out.len() > MAX_STR_LEN {
+                    unknown(format!(
+                        "strings longer than {MAX_STR_LEN} bytes are outside the subset"
+                    ))
+                } else {
+                    Flow::Value(Value::str(&out))
+                }
+            }
+            _ => unknown("replace with these arguments is outside the subset"),
+        },
+        ("replace", [a, b, Value::Int(n)]) => match (as_str(a), as_str(b)) {
+            (Some(a), Some(b)) if !a.is_empty() => {
+                let out = if *n < 0 {
+                    s.replace(a, b)
+                } else {
+                    s.replacen(a, b, *n as usize)
+                };
                 if out.len() > MAX_STR_LEN {
                     unknown(format!(
                         "strings longer than {MAX_STR_LEN} bytes are outside the subset"
@@ -1338,14 +1458,39 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
             }
             Flow::Value(Value::list(out))
         }
-        ("startswith", [p]) => match as_str(p) {
-            Some(p) => Flow::Value(Value::Bool(s.starts_with(p))),
-            None => unknown("startswith with a non-str argument is outside the subset"),
-        },
-        ("endswith", [p]) => match as_str(p) {
-            Some(p) => Flow::Value(Value::Bool(s.ends_with(p))),
-            None => unknown("endswith with a non-str argument is outside the subset"),
-        },
+        ("startswith" | "endswith", [p]) => {
+            let prefixes: Vec<&str> = match p {
+                Value::Tuple(items) => match items.iter().map(as_str).collect::<Option<Vec<_>>>() {
+                    Some(v) => v,
+                    None => {
+                        return raise(
+                            "TypeError",
+                            &format!("tuple for {method} must only contain str"),
+                        );
+                    }
+                },
+                other => match as_str(other) {
+                    Some(x) => vec![x],
+                    None => {
+                        return raise(
+                            "TypeError",
+                            &format!(
+                                "{method} first arg must be str or a tuple of str, not {}",
+                                other.type_name()
+                            ),
+                        );
+                    }
+                },
+            };
+            let hit = prefixes.iter().any(|x| {
+                if method == "startswith" {
+                    s.starts_with(x)
+                } else {
+                    s.ends_with(x)
+                }
+            });
+            Flow::Value(Value::Bool(hit))
+        }
         _ => unknown(format!(
             "str.{method}() with these arguments is outside the simulation subset"
         )),
@@ -1452,9 +1597,269 @@ pub fn format_value(v: &Value, spec: &str) -> Flow {
         };
         return Flow::Value(Value::str(&s));
     }
-    unknown(format!(
-        "format spec {spec:?} is outside the simulation subset"
-    ))
+    match format_general(v, spec) {
+        Some(flow) => flow,
+        None => unknown(format!(
+            "format spec {spec:?} is outside the simulation subset"
+        )),
+    }
+}
+
+/// A parsed format spec: `[[fill]align][sign][#][0][width][,|_][.precision][type]`.
+struct Spec {
+    fill: char,
+    align: Option<char>,
+    sign: char,
+    alt: bool,
+    width: usize,
+    grouping: Option<char>,
+    precision: Option<usize>,
+    ty: Option<char>,
+}
+
+fn parse_spec(spec: &str) -> Option<Spec> {
+    let chars: Vec<char> = spec.chars().collect();
+    let mut i = 0;
+    let (mut fill, mut align) = (' ', None);
+    if chars.len() >= 2 && matches!(chars[1], '<' | '>' | '^' | '=') {
+        fill = chars[0];
+        align = Some(chars[1]);
+        i = 2;
+    } else if !chars.is_empty() && matches!(chars[0], '<' | '>' | '^' | '=') {
+        align = Some(chars[0]);
+        i = 1;
+    }
+    let mut sign = '-';
+    if i < chars.len() && matches!(chars[i], '+' | '-' | ' ') {
+        sign = chars[i];
+        i += 1;
+    }
+    let mut alt = false;
+    if i < chars.len() && chars[i] == '#' {
+        alt = true;
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '0' {
+        if align.is_none() {
+            fill = '0';
+            align = Some('=');
+        }
+        i += 1;
+    }
+    let start = i;
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        i += 1;
+    }
+    let width: usize = if i > start {
+        chars[start..i].iter().collect::<String>().parse().ok()?
+    } else {
+        0
+    };
+    let mut grouping = None;
+    if i < chars.len() && matches!(chars[i], ',' | '_') {
+        grouping = Some(chars[i]);
+        i += 1;
+    }
+    let mut precision = None;
+    if i < chars.len() && chars[i] == '.' {
+        i += 1;
+        let s = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == s {
+            return None;
+        }
+        precision = Some(chars[s..i].iter().collect::<String>().parse().ok()?);
+    }
+    let mut ty = None;
+    if i < chars.len() {
+        ty = Some(chars[i]);
+        i += 1;
+    }
+    if i != chars.len() || width > 1000 || precision.is_some_and(|p| p > 100) {
+        return None;
+    }
+    Some(Spec {
+        fill,
+        align,
+        sign,
+        alt,
+        width,
+        grouping,
+        precision,
+        ty,
+    })
+}
+
+/// Insert a separator every `every` digits from the right of `digits`.
+fn group_digits(digits: &str, sep: char, every: usize) -> String {
+    let mut out = String::new();
+    let n = digits.len();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (n - i).is_multiple_of(every) {
+            out.push(sep);
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Pad `body` (after `sign`/`prefix`) to the spec's width.
+fn pad(spec: &Spec, sign: &str, body: &str, numeric: bool) -> String {
+    let len = sign.chars().count() + body.chars().count();
+    if len >= spec.width {
+        return format!("{sign}{body}");
+    }
+    let n = spec.width - len;
+    let fill = |k: usize| spec.fill.to_string().repeat(k);
+    match spec.align.unwrap_or(if numeric { '>' } else { '<' }) {
+        '<' => format!("{sign}{body}{}", fill(n)),
+        '^' => format!("{}{sign}{body}{}", fill(n / 2), fill(n - n / 2)),
+        '=' => format!("{sign}{}{body}", fill(n)),
+        _ => format!("{}{sign}{body}", fill(n)),
+    }
+}
+
+/// Python's `e` format: mantissa with `p` digits, exponent with a sign and
+/// at least two digits.
+fn sci(x: f64, p: usize, upper: bool) -> String {
+    let s = format!("{x:.p$e}");
+    let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
+    let e: i32 = e.parse().unwrap_or(0);
+    let out = format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs());
+    if upper { out.to_uppercase() } else { out }
+}
+
+/// Python's `g` format.
+fn general(x: f64, p: usize, alt: bool, upper: bool) -> String {
+    let p = p.max(1);
+    let s = format!("{:.*e}", p - 1, x);
+    let exp: i32 = s
+        .split_once('e')
+        .and_then(|(_, e)| e.parse().ok())
+        .unwrap_or(0);
+    let strip = |s: String| -> String {
+        if alt || !s.contains('.') {
+            return s;
+        }
+        let (m, rest) = match s.find(['e', 'E']) {
+            Some(k) => (s[..k].to_owned(), s[k..].to_owned()),
+            None => (s.clone(), String::new()),
+        };
+        let m = m.trim_end_matches('0').trim_end_matches('.').to_owned();
+        m + &rest
+    };
+    if -4 <= exp && exp < p as i32 {
+        let decimals = (p as i32 - 1 - exp).max(0) as usize;
+        strip(format!("{x:.decimals$}"))
+    } else {
+        strip(sci(x, p - 1, upper))
+    }
+}
+
+/// Format specs for int, bool, float and str values (CPython's
+/// `__format__`); `None` for combinations outside the subset.
+fn format_general(v: &Value, spec: &str) -> Option<Flow> {
+    let s = parse_spec(spec)?;
+    let numeric_only = s.sign != '-' || s.alt || s.grouping.is_some() || s.align == Some('=');
+    match v {
+        Value::Str(text) => {
+            if numeric_only || !matches!(s.ty, None | Some('s')) {
+                return None;
+            }
+            let body: String = match s.precision {
+                Some(p) => text.chars().take(p).collect(),
+                None => text.to_string(),
+            };
+            Some(Flow::Value(Value::str(&pad(&s, "", &body, false))))
+        }
+        Value::Int(_) | Value::Bool(_) | Value::BigInt(_) => {
+            let n: BigInt = match v {
+                Value::Int(i) => BigInt::from(*i),
+                Value::Bool(b) => BigInt::from(*b as i64),
+                Value::BigInt(b) => (**b).clone(),
+                _ => unreachable!(),
+            };
+            let (radix, prefix, upper) = match s.ty {
+                None | Some('d') => (10, "", false),
+                Some('b') => (2, "0b", false),
+                Some('o') => (8, "0o", false),
+                Some('x') => (16, "0x", false),
+                Some('X') => (16, "0X", true),
+                Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') => {
+                    let f = n.to_f64()?;
+                    return format_general(&Value::Float(f), spec);
+                }
+                _ => return None,
+            };
+            if s.precision.is_some() || (s.grouping == Some(',') && radix != 10) {
+                return None;
+            }
+            let mut digits = n.abs().to_str_radix(radix);
+            if upper {
+                digits = digits.to_uppercase();
+            }
+            if let Some(sep) = s.grouping {
+                digits = group_digits(&digits, sep, if radix == 10 { 3 } else { 4 });
+            }
+            let sign = match (n.is_negative(), s.sign) {
+                (true, _) => "-",
+                (false, '+') => "+",
+                (false, ' ') => " ",
+                _ => "",
+            };
+            let lead = format!("{sign}{}", if s.alt { prefix } else { "" });
+            Some(Flow::Value(Value::str(&pad(&s, &lead, &digits, true))))
+        }
+        Value::Float(x) => {
+            let x = *x;
+            let upper = matches!(s.ty, Some('F' | 'E' | 'G'));
+            let neg = x.is_sign_negative() && !x.is_nan();
+            let a = x.abs();
+            let mut body = if !a.is_finite() {
+                let t = if a.is_nan() { "nan" } else { "inf" };
+                let t = if upper {
+                    t.to_uppercase()
+                } else {
+                    t.to_owned()
+                };
+                if s.ty == Some('%') {
+                    format!("{t}%")
+                } else {
+                    t
+                }
+            } else {
+                match s.ty {
+                    None if s.precision.is_none() => to_str(&Value::Float(a)).unwrap_or_default(),
+                    Some('f' | 'F') => format!("{a:.*}", s.precision.unwrap_or(6)),
+                    Some('e' | 'E') => sci(a, s.precision.unwrap_or(6), upper),
+                    Some('g' | 'G') => general(a, s.precision.unwrap_or(6), s.alt, upper),
+                    Some('%') => format!("{:.*}%", s.precision.unwrap_or(6), a * 100.0),
+                    _ => return None,
+                }
+            };
+            if let Some(sep) = s.grouping {
+                if body.contains(['e', 'E'])
+                    || !body.chars().next().is_some_and(|c| c.is_ascii_digit())
+                {
+                    return None;
+                }
+                let end = body
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(body.len());
+                body = format!("{}{}", group_digits(&body[..end], sep, 3), &body[end..]);
+            }
+            let sign = match (neg, s.sign) {
+                (true, _) => "-",
+                (false, '+') => "+",
+                (false, ' ') => " ",
+                _ => "",
+            };
+            Some(Flow::Value(Value::str(&pad(&s, sign, &body, true))))
+        }
+        _ => None,
+    }
 }
 
 /// Python `int(v)` for numbers and decimal strings.
@@ -1633,6 +2038,22 @@ pub fn round_value(v: &Value, ndigits: Option<&Value>) -> Flow {
         (Value::Int(_) | Value::Bool(_), None) => Flow::Value(Value::Int(as_int(v).unwrap_or(0))),
         (Value::Int(_) | Value::Bool(_), Some(n)) if n >= 0 => {
             Flow::Value(Value::Int(as_int(v).unwrap_or(0)))
+        }
+        // round(1234, -2) == 1200: half to even on multiples of 10**-n.
+        (Value::Int(_) | Value::Bool(_) | Value::BigInt(_), Some(n)) if n >= -400 => {
+            let x: BigInt = match v {
+                Value::BigInt(b) => (**b).clone(),
+                other => BigInt::from(as_int(other).unwrap_or(0)),
+            };
+            let m = num_traits::pow(BigInt::from(10), (-n) as usize);
+            let (q, r) = x.div_mod_floor(&m);
+            let twice = &r * 2;
+            let q = if twice > m || (twice == m && q.is_odd()) {
+                q + 1
+            } else {
+                q
+            };
+            Flow::Value(int_value(q * m))
         }
         (Value::Float(f), None) => {
             if f.is_nan() {
@@ -2269,6 +2690,66 @@ pub fn sum(items: &[Value], start: &Value) -> Flow {
         };
     }
     Flow::Value(result)
+}
+
+/// `int(s, base)`: Python's rules for strings (sign, whitespace, `_`
+/// between digits, `0x`/`0o`/`0b` prefixes matching the base, base 0).
+pub fn int_with_base(s: &str, base: i64) -> Flow {
+    let bad = || {
+        raise(
+            "ValueError",
+            &format!(
+                "invalid literal for int() with base {base}: {}",
+                str_repr(s)
+            ),
+        )
+    };
+    if base != 0 && !(2..=36).contains(&base) {
+        return raise("ValueError", "int() base must be >= 2 and <= 36, or 0");
+    }
+    let t = s.trim_matches(|c: char| c.is_ascii_whitespace());
+    let (neg, t) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let lower = t.to_ascii_lowercase();
+    let prefixed = |p: &str| lower.starts_with(p);
+    let (base, digits) = match base {
+        0 if prefixed("0x") => (16, &t[2..]),
+        0 if prefixed("0o") => (8, &t[2..]),
+        0 if prefixed("0b") => (2, &t[2..]),
+        0 => {
+            // Base 0: a decimal literal may not have leading zeros.
+            if t.len() > 1 && t.starts_with('0') && !t.trim_start_matches(['0', '_']).is_empty() {
+                return bad();
+            }
+            (10, t)
+        }
+        16 if prefixed("0x") => (16, &t[2..]),
+        8 if prefixed("0o") => (8, &t[2..]),
+        2 if prefixed("0b") => (2, &t[2..]),
+        b => (b, t),
+    };
+    let digits = digits
+        .strip_prefix('_')
+        .filter(|_| t.len() != digits.len())
+        .unwrap_or(digits);
+    if digits.is_empty()
+        || digits.starts_with('_')
+        || digits.ends_with('_')
+        || digits.contains("__")
+    {
+        return bad();
+    }
+    let clean: String = digits.chars().filter(|c| *c != '_').collect();
+    if !clean.chars().all(|c| c.is_digit(base as u32)) {
+        return bad();
+    }
+    match BigInt::parse_bytes(clean.as_bytes(), base as u32) {
+        Some(n) => Flow::Value(int_value(if neg { -n } else { n })),
+        None => bad(),
+    }
 }
 
 /// `sorted(items)` (stable, Python `<`).

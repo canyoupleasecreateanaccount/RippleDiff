@@ -3622,3 +3622,190 @@ fn stale_containers_make_the_result_unknown() {
     assert_eq!(status(1), "UNKNOWN", "{}", r["scenario_runs"][1]["after"]);
     assert_eq!(status(2), "VALUE");
 }
+
+/// A broad battery of builtins, str/list/dict methods, number formatting,
+/// big ints, floats, iteration helpers, loops, unpacking and exceptions.
+#[test]
+fn builtin_battery_matches_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"def s_methods(x):
+    return [x.upper(), x.lower(), x.title(), x.capitalize(), x.swapcase(), x.strip(), x.lstrip(), x.rstrip(" a"),
+            x.split(), x.split(",", 1), x.rsplit(",", 1), x.partition(","), x.rpartition(","), x.replace("a", "b", 1),
+            x.find("a"), x.rfind("a"), x.count("a"), x.startswith(("a", "b")), x.endswith("c"), x.zfill(8),
+            x.center(9, "*"), x.ljust(7, "."), x.rjust(7), x.isdigit(), x.isalpha(), x.isspace(), x.isalnum(),
+            x.islower(), x.isupper(), "-".join(x.split(",")), x.splitlines(), x.casefold(), x.removeprefix("a"),
+            x.removesuffix("c")]
+
+
+def s_index(x):
+    return [x[0], x[-1], x[1:3], x[::-1], x[::2], x[-3:], x[:100], len(x), x * 2, "a" in x, x + "!", x < "b", x == "abc"]
+
+
+def s_errors(x):
+    return x.index("zz")
+
+
+def l_ops(x):
+    y = list(x)
+    y.append(9)
+    y.insert(0, -1)
+    y.extend([7, 7])
+    y.remove(7)
+    p = y.pop()
+    q = y.pop(0)
+    y.sort()
+    z = sorted(y, reverse=True)
+    y.reverse()
+    return [y, z, p, q, y.index(9), y.count(9), y[1:4], y[::-2], len(y), min(y), max(y), sum(y), y + [1], y * 2, 9 in y, y.copy()]
+
+
+def l_errors(x):
+    return [][x]
+
+
+def d_ops(x):
+    d = dict(x)
+    d["z"] = 26
+    a = d.get("a", 0)
+    b = d.pop("b", None)
+    c = d.setdefault("c", 3)
+    items = sorted(d.items())
+    keys = list(d.keys())
+    vals = list(d.values())
+    d2 = d.copy()
+    d2.update({"q": 1}, r=2)
+    k = d2.popitem()
+    return [a, b, c, items, keys, vals, sorted(d2), k, len(d), "z" in d, {k: v for k, v in d.items() if v}]
+
+
+def d_errors(x):
+    return {"a": 1}[x]
+
+
+def num_ops(x):
+    return [x + 1, x - 2.5, x * 3, x / 4, x // 3, x % 3, -x, abs(x), x ** 2, divmod(x, 3), round(x / 7, 2), int(x / 3),
+            float(x), x > 2, x == 2.0, max(x, 3), min(x, 3, 1), bool(x), str(x), repr(x / 3), x & 6 if isinstance(x, int) else 0,
+            x | 1 if isinstance(x, int) else 0, x ^ 3 if isinstance(x, int) else 0, x << 2 if isinstance(x, int) else 0,
+            x >> 1 if isinstance(x, int) else 0, ~x if isinstance(x, int) else 0, round(2.5), round(3.5), round(-0.5), round(x, -1)]
+
+
+def num_errors(x):
+    return 10 // x
+
+
+def conv(x):
+    return [int(x), float(x), int(float(x)), str(int(x)) + "0", int(x, 16) if x.isdigit() else 0, bool(x), list(x), tuple(x)]
+
+
+def conv_error(x):
+    return int(x)
+
+
+def fmt(x):
+    return [f"{x:5d}", f"{x:<6}|", f"{x:^7}|", f"{x:08.3f}", f"{x:,}", f"{x:x}", f"{x:o}", f"{x:b}", f"{x:+d}", f"{x!r}",
+            "%d items" % x, "%5.1f%%" % (x / 3), "%s-%s" % (x, x), "%x" % x, "%-4d|" % x, "{} and {}".format(x, x + 1),
+            "{0:>4}".format(x), "{a}".format(a=x), format(x, "03d"), str(x).zfill(4)]
+
+
+def big(x):
+    y = 10 ** 30 + x
+    return [y, y * y, y // 7, y % 97, -y, y > 10 ** 29, str(y)[:5], y - 10 ** 30, 2 ** 100 // 2 ** 99, abs(-y)]
+
+
+def floats(x):
+    return [x / 3, 0.1 + 0.2, 1e300 * 1e10, -1e300 * 1e10, float("inf") > x, round(x / 3, 3), x == x, 1 / 3 == 0.3333333333333333,
+            float("nan") == float("nan"), int(2.9), int(-2.9), 7.0 // 2, -7.0 // 2, 7.5 % 2, -7.5 % 2, max(0.1, 0.2)]
+
+
+def iters(x):
+    return [list(enumerate(x)), list(zip(x, x[1:])), list(reversed(x)), any(v > 2 for v in x), all(v > 0 for v in x),
+            [v * 2 for v in x if v % 2], sorted(v % 3 for v in x), sum(v for v in x), list(range(1, 10, 3)), list(range(5, 0, -2)),
+            sorted(x, key=lambda v: -v), list(map(str, x)), list(filter(None, [0, 1, 2])), max(x, key=lambda v: v % 3), len(range(0, 100, 7))]
+
+
+def flow(x):
+    out = []
+    i = 0
+    while True:
+        i += 1
+        if i > x:
+            break
+        if i % 2 == 0:
+            continue
+        out.append(i)
+    else:
+        out.append(-1)
+    for j in range(3):
+        if j == x:
+            break
+    else:
+        out.append("no-break")
+    return out, i
+
+
+def tuples(x):
+    a, b, *rest = x
+    (c, d), e = (1, 2), 3
+    return [a, b, rest, c + d + e, x.count(1), x.index(2), x[1:], x + (9,), (1, 2) < (1, 3), len(x)]
+
+
+def exc(x):
+    try:
+        if x == 0:
+            raise ValueError("zero")
+        r = 10 / x
+    except ValueError as e:
+        r = str(e)
+    except ZeroDivisionError:
+        r = "div"
+    else:
+        r = r * 2
+    finally:
+        x = -1
+    return r, x
+
+
+def nested_exc(x):
+    try:
+        try:
+            if x > 1:
+                raise IndexError("too far")
+            return [1, 2][x]
+        except KeyError:
+            return "key"
+    except IndexError as e:
+        return type(e).__name__
+"#;
+    let cases: Vec<(&str, Value)> = vec![
+        ("s_methods", serde_json::json!(["a,bc, a "])),
+        ("s_methods", serde_json::json!(["Hello World"])),
+        ("s_index", serde_json::json!(["abcdef"])),
+        ("s_errors", serde_json::json!(["abc"])),
+        ("l_ops", serde_json::json!([[3, 1, 2]])),
+        ("l_errors", serde_json::json!([0])),
+        ("d_ops", serde_json::json!([{"a": 1, "b": 2}])),
+        ("d_errors", serde_json::json!(["x"])),
+        ("num_ops", serde_json::json!([7])),
+        ("num_ops", serde_json::json!([-3])),
+        ("num_errors", serde_json::json!([0])),
+        ("conv", serde_json::json!(["42"])),
+        ("conv_error", serde_json::json!(["4x"])),
+        ("fmt", serde_json::json!([42])),
+        ("fmt", serde_json::json!([-7])),
+        ("big", serde_json::json!([5])),
+        ("floats", serde_json::json!([2.0])),
+        ("iters", serde_json::json!([[1, 2, 3, 4]])),
+        ("flow", serde_json::json!([5])),
+        ("flow", serde_json::json!([0])),
+        ("tuples", serde_json::json!([{"tuple": [1, 2, 3, 4]}])),
+        ("exc", serde_json::json!([0])),
+        ("exc", serde_json::json!([2])),
+        ("exc", serde_json::json!([{"int": "0"}])),
+        ("nested_exc", serde_json::json!([5])),
+        ("nested_exc", serde_json::json!([1])),
+    ];
+    differential(module, &cases, &|_| vec!["x"]);
+}

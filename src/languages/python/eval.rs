@@ -69,6 +69,9 @@ pub const SIMULATED_CALLS: &[&str] = &[
     "<builtin>.slice",
     "<builtin>.filter",
     "<builtin>.map",
+    "<builtin>.reversed",
+    "<builtin>.format",
+    "<builtin>.divmod",
     "<builtin>.sum",
     "<builtin>.any",
     "<builtin>.all",
@@ -262,6 +265,8 @@ pub struct Interp<'s> {
     unknown_calls: Vec<String>,
     /// The function that just returned stopped at an unknown construct.
     frame_blocked: bool,
+    /// The exception the analyzed code raised last (type, message).
+    user_raise: Option<(String, String)>,
 }
 
 fn literal(expr: &Expr) -> Option<Value> {
@@ -307,6 +312,7 @@ impl<'s> Interp<'s> {
             depth_now: 0,
             unknown_calls: Vec::new(),
             frame_blocked: false,
+            user_raise: None,
         }
     }
 
@@ -1320,8 +1326,21 @@ impl<'s> Interp<'s> {
                             match handled {
                                 Some(h) => {
                                     if let Some(name) = &h.name {
-                                        // Exception objects are not modeled.
-                                        f.env.insert(name.id.to_string(), None);
+                                        // Builtin exceptions become objects with
+                                        // their message; others (attributes of a
+                                        // class of the analyzed code, KeyError's
+                                        // key) are not modeled.
+                                        let short = exc.rsplit('.').next().unwrap_or(&exc);
+                                        // Only for exceptions the analyzed code
+                                        // raised: the evaluator's own messages
+                                        // may differ from CPython's wording.
+                                        let user = self.user_raise.as_ref()
+                                            == Some(&(exc.clone(), msg.clone()));
+                                        let v = (user
+                                            && is_known_exception(short)
+                                            && short != "KeyError")
+                                            .then(|| value::exception_object(short, &msg));
+                                        f.env.insert(name.id.to_string(), v);
                                     }
                                     let saved = f.handling.replace((exc, msg));
                                     let r = self.block(f, &h.body, depth);
@@ -1354,14 +1373,48 @@ impl<'s> Interp<'s> {
                     return Err(Abort::Raise { exc, msg });
                 }
                 Stmt::Raise(r) => {
+                    let mut msg_known = true;
                     let (exc, msg) = match r.exc.as_deref() {
                         Some(Expr::Call(c)) => {
                             let name = f.module.text[c.func.range()].to_owned();
                             let msg = match c.arguments.args.first() {
                                 Some(Expr::StringLiteral(s)) => s.value.to_str().to_owned(),
-                                _ => String::new(),
+                                // The message only shows in reasons and str(e).
+                                Some(e) => match self.eval(f, e, depth)? {
+                                    Some(Value::Str(s)) => s.to_string(),
+                                    // repr(e) would differ for a non-str argument.
+                                    Some(v) => {
+                                        msg_known = false;
+                                        value::to_str(&v).unwrap_or_default()
+                                    }
+                                    None => {
+                                        msg_known = false;
+                                        String::new()
+                                    }
+                                },
+                                None => String::new(),
                             };
+                            // Several arguments: str(e) is the args tuple.
+                            if c.arguments.args.len() > 1 || !c.arguments.keywords.is_empty() {
+                                msg_known = false;
+                            }
                             (name, msg)
+                        }
+                        // `raise e` with a caught builtin exception.
+                        Some(e @ Expr::Name(n)) if matches!(f.env.get(n.id.as_str()), Some(Some(Value::Object(o))) if o.class.starts_with(value::EXCEPTION_PREFIX)) =>
+                        {
+                            let Some(Some(Value::Object(o))) = f.env.get(n.id.as_str()).cloned()
+                            else {
+                                unreachable!()
+                            };
+                            let _ = e;
+                            let msg = value::to_str(&Value::Object(o.clone())).unwrap_or_default();
+                            (
+                                o.class
+                                    .trim_start_matches(value::EXCEPTION_PREFIX)
+                                    .to_owned(),
+                                msg,
+                            )
                         }
                         Some(e) => (f.module.text[e.range()].to_owned(), String::new()),
                         None => (
@@ -1369,6 +1422,7 @@ impl<'s> Interp<'s> {
                             "re-raise outside an exception handler".into(),
                         ),
                     };
+                    self.user_raise = msg_known.then(|| (exc.clone(), msg.clone()));
                     return Err(Abort::Raise { exc, msg });
                 }
                 other => {
@@ -1395,6 +1449,22 @@ impl<'s> Interp<'s> {
             Operator::FloorDiv => BinOp::FloorDiv,
             Operator::Mod => BinOp::Mod,
             Operator::Pow => BinOp::Pow,
+            Operator::BitAnd
+            | Operator::BitOr
+            | Operator::BitXor
+            | Operator::LShift
+            | Operator::RShift
+                if !matches!(l, Value::Object(_)) && !matches!(r, Value::Object(_)) =>
+            {
+                let sym = match op {
+                    Operator::BitAnd => "&",
+                    Operator::BitOr => "|",
+                    Operator::BitXor => "^",
+                    Operator::LShift => "<<",
+                    _ => ">>",
+                };
+                return self.flow(value::bitop(sym, &l, &r));
+            }
             other => {
                 return Ok(self.unknown(format!(
                     "operator {other:?} is outside the simulation subset"
@@ -1467,9 +1537,16 @@ impl<'s> Interp<'s> {
                             &format!("bad operand type for unary +: '{}'", other.type_name()),
                         )),
                     },
-                    UnaryOp::Invert => {
-                        Ok(self.unknown("operator ~ is outside the simulation subset"))
-                    }
+                    UnaryOp::Invert => match &v {
+                        Value::Int(_) | Value::Bool(_) | Value::BigInt(_) => {
+                            // ~x == -x - 1
+                            self.flow(value::bitop("^", &v, &Value::Int(-1)))
+                        }
+                        other => self.flow(value::raise(
+                            "TypeError",
+                            &format!("bad operand type for unary ~: '{}'", other.type_name()),
+                        )),
+                    },
                 }
             }
             Expr::BoolOp(b) => {
@@ -1878,9 +1955,63 @@ impl<'s> Interp<'s> {
                     Expr::List(x) => &x.elts,
                     _ => unreachable!(),
                 };
-                if elts.iter().any(|e| matches!(e, Expr::Starred(_))) {
+                let starred: Vec<usize> = elts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| matches!(e, Expr::Starred(_)))
+                    .map(|(i, _)| i)
+                    .collect();
+                if let [star] = starred.as_slice() {
+                    // `a, *rest, z = items`: the starred name takes a list.
+                    let star = *star;
+                    let Some(v) = v else {
+                        for e in elts.iter() {
+                            let t = match e {
+                                Expr::Starred(s) => s.value.as_ref(),
+                                other => other,
+                            };
+                            if let Some(ctl) = self.assign(f, t, None, depth)? {
+                                return Ok(Some(ctl));
+                            }
+                        }
+                        return Ok(None);
+                    };
+                    let items = match value::iterate(&v) {
+                        Ok(items) => items,
+                        Err(e) => {
+                            self.flow(e)?;
+                            return Ok(Some(Ctl::Blocked(self.reason.clone().unwrap_or_default())));
+                        }
+                    };
+                    let fixed = elts.len() - 1;
+                    if items.len() < fixed {
+                        return Err(Abort::Raise {
+                            exc: "ValueError".into(),
+                            msg: format!(
+                                "not enough values to unpack (expected at least {fixed}, got {})",
+                                items.len()
+                            ),
+                        });
+                    }
+                    let tail = elts.len() - star - 1;
+                    for (i, e) in elts.iter().enumerate() {
+                        let (t, item) = match e {
+                            Expr::Starred(s) => (
+                                s.value.as_ref(),
+                                Value::list(items[star..items.len() - tail].to_vec()),
+                            ),
+                            other if i < star => (other, items[i].clone()),
+                            other => (other, items[items.len() - (elts.len() - i)].clone()),
+                        };
+                        if let Some(ctl) = self.assign(f, t, Some(item), depth)? {
+                            return Ok(Some(ctl));
+                        }
+                    }
+                    return Ok(None);
+                }
+                if !starred.is_empty() {
                     return Ok(Some(Ctl::Blocked(
-                        "starred assignment is outside the simulation subset".into(),
+                        "more than one starred target is a syntax error".into(),
                     )));
                 }
                 let items = match &v {
@@ -2023,6 +2154,127 @@ impl<'s> Interp<'s> {
     }
 
     /// `str(obj)` / `repr(obj)` through `__str__` and `__repr__`.
+    /// `fmt.format(*args, **kwargs)`: auto-numbered, indexed and named
+    /// fields with `!r`/`!s` and format specs; attribute or item access in
+    /// a field and nested specs are outside the subset.
+    fn str_format(&mut self, fmt: &str, args: &[Value], kwargs: &[(String, Value)]) -> R<Val> {
+        let chars: Vec<char> = fmt.chars().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        let mut auto = 0usize;
+        let mut manual = false;
+        let err = |m: &str| {
+            Err(Abort::Raise {
+                exc: "ValueError".into(),
+                msg: m.into(),
+            })
+        };
+        while i < chars.len() {
+            match chars[i] {
+                '{' if chars.get(i + 1) == Some(&'{') => {
+                    out.push('{');
+                    i += 2;
+                }
+                '}' if chars.get(i + 1) == Some(&'}') => {
+                    out.push('}');
+                    i += 2;
+                }
+                '}' => return err("Single '}' encountered in format string"),
+                '{' => {
+                    let Some(end) = chars[i + 1..].iter().position(|c| *c == '}') else {
+                        return err("Single '{' encountered in format string");
+                    };
+                    let field: String = chars[i + 1..i + 1 + end].iter().collect();
+                    i += end + 2;
+                    if field.contains('{') {
+                        return Ok(
+                            self.unknown("nested format specs are outside the simulation subset")
+                        );
+                    }
+                    let (head, spec) = match field.split_once(':') {
+                        Some((h, s)) => (h, s),
+                        None => (field.as_str(), ""),
+                    };
+                    let (name, conv) = match head.split_once('!') {
+                        Some((n, c)) => (n, Some(c)),
+                        None => (head, None),
+                    };
+                    if name.contains(['.', '[']) {
+                        return Ok(self.unknown("attribute or item access in a format field is outside the simulation subset"));
+                    }
+                    let v = if name.is_empty() {
+                        if manual {
+                            return err(
+                                "cannot switch from manual field specification to automatic field numbering",
+                            );
+                        }
+                        auto += 1;
+                        args.get(auto - 1)
+                    } else if let Ok(k) = name.parse::<usize>() {
+                        if auto > 0 {
+                            return err(
+                                "cannot switch from automatic field numbering to manual field specification",
+                            );
+                        }
+                        manual = true;
+                        args.get(k)
+                    } else {
+                        match kwargs.iter().find(|(k, _)| k == name) {
+                            Some((_, v)) => Some(v),
+                            None => {
+                                return Err(Abort::Raise {
+                                    exc: "KeyError".into(),
+                                    msg: format!("'{name}'"),
+                                });
+                            }
+                        }
+                    };
+                    let Some(v) = v.cloned() else {
+                        return Err(Abort::Raise {
+                            exc: "IndexError".into(),
+                            msg: "Replacement index out of range for positional args tuple".into(),
+                        });
+                    };
+                    let v = match conv {
+                        None => v,
+                        Some("r") => match self.str_of(&v, true)? {
+                            Some(s) => Value::str(&s),
+                            None => return Ok(None),
+                        },
+                        Some("s") => match self.str_of(&v, false)? {
+                            Some(s) => Value::str(&s),
+                            None => return Ok(None),
+                        },
+                        Some(_) => {
+                            return Ok(
+                                self.unknown("format conversion is outside the simulation subset")
+                            );
+                        }
+                    };
+                    let text = if spec.is_empty() {
+                        self.str_of(&v, false)?
+                    } else if matches!(v, Value::Object(_)) {
+                        return Ok(self.unknown(
+                            "format specs for objects are outside the simulation subset",
+                        ));
+                    } else {
+                        match self.flow(value::format_value(&v, spec))? {
+                            Some(Value::Str(s)) => Some(s.to_string()),
+                            _ => None,
+                        }
+                    };
+                    let Some(text) = text else { return Ok(None) };
+                    out.push_str(&text);
+                }
+                c => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        Ok(Some(Value::str(&out)))
+    }
+
     fn str_of(&mut self, v: &Value, repr: bool) -> R<Option<String>> {
         let method = if !repr && has_method(self.snap, v, "__str__") {
             Some("__str__")
@@ -3123,6 +3375,39 @@ impl<'s> Interp<'s> {
                     Ok(Some(Value::Int(n)))
                 }
                 ("copy", []) => Ok(Some(Value::list(l.borrow().clone()))),
+                ("remove", [x]) => {
+                    let items = l.borrow().clone();
+                    for (i, item) in items.iter().enumerate() {
+                        match value::equals(item, x) {
+                            Ok(true) => {
+                                l.borrow_mut().remove(i);
+                                return Some(Ok(Some(Value::None)));
+                            }
+                            Ok(false) => {}
+                            Err(e) => return Some(self.flow(e)),
+                        }
+                    }
+                    return raise("ValueError", "list.remove(x): x not in list".into());
+                }
+                ("reverse", []) => {
+                    l.borrow_mut().reverse();
+                    Ok(Some(Value::None))
+                }
+                ("clear", []) => {
+                    l.borrow_mut().clear();
+                    Ok(Some(Value::None))
+                }
+                ("sort", []) => {
+                    let items = l.borrow().clone();
+                    match value::sorted(items) {
+                        value::Flow::Value(Value::List(sorted)) => {
+                            let sorted = sorted.borrow().clone();
+                            *l.borrow_mut() = sorted;
+                            Ok(Some(Value::None))
+                        }
+                        other => self.flow(other),
+                    }
+                }
                 _ => Ok(self.unknown(format!(
                     "list.{method}() with these arguments is outside the simulation subset"
                 ))),
@@ -3190,6 +3475,14 @@ impl<'s> Interp<'s> {
                     Ok(Some(Value::None))
                 }
                 ("copy", []) => Ok(Some(Value::dict(d.borrow().clone()))),
+                ("popitem", []) => match d.borrow_mut().pop() {
+                    Some((k, v)) => Ok(Some(Value::tuple(vec![k, v]))),
+                    None => return raise("KeyError", "'popitem(): dictionary is empty'".into()),
+                },
+                ("clear", []) => {
+                    d.borrow_mut().clear();
+                    Ok(Some(Value::None))
+                }
                 _ => Ok(self.unknown(format!(
                     "dict.{method}() with these arguments is outside the simulation subset"
                 ))),
@@ -3685,6 +3978,50 @@ impl<'s> Interp<'s> {
                 }
             };
         }
+        if let Some((Some(Value::Str(fmt)), method)) = &receiver
+            && method == "format"
+        {
+            if args.iter().any(Option::is_none) || kwargs.iter().any(|(_, v)| v.is_none()) {
+                return Ok(None);
+            }
+            let args: Vec<Value> = args.iter().flatten().cloned().collect();
+            let kwargs: Vec<(String, Value)> = kwargs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone().unwrap_or(Value::None)))
+                .collect();
+            return self.str_format(fmt, &args, &kwargs);
+        }
+        if let Some((Some(obj @ Value::Tuple(items)), method)) = &receiver
+            && matches!(method.as_str(), "count" | "index")
+            && args.len() == 1
+            && kwargs.is_empty()
+        {
+            let _ = obj;
+            let Some(x) = args[0].clone() else {
+                return Ok(None);
+            };
+            let mut n = 0;
+            for (i, item) in items.iter().enumerate() {
+                let eq = match value::equals(item, &x) {
+                    Ok(b) => b,
+                    Err(e) => return self.flow(e),
+                };
+                if eq {
+                    if method == "index" {
+                        return Ok(Some(Value::Int(i as i64)));
+                    }
+                    n += 1;
+                }
+            }
+            return if method == "index" {
+                Err(Abort::Raise {
+                    exc: "ValueError".into(),
+                    msg: "tuple.index(x): x not in tuple".into(),
+                })
+            } else {
+                Ok(Some(Value::Int(n)))
+            };
+        }
         if let Some((obj, method)) = &receiver
             && obj.as_ref().is_some_and(|o| as_str(o).is_some())
         {
@@ -4086,6 +4423,28 @@ impl<'s> Interp<'s> {
                 ("repr", [v]) => Ok(Some(Value::str(&v.to_string()))),
                 ("bool", [v @ Value::Object(_)]) => self.truth_value(Some(v.clone())),
                 ("int", [v]) => self.flow(value::to_int(v)),
+                ("int", [Value::Str(s), Value::Int(base)]) => self.flow(value::int_with_base(s, *base)),
+                ("format", [v]) => self.flow(value::format_value(v, "")),
+                ("format", [v, Value::Str(spec)]) if !matches!(v, Value::Object(_)) => {
+                    self.flow(value::format_value(v, spec))
+                }
+                ("divmod", [a, b]) => {
+                    let q = self.flow(value::binop(value::BinOp::FloorDiv, a, b))?;
+                    let r = self.flow(value::binop(value::BinOp::Mod, a, b))?;
+                    match (q, r) {
+                        (Some(q), Some(r)) => Ok(Some(Value::tuple(vec![q, r]))),
+                        _ => Ok(None),
+                    }
+                }
+                ("reversed", [v @ (Value::List(_) | Value::Tuple(_) | Value::Str(_) | Value::Range(..))]) => {
+                    match value::iterate(v) {
+                        Ok(mut items) => {
+                            items.reverse();
+                            Ok(Some(Value::View(value::ViewKind::Reversed, items.into())))
+                        }
+                        Err(e) => self.flow(e),
+                    }
+                }
                 ("float", [v]) => self.flow(value::to_float(v)),
                 ("bool", [v]) => Ok(Some(Value::Bool(v.truthy()))),
                 ("round", [v]) => self.flow(value::round_value(v, None)),

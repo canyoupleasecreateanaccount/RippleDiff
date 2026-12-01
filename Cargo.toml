@@ -31,7 +31,7 @@ pycg-analysis = { git = "https://github.com/vitsalis/PyCG", rev = "b9c8fdfc6ce1b
 ruff_python_ast = "=0.0.22"
 ruff_python_parser = "=0.0.22"
 ruff_source_file = "=0.0.22"
-ruff_text_size = "=0.0.22"
+ruff_text_size = "=0.0.23"
 anyhow = "1"
 # Exact decimal coefficients for `decimal.Decimal` (28-digit context).
 num-bigint = { version = "0.4", default-features = false, features = ["std"] }

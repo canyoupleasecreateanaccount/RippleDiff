@@ -927,7 +927,7 @@ dependencies = [
  "pycg-syntax",
  "ruff_python_ast",
  "ruff_source_file",
- "ruff_text_size",
+ "ruff_text_size 0.0.22",
  "rustc-hash",
 ]
 
@@ -960,7 +960,7 @@ dependencies = [
  "ruff_python_ast",
  "ruff_python_parser",
  "ruff_source_file",
- "ruff_text_size",
+ "ruff_text_size 0.0.22",
  "rustc-hash",
 ]
 
@@ -1110,7 +1110,7 @@ dependencies = [
  "ruff_python_ast",
  "ruff_python_parser",
  "ruff_source_file",
- "ruff_text_size",
+ "ruff_text_size 0.0.23",
  "serde",
  "serde_json",
  "tempfile",
@@ -1132,7 +1132,7 @@ dependencies = [
  "memchr",
  "ruff_python_trivia",
  "ruff_source_file",
- "ruff_text_size",
+ "ruff_text_size 0.0.22",
  "rustc-hash",
  "thin-vec",
  "thiserror",
@@ -1152,7 +1152,7 @@ dependencies = [
  "memchr",
  "ruff_python_ast",
  "ruff_python_trivia",
- "ruff_text_size",
+ "ruff_text_size 0.0.22",
  "ruff_unicode_names2",
  "rustc-hash",
  "static_assertions",
@@ -1170,7 +1170,7 @@ dependencies = [
  "itertools",
  "memchr",
  "ruff_source_file",
- "ruff_text_size",
+ "ruff_text_size 0.0.22",
  "rustc-hash",
  "unicode-ident",
  "unicode-normalization",
@@ -1183,7 +1183,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8817991fb23fd89d9c7e31668e513a4d17801d2349efb5a74fc765bd9c6f63d9"
 dependencies = [
  "memchr",
- "ruff_text_size",
+ "ruff_text_size 0.0.22",
 ]
 
 [[package]]
@@ -1194,6 +1194,12 @@ checksum = "012da5266aedc8e80cf437981526c85a7f55645ea2b063375e0a19bf05365c21"
 dependencies = [
  "get-size2",
 ]
+
+[[package]]
+name = "ruff_text_size"
+version = "0.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5381758e8f1ac2dcc174062797e84b5c9dbcb6ec3f3d48bdca88ef4d8871f8b"
 
 [[package]]
 name = "ruff_unicode_names2"

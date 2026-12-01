@@ -39,8 +39,8 @@ approves the `pypi` environment.
 
 ## Before the first release
 
-- Name: `ripplediff` is free on PyPI and TestPyPI (checked 2026-12-01);
-  approve it ([NAMING.md](NAMING.md)).
+- Name: `ripplediff`, approved 2026-12-01 ([NAMING.md](NAMING.md)).
+- Version: 0.5.0, set in `Cargo.toml`.
 - The README is the PyPI project description: its links are absolute so
   they work there.
 - The wheel is a platform wheel with the `ripplediff` executable

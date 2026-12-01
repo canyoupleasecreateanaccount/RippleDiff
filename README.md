@@ -3,6 +3,8 @@
 [![CI](https://github.com/canyoupleasecreateanaccount/RippleDiff/actions/workflows/ci.yml/badge.svg)](https://github.com/canyoupleasecreateanaccount/RippleDiff/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/ripplediff)](https://pypi.org/project/ripplediff/)
 [![Python](https://img.shields.io/pypi/pyversions/ripplediff)](https://pypi.org/project/ripplediff/)
+[![Downloads](https://static.pepy.tech/badge/ripplediff)](https://pepy.tech/project/ripplediff)
+[![Downloads/month](https://img.shields.io/pypi/dm/ripplediff)](https://pypistats.org/packages/ripplediff)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/LICENSE)
 [![Coverage](https://img.shields.io/badge/coverage-77%25-yellowgreen)](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/TEST_PLAN.md)
 [![No LLM](https://img.shields.io/badge/runtime-no%20LLM-lightgrey)](#how-this-project-is-built)

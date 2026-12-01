@@ -93,3 +93,69 @@ What remains unknown, and why:
   `warnings.warn_explicit`.
 - Unannotated parameters sometimes receive values the code never expects
   (strings from error messages), which only produce identical errors.
+
+Since then: calls whose result is unknown (requests' `Session`) become
+stub dimensions in later Explore rounds, the real call staying one of the
+options, and unannotated parameters only receive strings the code compares
+against.
+
+## Third pilot: ten projects of different kinds
+
+A medium and a large merged pull request from each of ten projects, chosen
+to cover different kinds of code. All 20 runs succeed, in 0.5 to 15 s with
+`--explore` (rich's base analysis alone takes 7 s: the call graph covers
+the whole repository).
+
+| Project | Kind | Medium PR | Large PR |
+|---|---|---|---|
+| click | CLI framework | #3902 help line wrapping | #3641 option flag management (389 lines) |
+| rich | terminal rendering | #4006 grapheme fix | #3195 box definitions (344 lines) |
+| httpx | HTTP client | #3373 URL percent escaping | #3394 0.28 upgrade path (333 lines) |
+| marshmallow | validation | #2937 IDN e-mails | #2733 version 4.0 (1266 lines) |
+| flask | web framework | #5928 teardown callbacks | #5812 merged app/request context (820 lines) |
+| arrow | dates | #1224 humanize month limits | #956 dehumanize (224 lines) |
+| more-itertools | iterators | #1248 numeric_range membership | #1150 version 11.0.2 (255 lines) |
+| tqdm | progress bars | #1493 | #1108 (225 lines) |
+| jinja | templates | #1465 case-insensitive groupby | #1389 unified decorators (470 lines) |
+| sqlparse | SQL parser | reindent offsets | stack-based statement splitter |
+
+What Explore reported, after the fixes below:
+
+- **arrow #956**: `BengaliLocale._ordinal_number(2)` returns `'2য়'` in both
+  versions, but the bytes differ (a precomposed character became a base
+  plus nukta). Real: the PR changed the locale data. The report now escapes
+  results that print alike.
+- **marshmallow 4.0**: `Nested.__init__` checks `only` before `exclude`
+  (different error message for the same input), and `Field.__init__`
+  rejects a non-callable `validate`. Real changes in validation.
+- **httpx 0.28**: `create_ssl_context` handles `cert` differently. Real.
+- **jinja #1389**: `contextfilter` sets a different attribute. Real.
+- **rich #3195**: no behavior change. Correct: the PR rewrote string
+  literals with the same values.
+
+Fixed because of this pilot:
+
+- **Wrong values from stale state.** `out.append(x)` with an unknown `x`
+  left `out` as it was, so a function could return a wrong known list.
+  Now a mutation with an unknown value, a statement call with an unknown
+  result, or a function that stops after receiving a mutable object makes
+  the result unknown.
+- Defaults of nested functions are evaluated when the `def` runs
+  (`def getter(val, x=x)` inside a loop).
+- Objects that refer to each other (flask's app and context) overflowed the
+  stack when compared.
+- False differences: function objects compared by name (a rename), and
+  "branch changed" for runs where one version stopped at an unknown value.
+- Explore ran the projects' own tests (`tests/`, pytest functions); it now
+  skips tests, examples and benchmarks, explores changed functions first,
+  skips functions that exist in only one version, treats `Any` as
+  unannotated, never stubs `__init__` and other dunders, and stops a
+  function after a step budget.
+- A builtin exception is never caught by an exception class of the
+  analyzed code.
+
+What remains unknown, and why: functions built by factories at class level
+(jinja's `visit_Add = binop("+")`), `@contextmanager`, async code,
+generators, parameters typed with classes whose constructors take other
+complex objects (click's `Context`, httpx's `Client`), and values that
+depend on attributes of objects Explore cannot build.

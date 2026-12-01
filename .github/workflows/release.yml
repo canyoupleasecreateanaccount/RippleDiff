@@ -44,7 +44,9 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, manylinux: "2_28" }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, manylinux: "2_28" }
           - { os: macos-15-intel, target: x86_64-apple-darwin }
-          - { os: macos-15, target: aarch64-apple-darwin }
+          # macOS arm64 runners are often unavailable (GitHub capacity):
+          # cross-compile on Intel and check the binary instead of running it.
+          - { os: macos-15-intel, target: aarch64-apple-darwin, cross: true }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -74,7 +76,18 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Check the cross-compiled wheel
+        if: ${{ matrix.cross }}
+        shell: bash
+        run: |
+          ls dist
+          wheel=$(ls dist/*.whl)
+          case "$wheel" in *arm64*) ;; *) echo "not an arm64 wheel: $wheel"; exit 1 ;; esac
+          mkdir unpacked && cd unpacked && unzip -q "../$wheel"
+          bin=$(find . -path '*scripts/ripplediff' -type f)
+          lipo -archs "$bin" | tee /dev/stderr | grep -qx arm64
       - name: Smoke test in a clean environment
+        if: ${{ !matrix.cross }}
         shell: bash
         run: |
           python -m venv smoke

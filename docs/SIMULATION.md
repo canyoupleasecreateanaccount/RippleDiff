@@ -4,8 +4,9 @@ RippleDiff never imports or runs the analyzed code. Scenarios and
 exploration evaluate an entry function in both versions with a bounded
 evaluator that walks the syntax tree ([ADR 0002](adr/0002-simulation-runtime.md)).
 What it cannot model gives `UNKNOWN` with a reason, never a guessed value.
-Semantics are tested against CPython (`tests/cli.rs`, the `*_match_cpython`
-tests).
+Semantics follow CPython 3.13 and are tested against it (`tests/cli.rs`, the
+`*_match_cpython` tests); where versions differ (for example how `sum`
+compensates int terms in a float sum), results match 3.13.
 
 ## Values
 

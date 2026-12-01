@@ -1,0 +1,29 @@
+# Dependency update pull requests. Nothing merges without the maintainer.
+#
+# - Version updates run on the schedule below, grouped into one pull request
+#   per ecosystem, so there are at most a couple of pull requests a month.
+# - Security updates (Settings -> Code security -> Dependabot security
+#   updates) open a pull request as soon as an advisory affects a dependency,
+#   independent of this schedule.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor:
+        update-types: [minor, patch]
+    ignore:
+      # The Ruff parser crates must match the version PyCG pins (ADR 0001);
+      # they move together with a PyCG update, by hand.
+      - dependency-name: "ruff_*"

@@ -10,7 +10,7 @@ Before any public release:
 - Add LICENSE, required NOTICE and third-party notices after determining actual dependencies and obligations. Record exact versions, source URLs, SPDX identifiers, modifications and license text/attribution when required. Do not assume a permissive license from a README alone.
 - Review Rust, npm, WASM, bundled frontend assets, fonts and any copied examples. Add cargo-deny and frontend audit/SBOM checks using an approved allowlist. Document and approve exceptions. Commercial editions of candidates are not default dependencies.
 - Add CONTRIBUTING.md, SECURITY.md (private reporting route approved by maintainer), CODE_OF_CONDUCT.md, CHANGELOG.md, issue/PR templates, user installation and privacy docs. Use English for public technical docs unless maintainer requests otherwise.
-- Ship wheels via Maturin bin bindings and standalone archives only for tested platforms; pin releases, verify checksums and supply build provenance where supported. No automated publication before authorization.
+- Ship wheels via Maturin bin bindings and standalone archives only for tested platforms; pin releases, verify checksums and supply build provenance where supported. Publication runs only from a version tag pushed by the maintainer (docs/RELEASING.md).
 - Public fixtures must be synthetic or explicitly licensed and approved. No company/private code, traces, screenshots, tokens or production reports.
 - Document the actual limitations of static resolution and the supported simulation subset; never market the product as proof of absence of regressions. Record unsupported status honestly.
 

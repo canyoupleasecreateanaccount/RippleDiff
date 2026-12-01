@@ -1,11 +1,14 @@
-# Build release wheels for the platform matrix and an sdist, and smoke-test
-# each wheel. Manual only. Publishing to PyPI happens only when the run is
-# started with `publish: true` and a maintainer approves the `pypi`
-# environment; it uses PyPI trusted publishing (OIDC), so no token is stored
-# (docs/RELEASING.md).
-name: Release build
+# Release: pushing a tag `vX.Y.Z` builds wheels for every platform and an
+# sdist, smoke-tests each wheel, publishes them to PyPI with trusted
+# publishing (OIDC, no stored token) and creates the GitHub release. The tag
+# must match the version in Cargo.toml. The `pypi` environment can require a
+# maintainer's approval before upload (docs/RELEASING.md). Started by hand,
+# the workflow only builds, unless `publish` is checked.
+name: Release
 
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       publish:
@@ -17,7 +20,23 @@ permissions:
   contents: read
 
 jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          tag="${GITHUB_REF_NAME#v}"
+          echo "Cargo.toml: $version, tag: $tag"
+          test "$version" = "$tag"
+
   wheels:
+    needs: check-version
     strategy:
       fail-fast: false
       matrix:
@@ -60,6 +79,7 @@ jobs:
           retention-days: 30
 
   sdist:
+    needs: check-version
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -78,7 +98,7 @@ jobs:
           retention-days: 30
 
   publish:
-    if: ${{ inputs.publish }}
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.publish }}
     needs: [wheels, sdist]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -107,3 +127,28 @@ jobs:
           python -m pip install "twine==7.0.0" "uv==0.13.10"
           python -m twine check --strict dist/*
           uv publish --trusted-publishing always dist/*
+
+  github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create the GitHub release with the distributions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --dir artifacts
+          mkdir dist
+          find artifacts -type f \( -name '*.whl' -o -name '*.tar.gz' \) -exec mv {} dist/ \;
+          version="${GITHUB_REF_NAME#v}"
+          # The changelog section of this version, up to the next heading.
+          awk -v v="$version" '$0 ~ "^## "v"( |$)" {on=1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "${{ github.repository }}" \
+            --title "RippleDiff $version" --notes-file notes.md --verify-tag

@@ -2,7 +2,7 @@
 
 All notable changes are listed here. Versions before 1.0 are development milestones; nothing has been published to a package registry yet.
 
-## 0.5.0 (unreleased: awaiting the first PyPI publication)
+## 0.5.0
 
 - Release preparation: README rewritten as the PyPI description (badges, install, quick start, absolute links), `docs/SIMULATION.md` (the simulation subset), `docs/RELEASING.md`; PyPI metadata (classifiers, project URLs); the release workflow builds an sdist and can publish to PyPI with trusted publishing after approval of the `pypi` environment; a CI job reports line coverage (77%).
 - More of Python, checked against CPython (a 26-case battery): `str.format`, `format()` and the format spec mini-language, bitwise operators, `divmod`, `reversed`, `int(s, base)`, `round` with negative ndigits, more list/dict/tuple/str methods, starred assignment, caught exception objects (`str(e)`, `type(e).__name__`, `raise e`).

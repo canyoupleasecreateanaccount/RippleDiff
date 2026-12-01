@@ -134,7 +134,11 @@ pub extern "C" fn explore(ptr: *mut u8, len: usize) -> i32 {
     BUNDLES.with(|s| {
         let guard = s.borrow();
         let Some((b, a)) = guard.as_ref() else { return error("bundles are not loaded") };
-        let max = simulation::explore::DEFAULT_MAX_CASES;
+        let max = spec
+            .limits
+            .max_cases
+            .unwrap_or(simulation::explore::DEFAULT_MAX_CASES)
+            .min(simulation::explore::HARD_MAX_CASES);
         match simulation::explore::explore(b, a, &spec.entry, &fixed, max) {
             Ok(ex) => match serde_json::to_string(&ex) {
                 Ok(json) => {

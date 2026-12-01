@@ -630,7 +630,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 &after,
                 &entry,
                 &fixed,
-                args.explore_cases,
+                args.explore_cases.min(simulation::explore::HARD_MAX_CASES),
             )?);
         }
         diagnostics.sort();

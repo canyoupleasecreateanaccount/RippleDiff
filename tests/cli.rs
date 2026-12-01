@@ -3506,3 +3506,65 @@ fn exploration_covers_decimal_dates_and_the_clock() {
         assert_eq!(c["unknown"], false, "{c}");
     }
 }
+
+#[test]
+fn exploration_stubs_calls_whose_result_is_unknown() {
+    // `fetch` talks to the network through an object the simulator cannot
+    // build; its result becomes a stub dimension and the change behind it
+    // is found. Error messages are not used as string inputs.
+    let before = "class Client:\n    def __init__(self):\n        self.sock = open_socket()\n\n    def get(self, path):\n        return self.sock.recv(path)\n\n\ndef fetch(path):\n    with Client() as c:\n        return c.get(path)\n\n\ndef status(path):\n    code = fetch(path)\n    if code is None:\n        raise ValueError(\"no response from the server\")\n    return code >= 400\n";
+    let after = before.replace("code >= 400", "code > 400");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.status")
+        .unwrap();
+    let dims: Vec<&str> = ex["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        dims.contains(&"m.Client.get") || dims.contains(&"m.fetch"),
+        "{dims:?} {ex:#}"
+    );
+    let reprs: Vec<String> = ex["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|d| d["values"].as_array().unwrap().iter())
+        .map(|v| v["repr"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        !reprs.iter().any(|s| s.contains("no response")),
+        "{reprs:?}"
+    );
+    assert!(
+        ex["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["output_changed"] == true),
+        "{ex:#}"
+    );
+}

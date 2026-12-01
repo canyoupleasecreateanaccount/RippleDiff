@@ -33,6 +33,8 @@ use crate::model::{
 use super::{SCENARIO_VERSION, ScenarioLimits, ScenarioSpec};
 
 pub const DEFAULT_MAX_CASES: usize = 64;
+/// Upper bound for a requested number of cases.
+pub const HARD_MAX_CASES: usize = 4096;
 const MAX_VALUES_PER_INPUT: usize = 10;
 const MAX_VALUES_PER_STUB: usize = 4;
 
@@ -51,6 +53,30 @@ impl Visitor<'_> for Literals {
         // Docstrings are not values the code compares against.
         if let Stmt::Expr(e) = stmt
             && matches!(e.value.as_ref(), Expr::StringLiteral(_))
+        {
+            return;
+        }
+        // Error and warning messages are not values the code compares
+        // against: `raise ValueError("bad version")`, `warnings.warn(...)`.
+        if matches!(stmt, Stmt::Raise(_)) {
+            return;
+        }
+        if let Stmt::Expr(e) = stmt
+            && let Expr::Call(c) = e.value.as_ref()
+            && dotted(&c.func).is_some_and(|parts| {
+                matches!(
+                    parts.first(),
+                    Some(
+                        &"warnings"
+                            | &"logging"
+                            | &"logger"
+                            | &"log"
+                            | &"LOGGER"
+                            | &"_logger"
+                            | &"log_"
+                    )
+                ) || parts.last() == Some(&"warn")
+            })
         {
             return;
         }
@@ -798,10 +824,14 @@ fn candidates(
                     push(&mut out, v.clone());
                 }
             }
-            // Untyped code often compares parameters with strings.
-            if !lits.strs.is_empty() {
+            // Untyped code often compares parameters with strings: only
+            // strings the code compares against, not every literal.
+            if lits.compared > 0 {
                 let mut s = Vec::new();
-                strs(&mut s);
+                for x in &lits.strs[..lits.compared] {
+                    push(&mut s, Value::str(x));
+                }
+                push(&mut s, Value::str(""));
                 let keep = cap.saturating_sub(s.len().min(cap / 2));
                 out.truncate(keep);
                 out.extend(s);
@@ -1057,6 +1087,116 @@ pub fn explore(
     fixed_stubs: &BTreeMap<String, Value>,
     max_cases: usize,
 ) -> Result<Exploration> {
+    // Calls whose result was unknown become stub dimensions in the next
+    // round, as long as the stub cannot hide the change itself.
+    let mut extra: BTreeSet<String> = BTreeSet::new();
+    let mut found = Vec::new();
+    let mut best = explore_round(
+        before,
+        after,
+        entry,
+        fixed_stubs,
+        max_cases,
+        &extra,
+        &mut found,
+    )?;
+    for _ in 0..MAX_STUB_ROUNDS {
+        if best.skipped.is_some() || best.counts.unknown == 0 {
+            break;
+        }
+        let dims: BTreeSet<&str> = best.dimensions.iter().map(|d| d.name.as_str()).collect();
+        let new: Vec<String> = std::mem::take(&mut found)
+            .into_iter()
+            .filter(|s| {
+                s != entry
+                    // `__init__` and other dunders shape objects: a stub
+                    // would leave them half-built.
+                    && !s.rsplit('.').next().is_some_and(|n| n.starts_with("__"))
+                    && !extra.contains(s)
+                    && !dims.contains(s.as_str())
+                    && unchanged(before, after, s)
+            })
+            .take(MAX_UNKNOWN_STUBS)
+            .collect();
+        if new.is_empty() {
+            break;
+        }
+        extra.extend(new);
+        let next = explore_round(
+            before,
+            after,
+            entry,
+            fixed_stubs,
+            max_cases,
+            &extra,
+            &mut found,
+        )?;
+        // More settled cases (rounds can differ in their number of cases).
+        let settled = |e: &Exploration| e.cases.len() - e.counts.unknown as usize;
+        if settled(&next) > settled(&best) {
+            best = next;
+        } else {
+            break;
+        }
+    }
+    Ok(best)
+}
+
+/// Rounds of stubbing calls whose result was unknown.
+const MAX_STUB_ROUNDS: usize = 3;
+/// At most this many unknown calls are stubbed per round.
+const MAX_UNKNOWN_STUBS: usize = 4;
+
+/// The function has the same source in both versions (or exists in one).
+fn unchanged(before: &dyn SimEnv, after: &dyn SimEnv, symbol: &str) -> bool {
+    let text = |e: &dyn SimEnv| {
+        e.function(symbol).map(|(d, _, m)| {
+            use ruff_text_size::Ranged;
+            m.text[d.range()].to_owned()
+        })
+    };
+    match (text(before), text(after)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Values a function returns literally (`return None`, `return 0`).
+fn returned_literals(def: &StmtFunctionDef) -> Vec<Value> {
+    struct Returns(Vec<Value>);
+    impl Visitor<'_> for Returns {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                Stmt::Return(r) => {
+                    let v = match r.value.as_deref() {
+                        None => Some(Value::None),
+                        Some(e) => literal_default(e),
+                    };
+                    if let Some(v) = v
+                        && !self.0.iter().any(|x| x.same(&v))
+                    {
+                        self.0.push(v);
+                    }
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+    }
+    let mut r = Returns(Vec::new());
+    r.visit_body(&def.body);
+    r.0
+}
+
+fn explore_round(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    entry: &str,
+    fixed_stubs: &BTreeMap<String, Value>,
+    max_cases: usize,
+    unknown_stubs: &BTreeSet<String>,
+    found: &mut Vec<String>,
+) -> Result<Exploration> {
     let skipped = |reason: String| Exploration {
         entry: entry.to_owned(),
         skipped: Some(reason),
@@ -1278,6 +1418,58 @@ pub fn explore(
     let fns: Vec<String> = functions.into_iter().collect();
     let mut stubs: BTreeSet<String> = boundaries(before, &fns);
     stubs.extend(boundaries(after, &fns));
+    // Calls whose result was unknown in an earlier round: the values they
+    // return literally, then values for their return annotation.
+    let mut real_call: HashSet<usize> = HashSet::new();
+    for s in unknown_stubs {
+        let mut values = match fixed_stubs.get(s) {
+            Some(v) => vec![v.clone()],
+            None => {
+                let mut values = Vec::new();
+                for e in [after, before] {
+                    if let Some((d, _, _)) = e.function(s) {
+                        for v in returned_literals(d) {
+                            push(&mut values, v);
+                        }
+                    }
+                }
+                let ret = [after, before].iter().find_map(|e| {
+                    let (d, _, _) = e.function(s)?;
+                    let module = e.module_of(s).unwrap_or_default();
+                    annotation_type(*e, module, d.returns.as_deref())
+                });
+                if let Some(more) = ret
+                    .as_deref()
+                    .and_then(|r| candidates(Some(r), &lits, MAX_VALUES_PER_STUB, &[after, before]))
+                {
+                    for v in more {
+                        push(&mut values, v);
+                    }
+                }
+                // Nothing to go on: a few values of different kinds.
+                // Nothing to go on: None, then numbers and strings the code
+                // compares against, as for an unannotated parameter.
+                if values.is_empty() {
+                    values.push(Value::None);
+                    for v in candidates(None, &lits, MAX_VALUES_PER_STUB - 1, &[after, before])
+                        .unwrap_or_default()
+                    {
+                        push(&mut values, v);
+                    }
+                }
+                values
+            }
+        };
+        values.truncate(MAX_VALUES_PER_STUB);
+        if !values.is_empty() {
+            stubs.remove(s);
+            // The last index runs the real call, so the cases it settles
+            // stay in the sample next to the stubbed ones.
+            values.push(Value::None);
+            real_call.insert(dims.len());
+            dims.push((s.clone(), "stub", values));
+        }
+    }
     // The clock is a boundary too: `date.today()` gets date values.
     for c in &clocks {
         stubs.remove(c);
@@ -1330,7 +1522,10 @@ pub fn explore(
         let mut field_values = BTreeMap::new();
         let mut spec_inputs = BTreeMap::new();
         let mut spec_stubs = BTreeMap::new();
-        for ((name, kind, values), &i) in dims.iter().zip(&idx) {
+        for (d, ((name, kind, values), &i)) in dims.iter().zip(&idx).enumerate() {
+            if i + 1 == values.len() && real_call.contains(&d) {
+                continue;
+            }
             let v = values[i].clone();
             if *kind == "field" {
                 field_values.insert(name.clone(), typed(&v));
@@ -1375,6 +1570,16 @@ pub fn explore(
             limits: ScenarioLimits::default(),
         };
         let run = super::run(&spec, before, after)?;
+        for s in run
+            .before
+            .unknown_calls
+            .iter()
+            .chain(&run.after.unknown_calls)
+        {
+            if !found.contains(s) {
+                found.push(s.clone());
+            }
+        }
         let branch_changed = run.comparisons.iter().any(|c| {
             (c.kind == NodeKind::Condition && c.comparison == Comparison3::Different)
                 || c.status_changed
@@ -1419,10 +1624,24 @@ pub fn explore(
         skipped: None,
         dimensions: dims
             .into_iter()
-            .map(|(name, kind, values)| ExploreDimension {
+            .enumerate()
+            .map(|(d, (name, kind, values))| ExploreDimension {
                 name,
                 kind,
-                values: values.iter().map(typed).collect(),
+                values: values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        if i + 1 == values.len() && real_call.contains(&d) {
+                            let mut t = typed(&Value::None);
+                            t.ty = "call";
+                            t.repr = "real call".into();
+                            t
+                        } else {
+                            typed(v)
+                        }
+                    })
+                    .collect(),
             })
             .collect(),
         combinations: total,

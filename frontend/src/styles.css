@@ -63,7 +63,7 @@ input[aria-invalid="true"] { border-color: var(--removed); }
   flex: 1;
   grid-template-columns: 290px minmax(0, 1fr) 400px;
   grid-template-rows: minmax(420px, 62vh) auto auto;
-  grid-template-areas: "side main insp" "scen scen scen" "expl expl expl";
+  grid-template-areas: "side main insp" "expl expl expl" "scen scen scen";
 }
 .rd-header-left { display: flex; flex-direction: column; gap: 2px; }
 .rd-crumbs { font-size: 13px; }
@@ -80,12 +80,15 @@ input[aria-invalid="true"] { border-color: var(--removed); }
 .rd-scenarios { grid-area: scen; display: grid; grid-template-columns: minmax(0, 420px) minmax(0, 1fr); gap: 20px; padding: 8px 16px 24px; border-top: 1px solid var(--border); background: var(--panel); }
 .rd-explore { grid-area: expl; padding: 8px 16px 24px; border-top: 1px solid var(--border); min-width: 0; overflow-x: auto; }
 .rd-explore .rd-row h2 { margin-right: 12px; }
+.rd-explore .rd-why { max-width: 900px; }
+.rd-explore .rd-why summary { cursor: pointer; color: var(--muted); }
+.rd-explore .rd-why ul { margin: 6px 0 6px 18px; padding: 0; }
 .rd-explore tr[data-entry] { cursor: pointer; }
 .rd-explore tr.rd-selected td { background: var(--accent-bg, rgba(80, 120, 255, .12)); }
 .rd-hot { font-weight: 600; color: var(--removed); }
 .rd-triggers p { margin: 4px 0; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 @media (max-width: 1100px) {
-  .rd-app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 70vh auto auto auto; grid-template-areas: "side" "main" "insp" "scen" "expl"; }
+  .rd-app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 70vh auto auto auto; grid-template-areas: "side" "main" "insp" "expl" "scen"; }
   .rd-sidebar, .rd-inspector { border: none; border-bottom: 1px solid var(--border); max-height: 50vh; }
   .rd-scenarios { grid-template-columns: minmax(0, 1fr); }
 }

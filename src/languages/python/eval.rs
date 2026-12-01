@@ -189,6 +189,9 @@ pub struct RunResult {
     /// Function symbol -> blocked in at least one invocation.
     pub entered: BTreeMap<String, bool>,
     pub notes: std::collections::BTreeSet<String>,
+    /// Functions whose call produced an unknown result: a stub for one of
+    /// them lets the run go on.
+    pub unknown_calls: Vec<String>,
 }
 
 type R<T> = Result<T, Abort>;
@@ -253,6 +256,8 @@ pub struct Interp<'s> {
     pending_capture: Option<Vec<(String, Val)>>,
     /// Call depth of the function being evaluated (for dunder calls).
     depth_now: usize,
+    /// Functions whose call produced an unknown result (stub candidates).
+    unknown_calls: Vec<String>,
 }
 
 fn literal(expr: &Expr) -> Option<Value> {
@@ -296,6 +301,7 @@ impl<'s> Interp<'s> {
             raw_next: false,
             pending_capture: None,
             depth_now: 0,
+            unknown_calls: Vec::new(),
         }
     }
 
@@ -341,6 +347,7 @@ impl<'s> Interp<'s> {
             stub_calls: self.stub_calls,
             entered: self.entered,
             notes: self.notes,
+            unknown_calls: self.unknown_calls,
         }
     }
 
@@ -427,7 +434,35 @@ impl<'s> Interp<'s> {
         });
     }
 
+    /// Invoke `symbol`; a nested call whose result is unknown, with no
+    /// deeper unknown call to blame, is recorded as a place a stub can fill.
     fn invoke(&mut self, symbol: &str, binding: Binding, depth: usize) -> R<Val> {
+        let before = self.unknown_calls.len();
+        // With an unknown argument (or `self`), deeper unknown calls are
+        // consequences: this call is the place to stub.
+        let unknown_arg = match &binding {
+            Binding::Named(ps) => ps.iter().any(|p| p.1.is_none()),
+            Binding::Call { args, kwargs } => {
+                args.iter().any(Option::is_none) || kwargs.iter().any(|(_, v)| v.is_none())
+            }
+        };
+        let r = self.invoke_body(symbol, binding, depth);
+        if depth > 0
+            && matches!(r, Ok(None))
+            && (unknown_arg || self.unknown_calls.len() == before)
+            && self.snap.function(symbol).is_some()
+            // `__init__` and other dunders shape objects: never stubbed.
+            && !symbol.rsplit('.').next().is_some_and(|n| n.starts_with("__"))
+        {
+            self.unknown_calls.truncate(before);
+            if !self.unknown_calls.iter().any(|s| s == symbol) {
+                self.unknown_calls.push(symbol.to_owned());
+            }
+        }
+        r
+    }
+
+    fn invoke_body(&mut self, symbol: &str, binding: Binding, depth: usize) -> R<Val> {
         if depth >= self.limits.max_depth {
             return Err(Abort::Raise {
                 exc: "RecursionError".into(),
@@ -1029,7 +1064,18 @@ impl<'s> Interp<'s> {
                     let mut managers = Vec::new();
                     for item in &s.items {
                         let Some(cm) = self.eval(f, &item.context_expr, depth)? else {
-                            return Ok(Ctl::Blocked("unknown context manager".into()));
+                            // An unknown manager: its `as` target is unknown
+                            // and exceptions are assumed to pass through.
+                            self.notes.insert(
+                                "an unknown context manager is assumed not to suppress exceptions"
+                                    .into(),
+                            );
+                            if let Some(target) = &item.optional_vars
+                                && let Some(ctl) = self.assign(f, target, None, depth)?
+                            {
+                                return Ok(ctl);
+                            }
+                            continue;
                         };
                         if !(has_method(self.snap, &cm, "__enter__")
                             && has_method(self.snap, &cm, "__exit__"))
@@ -3987,9 +4033,18 @@ impl<'s> Interp<'s> {
                     Some("classmethod") => {
                         let mut all = vec![Some(Value::Class(owner.as_str().into()))];
                         all.extend(args);
-                        return self.invoke(&callee, Binding::Call { args: all, kwargs }, depth + 1);
+                        return self.invoke(
+                            &callee,
+                            Binding::Call { args: all, kwargs },
+                            depth + 1,
+                        );
                     }
-                    _ => return Ok(self.unknown(format!("method {callee} needs an object, which is outside the simulation subset; stub it to supply a value"))),
+                    _ => {
+                        if !self.unknown_calls.contains(&callee) {
+                            self.unknown_calls.push(callee.clone());
+                        }
+                        return Ok(self.unknown(format!("method {callee} needs an object, which is outside the simulation subset; stub it to supply a value")));
+                    }
                 }
             }
             return self.invoke(&callee, Binding::Call { args, kwargs }, depth + 1);

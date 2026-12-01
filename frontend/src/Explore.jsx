@@ -8,6 +8,7 @@ import { check, editorValue, specToJson } from './values.js';
 // `ripplediff analyze --explore` are shown until the reviewer reruns.
 
 const MAX_ROWS = 200;
+const CASE_LIMITS = [64, 256, 1024];
 const FLAGS = [
   ['changed', 'any change'],
   ['output_changed', 'output changed'],
@@ -82,6 +83,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
   const [busy, setBusy] = useState(null);
   const [selected, setSelected] = useState(null);
   const [filter, setFilter] = useState('changed');
+  const [maxCases, setMaxCases] = useState(CASE_LIMITS[0]);
 
   const fixedStubs = () => {
     const stubs = {};
@@ -96,7 +98,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
     for (let i = 0; i < functions.length; i++) {
       const entry = functions[i];
       setBusy({ done: i, total: functions.length, entry });
-      const text = specToJson({ id: 'explore', entry, inputs: {}, stubs });
+      const text = specToJson({ id: 'explore', entry, inputs: {}, stubs }, { max_cases: maxCases });
       const res = await sim.explore(text, nextRev());
       if (res.run) next.set(entry, res.run);
       else errs.set(entry, res.error || 'failed');
@@ -129,12 +131,32 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
         <button onClick={exploreAll} disabled={!sim.available() || Boolean(busy) || !functions.length} data-testid="explore-all">
           {busy ? `Running ${busy.done + 1}/${busy.total}…` : 'Explore all functions'}
         </button>
+        <label className="rd-muted">Cases per function{' '}
+          <select value={maxCases} onChange={(e) => setMaxCases(Number(e.target.value))} data-testid="explore-max-cases">
+            {CASE_LIMITS.map((n) => <option key={n} value={n}>{n}</option>)}
+          </select>
+        </label>
       </div>
       <p className="rd-muted">
-        Generates values for every function on this page (boundary numbers found in the code and their neighbours,
-        defaults, values for calls that cannot be simulated), runs each case on both versions and keeps the cases that
-        differ. Stub values filled in the scenario editor stay fixed. Values are generated from parameter annotations (numbers, str, Enum, Decimal, dates, containers, dataclasses, unions).
+        A diff shows which lines changed, not which inputs now behave differently. Explore finds those inputs for you,
+        without writing scenarios: it generates values for every function on this page, runs each case on the old and
+        the new version and keeps the cases where the result, the branch taken or the exception differs.
       </p>
+      <details className="rd-why">
+        <summary>How values are chosen and what “64 of 2400” means</summary>
+        <ul>
+          <li>Values come from parameter annotations (numbers, str, Enum, Decimal, dates, containers, dataclasses, unions):
+            numbers the code compares against and their neighbours (10 → 9, 10, 11), strings it compares against, defaults, Enum members, None for Optional.</li>
+          <li>Calls the simulator cannot run (network, files, missing objects) become stubs: Explore tries a few return values
+            for them: values the function returns literally, values of its return annotation, then None and boundary numbers.
+            A stub is never placed on a function the change edits, so it cannot hide the change.</li>
+          <li>Each input and stub is a dimension; all their combinations are the number after “of”. When there are more
+            combinations than the case limit, Explore runs a sample: the defaults, every value of every dimension at least
+            once, then a fixed pseudo-random set. “64 of 2400” means 64 cases out of 2400 combinations. Raise
+            “Cases per function” to run more.</li>
+          <li>Stub values filled in the scenario editor stay fixed. Open a case to load it into the editor and see its path in the graph.</li>
+        </ul>
+      </details>
       {busy && <p className="rd-muted" role="status">Exploring {shortSymbol(busy.entry)}…</p>}
       {rows.length > 0 && (
         <>
@@ -155,7 +177,9 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                     <td colSpan={5} className="rd-muted">skipped: {ex.skipped}</td>
                   ) : (
                     <>
-                      <td>{ex.cases.length}{ex.combinations > ex.cases.length ? ` of ${ex.combinations}` : ''}</td>
+                      <td title={ex.combinations > ex.cases.length ? `${ex.cases.length} sampled cases out of ${ex.combinations} combinations of the input and stub values` : 'every combination was run'}>
+                        {ex.cases.length}{ex.combinations > ex.cases.length ? ` of ${ex.combinations}` : ''}
+                      </td>
                       <td className={ex.counts.output_changed ? 'rd-hot' : ''}>{ex.counts.output_changed}</td>
                       <td className={ex.counts.branch_changed ? 'rd-hot' : ''}>{ex.counts.branch_changed}</td>
                       <td className={ex.counts.error_changed ? 'rd-hot' : ''}>{ex.counts.error_changed}</td>

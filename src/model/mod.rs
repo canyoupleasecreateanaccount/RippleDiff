@@ -466,6 +466,9 @@ pub struct SideRun {
     pub cells: Vec<Cell>,
     pub stub_calls: Vec<StubCallRecord>,
     pub diagnostics: Vec<String>,
+    /// Functions whose call produced an unknown result (for exploration).
+    #[serde(skip)]
+    pub unknown_calls: Vec<String>,
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]

@@ -62,6 +62,8 @@ const RESERVED_KEYS: [&str; 7] = [
 pub struct ScenarioLimits {
     pub max_steps: Option<u64>,
     pub max_depth: Option<usize>,
+    /// Most generated cases when the scenario asks for an exploration.
+    pub max_cases: Option<usize>,
 }
 
 /// A scenario file (`docs/schema/scenario.schema.json`).
@@ -523,6 +525,7 @@ fn run_side(
                 cells: Vec::new(),
                 stub_calls: Vec::new(),
                 diagnostics,
+                unknown_calls: Vec::new(),
             },
             raw: Vec::new(),
             entered: BTreeMap::new(),
@@ -704,6 +707,7 @@ fn run_side(
             cells,
             stub_calls,
             diagnostics,
+            unknown_calls: out.unknown_calls.clone(),
         },
         raw: out.cells,
         entered: out.entered,

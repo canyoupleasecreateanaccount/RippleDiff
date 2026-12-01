@@ -71,6 +71,11 @@
           "type": "integer",
           "minimum": 1,
           "description": "Capped at 200; default 64."
+        },
+        "max_cases": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Exploration only: most generated cases per function. Capped at 4096; default 64."
         }
       }
     }

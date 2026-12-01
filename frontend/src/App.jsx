@@ -186,6 +186,18 @@ function ChangeSetPage({ data, index, sim, set }) {
 
       <Inspector index={index} selection={selection} symbol={symbol} run={active?.run} mode={mode} />
 
+      <Explore
+        data={data}
+        sim={sim}
+        set={set}
+        editor={editor}
+        nextRev={nextRev}
+        onOpenCase={(spec) => {
+          setEditor(spec, true);
+          document.querySelector('.rd-scenarios')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }}
+      />
+
       <Scenarios
         data={data}
         sim={sim}
@@ -198,18 +210,6 @@ function ChangeSetPage({ data, index, sim, set }) {
         onEdit={onEdit}
         nextRev={nextRev}
         onSelectNode={selectIds}
-      />
-
-      <Explore
-        data={data}
-        sim={sim}
-        set={set}
-        editor={editor}
-        nextRev={nextRev}
-        onOpenCase={(spec) => {
-          setEditor(spec, true);
-          document.querySelector('.rd-scenarios')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }}
       />
     </div>
   );

@@ -143,14 +143,14 @@ function mapText(map) {
 }
 
 /** Scenario JSON text from the editor state. Throws on invalid values. */
-export function specToJson(spec) {
+export function specToJson(spec, limits) {
   for (const [group, map] of [['input', spec.inputs], ['stub', spec.stubs]]) {
     for (const [k, v] of Object.entries(map)) {
       const err = check(v);
       if (err) throw new Error(`${group} ${k}: ${err}`);
     }
   }
-  return `{\n  "scenario_version": "0.1",\n  "id": ${JSON.stringify(spec.id)},\n  "entry": ${JSON.stringify(spec.entry)},\n  "inputs": ${mapText(spec.inputs)},\n  "stubs": ${mapText(spec.stubs)}\n}\n`;
+  return `{\n  "scenario_version": "0.1",\n  "id": ${JSON.stringify(spec.id)},\n  "entry": ${JSON.stringify(spec.entry)},\n  "inputs": ${mapText(spec.inputs)},\n  "stubs": ${mapText(spec.stubs)}${limits ? `,\n  "limits": ${JSON.stringify(limits)}` : ''}\n}\n`;
 }
 
 /** Parse a scenario file, keeping int/float distinctions where the browser

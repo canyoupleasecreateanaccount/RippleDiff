@@ -1,84 +1,52 @@
 # RippleDiff
 
-**Status:** pre-release, milestone v0.5 (call impact, value flow, scenario simulation, interactive offline report, PR summary, CI examples and wheels). Nothing is published to a package registry yet. Research milestones R0 and R1 are complete. RippleDiff is the proposed name; package name pending maintainer approval. Licensed under [Apache-2.0](LICENSE).
+[![CI](https://github.com/canyoupleasecreateanaccount/RippleDiff/actions/workflows/ci.yml/badge.svg)](https://github.com/canyoupleasecreateanaccount/RippleDiff/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/ripplediff)](https://pypi.org/project/ripplediff/)
+[![Python](https://img.shields.io/pypi/pyversions/ripplediff)](https://pypi.org/project/ripplediff/)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/LICENSE)
+[![Coverage](https://img.shields.io/badge/coverage-77%25-yellowgreen)](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/TEST_PLAN.md)
+[![No LLM](https://img.shields.io/badge/runtime-no%20LLM-lightgrey)](#how-this-project-is-built)
 
-Interactive Behavioral Diff for Pull Requests: trace direct and indirect Python callers, data dependencies and conditions across two Git commits. Explore before/after values with interactive inputs without deploying the target service. Rust core, local-first, no LLM, portable HTML. Future languages through adapters.
+**Interactive behavioral diff for Python pull requests.** RippleDiff compares two Git commits and shows what the change does, not only which lines moved: who calls the changed code, where its values flow, and which inputs now produce a different result, branch or exception. It never runs the analyzed code, needs no LLM and writes one offline HTML report.
 
-## How this project is built
+**Status:** pre-release (v0.5). Rust core, local-first, Apache-2.0.
 
-RippleDiff is a vibe-coding project, and we say so openly. The design documents, fixtures, prototype and code are written largely with AI coding assistants, directed and reviewed by the maintainer. Nothing about this is hidden: commits made with an assistant carry a `Co-Authored-By` trailer.
-
-This applies to how the tool is built, not to what it does. RippleDiff itself uses no LLM at runtime. Its results come from deterministic analysis and are checked against trusted fixtures and oracles, not taken on trust. Treat the code like any other young open-source project: read it, run the tests and report what is wrong.
-
-## What works today (v0.5)
-
-`ripplediff analyze` compares two commits of a local Git repository and writes `analysis.json`:
-
-- reads both commits as immutable snapshots (no checkout, hooks or filters), in merge-base or direct mode;
-- finds added, removed and modified modules, classes and functions; formatting-only edits are flagged, not counted;
-- builds the call graph of each snapshot with [PyCG 2.0](https://github.com/vitsalis/PyCG), with source evidence for every call site and explicit unresolved calls;
-- lists the direct and transitive callers of each changed symbol, with distance, resolution and one shortest path;
-- follows the changed function's returned value through assignments, arguments (bound to the right parameter), returns, conditions and the code they guard, including implicit calls such as `__str__` in an f-string;
-- tells for each caller whether the returned value reaches its code: `PROVEN`, `NONE` (fully modeled, value not used; side effects are not excluded) or `UNKNOWN` (flow not fully modeled, with the reason in `RD401` diagnostics);
-- aligns nodes of the two snapshots (unchanged, modified, added, removed) and lists added and removed call relations;
-- groups changed symbols into independent change sets (`change_sets` in `analysis.json`);
-- on request (`--scenario`), evaluates an entry function in both versions with your inputs and stubs, records every intermediate value and branch, and compares them: `SAME`, `DIFFERENT` or `NOT_COMPARABLE`, with `NOT_EXECUTED` branches and execution status changes shown explicitly.
-
-- writes `report.html`, one offline file with the interactive report (see below);
-- writes `summary.md`, a compact Markdown summary with one section per change set and small Mermaid diagrams, for a pull request comment or a CI job summary.
-
-It never imports or runs the analyzed code: simulation walks the syntax tree with a bounded evaluator for a small Python subset ([ADR 0002](docs/adr/0002-simulation-runtime.md)).
-
-### Interactive report
-
-`report.html` opens from disk in a browser with no network access and no server:
-
-- pages: a pull request can contain unrelated changes, so changes whose impact overlaps (shared callers or shared value flow) form a change set, and each change set has its own page (`#/change/<symbol>`, linkable, browser back works); an overview lists them with callers, value flow, conditions reached and scenario results; with one change set the report opens on it directly;
-- changed symbols and their callers, filtered by change status and by value flow (proven, none, unknown);
-- a graph of the value flow or the callers in Before, Compare (added and removed nodes and edges marked) or After mode, with scenario values on the nodes (`30.0 → 20.0`, `False → True`);
-- an inspector with the old and new source of the selected node, its id, location, call evidence and the reason when flow is not fully modeled;
-- a scenario editor: change inputs and stubs, and both versions are recomputed in the browser by the same evaluator compiled to WebAssembly; results are tagged with a revision, so values of an older edit are never shown as current;
-- a comparison table (differences, branches, all) and a sweep that runs a scenario for many values of one input;
-- case filters on saved scenarios and sweep results: show only cases where a branch changed or the output changed;
-- scenario import (loaded into the editor, never run automatically) and export as JSON;
-- **Explore all functions**: one button generates values for every function on the page, runs both versions and shows, per function, how many cases changed the output, the branch or the exception; which input values trigger the changes; and each case, which opens in the editor.
-
-The page has a Content-Security-Policy that blocks network access; repository text is embedded as inert JSON and rendered as text. It contains source code and values from the repository: share it like the code itself. `--no-html` skips it.
-
-### Build and run
-
-Needs Git and Rust 1.100 (pinned in `rust-toolchain.toml`, installed automatically by rustup).
+## Install
 
 ```bash
-cargo build --release
-./target/release/ripplediff analyze --repo /path/to/repo --base origin/main --head HEAD
-./target/release/ripplediff analyze --repo . --base a1b2c3 --head d4e5f6 --comparison direct --out ./report
+pip install ripplediff
 ```
 
-Options: `--artifact-url <https URL>` (link in `summary.md`), `--strict` (exit code 5 when the analysis is partial), `--comparison merge-base|direct`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files), `--symbol <name>`, `--source-root <dir>` (for `src/` layouts), `--max-nodes <n>`, `--scenario <file>` (repeatable), `--graph scope|full` (default `scope`: only the symbols in scope and their direct callees), `--explore` (generate cases for every function in scope, see below), `--explore-cases <n>`, `--no-html`.
+The wheel contains the `ripplediff` executable and needs neither Rust nor Node. Git must be installed. To build from source: `cargo build --release` (Rust 1.100, pinned in `rust-toolchain.toml`).
 
-Exit codes: `0` report written (the analysis may be partial, see `completeness`), `2` invalid input (repository, refs, missing merge-base, output directory, scenario), `3` analysis failure, `4` report write failure, `5` analysis partial with `--strict`. A zero exit code is not a statement that the change is safe.
-
-### Install
-
-No release has been published yet. Build from source with `cargo build --release`, or build a wheel with [Maturin](https://www.maturin.rs/) (`pip install maturin && maturin build --release`) and `pip install` it: the wheel contains the `ripplediff` executable, LICENSE, NOTICE and an SBOM, and needs neither Rust nor Node. Wheels have been built and smoke-tested on Linux x86_64 so far; `.github/workflows/release.yml` builds and smoke-tests the other platforms on demand and never publishes.
-
-### In CI
-
-`examples/ci/github-actions.yml` runs RippleDiff on `pull_request` with a read-only token (no `pull_request_target`), uploads the report directory as an artifact and appends `summary.md` to the job summary. `examples/ci/Jenkinsfile` does the same in a multibranch pipeline. Both pin the tool version; the analyzed code is never executed.
-
-The output format is described by [`docs/schema/analysis.schema.json`](docs/schema/analysis.schema.json) (schema 0.4, unstable before 1.0). Node ids follow [ADR 0003](docs/adr/0003-stable-node-ids.md).
-
-Try it on the checkout fixture:
+## Quick start
 
 ```bash
-fixtures/checkout/make_repo.sh /tmp/checkout-repo
-./target/release/ripplediff analyze --repo /tmp/checkout-repo --base HEAD~1 --comparison direct --out /tmp/checkout-report
+# The contribution of the current branch, as a pull request would show it
+ripplediff analyze --repo . --base origin/main --explore
+
+# Two exact commits; a src/ layout
+ripplediff analyze --repo . --base a1b2c3 --head d4e5f6 --comparison direct --source-root src --explore
 ```
 
-### Scenarios
+Open `ripplediff-report/report.html` in a browser. The directory also holds `analysis.json` (machine-readable, [schema](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/schema/analysis.schema.json)) and `summary.md` (for a pull request comment or a CI job summary).
 
-A scenario names an entry function, its inputs and stubs for calls that cannot be simulated ([`docs/schema/scenario.schema.json`](docs/schema/scenario.schema.json)):
+## What it shows
+
+- **Impact.** Added, removed and modified functions, classes and modules (formatting-only edits are not changes), their direct and transitive callers from a call graph of each commit ([PyCG](https://github.com/vitsalis/PyCG)), and independent change sets when a pull request mixes unrelated changes.
+- **Value flow.** Where a changed function's result goes: assignments, arguments, returns, conditions and the code they guard, and for each caller whether the value reaches it (`PROVEN`, `NONE` or `UNKNOWN` with the reason).
+- **Before/after values.** A scenario runs an entry function in both versions with your inputs and records every intermediate value and branch. The report recomputes it in the browser as you edit inputs.
+- **Explore.** `--explore` (or the report's *Explore all functions* button) generates inputs for the changed functions, their callers and callees: boundary numbers from the code and their neighbours, strings the code compares against, Enum members, dataclass fields, dates, containers, and return values for calls it cannot simulate. It runs each case on both versions and lists the inputs whose output, branch or exception differs.
+
+Explore on humanize [#173](https://github.com/python-humanize/humanize/pull/173) found the regression the PR introduced, without a single scenario: `naturaldelta(timedelta(days=-1, seconds=86399))` returns `'a day'` before and `'a second'` after. Pilots on 14 open-source projects are in [docs/PILOT.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/PILOT.md).
+
+## How it works
+
+RippleDiff reads both commits as immutable snapshots (no checkout, hooks or filters), parses them with Ruff's parser and builds a call graph and value flow per function. Simulation walks the syntax tree with a bounded evaluator for a large Python subset, checked against CPython: numbers, strings, containers, Enums, dataclasses and classes, Decimal and dates, closures and decorators, exceptions and formatting. Anything outside it (network, files, sets, generators, async) gives `UNKNOWN` with a reason, never a guessed value. Details: [docs/SIMULATION.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/SIMULATION.md).
+
+The report is a single file that opens from disk with no server and no network access (its Content-Security-Policy blocks it). It contains source code and values from the repository: share it like the code itself.
+
+## Scenarios
 
 ```json
 {
@@ -90,34 +58,35 @@ A scenario names an entry function, its inputs and stubs for calls that cannot b
 }
 ```
 
-`ripplediff scenario-template --repo . --base origin/main --entry shop.api.checkout` writes a skeleton with the entry's parameters and the boundary calls that need a stub (`FILL_ME` placeholders). Run scenarios with `analyze --scenario <file>`; results are in `scenario_runs` of `analysis.json`, one line per scenario on stdout.
+`ripplediff scenario-template --repo . --base origin/main --entry shop.api.checkout` writes a skeleton with the entry's parameters and the calls that need a stub. Run scenarios with `analyze --scenario <file>` (repeatable). A parameter without an input uses its literal default; a call without a stub to code outside the subset makes dependent values `UNKNOWN`. See the [scenario schema](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/schema/scenario.schema.json).
 
-Rules: integers bind as `int`, numbers with a decimal point as `float`. Inputs are shared by both versions unless `inputs_before` / `inputs_after` override them. A parameter without input uses its literal default; otherwise it stays unknown, never invented. A call without a stub to code outside the subset makes dependent values `UNKNOWN`; independent values stay valid. Stubs and defaults are listed as assumptions. The checkout fixture has four ready scenarios in `fixtures/checkout/scenarios/`.
+## In CI
 
-### Exploration
+[`examples/ci/github-actions.yml`](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/examples/ci/github-actions.yml) runs RippleDiff on `pull_request` with a read-only token, uploads the report as an artifact and appends `summary.md` to the job summary; [`examples/ci/Jenkinsfile`](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/examples/ci/Jenkinsfile) does the same in Jenkins. The analyzed code is never executed.
 
-`analyze --explore` writes scenarios for you. For every function of each change set it builds values per parameter from the annotation and the code: numeric literals the function and its callees compare against, their neighbours (`9, 10, 11` for `qty > 10`), literal defaults, and `0`, `1`, `-1`; calls that cannot be simulated get a few stub values (values from `--scenario` stubs stay fixed). Small grids run in full, larger ones as one-factor-at-a-time plus a seeded sample, at most `--explore-cases` cases (64) per function, so the output is deterministic. Each case is marked `output_changed`, `branch_changed`, `error_changed` or `unknown`. Values are generated for `int`, `float`, `bool`, `str` (strings the code compares against first), Enum classes (every member), `Literal[...]` (exactly those values), `list[T]` / `Sequence[T]`, `tuple[...]`, `dict[K, V]` (a few small containers from the element values), dataclasses and NamedTuples (field by field, as `order.status`, `order.total`, ...), `Decimal` (constants of the code and one unit of their last digit either side), `date` / `datetime` / `timedelta` (constants and offsets the code adds, a day or second either side), `Optional[...]`; calls to the clock become stub dimensions / `T | None` (adds `None`) and unannotated parameters; functions with other parameter types, `*args` or methods are listed as skipped. The report runs the same exploration in the browser with the button "Explore all functions".
+Exit codes: `0` report written (the analysis may be partial, see `completeness`), `2` invalid input, `3` analysis failure, `4` report write failure, `5` partial analysis with `--strict`. A zero exit code is not a statement that the change is safe.
 
-Simulation subset: `int`, `float`, `bool`, `None`, `str`, Enum members, `list`, `tuple`, `dict`, `range`, `decimal.Decimal`, `datetime.date`, `datetime.datetime`, `datetime.timedelta` and instances of classes from the analyzed code; arithmetic, comparisons (chained), `is`/`is not`, `in`/`not in` (literal tuples, lists and sets, and substrings), `not`, `and`/`or`, conditional expressions; assignments (`=`, `+=`, annotated, tuple unpacking, `x[i] = v`, `d[k] += 1`); `if/elif/else`, `for` and `while` (with `break`, `continue`, `else`; bounded by the step budget), `return`, `raise`; list and dict comprehensions, and generator expressions passed to `sum`, `min`, `max`, `any`, `all` (lazily), `sorted`, `list`, `tuple`, `str.join`; indexing, slicing, `in`; list methods `append`, `extend`, `insert`, `pop`, `index`, `count`, `copy` and dict methods `get`, `keys`, `values`, `items`, `pop`, `setdefault`, `update`, `copy`, with aliasing as in Python; calls to functions in the snapshot with positional, keyword and literal-default arguments; `min`, `max`, `abs`, `len`, `str`, `int`, `float`, `bool`, `round`, `sum` (CPython 3.12+ compensated float summation), `any`, `all`, `sorted`, `list`, `tuple`, `dict()`, `range`, `enumerate`, `zip` (also with ndigits, half to even like CPython); f-strings with `!s`/`!r` and the format specs `d` and `.Nf`; str concatenation and repetition and the ASCII methods `lower`, `upper`, `strip`, `lstrip`, `rstrip`, `startswith`, `endswith`, plus `split`, `replace`, `join`. Module constants (a top-level name assigned once to a literal or an expression of literals and earlier constants, never `global` or deleted) are read directly or through imports, and exploration uses them as boundaries. Enum classes (`Enum`, `IntEnum`, `StrEnum`, `int`/`str` mixins) are found in the code without running it: literal and `auto()` members, aliases, `.name`, `.value`, `Class(value)`, imports and re-exports. In a scenario a str is a JSON string, a list a JSON array, a dict a JSON object (or `{"dict": [[key, value], ...]}` for non-str keys), a tuple `{"tuple": [...]}` and a member `{"enum": "pkg.module.Class.MEMBER"}`, looked up in each version. Module constants may be lists, tuples and dicts; a name changed in place anywhere in its module is not a constant. Classes: `@dataclass` (generated `__init__`, `__eq__`, `__repr__`, `frozen`, `order`, literal defaults, `__post_init__`), `NamedTuple` (a tuple with named fields) and plain classes whose `__init__` runs in the evaluator; attributes, methods, `@property`, `@staticmethod`, class constants, single inheritance and `isinstance`. Classes with custom comparison, truthiness or attribute dunders, metaclasses, other decorators or unknown bases stay `UNKNOWN`. In a scenario an instance is `{"object": "pkg.models.Order", "fields": {...}}`: attributes are set directly and `__init__` does not run (dataclass defaults fill missing fields). `Decimal` follows the default context (28 digits, `ROUND_HALF_EVEN`) with exponents kept as in CPython (`1.10 + 2.2 == Decimal('3.30')`), `quantize` with any `ROUND_*` mode, `normalize`, `round`, `int`, `float`, `str` and `.Nf` formatting; constants such as `VAT = Decimal("0.20")` are read. Dates are naive (no time zones): construction and validation, arithmetic with `timedelta`, comparisons, attributes, `weekday`, `isoformat`, `fromisoformat`, `replace`, `strftime` with `%Y %m %d %H %M %S %f`, `total_seconds`. The clock (`date.today()`, `datetime.now()`) is never read: give it a stub named `datetime.date.today` or `datetime.datetime.now`. In a scenario: `{"decimal": "1.10"}`, `{"date": "2024-01-31"}`, `{"datetime": "2024-01-31T10:00:00"}`, `{"timedelta": {"days": 1, "seconds": 30}}`. Sets, `try`/`with`, lambdas and other methods are outside the subset and give `UNKNOWN` with a reason (stub a method to supply its value). Semantics are tested against CPython.
+## Options
 
-### Developing the report
+`--base <ref>` (required), `--head <ref>` (default `HEAD`), `--comparison merge-base|direct`, `--repo <dir>`, `--source-root <dir>`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files), `--symbol <name>`, `--scenario <file>`, `--explore`, `--explore-cases <n>` (default 64), `--graph scope|full`, `--max-nodes <n>`, `--no-html`, `--artifact-url <https URL>`, `--strict`. `ripplediff analyze --help` describes each.
 
-The report embeds generated assets from `assets/report/`: `app.js` and `app.css` (built from `frontend/`, React + React Flow + dagre) and `simulator.wasm` (built from `wasm/`, the evaluator for wasm32). After changing the evaluator, the slice bundle or the frontend, run `scripts/build-report-assets.sh` (needs the `wasm32-unknown-unknown` Rust target, Node.js and npm) and commit the outputs. The browser test (`tests/report.rs`, `tests/e2e/report.e2e.mjs`) checks that simulation in the page equals the native run, so a stale asset fails it.
+## Limitations
 
-### Known limitations of v0.4
+- Python only; other languages are planned through adapters.
+- Dynamic dispatch, `getattr` with computed names, dynamic imports and calls outside the snapshot are unresolved or external, never guessed.
+- Explore cannot build objects whose constructors take other complex objects (for example a framework's request context) and skips functions that need them.
+- Reports grow with the scope: a helper with hundreds of callers in a large package gives a report of tens of MB (it still opens in about a second; the graph shows the nearest nodes first).
 
-- Python only. Dynamic dispatch, `getattr`, dynamic imports and calls into code outside the snapshot appear as unresolved or external, never as guessed targets.
-- Value flow starts from all returns of a changed function, not only the changed expressions.
-- Object state is not tracked: a value written to an attribute or container is used (`PROVEN`) but not followed further, and the function is reported in `RD401`. Comprehensions, lambdas, `global`, `match` and `:=` are approximated or not modeled and also reported.
-- A value passed to code outside the snapshot (for example a logging call) is a boundary; the call's result is assumed to possibly depend on it (`POSSIBLE`).
-- Reports grow with the scope: one changed helper with 208 callers in a 34k-line package gives a 26 MB `analysis.json` and a 35 MB `report.html` (which still opens in about a second; the graph shows the 100 nearest nodes by default).
+## How this project is built
 
-## Repository map
+RippleDiff is a vibe-coding project, and we say so openly. The design documents, fixtures, prototype and code are written largely with AI coding assistants, directed and reviewed by the maintainer. Nothing about this is hidden: commits made with an assistant carry a `Co-Authored-By` trailer.
 
-- [SDD](docs/SDD.md): V1 design baseline; [roadmap](docs/ROADMAP.md); [test plan](docs/TEST_PLAN.md); [open-source policy](docs/OPEN_SOURCE.md).
-- [ADRs](docs/adr/): engine selection (0001), simulation runtime (0002), stable node ids (0003).
-- Research: [reuse audit](research/REUSE.md), [R0 report](research/r0/REPORT.md) (static analysis engines), [R1 report](research/r1/REPORT.md) (simulation runtime).
-- `fixtures/checkout`: synthetic fixture with a trusted oracle (`python fixtures/checkout/check_oracle.py`).
-- `prototype/report.html`: hand-authored UI concept, not generated output.
+This applies to how the tool is built, not to what it does. RippleDiff itself uses no LLM at runtime. Its results come from deterministic analysis and are checked against trusted fixtures and oracles, not taken on trust. Treat the code like any other young open-source project: read it, run the tests and report what is wrong.
 
-Do not represent this repository as a released package or publish packages before the release gates in the roadmap are met.
+## Documentation
+
+[Design (SDD)](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/SDD.md) · [Roadmap](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/ROADMAP.md) · [Report guide](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/REPORT_GUIDE.md) · [Simulation subset](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/SIMULATION.md) · [Pilots](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/PILOT.md) · [Test plan](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/TEST_PLAN.md) · [ADRs](https://github.com/canyoupleasecreateanaccount/RippleDiff/tree/HEAD/docs/adr) · [Changelog](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/CHANGELOG.md) · [Contributing](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/CONTRIBUTING.md) · [Security](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/SECURITY.md) · [Open-source policy](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/OPEN_SOURCE.md)
+
+Developing the report: the HTML report embeds `assets/report/` (`app.js`, `app.css` from `frontend/`, and `simulator.wasm` from `wasm/`). After changing the evaluator or the frontend, run `scripts/build-report-assets.sh` (needs the `wasm32-unknown-unknown` target, Node.js and npm) and commit the outputs; the browser test fails on stale assets.
+
+Licensed under [Apache-2.0](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/LICENSE). Copyright Yurii Abramenko.

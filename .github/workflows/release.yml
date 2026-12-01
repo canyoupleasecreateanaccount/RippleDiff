@@ -1,10 +1,17 @@
-# Build release wheels for the platform matrix and smoke-test each one.
-# Manual only, and it never publishes: uploading to PyPI or a GitHub release
-# is a separate, explicitly approved step (docs/OPEN_SOURCE.md).
+# Build release wheels for the platform matrix and an sdist, and smoke-test
+# each wheel. Manual only. Publishing to PyPI happens only when the run is
+# started with `publish: true` and a maintainer approves the `pypi`
+# environment; it uses PyPI trusted publishing (OIDC), so no token is stored
+# (docs/RELEASING.md).
 name: Release build
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the built distributions to PyPI (needs approval of the pypi environment)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -51,3 +58,52 @@ jobs:
           name: wheel-${{ matrix.target }}
           path: dist/*.whl
           retention-days: 30
+
+  sdist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build sdist
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          retention-days: 30
+
+  publish:
+    if: ${{ inputs.publish }}
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Configure this environment with required reviewers, and register this
+    # workflow as a trusted publisher of the project on PyPI.
+    environment:
+      name: pypi
+      url: https://pypi.org/project/ripplediff/
+    permissions:
+      id-token: write
+      actions: read
+    steps:
+      - name: Download this run's distributions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --dir artifacts
+          mkdir dist
+          find artifacts -type f \( -name '*.whl' -o -name '*.tar.gz' \) -exec mv {} dist/ \;
+          ls -l dist
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Check and publish
+        run: |
+          python -m pip install "twine==7.0.0" "uv==0.13.10"
+          python -m twine check --strict dist/*
+          uv publish --trusted-publishing always dist/*

@@ -25,3 +25,13 @@ The fixture is stored as `before/` and `after/` directories. Tests that need rea
 
 ## Metrics
 Annotated edges: precision=TP/(TP+FP), recall=TP/(TP+FN), report unknown separately, avoid counting possible edges as proven. 100% exact expected edges for supported synthetic fixtures; not a claim for arbitrary repositories. Compare scenario values, execution status and branch IDs to trusted oracle. Capture source evidence per node and edge. Browser smoke across Chromium/Firefox on file://, offline, keyboard controls, code injection negative tests. Determinism on identical SHA inputs. Measure performance only on documented machine.
+
+## Coverage
+
+Line coverage of the Rust code is measured with
+[cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) over the whole
+test suite (`cargo llvm-cov --release --summary-only`); the CI job summary
+shows it. At v0.5: 77% of lines overall; the evaluator and value model
+(`eval.rs`, `value.rs`) about 68%, exploration 71%, analysis, diff, report
+and CLI modules above 90%. Semantics of the evaluator are additionally
+checked case by case against CPython (`*_match_cpython` tests).

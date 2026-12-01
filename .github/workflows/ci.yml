@@ -49,3 +49,25 @@ jobs:
           rustup target add wasm32-unknown-unknown
           scripts/build-report-assets.sh
           git diff --exit-code -- assets/report
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain and coverage tools
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup component add llvm-tools-preview
+          cargo install cargo-llvm-cov --version 0.9.2 --locked
+      - name: Line coverage
+        run: |
+          cargo llvm-cov --locked --summary-only | tee coverage.txt
+          {
+            echo '### Line coverage'
+            echo '```'
+            cat coverage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

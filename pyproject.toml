@@ -16,12 +16,28 @@ classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",
   "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Programming Language :: Rust",
   "Topic :: Software Development :: Quality Assurance",
+  "Topic :: Software Development :: Testing",
 ]
 
 [project.urls]
+Homepage = "https://github.com/canyoupleasecreateanaccount/RippleDiff"
 Repository = "https://github.com/canyoupleasecreateanaccount/RippleDiff"
+Documentation = "https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/REPORT_GUIDE.md"
+Issues = "https://github.com/canyoupleasecreateanaccount/RippleDiff/issues"
+Changelog = "https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/CHANGELOG.md"
 
 [tool.maturin]
 # Package the Rust command-line tool as a platform wheel; the `ripplediff`

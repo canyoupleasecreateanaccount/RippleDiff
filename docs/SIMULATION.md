@@ -1,0 +1,108 @@
+# Simulation subset
+
+RippleDiff never imports or runs the analyzed code. Scenarios and
+exploration evaluate an entry function in both versions with a bounded
+evaluator that walks the syntax tree ([ADR 0002](adr/0002-simulation-runtime.md)).
+What it cannot model gives `UNKNOWN` with a reason, never a guessed value.
+Semantics are tested against CPython (`tests/cli.rs`, the `*_match_cpython`
+tests).
+
+## Values
+
+`int` (arbitrary precision), `float`, `bool`, `None`, `str`, `list`,
+`tuple`, `dict`, `range`, Enum members, `decimal.Decimal`,
+`datetime.date`, `datetime.datetime`, `datetime.timedelta`, functions
+(closures, lambdas, bound methods, `functools.partial`) and instances of
+classes from the analyzed code.
+
+## Expressions and statements
+
+- Arithmetic, bitwise operators, `~`, comparisons (chained), `is`, `in`,
+  `not`, `and`/`or`, conditional expressions, the walrus operator.
+- Assignments: `=`, augmented, annotated, tuple unpacking with a starred
+  target, `x[i] = v`, attributes, `del`.
+- `if`/`elif`/`else`, `for` and `while` with `break`, `continue` and
+  `else` (bounded by a step budget), `return`, `raise`, `assert`,
+  `try`/`except`/`else`/`finally` with the builtin exception hierarchy,
+  `with` on context managers of the analyzed code, imports inside
+  functions.
+- List and dict comprehensions; generator expressions passed to `sum`,
+  `min`, `max`, `any`, `all` (lazily), `sorted`, `list`, `tuple`,
+  `str.join`.
+- Indexing and slicing; f-strings, `%`-formatting, `str.format` and
+  `format()` with the format spec mini-language for int, float and str.
+- Caught builtin exceptions raised by the analyzed code are objects:
+  `str(e)`, `repr(e)`, `type(e).__name__`, `raise e`.
+
+## Builtins and methods
+
+`len`, `abs`, `min`, `max` and `sorted` (with `key`, `reverse`,
+`default`), `sum` (CPython 3.12+ compensated float summation), `any`,
+`all`, `round` (half to even, any `ndigits`), `divmod`, `int` (also with a
+base), `float`, `str`, `bool`, `repr`, `list`, `tuple`, `dict`, `range`,
+`enumerate`, `zip`, `reversed`, `map`, `filter`, `isinstance`, `type`,
+`getattr`, `hasattr`, `callable`, `slice`, `format`, `typing.cast`,
+`operator.index` and the `math` module.
+
+str methods: case conversion, `strip` family, `split`/`rsplit`,
+`partition`, `replace`, `find`/`index`/`count`, `startswith`/`endswith`
+(also with a tuple), `zfill`, `center`/`ljust`/`rjust`, `is*` checks,
+`join`, `splitlines`, `removeprefix`/`removesuffix` and more. list:
+`append`, `extend`, `insert`, `pop`, `remove`, `index`, `count`, `copy`,
+`sort`, `reverse`, `clear`. dict: `get`, `keys`, `values`, `items`, `pop`,
+`popitem`, `setdefault`, `update`, `copy`, `clear`. tuple: `count`,
+`index`. Containers alias as in Python.
+
+## Calls and classes
+
+Functions of the snapshot with positional, keyword, `*args`, `**kwargs`,
+keyword-only and default arguments (defaults of nested functions are
+evaluated when the `def` runs); call-site unpacking; decorators defined in
+the analyzed code and identity decorators (`functools.wraps`,
+`lru_cache`, ...).
+
+Classes: `@dataclass` (generated `__init__`, `__eq__`, `__repr__`,
+`frozen`, `order`, defaults, `__post_init__`), `NamedTuple`, plain
+classes whose `__init__` runs in the evaluator, properties and setters,
+static and class methods, class constants, single inheritance,
+`isinstance`, and custom `__eq__`, `__lt__`, `__str__`, `__repr__`,
+`__bool__`, `__len__`, `__getitem__`, `__contains__`, arithmetic dunders
+(with reflection and `NotImplemented`), `total_ordering`.
+
+Module constants (a top-level name assigned once to literals or
+expressions of earlier constants) are read directly or through imports.
+Enum classes (`Enum`, `IntEnum`, `StrEnum`, mixins) are read without
+running them.
+
+`Decimal` follows the default context (28 digits, `ROUND_HALF_EVEN`).
+Dates are naive. The clock (`date.today()`, `datetime.now()`) is never
+read: it is a stub.
+
+## When state becomes unknown
+
+A value that depends on an unknown value is unknown. A container changed
+with an unknown value (`out.append(x)` with `x` unknown), a statement call
+with an unknown result, and a function that stops early after receiving a
+mutable object make the function's or the run's result unknown: state
+that may be stale is never read as a known value.
+
+## Outside the subset
+
+Sets, generators and `yield`, `async`, `@contextmanager`, `global`,
+`match`, metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
+aware datetimes, I/O, network and the standard library beyond what is
+listed. Calls to them can be given a stub value in a scenario; exploration
+stubs calls into project code whose result is unknown.
+
+## Scenario values
+
+A str is a JSON string, a list a JSON array, a dict a JSON object (or
+`{"dict": [[key, value], ...]}` for non-str keys), a tuple
+`{"tuple": [...]}`, an Enum member `{"enum": "pkg.module.Class.MEMBER"}`,
+an instance `{"object": "pkg.models.Order", "fields": {...}}` (attributes
+set directly) or `{"new": "pkg.models.Order", "args": {...}}` (built by
+its constructor), `{"decimal": "1.10"}`, `{"date": "2024-01-31"}`,
+`{"datetime": "2024-01-31T10:00:00"}`, `{"timedelta": {"days": 1}}`,
+`{"int": "123456789012345678901234567890"}`. Integers bind as `int`,
+numbers with a decimal point as `float`. See
+[`schema/scenario.schema.json`](schema/scenario.schema.json).

@@ -173,5 +173,15 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           # The changelog section of this version, up to the next heading.
           awk -v v="$version" '$0 ~ "^## "v"( |$)" {on=1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "${{ github.repository }}" \
-            --title "RippleDiff $version" --notes-file notes.md --verify-tag
+          # The tag may come from a release published on the website: then
+          # attach the files to it (keeping its notes if it has any).
+          if gh release view "$GITHUB_REF_NAME" --repo "${{ github.repository }}" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --repo "${{ github.repository }}" --clobber
+            body=$(gh release view "$GITHUB_REF_NAME" --repo "${{ github.repository }}" --json body --jq .body)
+            if [ -z "$body" ]; then
+              gh release edit "$GITHUB_REF_NAME" --repo "${{ github.repository }}" --notes-file notes.md
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "${{ github.repository }}" \
+              --title "RippleDiff $version" --notes-file notes.md --verify-tag
+          fi

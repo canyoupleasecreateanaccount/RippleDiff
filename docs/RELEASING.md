@@ -37,6 +37,10 @@ workflow), the workflow only builds, unless `publish` is checked.
    git tag v0.6.0 && git push origin v0.6.0
    ```
 
+   Or on the website: Releases → Draft a new release → tag `v0.6.0`
+   (create it on publish), target `main` → Publish release. The workflow
+   attaches the distributions to that release.
+
 4. Approve the `pypi` environment when GitHub asks (if reviewers are set).
 5. Check `pip install ripplediff==0.6.0` and `ripplediff --version`.
 6. Set the next development version (`0.7.0-dev`) and start a new

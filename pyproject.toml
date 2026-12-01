@@ -11,7 +11,20 @@ license = "Apache-2.0"
 authors = [{ name = "Yurii Abramenko" }]
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.9"
-keywords = ["code review", "pull request", "static analysis", "impact analysis", "diff"]
+keywords = [
+  "code review",
+  "pull request",
+  "diff",
+  "behavioral diff",
+  "static analysis",
+  "change impact analysis",
+  "call graph",
+  "data flow",
+  "regression testing",
+  "python",
+  "ci",
+  "github actions",
+]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",

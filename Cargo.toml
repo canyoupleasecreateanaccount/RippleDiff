@@ -28,7 +28,7 @@ path = "src/lib.rs"
 # Call graph engine (ADR 0001), pinned to an exact commit.
 pycg-analysis = { git = "https://github.com/vitsalis/PyCG", rev = "b9c8fdfc6ce1b62ed2c3c46a4b6d93b321edcd1f", optional = true }
 # Parser version must match PyCG's pin (ADR 0001).
-ruff_python_ast = "=0.0.22"
+ruff_python_ast = "=0.0.23"
 ruff_python_parser = "=0.0.22"
 ruff_source_file = "=0.0.22"
 ruff_text_size = "=0.0.22"

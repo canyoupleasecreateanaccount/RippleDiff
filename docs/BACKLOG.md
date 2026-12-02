@@ -28,19 +28,23 @@ why it matters; nothing here is promised. Pilots that found an item are in
 
 ## Simulation (each item turns UNKNOWN into values)
 
-The fourth pilot (153 repositories, 446 pull requests) ranks the first
-reason a run became unknown; the top ones, by explored cases:
+The fourth pilot (153 repositories, 446 pull requests), rerun after the
+module-state, mutation-analysis, set, closure, generator and async work
+(unknown cases 63.7% -> 53.5%), ranks the first reason a run became
+unknown; the top ones, by explored cases:
 
-- Module-level names that are not constants (loggers, registries,
-  module-level objects and caches, names bound by imports of non-project
-  modules): 107k cases in 125 repositories. Read them as stub dimensions or
-  model the common read-only ones.
-- A callee that stops early after receiving a mutable object, which makes
-  that object's state unknown for the caller: 117k cases in 103
-  repositories. Track which attributes the callee could have changed
-  before it stopped instead of dropping the whole object.
-- Methods that need an object receiver (28k, 81 repositories) and calls
-  through attribute values (`self.handler(x)`, 24k, 60 repositories).
+- Module-level names that are not constants (93k cases, 119 repositories):
+  mostly imported stdlib modules used for environment state (`os`, `sys`,
+  `re`) and module objects built by code that is not a constructor call
+  with constant arguments. Next: stub dimensions for `sys.platform`,
+  `os.name`, `os.environ` in Explore.
+- A callee that stops early and may change a mutable object it received
+  (82k, 98): the mutation analysis is conservative about objects passed to
+  calls it cannot resolve.
+- Generators that may change state (28k, 56): the same analysis decides;
+  finer tracking of what a generator changes would let more of them run.
+- Methods that need an object receiver (25k, 80) and boundary calls
+  without stubs (26k, 84).
 - Iterating a set where order matters: CPython's hash order (and string
   hash randomization) would have to be modeled; order-independent set
   operations are simulated.

@@ -6,7 +6,7 @@
 [![Downloads](https://static.pepy.tech/badge/ripplediff)](https://pepy.tech/project/ripplediff)
 [![Downloads/month](https://img.shields.io/pypi/dm/ripplediff)](https://pypistats.org/packages/ripplediff)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/LICENSE)
-[![Coverage](https://img.shields.io/badge/coverage-77%25-yellowgreen)](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/TEST_PLAN.md)
+[![Coverage](https://img.shields.io/badge/coverage-85%25-green)](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/TEST_PLAN.md)
 [![No LLM](https://img.shields.io/badge/runtime-no%20LLM-lightgrey)](#how-this-project-is-built)
 
 **Interactive behavioral diff for Python pull requests.** RippleDiff compares two Git commits and shows what the change does, not only which lines moved: who calls the changed code, where its values flow, and which inputs now produce a different result, branch or exception. It never runs the analyzed code, needs no LLM and writes one offline HTML report.

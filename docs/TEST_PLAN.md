@@ -31,7 +31,17 @@ Annotated edges: precision=TP/(TP+FP), recall=TP/(TP+FN), report unknown separat
 Line coverage of the Rust code is measured with
 [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) over the whole
 test suite (`cargo llvm-cov --release --summary-only`); the CI job summary
-shows it. At v0.5: 77% of lines overall; the evaluator and value model
-(`eval.rs`, `value.rs`) about 68%, exploration 71%, analysis, diff, report
-and CLI modules above 90%. Semantics of the evaluator are additionally
-checked case by case against CPython (`*_match_cpython` tests).
+shows it. At v0.5: 77% of lines overall. Now: 85%; the value model
+(`value.rs`) 85%, exploration 86%, Decimal 89%, dates 95%, the evaluator
+(`eval.rs`) 76%, analysis, diff, report and CLI modules above 90%.
+
+Semantics of the evaluator are checked case by case against CPython: the
+`*_match_cpython` tests and `tests/batteries/*.py`. A battery is a Python
+module whose `CASES = [(function, [args]), ...]` lists calls;
+`batteries_match_cpython` runs every case through RippleDiff and CPython
+(one process per module) and requires the same value (type and repr) or
+exception type. About 1,000 cases: builtins and str methods, formatting,
+numbers and big ints, containers, statements and calls, classes,
+operators, module constants, Enum, Decimal and dates. To cover a new
+construct, add cases that settle; cases the evaluator leaves UNKNOWN do
+not belong in a battery.

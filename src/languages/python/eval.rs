@@ -279,6 +279,11 @@ pub struct Interp<'s> {
     /// The exception the analyzed code raised last (type, message) and,
     /// when it is known, the exception object a handler binds.
     user_raise: Option<(String, String, Option<Value>)>,
+    /// Which parameters each function may change in place.
+    mutation: super::mutation::MutationCache,
+    /// The last invoked function returned an unknown result without being
+    /// able to change state its caller reads.
+    contained_unknown: bool,
     /// The first reason in the run that a value is unknown which is not a
     /// consequence of an earlier unknown value.
     first_cause: Option<String>,
@@ -341,6 +346,8 @@ impl<'s> Interp<'s> {
             unknown_calls: Vec::new(),
             frame_blocked: false,
             user_raise: None,
+            mutation: Default::default(),
+            contained_unknown: false,
             first_cause: None,
         }
     }
@@ -513,22 +520,79 @@ impl<'s> Interp<'s> {
         // stops, the constructor's result is unknown, so only the other
         // arguments matter.
         let skip = usize::from(symbol.ends_with(".__init__"));
-        let mutable_arg = match &binding {
-            Binding::Named(ps) => ps.iter().any(|p| p.1.as_ref().is_some_and(is_mutable)),
-            Binding::Call { args, kwargs } => args
-                .iter()
-                .skip(skip)
-                .flatten()
-                .chain(kwargs.iter().filter_map(|(_, v)| v.as_ref()))
-                .any(is_mutable),
+        // Parameters that receive a mutable object (`None`: a parameter
+        // that cannot be named, such as an extra positional argument).
+        let mutable_params: Vec<Option<String>> = {
+            let names = self.snap.function(symbol).map(|(def, _, _)| {
+                let p = &def.parameters;
+                let positional: Vec<String> = p
+                    .posonlyargs
+                    .iter()
+                    .chain(p.args.iter())
+                    .map(|a| a.parameter.name.id.to_string())
+                    .collect();
+                let keyword: Vec<String> = positional
+                    .iter()
+                    .cloned()
+                    .chain(p.kwonlyargs.iter().map(|a| a.parameter.name.id.to_string()))
+                    .collect();
+                (
+                    positional,
+                    keyword,
+                    p.vararg.as_ref().map(|a| a.name.id.to_string()),
+                    p.kwarg.as_ref().map(|a| a.name.id.to_string()),
+                )
+            });
+            match &binding {
+                Binding::Named(ps) => ps
+                    .iter()
+                    .filter(|p| p.1.as_ref().is_some_and(is_mutable))
+                    .map(|p| Some(p.0.clone()))
+                    .collect(),
+                Binding::Call { args, kwargs } => {
+                    let mut out = Vec::new();
+                    for (i, a) in args.iter().enumerate().skip(skip) {
+                        if a.as_ref().is_some_and(is_mutable) {
+                            out.push(names.as_ref().and_then(|(pos, _, var, _)| {
+                                pos.get(i).cloned().or_else(|| var.clone())
+                            }));
+                        }
+                    }
+                    for (k, v) in kwargs {
+                        if v.as_ref().is_some_and(is_mutable) {
+                            out.push(names.as_ref().and_then(|(_, kw, _, kwarg)| {
+                                kw.iter()
+                                    .find(|n| *n == k)
+                                    .cloned()
+                                    .or_else(|| kwarg.clone())
+                            }));
+                        }
+                    }
+                    out
+                }
+            }
         };
         self.frame_blocked = false;
         let r = self.invoke_body(symbol, binding, depth);
-        if depth > 0
-            && mutable_arg
-            && std::mem::take(&mut self.frame_blocked)
-            && matches!(r, Ok(None))
-        {
+        let blocked = std::mem::take(&mut self.frame_blocked);
+        // Whether a stopped callee could have changed state the caller reads.
+        let (changes_args, changes_module) = if blocked && matches!(r, Ok(None)) {
+            match self.mutation.mutated(self.snap, symbol) {
+                None => (true, true),
+                Some(changed) => (
+                    mutable_params
+                        .iter()
+                        .any(|p| p.as_ref().is_none_or(|p| changed.contains(p))),
+                    changed.contains(super::mutation::EXTERNAL),
+                ),
+            }
+        } else {
+            (false, false)
+        };
+        // An unknown result whose side effects are all known: the caller
+        // may go on after a statement call.
+        self.contained_unknown = matches!(r, Ok(None)) && !changes_args && !changes_module;
+        if depth > 0 && !mutable_params.is_empty() && changes_args {
             // It may have changed the objects it received only partly: the
             // caller cannot go on with them.
             return Err(Abort::Budget(format!(
@@ -887,8 +951,13 @@ impl<'s> Interp<'s> {
                 Stmt::Expr(s) => {
                     // A call whose result is unknown may not have finished
                     // its side effects: stop rather than continue with state
-                    // that may be stale.
-                    if self.eval(f, &s.value, depth)?.is_none() && has_call(&s.value) {
+                    // that may be stale, unless the call was to a function
+                    // that cannot change such state.
+                    self.contained_unknown = false;
+                    let v = self.eval(f, &s.value, depth)?;
+                    let contained = std::mem::take(&mut self.contained_unknown)
+                        && matches!(s.value.as_ref(), Expr::Call(c) if !has_call_in_args(c));
+                    if v.is_none() && has_call(&s.value) && !contained {
                         let why = self
                             .reason
                             .clone()
@@ -6906,6 +6975,13 @@ fn is_mutable(v: &Value) -> bool {
         Value::Object(o) => !o.frozen,
         _ => false,
     }
+}
+
+/// A call's arguments or callee contain another call.
+fn has_call_in_args(c: &ast::ExprCall) -> bool {
+    has_call(&c.func)
+        || c.arguments.args.iter().any(has_call)
+        || c.arguments.keywords.iter().any(|k| has_call(&k.value))
 }
 
 /// The expression contains a call (or a `yield`/`await`).

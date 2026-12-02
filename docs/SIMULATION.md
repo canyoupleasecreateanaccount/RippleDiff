@@ -106,6 +106,14 @@ with an unknown result, and a function that stops early after receiving a
 mutable object make the function's or the run's result unknown: state
 that may be stale is never read as a known value.
 
+A callee that stops early is checked first: a conservative analysis of
+its code (and of the code it calls) says which parameters it may change
+in place (attribute or item assignment, in-place operators, methods not
+known to be read-only, passing the object to code that may change it) and
+whether it may change a module constant. When it can change neither what
+it received nor module state, the caller goes on with its objects known
+and only the call's result unknown.
+
 ## Outside the subset
 
 Sets, generators and `yield`, `async`, `@contextmanager`, `global`, `nonlocal`,

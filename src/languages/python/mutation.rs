@@ -1,0 +1,760 @@
+//! Which parameters a function may change in place.
+//!
+//! A conservative, flow-insensitive analysis of the function's syntax: a
+//! parameter may be changed when the function assigns to an attribute or
+//! item reachable from it (directly or through an alias), calls a method on
+//! it that is not known to be read-only, augments it in place, references it
+//! from a nested function, or passes it to a call that may change it. Calls
+//! into functions of the analyzed code, constructors and methods of `self`
+//! are analyzed recursively; any other call is assumed to change what it
+//! receives. The evaluator uses this to keep a caller's objects known when a
+//! callee stops early without being able to change them.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt, StmtFunctionDef};
+
+use super::enums::dotted;
+use super::eval::SimEnv;
+
+/// Parameters a function may change; `None` when any may be changed. The
+/// set holds [`EXTERNAL`] when the function may change a module constant.
+pub type Mutated = Option<BTreeSet<String>>;
+
+/// Marks a change to state outside the function's parameters that the
+/// evaluator reads as known (module constants).
+pub const EXTERNAL: &str = "\u{0}module";
+
+/// Builtins that never change their arguments.
+const PURE_BUILTINS: &[&str] = &[
+    "len",
+    "str",
+    "repr",
+    "int",
+    "float",
+    "bool",
+    "isinstance",
+    "issubclass",
+    "type",
+    "id",
+    "hash",
+    "sorted",
+    "min",
+    "max",
+    "sum",
+    "any",
+    "all",
+    "abs",
+    "round",
+    "list",
+    "tuple",
+    "dict",
+    "set",
+    "frozenset",
+    "enumerate",
+    "zip",
+    "reversed",
+    "print",
+    "format",
+    "getattr",
+    "hasattr",
+    "callable",
+    "range",
+    "divmod",
+    "ord",
+    "chr",
+    "hex",
+    "oct",
+    "bin",
+    "iter",
+    "next",
+    "ascii",
+    "bytes",
+    "pow",
+    "slice",
+    "vars",
+    "dir",
+];
+
+/// Methods that only read their receiver (on str, list, dict, tuple and the
+/// usual read accessors of other objects).
+const PURE_METHODS: &[&str] = &[
+    "get",
+    "keys",
+    "values",
+    "items",
+    "copy",
+    "count",
+    "index",
+    "find",
+    "rfind",
+    "rindex",
+    "startswith",
+    "endswith",
+    "lower",
+    "upper",
+    "casefold",
+    "title",
+    "capitalize",
+    "swapcase",
+    "strip",
+    "lstrip",
+    "rstrip",
+    "split",
+    "rsplit",
+    "splitlines",
+    "join",
+    "replace",
+    "format",
+    "format_map",
+    "isdigit",
+    "isalpha",
+    "isalnum",
+    "isspace",
+    "islower",
+    "isupper",
+    "istitle",
+    "isdecimal",
+    "isnumeric",
+    "isidentifier",
+    "isprintable",
+    "isascii",
+    "partition",
+    "rpartition",
+    "encode",
+    "decode",
+    "center",
+    "ljust",
+    "rjust",
+    "zfill",
+    "expandtabs",
+    "removeprefix",
+    "removesuffix",
+    "translate",
+    "issubset",
+    "issuperset",
+    "isdisjoint",
+    "union",
+    "intersection",
+    "difference",
+    "symmetric_difference",
+    "isoformat",
+    "strftime",
+    "date",
+    "time",
+    "weekday",
+    "isoweekday",
+    "toordinal",
+    "total_seconds",
+    "quantize",
+    "normalize",
+    "is_zero",
+    "bit_length",
+    "bit_count",
+    "is_integer",
+    "hex",
+    "to_bytes",
+];
+
+/// Decorators that keep the function as written (the analysis reads its body).
+const KEEP_DECORATORS: &[&str] = &[
+    "property",
+    "staticmethod",
+    "classmethod",
+    "setter",
+    "getter",
+    "wraps",
+    "lru_cache",
+    "cache",
+    "cached_property",
+    "abstractmethod",
+    "override",
+    "final",
+];
+
+#[derive(Default)]
+pub struct MutationCache {
+    done: HashMap<String, Mutated>,
+}
+
+impl MutationCache {
+    /// The parameters `symbol` may change.
+    pub fn mutated(&mut self, env: &dyn SimEnv, symbol: &str) -> Mutated {
+        let mut stack = Vec::new();
+        self.analyze(env, symbol, &mut stack)
+    }
+
+    fn analyze(&mut self, env: &dyn SimEnv, symbol: &str, stack: &mut Vec<String>) -> Mutated {
+        if let Some(m) = self.done.get(symbol) {
+            return m.clone();
+        }
+        // Recursion or a deep chain: anything may change.
+        if stack.iter().any(|s| s == symbol) || stack.len() > 24 {
+            return None;
+        }
+        let (def, _, _) = env.function(symbol)?;
+        let module = env.module_of(symbol).unwrap_or_default().to_owned();
+        stack.push(symbol.to_owned());
+        let result = Analysis::run(self, env, symbol, &module, def, stack);
+        stack.pop();
+        self.done.insert(symbol.to_owned(), result.clone());
+        result
+    }
+}
+
+/// Positional and keyword parameter names of a def, and its * and ** names.
+fn signature(def: &StmtFunctionDef) -> (Vec<String>, Vec<String>, Option<String>, Option<String>) {
+    let p = &def.parameters;
+    let positional = p
+        .posonlyargs
+        .iter()
+        .chain(p.args.iter())
+        .map(|a| a.parameter.name.id.to_string())
+        .collect();
+    let kwonly = p
+        .kwonlyargs
+        .iter()
+        .map(|a| a.parameter.name.id.to_string())
+        .collect();
+    (
+        positional,
+        kwonly,
+        p.vararg.as_ref().map(|a| a.name.id.to_string()),
+        p.kwarg.as_ref().map(|a| a.name.id.to_string()),
+    )
+}
+
+struct Analysis<'a, 'c> {
+    cache: &'c mut MutationCache,
+    env: &'a dyn SimEnv,
+    module: String,
+    /// The class of `self` when the function is a method.
+    owner: Option<String>,
+    first: Option<String>,
+    /// Local name -> parameters whose objects it may refer to.
+    aliases: BTreeMap<String, BTreeSet<String>>,
+    /// Names bound in the function (parameters included).
+    locals: BTreeSet<String>,
+    mutated: BTreeSet<String>,
+    all: bool,
+    stack: &'c mut Vec<String>,
+}
+
+impl<'a, 'c> Analysis<'a, 'c> {
+    fn run(
+        cache: &'c mut MutationCache,
+        env: &'a dyn SimEnv,
+        symbol: &str,
+        module: &str,
+        def: &StmtFunctionDef,
+        stack: &'c mut Vec<String>,
+    ) -> Mutated {
+        for d in &def.decorator_list {
+            let keep = dotted(&d.expression)
+                .is_some_and(|p| p.last().is_some_and(|last| KEEP_DECORATORS.contains(last)))
+                || matches!(&d.expression, Expr::Call(c) if dotted(&c.func).is_some_and(|p| p.last().is_some_and(|l| KEEP_DECORATORS.contains(l))));
+            if !keep {
+                return None;
+            }
+        }
+        let (positional, kwonly, vararg, kwarg) = signature(def);
+        let owner = symbol
+            .rsplit_once('.')
+            .map(|(o, _)| o.to_owned())
+            .filter(|o| env.enums().record_def(o).is_some() && env.is_method(symbol));
+        let mut aliases = BTreeMap::new();
+        for name in positional
+            .iter()
+            .chain(kwonly.iter())
+            .chain(vararg.iter())
+            .chain(kwarg.iter())
+        {
+            aliases.insert(name.clone(), BTreeSet::from([name.clone()]));
+        }
+        let mut locals: BTreeSet<String> = aliases.keys().cloned().collect();
+        {
+            struct Stores<'x>(&'x mut BTreeSet<String>);
+            impl Visitor<'_> for Stores<'_> {
+                fn visit_expr(&mut self, e: &Expr) {
+                    if let Expr::Name(n) = e
+                        && n.ctx == ExprContext::Store
+                    {
+                        self.0.insert(n.id.to_string());
+                    }
+                    walk_expr(self, e);
+                }
+                fn visit_stmt(&mut self, s: &Stmt) {
+                    match s {
+                        Stmt::FunctionDef(f) => {
+                            self.0.insert(f.name.id.to_string());
+                        }
+                        Stmt::ClassDef(c) => {
+                            self.0.insert(c.name.id.to_string());
+                        }
+                        Stmt::Import(i) => {
+                            for a in &i.names {
+                                let n = a.asname.as_ref().unwrap_or(&a.name).id.to_string();
+                                self.0.insert(n.split('.').next().unwrap_or_default().to_owned());
+                            }
+                        }
+                        Stmt::ImportFrom(i) => {
+                            for a in &i.names {
+                                self.0.insert(a.asname.as_ref().unwrap_or(&a.name).id.to_string());
+                            }
+                        }
+                        _ => walk_stmt(self, s),
+                    }
+                }
+            }
+            Stores(&mut locals).visit_body(&def.body);
+        }
+        let mut a = Analysis {
+            cache,
+            env,
+            module: module.to_owned(),
+            owner,
+            first: positional.first().cloned(),
+            locals,
+            aliases,
+            mutated: BTreeSet::new(),
+            all: false,
+            stack,
+        };
+        // Twice, so aliases made later in a loop reach earlier uses.
+        for _ in 0..2 {
+            a.visit_body(&def.body);
+            if a.all {
+                return None;
+            }
+        }
+        Some(a.mutated)
+    }
+
+    /// Parameters an expression's value may refer to.
+    fn refs(&self, e: &Expr) -> BTreeSet<String> {
+        struct Names<'x>(&'x BTreeMap<String, BTreeSet<String>>, BTreeSet<String>);
+        impl Visitor<'_> for Names<'_> {
+            fn visit_expr(&mut self, e: &Expr) {
+                if let Expr::Name(n) = e
+                    && let Some(ps) = self.0.get(n.id.as_str())
+                {
+                    self.1.extend(ps.iter().cloned());
+                }
+                walk_expr(self, e);
+            }
+        }
+        let mut v = Names(&self.aliases, BTreeSet::new());
+        v.visit_expr(e);
+        v.1
+    }
+
+    /// The parameters behind the root name of `a.b[c].d`.
+    fn root_refs(&self, e: &Expr) -> BTreeSet<String> {
+        let mut cur = e;
+        loop {
+            match cur {
+                Expr::Attribute(a) => cur = &a.value,
+                Expr::Subscript(s) => cur = &s.value,
+                Expr::Starred(s) => cur = &s.value,
+                Expr::Name(n) => {
+                    return self.aliases.get(n.id.as_str()).cloned().unwrap_or_default();
+                }
+                _ => return self.refs(cur),
+            }
+        }
+    }
+
+    /// Whether the root name of `a.b[c]` is a module constant (state the
+    /// evaluator reads as known).
+    fn root_is_constant(&self, e: &Expr) -> bool {
+        let mut cur = e;
+        loop {
+            match cur {
+                Expr::Attribute(a) => cur = &a.value,
+                Expr::Subscript(s) => cur = &s.value,
+                Expr::Starred(s) => cur = &s.value,
+                Expr::Name(n) => {
+                    let name = n.id.as_str();
+                    return !self.locals.contains(name)
+                        && self
+                            .env
+                            .enums()
+                            .resolve(&self.module, &[name])
+                            .is_some_and(|full| self.env.enums().constant(&full).is_some());
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Changes to what `e` refers to: its parameters, or module state.
+    fn changes(&mut self, e: &Expr) {
+        let r = self.root_refs(e);
+        self.mutated.extend(r);
+        if self.root_is_constant(e) {
+            self.mutated.insert(EXTERNAL.to_owned());
+        }
+    }
+
+    fn bind(&mut self, target: &Expr, refs: &BTreeSet<String>) {
+        match target {
+            Expr::Name(n) => {
+                if !refs.is_empty() {
+                    self.aliases
+                        .entry(n.id.to_string())
+                        .or_default()
+                        .extend(refs.iter().cloned());
+                }
+            }
+            Expr::Tuple(t) => t.elts.iter().for_each(|e| self.bind(e, refs)),
+            Expr::List(t) => t.elts.iter().for_each(|e| self.bind(e, refs)),
+            Expr::Starred(s) => self.bind(&s.value, refs),
+            // Storing into something reachable from a parameter changes it.
+            Expr::Attribute(_) | Expr::Subscript(_) => self.changes(target),
+            _ => {}
+        }
+    }
+
+    /// Whether the call `callee` changes its argument at `position` / `keyword`.
+    fn callee_mutates(
+        &mut self,
+        symbol: &str,
+        offset: usize,
+        position: Option<usize>,
+        keyword: Option<&str>,
+    ) -> bool {
+        let Some((def, _, _)) = self.env.function(symbol) else {
+            return true;
+        };
+        let (positional, kwonly, vararg, kwarg) = signature(def);
+        let param = match (position, keyword) {
+            (Some(i), _) => positional.get(i + offset).cloned().or(vararg),
+            (None, Some(k)) => positional
+                .iter()
+                .chain(kwonly.iter())
+                .find(|p| p.as_str() == k)
+                .cloned()
+                .or(kwarg),
+            _ => return true,
+        };
+        let Some(param) = param else { return true };
+        match self.cache.analyze(self.env, symbol, self.stack) {
+            Some(m) => m.contains(&param),
+            None => true,
+        }
+    }
+
+    /// Whether a callee of the snapshot may change module state.
+    fn callee_external(&mut self, symbol: &str) -> bool {
+        match self.cache.analyze(self.env, symbol, self.stack) {
+            Some(m) => m.contains(EXTERNAL),
+            None => true,
+        }
+    }
+
+    /// The function a call reaches, with how many leading parameters the
+    /// call binds implicitly (`self`), when it is code of the snapshot.
+    fn target(&self, func: &Expr) -> Option<(String, usize)> {
+        // self.method(...)
+        if let Expr::Attribute(a) = func
+            && let Expr::Name(n) = a.value.as_ref()
+            && Some(n.id.as_str()) == self.first.as_deref()
+            && let Some(owner) = &self.owner
+            && self
+                .aliases
+                .get(n.id.as_str())
+                .is_some_and(|r| r.len() == 1)
+        {
+            let (sym, kind) = self.env.enums().find_method(owner, a.attr.id.as_str())?;
+            return match kind {
+                "" | "decorated" => Some((sym, 1)),
+                "staticmethod" => Some((sym, 0)),
+                "classmethod" => Some((sym, 1)),
+                _ => None,
+            };
+        }
+        // super().method(...): the base class's method, with `self`.
+        if let Expr::Attribute(a) = func
+            && let Expr::Call(c) = a.value.as_ref()
+            && matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super")
+            && let Some(owner) = &self.owner
+        {
+            let base = self.env.enums().record_def(owner)?.bases.first()?.clone();
+            let (sym, kind) = self.env.enums().find_method(&base, a.attr.id.as_str())?;
+            return match kind {
+                "" | "decorated" | "classmethod" => Some((sym, 1)),
+                "staticmethod" => Some((sym, 0)),
+                _ => None,
+            };
+        }
+        let parts = dotted(func)?;
+        if self.aliases.contains_key(parts[0]) {
+            return None;
+        }
+        let full = self.env.enums().resolve(&self.module, &parts)?;
+        if self.env.function(&full).is_some() && !self.env.is_method(&full) {
+            return Some((full, 0));
+        }
+        // Class.method(...): static, class or explicitly bound methods.
+        if self.env.function(&full).is_some()
+            && let Some((owner, name)) = full.rsplit_once('.')
+            && let Some(kind) = self
+                .env
+                .enums()
+                .record_def(owner)
+                .and_then(|r| r.methods.get(name))
+        {
+            return match kind.as_str() {
+                "classmethod" => Some((full, 1)),
+                "" | "staticmethod" => Some((full, 0)),
+                _ => None,
+            };
+        }
+        // A class of the snapshot: its constructor.
+        if self.env.enums().record_def(&full).is_some() {
+            let (init, _) = self.env.enums().find_method(&full, "__init__")?;
+            return Some((init, 1));
+        }
+        None
+    }
+
+    fn is_pure_builtin(&self, func: &Expr) -> bool {
+        matches!(func, Expr::Name(n)
+            if PURE_BUILTINS.contains(&n.id.as_str())
+                && !self.aliases.contains_key(n.id.as_str())
+                && self.env.enums().resolve(&self.module, &[n.id.as_str()]).is_none())
+    }
+
+    fn call(&mut self, c: &ast::ExprCall) {
+        // Calling a local function or lambda that refers to parameters.
+        if let Expr::Name(n) = c.func.as_ref()
+            && let Some(r) = self.aliases.get(n.id.as_str())
+        {
+            let r = r.clone();
+            self.mutated.extend(r);
+        }
+        // super().method(...) may change `self`.
+        if let Expr::Attribute(a) = c.func.as_ref()
+            && matches!(a.value.as_ref(), Expr::Call(sc) if matches!(sc.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super"))
+            && let Some(first) = self.first.clone()
+        {
+            let changes = match self.target(&c.func) {
+                Some((sym, 1)) => self.callee_mutates(&sym, 0, Some(0), None),
+                _ => true,
+            };
+            if changes {
+                let r = self.aliases.get(&first).cloned().unwrap_or_default();
+                self.mutated.extend(r);
+            }
+        }
+        // A method call on something reachable from a parameter.
+        if let Expr::Attribute(a) = c.func.as_ref() {
+            let recv = self.root_refs(&a.value);
+            if !recv.is_empty() && !PURE_METHODS.contains(&a.attr.id.as_str()) {
+                match self.target(&c.func) {
+                    Some((sym, 1)) => {
+                        // self.method(): does it change `self`?
+                        if self.callee_mutates(&sym, 0, Some(0), None) {
+                            self.mutated.extend(recv);
+                        }
+                    }
+                    _ => self.mutated.extend(recv),
+                }
+            }
+        }
+        let target = self.target(&c.func);
+        let pure = self.is_pure_builtin(&c.func);
+        if let Some((sym, _)) = &target {
+            let sym = sym.clone();
+            if self.callee_external(&sym) {
+                self.mutated.insert(EXTERNAL.to_owned());
+            }
+        }
+        // A method call on a module constant, or a constant passed on.
+        if let Expr::Attribute(a) = c.func.as_ref()
+            && !PURE_METHODS.contains(&a.attr.id.as_str())
+            && self.root_is_constant(&a.value)
+        {
+            self.mutated.insert(EXTERNAL.to_owned());
+        }
+        if !pure
+            && c.arguments
+                .args
+                .iter()
+                .chain(c.arguments.keywords.iter().map(|k| &k.value))
+                .any(|a| self.root_is_constant(a))
+        {
+            self.mutated.insert(EXTERNAL.to_owned());
+        }
+        for (i, arg) in c.arguments.args.iter().enumerate() {
+            let r = self.refs(arg);
+            if r.is_empty() || pure {
+                continue;
+            }
+            let changes = match (&target, arg) {
+                (_, Expr::Starred(_)) => true,
+                (Some((sym, offset)), _) => {
+                    let sym = sym.clone();
+                    self.callee_mutates(&sym, *offset, Some(i), None)
+                }
+                (None, _) => true,
+            };
+            if changes {
+                self.mutated.extend(r);
+            }
+        }
+        for k in c.arguments.keywords.iter() {
+            let r = self.refs(&k.value);
+            if r.is_empty() || pure {
+                continue;
+            }
+            let changes = match (&target, &k.arg) {
+                (Some((sym, offset)), Some(name)) => {
+                    let sym = sym.clone();
+                    self.callee_mutates(&sym, *offset, None, Some(name.as_str()))
+                }
+                _ => true,
+            };
+            if changes {
+                self.mutated.extend(r);
+            }
+        }
+    }
+
+    /// A nested function or lambda that refers to a parameter may change it.
+    fn nested(&mut self, body: impl FnOnce(&mut NestedRefs<'_>)) {
+        let mut v = NestedRefs {
+            aliases: &self.aliases,
+            found: BTreeSet::new(),
+        };
+        body(&mut v);
+        self.mutated.extend(v.found);
+    }
+}
+
+struct NestedRefs<'x> {
+    aliases: &'x BTreeMap<String, BTreeSet<String>>,
+    found: BTreeSet<String>,
+}
+
+impl Visitor<'_> for NestedRefs<'_> {
+    fn visit_expr(&mut self, e: &Expr) {
+        if let Expr::Name(n) = e
+            && let Some(ps) = self.aliases.get(n.id.as_str())
+        {
+            self.found.extend(ps.iter().cloned());
+        }
+        walk_expr(self, e);
+    }
+}
+
+impl Visitor<'_> for Analysis<'_, '_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            // A nested function is a value that refers to parameters: calling
+            // it or passing it on may change them.
+            Stmt::FunctionDef(f) => {
+                let mut v = NestedRefs {
+                    aliases: &self.aliases,
+                    found: BTreeSet::new(),
+                };
+                v.visit_body(&f.body);
+                let found = v.found;
+                if !found.is_empty() {
+                    self.aliases
+                        .entry(f.name.id.to_string())
+                        .or_default()
+                        .extend(found);
+                }
+                return;
+            }
+            Stmt::ClassDef(c) => {
+                self.nested(|v| v.visit_body(&c.body));
+                return;
+            }
+            Stmt::Global(_) | Stmt::Nonlocal(_) => {
+                self.all = true;
+                return;
+            }
+            Stmt::Assign(a) => {
+                let r = self.refs(&a.value);
+                for t in &a.targets {
+                    self.bind(t, &r);
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                if let Some(v) = &a.value {
+                    let r = self.refs(v);
+                    self.bind(&a.target, &r);
+                }
+            }
+            Stmt::AugAssign(a) => {
+                // `xs += ...` extends a list in place; `o.n += 1` stores.
+                self.changes(&a.target);
+                let v = self.refs(&a.value);
+                if let Expr::Name(_) = a.target.as_ref() {
+                    self.bind(&a.target, &v);
+                }
+            }
+            Stmt::Delete(d) => {
+                for t in &d.targets {
+                    if !matches!(t, Expr::Name(_)) {
+                        self.changes(t);
+                    }
+                }
+            }
+            Stmt::For(f) => {
+                let r = self.refs(&f.iter);
+                self.bind(&f.target, &r);
+            }
+            Stmt::With(w) => {
+                for item in &w.items {
+                    // __enter__/__exit__ may change the manager.
+                    let r = self.root_refs(&item.context_expr);
+                    self.mutated.extend(r.iter().cloned());
+                    if let Some(t) = &item.optional_vars {
+                        let all = self.refs(&item.context_expr);
+                        self.bind(t, &all);
+                    }
+                }
+            }
+            _ => {}
+        }
+        walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, e: &Expr) {
+        match e {
+            // A lambda is a value: its references flow with it (see `refs`).
+            Expr::Lambda(_) => return,
+            Expr::Call(c) => self.call(c),
+            Expr::Named(n) => {
+                let r = self.refs(&n.value);
+                self.bind(&n.target, &r);
+            }
+            Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
+                let generators: &[ast::Comprehension] = match e {
+                    Expr::ListComp(c) => &c.generators,
+                    Expr::SetComp(c) => &c.generators,
+                    Expr::DictComp(c) => &c.generators,
+                    Expr::Generator(c) => &c.generators,
+                    _ => unreachable!(),
+                };
+                for g in generators {
+                    let r = self.refs(&g.iter);
+                    self.bind(&g.target, &r);
+                }
+            }
+            Expr::Attribute(a) if a.ctx == ExprContext::Del => {
+                let r = self.root_refs(e);
+                self.mutated.extend(r);
+            }
+            Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Await(_) => {
+                self.all = true;
+            }
+            _ => {}
+        }
+        walk_expr(self, e);
+    }
+}

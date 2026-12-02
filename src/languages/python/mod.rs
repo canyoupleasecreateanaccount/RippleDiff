@@ -14,6 +14,7 @@ pub mod decimal;
 pub mod enums;
 pub mod eval;
 pub mod flow;
+pub mod mutation;
 pub mod paths;
 pub mod value;
 

@@ -4896,3 +4896,83 @@ fn exploration_covers_method_kinds() {
             .starts_with("removed by this change")
     );
 }
+
+/// A callee that stops at an unknown value leaves the caller's objects known
+/// when it cannot change them, and unknown when it may.
+#[test]
+fn callees_that_stop_keep_objects_they_cannot_change() {
+    let module = r#"import os
+
+
+def peek(d, key):
+    if os.getcwd() == "/":
+        return d.get(key)
+    return len(d)
+
+
+def fill(d):
+    if os.getcwd() == "/":
+        d["root"] = True
+    d["done"] = True
+
+
+class Box:
+    def __init__(self, items):
+        self.items = items
+
+    def describe(self):
+        if os.getcwd() == "/":
+            return "root"
+        return str(len(self.items))
+
+    def add(self, x):
+        if os.getcwd() == "/":
+            self.items.append(x)
+
+
+def reads(n):
+    d = {"a": n}
+    peek(d, "a")
+    return d
+
+
+def writes(n):
+    d = {"a": n}
+    fill(d)
+    return d
+
+
+def method_reads(n):
+    b = Box([n])
+    b.describe()
+    return b.items
+
+
+def method_writes(n):
+    b = Box([n])
+    b.add(5)
+    return b.items
+"#;
+    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
+    let out = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    for (i, entry) in ["reads", "writes", "method_reads", "method_writes"]
+        .iter()
+        .enumerate()
+    {
+        files.push(write_scenario(
+            out.path(),
+            &format!("c{i}.json"),
+            &serde_json::json!({"scenario_version": "0.1", "id": format!("c{i}"), "entry": format!("m.{entry}"), "inputs": {"n": 1}}),
+        ));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let runs = r["scenario_runs"].as_array().unwrap();
+    let status = |i: usize| runs[i]["after"]["status"].as_str().unwrap().to_owned();
+    assert_eq!(status(0), "VALUE", "{:#}", runs[0]);
+    assert_eq!(runs[0]["after"]["result"]["repr"], "{'a': 1}");
+    assert_eq!(status(1), "UNKNOWN", "{:#}", runs[1]);
+    assert_eq!(status(2), "VALUE", "{:#}", runs[2]);
+    assert_eq!(runs[2]["after"]["result"]["repr"], "[1]");
+    assert_eq!(status(3), "UNKNOWN", "{:#}", runs[3]);
+}

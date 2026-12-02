@@ -367,7 +367,32 @@ pub fn timedelta_repr(td: TimeDelta) -> String {
     }
 }
 
-/// `strftime` for the directives %Y %m %d %H %M %S %f %%; `None` otherwise.
+const DAYS: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// `strftime` for the portable directives (%Y %y %m %d %H %I %M %S %f %p
+/// %a %A %b %B %j %w %u %%) in the C locale; `None` otherwise.
 pub fn strftime(dt: DateTime, fmt: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = fmt.chars();
@@ -384,6 +409,20 @@ pub fn strftime(dt: DateTime, fmt: &str) -> Option<String> {
             'M' => out.push_str(&format!("{:02}", dt.minute)),
             'S' => out.push_str(&format!("{:02}", dt.second)),
             'f' => out.push_str(&format!("{:06}", dt.micro)),
+            // C-locale names, as CPython under the default locale.
+            'y' => out.push_str(&format!("{:02}", dt.date.year.rem_euclid(100))),
+            'a' => out.push_str(&DAYS[dt.date.weekday() as usize][..3]),
+            'A' => out.push_str(DAYS[dt.date.weekday() as usize]),
+            'b' => out.push_str(&MONTHS[dt.date.month as usize - 1][..3]),
+            'B' => out.push_str(MONTHS[dt.date.month as usize - 1]),
+            'j' => out.push_str(&format!(
+                "{:03}",
+                days_before_month(dt.date.year, dt.date.month) + i64::from(dt.date.day)
+            )),
+            'I' => out.push_str(&format!("{:02}", (dt.hour + 11) % 12 + 1)),
+            'p' => out.push_str(if dt.hour < 12 { "AM" } else { "PM" }),
+            'w' => out.push_str(&((dt.date.weekday() + 1) % 7).to_string()),
+            'u' => out.push_str(&(dt.date.weekday() + 1).to_string()),
             '%' => out.push('%'),
             _ => return None,
         }

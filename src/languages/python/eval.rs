@@ -83,6 +83,12 @@ pub const SIMULATED_CALLS: &[&str] = &[
     "<builtin>.range",
     "<builtin>.enumerate",
     "<builtin>.zip",
+    "<builtin>.hex",
+    "<builtin>.pow",
+    "<builtin>.oct",
+    "<builtin>.bin",
+    "<builtin>.chr",
+    "<builtin>.ord",
     "<builtin>.str.lower",
     "<builtin>.str.upper",
     "<builtin>.str.strip",
@@ -198,6 +204,9 @@ pub struct RunResult {
     pub unknown_calls: Vec<String>,
     /// Evaluation steps the run took.
     pub steps: u64,
+    /// `repr()` of the result when it holds objects whose repr the
+    /// evaluator computes (a custom `__repr__`, an exception class).
+    pub result_repr: Option<String>,
 }
 
 type R<T> = Result<T, Abort>;
@@ -266,8 +275,9 @@ pub struct Interp<'s> {
     unknown_calls: Vec<String>,
     /// The function that just returned stopped at an unknown construct.
     frame_blocked: bool,
-    /// The exception the analyzed code raised last (type, message).
-    user_raise: Option<(String, String)>,
+    /// The exception the analyzed code raised last (type, message) and,
+    /// when it is known, the exception object a handler binds.
+    user_raise: Option<(String, String, Option<Value>)>,
     /// The first reason in the run that a value is unknown which is not a
     /// consequence of an earlier unknown value.
     first_cause: Option<String>,
@@ -298,6 +308,19 @@ pub fn literal_default(expr: &Expr) -> Option<Value> {
 }
 
 impl<'s> Interp<'s> {
+    /// An Enum class of the analyzed code.
+    fn enum_class(&self, v: &Value) -> bool {
+        matches!(v, Value::Class(c) if self.snap.enums().classes.contains_key(&**c))
+    }
+
+    /// Items of an iterable; an Enum class yields its canonical members.
+    fn iterate(&self, v: &Value) -> Result<Vec<Value>, Flow> {
+        match v {
+            Value::Class(c) if self.enum_class(v) => Ok(self.snap.enums().members(c)),
+            _ => value::iterate(v),
+        }
+    }
+
     pub fn new(snap: &'s dyn SimEnv, stubs: &'s HashMap<String, Value>, limits: Limits) -> Self {
         Interp {
             snap,
@@ -363,8 +386,19 @@ impl<'s> Interp<'s> {
             }),
             _ => None,
         };
+        let result_repr = match &result {
+            Ok(Some(v)) if self.needs_deep_repr(v, 0) => {
+                let saved = self.limits.max_steps;
+                self.limits.max_steps = self.steps.saturating_add(100_000);
+                let r = self.str_of(v, true).ok().flatten();
+                self.limits.max_steps = saved;
+                r
+            }
+            _ => None,
+        };
         RunResult {
             result,
+            result_repr,
             result_reason,
             cells: self.cells,
             stub_calls: self.stub_calls,
@@ -958,7 +992,7 @@ impl<'s> Interp<'s> {
                     // `items += other` extends a list in place (aliases see it).
                     let v = match (&old, &rhs, s.op) {
                         (Some(Value::List(l)), Ok(Some(r)), Operator::Add) => {
-                            match value::iterate(r) {
+                            match self.iterate(r) {
                                 Ok(more) => {
                                     if l.borrow().len() + more.len() > value::MAX_ITEMS {
                                         Ok(self.unknown("list grew beyond the item limit"))
@@ -994,7 +1028,7 @@ impl<'s> Interp<'s> {
                             "unknown iterable: the loop cannot be followed".into(),
                         ));
                     };
-                    let items = match value::iterate(&iterable) {
+                    let items = match self.iterate(&iterable) {
                         Ok(items) => items,
                         Err(flow) => {
                             self.flow(flow)?;
@@ -1079,13 +1113,16 @@ impl<'s> Interp<'s> {
                     match self.truth_value(v)? {
                         Some(b) if b.truthy() => {}
                         Some(_) => {
-                            let msg = match s.msg.as_deref() {
+                            let (msg, args) = match s.msg.as_deref() {
                                 Some(m) => match self.eval(f, m, depth)? {
-                                    Some(v) => value::to_str(&v).unwrap_or_default(),
-                                    None => String::new(),
+                                    Some(v) => (value::to_str(&v), Some(vec![v])),
+                                    None => (None, None),
                                 },
-                                None => String::new(),
+                                None => (Some(String::new()), Some(Vec::new())),
                             };
+                            let obj = args.map(|a| value::exception_with_args("AssertionError", a));
+                            let msg = msg.unwrap_or_default();
+                            self.user_raise = Some(("AssertionError".into(), msg.clone(), obj));
                             return Err(Abort::Raise {
                                 exc: "AssertionError".into(),
                                 msg,
@@ -1145,6 +1182,13 @@ impl<'s> Interp<'s> {
                                             });
                                         }
                                         l.borrow_mut().remove(j as usize);
+                                    }
+                                    (None, _) | (_, None) => {
+                                        return Ok(Ctl::Blocked(
+                                            self.reason
+                                                .clone()
+                                                .unwrap_or_else(|| "del of an unknown item".into()),
+                                        ));
                                     }
                                     _ => {
                                         return Ok(Ctl::Blocked(
@@ -1362,12 +1406,28 @@ impl<'s> Interp<'s> {
                                         // Only for exceptions the analyzed code
                                         // raised: the evaluator's own messages
                                         // may differ from CPython's wording.
-                                        let user = self.user_raise.as_ref()
-                                            == Some(&(exc.clone(), msg.clone()));
-                                        let v = (user
-                                            && is_known_exception(short)
-                                            && short != "KeyError")
-                                            .then(|| value::exception_object(short, &msg));
+                                        let v = match &self.user_raise {
+                                            Some((e, m, obj)) if *e == exc && *m == msg => {
+                                                obj.clone().or_else(|| {
+                                                    (is_known_exception(short)
+                                                        && short != "KeyError")
+                                                        .then(|| {
+                                                            value::exception_object(short, &msg)
+                                                        })
+                                                })
+                                            }
+                                            // KeyError's message is the key's repr.
+                                            _ if short == "KeyError" => {
+                                                ruff_python_parser::parse_expression(&msg)
+                                                    .ok()
+                                                    .and_then(|e| literal_default(e.expr()))
+                                                    .map(|key| {
+                                                        value::exception_with_args(short, vec![key])
+                                                    })
+                                            }
+                                            _ => trusted_message(short, &msg)
+                                                .then(|| value::exception_object(short, &msg)),
+                                        };
                                         f.env.insert(name.id.to_string(), v);
                                     }
                                     let saved = f.handling.replace((exc, msg));
@@ -1402,7 +1462,21 @@ impl<'s> Interp<'s> {
                 }
                 Stmt::Raise(r) => {
                     let mut msg_known = true;
+                    let mut obj = None;
+                    let raised = match r.exc.as_deref() {
+                        Some(Expr::Call(c)) => self.raised_object(f, c, depth)?,
+                        _ => None,
+                    };
                     let (exc, msg) = match r.exc.as_deref() {
+                        Some(Expr::Call(_)) if raised.is_some() => {
+                            let Some((name, o)) = raised else {
+                                unreachable!()
+                            };
+                            let msg = self.str_of(&o, false)?;
+                            msg_known = msg.is_some();
+                            obj = msg_known.then_some(o);
+                            (name, msg.unwrap_or_default())
+                        }
                         Some(Expr::Call(c)) => {
                             // A class of the analyzed code is named by its symbol,
                             // so handlers in other modules can match it.
@@ -1436,6 +1510,20 @@ impl<'s> Interp<'s> {
                             (name, msg)
                         }
                         // `raise e` with a caught builtin exception.
+                        Some(Expr::Name(n)) if matches!(f.env.get(n.id.as_str()), Some(Some(Value::Object(o))) if self.snap.enums().record_def(&o.class).is_some_and(|r| r.exception_base.is_some())) =>
+                        {
+                            let Some(Some(o)) = f.env.get(n.id.as_str()).cloned() else {
+                                unreachable!()
+                            };
+                            let msg = self.str_of(&o, false)?;
+                            msg_known = msg.is_some();
+                            let Value::Object(rc) = &o else {
+                                unreachable!()
+                            };
+                            let name = rc.class.clone();
+                            obj = msg_known.then_some(o);
+                            (name, msg.unwrap_or_default())
+                        }
                         Some(e @ Expr::Name(n)) if matches!(f.env.get(n.id.as_str()), Some(Some(Value::Object(o))) if o.class.starts_with(value::EXCEPTION_PREFIX)) =>
                         {
                             let Some(Some(Value::Object(o))) = f.env.get(n.id.as_str()).cloned()
@@ -1444,6 +1532,7 @@ impl<'s> Interp<'s> {
                             };
                             let _ = e;
                             let msg = value::to_str(&Value::Object(o.clone())).unwrap_or_default();
+                            obj = Some(Value::Object(o.clone()));
                             (
                                 o.class
                                     .trim_start_matches(value::EXCEPTION_PREFIX)
@@ -1457,7 +1546,7 @@ impl<'s> Interp<'s> {
                             "re-raise outside an exception handler".into(),
                         ),
                     };
-                    self.user_raise = msg_known.then(|| (exc.clone(), msg.clone()));
+                    self.user_raise = msg_known.then(|| (exc.clone(), msg.clone(), obj));
                     return Err(Abort::Raise { exc, msg });
                 }
                 other => {
@@ -1670,6 +1759,12 @@ impl<'s> Interp<'s> {
                                         None => Flow::Unknown(self.reason.clone().unwrap_or_default()),
                                     }
                                 }
+                                ast::CmpOp::In | ast::CmpOp::NotIn if self.enum_class(r) => {
+                                    match l {
+                                        Value::Enum(m) => Flow::Value(Value::Bool(self.iterate(r).is_ok_and(|ms| ms.iter().any(|x| matches!(x, Value::Enum(y) if y.symbol() == m.symbol()))))),
+                                        _ => Flow::Unknown("membership of a non-member value in an Enum class is outside the simulation subset".into()),
+                                    }
+                                }
                                 ast::CmpOp::In | ast::CmpOp::NotIn => value::contains(l, r),
                             },
                             _ => Flow::Unknown(String::new()),
@@ -1737,6 +1832,10 @@ impl<'s> Interp<'s> {
                     let attr = a.attr.id.as_str();
                     if attr == "__name__" {
                         return Ok(Some(Value::str(c.rsplit('.').next().unwrap_or(c))));
+                    }
+                    // `str.lower` as a value: an unbound builtin method.
+                    if &**c == "str" && SIMULATED_CALLS.contains(&format!("<builtin>.str.{attr}").as_str()) {
+                        return Ok(Some(builtin_func(&format!("str.{attr}"))));
                     }
                     if let Some(v) = self.snap.enums().class_attr(c, attr) {
                         return Ok(Some(v));
@@ -1856,25 +1955,11 @@ impl<'s> Interp<'s> {
             }
             Expr::Call(call) => self.call(f, expr, call, depth),
             Expr::List(l) => {
-                let mut items = Vec::new();
-                for e in l.elts.iter() {
-                    if matches!(e, Expr::Starred(_)) {
-                        return Ok(self.unknown("starred items are outside the simulation subset"));
-                    }
-                    let Some(v) = self.eval(f, e, depth)? else { return Ok(None) };
-                    items.push(v);
-                }
+                let Some(items) = self.display_items(f, &l.elts, depth)? else { return Ok(None) };
                 Ok(Some(Value::list(items)))
             }
             Expr::Tuple(l) => {
-                let mut items = Vec::new();
-                for e in l.elts.iter() {
-                    if matches!(e, Expr::Starred(_)) {
-                        return Ok(self.unknown("starred items are outside the simulation subset"));
-                    }
-                    let Some(v) = self.eval(f, e, depth)? else { return Ok(None) };
-                    items.push(v);
-                }
+                let Some(items) = self.display_items(f, &l.elts, depth)? else { return Ok(None) };
                 Ok(Some(Value::tuple(items)))
             }
             Expr::Dict(d) => {
@@ -1882,7 +1967,24 @@ impl<'s> Interp<'s> {
                 let Value::Dict(cell) = &out else { unreachable!() };
                 for item in &d.items {
                     let Some(k) = &item.key else {
-                        return Ok(self.unknown("**unpacking in a dict is outside the simulation subset"));
+                        // `{**other, ...}`: the pairs of a dict, in order.
+                        let Some(m) = self.eval(f, &item.value, depth)? else {
+                            return Ok(None);
+                        };
+                        let Value::Dict(src) = &m else {
+                            if matches!(m, Value::Object(_)) {
+                                return Ok(self.unknown("**unpacking of an object in a dict is outside the simulation subset"));
+                            }
+                            return Err(Abort::Raise {
+                                exc: "TypeError".into(),
+                                msg: format!("'{}' object is not a mapping", m.type_name()),
+                            });
+                        };
+                        let pairs = src.borrow().clone();
+                        for (k, v) in pairs {
+                            self.flow(value::dict_set(cell, k, v))?;
+                        }
+                        continue;
                     };
                     let Some(k) = self.eval(f, k, depth)? else { return Ok(None) };
                     let Some(v) = self.eval(f, &item.value, depth)? else { return Ok(None) };
@@ -1947,7 +2049,19 @@ impl<'s> Interp<'s> {
                 }
             }
             Expr::Lambda(l) => {
-                let captured: Vec<(String, Val)> = f.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let mut captured: Vec<(String, Val)> = f.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                // Defaults are evaluated when the lambda is created
+                // (`lambda x, i=i: x + i` in a loop binds the current i).
+                if let Some(p) = l.parameters.as_deref() {
+                    for pd in p.posonlyargs.iter().chain(p.args.iter()).chain(p.kwonlyargs.iter()) {
+                        if let Some(expr) = pd.default.as_deref()
+                            && literal(expr).is_none()
+                            && let Some(v) = self.eval(f, expr, depth)?
+                        {
+                            captured.push((format!("{DEFAULT_KEY}{}", pd.parameter.name.id), Some(v)));
+                        }
+                    }
+                }
                 Ok(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
                     symbol: format!("{}.<lambda>", f.symbol),
                     captured,
@@ -2019,7 +2133,7 @@ impl<'s> Interp<'s> {
                         }
                         return Ok(None);
                     };
-                    let items = match value::iterate(&v) {
+                    let items = match self.iterate(&v) {
                         Ok(items) => items,
                         Err(e) => {
                             self.flow(e)?;
@@ -2058,7 +2172,7 @@ impl<'s> Interp<'s> {
                     )));
                 }
                 let items = match &v {
-                    Some(v) => Some(match value::iterate(v) {
+                    Some(v) => Some(match self.iterate(v) {
                         Ok(items) => items,
                         Err(e) => {
                             self.flow(e)?;
@@ -2090,6 +2204,61 @@ impl<'s> Interp<'s> {
                         return Ok(Some(ctl));
                     }
                 }
+                Ok(None)
+            }
+            // `xs[a:b] = items` on a list (step 1).
+            Expr::Subscript(s) if matches!(s.slice.as_ref(), Expr::Slice(sl) if sl.step.is_none()) =>
+            {
+                let Expr::Slice(sl) = s.slice.as_ref() else {
+                    unreachable!()
+                };
+                let obj = self.eval(f, &s.value, depth)?;
+                let bound = |e: &Option<Box<Expr>>,
+                             this: &mut Self,
+                             f: &mut Frame<'_>|
+                 -> R<Option<Option<Value>>> {
+                    match e {
+                        None => Ok(Some(None)),
+                        Some(e) => Ok(this.eval(f, e, depth)?.map(Some)),
+                    }
+                };
+                let lower = bound(&sl.lower, self, f)?;
+                let upper = bound(&sl.upper, self, f)?;
+                let (Some(Value::List(l)), Some(lower), Some(upper), Some(v)) =
+                    (obj, lower, upper, v)
+                else {
+                    return Ok(Some(Ctl::Blocked(
+                        "slice assignment with an unknown or non-list container, bound or value"
+                            .into(),
+                    )));
+                };
+                let items = match self.iterate(&v) {
+                    Ok(items) => items,
+                    Err(_) => {
+                        return Err(Abort::Raise {
+                            exc: "TypeError".into(),
+                            msg: "must assign iterable to extended slice".into(),
+                        });
+                    }
+                };
+                let n = l.borrow().len() as i64;
+                let clamp = |b: Option<Value>, default: i64| -> Option<i64> {
+                    match b {
+                        None | Some(Value::None) => Some(default),
+                        Some(Value::Int(i)) => Some(if i < 0 { (i + n).max(0) } else { i.min(n) }),
+                        Some(Value::Bool(b)) => Some((b as i64).min(n)),
+                        _ => None,
+                    }
+                };
+                let (Some(a), Some(b)) = (clamp(lower, 0), clamp(upper, n)) else {
+                    return Err(Abort::Raise {
+                        exc: "TypeError".into(),
+                        msg: "slice indices must be integers or None or have an __index__ method"
+                            .into(),
+                    });
+                };
+                let b = b.max(a);
+                l.borrow_mut().splice(a as usize..b as usize, items);
                 Ok(None)
             }
             Expr::Subscript(s) => {
@@ -2242,9 +2411,11 @@ impl<'s> Interp<'s> {
                         Some((n, c)) => (n, Some(c)),
                         None => (head, None),
                     };
-                    if name.contains(['.', '[']) {
-                        return Ok(self.unknown("attribute or item access in a format field is outside the simulation subset"));
-                    }
+                    // `{0[key]}`, `{0.attr}`: accessors after the field name.
+                    let (name, accessors) = match name.find(['.', '[']) {
+                        Some(at) => (&name[..at], &name[at..]),
+                        None => (name, ""),
+                    };
                     let v = if name.is_empty() {
                         if manual {
                             return err(
@@ -2272,12 +2443,45 @@ impl<'s> Interp<'s> {
                             }
                         }
                     };
-                    let Some(v) = v.cloned() else {
+                    let Some(mut v) = v.cloned() else {
                         return Err(Abort::Raise {
                             exc: "IndexError".into(),
                             msg: "Replacement index out of range for positional args tuple".into(),
                         });
                     };
+                    let mut rest = accessors;
+                    while !rest.is_empty() {
+                        if let Some(r) = rest.strip_prefix('[') {
+                            let Some(end) = r.find(']') else {
+                                return err("Missing ']' in format string");
+                            };
+                            let key = &r[..end];
+                            let key = match key.parse::<i64>() {
+                                Ok(i) if key.bytes().all(|b| b.is_ascii_digit()) => Value::Int(i),
+                                _ => Value::str(key),
+                            };
+                            if matches!(v, Value::Object(_)) {
+                                return Ok(self.unknown("item access on an object in a format field is outside the simulation subset"));
+                            }
+                            v = match self.flow(value::index(&v, &key))? {
+                                Some(x) => x,
+                                None => return Ok(None),
+                            };
+                            rest = &r[end + 1..];
+                        } else if let Some(r) = rest.strip_prefix('.') {
+                            let end = r.find(['.', '[']).unwrap_or(r.len());
+                            let attr = &r[..end];
+                            v = match &v {
+                                Value::Object(o) if !value::is_synthesized(&o.class) && o.get(attr).is_some() => {
+                                    o.get(attr).unwrap_or(Value::None)
+                                }
+                                _ => return Ok(self.unknown("attribute access in a format field is outside the simulation subset")),
+                            };
+                            rest = &r[end..];
+                        } else {
+                            return err("Only '.' or '[' may follow ']' in format field specifier");
+                        }
+                    }
                     let v = match conv {
                         None => v,
                         Some("r") => match self.str_of(&v, true)? {
@@ -2318,7 +2522,175 @@ impl<'s> Interp<'s> {
         Ok(Some(Value::str(&out)))
     }
 
+    /// An instance of an exception class of the analyzed code without its
+    /// own `__str__`/`__repr__` formats like the builtin: from `args`.
+    fn exception_view(&self, v: &Value) -> Option<Value> {
+        let Value::Object(o) = v else { return None };
+        let record = self.snap.enums().record_def(&o.class)?;
+        record.exception_base.as_ref()?;
+        let short = o.class.rsplit('.').next().unwrap_or(&o.class);
+        Some(value::exception_with_args(
+            short,
+            match o.get("args")? {
+                Value::Tuple(args) => args.to_vec(),
+                _ => return None,
+            },
+        ))
+    }
+
+    /// `raise C(...)` where `C` is an exception class of the analyzed code or
+    /// a builtin exception with known arguments: the raised object.
+    fn raised_object(
+        &mut self,
+        f: &mut Frame<'_>,
+        c: &ast::ExprCall,
+        depth: usize,
+    ) -> R<Option<(String, Value)>> {
+        let Some(path) = dotted(&c.func).filter(|p| !shadowed(f, p[0])) else {
+            return Ok(None);
+        };
+        if let Some(full) = self.resolve_in(f, &path).filter(|full| {
+            self.snap
+                .enums()
+                .record_def(full)
+                .is_some_and(|r| r.exception_base.is_some())
+        }) {
+            let saved = self.reason.clone();
+            return match self.eval(f, &Expr::Call(c.clone()), depth)? {
+                Some(o @ Value::Object(_)) => Ok(Some((full, o))),
+                _ => {
+                    self.reason = saved;
+                    Ok(None)
+                }
+            };
+        }
+        let [name] = path.as_slice() else {
+            return Ok(None);
+        };
+        if !is_known_exception(name) || *name == "KeyError" || !c.arguments.keywords.is_empty() {
+            return Ok(None);
+        }
+        if c.arguments.args.len() < 2 {
+            return Ok(None);
+        }
+        let mut args = Vec::new();
+        for a in c.arguments.args.iter() {
+            if matches!(a, Expr::Starred(_)) {
+                return Ok(None);
+            }
+            match self.eval(f, a, depth)? {
+                Some(v) => args.push(v),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some((
+            name.to_string(),
+            value::exception_with_args(name, args),
+        )))
+    }
+
+    /// The value holds an object whose repr only the evaluator knows.
+    fn needs_deep_repr(&self, v: &Value, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match v {
+            Value::Object(o) if o.class.starts_with(value::EXCEPTION_PREFIX) => false,
+            Value::Class(_) => self.enum_class(v),
+            Value::Object(o) => {
+                has_method(self.snap, v, "__repr__")
+                    || self.exception_view(v).is_some()
+                    || o.attrs
+                        .borrow()
+                        .iter()
+                        .any(|(_, x)| !o.fields.is_empty() && self.needs_deep_repr(x, depth + 1))
+            }
+            Value::List(l) => l
+                .borrow()
+                .iter()
+                .any(|x| self.needs_deep_repr(x, depth + 1)),
+            Value::Tuple(items) => items.iter().any(|x| self.needs_deep_repr(x, depth + 1)),
+            Value::Dict(d) => d.borrow().iter().any(|(k, x)| {
+                self.needs_deep_repr(k, depth + 1) || self.needs_deep_repr(x, depth + 1)
+            }),
+            _ => false,
+        }
+    }
+
+    /// `repr()` of a container whose items need the evaluator.
+    fn deep_repr(&mut self, v: &Value, depth: usize) -> R<Option<String>> {
+        let items = |this: &mut Self, xs: &[Value]| -> R<Option<Vec<String>>> {
+            let mut out = Vec::new();
+            for x in xs {
+                match this.deep_repr(x, depth + 1)? {
+                    Some(s) => out.push(s),
+                    None => return Ok(None),
+                }
+            }
+            Ok(Some(out))
+        };
+        if depth > 32 || !self.needs_deep_repr(v, depth) {
+            return Ok(Some(v.to_string()));
+        }
+        match v {
+            Value::List(l) => {
+                let xs = l.borrow().clone();
+                Ok(items(self, &xs)?.map(|xs| format!("[{}]", xs.join(", "))))
+            }
+            Value::Tuple(t) if t.len() == 1 => {
+                Ok(items(self, &t[..])?.map(|xs| format!("({},)", xs[0])))
+            }
+            Value::Tuple(t) => Ok(items(self, &t[..])?.map(|xs| format!("({})", xs.join(", ")))),
+            Value::Dict(d) => {
+                let pairs = d.borrow().clone();
+                let mut out = Vec::new();
+                for (k, x) in pairs.iter() {
+                    let (Some(k), Some(x)) =
+                        (self.deep_repr(k, depth + 1)?, self.deep_repr(x, depth + 1)?)
+                    else {
+                        return Ok(None);
+                    };
+                    out.push(format!("{k}: {x}"));
+                }
+                Ok(Some(format!("{{{}}}", out.join(", "))))
+            }
+            Value::Object(o)
+                if !has_method(self.snap, v, "__repr__") && self.exception_view(v).is_none() =>
+            {
+                // Generated repr of a dataclass/NamedTuple with such fields.
+                let attrs = o.attrs.borrow().clone();
+                let mut out = Vec::new();
+                for name in &o.fields {
+                    let Some((_, x)) = attrs.iter().find(|(k, _)| k == name) else {
+                        return Ok(Some(v.to_string()));
+                    };
+                    let Some(x) = self.deep_repr(x, depth + 1)? else {
+                        return Ok(None);
+                    };
+                    out.push(format!("{name}={x}"));
+                }
+                Ok(Some(format!("{}({})", o.class_name(), out.join(", "))))
+            }
+            _ => self.str_of(v, true),
+        }
+    }
+
     fn str_of(&mut self, v: &Value, repr: bool) -> R<Option<String>> {
+        if let Value::Class(c) = v
+            && self.enum_class(v)
+        {
+            return Ok(Some(format!(
+                "<enum '{}'>",
+                c.rsplit('.').next().unwrap_or(c)
+            )));
+        }
+        if repr
+            && !has_method(self.snap, v, "__repr__")
+            && self.exception_view(v).is_none()
+            && self.needs_deep_repr(v, 0)
+        {
+            return self.deep_repr(v, 0);
+        }
         let method = if !repr && has_method(self.snap, v, "__str__") {
             Some("__str__")
         } else if has_method(self.snap, v, "__repr__") {
@@ -2335,6 +2707,14 @@ impl<'s> Interp<'s> {
                 }),
                 None => Ok(None),
             },
+            None if self.exception_view(v).is_some() => {
+                let view = self.exception_view(v).unwrap_or(Value::None);
+                Ok(if repr {
+                    Some(view.to_string())
+                } else {
+                    value::to_str(&view)
+                })
+            }
             None if repr => Ok(Some(v.to_string())),
             None => match value::to_str(v) {
                 Some(s) => Ok(Some(s)),
@@ -2531,6 +2911,46 @@ impl<'s> Interp<'s> {
         )
         .then(|| Value::Class(name.into()))
         .or_else(|| is_known_exception(name).then(|| Value::Class(name.into())))
+        .or_else(|| {
+            BUILTIN_FUNCTION_VALUES
+                .contains(&name)
+                .then(|| builtin_func(name))
+        })
+    }
+
+    /// Items of a list or tuple display; `*xs` spreads an iterable.
+    fn display_items(
+        &mut self,
+        f: &mut Frame<'_>,
+        elts: &[Expr],
+        depth: usize,
+    ) -> R<Option<Vec<Value>>> {
+        let mut items = Vec::new();
+        for e in elts {
+            if let Expr::Starred(st) = e {
+                let Some(it) = self.eval(f, &st.value, depth)? else {
+                    return Ok(None);
+                };
+                match self.iterate(&it) {
+                    Ok(more) => items.extend(more),
+                    Err(e) => {
+                        self.flow(e)?;
+                        return Ok(None);
+                    }
+                }
+                continue;
+            }
+            let Some(v) = self.eval(f, e, depth)? else {
+                return Ok(None);
+            };
+            items.push(v);
+        }
+        if items.len() > value::MAX_ITEMS {
+            return Ok(self
+                .unknown("list grew beyond the item limit")
+                .map(|_| Vec::new()));
+        }
+        Ok(Some(items))
     }
 
     /// `super().method(*args)` inside a method of a class of the analyzed
@@ -2662,6 +3082,42 @@ impl<'s> Interp<'s> {
             Value::Func(func) if func.lambda.is_some() => {
                 self.call_lambda(func, args, kwargs, depth)
             }
+            // A builtin function held in a value (`key=len`, `map(str.strip, xs)`).
+            Value::Func(func) if func.symbol.starts_with("<builtin>.") => {
+                if args.iter().any(Option::is_none) {
+                    return Ok(None);
+                }
+                if !kwargs.is_empty() {
+                    return Ok(self.unknown(format!(
+                        "keyword arguments to {}() held in a value are outside the subset",
+                        func.symbol.trim_start_matches("<builtin>.")
+                    )));
+                }
+                let known: Vec<Value> = args.into_iter().flatten().collect();
+                let name = func.symbol.trim_start_matches("<builtin>.");
+                if let Some(method) = name.strip_prefix("str.") {
+                    return match known.split_first() {
+                        Some((Value::Str(s), rest)) => {
+                            self.flow(value::str_method(s, method, rest))
+                        }
+                        Some((other, _)) => Err(Abort::Raise {
+                            exc: "TypeError".into(),
+                            msg: format!(
+                                "descriptor '{method}' for 'str' objects doesn't apply to a '{}' object",
+                                other.type_name()
+                            ),
+                        }),
+                        None => Err(Abort::Raise {
+                            exc: "TypeError".into(),
+                            msg: format!("unbound method str.{method}() needs an argument"),
+                        }),
+                    };
+                }
+                if name == "repr" && known.len() == 1 {
+                    return Ok(self.str_of(&known[0], true)?.map(|s| Value::str(&s)));
+                }
+                self.builtin_known(name, known, depth)
+            }
             Value::Func(func) => {
                 let mut all = Vec::new();
                 if let Some(b) = &func.bound {
@@ -2713,7 +3169,7 @@ impl<'s> Interp<'s> {
                     ("list", []) => Flow::Value(Value::list(Vec::new())),
                     ("dict", []) => Flow::Value(Value::dict(Vec::new())),
                     ("tuple", []) => Flow::Value(Value::tuple(Vec::new())),
-                    ("list" | "tuple", [v]) => match value::iterate(v) {
+                    ("list" | "tuple", [v]) => match self.iterate(v) {
                         Ok(items) => Flow::Value(if &**c == "list" {
                             Value::list(items)
                         } else {
@@ -2807,7 +3263,11 @@ impl<'s> Interp<'s> {
             {
                 v.clone()
             } else if let Some(d) = pd.default.as_deref() {
-                literal(d)
+                let key = format!("{DEFAULT_KEY}{name}");
+                match func.captured.iter().find(|(k, _)| *k == key) {
+                    Some((_, v)) => v.clone(),
+                    None => literal(d),
+                }
             } else {
                 return Err(Abort::Raise {
                     exc: "TypeError".into(),
@@ -3305,6 +3765,21 @@ impl<'s> Interp<'s> {
                 | ("datetime.datetime", Value::DateTime(_)) => true,
                 ("tuple", Value::Object(o)) => o.kind == value::ObjectKind::NamedTuple,
                 (class, Value::Enum(m)) => m.class == class,
+                // Exception objects against builtin exception classes.
+                (class, Value::Object(o))
+                    if is_known_exception(class)
+                        && !self.snap.enums().records.contains_key(class) =>
+                {
+                    let raised = match o.class.strip_prefix(value::EXCEPTION_PREFIX) {
+                        Some(short) => Some(short.to_owned()),
+                        None => self
+                            .snap
+                            .enums()
+                            .record_def(&o.class)
+                            .and_then(|r| r.exception_base.clone()),
+                    };
+                    raised.is_some_and(|r| exception_matches(&r, class) == Some(true))
+                }
                 (class, Value::Object(o)) => {
                     o.class == class
                         || self
@@ -3426,7 +3901,7 @@ impl<'s> Interp<'s> {
                     .unwrap_or_else(|| "unknown iterable".into()),
             ));
         };
-        let items = match value::iterate(&iterable) {
+        let items = match self.iterate(&iterable) {
             Ok(items) => items,
             Err(e) => {
                 self.flow(e)?;
@@ -3526,7 +4001,7 @@ impl<'s> Interp<'s> {
                     l.borrow_mut().push(x.clone());
                     Ok(Some(Value::None))
                 }
-                ("extend", [x]) => match value::iterate(x) {
+                ("extend", [x]) => match self.iterate(x) {
                     Ok(more) => {
                         if l.borrow().len() + more.len() > value::MAX_ITEMS {
                             return Some(Ok(self.unknown("list grew beyond the item limit")));
@@ -3703,6 +4178,263 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// A builtin function called with known positional arguments.
+    fn builtin_known(&mut self, builtin: &str, known: Vec<Value>, depth: usize) -> R<Val> {
+        match (builtin, known.as_slice()) {
+                ("min" | "max" | "sum" | "sorted" | "list" | "tuple", [one]) => {
+                    let items = match self.iterate(one) {
+                        Ok(items) => items,
+                        Err(e) => return self.flow(e),
+                    };
+                    self.consume(builtin, &None, items)
+                }
+                ("sum", [it, start]) => match self.iterate(it) {
+                    Ok(items) => self.sum_values(&items, start.clone()),
+                    Err(e) => self.flow(e),
+                },
+                ("min", _) => self.flow(value::min_max(true, &known)),
+                ("max", _) => self.flow(value::min_max(false, &known)),
+                ("any" | "all", [one]) => match self.iterate(one) {
+                    Ok(items) => {
+                        let all = builtin == "all";
+                        Ok(Some(Value::Bool(if all { items.iter().all(Value::truthy) } else { items.iter().any(Value::truthy) })))
+                    }
+                    Err(e) => self.flow(e),
+                },
+                ("list", []) => Ok(Some(Value::list(Vec::new()))),
+                ("tuple", []) => Ok(Some(Value::tuple(Vec::new()))),
+                ("dict", []) => Ok(Some(Value::dict(Vec::new()))),
+                ("range", _) => self.flow(value::make_range(&known)),
+                ("enumerate", [it]) | ("enumerate", [it, _]) => {
+                    let start = match known.get(1) {
+                        None => 0,
+                        Some(Value::Int(i)) => *i,
+                        Some(_) => return Ok(self.unknown("enumerate with a non-int start is outside the subset")),
+                    };
+                    match self.iterate(it) {
+                        Ok(items) => Ok(Some(Value::View(
+                            value::ViewKind::Enumerate,
+                            items.into_iter().enumerate().map(|(i, v)| Value::tuple(vec![Value::Int(start + i as i64), v])).collect(),
+                        ))),
+                        Err(e) => self.flow(e),
+                    }
+                }
+                ("zip", seqs) if !seqs.is_empty() => {
+                    let mut lists = Vec::new();
+                    for s in seqs {
+                        match self.iterate(s) {
+                            Ok(items) => lists.push(items),
+                            Err(e) => return self.flow(e),
+                        }
+                    }
+                    let n = lists.iter().map(Vec::len).min().unwrap_or(0);
+                    Ok(Some(Value::View(
+                        value::ViewKind::Zip,
+                        (0..n).map(|i| Value::tuple(lists.iter().map(|l| l[i].clone()).collect())).collect(),
+                    )))
+                }
+                ("type", [v]) => Ok(Some(Value::Class(class_of(v).into()))),
+                ("slice", [stop]) => Ok(Some(Value::Slice(std::rc::Rc::new([Value::None, stop.clone(), Value::None])))),
+                ("slice", [a, b]) => Ok(Some(Value::Slice(std::rc::Rc::new([a.clone(), b.clone(), Value::None])))),
+                ("slice", [a, b, c]) => Ok(Some(Value::Slice(std::rc::Rc::new([a.clone(), b.clone(), c.clone()])))),
+                ("filter" | "map", [func, it]) => {
+                    let items = match self.iterate(it) {
+                        Ok(items) => items,
+                        Err(e) => return self.flow(e),
+                    };
+                    let mut out = Vec::new();
+                    for item in items {
+                        let r = match func {
+                            Value::None => Some(item.clone()),
+                            fv => self.call_value(fv, vec![Some(item.clone())], Vec::new(), depth)?,
+                        };
+                        let Some(r) = r else { return Ok(None) };
+                        if builtin == "map" {
+                            out.push(r);
+                        } else if self.truth_value(Some(r))?.is_some_and(|b| b.truthy()) {
+                            out.push(item);
+                        }
+                    }
+                    let kind = if builtin == "map" { value::ViewKind::Map } else { value::ViewKind::Filter };
+                    Ok(Some(Value::View(kind, out.into())))
+                }
+                ("callable", [v]) => Ok(Some(Value::Bool(matches!(v, Value::Func(_) | Value::Class(_))))),
+                ("getattr" | "hasattr", [obj, Value::Str(name)]) | ("getattr", [obj, Value::Str(name), _]) => {
+                    let found = self.get_attribute(obj, name, depth)?;
+                    match (builtin, found) {
+                        ("hasattr", Some(Some(_))) => Ok(Some(Value::Bool(true))),
+                        ("hasattr", Some(None)) => Ok(None),
+                        ("hasattr", None) => Ok(Some(Value::Bool(false))),
+                        (_, Some(v)) => Ok(v),
+                        (_, None) => match known.get(2) {
+                            Some(d) => Ok(Some(d.clone())),
+                            None => Err(Abort::Raise {
+                                exc: "AttributeError".into(),
+                                msg: format!("'{}' object has no attribute '{name}'", obj.type_name()),
+                            }),
+                        },
+                    }
+                }
+                ("abs", [Value::Float(x)]) => Ok(Some(Value::Float(x.abs()))),
+                ("abs", [Value::Bool(b)]) => Ok(Some(Value::Int(*b as i64))),
+                ("abs", [Value::Decimal(d)]) => self.flow(value::dec_flow(d.abs())),
+                ("abs", [Value::TimeDelta(td)]) => self.flow(if td.days < 0 { value::negate(&known[0]) } else { value::Flow::Value(known[0].clone()) }),
+                ("abs", [Value::Int(i)]) => Ok(Some(match i.checked_abs() {
+                    Some(a) => Value::Int(a),
+                    None => value::int_value(num_traits::Signed::abs(&num_bigint::BigInt::from(*i))),
+                })),
+                ("abs", [Value::BigInt(b)]) => Ok(Some(value::int_value(num_traits::Signed::abs(&**b)))),
+                ("len", [v]) if has_method(self.snap, v, "__len__") => self.call_dunder(v, "__len__", Vec::new()),
+                ("len", [v]) if self.enum_class(v) => {
+                    Ok(Some(Value::Int(self.iterate(v).map_or(0, |m| m.len() as i64))))
+                }
+                ("len", [v]) => self.flow(value::length(v)),
+                ("str" | "repr", [v @ Value::Object(_)]) => match self.str_of(v, builtin == "repr")? {
+                    Some(s) => Ok(Some(Value::str(&s))),
+                    None => Ok(None),
+                },
+                ("repr", [v]) => Ok(Some(Value::str(&v.to_string()))),
+                ("bool", [v @ Value::Object(_)]) => self.truth_value(Some(v.clone())),
+                ("int", [v]) => self.flow(value::to_int(v)),
+                ("int", [Value::Str(s), Value::Int(base)]) => self.flow(value::int_with_base(s, *base)),
+                ("format", [v]) => self.flow(value::format_value(v, "")),
+                ("format", [v, Value::Str(spec)]) if !matches!(v, Value::Object(_)) => {
+                    self.flow(value::format_value(v, spec))
+                }
+                ("divmod", [a, b]) => {
+                    let q = self.flow(value::binop(value::BinOp::FloorDiv, a, b))?;
+                    let r = self.flow(value::binop(value::BinOp::Mod, a, b))?;
+                    match (q, r) {
+                        (Some(q), Some(r)) => Ok(Some(Value::tuple(vec![q, r]))),
+                        _ => Ok(None),
+                    }
+                }
+                ("reversed", [v @ (Value::List(_) | Value::Tuple(_) | Value::Str(_) | Value::Range(..))]) => {
+                    match self.iterate(v) {
+                        Ok(mut items) => {
+                            items.reverse();
+                            Ok(Some(Value::View(value::ViewKind::Reversed, items.into())))
+                        }
+                        Err(e) => self.flow(e),
+                    }
+                }
+                ("float", [v]) => self.flow(value::to_float(v)),
+                ("bool", [v]) => Ok(Some(Value::Bool(v.truthy()))),
+                ("round", [v]) => self.flow(value::round_value(v, None)),
+                ("round", [v, n]) => self.flow(value::round_value(v, Some(n))),
+                ("str", [v]) => match value::to_str(v) {
+                    Some(s) => Ok(Some(Value::str(&s))),
+                    None => Ok(self.unknown(format!("str() of {v} is outside the simulation subset"))),
+                },
+                ("pow", [a, b]) => self.binop(Operator::Pow, Some(a.clone()), Some(b.clone())),
+                ("pow", [Value::Int(a), Value::Int(b), Value::Int(m)]) => {
+                    if *m == 0 {
+                        return Err(Abort::Raise { exc: "ValueError".into(), msg: "pow() 3rd argument cannot be 0".into() });
+                    }
+                    if *b < 0 {
+                        return Ok(self.unknown("pow() with a negative exponent and a modulus is outside the subset"));
+                    }
+                    let r = num_bigint::BigInt::from(*a).modpow(&num_bigint::BigInt::from(*b), &num_bigint::BigInt::from(*m));
+                    // Python's result has the sign of the modulus.
+                    let r = if r != num_bigint::BigInt::from(0) && (r < num_bigint::BigInt::from(0)) != (*m < 0) {
+                        r + num_bigint::BigInt::from(*m)
+                    } else {
+                        r
+                    };
+                    Ok(Some(value::int_value(r)))
+                }
+                ("hex" | "oct" | "bin", [v @ (Value::Int(_) | Value::Bool(_) | Value::BigInt(_))]) => {
+                    let spec = match builtin {
+                        "hex" => "#x",
+                        "oct" => "#o",
+                        _ => "#b",
+                    };
+                    self.flow(value::format_value(v, spec))
+                }
+                ("hex" | "oct" | "bin", [v]) => Err(Abort::Raise {
+                    exc: "TypeError".into(),
+                    msg: format!("'{}' object cannot be interpreted as an integer", v.type_name()),
+                }),
+                ("ord", [Value::Str(s)]) => {
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => Ok(Some(Value::Int(c as i64))),
+                        _ => Err(Abort::Raise {
+                            exc: "TypeError".into(),
+                            msg: format!("ord() expected a character, but string of length {} found", s.chars().count()),
+                        }),
+                    }
+                }
+                ("chr", [Value::Int(i)]) => match u32::try_from(*i).ok().and_then(char::from_u32) {
+                    Some(c) => Ok(Some(Value::str(&c.to_string()))),
+                    None if (0..=0x10FFFF).contains(i) => Ok(self.unknown("chr() of a surrogate is outside the subset")),
+                    None => Err(Abort::Raise {
+                        exc: "ValueError".into(),
+                        msg: "chr() arg not in range(0x110000)".into(),
+                    }),
+                },
+                _ => Ok(self.unknown(format!("builtin {builtin}() is outside the simulation subset; stub <builtin>.{builtin} to supply a value"))),
+            }
+    }
+
+    /// Stable insertion sort of (key, item) pairs; reverse keeps equal
+    /// items in order, as `sorted`.
+    fn sort_keyed(
+        &mut self,
+        mut keyed: Vec<(Value, Value)>,
+        reverse: bool,
+    ) -> R<Option<Vec<Value>>> {
+        for i in 1..keyed.len() {
+            let mut j = i;
+            while j > 0 {
+                self.step()?;
+                let (a, b) = if reverse {
+                    (&keyed[j - 1].0, &keyed[j].0)
+                } else {
+                    (&keyed[j].0, &keyed[j - 1].0)
+                };
+                let lt = if is_custom_object(a) || is_custom_object(b) {
+                    self.object_compare(&ast::CmpOp::Lt, a, b)?
+                } else {
+                    self.flow(value::compare(value::CmpOp::Lt, a, b))?
+                };
+                match lt {
+                    Some(v) if v.truthy() => {
+                        keyed.swap(j, j - 1);
+                        j -= 1;
+                    }
+                    Some(_) => break,
+                    None => return Ok(None),
+                }
+            }
+        }
+        Ok(Some(keyed.into_iter().map(|(_, v)| v).collect()))
+    }
+
+    /// `sum()`; objects of the analyzed code add with their dunders.
+    fn sum_values(&mut self, items: &[Value], start: Value) -> R<Val> {
+        if !matches!(start, Value::Object(_))
+            && !items.iter().any(|v| matches!(v, Value::Object(_)))
+        {
+            return self.flow(value::sum(items, &start));
+        }
+        if matches!(start, Value::Str(_)) {
+            return Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: "sum() can't sum strings [use ''.join(seq) instead]".into(),
+            });
+        }
+        let mut acc = start;
+        for item in items {
+            self.step()?;
+            match self.binop(Operator::Add, Some(acc), Some(item.clone()))? {
+                Some(v) => acc = v,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(acc))
+    }
+
     /// Builtins that consume a whole iterable.
     fn consume(
         &mut self,
@@ -3711,7 +4443,7 @@ impl<'s> Interp<'s> {
         items: Vec<Value>,
     ) -> R<Val> {
         match name {
-            "sum" => self.flow(value::sum(&items, &Value::Int(0))),
+            "sum" => self.sum_values(&items, Value::Int(0)),
             "min" | "max" => match items.len() {
                 0 => Err(Abort::Raise {
                     exc: "ValueError".into(),
@@ -3752,15 +4484,30 @@ impl<'s> Interp<'s> {
                 match el {
                     ast::InterpolatedStringElement::Literal(l) => out.push_str(&l.value),
                     ast::InterpolatedStringElement::Interpolation(i) => {
-                        if i.debug_text.is_some() {
-                            return Ok(self
-                                .unknown("f-string '=' fields are outside the simulation subset"));
+                        // `{x=}` writes its text, then the repr (or the
+                        // formatted value with a spec or conversion).
+                        if let Some(debug) = &i.debug_text {
+                            out.push_str(debug.as_str());
                         }
                         let mut spec = String::new();
                         if let Some(fsp) = &i.format_spec {
                             for e in &fsp.elements {
                                 match e {
                                     ast::InterpolatedStringElement::Literal(l) => spec.push_str(&l.value),
+                                    // `{x:{width}}`: a nested field formats with str().
+                                    ast::InterpolatedStringElement::Interpolation(n)
+                                        if n.format_spec.is_none()
+                                            && n.debug_text.is_none()
+                                            && n.conversion == ast::ConversionFlag::None =>
+                                    {
+                                        let Some(nv) = self.eval(f, &n.expression, depth)? else {
+                                            return Ok(None);
+                                        };
+                                        match self.str_of(&nv, false)? {
+                                            Some(t) => spec.push_str(&t),
+                                            None => return Ok(None),
+                                        }
+                                    }
                                     _ => return Ok(self.unknown("nested f-string format specs are outside the simulation subset")),
                                 }
                             }
@@ -3768,21 +4515,37 @@ impl<'s> Interp<'s> {
                         let Some(v) = self.eval(f, &i.expression, depth)? else {
                             return Ok(None);
                         };
-                        let v = match (&v, i.conversion) {
-                            (
-                                Value::Object(_),
-                                ast::ConversionFlag::None
-                                | ast::ConversionFlag::Str
-                                | ast::ConversionFlag::Repr,
-                            ) => {
-                                match self.str_of(&v, i.conversion == ast::ConversionFlag::Repr)? {
-                                    Some(s) => Value::str(&s),
+                        let conversion = match i.conversion {
+                            ast::ConversionFlag::None
+                                if i.debug_text.is_some() && i.format_spec.is_none() =>
+                            {
+                                ast::ConversionFlag::Repr
+                            }
+                            c => c,
+                        };
+                        let (v, conversion) = match (&v, conversion) {
+                            (Value::Object(_), ast::ConversionFlag::None) if spec.is_empty() => {
+                                match self.str_of(&v, false)? {
+                                    Some(s) => (Value::str(&s), ast::ConversionFlag::None),
                                     None => return Ok(None),
                                 }
                             }
-                            _ => v,
+                            (
+                                Value::Object(_)
+                                | Value::Class(_)
+                                | Value::List(_)
+                                | Value::Tuple(_)
+                                | Value::Dict(_),
+                                ast::ConversionFlag::Str | ast::ConversionFlag::Repr,
+                            ) if matches!(v, Value::Object(_)) || self.needs_deep_repr(&v, 0) => {
+                                match self.str_of(&v, conversion == ast::ConversionFlag::Repr)? {
+                                    Some(s) => (Value::str(&s), ast::ConversionFlag::None),
+                                    None => return Ok(None),
+                                }
+                            }
+                            _ => (v, conversion),
                         };
-                        let v = match i.conversion {
+                        let v = match conversion {
                             ast::ConversionFlag::None => v,
                             ast::ConversionFlag::Str => match value::to_str(&v) {
                                 Some(s) => Value::str(&s),
@@ -3923,6 +4686,10 @@ impl<'s> Interp<'s> {
         // consumes it (any/all lazily, the others fully).
         if let [Expr::Generator(g)] = &*call.arguments.args
             && call.arguments.keywords.is_empty()
+            && !matches!(
+                self.snap.call_targets(id).map(Vec::as_slice),
+                Some([t]) if matches!(t.as_str(), "<builtin>.dict" | "<builtin>.set" | "<builtin>.frozenset" | "<builtin>.enumerate")
+            )
         {
             let builtin = match (&receiver, self.snap.call_targets(id).map(Vec::as_slice)) {
                 (Some((Some(obj), m)), _) if m == "join" && as_str(obj).is_some() => {
@@ -3963,14 +4730,48 @@ impl<'s> Interp<'s> {
                 }
             }
         }
+        // A generator expression as the first argument of a builtin that
+        // consumes it fully, with other arguments (`max(gen, default=0)`,
+        // `sorted(gen, key=f)`, `dict(gen)`): materialized as a list.
+        let mut materialized = None;
+        if let Some(Expr::Generator(g)) = call.arguments.args.first()
+            && receiver.is_none()
+            && let Some([t]) = self.snap.call_targets(id).map(Vec::as_slice)
+            && let Some(name) = t.strip_prefix("<builtin>.")
+            && matches!(
+                name,
+                "sum"
+                    | "min"
+                    | "max"
+                    | "sorted"
+                    | "list"
+                    | "tuple"
+                    | "dict"
+                    | "set"
+                    | "frozenset"
+                    | "enumerate"
+            )
+            && !self.stubs.contains_key(t)
+        {
+            let Some(items) = self.generator_items(f, g, depth)? else {
+                return Ok(None);
+            };
+            materialized = Some(Value::list(items));
+        }
         let mut args = Vec::new();
-        for a in call.arguments.args.iter() {
+        for (i, a) in call.arguments.args.iter().enumerate() {
+            if i == 0
+                && let Some(v) = materialized.take()
+            {
+                args.push(Some(v));
+                continue;
+            }
             if let Expr::Starred(st) = a {
                 // f(*items): the items become positional arguments.
                 let Some(it) = self.eval(f, &st.value, depth)? else {
                     return Ok(None);
                 };
-                match value::iterate(&it) {
+                match self.iterate(&it) {
                     Ok(items) => args.extend(items.into_iter().map(Some)),
                     Err(e) => return self.flow(e),
                 }
@@ -4035,6 +4836,30 @@ impl<'s> Interp<'s> {
                     all.extend(args);
                     return self.invoke(&symbol, Binding::Call { args: all, kwargs }, depth + 1);
                 }
+            }
+            // dict.fromkeys(iterable[, value]).
+            if matches!(&cv, Value::Class(c) if &**c == "dict")
+                && method == "fromkeys"
+                && kwargs.is_empty()
+                && (1..=2).contains(&args.len())
+            {
+                if args.iter().any(Option::is_none) {
+                    return Ok(None);
+                }
+                let known: Vec<Value> = args.into_iter().flatten().collect();
+                let keys = match self.iterate(&known[0]) {
+                    Ok(keys) => keys,
+                    Err(e) => return self.flow(e),
+                };
+                let fill = known.get(1).cloned().unwrap_or(Value::None);
+                let out = Value::dict(Vec::new());
+                let Value::Dict(cell) = &out else {
+                    unreachable!()
+                };
+                for k in keys {
+                    self.flow(value::dict_set(cell, k, fill.clone()))?;
+                }
+                return Ok(Some(out));
             }
             return Ok(self.unknown(format!(
                 "calling .{method} of {} is outside the simulation subset",
@@ -4184,6 +5009,68 @@ impl<'s> Interp<'s> {
                         "method .{method}() of a synthesized {} input is not known",
                         value::synthesized_label(&o.class)
                     ))),
+                    None if o.kind == value::ObjectKind::NamedTuple
+                        && matches!(method.as_str(), "_replace" | "_asdict") =>
+                    {
+                        if !args.is_empty() || (method == "_asdict" && !kwargs.is_empty()) {
+                            return Err(Abort::Raise {
+                                exc: "TypeError".into(),
+                                msg: format!(
+                                    "{}.{method}() takes {} positional argument{} but {} were given",
+                                    o.class_name(),
+                                    1,
+                                    "",
+                                    args.len() + 1
+                                ),
+                            });
+                        }
+                        let attrs = o.attrs.borrow().clone();
+                        if method == "_asdict" {
+                            return Ok(Some(Value::dict(
+                                o.fields
+                                    .iter()
+                                    .filter_map(|n| {
+                                        attrs
+                                            .iter()
+                                            .find(|(k, _)| k == n)
+                                            .map(|(k, v)| (Value::str(k), v.clone()))
+                                    })
+                                    .collect(),
+                            )));
+                        }
+                        let unexpected: Vec<String> = kwargs
+                            .iter()
+                            .filter(|(k, _)| !o.fields.contains(k))
+                            .map(|(k, _)| format!("'{k}'"))
+                            .collect();
+                        if !unexpected.is_empty() {
+                            return Err(Abort::Raise {
+                                exc: "ValueError".into(),
+                                msg: format!(
+                                    "Got unexpected field names: [{}]",
+                                    unexpected.join(", ")
+                                ),
+                            });
+                        }
+                        let mut new_attrs = attrs;
+                        for (k, v) in kwargs {
+                            let Some(v) = v else { return Ok(None) };
+                            if let Some(slot) = new_attrs.iter_mut().find(|(n, _)| *n == k) {
+                                slot.1 = v;
+                            }
+                        }
+                        Ok(Some(Value::Object(std::rc::Rc::new(value::Object {
+                            class: o.class.clone(),
+                            kind: o.kind,
+                            frozen: o.frozen,
+                            eq: o.eq,
+                            order: o.order,
+                            fields: o.fields.clone(),
+                            attrs: std::cell::RefCell::new(new_attrs),
+                            unresolved: o.unresolved,
+                            custom: o.custom,
+                        }))))
+                    }
                     None => Err(Abort::Raise {
                         exc: "AttributeError".into(),
                         msg: format!("'{}' object has no attribute '{method}'", o.class_name()),
@@ -4255,6 +5142,17 @@ impl<'s> Interp<'s> {
                 Ok(Some(Value::Int(n)))
             };
         }
+        // Methods of int and float.
+        if let Some((
+            Some(obj @ (Value::Int(_) | Value::Bool(_) | Value::BigInt(_) | Value::Float(_))),
+            method,
+        )) = &receiver
+            && kwargs.is_empty()
+            && args.is_empty()
+            && let Some(r) = number_method(obj, method)
+        {
+            return self.flow(r);
+        }
         if let Some((obj, method)) = &receiver
             && obj.as_ref().is_some_and(|o| as_str(o).is_some())
         {
@@ -4285,7 +5183,7 @@ impl<'s> Interp<'s> {
                 if let Some(Some(other)) = args.first() {
                     let pairs: Vec<(Value, Value)> = match other {
                         Value::Dict(o) => o.borrow().clone(),
-                        it => match value::iterate(it) {
+                        it => match self.iterate(it) {
                             Ok(items) => {
                                 let mut out = Vec::new();
                                 for item in items {
@@ -4310,6 +5208,48 @@ impl<'s> Interp<'s> {
                 for (k, v) in kwargs {
                     self.flow(value::dict_set(d, Value::str(&k), v.unwrap_or(Value::None)))?;
                 }
+                return Ok(Some(Value::None));
+            }
+            // list.sort(key=..., reverse=...).
+            if method == "sort"
+                && let Value::List(l) = obj
+                && args.is_empty()
+                && kwargs
+                    .iter()
+                    .all(|(k, _)| matches!(k.as_str(), "key" | "reverse"))
+            {
+                if kwargs.iter().any(|(_, v)| v.is_none()) {
+                    return Ok(None);
+                }
+                let get = |n: &str| {
+                    kwargs
+                        .iter()
+                        .find(|(k, _)| k == n)
+                        .and_then(|(_, v)| v.clone())
+                };
+                let key = get("key").filter(|k| !matches!(k, Value::None));
+                let items = l.borrow().clone();
+                let mut keyed = Vec::new();
+                for item in items {
+                    let k = match &key {
+                        Some(kf) => match self.call_value(
+                            kf,
+                            vec![Some(item.clone())],
+                            Vec::new(),
+                            depth,
+                        )? {
+                            Some(k) => k,
+                            None => return Ok(None),
+                        },
+                        None => item.clone(),
+                    };
+                    keyed.push((k, item));
+                }
+                let reverse = get("reverse").is_some_and(|r| r.truthy());
+                let Some(sorted) = self.sort_keyed(keyed, reverse)? else {
+                    return Ok(None);
+                };
+                *l.borrow_mut() = sorted;
                 return Ok(Some(Value::None));
             }
             if !kwargs.is_empty() {
@@ -4422,7 +5362,7 @@ impl<'s> Interp<'s> {
             if let Some(Some(src)) = args.first() {
                 let pairs: Vec<(Value, Value)> = match src {
                     Value::Dict(o) => o.borrow().clone(),
-                    it => match value::iterate(it) {
+                    it => match self.iterate(it) {
                         Ok(items) => {
                             let mut v = Vec::new();
                             for item in items {
@@ -4466,7 +5406,7 @@ impl<'s> Interp<'s> {
             {
                 return Ok(None);
             }
-            let items = match value::iterate(args[0].as_ref().unwrap_or(&Value::None)) {
+            let items = match self.iterate(args[0].as_ref().unwrap_or(&Value::None)) {
                 Ok(items) => items,
                 Err(e) => return self.flow(e),
             };
@@ -4516,29 +5456,8 @@ impl<'s> Interp<'s> {
                 }
                 return Ok(Some(keyed.swap_remove(best).1));
             }
-            // Stable insertion sort on keys (reverse keeps equal items in order).
             let reverse = get("reverse").is_some_and(|r| r.truthy());
-            for i in 1..keyed.len() {
-                let mut j = i;
-                while j > 0 {
-                    let (a, b) = if reverse {
-                        (&keyed[j - 1].0, &keyed[j].0)
-                    } else {
-                        (&keyed[j].0, &keyed[j - 1].0)
-                    };
-                    match self.flow(value::compare(value::CmpOp::Lt, a, b))? {
-                        Some(v) if v.truthy() => {
-                            keyed.swap(j, j - 1);
-                            j -= 1;
-                        }
-                        Some(_) => break,
-                        None => return Ok(None),
-                    }
-                }
-            }
-            return Ok(Some(Value::list(
-                keyed.into_iter().map(|(_, v)| v).collect(),
-            )));
+            return Ok(self.sort_keyed(keyed, reverse)?.map(Value::list));
         }
         if let Some(builtin) = callee.strip_prefix("<builtin>.") {
             if !kwargs.is_empty() {
@@ -4550,150 +5469,7 @@ impl<'s> Interp<'s> {
                 return Ok(None);
             }
             let known: Vec<Value> = args.iter().flatten().cloned().collect();
-            return match (builtin, known.as_slice()) {
-                ("min" | "max" | "sum" | "sorted" | "list" | "tuple", [one]) => {
-                    let items = match value::iterate(one) {
-                        Ok(items) => items,
-                        Err(e) => return self.flow(e),
-                    };
-                    self.consume(builtin, &None, items)
-                }
-                ("sum", [it, start]) => match value::iterate(it) {
-                    Ok(items) => self.flow(value::sum(&items, start)),
-                    Err(e) => self.flow(e),
-                },
-                ("min", _) => self.flow(value::min_max(true, &known)),
-                ("max", _) => self.flow(value::min_max(false, &known)),
-                ("any" | "all", [one]) => match value::iterate(one) {
-                    Ok(items) => {
-                        let all = builtin == "all";
-                        Ok(Some(Value::Bool(if all { items.iter().all(Value::truthy) } else { items.iter().any(Value::truthy) })))
-                    }
-                    Err(e) => self.flow(e),
-                },
-                ("list", []) => Ok(Some(Value::list(Vec::new()))),
-                ("tuple", []) => Ok(Some(Value::tuple(Vec::new()))),
-                ("dict", []) => Ok(Some(Value::dict(Vec::new()))),
-                ("range", _) => self.flow(value::make_range(&known)),
-                ("enumerate", [it]) | ("enumerate", [it, _]) => {
-                    let start = match known.get(1) {
-                        None => 0,
-                        Some(Value::Int(i)) => *i,
-                        Some(_) => return Ok(self.unknown("enumerate with a non-int start is outside the subset")),
-                    };
-                    match value::iterate(it) {
-                        Ok(items) => Ok(Some(Value::View(
-                            value::ViewKind::Enumerate,
-                            items.into_iter().enumerate().map(|(i, v)| Value::tuple(vec![Value::Int(start + i as i64), v])).collect(),
-                        ))),
-                        Err(e) => self.flow(e),
-                    }
-                }
-                ("zip", seqs) if !seqs.is_empty() => {
-                    let mut lists = Vec::new();
-                    for s in seqs {
-                        match value::iterate(s) {
-                            Ok(items) => lists.push(items),
-                            Err(e) => return self.flow(e),
-                        }
-                    }
-                    let n = lists.iter().map(Vec::len).min().unwrap_or(0);
-                    Ok(Some(Value::View(
-                        value::ViewKind::Zip,
-                        (0..n).map(|i| Value::tuple(lists.iter().map(|l| l[i].clone()).collect())).collect(),
-                    )))
-                }
-                ("type", [v]) => Ok(Some(Value::Class(class_of(v).into()))),
-                ("slice", [stop]) => Ok(Some(Value::Slice(std::rc::Rc::new([Value::None, stop.clone(), Value::None])))),
-                ("slice", [a, b]) => Ok(Some(Value::Slice(std::rc::Rc::new([a.clone(), b.clone(), Value::None])))),
-                ("slice", [a, b, c]) => Ok(Some(Value::Slice(std::rc::Rc::new([a.clone(), b.clone(), c.clone()])))),
-                ("filter" | "map", [func, it]) => {
-                    let items = match value::iterate(it) {
-                        Ok(items) => items,
-                        Err(e) => return self.flow(e),
-                    };
-                    let mut out = Vec::new();
-                    for item in items {
-                        let r = match func {
-                            Value::None => Some(item.clone()),
-                            fv => self.call_value(fv, vec![Some(item.clone())], Vec::new(), depth)?,
-                        };
-                        let Some(r) = r else { return Ok(None) };
-                        if builtin == "map" {
-                            out.push(r);
-                        } else if self.truth_value(Some(r))?.is_some_and(|b| b.truthy()) {
-                            out.push(item);
-                        }
-                    }
-                    let kind = if builtin == "map" { value::ViewKind::Map } else { value::ViewKind::Filter };
-                    Ok(Some(Value::View(kind, out.into())))
-                }
-                ("callable", [v]) => Ok(Some(Value::Bool(matches!(v, Value::Func(_) | Value::Class(_))))),
-                ("getattr" | "hasattr", [obj, Value::Str(name)]) | ("getattr", [obj, Value::Str(name), _]) => {
-                    let found = self.get_attribute(obj, name, depth)?;
-                    match (builtin, found) {
-                        ("hasattr", Some(Some(_))) => Ok(Some(Value::Bool(true))),
-                        ("hasattr", Some(None)) => Ok(None),
-                        ("hasattr", None) => Ok(Some(Value::Bool(false))),
-                        (_, Some(v)) => Ok(v),
-                        (_, None) => match known.get(2) {
-                            Some(d) => Ok(Some(d.clone())),
-                            None => Err(Abort::Raise {
-                                exc: "AttributeError".into(),
-                                msg: format!("'{}' object has no attribute '{name}'", obj.type_name()),
-                            }),
-                        },
-                    }
-                }
-                ("abs", [Value::Float(x)]) => Ok(Some(Value::Float(x.abs()))),
-                ("abs", [Value::Decimal(d)]) => self.flow(value::dec_flow(d.abs())),
-                ("abs", [Value::TimeDelta(td)]) => self.flow(if td.days < 0 { value::negate(&known[0]) } else { value::Flow::Value(known[0].clone()) }),
-                ("abs", [Value::Int(i)]) => Ok(Some(match i.checked_abs() {
-                    Some(a) => Value::Int(a),
-                    None => value::int_value(num_traits::Signed::abs(&num_bigint::BigInt::from(*i))),
-                })),
-                ("abs", [Value::BigInt(b)]) => Ok(Some(value::int_value(num_traits::Signed::abs(&**b)))),
-                ("len", [v]) if has_method(self.snap, v, "__len__") => self.call_dunder(v, "__len__", Vec::new()),
-                ("len", [v]) => self.flow(value::length(v)),
-                ("str" | "repr", [v @ Value::Object(_)]) => match self.str_of(v, builtin == "repr")? {
-                    Some(s) => Ok(Some(Value::str(&s))),
-                    None => Ok(None),
-                },
-                ("repr", [v]) => Ok(Some(Value::str(&v.to_string()))),
-                ("bool", [v @ Value::Object(_)]) => self.truth_value(Some(v.clone())),
-                ("int", [v]) => self.flow(value::to_int(v)),
-                ("int", [Value::Str(s), Value::Int(base)]) => self.flow(value::int_with_base(s, *base)),
-                ("format", [v]) => self.flow(value::format_value(v, "")),
-                ("format", [v, Value::Str(spec)]) if !matches!(v, Value::Object(_)) => {
-                    self.flow(value::format_value(v, spec))
-                }
-                ("divmod", [a, b]) => {
-                    let q = self.flow(value::binop(value::BinOp::FloorDiv, a, b))?;
-                    let r = self.flow(value::binop(value::BinOp::Mod, a, b))?;
-                    match (q, r) {
-                        (Some(q), Some(r)) => Ok(Some(Value::tuple(vec![q, r]))),
-                        _ => Ok(None),
-                    }
-                }
-                ("reversed", [v @ (Value::List(_) | Value::Tuple(_) | Value::Str(_) | Value::Range(..))]) => {
-                    match value::iterate(v) {
-                        Ok(mut items) => {
-                            items.reverse();
-                            Ok(Some(Value::View(value::ViewKind::Reversed, items.into())))
-                        }
-                        Err(e) => self.flow(e),
-                    }
-                }
-                ("float", [v]) => self.flow(value::to_float(v)),
-                ("bool", [v]) => Ok(Some(Value::Bool(v.truthy()))),
-                ("round", [v]) => self.flow(value::round_value(v, None)),
-                ("round", [v, n]) => self.flow(value::round_value(v, Some(n))),
-                ("str", [v]) => match value::to_str(v) {
-                    Some(s) => Ok(Some(Value::str(&s))),
-                    None => Ok(self.unknown(format!("str() of {v} is outside the simulation subset"))),
-                },
-                _ => Ok(self.unknown(format!("builtin {builtin}() is outside the simulation subset; stub <builtin>.{builtin} to supply a value"))),
-            };
+            return self.builtin_known(builtin, known, depth);
         }
         if self.snap.function(&callee).is_some() {
             if self.snap.is_method(&callee) {
@@ -4870,6 +5646,22 @@ pub const MATH_CALLS: &[&str] = &[
     "math.isnan",
     "math.fabs",
     "math.sqrt",
+    "math.isclose",
+    "math.log",
+    "math.log10",
+    "math.log2",
+    "math.exp",
+    "math.pow",
+    "math.hypot",
+    "math.copysign",
+    "math.factorial",
+    "math.prod",
+    "math.comb",
+    "math.perm",
+    "math.fsum",
+    "math.gcd",
+    "math.degrees",
+    "math.radians",
 ];
 
 /// Calls that read the clock: they need a stub with this name.
@@ -5045,6 +5837,80 @@ pub fn stdlib_construct(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
 }
 
 /// Methods of Decimal, date, datetime and timedelta values.
+/// Builtin functions a name can hold as a value.
+const BUILTIN_FUNCTION_VALUES: &[&str] = &[
+    "len", "abs", "repr", "min", "max", "sum", "sorted", "round", "any", "all", "callable", "hex",
+    "oct", "bin", "chr", "ord",
+];
+
+fn builtin_func(name: &str) -> Value {
+    Value::Func(std::rc::Rc::new(value::FuncVal {
+        symbol: format!("<builtin>.{name}"),
+        captured: Vec::new(),
+        bound: None,
+        raw: false,
+        lambda: None,
+        partial: Vec::new(),
+        partial_kwargs: Vec::new(),
+    }))
+}
+
+/// Methods of int and float without arguments.
+fn number_method(v: &Value, method: &str) -> Option<Flow> {
+    use num_bigint::BigInt;
+    use num_traits::Signed;
+    let int = match v {
+        Value::Int(i) => Some(BigInt::from(*i)),
+        Value::Bool(b) => Some(BigInt::from(*b as i64)),
+        Value::BigInt(b) => Some((**b).clone()),
+        _ => None,
+    };
+    Some(match (int, v, method) {
+        (Some(i), _, "bit_length") => Flow::Value(Value::Int(i.abs().bits() as i64)),
+        (Some(i), _, "bit_count") => Flow::Value(Value::Int(
+            i.abs()
+                .to_u64_digits()
+                .1
+                .iter()
+                .map(|d| d.count_ones() as i64)
+                .sum(),
+        )),
+        (Some(_), _, "is_integer") => Flow::Value(Value::Bool(true)),
+        (Some(_), Value::Bool(b), "conjugate") => Flow::Value(Value::Int(*b as i64)),
+        (Some(_), _, "conjugate") => Flow::Value(v.clone()),
+        (None, Value::Float(f), "is_integer") => {
+            Flow::Value(Value::Bool(f.is_finite() && f.fract() == 0.0))
+        }
+        (None, Value::Float(f), "conjugate") => Flow::Value(Value::Float(*f)),
+        _ => return None,
+    })
+}
+
+/// Messages of exceptions the evaluator raises itself that are verified to
+/// match CPython's wording, so a handler can bind the exception object.
+fn trusted_message(exc: &str, msg: &str) -> bool {
+    matches!(
+        (exc, msg),
+        (
+            "ZeroDivisionError",
+            "division by zero"
+                | "float division by zero"
+                | "integer modulo by zero"
+                | "float modulo by zero"
+                | "float floor division by zero"
+                | "integer division or modulo by zero"
+        ) | (
+            "IndexError",
+            "list index out of range"
+                | "tuple index out of range"
+                | "string index out of range"
+                | "pop from empty list"
+                | "range object index out of range"
+        )
+    ) || (exc == "ValueError" && msg.starts_with("invalid literal for int() with base "))
+        || (exc == "ValueError" && msg.starts_with("could not convert string to float: "))
+}
+
 fn special_method(obj: &Value, method: &str, args: &[Value], kwargs: &[(String, Value)]) -> Flow {
     use super::dates::DateTime;
     use super::decimal::Rounding;
@@ -5272,7 +6138,358 @@ pub fn is_gettext(target: &str) -> bool {
     gettext_kind(target).is_some()
 }
 
+/// A float argument of a `math` function (int and bool convert exactly).
+fn math_float(v: &Value) -> Result<f64, Flow> {
+    match v {
+        Value::Float(f) => Ok(*f),
+        Value::Int(i) if i.unsigned_abs() <= 1 << 53 => Ok(*i as f64),
+        Value::Bool(b) => Ok(*b as i64 as f64),
+        Value::Int(_) | Value::BigInt(_) => {
+            Err(value::unknown("int too large for exact float conversion"))
+        }
+        other => Err(value::raise(
+            "TypeError",
+            &format!("must be real number, not {}", other.type_name()),
+        )),
+    }
+}
+
+/// An integer argument of a `math` function.
+fn math_int(v: &Value) -> Result<i64, Flow> {
+    match v {
+        Value::Int(i) => Ok(*i),
+        Value::Bool(b) => Ok(*b as i64),
+        Value::BigInt(_) => Err(value::unknown("integer argument beyond i64")),
+        other => Err(value::raise(
+            "TypeError",
+            &format!(
+                "'{}' object cannot be interpreted as an integer",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+/// A float result of a `math` function: CPython raises on overflow.
+fn math_result(f: f64, inputs_finite: bool) -> Flow {
+    if f.is_infinite() && inputs_finite {
+        value::raise("OverflowError", "math range error")
+    } else if f.is_nan() && inputs_finite {
+        value::raise("ValueError", "math domain error")
+    } else {
+        Flow::Value(Value::Float(f))
+    }
+}
+
+/// Exact sum of floats (Shewchuk), as `math.fsum`.
+fn fsum(items: &[f64]) -> f64 {
+    let mut partials: Vec<f64> = Vec::new();
+    for &x in items {
+        let mut x = x;
+        let mut i = 0;
+        for j in 0..partials.len() {
+            let mut y = partials[j];
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let hi = x + y;
+            let lo = y - (hi - x);
+            if lo != 0.0 {
+                partials[i] = lo;
+                i += 1;
+            }
+            x = hi;
+        }
+        partials.truncate(i);
+        partials.push(x);
+    }
+    // Round-half-even correction of the final sum, as CPython.
+    let mut n = partials.len();
+    if n == 0 {
+        return 0.0;
+    }
+    n -= 1;
+    let mut hi = partials[n];
+    let mut lo = 0.0;
+    while n > 0 {
+        let x = hi;
+        n -= 1;
+        let y = partials[n];
+        hi = x + y;
+        let yr = hi - x;
+        lo = y - yr;
+        if lo != 0.0 {
+            break;
+        }
+    }
+    if n > 0 && ((lo < 0.0 && partials[n - 1] < 0.0) || (lo > 0.0 && partials[n - 1] > 0.0)) {
+        let y = lo * 2.0;
+        let x = hi + y;
+        let yr = x - hi;
+        if y == yr {
+            hi = x;
+        }
+    }
+    hi
+}
+
+/// `math` functions with several arguments, keywords or iterables.
+fn math_multi(func: &str, args: &[Value], kwargs: &[(String, Value)]) -> Option<Flow> {
+    let flow = (|| -> Result<Flow, Flow> {
+        let no_kwargs = || {
+            if kwargs.is_empty() {
+                Ok(())
+            } else {
+                Err(value::raise(
+                    "TypeError",
+                    &format!("math.{func}() takes no keyword arguments"),
+                ))
+            }
+        };
+        let arity = |n: usize| {
+            if args.len() == n {
+                Ok(())
+            } else {
+                Err(value::unknown(format!(
+                    "math.{func}() with {} arguments",
+                    args.len()
+                )))
+            }
+        };
+        Ok(match func {
+            "isclose" => {
+                arity(2)?;
+                let (a, b) = (math_float(&args[0])?, math_float(&args[1])?);
+                let (mut rel, mut abs) = (1e-9, 0.0);
+                for (k, v) in kwargs {
+                    match k.as_str() {
+                        "rel_tol" => rel = math_float(v)?,
+                        "abs_tol" => abs = math_float(v)?,
+                        _ => return Err(value::unknown(format!("math.isclose({k}=...)"))),
+                    }
+                }
+                if rel < 0.0 || abs < 0.0 {
+                    return Err(value::raise(
+                        "ValueError",
+                        "tolerances must be non-negative",
+                    ));
+                }
+                let close = a == b
+                    || (!a.is_infinite()
+                        && !b.is_infinite()
+                        && ((b - a).abs() <= (rel * b).abs()
+                            || (b - a).abs() <= (rel * a).abs()
+                            || (b - a).abs() <= abs));
+                Flow::Value(Value::Bool(close))
+            }
+            "log" => {
+                no_kwargs()?;
+                let ln = |v: &Value| -> Result<f64, Flow> {
+                    let x = math_float(v)?;
+                    if x <= 0.0 || x.is_nan() {
+                        return Err(value::raise("ValueError", "math domain error"));
+                    }
+                    Ok(x.ln())
+                };
+                match args {
+                    [x] => Flow::Value(Value::Float(ln(x)?)),
+                    [x, base] => {
+                        let (n, d) = (ln(x)?, ln(base)?);
+                        if d == 0.0 {
+                            return Err(value::raise(
+                                "ZeroDivisionError",
+                                "float division by zero",
+                            ));
+                        }
+                        Flow::Value(Value::Float(n / d))
+                    }
+                    _ => return Err(value::unknown("math.log() arguments")),
+                }
+            }
+            "log10" | "log2" => {
+                no_kwargs()?;
+                arity(1)?;
+                let x = math_float(&args[0])?;
+                if x <= 0.0 || x.is_nan() {
+                    return Err(value::raise("ValueError", "math domain error"));
+                }
+                Flow::Value(Value::Float(if func == "log10" {
+                    x.log10()
+                } else {
+                    x.log2()
+                }))
+            }
+            "exp" => {
+                no_kwargs()?;
+                arity(1)?;
+                let x = math_float(&args[0])?;
+                math_result(x.exp(), x.is_finite())
+            }
+            "degrees" | "radians" => {
+                no_kwargs()?;
+                arity(1)?;
+                let x = math_float(&args[0])?;
+                let factor = if func == "degrees" {
+                    180.0 / std::f64::consts::PI
+                } else {
+                    std::f64::consts::PI / 180.0
+                };
+                Flow::Value(Value::Float(x * factor))
+            }
+            "pow" => {
+                no_kwargs()?;
+                arity(2)?;
+                let (x, y) = (math_float(&args[0])?, math_float(&args[1])?);
+                if x == 0.0 && y < 0.0 {
+                    return Err(value::raise("ValueError", "math domain error"));
+                }
+                if x < 0.0 && y.fract() != 0.0 && y.is_finite() {
+                    return Err(value::raise("ValueError", "math domain error"));
+                }
+                math_result(x.powf(y), x.is_finite() && y.is_finite())
+            }
+            "copysign" => {
+                no_kwargs()?;
+                arity(2)?;
+                Flow::Value(Value::Float(
+                    math_float(&args[0])?.copysign(math_float(&args[1])?),
+                ))
+            }
+            "hypot" => {
+                no_kwargs()?;
+                match args {
+                    [] => Flow::Value(Value::Float(0.0)),
+                    [x] => Flow::Value(Value::Float(math_float(x)?.abs())),
+                    [x, y] => Flow::Value(Value::Float(math_float(x)?.hypot(math_float(y)?))),
+                    _ => {
+                        return Err(value::unknown(
+                            "math.hypot() with more than two coordinates",
+                        ));
+                    }
+                }
+            }
+            "fsum" => {
+                no_kwargs()?;
+                arity(1)?;
+                let items = value::iterate(&args[0])?;
+                let floats = items
+                    .iter()
+                    .map(math_float)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let total = fsum(&floats);
+                math_result(total, floats.iter().all(|f| f.is_finite()))
+            }
+            "gcd" => {
+                no_kwargs()?;
+                let mut g: i64 = 0;
+                for a in args {
+                    let mut a = math_int(a)?.unsigned_abs();
+                    let mut b = g.unsigned_abs();
+                    while b != 0 {
+                        (a, b) = (b, a % b);
+                    }
+                    g = i64::try_from(a).map_err(|_| value::unknown("gcd beyond i64"))?;
+                }
+                Flow::Value(Value::Int(g))
+            }
+            "factorial" => {
+                no_kwargs()?;
+                arity(1)?;
+                if let Value::Float(_) = &args[0] {
+                    return Err(value::raise(
+                        "TypeError",
+                        "'float' object cannot be interpreted as an integer",
+                    ));
+                }
+                let n = math_int(&args[0])?;
+                if n < 0 {
+                    return Err(value::raise(
+                        "ValueError",
+                        "factorial() not defined for negative values",
+                    ));
+                }
+                if n > 1000 {
+                    return Err(value::unknown("math.factorial() beyond 1000"));
+                }
+                let mut acc = Value::Int(1);
+                for i in 2..=n {
+                    acc = flow_value(value::binop(BinOp::Mul, &acc, &Value::Int(i)))?;
+                }
+                Flow::Value(acc)
+            }
+            "comb" | "perm" => {
+                no_kwargs()?;
+                let n = math_int(args.first().ok_or_else(|| value::unknown("math.comb()"))?)?;
+                let k = match args.get(1) {
+                    Some(k) => math_int(k)?,
+                    None if func == "perm" => n,
+                    None => return Err(value::unknown("math.comb() arguments")),
+                };
+                if args.len() > 2 {
+                    return Err(value::unknown("math.comb() arguments"));
+                }
+                if n < 0 {
+                    return Err(value::raise(
+                        "ValueError",
+                        "n must be a non-negative integer",
+                    ));
+                }
+                if k < 0 {
+                    return Err(value::raise(
+                        "ValueError",
+                        "k must be a non-negative integer",
+                    ));
+                }
+                if k > n {
+                    return Ok(Flow::Value(Value::Int(0)));
+                }
+                if k > 1000 {
+                    return Err(value::unknown(format!("math.{func}() with k beyond 1000")));
+                }
+                let k = if func == "comb" { k.min(n - k) } else { k };
+                let mut acc = Value::Int(1);
+                for i in 0..k {
+                    acc = flow_value(value::binop(BinOp::Mul, &acc, &Value::Int(n - i)))?;
+                    if func == "comb" {
+                        acc = flow_value(value::binop(BinOp::FloorDiv, &acc, &Value::Int(i + 1)))?;
+                    }
+                }
+                Flow::Value(acc)
+            }
+            "prod" => {
+                arity(1)?;
+                let mut acc = Value::Int(1);
+                for (k, v) in kwargs {
+                    match k.as_str() {
+                        "start" => acc = v.clone(),
+                        _ => return Err(value::unknown(format!("math.prod({k}=...)"))),
+                    }
+                }
+                for item in value::iterate(&args[0])? {
+                    acc = flow_value(value::binop(BinOp::Mul, &acc, &item))?;
+                }
+                Flow::Value(acc)
+            }
+            _ => return Ok(Flow::Unknown(String::new())),
+        })
+    })();
+    match flow {
+        Ok(Flow::Unknown(r)) if r.is_empty() => None,
+        Ok(f) | Err(f) => Some(f),
+    }
+}
+
+fn flow_value(flow: Flow) -> Result<Value, Flow> {
+    match flow {
+        Flow::Value(v) => Ok(v),
+        other => Err(other),
+    }
+}
+
 fn math_call(func: &str, args: &[Value], kwargs: &[(String, Value)]) -> Flow {
+    if let Some(flow) = math_multi(func, args, kwargs) {
+        return flow;
+    }
     let [x] = args else {
         return value::raise(
             "TypeError",

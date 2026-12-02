@@ -663,8 +663,7 @@ impl fmt::Display for ScalarRepr<'_> {
             Value::Float(x) if x.is_infinite() => {
                 write!(f, "{}", if *x > 0.0 { "inf" } else { "-inf" })
             }
-            Value::Float(x) if x.fract() == 0.0 && x.abs() < 1e16 => write!(f, "{x:.1}"),
-            Value::Float(x) => write!(f, "{x:?}"),
+            Value::Float(x) => write!(f, "{}", float_repr(*x)),
             Value::Str(s) => write!(f, "{}", str_repr(s)),
             Value::Enum(m) => match &m.value {
                 Some(v) => write!(f, "<{}.{}: {v}>", m.class_name(), m.name),
@@ -672,6 +671,41 @@ impl fmt::Display for ScalarRepr<'_> {
             },
             _ => write!(f, "?"),
         }
+    }
+}
+
+/// CPython `repr(float)` for a finite value: the shortest round-trip digits,
+/// positional for 1e-4 <= |x| < 1e16, otherwise `d.ddde+XX`.
+fn float_repr(x: f64) -> String {
+    let sci = format!("{x:e}");
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let (sign, mantissa) = match mantissa.strip_prefix('-') {
+        Some(m) => ("-", m),
+        None => ("", mantissa),
+    };
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    if (-4..16).contains(&exp) {
+        let point = exp + 1;
+        let body = if point <= 0 {
+            format!("0.{}{digits}", "0".repeat((-point) as usize))
+        } else if point as usize >= digits.len() {
+            format!("{digits}{}.0", "0".repeat(point as usize - digits.len()))
+        } else {
+            format!(
+                "{}.{}",
+                &digits[..point as usize],
+                &digits[point as usize..]
+            )
+        };
+        format!("{sign}{body}")
+    } else {
+        let mantissa = match digits.len() {
+            1 => digits,
+            _ => format!("{}.{}", &digits[..1], &digits[1..]),
+        };
+        let esign = if exp < 0 { '-' } else { '+' };
+        format!("{sign}{mantissa}e{esign}{:02}", exp.abs())
     }
 }
 
@@ -703,6 +737,26 @@ pub fn to_str(v: &Value) -> Option<String> {
         Value::TimeDelta(d) => Some(d.to_string()),
         other => Some(other.to_string()),
     }
+}
+
+/// `x ** y` with a float operand (CPython's float_pow).
+fn float_pow(x: f64, y: f64) -> Flow {
+    if x == 0.0 && y < 0.0 {
+        return raise(
+            "ZeroDivisionError",
+            "0.0 cannot be raised to a negative power",
+        );
+    }
+    if x < 0.0 && y.is_finite() && y.fract() != 0.0 {
+        return unknown(
+            "a negative number to a fractional power is complex, which is outside the subset",
+        );
+    }
+    let r = x.powf(y);
+    if r.is_infinite() && x.is_finite() && y.is_finite() {
+        return raise("OverflowError", "(34, 'Numerical result out of range')");
+    }
+    Flow::Value(Value::Float(r))
 }
 
 /// `&`, `|`, `^`, `<<`, `>>` on ints and bools.
@@ -801,11 +855,16 @@ pub const EXCEPTION_PREFIX: &str = "<exception>.";
 
 /// A builtin exception instance with one message argument (none if empty).
 pub fn exception_object(name: &str, msg: &str) -> Value {
-    let args = if msg.is_empty() {
-        Value::tuple(Vec::new())
+    if msg.is_empty() {
+        exception_with_args(name, Vec::new())
     } else {
-        Value::tuple(vec![Value::str(msg)])
-    };
+        exception_with_args(name, vec![Value::str(msg)])
+    }
+}
+
+/// A builtin exception object with the given `args`.
+pub fn exception_with_args(name: &str, args: Vec<Value>) -> Value {
+    let args = Value::tuple(args);
     Value::Object(Rc::new(Object {
         class: format!("{EXCEPTION_PREFIX}{name}"),
         kind: ObjectKind::Plain,
@@ -836,6 +895,21 @@ fn is_number(v: &Value) -> bool {
 }
 
 const EXACT_F64_INT: i64 = 1 << 53;
+
+/// Float view of a number for arithmetic with a float: ints are rounded to
+/// the nearest float like CPython's int-to-float conversion.
+fn as_float_rounded(v: &Value) -> Result<f64, Flow> {
+    match v {
+        Value::BigInt(b) => match b.to_f64().filter(|f| f.is_finite()) {
+            Some(f) => Ok(f),
+            None => Err(raise("OverflowError", "int too large to convert to float")),
+        },
+        _ => match as_int(v) {
+            Some(i) => Ok(i as f64),
+            None => as_float(v),
+        },
+    }
+}
 
 /// Float view of a number. Ints are converted only when the conversion is
 /// exact; otherwise CPython's arbitrary-precision behavior could differ.
@@ -950,7 +1024,11 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
         return int_binop(op, a, b);
     }
     if matches!(op, BinOp::Pow) {
-        return unknown("float powers are outside the simulation subset");
+        let (x, y) = match (as_float_rounded(a), as_float_rounded(b)) {
+            (Ok(x), Ok(y)) => (x, y),
+            (Err(e), _) | (_, Err(e)) => return e,
+        };
+        return float_pow(x, y);
     }
     if let (Some(x), Some(y)) = (as_int(a), as_int(b)) {
         let r = match op {
@@ -986,7 +1064,8 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
             None => unknown("integer overflow beyond i64 (CPython has arbitrary precision)"),
         };
     }
-    let (x, y) = match (as_float(a), as_float(b)) {
+    // A float operand: the int is rounded to a float, as in CPython.
+    let (x, y) = match (as_float_rounded(a), as_float_rounded(b)) {
         (Ok(x), Ok(y)) => (x, y),
         (Err(e), _) | (_, Err(e)) => return e,
     };
@@ -996,7 +1075,7 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
         BinOp::Mul => Flow::Value(Value::Float(x * y)),
         BinOp::Div if y == 0.0 => raise("ZeroDivisionError", "float division by zero"),
         BinOp::Div => Flow::Value(Value::Float(x / y)),
-        BinOp::Pow => unknown("float powers are outside the simulation subset"),
+        BinOp::Pow => float_pow(x, y),
         BinOp::FloorDiv | BinOp::Mod if y == 0.0 => raise(
             "ZeroDivisionError",
             if matches!(op, BinOp::FloorDiv) {
@@ -1330,6 +1409,49 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
             }
             None => raise("TypeError", &format!("{method} arg must be None or str")),
         },
+        ("find" | "rfind" | "index" | "rindex" | "count", [sub, rest @ ..])
+            if rest.len() <= 2 && !rest.is_empty() =>
+        {
+            // `s.find(sub, start, end)`: search s[start:end] and report
+            // positions in s.
+            let n = s.chars().count() as i64;
+            let bound = |v: Option<&Value>, default: i64| -> Option<i64> {
+                match v {
+                    None | Some(Value::None) => Some(default),
+                    Some(x) => as_int(x).map(|i| if i < 0 { (i + n).max(0) } else { i.min(n) }),
+                }
+            };
+            let (Some(start), Some(end)) = (bound(rest.first(), 0), bound(rest.get(1), n)) else {
+                return raise(
+                    "TypeError",
+                    "slice indices must be integers or None or have an __index__ method",
+                );
+            };
+            let Some(sub_s) = as_str(sub) else {
+                return raise(
+                    "TypeError",
+                    &format!("must be str, not {}", sub.type_name()),
+                );
+            };
+            if start > end {
+                return match method {
+                    "count" => Flow::Value(Value::Int(0)),
+                    "find" | "rfind" => Flow::Value(Value::Int(-1)),
+                    _ => raise("ValueError", "substring not found"),
+                };
+            }
+            let window: String = s
+                .chars()
+                .skip(start as usize)
+                .take((end - start) as usize)
+                .collect();
+            match str_method(&window, method, &[Value::str(sub_s)]) {
+                Flow::Value(Value::Int(i)) if method != "count" && i >= 0 => {
+                    Flow::Value(Value::Int(i + start))
+                }
+                other => other,
+            }
+        }
         ("find" | "rfind" | "index" | "rindex" | "count", [sub]) => {
             let Some(sub) = as_str(sub) else {
                 return raise(
@@ -1375,6 +1497,35 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                 &format!("must be str, not {}", sep.type_name()),
             ),
         },
+        ("istitle", []) if ascii => {
+            // Uppercase only after uncased characters, lowercase only after
+            // cased ones, and at least one cased character.
+            let (mut cased, mut prev_cased, mut ok) = (false, false, true);
+            for b in s.bytes() {
+                if b.is_ascii_uppercase() {
+                    ok &= !prev_cased;
+                    prev_cased = true;
+                    cased = true;
+                } else if b.is_ascii_lowercase() {
+                    ok &= prev_cased;
+                    prev_cased = true;
+                    cased = true;
+                } else {
+                    prev_cased = false;
+                }
+            }
+            Flow::Value(Value::Bool(ok && cased))
+        }
+        ("isidentifier", []) if ascii => Flow::Value(Value::Bool(
+            s.bytes()
+                .next()
+                .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+                && s.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric()),
+        )),
+        ("isprintable", []) if ascii => {
+            Flow::Value(Value::Bool(s.bytes().all(|b| (0x20..0x7f).contains(&b))))
+        }
+        ("isascii", []) => Flow::Value(Value::Bool(ascii)),
         (
             "isdigit" | "isalpha" | "isalnum" | "isspace" | "islower" | "isupper" | "isdecimal"
             | "isnumeric",
@@ -1510,19 +1661,30 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
         }
         ("rsplit", []) => str_method(s, "split", &[]),
         ("rsplit", [sep]) => str_method(s, "rsplit", &[sep.clone(), Value::Int(-1)]),
-        ("splitlines", []) if ascii => {
+        ("splitlines", [] | [_]) if ascii => {
+            // `splitlines(True)` keeps the line endings.
+            let keep = args.first().is_some_and(Value::truthy);
             let mut out = Vec::new();
             let mut cur = String::new();
             let mut chars = s.chars().peekable();
             while let Some(c) = chars.next() {
                 match c {
                     '\r' => {
+                        if keep {
+                            cur.push('\r');
+                        }
                         if chars.peek() == Some(&'\n') {
                             chars.next();
+                            if keep {
+                                cur.push('\n');
+                            }
                         }
                         out.push(Value::str(&std::mem::take(&mut cur)));
                     }
                     '\n' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' => {
+                        if keep {
+                            cur.push(c);
+                        }
                         out.push(Value::str(&std::mem::take(&mut cur)))
                     }
                     c => cur.push(c),
@@ -1532,6 +1694,35 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                 out.push(Value::str(&cur));
             }
             Flow::Value(Value::list(out))
+        }
+        ("startswith" | "endswith", [p, rest @ ..]) if !rest.is_empty() && rest.len() <= 2 => {
+            let n = s.chars().count() as i64;
+            let bound = |v: Option<&Value>, default: i64| -> Option<i64> {
+                match v {
+                    None | Some(Value::None) => Some(default),
+                    Some(x) => as_int(x).map(|i| if i < 0 { (i + n).max(0) } else { i }),
+                }
+            };
+            let (Some(start), Some(end)) = (bound(rest.first(), 0), bound(rest.get(1), n)) else {
+                return raise(
+                    "TypeError",
+                    "slice indices must be integers or None or have an __index__ method",
+                );
+            };
+            if start > n || start > end.min(n) {
+                // Still validates the prefix argument.
+                return match str_method("", method, std::slice::from_ref(p)) {
+                    Flow::Value(_) => Flow::Value(Value::Bool(false)),
+                    other => other,
+                };
+            }
+            let end = end.min(n);
+            let window: String = s
+                .chars()
+                .skip(start as usize)
+                .take((end - start) as usize)
+                .collect();
+            str_method(&window, method, std::slice::from_ref(p))
         }
         ("startswith" | "endswith", [p]) => {
             let prefixes: Vec<&str> = match p {
@@ -1565,6 +1756,34 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                 }
             });
             Flow::Value(Value::Bool(hit))
+        }
+        ("expandtabs", [] | [Value::Int(_)] | [Value::Bool(_)]) => {
+            let size = args.first().and_then(as_int).unwrap_or(8);
+            let mut out = String::new();
+            let mut column: i64 = 0;
+            for c in s.chars() {
+                match c {
+                    '\t' => {
+                        if size > 0 {
+                            let n = size - column % size;
+                            out.extend(std::iter::repeat_n(' ', n as usize));
+                            column += n;
+                        }
+                    }
+                    '\n' | '\r' => {
+                        out.push(c);
+                        column = 0;
+                    }
+                    c => {
+                        out.push(c);
+                        column += 1;
+                    }
+                }
+                if out.len() > MAX_STR_LEN {
+                    return unknown("strings longer than the limit are outside the subset");
+                }
+            }
+            Flow::Value(Value::str(&out))
         }
         _ => unknown(format!(
             "str.{method}() with these arguments is outside the simulation subset"
@@ -1807,6 +2026,37 @@ fn sci(x: f64, p: usize, upper: bool) -> String {
 }
 
 /// Python's `g` format.
+/// A float spec with a precision and no type (`.3`): like `g`, but
+/// scientific from exponent `p - 1` and fixed notation keeps `.0`.
+fn precision_only(x: f64, p: usize) -> String {
+    let p = p.max(1);
+    let s = format!("{:.*e}", p - 1, x);
+    let (mantissa, exp) = s.split_once('e').unwrap_or((&s, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    if exp < -4 || exp >= p as i32 - 1 {
+        let m = if mantissa.contains('.') {
+            mantissa.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            mantissa
+        };
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{m}e{sign}{:02}", exp.abs())
+    } else {
+        let decimals = (p as i32 - 1 - exp).max(0) as usize;
+        let fixed = format!("{x:.decimals$}");
+        if fixed.contains('.') {
+            let t = fixed.trim_end_matches('0');
+            if t.ends_with('.') {
+                format!("{t}0")
+            } else {
+                t.to_owned()
+            }
+        } else {
+            format!("{fixed}.0")
+        }
+    }
+}
+
 fn general(x: f64, p: usize, alt: bool, upper: bool) -> String {
     let p = p.max(1);
     let s = format!("{:.*e}", p - 1, x);
@@ -1907,6 +2157,7 @@ fn format_general(v: &Value, spec: &str) -> Option<Flow> {
             } else {
                 match s.ty {
                     None if s.precision.is_none() => to_str(&Value::Float(a)).unwrap_or_default(),
+                    None => precision_only(a, s.precision.unwrap_or(6)),
                     Some('f' | 'F') => format!("{a:.*}", s.precision.unwrap_or(6)),
                     Some('e' | 'E') => sci(a, s.precision.unwrap_or(6), upper),
                     Some('g' | 'G') => general(a, s.precision.unwrap_or(6), s.alt, upper),
@@ -2152,6 +2403,18 @@ pub fn round_value(v: &Value, ndigits: Option<&Value>) -> Flow {
                 Ok(x) => Flow::Value(Value::Float(x)),
                 Err(_) => unknown("round() result could not be parsed"),
             }
+        }
+        // round(1234.5, -2) == 1200.0: half to even on multiples of 10**-n.
+        (Value::Float(f), Some(n)) if (-30..0).contains(&n) && f.abs() < 1e36 => {
+            let m = 10i128.pow((-n) as u32);
+            let a = f.abs();
+            let i = a.trunc() as i128;
+            let frac = a - a.trunc();
+            let r = i % m;
+            let base = i - r;
+            let up = 2 * r > m || (2 * r == m && (frac > 0.0 || (base / m) % 2 == 1));
+            let x = (base + if up { m } else { 0 }) as f64;
+            Flow::Value(Value::Float(if f.is_sign_negative() { -x } else { x }))
         }
         (Value::Int(_) | Value::Bool(_) | Value::Float(_), Some(_)) => {
             unknown("round() with these ndigits is outside the simulation subset")
@@ -3151,7 +3414,43 @@ fn special_compare(op: CmpOp, a: &Value, b: &Value) -> Option<Flow> {
 /// with flags `-+ 0#`, width and precision.
 pub fn percent_format(fmt: &str, args: &Value) -> Flow {
     if fmt.contains("%(") {
-        return unknown("%-formatting with a mapping is outside the simulation subset");
+        // `"%(name)s" % mapping`: look the keys up, then format positionally.
+        let Value::Dict(d) = args else {
+            return raise("TypeError", "format requires a mapping");
+        };
+        let mut plain = String::new();
+        let mut values = Vec::new();
+        let mut chars = fmt.chars().peekable();
+        while let Some(c) = chars.next() {
+            plain.push(c);
+            if c != '%' {
+                continue;
+            }
+            match chars.peek() {
+                Some('%') => {
+                    plain.push('%');
+                    chars.next();
+                }
+                Some('(') => {
+                    chars.next();
+                    let key: String = chars.by_ref().take_while(|&c| c != ')').collect();
+                    let found = match dict_find(&d.borrow(), &Value::str(&key)) {
+                        Ok(found) => found,
+                        Err(e) => return e,
+                    };
+                    match found {
+                        Some(i) => values.push(d.borrow()[i].1.clone()),
+                        None => return raise("KeyError", &str_repr(&key)),
+                    }
+                }
+                _ => {
+                    return unknown(
+                        "mixing mapping and positional %-formatting is outside the subset",
+                    );
+                }
+            }
+        }
+        return percent_format(&plain, &Value::tuple(values));
     }
     let items: Vec<Value> = match args {
         Value::Tuple(items) => items.to_vec(),
@@ -3370,6 +3669,61 @@ pub fn percent_format(fmt: &str, args: &Value) -> Flow {
                 if let Some(p) = precision {
                     s = s.chars().take(p).collect();
                 }
+                (String::new(), s)
+            }
+            'e' | 'E' | 'g' | 'G' => {
+                let x = match arg {
+                    Value::Float(f) => *f,
+                    Value::Int(_) | Value::Bool(_) | Value::BigInt(_) => match as_float(arg) {
+                        Ok(f) => f,
+                        Err(e) => return e,
+                    },
+                    other => {
+                        return raise(
+                            "TypeError",
+                            &format!("must be real number, not {}", other.type_name()),
+                        );
+                    }
+                };
+                let upper = conv.is_ascii_uppercase();
+                let p = precision.unwrap_or(6);
+                let a = x.abs();
+                let body = if a.is_nan() {
+                    "nan".to_owned()
+                } else if a.is_infinite() {
+                    "inf".to_owned()
+                } else if matches!(conv, 'e' | 'E') {
+                    sci(a, p, upper)
+                } else {
+                    general(a, if p == 0 { 1 } else { p }, flags.contains('#'), upper)
+                };
+                let body = if upper { body.to_uppercase() } else { body };
+                let neg = x.is_sign_negative() && !x.is_nan();
+                let sign = if neg {
+                    "-"
+                } else if flags.contains('+') {
+                    "+"
+                } else if flags.contains(' ') {
+                    " "
+                } else {
+                    ""
+                };
+                (sign.to_owned(), body)
+            }
+            'c' => {
+                let s = match arg {
+                    Value::Int(i) => match u32::try_from(*i).ok().and_then(char::from_u32) {
+                        Some(c) => c.to_string(),
+                        None => return raise("OverflowError", "%c arg not in range(0x110000)"),
+                    },
+                    Value::Str(s) if s.chars().count() == 1 => s.to_string(),
+                    _ => {
+                        return raise(
+                            "TypeError",
+                            "%c requires an int or a unicode character, not str",
+                        );
+                    }
+                };
                 (String::new(), s)
             }
             other => {

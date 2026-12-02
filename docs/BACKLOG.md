@@ -6,8 +6,6 @@ why it matters; nothing here is promised. Pilots that found an item are in
 
 ## Release
 
-- Publish 0.5.0 to PyPI (docs/RELEASING.md): trusted publisher on pypi.org,
-  `pypi` environment on GitHub, then the release workflow.
 - Smoke-test wheels on macOS and Windows (built by the release workflow,
   tested so far on Linux x86_64 only).
 - Keep the coverage badge in the README current (it is static), or publish
@@ -30,15 +28,32 @@ why it matters; nothing here is promised. Pilots that found an item are in
 
 ## Simulation (each item turns UNKNOWN into values)
 
+The fourth pilot (153 repositories, 446 pull requests) ranks the first
+reason a run became unknown; the top ones, by explored cases:
+
+- Module-level names that are not constants (loggers, registries,
+  module-level objects and caches, names bound by imports of non-project
+  modules): 107k cases in 125 repositories. Read them as stub dimensions or
+  model the common read-only ones.
+- A callee that stops early after receiving a mutable object, which makes
+  that object's state unknown for the caller: 117k cases in 103
+  repositories. Track which attributes the callee could have changed
+  before it stopped instead of dropping the whole object.
+- Methods that need an object receiver (28k, 81 repositories) and calls
+  through attribute values (`self.handler(x)`, 24k, 60 repositories).
+- `set()` and set displays (8.6k as the first cause, 30 repositories).
+
 - Sets and frozensets (`{...}`, `set()`, `in`, `add`, set operations).
 - Generators and `yield`, `@contextmanager`.
 - Methods built by factories at class level (`visit_Add = binop("+")` in
   jinja).
-- `global` and module-level caches.
-- Exception objects for errors the evaluator raises itself (today only
-  exceptions raised by the analyzed code are objects, because the evaluator's
-  messages may differ from CPython's), and attributes of custom exception
-  classes.
+- `global`, `nonlocal` (closures capture values today, not cells) and
+  module-level caches.
+- Exception objects for the remaining errors the evaluator raises itself
+  (those whose wording is not yet checked against CPython), and attributes
+  set by custom exception constructors beyond `args`.
+- `await`, `yield` and decorators with arguments defined outside the
+  analyzed code (each 6-8k cases in the fourth pilot).
 - Aware datetimes and `tzinfo` subclasses (dateutil).
 - `getattr` on str and other builtin values, `hasattr` beyond objects.
 - More of the standard library: `re`, `collections` (`defaultdict`,
@@ -57,8 +72,9 @@ why it matters; nothing here is promised. Pilots that found an item are in
   version instead of skipping them.
 - Add a per-run time budget in the browser. Large grids now sample pairs
   within the existing case budget.
-- Allow more than 40 functions per CLI run. The existing budget now
-  prioritizes changed functions and nearer callers, and reports omissions.
+- PyCG's call graph dominates the time on large repositories (18 of 446
+  runs hit the 4-minute limit in the fourth pilot): cache it per commit or
+  build it only for the modules a change reaches.
 - Extend caller replay to receiver fields, local aliases, more argument
   expressions, and recursive call groups.
 
@@ -70,7 +86,8 @@ why it matters; nothing here is promised. Pilots that found an item are in
 
 ## Quality
 
-- Raise line coverage of the evaluator and exploration (about 70% at v0.5)
-  with more CPython differential cases.
+- Raise line coverage of the evaluator and exploration with more CPython
+  differential cases: add modules to `tests/batteries/` (each lists
+  `CASES`; the test compares every case with CPython).
 - Run the pilots (docs/PILOT.md) as a regression suite: same findings, no
   new false differences, timings.

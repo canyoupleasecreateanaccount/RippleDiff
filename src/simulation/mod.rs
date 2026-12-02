@@ -685,7 +685,13 @@ fn run_side(
     let out = Interp::new(snap, &stubs, limits).run(&spec.entry, params);
     diagnostics.extend(out.notes.iter().cloned());
     let (status, result, reason, raw_result) = match &out.result {
-        Ok(Some(v)) => (RunStatus::Value, Some(typed(v)), None, Ok(Some(v.clone()))),
+        Ok(Some(v)) => {
+            let mut t = typed(v);
+            if let Some(r) = &out.result_repr {
+                t.repr = r.clone();
+            }
+            (RunStatus::Value, Some(t), None, Ok(Some(v.clone())))
+        }
         Ok(None) => (
             RunStatus::Unknown,
             None,

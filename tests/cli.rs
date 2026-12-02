@@ -1483,8 +1483,9 @@ fn differential(module: &str, cases: &[(&str, Value)], params: &dyn Fn(&str) -> 
             }
             _ => {
                 assert_eq!(run["status"], "ERROR", "{entry}{args}");
+                let reason = run["reason"].as_str().unwrap();
                 assert!(
-                    run["reason"].as_str().unwrap().starts_with(&want[1]),
+                    reason.starts_with(&want[1]) || reason.starts_with(&format!("m.{}", want[1])),
                     "{entry}{args}: {}",
                     run["reason"]
                 );
@@ -4645,4 +4646,56 @@ def plain(x):
         ("plain", serde_json::json!([2])),
     ];
     differential(module, &cases, &|_| vec!["x"]);
+}
+
+/// Every `tests/batteries/*.py` module lists `CASES = [(function, [args])]`;
+/// each case must give the same value or exception as CPython.
+#[test]
+fn batteries_match_cpython() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/batteries");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "py"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty());
+    for file in files {
+        let module = std::fs::read_to_string(&file).unwrap();
+        let meta = Command::new("python3")
+            .args(["-I", "-c"])
+            .arg("import ast, json, sys\nt = ast.parse(open(sys.argv[1]).read())\nparams = {f.name: [a.arg for a in f.args.args] for f in t.body if isinstance(f, ast.FunctionDef)}\ncases = next(ast.literal_eval(s.value) for s in t.body if isinstance(s, ast.Assign) and s.targets[0].id == 'CASES')\nprint(json.dumps([params, cases]))")
+            .arg(&file)
+            .output()
+            .unwrap();
+        let meta: Value =
+            serde_json::from_slice(&meta.stdout).unwrap_or_else(|_| panic!("{}", file.display()));
+        let params: std::collections::HashMap<String, Vec<&'static str>> = meta[0]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| {
+                let names = v
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| &*String::leak(n.as_str().unwrap().to_owned()))
+                    .collect();
+                (k.clone(), names)
+            })
+            .collect();
+        let cases: Vec<(&str, Value)> = meta[1]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    &*String::leak(c[0].as_str().unwrap().to_owned()),
+                    c[1].clone(),
+                )
+            })
+            .collect();
+        eprintln!("battery {}: {} cases", file.display(), cases.len());
+        differential(&module, &cases, &|e| params[e].clone());
+    }
 }

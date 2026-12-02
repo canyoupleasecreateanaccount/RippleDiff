@@ -32,8 +32,10 @@ classes from the analyzed code.
   `str.join`.
 - Indexing and slicing; f-strings, `%`-formatting, `str.format` and
   `format()` with the format spec mini-language for int, float and str.
-- Caught builtin exceptions raised by the analyzed code are objects:
-  `str(e)`, `repr(e)`, `type(e).__name__`, `raise e`.
+- Caught exceptions are objects (`str(e)`, `repr(e)`, `e.args`,
+  `type(e).__name__`, `isinstance(e, ...)`, `raise e`) when they were
+  raised by the analyzed code or by the evaluator with CPython's exact
+  wording; otherwise `e` is unknown.
 
 ## Builtins and methods
 
@@ -42,8 +44,10 @@ classes from the analyzed code.
 `all`, `round` (half to even, any `ndigits`), `divmod`, `int` (also with a
 base), `float`, `str`, `bool`, `repr`, `list`, `tuple`, `dict`, `range`,
 `enumerate`, `zip`, `reversed`, `map`, `filter`, `isinstance`, `type`,
-`getattr`, `hasattr`, `callable`, `slice`, `format`, `typing.cast`,
-`operator.index` and the `math` module.
+`getattr`, `hasattr`, `callable`, `slice`, `format`, `pow`, `hex`, `oct`,
+`bin`, `chr`, `ord`, `typing.cast`, `operator.index` and most of the
+`math` module. Builtins can be passed as values (`key=len`,
+`map(str.strip, xs)`).
 
 str methods: case conversion, `strip` family, `split`/`rsplit`,
 `partition`, `replace`, `find`/`index`/`count`, `startswith`/`endswith`
@@ -104,7 +108,7 @@ that may be stale is never read as a known value.
 
 ## Outside the subset
 
-Sets, generators and `yield`, `async`, `@contextmanager`, `global`,
+Sets, generators and `yield`, `async`, `@contextmanager`, `global`, `nonlocal`,
 `match`, metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
 aware datetimes, I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration

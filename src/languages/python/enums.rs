@@ -195,6 +195,9 @@ pub struct RecordDef {
     /// inherited.
     #[serde(default)]
     pub exception_base: Option<String>,
+    /// Class-body aliases of methods (`__radd__ = __add__`).
+    #[serde(default)]
+    pub method_aliases: BTreeMap<String, String>,
 }
 
 /// Dunder methods whose presence changes behavior the evaluator models
@@ -645,6 +648,45 @@ pub fn dotted(expr: &Expr) -> Option<Vec<&str>> {
     }
 }
 
+/// `field(default=<literal>)` or `field(default_factory=list)` (also
+/// `dict`, `tuple`, `str`, `int`, `float`, `bool` or a lambda returning a
+/// literal): a fresh literal value per instance. Options that change the
+/// generated `__init__` (`init`, `kw_only`) stay opaque.
+fn field_call_default(expr: &Expr) -> Option<Lit> {
+    let Expr::Call(call) = expr else { return None };
+    let name = dotted(&call.func)?;
+    if name != ["field"] && name != ["dataclasses", "field"] {
+        return None;
+    }
+    if !call.arguments.args.is_empty() {
+        return None;
+    }
+    let mut default = None;
+    for k in call.arguments.keywords.iter() {
+        match k.arg.as_ref()?.as_str() {
+            "default" => default = Some(literal(&k.value)?),
+            "default_factory" => {
+                default = Some(match &k.value {
+                    Expr::Lambda(l) if l.parameters.is_none() => literal(&l.body)?,
+                    factory => match dotted(factory)?.as_slice() {
+                        ["list"] => Lit::List(Vec::new()),
+                        ["dict"] => Lit::Dict(Vec::new()),
+                        ["tuple"] => Lit::Tuple(Vec::new()),
+                        ["str"] => Lit::Str(String::new()),
+                        ["int"] => Lit::Int(0),
+                        ["float"] => Lit::Float(0.0),
+                        ["bool"] => Lit::Bool(false),
+                        _ => return None,
+                    },
+                })
+            }
+            "repr" | "compare" | "hash" | "metadata" | "doc" => {}
+            _ => return None,
+        }
+    }
+    default
+}
+
 fn literal(expr: &Expr) -> Option<Lit> {
     match expr {
         Expr::NumberLiteral(n) => match &n.value {
@@ -924,6 +966,7 @@ impl EnumIndex {
             opaque: None,
             total_ordering: false,
             multiple_bases: false,
+            method_aliases: BTreeMap::new(),
             exception_base: None,
         };
         for d in &c.decorator_list {
@@ -1065,7 +1108,9 @@ impl EnumIndex {
                     }
                     let default = match a.value.as_deref() {
                         None => FieldDefault::Required,
-                        Some(v) => literal(v).map_or(FieldDefault::Opaque, FieldDefault::Literal),
+                        Some(v) => literal(v)
+                            .or_else(|| field_call_default(v))
+                            .map_or(FieldDefault::Opaque, FieldDefault::Literal),
                     };
                     def.fields.push(FieldDef {
                         name: n.id.to_string(),
@@ -1074,6 +1119,18 @@ impl EnumIndex {
                     });
                 }
                 Stmt::Assign(a) => {
+                    if let [Expr::Name(n)] = a.targets.as_slice()
+                        && let Expr::Name(target) = a.value.as_ref()
+                        && def.methods.contains_key(target.id.as_str())
+                    {
+                        let target = def
+                            .method_aliases
+                            .get(target.id.as_str())
+                            .cloned()
+                            .unwrap_or_else(|| target.id.to_string());
+                        def.method_aliases.insert(n.id.to_string(), target);
+                        continue;
+                    }
                     if let [Expr::Name(n)] = a.targets.as_slice()
                         && let Some(v) = self.class_const(module, &def.class_attrs, &a.value)
                     {
@@ -1095,15 +1152,17 @@ impl EnumIndex {
     /// first, then bases), with its decorator kind.
     pub fn find_method(&self, class: &str, name: &str) -> Option<(String, &str)> {
         let rec = self.records.get(class)?;
-        if let Some(kind) = rec.methods.get(name) {
-            return Some((format!("{class}.{name}"), kind.as_str()));
-        }
-        for b in &rec.bases {
-            if let Some(kind) = self.records.get(b).and_then(|r| r.methods.get(name)) {
-                return Some((format!("{b}.{name}"), kind.as_str()));
-            }
-        }
-        None
+        std::iter::once(class)
+            .chain(rec.bases.iter().map(String::as_str))
+            .find_map(|c| {
+                let r = self.records.get(c)?;
+                if let Some(kind) = r.methods.get(name) {
+                    return Some((format!("{c}.{name}"), kind.as_str()));
+                }
+                let target = r.method_aliases.get(name)?;
+                let kind = r.methods.get(target)?;
+                Some((format!("{c}.{target}"), kind.as_str()))
+            })
     }
 
     /// Whether instances use custom comparison, hashing, truthiness or length.

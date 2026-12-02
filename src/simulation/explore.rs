@@ -1489,10 +1489,13 @@ fn explore_round(
     let skipped = |reason: String| Exploration::skipped(entry, reason);
     // A method gets `self` from its class's constructor.
     let mut self_class: Option<String> = None;
+    let mut skip_first = false;
     if before.is_method(entry) || after.is_method(entry) {
         match method_kind(after, entry).or_else(|| method_kind(before, entry)) {
             Some(MethodKind::Instance(class)) => self_class = Some(class),
             Some(MethodKind::Static) => {}
+            // `cls` is bound to the class by the evaluator.
+            Some(MethodKind::Class) => skip_first = true,
             None => {
                 return Ok(skipped(method_skip_reason(before, after, entry)));
             }
@@ -1528,7 +1531,7 @@ fn explore_round(
                 .chain(p.kwonlyargs.iter())
             {
                 let name = pd.parameter.name.id.to_string();
-                let is_self = self_class.is_some()
+                let is_self = (self_class.is_some() || skip_first)
                     && p.posonlyargs
                         .iter()
                         .chain(p.args.iter())
@@ -2099,6 +2102,8 @@ pub enum MethodKind {
     Instance(String),
     /// A static method: called like a function.
     Static,
+    /// A classmethod: its first parameter is the class.
+    Class,
 }
 
 /// The kind of a method whose class the evaluator models; `None` for
@@ -2112,6 +2117,7 @@ pub fn method_kind(env: &dyn SimEnv, symbol: &str) -> Option<MethodKind> {
     match def.methods.get(name)?.as_str() {
         "" | "decorated" => Some(MethodKind::Instance(owner.to_owned())),
         "staticmethod" => Some(MethodKind::Static),
+        "classmethod" => Some(MethodKind::Class),
         _ => None,
     }
 }

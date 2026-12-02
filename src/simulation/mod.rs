@@ -594,6 +594,18 @@ fn run_side(
     let p = &def.parameters;
     let mut params = Vec::new();
     let mut bindings = Vec::new();
+    // A classmethod's `cls` is bound to its class by the evaluator.
+    let cls_param = spec
+        .entry
+        .rsplit_once('.')
+        .filter(|(owner, name)| {
+            snap.enums()
+                .record_def(owner)
+                .and_then(|r| r.methods.get(*name))
+                .is_some_and(|k| k == "classmethod")
+        })
+        .and_then(|_| p.posonlyargs.iter().chain(p.args.iter()).next())
+        .map(|pd| pd.parameter.name.id.to_string());
     for pd in p
         .posonlyargs
         .iter()
@@ -601,6 +613,9 @@ fn run_side(
         .chain(p.kwonlyargs.iter())
     {
         let name = pd.parameter.name.id.to_string();
+        if cls_param.as_deref() == Some(name.as_str()) && !inputs.contains_key(&name) {
+            continue;
+        }
         let (v, prov, reason) = match inputs.get(&name) {
             Some(v) => match resolve(snap, v) {
                 Ok(v) => (Some(v), eval::Provenance::Input, None),

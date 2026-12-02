@@ -4694,7 +4694,94 @@ fn batteries_match_cpython() {
             })
             .collect();
         eprintln!("battery {}: {} cases", file.display(), cases.len());
-        differential(&module, &cases, &|e| params[e].clone());
+        battery(&module, &cases, &|e| params[e].clone());
+    }
+}
+
+/// Like `differential`, with one CPython process for all cases.
+fn battery(module: &str, cases: &[(&str, Value)], params: &dyn Fn(&str) -> Vec<&'static str>) {
+    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
+    let out = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    for (i, (entry, args)) in cases.iter().enumerate() {
+        let inputs: serde_json::Map<String, Value> = params(entry)
+            .iter()
+            .zip(args.as_array().unwrap())
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        files.push(write_scenario(out.path(), &format!("c{i}.json"), &serde_json::json!({"scenario_version": "0.1", "id": format!("c{i}"), "entry": format!("m.{entry}"), "inputs": inputs})));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    std::fs::write(out.path().join("m.py"), module).unwrap();
+    let calls: Vec<Value> = cases
+        .iter()
+        .map(|(e, a)| serde_json::json!([e, a]))
+        .collect();
+    std::fs::write(
+        out.path().join("cases.json"),
+        serde_json::to_string(&calls).unwrap(),
+    )
+    .unwrap();
+    let script = r#"
+import decimal, enum, json, re, sys, warnings
+warnings.simplefilter("ignore")
+sys.path.insert(0, sys.argv[1])
+import m
+def conv(a):
+    if isinstance(a, dict):
+        if list(a) == ['int']:
+            return int(a['int'])
+        if list(a) == ['decimal']:
+            return decimal.Decimal(a['decimal'])
+        if list(a) == ['tuple']:
+            return tuple(conv(x) for x in a['tuple'])
+        return {k: conv(v) for k, v in a.items()}
+    if isinstance(a, list):
+        return [conv(x) for x in a]
+    return a
+out = []
+for entry, args in json.load(open(sys.argv[2])):
+    try:
+        r = getattr(m, entry)(*[conv(a) for a in args])
+        t = 'enum' if isinstance(r, enum.Enum) else 'object' if type(r).__module__ == 'm' else 'decimal' if type(r).__name__ == 'Decimal' else type(r).__name__
+        out.append(['VALUE', t, re.sub(r' at 0x[0-9a-f]+', '', repr(r))])
+    except Exception as e:
+        out.append(['ERROR', type(e).__name__, ''])
+print(json.dumps(out))
+"#;
+    let py = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(script)
+        .arg(out.path())
+        .arg(out.path().join("cases.json"))
+        .output()
+        .unwrap();
+    let wants: Vec<Vec<String>> = serde_json::from_slice(&py.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&py.stderr)));
+    assert_eq!(wants.len(), cases.len());
+    for (i, ((entry, args), want)) in cases.iter().zip(wants).enumerate() {
+        let run = &r["scenario_runs"][i]["after"];
+        if want[0] == "VALUE" {
+            assert_eq!(run["status"], "VALUE", "{entry}{args}: {run}");
+            assert_eq!(
+                run["result"]["type"],
+                want[1].as_str(),
+                "{entry}{args} type"
+            );
+            assert_eq!(
+                run["result"]["repr"],
+                want[2].as_str(),
+                "{entry}{args} repr"
+            );
+        } else {
+            assert_eq!(run["status"], "ERROR", "{entry}{args}: {run}");
+            let reason = run["reason"].as_str().unwrap();
+            assert!(
+                reason.starts_with(&want[1]) || reason.starts_with(&format!("m.{}", want[1])),
+                "{entry}{args}: {reason}"
+            );
+        }
     }
 }
 
@@ -4738,4 +4825,74 @@ fn exploration_covers_annotation_forms() {
         );
         assert_eq!(e["counts"]["unknown"], 0, "{entry}: {e:#}");
     }
+}
+
+/// Explore enters dataclass methods (fields of `self`), static methods,
+/// classmethods (`cls` is the class) and methods of plain classes (built by
+/// the constructor), and says why it skips the others.
+#[test]
+fn exploration_covers_method_kinds() {
+    let before = include_str!("explore/methods_before.py");
+    let after = include_str!("explore/methods_after.py");
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"].as_array().unwrap();
+    let get = |n: &str| {
+        ex.iter()
+            .find(|e| e["entry"] == n)
+            .unwrap_or_else(|| panic!("{n}: {ex:#?}"))
+    };
+    for entry in [
+        "m.Cart.price",
+        "m.Order.empty",
+        "m.Order.tax",
+        "m.Order.unit",
+        "m.uses_legacy",
+    ] {
+        let e = get(entry);
+        assert!(e["skipped"].is_null(), "{e:#}");
+        assert!(
+            e["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{entry}: {e:#}"
+        );
+        assert_eq!(e["counts"]["unknown"], 0, "{entry}: {e:#}");
+    }
+    let dims: Vec<&str> = get("m.Cart.price")["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        dims,
+        ["self.limit", "self.discount", "self.label", "amount"]
+    );
+    assert!(
+        get("m.Remote.fetch")["skipped"]
+            .as_str()
+            .unwrap()
+            .contains("base class dict")
+    );
+    assert!(
+        get("m.legacy")["skipped"]
+            .as_str()
+            .unwrap()
+            .starts_with("removed by this change")
+    );
 }

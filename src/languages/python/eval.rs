@@ -640,6 +640,29 @@ impl<'s> Interp<'s> {
         match binding {
             Binding::Named(values) => {
                 bound = values;
+                // A classmethod run as an entry: `cls` is its class.
+                if let Some((owner, name)) = symbol.rsplit_once('.')
+                    && self
+                        .snap
+                        .enums()
+                        .record_def(owner)
+                        .and_then(|r| r.methods.get(name))
+                        .is_some_and(|k| k == "classmethod")
+                    && let Some(first) = positional.first()
+                    && !bound
+                        .iter()
+                        .any(|b| b.0 == first.parameter.name.id.as_str())
+                {
+                    bound.insert(
+                        0,
+                        (
+                            first.parameter.name.id.to_string(),
+                            Some(Value::Class(owner.into())),
+                            Provenance::Default,
+                            None,
+                        ),
+                    );
+                }
                 // A scenario may leave *args and **kwargs out: they are empty.
                 if let Some(v) = &vararg
                     && !bound.iter().any(|b| &b.0 == v)

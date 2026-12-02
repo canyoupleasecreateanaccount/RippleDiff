@@ -419,8 +419,71 @@ fn const_eval(
             match u.op {
                 UnaryOp::USub => negate(&v),
                 UnaryOp::Not => Flow::Value(Value::Bool(!v.truthy())),
+                UnaryOp::Invert
+                    if matches!(v, Value::Int(_) | Value::Bool(_) | Value::BigInt(_)) =>
+                {
+                    super::value::bitop("^", &v, &Value::Int(-1))
+                }
+                UnaryOp::UAdd if matches!(v, Value::Int(_) | Value::Float(_)) => Flow::Value(v),
                 _ => return None,
             }
+        }
+        // `A and B`, `A or B` of constants: the deciding operand.
+        Expr::BoolOp(b) => {
+            let and = b.op == ast::BoolOp::And;
+            let mut last = None;
+            for e in &b.values {
+                let v = const_eval(e, known, aliases)?;
+                let decided = v.truthy() != and;
+                last = Some(v);
+                if decided {
+                    break;
+                }
+            }
+            Flow::Value(last?)
+        }
+        Expr::If(i) => {
+            let test = const_eval(&i.test, known, aliases)?;
+            let branch = if test.truthy() { &i.body } else { &i.orelse };
+            return const_eval(branch, known, aliases);
+        }
+        Expr::Compare(c) if c.ops.len() == 1 => {
+            use super::value::{CmpOp, compare};
+            let l = const_eval(&c.operands[0], known, aliases)?;
+            let r = const_eval(&c.operands[1], known, aliases)?;
+            let op = match c.ops[0] {
+                ast::CmpOp::Eq => CmpOp::Eq,
+                ast::CmpOp::NotEq => CmpOp::NotEq,
+                ast::CmpOp::Lt => CmpOp::Lt,
+                ast::CmpOp::LtE => CmpOp::LtE,
+                ast::CmpOp::Gt => CmpOp::Gt,
+                ast::CmpOp::GtE => CmpOp::GtE,
+                _ => return None,
+            };
+            compare(op, &l, &r)
+        }
+        Expr::BinOp(b)
+            if matches!(
+                b.op,
+                ast::Operator::BitAnd
+                    | ast::Operator::BitOr
+                    | ast::Operator::BitXor
+                    | ast::Operator::LShift
+                    | ast::Operator::RShift
+            ) =>
+        {
+            let sym = match b.op {
+                ast::Operator::BitAnd => "&",
+                ast::Operator::BitOr => "|",
+                ast::Operator::BitXor => "^",
+                ast::Operator::LShift => "<<",
+                _ => ">>",
+            };
+            super::value::bitop(
+                sym,
+                &const_eval(&b.left, known, aliases)?,
+                &const_eval(&b.right, known, aliases)?,
+            )
         }
         Expr::BinOp(b) => {
             let op = match b.op {
@@ -1398,6 +1461,14 @@ fn members(kind: EnumKind, c: &ast::StmtClassDef) -> EnumDef {
                     last_int.and_then(|i| i.checked_add(1)).map(Lit::Int)
                 }
             },
+            // A tuple of literals (`EARTH = (5.97e24, 6.37e6)`) is the value
+            // as written, also when the class unpacks it in `__init__`.
+            Some(Expr::Tuple(t)) => t
+                .elts
+                .iter()
+                .map(literal)
+                .collect::<Option<Vec<_>>>()
+                .map(Lit::Tuple),
             Some(v) => literal(v),
             None => None,
         };

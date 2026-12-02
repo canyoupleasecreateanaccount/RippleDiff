@@ -3375,11 +3375,9 @@ fn enum_members_and_strings_flow_through_scenarios_and_exploration() {
             ("order.channel", "field")
         ]
     );
-    assert_eq!(
-        a["cases"].as_array().unwrap().len(),
-        48,
-        "4 x 4 x 3 combinations run in full"
-    );
+    // 4 x 4 x 5 combinations (channel: its literal, "" and two generic
+    // texts) are sampled down to the default budget of 64 cases.
+    assert_eq!(a["cases"].as_array().unwrap().len(), 64);
     for c in a["cases"].as_array().unwrap() {
         let f = &c["fields"];
         let want = f["order.status"]["repr"] == "<Status.SHIPPED: 3>"
@@ -4697,5 +4695,47 @@ fn batteries_match_cpython() {
             .collect();
         eprintln!("battery {}: {} cases", file.display(), cases.len());
         differential(&module, &cases, &|e| params[e].clone());
+    }
+}
+
+/// Explore reads many annotation forms (Optional, unions, aliases,
+/// containers, Literal, Enum, records, Decimal, dates, string annotations)
+/// and finds the changed output of every function.
+#[test]
+fn exploration_covers_annotation_forms() {
+    let before = include_str!("explore/annotations_before.py");
+    let after = include_str!("explore/annotations_after.py");
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"].as_array().unwrap();
+    assert_eq!(ex.len(), 12, "{ex:#?}");
+    for e in ex {
+        let entry = e["entry"].as_str().unwrap();
+        if entry == "m.f_numbers" {
+            assert!(e["skipped"].as_str().unwrap().contains("bytes"), "{e:#}");
+            continue;
+        }
+        assert!(e["skipped"].is_null(), "{e:#}");
+        assert!(
+            e["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{entry}: {e:#}"
+        );
+        assert_eq!(e["counts"]["unknown"], 0, "{entry}: {e:#}");
     }
 }

@@ -515,6 +515,9 @@ fn push(list: &mut Vec<Value>, v: Value) {
 }
 
 /// Candidate values for a type tag; `None` when the type is outside the subset.
+/// Text samples tried for every `str` parameter after its literals.
+const GENERIC_STRS: [&str; 2] = ["Ab c", " x1 "];
+
 fn candidates(
     ty: Option<&str>,
     lits: &Literals,
@@ -532,6 +535,11 @@ fn candidates(
             push(out, Value::str(s));
         }
         push(out, Value::str(""));
+        // Generic text after the code's own literals: mixed case, inner and
+        // outer whitespace and a digit, so case, strip and split changes show.
+        for s in GENERIC_STRS {
+            push(out, Value::str(s));
+        }
     };
     if let Some(inner) = ty.and_then(|t| t.strip_prefix("optional:")) {
         let mut values = candidates(Some(inner), lits, cap.saturating_sub(1).max(1), envs)?;
@@ -2228,7 +2236,15 @@ mod tests {
             );
         }
         let strs = candidates(Some("str"), &lits, 10, &[]).unwrap();
-        assert_eq!(strs, vec![Value::str("admin"), Value::str("")]);
+        assert_eq!(
+            strs,
+            vec![
+                Value::str("admin"),
+                Value::str(""),
+                Value::str("Ab c"),
+                Value::str(" x1 ")
+            ]
+        );
         let opt = candidates(Some("optional:bool"), &lits, 10, &[]).unwrap();
         assert_eq!(
             opt,

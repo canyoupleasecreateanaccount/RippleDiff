@@ -1363,6 +1363,33 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
             Some(sep) => Flow::Value(Value::list(s.split(sep).map(Value::str).collect())),
             None => unknown("split with a non-str separator is outside the subset"),
         },
+        ("replace", [a, b] | [a, b, Value::Int(_)])
+            if as_str(a) == Some("") && as_str(b).is_some() =>
+        {
+            let b = as_str(b).unwrap_or_default();
+            let limit = match args.get(2) {
+                Some(Value::Int(n)) if *n >= 0 => *n as usize,
+                _ => usize::MAX,
+            };
+            let mut out = String::new();
+            let mut done = 0;
+            for c in s.chars() {
+                if done < limit {
+                    out.push_str(b);
+                    done += 1;
+                }
+                out.push(c);
+            }
+            if done < limit {
+                out.push_str(b);
+            }
+            if out.len() > MAX_STR_LEN {
+                return unknown(format!(
+                    "strings longer than {MAX_STR_LEN} bytes are outside the subset"
+                ));
+            }
+            Flow::Value(Value::str(&out))
+        }
         ("replace", [a, b]) => match (as_str(a), as_str(b)) {
             (Some(a), Some(b)) if !a.is_empty() => {
                 let out = s.replace(a, b);
@@ -1631,17 +1658,35 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
             let max = if *max < 0 { usize::MAX } else { *max as usize };
             match sep {
                 Value::None if ascii => {
-                    // Whitespace split with a limit.
-                    let words: Vec<&str> = s
-                        .split(is_py_ascii_space)
-                        .filter(|x| !x.is_empty())
-                        .collect();
-                    if words.len() <= max + 1 {
-                        return Flow::Value(Value::list(
-                            words.into_iter().map(Value::str).collect(),
-                        ));
+                    // Whitespace split with a limit: the rest after `max`
+                    // splits keeps its inner and far-side whitespace.
+                    let ws = |c: char| is_py_ascii_space(c);
+                    let mut out: Vec<&str> = Vec::new();
+                    if method == "split" {
+                        let mut rest = s.trim_start_matches(ws);
+                        while !rest.is_empty() {
+                            if out.len() == max {
+                                out.push(rest);
+                                break;
+                            }
+                            let end = rest.find(ws).unwrap_or(rest.len());
+                            out.push(&rest[..end]);
+                            rest = rest[end..].trim_start_matches(ws);
+                        }
+                    } else {
+                        let mut rest = s.trim_end_matches(ws);
+                        while !rest.is_empty() {
+                            if out.len() == max {
+                                out.push(rest);
+                                break;
+                            }
+                            let start = rest.rfind(ws).map_or(0, |i| i + 1);
+                            out.push(&rest[start..]);
+                            rest = rest[..start].trim_end_matches(ws);
+                        }
+                        out.reverse();
                     }
-                    unknown("split(None, maxsplit) beyond the limit is outside the subset")
+                    Flow::Value(Value::list(out.into_iter().map(Value::str).collect()))
                 }
                 other => match as_str(other) {
                     Some("") => raise("ValueError", "empty separator"),
@@ -1839,6 +1884,19 @@ pub fn format_value(v: &Value, spec: &str) -> Flow {
                 "strftime format {spec:?} is outside the simulation subset"
             )),
         };
+    }
+    if matches!(
+        v,
+        Value::None | Value::List(_) | Value::Tuple(_) | Value::Dict(_)
+    ) && !spec.is_empty()
+    {
+        return raise(
+            "TypeError",
+            &format!(
+                "unsupported format string passed to {}.__format__",
+                v.type_name()
+            ),
+        );
     }
     if spec.is_empty() {
         return match to_str(v) {
@@ -2090,7 +2148,25 @@ fn format_general(v: &Value, spec: &str) -> Option<Flow> {
     let numeric_only = s.sign != '-' || s.alt || s.grouping.is_some() || s.align == Some('=');
     match v {
         Value::Str(text) => {
-            if numeric_only || !matches!(s.ty, None | Some('s')) {
+            if let Some(t) = s.ty.filter(|t| *t != 's') {
+                return Some(raise(
+                    "ValueError",
+                    &format!("Unknown format code '{t}' for object of type 'str'"),
+                ));
+            }
+            if s.align == Some('=') {
+                return Some(raise(
+                    "ValueError",
+                    "'=' alignment not allowed in string format specifier",
+                ));
+            }
+            if s.sign != '-' {
+                return Some(raise(
+                    "ValueError",
+                    "Sign not allowed in string format specifier",
+                ));
+            }
+            if numeric_only {
                 return None;
             }
             let body: String = match s.precision {
@@ -2115,6 +2191,25 @@ fn format_general(v: &Value, spec: &str) -> Option<Flow> {
                 Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') => {
                     let f = n.to_f64()?;
                     return format_general(&Value::Float(f), spec);
+                }
+                Some('c')
+                    if s.sign == '-' && !s.alt && s.grouping.is_none() && s.precision.is_none() =>
+                {
+                    let c = n.to_u32().and_then(char::from_u32);
+                    return Some(match c {
+                        Some(c) => Flow::Value(Value::str(&pad(&s, "", &c.to_string(), false))),
+                        None => raise("OverflowError", "%c arg not in range(0x110000)"),
+                    });
+                }
+                Some('n') => return None,
+                Some(t) if t.is_ascii_alphabetic() => {
+                    return Some(raise(
+                        "ValueError",
+                        &format!(
+                            "Unknown format code '{t}' for object of type '{}'",
+                            v.type_name()
+                        ),
+                    ));
                 }
                 _ => return None,
             };
@@ -2162,6 +2257,12 @@ fn format_general(v: &Value, spec: &str) -> Option<Flow> {
                     Some('e' | 'E') => sci(a, s.precision.unwrap_or(6), upper),
                     Some('g' | 'G') => general(a, s.precision.unwrap_or(6), s.alt, upper),
                     Some('%') => format!("{:.*}%", s.precision.unwrap_or(6), a * 100.0),
+                    Some(t) if t.is_ascii_alphabetic() && t != 'n' => {
+                        return Some(raise(
+                            "ValueError",
+                            &format!("Unknown format code '{t}' for object of type 'float'"),
+                        ));
+                    }
                     _ => return None,
                 }
             };
@@ -2263,6 +2364,10 @@ pub fn to_float(v: &Value) -> Flow {
     match v {
         Value::Decimal(d) => Flow::Value(Value::Float(d.to_f64())),
         Value::Float(f) => Flow::Value(Value::Float(*f)),
+        Value::BigInt(b) => match b.to_f64() {
+            Some(f) if f.is_finite() => Flow::Value(Value::Float(f)),
+            _ => raise("OverflowError", "int too large to convert to float"),
+        },
         Value::Int(_) | Value::Bool(_) => match as_float(v) {
             Ok(f) => Flow::Value(Value::Float(f)),
             Err(e) => e,
@@ -2286,9 +2391,23 @@ pub fn to_float(v: &Value) -> Flow {
             if let Some(x) = special {
                 return Flow::Value(Value::Float(if neg { -x } else { x }));
             }
-            if body.contains('_') {
-                return unknown("underscores in float() strings are outside the subset");
+            // Underscores are allowed only between two digits.
+            let bytes = body.as_bytes();
+            let underscores_ok = bytes.iter().enumerate().all(|(i, b)| {
+                *b != b'_'
+                    || (i > 0
+                        && i + 1 < bytes.len()
+                        && bytes[i - 1].is_ascii_digit()
+                        && bytes[i + 1].is_ascii_digit())
+            });
+            if !underscores_ok {
+                return raise(
+                    "ValueError",
+                    &format!("could not convert string to float: {}", str_repr(s)),
+                );
             }
+            let body_owned = body.replace('_', "");
+            let body = body_owned.as_str();
             let mut seen_digit = false;
             let mut seen_dot = false;
             let mut seen_exp = false;
@@ -2314,7 +2433,7 @@ pub fn to_float(v: &Value) -> Flow {
                     }
                 }
             }
-            match (seen_digit && exp_digits, t.parse::<f64>()) {
+            match (seen_digit && exp_digits, t.replace('_', "").parse::<f64>()) {
                 (true, Ok(x)) => Flow::Value(Value::Float(x)),
                 _ => raise(
                     "ValueError",
@@ -2930,6 +3049,28 @@ pub fn slice(v: &Value, lo: &Value, hi: &Value, step: &Value) -> Flow {
         out
     };
     match v {
+        // range(a, b, s)[i:j:k] is a range: CPython's slice.indices rule.
+        Value::Range(start, _, rstep) => {
+            let len = range_len(v);
+            let fix = |b: Option<i64>, default: i64, low: i64, high: i64| match b {
+                None => default,
+                Some(x) if x < 0 => (x + len).max(low).min(high),
+                Some(x) => x.max(low).min(high),
+            };
+            let (a, b) = if step > 0 {
+                (fix(lo, 0, 0, len), fix(hi, len, 0, len))
+            } else {
+                (fix(lo, len - 1, -1, len - 1), fix(hi, -1, -1, len - 1))
+            };
+            let (Some(x), Some(y), Some(z)) = (
+                rstep.checked_mul(a).and_then(|o| start.checked_add(o)),
+                rstep.checked_mul(b).and_then(|o| start.checked_add(o)),
+                rstep.checked_mul(step),
+            ) else {
+                return unknown("range slice beyond i64");
+            };
+            Flow::Value(Value::Range(x, y, z))
+        }
         Value::List(l) => {
             let l = l.borrow();
             Flow::Value(Value::list(
@@ -3265,7 +3406,18 @@ fn special_binop(op: BinOp, a: &Value, b: &Value) -> Option<Flow> {
                 BinOp::Div => dec_flow(x.div(&y)),
                 BinOp::FloorDiv => dec_flow(x.divmod(&y).map(|r| r.0)),
                 BinOp::Mod => dec_flow(x.divmod(&y).map(|r| r.1)),
-                BinOp::Pow => unknown("Decimal powers are outside the simulation subset"),
+                BinOp::Pow => match (b, y.to_i64(super::decimal::Rounding::Down)) {
+                    // An integral exponent (an int, or a Decimal with no fraction).
+                    (Value::Int(n), _) => dec_flow(x.pow_int(*n)),
+                    (Value::Decimal(d), Some(n))
+                        if d.exp >= 0 || d.normalize().is_ok_and(|z| z.exp >= 0) =>
+                    {
+                        dec_flow(x.pow_int(n))
+                    }
+                    _ => unknown(
+                        "Decimal powers with a fractional exponent are outside the simulation subset",
+                    ),
+                },
             },
             _ => raise(
                 "TypeError",
@@ -3507,6 +3659,9 @@ pub fn percent_format(fmt: &str, args: &Value) -> Flow {
             return raise("ValueError", "incomplete format");
         };
         if conv == '%' {
+            if !flags.is_empty() || !width.is_empty() || precision.is_some() {
+                return unknown("'%%' with flags or a width is outside the subset");
+            }
             out.push('%');
             continue;
         }
@@ -3844,6 +3999,12 @@ fn int_binop(op: BinOp, a: &Value, b: &Value) -> Flow {
                     let mag = 2f64.powi(-(bits * e));
                     let neg = x.is_negative() && y.is_odd();
                     Flow::Value(Value::Float(if neg { -mag } else { mag }))
+                } else if let (Some(xf), Some(yf)) = (x.to_f64(), y.to_f64())
+                    && xf.abs() <= EXACT_F64_INT as f64
+                    && yf.abs() <= EXACT_F64_INT as f64
+                {
+                    // CPython converts both ints to float and uses float pow.
+                    float_pow(xf, yf)
                 } else {
                     unknown("int to a negative power (a float) is outside the subset")
                 };

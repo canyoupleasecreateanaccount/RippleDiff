@@ -1653,9 +1653,13 @@ impl<'s> Interp<'s> {
                     UnaryOp::Not => Ok(self.truth_value(Some(v))?.map(|b| Value::Bool(!b.truthy()))),
                     UnaryOp::USub => self.flow(value::negate(&v)),
                     UnaryOp::UAdd => match v {
-                        Value::Int(_) | Value::Bool(_) | Value::Float(_) => {
+                        Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::BigInt(_) => {
                             self.flow(value::binop(BinOp::Add, &Value::Int(0), &v))
                         }
+                        // +Decimal applies the context (rounds to 28 digits).
+                        Value::Decimal(d) => self.flow(value::dec_flow(d.plus())),
+                        Value::TimeDelta(_) => Ok(Some(v)),
+                        Value::Object(_) => Ok(self.unknown("unary + of an object is outside the simulation subset")),
                         other => self.flow(value::raise(
                             "TypeError",
                             &format!("bad operand type for unary +: '{}'", other.type_name()),
@@ -1734,7 +1738,10 @@ impl<'s> Interp<'s> {
                     } else {
                         let right = self.eval(f, right_expr, depth)?;
                         let custom = match (&left, &right) {
-                            (Some(l), Some(r)) if is_custom_object(l) || is_custom_object(r) => {
+                            (Some(l), Some(r))
+                                if (is_custom_object(l) || is_custom_object(r))
+                                    && !matches!(op, ast::CmpOp::In | ast::CmpOp::NotIn | ast::CmpOp::Is | ast::CmpOp::IsNot) =>
+                            {
                                 Some(self.object_compare(op, l, r)?)
                             }
                             (Some(l), Some(r)) => self.enum_order(op, l, r, depth)?,
@@ -2393,15 +2400,56 @@ impl<'s> Interp<'s> {
                 }
                 '}' => return err("Single '}' encountered in format string"),
                 '{' => {
-                    let Some(end) = chars[i + 1..].iter().position(|c| *c == '}') else {
+                    // The closing brace at depth zero (specs may nest one level).
+                    let mut level = 0;
+                    let mut end = None;
+                    for (k, c) in chars[i + 1..].iter().enumerate() {
+                        match c {
+                            '{' => level += 1,
+                            '}' if level == 0 => {
+                                end = Some(k);
+                                break;
+                            }
+                            '}' => level -= 1,
+                            _ => {}
+                        }
+                    }
+                    let Some(end) = end else {
                         return err("Single '{' encountered in format string");
                     };
-                    let field: String = chars[i + 1..i + 1 + end].iter().collect();
+                    let mut field: String = chars[i + 1..i + 1 + end].iter().collect();
                     i += end + 2;
                     if field.contains('{') {
-                        return Ok(
-                            self.unknown("nested format specs are outside the simulation subset")
-                        );
+                        // `{0:{1}}`, `{x:>{w}}`: nested fields name an argument.
+                        let Some((head, spec)) = field.split_once(':') else {
+                            return err("unexpected '{' in field name");
+                        };
+                        let mut new_spec = String::new();
+                        let mut rest = spec;
+                        while let Some(open) = rest.find('{') {
+                            new_spec.push_str(&rest[..open]);
+                            let Some(close) = rest[open..].find('}') else {
+                                return err("unmatched '{' in format spec");
+                            };
+                            let name = &rest[open + 1..open + close];
+                            let v = if let Ok(k) = name.parse::<usize>() {
+                                args.get(k)
+                            } else if name.is_empty() {
+                                return Ok(self.unknown("automatic numbering in nested format specs is outside the simulation subset"));
+                            } else {
+                                kwargs.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+                            };
+                            let Some(v) = v.cloned() else {
+                                return Ok(self.unknown("a missing nested format field"));
+                            };
+                            match self.str_of(&v, false)? {
+                                Some(t) => new_spec.push_str(&t),
+                                None => return Ok(None),
+                            }
+                            rest = &rest[open + close + 1..];
+                        }
+                        new_spec.push_str(rest);
+                        field = format!("{head}:{new_spec}");
                     }
                     let (head, spec) = match field.split_once(':') {
                         Some((h, s)) => (h, s),
@@ -2567,10 +2615,12 @@ impl<'s> Interp<'s> {
         let [name] = path.as_slice() else {
             return Ok(None);
         };
-        if !is_known_exception(name) || *name == "KeyError" || !c.arguments.keywords.is_empty() {
+        if !is_known_exception(name) || !c.arguments.keywords.is_empty() {
             return Ok(None);
         }
-        if c.arguments.args.len() < 2 {
+        // One argument is handled by the message path, except KeyError,
+        // whose str() is the repr of its key.
+        if c.arguments.args.len() < 2 && (*name != "KeyError" || c.arguments.args.is_empty()) {
             return Ok(None);
         }
         let mut args = Vec::new();
@@ -4219,6 +4269,11 @@ impl<'s> Interp<'s> {
                         Err(e) => self.flow(e),
                     }
                 }
+                ("zip", []) => Ok(Some(Value::View(value::ViewKind::Zip, Vec::new().into()))),
+                ("reversed", [v @ (Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::None)]) => Err(Abort::Raise {
+                    exc: "TypeError".into(),
+                    msg: format!("'{}' object is not reversible", v.type_name()),
+                }),
                 ("zip", seqs) if !seqs.is_empty() => {
                     let mut lists = Vec::new();
                     for s in seqs {
@@ -5113,15 +5168,41 @@ impl<'s> Interp<'s> {
         }
         if let Some((Some(obj @ Value::Tuple(items)), method)) = &receiver
             && matches!(method.as_str(), "count" | "index")
-            && args.len() == 1
+            && (args.len() == 1 || (method == "index" && args.len() <= 3))
             && kwargs.is_empty()
         {
             let _ = obj;
+            if args.iter().any(Option::is_none) {
+                return Ok(None);
+            }
             let Some(x) = args[0].clone() else {
                 return Ok(None);
             };
+            // tuple.index(x, start, stop): bounds as in a slice.
+            let len = items.len() as i64;
+            let bound = |v: Option<&Val>, default: i64| -> Option<i64> {
+                match v {
+                    None => Some(default),
+                    Some(Some(Value::Int(i))) => Some(if *i < 0 {
+                        (i + len).max(0)
+                    } else {
+                        (*i).min(len)
+                    }),
+                    Some(Some(Value::Bool(b))) => Some((*b as i64).min(len)),
+                    _ => None,
+                }
+            };
+            let (Some(lo), Some(hi)) = (bound(args.get(1), 0), bound(args.get(2), len)) else {
+                return Err(Abort::Raise {
+                    exc: "TypeError".into(),
+                    msg: "slice indices must be integers or have an __index__ method".into(),
+                });
+            };
             let mut n = 0;
             for (i, item) in items.iter().enumerate() {
+                if (i as i64) < lo || (i as i64) >= hi {
+                    continue;
+                }
                 let eq = match value::equals(item, &x) {
                     Ok(b) => b,
                     Err(e) => return self.flow(e),
@@ -5368,6 +5449,16 @@ impl<'s> Interp<'s> {
                             for item in items {
                                 match item.seq_items().as_deref() {
                                     Some([k, x]) => v.push((k.clone(), x.clone())),
+                                    Some(other) => {
+                                        return Err(Abort::Raise {
+                                            exc: "ValueError".into(),
+                                            msg: format!(
+                                                "dictionary update sequence element #{} has length {}; 2 is required",
+                                                v.len(),
+                                                other.len()
+                                            ),
+                                        });
+                                    }
                                     _ => return Ok(self.unknown("dict() needs key/value pairs")),
                                 }
                             }

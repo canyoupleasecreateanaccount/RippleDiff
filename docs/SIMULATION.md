@@ -120,6 +120,15 @@ does not finish within a step allowance is unknown. Generator expressions
 held as values are evaluated the same way; `iter()` and `next()` work on
 them and on containers.
 
+## Async functions and callable objects
+
+Calling an `async def` function makes a coroutine; `await` runs it (a
+second `await` raises `RuntimeError`, as in Python), so a forgotten
+`await` shows as a different value. An `async def` entry runs as an event
+loop would run it. `await asyncio.sleep(...)` gives None at once (noted).
+Objects whose class defines `__call__` can be called, also when they are
+held in attributes (`self.step(x)`), and `callable()` reports them.
+
 ## Sets
 
 CPython iterates a set in the order of its items' hashes, and string
@@ -148,7 +157,7 @@ and only the call's result unknown.
 
 ## Outside the subset
 
-`async`, `@contextmanager`, generators that change state,
+`async for`, `asyncio` beyond `sleep`, `@contextmanager`, generators that change state,
 `match`, metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
 aware datetimes, I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration

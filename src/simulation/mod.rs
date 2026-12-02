@@ -308,7 +308,7 @@ pub fn to_json(v: &Value) -> serde_json::Value {
         Value::Tuple(items) => {
             serde_json::json!({ "tuple": items.iter().map(to_json).collect::<Vec<_>>() })
         }
-        Value::Gen(_) => serde_json::Value::String(v.to_string()),
+        Value::Gen(_) | Value::Coro(_) => serde_json::Value::String(v.to_string()),
         // Items in a canonical order: CPython's iteration order is not modeled.
         Value::Set(items, frozen) => {
             let mut items: Vec<serde_json::Value> = items.borrow().iter().map(to_json).collect();

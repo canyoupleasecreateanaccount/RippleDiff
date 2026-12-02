@@ -303,6 +303,8 @@ pub struct Interp<'s> {
     module_state: HashMap<String, Val>,
     /// Closure cells of this run.
     cell_store: Vec<Val>,
+    /// The next `async def` call runs its body (it is being awaited).
+    run_coroutine: bool,
     /// The first reason in the run that a value is unknown which is not a
     /// consequence of an earlier unknown value.
     first_cause: Option<String>,
@@ -472,6 +474,7 @@ impl<'s> Interp<'s> {
             contained_unknown: false,
             module_state: HashMap::new(),
             cell_store: Vec::new(),
+            run_coroutine: false,
             first_cause: None,
         }
     }
@@ -506,6 +509,11 @@ impl<'s> Interp<'s> {
         let result = match failed {
             Some(e) => Err(e),
             None => self.invoke(entry, Binding::Named(ready), 0),
+        };
+        // An `async def` entry's result is what awaiting it gives.
+        let result = match result {
+            Ok(Some(Value::Coro(c))) => self.await_coroutine(&c, 0),
+            other => other,
         };
         // A reason such as "unknown predicate" only says where the run
         // stopped; name the first value in the run that was not known.
@@ -801,6 +809,24 @@ impl<'s> Interp<'s> {
             };
             return self.call_value(&value, args, kwargs, depth);
         }
+        // Calling an `async def` makes a coroutine; its body runs when it
+        // is awaited (the entry function is run as an event loop would).
+        if def.is_async && depth > 0 && !std::mem::take(&mut self.run_coroutine) {
+            let (args, kwargs) = match binding {
+                Binding::Call { args, kwargs } => (args, kwargs),
+                Binding::Named(values) => (
+                    Vec::new(),
+                    values.into_iter().map(|(k, v, _, _)| (k, v)).collect(),
+                ),
+            };
+            return Ok(Some(Value::Coro(std::rc::Rc::new(value::CoroVal {
+                symbol: symbol.to_owned(),
+                args,
+                kwargs,
+                captured,
+                awaited: std::cell::Cell::new(false),
+            }))));
+        }
         let mut frame = Frame {
             symbol: symbol.to_owned(),
             root,
@@ -1044,6 +1070,28 @@ impl<'s> Interp<'s> {
             self.entered.insert(symbol.to_owned(), true);
         }
         out
+    }
+
+    /// `await coro`: run the coroutine's function once.
+    fn await_coroutine(&mut self, c: &value::CoroVal, depth: usize) -> R<Val> {
+        if c.awaited.replace(true) {
+            return Err(Abort::Raise {
+                exc: "RuntimeError".into(),
+                msg: "cannot reuse already awaited coroutine".into(),
+            });
+        }
+        self.pending_capture = c.captured.clone();
+        self.run_coroutine = true;
+        let r = self.invoke(
+            &c.symbol,
+            Binding::Call {
+                args: c.args.clone(),
+                kwargs: c.kwargs.clone(),
+            },
+            depth + 1,
+        );
+        self.run_coroutine = false;
+        r
     }
 
     /// A generator function's call: its body runs now, collecting what it
@@ -2648,6 +2696,42 @@ impl<'s> Interp<'s> {
                 }
                 Ok(v)
             }
+            Expr::Await(a) => {
+                // `await asyncio.sleep(...)`: time is not modeled; it gives None.
+                if let Expr::Call(c) = a.value.as_ref()
+                    && dotted(&c.func)
+                        .filter(|p| !shadowed(f, p[0]))
+                        .and_then(|p| self.resolve_in(f, &p))
+                        .as_deref()
+                        == Some("asyncio.sleep")
+                {
+                    for arg in c.arguments.args.iter() {
+                        self.eval(f, arg, depth)?;
+                    }
+                    self.notes
+                        .insert("asyncio.sleep() does not wait; it gives None".into());
+                    return Ok(Some(Value::None));
+                }
+                let Some(v) = self.eval(f, &a.value, depth)? else {
+                    return Ok(None);
+                };
+                match &v {
+                    Value::Coro(c) => self.await_coroutine(c, depth),
+                    Value::Object(o) if value::is_synthesized(&o.class) => {
+                        Ok(self.unknown("awaiting an object whose class is not known"))
+                    }
+                    Value::Object(_) => Ok(self.unknown(
+                        "awaiting an object with __await__ is outside the simulation subset",
+                    )),
+                    other => Err(Abort::Raise {
+                        exc: "TypeError".into(),
+                        msg: format!(
+                            "object {} can't be used in 'await' expression",
+                            other.type_name()
+                        ),
+                    }),
+                }
+            }
             // A generator expression held as a value: evaluated now.
             Expr::Generator(g) => match self.generator_items(f, g, depth, false)? {
                 Some(items) => Ok(Some(Value::generator(
@@ -3929,6 +4013,24 @@ impl<'s> Interp<'s> {
                 };
                 self.flow(flow)
             }
+            // An object whose class defines __call__.
+            Value::Object(o)
+                if self
+                    .snap
+                    .enums()
+                    .find_method(&o.class, "__call__")
+                    .is_some() =>
+            {
+                let Some((symbol, _)) = self.snap.enums().find_method(&o.class, "__call__") else {
+                    return Ok(None);
+                };
+                let mut all = vec![Some(fv.clone())];
+                all.extend(args);
+                self.invoke(&symbol, Binding::Call { args: all, kwargs }, depth + 1)
+            }
+            Value::Object(o) if value::is_synthesized(&o.class) || o.unresolved => {
+                Ok(self.unknown("calling an object whose class is not known"))
+            }
             other => Err(Abort::Raise {
                 exc: "TypeError".into(),
                 msg: format!("'{}' object is not callable", other.type_name()),
@@ -5092,6 +5194,12 @@ impl<'s> Interp<'s> {
                     let kind = if builtin == "map" { value::ViewKind::Map } else { value::ViewKind::Filter };
                     Ok(Some(Value::View(kind, out.into())))
                 }
+                ("callable", [Value::Object(o)]) if value::is_synthesized(&o.class) => {
+                    Ok(self.unknown("callable() of an object whose class is not known"))
+                }
+                ("callable", [Value::Object(o)]) => Ok(Some(Value::Bool(
+                    self.snap.enums().find_method(&o.class, "__call__").is_some(),
+                ))),
                 ("callable", [v]) => Ok(Some(Value::Bool(matches!(v, Value::Func(_) | Value::Class(_))))),
                 ("getattr" | "hasattr", [obj, Value::Str(name)]) | ("getattr", [obj, Value::Str(name), _]) => {
                     let found = self.get_attribute(obj, name, depth)?;
@@ -6351,10 +6459,9 @@ impl<'s> Interp<'s> {
                     Some(v @ (Value::Func(_) | Value::Class(_))) => {
                         self.call_value(&v, args, kwargs, depth)
                     }
-                    Some(_) => {
-                        Ok(self
-                            .unknown("calling an attribute value is outside the simulation subset"))
-                    }
+                    // An attribute holding a callable object, or a value
+                    // that cannot be called.
+                    Some(v) => self.call_value(&v, args, kwargs, depth),
                     None if value::is_synthesized(&o.class) => Ok(self.unknown(format!(
                         "method .{method}() of a synthesized {} input is not known",
                         value::synthesized_label(&o.class)

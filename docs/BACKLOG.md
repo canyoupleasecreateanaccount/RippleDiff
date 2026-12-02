@@ -60,7 +60,7 @@ reason a run became unknown; the top ones, by explored cases:
 - `getattr` on str and other builtin values, `hasattr` beyond objects.
 - More of the standard library: `re`, `collections` (`defaultdict`,
   `Counter`, `OrderedDict`), `itertools`, `json`, `os.path` (pure parts).
-- `async` functions (run as plain coroutines without an event loop).
+- `asyncio` beyond `sleep` (`gather`, tasks), `async for`/`async with`.
 
 ## Explore
 

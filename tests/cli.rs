@@ -4667,7 +4667,7 @@ fn batteries_match_cpython() {
         let module = std::fs::read_to_string(&file).unwrap();
         let meta = Command::new("python3")
             .args(["-I", "-c"])
-            .arg("import ast, json, sys\nt = ast.parse(open(sys.argv[1]).read())\nparams = {f.name: [a.arg for a in f.args.args] for f in t.body if isinstance(f, ast.FunctionDef)}\ncases = next(ast.literal_eval(s.value) for s in t.body if isinstance(s, ast.Assign) and s.targets[0].id == 'CASES')\nprint(json.dumps([params, cases]))")
+            .arg("import ast, json, sys\nt = ast.parse(open(sys.argv[1]).read())\nparams = {f.name: [a.arg for a in f.args.args] for f in t.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}\ncases = next(ast.literal_eval(s.value) for s in t.body if isinstance(s, ast.Assign) and s.targets[0].id == 'CASES')\nprint(json.dumps([params, cases]))")
             .arg(&file)
             .output()
             .unwrap();
@@ -4728,7 +4728,7 @@ fn battery(module: &str, cases: &[(&str, Value)], params: &dyn Fn(&str) -> Vec<&
     )
     .unwrap();
     let script = r#"
-import decimal, enum, json, re, sys, warnings
+import asyncio, decimal, enum, inspect, json, re, sys, warnings
 warnings.simplefilter("ignore")
 sys.path.insert(0, sys.argv[1])
 import m
@@ -4748,6 +4748,9 @@ out = []
 for entry, args in json.load(open(sys.argv[2])):
     try:
         r = getattr(m, entry)(*[conv(a) for a in args])
+        # An async entry runs as an event loop would run it.
+        if inspect.iscoroutine(r):
+            r = asyncio.run(r)
         t = 'enum' if isinstance(r, enum.Enum) else 'object' if type(r).__module__ == 'm' else 'decimal' if type(r).__name__ == 'Decimal' else type(r).__name__
         out.append(['VALUE', t, re.sub(r' at 0x[0-9a-f]+', '', repr(r))])
     except Exception as e:

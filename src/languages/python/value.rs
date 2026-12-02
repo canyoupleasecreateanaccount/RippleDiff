@@ -90,6 +90,19 @@ pub enum Value {
     /// A generator, evaluated when it was created: the items it yields and
     /// how it ended. Iterating consumes it.
     Gen(Rc<RefCell<GenState>>),
+    /// A call of an `async def` function, run when it is awaited.
+    Coro(Rc<CoroVal>),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct CoroVal {
+    pub symbol: String,
+    pub args: Vec<Option<Value>>,
+    pub kwargs: Vec<(String, Option<Value>)>,
+    /// Variables of the enclosing call (a nested `async def`).
+    pub captured: Option<Vec<(String, Option<Value>)>>,
+    /// Already awaited (Python refuses a second await).
+    pub awaited: std::cell::Cell<bool>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -420,6 +433,7 @@ impl Value {
             Value::Set(_, false) => "set",
             Value::Set(_, true) => "frozenset",
             Value::Gen(_) => "generator",
+            Value::Coro(_) => "coroutine",
         }
     }
 
@@ -450,6 +464,7 @@ impl Value {
             Value::Set(_, false) => "set",
             Value::Set(_, true) => "frozenset",
             Value::Gen(_) => "generator",
+            Value::Coro(_) => "coroutine",
         }
     }
 
@@ -480,7 +495,7 @@ impl Value {
             Value::BigInt(_) => true,
             Value::Func(_) | Value::New(_) | Value::Slice(_) => true,
             Value::Set(items, _) => !items.borrow().is_empty(),
-            Value::Gen(_) => true,
+            Value::Gen(_) | Value::Coro(_) => true,
         }
     }
 
@@ -640,6 +655,10 @@ fn repr_at(v: &Value, depth: usize) -> String {
                 .join(", ")
         ),
         Value::Gen(g) => format!("<generator object {}>", g.borrow().name),
+        Value::Coro(c) => format!(
+            "<coroutine object {}>",
+            c.symbol.rsplit('.').next().unwrap_or(&c.symbol)
+        ),
         Value::Range(a, b, 1) => format!("range({a}, {b})"),
         Value::Range(a, b, s) => format!("range({a}, {b}, {s})"),
         // Items in sorted order where they compare (CPython prints small

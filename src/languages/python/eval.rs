@@ -1326,7 +1326,7 @@ impl<'s> Interp<'s> {
                                 } else {
                                     let mut m = Some(false);
                                     for n in &names {
-                                        match exception_matches(&exc, n) {
+                                        match self.handler_matches(f, &exc, n) {
                                             Some(true) => {
                                                 m = Some(true);
                                                 break;
@@ -1404,7 +1404,14 @@ impl<'s> Interp<'s> {
                     let mut msg_known = true;
                     let (exc, msg) = match r.exc.as_deref() {
                         Some(Expr::Call(c)) => {
-                            let name = f.module.text[c.func.range()].to_owned();
+                            // A class of the analyzed code is named by its symbol,
+                            // so handlers in other modules can match it.
+                            let text = f.module.text[c.func.range()].to_owned();
+                            let name = dotted(&c.func)
+                                .filter(|p| !shadowed(f, p[0]))
+                                .and_then(|p| self.resolve_in(f, &p))
+                                .filter(|full| self.snap.enums().records.contains_key(full))
+                                .unwrap_or(text);
                             let msg = match c.arguments.args.first() {
                                 Some(Expr::StringLiteral(s)) => s.value.to_str().to_owned(),
                                 // The message only shows in reasons and str(e).
@@ -2585,7 +2592,16 @@ impl<'s> Interp<'s> {
                 return self.invoke(&symbol, Binding::Call { args: all, kwargs }, depth + 1);
             }
         }
-        // No base defines it: object's own methods.
+        // No base defines it: BaseException or object.
+        if record.exception_base.is_some() && method == "__init__" && kwargs.is_empty() {
+            if let Some(Value::Object(o)) = &me {
+                o.set(
+                    "args",
+                    Value::tuple(args.into_iter().map(|a| a.unwrap_or(Value::None)).collect()),
+                );
+            }
+            return Ok(Some(Value::None));
+        }
         match method {
             "__init__" if args.is_empty() && kwargs.is_empty() => Ok(Some(Value::None)),
             "__init__" => Err(Abort::Raise {
@@ -2597,6 +2613,41 @@ impl<'s> Interp<'s> {
                 "super().{method} reaches object, which is outside the simulation subset"
             ))),
         }
+    }
+
+    /// Whether `except <handler>` (source text in `f`) catches `raised`
+    /// (a builtin name, or the symbol of a class of the analyzed code).
+    fn handler_matches(&self, f: &Frame<'_>, raised: &str, handler: &str) -> Option<bool> {
+        let handler_full = ruff_python_parser::parse_expression(handler)
+            .ok()
+            .and_then(|e| {
+                dotted(e.expr()).map(|p| p.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            })
+            .and_then(|p| {
+                let parts: Vec<&str> = p.iter().map(String::as_str).collect();
+                self.resolve_in(f, &parts)
+            })
+            .filter(|full| self.snap.enums().records.contains_key(full));
+        if let Some(record) = self.snap.enums().record_def(raised) {
+            // A project exception: its own class, its record bases, then
+            // the builtin exception it derives from.
+            if let Some(h) = &handler_full {
+                return Some(h == raised || record.bases.iter().any(|b| b == h));
+            }
+            return match &record.exception_base {
+                Some(base) => exception_matches(base, handler),
+                None => None,
+            };
+        }
+        if handler_full.is_some() {
+            // A builtin exception is never caught by a class of the code.
+            return if is_known_exception(raised.rsplit('.').next().unwrap_or(raised)) {
+                Some(false)
+            } else {
+                None
+            };
+        }
+        exception_matches(raised, handler)
     }
 
     /// Call a function or class held in a value.
@@ -3031,6 +3082,23 @@ impl<'s> Interp<'s> {
                     if r.is_none() {
                         return Ok(None);
                     }
+                }
+                // BaseException.__init__ keeps the arguments in `args`.
+                None if def.exception_base.is_some() && kwargs.is_empty() => {
+                    obj.set(
+                        "args",
+                        Value::tuple(args.into_iter().map(|a| a.unwrap_or(Value::None)).collect()),
+                    );
+                }
+                // The constructor comes from a base outside the analyzed code.
+                None if def
+                    .bases
+                    .iter()
+                    .any(|b| self.snap.enums().record_def(b).is_none()) =>
+                {
+                    return Ok(self.unknown(format!(
+                        "{short}() is constructed by a base class outside the analyzed code"
+                    )));
                 }
                 None if args.is_empty() && kwargs.is_empty() => {}
                 None => {
@@ -5137,6 +5205,11 @@ fn exception_parents(name: &str) -> &'static [&'static str] {
         | "StopIteration" => &["Exception"],
         _ => &[],
     }
+}
+
+/// A builtin exception class name (for class bases).
+pub(crate) fn is_builtin_exception(name: &str) -> bool {
+    is_known_exception(name)
 }
 
 fn is_known_exception(name: &str) -> bool {

@@ -191,6 +191,10 @@ pub struct RecordDef {
     /// method resolution order of `super()` is not modeled.
     #[serde(default)]
     pub multiple_bases: bool,
+    /// A builtin exception base (`class ParseError(ValueError)`), own or
+    /// inherited.
+    #[serde(default)]
+    pub exception_base: Option<String>,
 }
 
 /// Dunder methods whose presence changes behavior the evaluator models
@@ -833,6 +837,9 @@ impl EnumIndex {
             }
             let mut fields: Vec<FieldDef> = Vec::new();
             let mut opaque = index.records[s].opaque.clone();
+            let inherited_exception = chain
+                .iter()
+                .find_map(|b| index.records.get(b).and_then(|r| r.exception_base.clone()));
             // A subclass without @dataclass inherits the generated methods
             // of the nearest dataclass or NamedTuple base.
             let inherited = chain.iter().find_map(|b| {
@@ -861,6 +868,9 @@ impl EnumIndex {
             rec.fields = fields;
             rec.bases = chain;
             rec.opaque = opaque;
+            if rec.exception_base.is_none() {
+                rec.exception_base = inherited_exception;
+            }
             if rec.kind == RecordKind::Plain
                 && let Some((kind, frozen, eq, order)) = inherited
             {
@@ -914,6 +924,7 @@ impl EnumIndex {
             opaque: None,
             total_ordering: false,
             multiple_bases: false,
+            exception_base: None,
         };
         for d in &c.decorator_list {
             let (func, kwargs) = match &d.expression {
@@ -946,8 +957,23 @@ impl EnumIndex {
                 }
             } else if matches!(resolved.as_deref(), Some("functools.total_ordering")) {
                 def.total_ordering = true;
+            } else if matches!(
+                resolved.as_deref(),
+                Some(
+                    "typing.final"
+                        | "typing_extensions.final"
+                        | "typing.runtime_checkable"
+                        | "typing_extensions.runtime_checkable"
+                )
+            ) {
+                // Markers for type checkers: no runtime behavior.
             } else {
-                def.opaque = Some("class decorators other than @dataclass".into());
+                let name = resolved.unwrap_or_else(|| {
+                    dotted(func)
+                        .map(|p| p.join("."))
+                        .unwrap_or_else(|| "?".into())
+                });
+                def.opaque = Some(format!("class decorator @{name}"));
             }
         }
         for base in c.bases() {
@@ -966,6 +992,11 @@ impl EnumIndex {
                 Some("typing.NamedTuple") => def.kind = RecordKind::NamedTuple,
                 Some("abc.ABC" | "typing.Generic" | "typing.Protocol") => {}
                 _ if parts == ["object"] => {}
+                None if parts.len() == 1
+                    && crate::languages::python::eval::is_builtin_exception(parts[0]) =>
+                {
+                    def.exception_base = Some(parts[0].to_owned());
+                }
                 Some(other) if !self.classes.contains_key(other) => {
                     def.bases.push(other.to_owned())
                 }

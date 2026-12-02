@@ -63,7 +63,8 @@ the analyzed code and identity decorators (`functools.wraps`,
 `lru_cache`, ...).
 
 Classes: `super()` in classes with single inheritance, explicit
-`Base.method(self, ...)`, `metaclass=ABCMeta`, `@dataclass` (generated `__init__`, `__eq__`, `__repr__`,
+`Base.method(self, ...)`, `metaclass=ABCMeta`, exception classes (`class
+ParseError(ValueError)`, matched by `except` through their bases), `@dataclass` (generated `__init__`, `__eq__`, `__repr__`,
 `frozen`, `order`, defaults, `__post_init__`), `NamedTuple`, plain
 classes whose `__init__` runs in the evaluator, properties and setters,
 static and class methods, class constants, single inheritance,

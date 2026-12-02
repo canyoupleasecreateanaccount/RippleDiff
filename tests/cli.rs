@@ -4588,3 +4588,61 @@ def annotated(x):
     ];
     differential(module, &cases, &|_| vec!["x"]);
 }
+
+/// Exception classes of the analyzed code: hierarchy in except clauses,
+/// super().__init__(message) and args, against CPython.
+#[test]
+fn exception_classes_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"class AppError(Exception):
+    pass
+
+
+class ParseError(AppError, ):
+    def __init__(self, text, pos):
+        super().__init__(f"bad {text} at {pos}")
+        self.pos = pos
+
+
+class LimitError(ValueError):
+    pass
+
+
+def parse(x):
+    if x < 0:
+        raise ParseError("neg", x)
+    if x > 100:
+        raise LimitError("too big")
+    return x * 2
+
+
+def safe(x):
+    try:
+        return parse(x)
+    except AppError:
+        return "app"
+    except ValueError:
+        return "value"
+
+
+def make(x):
+    e = ParseError("t", x)
+    return e.pos, e.args, isinstance(e, ParseError)
+
+
+def plain(x):
+    e = LimitError("a", x)
+    return e.args
+"#;
+    let cases: Vec<(&str, Value)> = vec![
+        ("safe", serde_json::json!([-1])),
+        ("safe", serde_json::json!([500])),
+        ("safe", serde_json::json!([3])),
+        ("make", serde_json::json!([7])),
+        ("plain", serde_json::json!([2])),
+    ];
+    differential(module, &cases, &|_| vec!["x"]);
+}

@@ -281,33 +281,70 @@ impl Value {
 
     /// An independent copy of nested lists and dicts (for stub results,
     /// which must not be shared between calls).
+    /// A copy that shares nothing mutable with the original. Containers
+    /// and objects that refer to each other (or to themselves) are copied
+    /// once each, so cycles and sharing are preserved.
     pub fn deep_copy(&self) -> Value {
+        self.copy_with(&mut std::collections::HashMap::new())
+    }
+
+    fn copy_with(&self, memo: &mut std::collections::HashMap<usize, Value>) -> Value {
         match self {
-            Value::List(l) => Value::list(l.borrow().iter().map(Value::deep_copy).collect()),
-            Value::Dict(d) => Value::dict(
-                d.borrow()
+            Value::List(l) => {
+                let key = Rc::as_ptr(l) as *const u8 as usize;
+                if let Some(v) = memo.get(&key) {
+                    return v.clone();
+                }
+                let out = Rc::new(RefCell::new(Vec::new()));
+                memo.insert(key, Value::List(out.clone()));
+                let items: Vec<Value> = l.borrow().iter().map(|v| v.copy_with(memo)).collect();
+                *out.borrow_mut() = items;
+                Value::List(out)
+            }
+            Value::Dict(d) => {
+                let key = Rc::as_ptr(d) as *const u8 as usize;
+                if let Some(v) = memo.get(&key) {
+                    return v.clone();
+                }
+                let out = Value::dict(Vec::new());
+                memo.insert(key, out.clone());
+                let pairs: Vec<(Value, Value)> = d
+                    .borrow()
                     .iter()
-                    .map(|(k, v)| (k.deep_copy(), v.deep_copy()))
-                    .collect(),
-            ),
-            Value::Tuple(items) => Value::tuple(items.iter().map(Value::deep_copy).collect()),
-            Value::Object(o) => Value::Object(Rc::new(Object {
-                class: o.class.clone(),
-                kind: o.kind,
-                frozen: o.frozen,
-                eq: o.eq,
-                order: o.order,
-                fields: o.fields.clone(),
-                attrs: RefCell::new(
-                    o.attrs
-                        .borrow()
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.deep_copy()))
-                        .collect(),
-                ),
-                unresolved: o.unresolved,
-                custom: o.custom,
-            })),
+                    .map(|(k, v)| (k.copy_with(memo), v.copy_with(memo)))
+                    .collect();
+                if let Value::Dict(cell) = &out {
+                    *cell.borrow_mut() = pairs;
+                }
+                out
+            }
+            Value::Tuple(items) => Value::tuple(items.iter().map(|v| v.copy_with(memo)).collect()),
+            Value::Object(o) => {
+                let key = Rc::as_ptr(o) as *const u8 as usize;
+                if let Some(v) = memo.get(&key) {
+                    return v.clone();
+                }
+                let out = Rc::new(Object {
+                    class: o.class.clone(),
+                    kind: o.kind,
+                    frozen: o.frozen,
+                    eq: o.eq,
+                    order: o.order,
+                    fields: o.fields.clone(),
+                    attrs: RefCell::new(Vec::new()),
+                    unresolved: o.unresolved,
+                    custom: o.custom,
+                });
+                memo.insert(key, Value::Object(out.clone()));
+                let attrs: Vec<(String, Value)> = o
+                    .attrs
+                    .borrow()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.copy_with(memo)))
+                    .collect();
+                *out.attrs.borrow_mut() = attrs;
+                Value::Object(out)
+            }
             other => other.clone(),
         }
     }
@@ -568,6 +605,16 @@ fn repr_at(v: &Value, depth: usize) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Value::Object(o) if is_synthesized(&o.class) => format!(
+            "<{}: {}>",
+            synthesized_label(&o.class),
+            o.attrs
+                .borrow()
+                .iter()
+                .map(|(k, v)| format!("{k}={}", repr_at(v, depth + 1)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Value::Object(o) if o.class.starts_with(EXCEPTION_PREFIX) => match o.get("args") {
             Some(Value::Tuple(args)) if args.len() == 1 => {
                 format!("{}({})", o.class_name(), repr_at(&args[0], depth + 1))
@@ -719,6 +766,34 @@ pub fn bitop(op: &str, a: &Value, b: &Value) -> Flow {
         _ => return unknown(format!("operator {op} is outside the simulation subset")),
     };
     Flow::Value(int_value(r))
+}
+
+/// Class prefix of objects exploration builds for parameters from the
+/// attributes a function reads (duck-typed inputs).
+pub const SYNTHESIZED_PREFIX: &str = "<input>.";
+
+pub fn is_synthesized(class: &str) -> bool {
+    class.starts_with(SYNTHESIZED_PREFIX)
+}
+
+/// `<input>.config` -> `config`.
+pub fn synthesized_label(class: &str) -> &str {
+    class.strip_prefix(SYNTHESIZED_PREFIX).unwrap_or(class)
+}
+
+/// An object with exactly these attributes.
+pub fn synthesized_object(label: &str, attrs: Vec<(String, Value)>) -> Value {
+    Value::Object(Rc::new(Object {
+        class: format!("{SYNTHESIZED_PREFIX}{label}"),
+        kind: ObjectKind::Plain,
+        frozen: false,
+        eq: false,
+        order: false,
+        fields: Vec::new(),
+        attrs: RefCell::new(attrs),
+        unresolved: false,
+        custom: false,
+    }))
 }
 
 /// Class prefix of builtin exception instances (`except ValueError as e`).

@@ -187,6 +187,10 @@ pub struct RecordDef {
     /// Decorated with `functools.total_ordering`.
     #[serde(default)]
     pub total_ordering: bool,
+    /// More than one base class: `bases` follows only the first, so the
+    /// method resolution order of `super()` is not modeled.
+    #[serde(default)]
+    pub multiple_bases: bool,
 }
 
 /// Dunder methods whose presence changes behavior the evaluator models
@@ -521,6 +525,31 @@ fn module_constants(m: &ParsedModule, aliases: &BTreeMap<String, String>) -> BTr
     out
 }
 
+/// A module's `__all__` when it is a literal list or tuple of strings.
+fn literal_all(m: &ParsedModule) -> Option<Vec<String>> {
+    m.ast.body.iter().rev().find_map(|stmt| {
+        let Stmt::Assign(a) = stmt else { return None };
+        let [Expr::Name(n)] = a.targets.as_slice() else {
+            return None;
+        };
+        if n.id.as_str() != "__all__" {
+            return None;
+        }
+        let items = match a.value.as_ref() {
+            Expr::List(l) => &l.elts,
+            Expr::Tuple(t) => &t.elts,
+            _ => return None,
+        };
+        items
+            .iter()
+            .map(|e| match e {
+                Expr::StringLiteral(s) => Some(s.value.to_str().to_owned()),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
 fn is_package(m: &ParsedModule) -> bool {
     m.path.ends_with("__init__.py")
 }
@@ -678,6 +707,21 @@ impl EnumIndex {
                         )
                     }),
                     Expr::BinOp(b) => b.op == ast::Operator::BitOr,
+                    // `text_type = str`: an alias of a builtin type, assigned
+                    // once at module level.
+                    Expr::Name(n) => {
+                        matches!(
+                            n.id.as_str(),
+                            "int" | "float" | "str" | "bool" | "bytes" | "bytearray" | "list"
+                                | "tuple" | "dict" | "set" | "frozenset" | "type" | "object"
+                        ) && m
+                            .ast
+                            .body
+                            .iter()
+                            .filter(|s| matches!(s, Stmt::Assign(a) if a.targets.iter().any(|t| matches!(t, Expr::Name(x) if x.id.as_str() == target))))
+                            .count()
+                            == 1
+                    }
                     _ => false,
                 };
                 if typing {
@@ -689,6 +733,43 @@ impl EnumIndex {
             index.aliases.insert(name.clone(), aliases);
             for (k, v) in constants {
                 index.constants.insert(format!("{name}.{k}"), v);
+            }
+        }
+        // `from pkg.mod import *`: the public names of that module (its
+        // `__all__` when it is a literal list), repeated for chains.
+        let stars: Vec<(String, String)> = modules
+            .iter()
+            .flat_map(|(name, m)| {
+                m.ast.body.iter().filter_map(move |stmt| match stmt {
+                    Stmt::ImportFrom(f) if f.names.iter().any(|a| a.name.id.as_str() == "*") => {
+                        absolute(
+                            name,
+                            is_package(m),
+                            f.level,
+                            f.module.as_ref().map(|x| x.id.as_str()),
+                        )
+                        .map(|base| (name.clone(), base))
+                    }
+                    _ => None,
+                })
+            })
+            .collect();
+        for _ in 0..3 {
+            for (name, base) in &stars {
+                let Some(source) = index.aliases.get(base).cloned() else {
+                    continue;
+                };
+                let exported = modules.get(base).and_then(literal_all);
+                let target = index.aliases.entry(name.clone()).or_default();
+                for (local, full) in source {
+                    let public = match &exported {
+                        Some(all) => all.contains(&local),
+                        None => !local.starts_with('_'),
+                    };
+                    if public {
+                        target.entry(local).or_insert(full);
+                    }
+                }
             }
         }
         // Classes whose bases include an Enum class found so far; repeat so
@@ -832,6 +913,7 @@ impl EnumIndex {
             class_attrs: BTreeMap::new(),
             opaque: None,
             total_ordering: false,
+            multiple_bases: false,
         };
         for d in &c.decorator_list {
             let (func, kwargs) = match &d.expression {
@@ -890,8 +972,16 @@ impl EnumIndex {
                 _ => def.opaque = Some(format!("base class {}", parts.join("."))),
             }
         }
-        if c.arguments.as_ref().is_some_and(|a| !a.keywords.is_empty()) {
-            def.opaque = Some("a metaclass or class keyword arguments".into());
+        def.multiple_bases = def.bases.len() > 1;
+        // `metaclass=ABCMeta` only forbids instantiating abstract classes.
+        for k in c.arguments.iter().flat_map(|a| a.keywords.iter()) {
+            let abc = k.arg.as_ref().is_some_and(|a| a.id.as_str() == "metaclass")
+                && dotted(&k.value)
+                    .and_then(|p| self.resolve(module, &p))
+                    .is_some_and(|m| m == "abc.ABCMeta");
+            if !abc {
+                def.opaque = Some("a metaclass or class keyword arguments".into());
+            }
         }
         for stmt in &c.body {
             match stmt {

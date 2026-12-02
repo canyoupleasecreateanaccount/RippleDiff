@@ -980,6 +980,150 @@ fn record_candidates(
 /// A type tag for an unannotated parameter from how the function uses it:
 /// str methods or comparisons with strings make it a str, `.get()` or
 /// string subscripts a dict, `.append()` a list. `None` when unclear.
+/// A synthesized input: parameter, label, attribute dimensions, and for
+/// `=None` parameters the dimension choosing between None and the object.
+type Synthesized = (String, String, Vec<(String, usize)>, Option<usize>);
+
+/// Most attributes of a synthesized input; a function reading more is
+/// skipped rather than given a partial object.
+const MAX_SYNTHESIZED_ATTRS: usize = 8;
+
+/// Attributes a function reads from a parameter (`p.x`, `getattr(p, "x")`),
+/// in order of first use, and whether the parameter is used directly as a
+/// value in another way (called, iterated, compared...). `None` when the
+/// parameter is never used through an attribute.
+fn attribute_reads(def: &StmtFunctionDef, param: &str) -> Option<Vec<String>> {
+    struct Reads<'a> {
+        param: &'a str,
+        attrs: Vec<String>,
+        reassigned: bool,
+    }
+    impl Visitor<'_> for Reads<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Attribute(a) if matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.param) =>
+                {
+                    let name = a.attr.id.to_string();
+                    if !name.starts_with("__") && !self.attrs.contains(&name) {
+                        self.attrs.push(name);
+                    }
+                    return;
+                }
+                Expr::Call(c) if matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "getattr" | "hasattr")) => {
+                    if let [Expr::Name(n), Expr::StringLiteral(s), ..] = &*c.arguments.args
+                        && n.id.as_str() == self.param
+                    {
+                        let name = s.value.to_str().to_owned();
+                        if !self.attrs.contains(&name) {
+                            self.attrs.push(name);
+                        }
+                    }
+                }
+                Expr::Name(n)
+                    if n.id.as_str() == self.param
+                        && n.ctx == ruff_python_ast::ExprContext::Store =>
+                {
+                    self.reassigned = true;
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut r = Reads {
+        param,
+        attrs: Vec::new(),
+        reassigned: false,
+    };
+    r.visit_body(&def.body);
+    (!r.attrs.is_empty() && !r.reassigned).then_some(r.attrs)
+}
+
+/// Parameters of resolved callees that receive `param` unchanged from
+/// `entry` (`helper(config)`, `helper(cfg=config)`): their definitions and
+/// parameter names.
+fn forwarded_to<'e>(
+    env: &'e dyn SimEnv,
+    entry: &str,
+    param: &str,
+) -> Vec<(&'e StmtFunctionDef, String)> {
+    use crate::model::{EdgeKind, Resolution};
+    let graph = env.flow();
+    let mut out = Vec::new();
+    for link in &graph.links {
+        if link.kind != EdgeKind::ArgToParam || link.resolution != Resolution::Resolved {
+            continue;
+        }
+        let (Some(site), Some(target)) = (graph.nodes.get(&link.from), graph.nodes.get(&link.to))
+        else {
+            continue;
+        };
+        if site.function != entry || target.function == entry {
+            continue;
+        }
+        let Some(slot) = link.slot.as_deref() else {
+            continue;
+        };
+        let Some((_, span)) = site.args.iter().find(|(name, _)| name == slot) else {
+            continue;
+        };
+        let Some((_, _, module)) = env.function(entry) else {
+            continue;
+        };
+        if module.source_at(span).map(str::trim) != Some(param) {
+            continue;
+        }
+        if let Some((def, _, _)) = env.function(&target.function) {
+            out.push((def, target.label.clone()));
+        }
+    }
+    out
+}
+
+/// The type an attribute `param.attr` is used as, like `infer_from_usage`.
+fn infer_attribute_usage(def: &StmtFunctionDef, param: &str, attr: &str) -> Option<String> {
+    // Rewrite `param.attr` reads as a plain name and reuse the name rules.
+    struct Rename<'a> {
+        param: &'a str,
+        attr: &'a str,
+        name: String,
+    }
+    impl ruff_python_ast::visitor::transformer::Transformer for Rename<'_> {
+        fn visit_expr(&self, expr: &mut Expr) {
+            if let Expr::Attribute(a) = expr
+                && a.attr.id.as_str() == self.attr
+                && matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.param)
+            {
+                *expr = Expr::Name(ruff_python_ast::ExprName {
+                    id: self.name.clone().into(),
+                    ctx: a.ctx,
+                    range: a.range,
+                    node_index: Default::default(),
+                });
+                return;
+            }
+            ruff_python_ast::visitor::transformer::walk_expr(self, expr);
+        }
+    }
+    let name = format!("__ripplediff_{param}_{attr}");
+    let mut copy = def.clone();
+    let rename = Rename {
+        param,
+        attr,
+        name: name.clone(),
+    };
+    for stmt in copy.body.iter_mut() {
+        ruff_python_ast::visitor::transformer::Transformer::visit_stmt(&rename, stmt);
+    }
+    infer_from_usage(&copy, &name)
+}
+
 fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
     struct Votes<'a> {
         param: &'a str,
@@ -992,6 +1136,12 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
             let is_param = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == self.param);
             match expr {
                 Expr::Call(c) => {
+                    // `len(p)`, `sorted(p)`, `list(p)`, `sum(p)`: a container.
+                    if matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "len" | "sorted" | "list" | "tuple" | "sum" | "min" | "max" | "enumerate" | "reversed" | "set" | "any" | "all"))
+                        && c.arguments.args.first().is_some_and(&is_param)
+                    {
+                        self.list += 1;
+                    }
                     if let Expr::Attribute(a) = c.func.as_ref()
                         && is_param(&a.value)
                     {
@@ -1012,8 +1162,13 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                     }
                 }
                 Expr::Subscript(s) if is_param(&s.value) => {
-                    if matches!(s.slice.as_ref(), Expr::StringLiteral(_)) {
-                        self.dict += 1;
+                    match s.slice.as_ref() {
+                        Expr::StringLiteral(_) => self.dict += 1,
+                        // `p[0]`, `p[1:]`, `p[i]`: a sequence.
+                        Expr::NumberLiteral(_) | Expr::Slice(_) | Expr::UnaryOp(_) => {
+                            self.list += 1
+                        }
+                        _ => {}
                     }
                 }
                 Expr::Compare(c) => {
@@ -1023,10 +1178,45 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                     {
                         self.str_ += 1;
                     }
+                    // `x in p`: p is a container.
+                    if c.operands.len() == 2
+                        && matches!(
+                            c.ops.first(),
+                            Some(ruff_python_ast::CmpOp::In | ruff_python_ast::CmpOp::NotIn)
+                        )
+                        && is_param(&c.operands[1])
+                    {
+                        self.list += 1;
+                    }
+                }
+                // `p + "..."`, `"..." + p`: a str.
+                Expr::BinOp(b)
+                    if b.op == Operator::Add
+                        && ((is_param(&b.left)
+                            && matches!(
+                                b.right.as_ref(),
+                                Expr::StringLiteral(_) | Expr::FString(_)
+                            ))
+                            || (is_param(&b.right)
+                                && matches!(
+                                    b.left.as_ref(),
+                                    Expr::StringLiteral(_) | Expr::FString(_)
+                                ))) =>
+                {
+                    self.str_ += 1;
                 }
                 _ => {}
             }
             walk_expr(self, expr);
+        }
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            // `for x in p`: iterated.
+            if let Stmt::For(f) = stmt
+                && matches!(f.iter.as_ref(), Expr::Name(n) if n.id.as_str() == self.param)
+            {
+                self.list += 2;
+            }
+            walk_stmt(self, stmt);
         }
     }
     let mut v = Votes {
@@ -1154,6 +1344,11 @@ const MAX_EXPLORE_STEPS: u64 = 4_000_000;
 thread_local! {
     /// Steps spent by the current exploration.
     static SPENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Steps the last exploration spent.
+pub fn spent_steps() -> u64 {
+    SPENT.with(|s| s.get())
 }
 
 /// Rounds of stubbing calls whose result was unknown.
@@ -1507,6 +1702,14 @@ fn explore_round(
             }
         }
     }
+    // The entry's definitions in both versions (for usage analysis).
+    let entry_defs: Vec<&StmtFunctionDef> = [after, before]
+        .iter()
+        .filter_map(|e| e.function(entry).map(|(d, _, _)| d))
+        .collect();
+    // Parameter, label, attribute dimensions, and for `=None` parameters
+    // the dimension choosing between None and the object.
+    let mut synthesized: Vec<Synthesized> = Vec::new();
     for (name, ty, default) in &params {
         if default.is_none()
             && let Some(class) = ty.as_deref().and_then(|t| t.strip_prefix("record:"))
@@ -1519,6 +1722,60 @@ fn explore_round(
             }
             groups.push((name.clone(), class.to_owned(), def, idx));
             continue;
+        }
+        // A parameter used through its attributes (`config.verbose`) and
+        // without a modeled type gets objects with exactly those attributes.
+        let modeled =
+            ty.is_some() && candidates(ty.as_deref(), &lits, 1, &[after, before]).is_some();
+        let usage_typed = ty.is_none()
+            && entry_defs
+                .iter()
+                .any(|d| infer_from_usage(d, name).is_some());
+        // `opts=None` used as `opts.verbose`: None or an object.
+        let nullable = matches!(default, Some(Value::None));
+        if (default.is_none() || nullable) && !modeled && !usage_typed {
+            // Reads in the entry, then in callees it passes the parameter to.
+            let mut users: Vec<(&StmtFunctionDef, String)> =
+                entry_defs.iter().map(|d| (*d, name.clone())).collect();
+            for env in [after, before] {
+                users.extend(forwarded_to(env, entry, name));
+            }
+            let mut attrs: Vec<String> = Vec::new();
+            for (d, p) in &users {
+                for a in attribute_reads(d, p).into_iter().flatten() {
+                    if !attrs.contains(&a) {
+                        attrs.push(a);
+                    }
+                }
+            }
+            if !attrs.is_empty() && attrs.len() <= MAX_SYNTHESIZED_ATTRS {
+                let mut idx = Vec::new();
+                for attr in &attrs {
+                    let tag = users
+                        .iter()
+                        .find_map(|(d, p)| infer_attribute_usage(d, p, attr));
+                    let values =
+                        candidates(tag.as_deref(), &lits, MAX_VALUES_PER_STUB, &[after, before])
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| vec![Value::None]);
+                    idx.push((attr.clone(), dims.len()));
+                    dims.push((format!("{name}.{attr}"), "field", values));
+                }
+                let label = ty
+                    .as_deref()
+                    .map(|t| t.rsplit(['.', ':']).next().unwrap_or(t).to_owned())
+                    .unwrap_or_else(|| name.clone());
+                let presence = nullable.then(|| {
+                    dims.push((
+                        name.clone(),
+                        "field",
+                        vec![Value::str("object"), Value::None],
+                    ));
+                    dims.len() - 1
+                });
+                synthesized.push((name.clone(), label, idx, presence));
+                continue;
+            }
         }
         let Some(mut values) =
             candidates(ty.as_deref(), &lits, MAX_VALUES_PER_INPUT, &[after, before])
@@ -1676,6 +1933,18 @@ fn explore_round(
                     .map(|(n, d)| (n.clone(), dims[*d].2[idx[*d]].clone()))
                     .collect(),
             }));
+            inputs.insert(param.clone(), typed(&v));
+            spec_inputs.insert(param.clone(), json(&v));
+        }
+        for (param, label, attr_dims, presence) in &synthesized {
+            let attrs = attr_dims
+                .iter()
+                .map(|(a, d)| (a.clone(), dims[*d].2[idx[*d]].clone()))
+                .collect();
+            let v = match presence {
+                Some(d) if matches!(dims[*d].2[idx[*d]], Value::None) => Value::None,
+                _ => crate::languages::python::value::synthesized_object(label, attrs),
+            };
             inputs.insert(param.clone(), typed(&v));
             spec_inputs.insert(param.clone(), json(&v));
         }

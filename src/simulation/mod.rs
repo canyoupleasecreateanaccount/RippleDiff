@@ -47,7 +47,7 @@ const DEFAULT_MAX_DEPTH: usize = 64;
 const HARD_MAX_DEPTH: usize = 200;
 const FILL_ME: &str = "FILL_ME";
 /// One-key objects with these names are markers, not dicts.
-const RESERVED_KEYS: [&str; 7] = [
+const RESERVED_KEYS: [&str; 9] = [
     "enum",
     "tuple",
     "dict",
@@ -55,6 +55,8 @@ const RESERVED_KEYS: [&str; 7] = [
     "date",
     "datetime",
     "timedelta",
+    "int",
+    "new",
 ];
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -236,6 +238,47 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
 }
 
 /// A simulation value as scenario JSON (the inverse of [`value_of`]).
+/// The value has a finite JSON form: no cycles and nesting of at most 32.
+pub fn representable(v: &Value) -> bool {
+    fn walk(v: &Value, depth: usize, path: &mut Vec<usize>) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        let (key, children): (Option<usize>, Vec<Value>) = match v {
+            Value::List(l) => (
+                Some(Rc::as_ptr(l) as *const u8 as usize),
+                l.borrow().clone(),
+            ),
+            Value::Tuple(items) => (None, items.to_vec()),
+            Value::Dict(d) => (
+                Some(Rc::as_ptr(d) as *const u8 as usize),
+                d.borrow()
+                    .iter()
+                    .flat_map(|(k, x)| [k.clone(), x.clone()])
+                    .collect(),
+            ),
+            Value::Object(o) => (
+                Some(Rc::as_ptr(o) as *const u8 as usize),
+                o.attrs.borrow().iter().map(|(_, x)| x.clone()).collect(),
+            ),
+            Value::New(n) => (None, n.args.iter().map(|(_, x)| x.clone()).collect()),
+            _ => return true,
+        };
+        if let Some(k) = key {
+            if path.contains(&k) {
+                return false;
+            }
+            path.push(k);
+        }
+        let ok = children.iter().all(|c| walk(c, depth + 1, path));
+        if key.is_some() {
+            path.pop();
+        }
+        ok
+    }
+    walk(v, 0, &mut Vec::new())
+}
+
 pub fn to_json(v: &Value) -> serde_json::Value {
     match v {
         Value::None => serde_json::Value::Null,
@@ -341,6 +384,21 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
                         .collect::<Result<_, String>>()?,
                 },
             )))
+        }
+        // A synthesized input keeps its attributes in every version.
+        Value::Object(o)
+            if o.unresolved && crate::languages::python::value::is_synthesized(&o.class) =>
+        {
+            let attrs: Vec<(String, Value)> = o
+                .attrs
+                .borrow()
+                .iter()
+                .map(|(k, x)| Ok((k.clone(), resolve(env, x)?)))
+                .collect::<Result<_, String>>()?;
+            Ok(crate::languages::python::value::synthesized_object(
+                crate::languages::python::value::synthesized_label(&o.class),
+                attrs,
+            ))
         }
         Value::Object(o) if o.unresolved => {
             let Some(def) = env.enums().record_def(&o.class) else {

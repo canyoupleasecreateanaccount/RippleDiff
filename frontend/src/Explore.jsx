@@ -105,7 +105,10 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
       for (const c of i.callers) relevant.add(c.symbol);
       for (const c of i.callees || []) relevant.add(c.symbol);
     }
-    return scope.filter((f) => known.has(f) && relevant.has(f) && !isTestOrExample(f)).sort();
+    // A nested function runs only inside its enclosing call (the CLI
+    // explores the enclosing function instead).
+    const nested = (f) => known.has(f.slice(0, f.lastIndexOf('.')));
+    return scope.filter((f) => known.has(f) && relevant.has(f) && !isTestOrExample(f) && !nested(f)).sort();
   }, [data, set]);
   const embedded = useMemo(() => {
     const m = new Map();

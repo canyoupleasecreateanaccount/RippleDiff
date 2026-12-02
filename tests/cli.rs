@@ -3539,6 +3539,8 @@ fn exploration_prefers_direct_callers_and_reports_budget_omissions() {
             "--explore",
             "--explore-cases",
             "2",
+            "--explore-functions",
+            "40",
             "--no-html",
         ],
     );
@@ -4381,4 +4383,208 @@ fn explore_does_not_stub_over_a_new_project_function() {
         }),
         "{entry}"
     );
+}
+
+/// Parameters used through their attributes get synthesized objects with
+/// exactly those attributes, also when they are only passed on to a helper,
+/// and `=None` parameters try None too. The change behind them is found.
+#[test]
+fn exploration_synthesizes_objects_for_attribute_parameters() {
+    let before = "def render(config, value):\n    if config.verbose:\n        return f\"{config.prefix}{value}\"\n    if value > config.limit:\n        return \"big\"\n    return str(value)\n\n\ndef wrapper(cfg, n):\n    return render(cfg, n) + \"!\"\n\n\ndef optional(n, opts=None):\n    if opts is None:\n        return n\n    return n * opts.factor\n";
+    let after = before
+        .replace("value > config.limit", "value >= config.limit")
+        .replace("n * opts.factor", "n + opts.factor");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"].as_array().unwrap();
+    let get = |n: &str| {
+        ex.iter()
+            .find(|e| e["entry"] == n)
+            .unwrap_or_else(|| panic!("{n}"))
+    };
+    for entry in ["m.render", "m.wrapper", "m.optional"] {
+        let e = get(entry);
+        assert!(e["skipped"].is_null(), "{e:#}");
+        assert!(
+            e["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{entry}: {e:#}"
+        );
+    }
+    let dims: Vec<&str> = get("m.wrapper")["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        dims.contains(&"cfg.limit") && dims.contains(&"cfg.verbose"),
+        "{dims:?}"
+    );
+    let case = get("m.render")["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["output_changed"] == true)
+        .unwrap();
+    assert!(
+        case["inputs"]["config"]["repr"]
+            .as_str()
+            .unwrap()
+            .starts_with("<config: "),
+        "{case:#}"
+    );
+}
+
+/// A nested function is explored through its enclosing function, names from
+/// `from x import *` resolve, and values that refer to themselves do not
+/// overflow the stack.
+#[test]
+fn nested_functions_star_imports_and_cyclic_values() {
+    let repo = Repo::new();
+    repo.write(
+        "consts.py",
+        "__all__ = [\"LIMIT\"]\nLIMIT = 10\n_HIDDEN = 1\n",
+    );
+    let before = "from consts import *\n\n\ndef outer(x: int) -> int:\n    def inner(y):\n        return y + LIMIT\n    return inner(x)\n\n\ndef cycle(x: int):\n    a = [x]\n    a.append(a)\n    return a\n";
+    repo.write("m.py", before);
+    repo.commit("before");
+    repo.write(
+        "m.py",
+        &before
+            .replace("y + LIMIT", "y - LIMIT")
+            .replace("a = [x]", "a = [x, 1]"),
+    );
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"].as_array().unwrap();
+    let get = |n: &str| ex.iter().find(|e| e["entry"] == n);
+    if let Some(inner) = get("m.outer.inner") {
+        assert!(
+            inner["skipped"]
+                .as_str()
+                .unwrap()
+                .contains("explored through m.outer"),
+            "{inner:#}"
+        );
+    }
+    let outer = get("m.outer").unwrap();
+    assert!(
+        outer["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{outer:#}"
+    );
+    let cycle = get("m.cycle").unwrap();
+    assert!(cycle["skipped"].is_null(), "{cycle:#}");
+}
+
+/// super(), explicit base calls, annotated attributes, ABCMeta, builtin
+/// classes and aliases as values, and print, against CPython.
+#[test]
+fn classes_super_and_builtin_values_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"import abc
+import sys
+
+text_type = str
+
+
+class Base(metaclass=abc.ABCMeta):
+    def __init__(self, scale):
+        self.scale: int = scale
+        self.label: str
+        self.items = []
+
+    def describe(self, x):
+        return f"{self.label}:{x * self.scale}"
+
+
+class Child(Base):
+    def __init__(self, scale, label):
+        super().__init__(scale)
+        self.label = label
+
+    def describe(self, x):
+        return "child " + super().describe(x + 1)
+
+
+class Legacy(Base):
+    def __init__(self, scale):
+        Base.__init__(self, scale * 2)
+        self.label = "legacy"
+
+
+class Plain:
+    def __init__(self):
+        super().__init__()
+        self.ok = True
+
+
+def use_child(x):
+    c = Child(3, "c")
+    return c.describe(x), c.scale, c.items
+
+
+def use_legacy(x):
+    return Legacy(x).describe(1)
+
+
+def use_plain(x):
+    return Plain().ok and x
+
+
+def builtin_values(x):
+    kinds = (bytes, bytearray)
+    print("debug", x, sep="-", file=sys.stderr)
+    return isinstance(x, kinds), isinstance(x, text_type), isinstance(x, (ValueError, int))
+
+
+def annotated(x):
+    total: int
+    d = {}
+    d["k"]: int = x * 2
+    return d
+"#;
+    let cases: Vec<(&str, Value)> = vec![
+        ("use_child", serde_json::json!([4])),
+        ("use_legacy", serde_json::json!([5])),
+        ("use_plain", serde_json::json!([7])),
+        ("builtin_values", serde_json::json!(["s"])),
+        ("builtin_values", serde_json::json!([3])),
+        ("annotated", serde_json::json!([2])),
+    ];
+    differential(module, &cases, &|_| vec!["x"]);
 }

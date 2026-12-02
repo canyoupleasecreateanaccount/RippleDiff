@@ -98,7 +98,6 @@ pub struct ParsedModule {
 }
 
 impl ParsedModule {
-    #[cfg(feature = "cli")]
     pub(crate) fn source_at(&self, span: &Span) -> Option<&str> {
         if span.path != self.path {
             return None;

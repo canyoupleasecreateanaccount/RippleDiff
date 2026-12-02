@@ -62,7 +62,8 @@ evaluated when the `def` runs); call-site unpacking; decorators defined in
 the analyzed code and identity decorators (`functools.wraps`,
 `lru_cache`, ...).
 
-Classes: `@dataclass` (generated `__init__`, `__eq__`, `__repr__`,
+Classes: `super()` in classes with single inheritance, explicit
+`Base.method(self, ...)`, `metaclass=ABCMeta`, `@dataclass` (generated `__init__`, `__eq__`, `__repr__`,
 `frozen`, `order`, defaults, `__post_init__`), `NamedTuple`, plain
 classes whose `__init__` runs in the evaluator, properties and setters,
 static and class methods, class constants, single inheritance,
@@ -71,7 +72,20 @@ static and class methods, class constants, single inheritance,
 (with reflection and `NotImplemented`), `total_ordering`.
 
 Module constants (a top-level name assigned once to literals or
-expressions of earlier constants) are read directly or through imports.
+expressions of earlier constants) are read directly or through imports,
+including `from module import *` (the module's `__all__` or public
+names). Builtin types and exceptions are values (`kinds = (bytes,
+bytearray)`), as are module-level aliases such as `text_type = str`.
+`print()` returns None; its output is not compared.
+
+## Inputs Explore builds
+
+For a parameter used through its attributes (`config.verbose`,
+`getattr(config, "limit")`) without a modeled type, Explore builds objects
+with exactly those attributes (also the ones read by helpers the parameter
+is passed to), each attribute varied like a parameter; `=None` parameters
+also get None. Reading any other attribute, calling a method or
+`isinstance()` on such an object gives UNKNOWN, never an invented answer.
 Enum classes (`Enum`, `IntEnum`, `StrEnum`, mixins) are read without
 running them.
 

@@ -122,10 +122,17 @@ pub struct AnalyzeArgs {
     /// Most generated cases per function with --explore.
     #[arg(long, default_value_t = simulation::explore::DEFAULT_MAX_CASES)]
     pub explore_cases: usize,
+    /// Most functions explored with --explore (changed functions first,
+    /// then the nearest callers and callees). Functions skipped for an
+    /// unsupported parameter or class do not count.
+    #[arg(long, default_value_t = DEFAULT_EXPLORED_FUNCTIONS)]
+    pub explore_functions: usize,
 }
 
 /// Most functions explored with --explore.
-const MAX_EXPLORED_FUNCTIONS: usize = 40;
+const DEFAULT_EXPLORED_FUNCTIONS: usize = 100;
+/// Evaluation steps all explorations of one run may spend together.
+const MAX_RUN_EXPLORE_STEPS: u64 = 150_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum GraphArg {
@@ -621,6 +628,34 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 }
             }
         }
+        // A nested function runs only inside its enclosing call: explore the
+        // outermost enclosing function instead (same priority).
+        let nested_owner = |symbol: &str| -> Option<String> {
+            let mut owner = None;
+            let mut cur = symbol;
+            while let Some((parent, _)) = cur.rsplit_once('.') {
+                if before.function(parent).is_some() || after.function(parent).is_some() {
+                    owner = Some(parent.to_owned());
+                    cur = parent;
+                } else {
+                    break;
+                }
+            }
+            owner
+        };
+        let nested: Vec<(String, (u8, u32), String)> = relevant
+            .iter()
+            .filter_map(|(s, p)| nested_owner(s).map(|o| (s.clone(), *p, o)))
+            .collect();
+        for (symbol, priority, owner) in nested {
+            relevant.remove(&symbol);
+            explorations.push(model::Exploration::skipped(
+                &symbol,
+                format!("a nested function: explored through {owner}"),
+            ));
+            let current = relevant.entry(owner).or_insert(priority);
+            *current = (*current).min(priority);
+        }
         let mut entries = Vec::new();
         for (entry, priority) in relevant {
             let is_changed = changed_functions.contains(entry.as_str());
@@ -655,28 +690,24 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 entries.push((entry, priority));
             }
         }
-        if entries.len() > MAX_EXPLORED_FUNCTIONS {
-            diagnostics.push(Diagnostic {
-                code: "RD501",
-                severity: Severity::Info,
-                message: format!(
-                    "explored the first {MAX_EXPLORED_FUNCTIONS} of {} functions",
-                    entries.len()
-                ),
-                snapshot: None,
-                path: None,
-            });
-        }
         entries.sort_by(|(left, p), (right, q)| p.cmp(q).then_with(|| left.cmp(right)));
-        for (entry, _) in entries.drain(MAX_EXPLORED_FUNCTIONS.min(entries.len())..) {
-            explorations.push(model::Exploration::skipped(
-                &entry,
-                format!("the {MAX_EXPLORED_FUNCTIONS}-function exploration budget was exhausted"),
-            ));
-        }
         let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
         let mut replay = simulation::explore::Replay::new(&before, &after, &entries);
+        let max_functions = args.explore_functions.max(1);
+        let (mut explored, mut steps, mut omitted) = (0usize, 0u64, 0usize);
         for entry in replay.order(&entries) {
+            if explored >= max_functions || steps >= MAX_RUN_EXPLORE_STEPS {
+                omitted += 1;
+                explorations.push(model::Exploration::skipped(
+                    &entry,
+                    if explored >= max_functions {
+                        format!("the {max_functions}-function exploration budget was exhausted (--explore-functions)")
+                    } else {
+                        "the run's exploration step budget was exhausted".into()
+                    },
+                ));
+                continue;
+            }
             let exploration = simulation::explore::explore_with_inputs(
                 &before,
                 &after,
@@ -685,8 +716,21 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 args.explore_cases.min(simulation::explore::HARD_MAX_CASES),
                 replay.inputs_for(&entry),
             )?;
+            steps += simulation::explore::spent_steps();
+            if exploration.skipped.is_none() {
+                explored += 1;
+            }
             replay.observe(&exploration);
             explorations.push(exploration);
+        }
+        if omitted > 0 {
+            diagnostics.push(Diagnostic {
+                code: "RD501",
+                severity: Severity::Info,
+                message: format!("explored {explored} functions; {omitted} more were left out by the exploration budget"),
+                snapshot: None,
+                path: None,
+            });
         }
         explorations.sort_by(|a, b| a.entry.cmp(&b.entry));
         diagnostics.sort();

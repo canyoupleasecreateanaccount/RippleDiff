@@ -70,6 +70,7 @@ pub const SIMULATED_CALLS: &[&str] = &[
     "<builtin>.filter",
     "<builtin>.map",
     "<builtin>.reversed",
+    "<builtin>.print",
     "<builtin>.format",
     "<builtin>.divmod",
     "<builtin>.sum",
@@ -267,6 +268,9 @@ pub struct Interp<'s> {
     frame_blocked: bool,
     /// The exception the analyzed code raised last (type, message).
     user_raise: Option<(String, String)>,
+    /// The first reason in the run that a value is unknown which is not a
+    /// consequence of an earlier unknown value.
+    first_cause: Option<String>,
 }
 
 fn literal(expr: &Expr) -> Option<Value> {
@@ -313,6 +317,7 @@ impl<'s> Interp<'s> {
             unknown_calls: Vec::new(),
             frame_blocked: false,
             user_raise: None,
+            first_cause: None,
         }
     }
 
@@ -347,8 +352,15 @@ impl<'s> Interp<'s> {
             Some(e) => Err(e),
             None => self.invoke(entry, Binding::Named(ready), 0),
         };
+        // A reason such as "unknown predicate" only says where the run
+        // stopped; name the first value in the run that was not known.
         let result_reason = match &result {
-            Ok(None) => self.reason.clone(),
+            Ok(None) => self.reason.clone().map(|r| match &self.first_cause {
+                Some(first) if is_derived_reason(&r) && *first != r => {
+                    format!("{r} (first unknown value: {first})")
+                }
+                _ => r,
+            }),
             _ => None,
         };
         RunResult {
@@ -364,7 +376,11 @@ impl<'s> Interp<'s> {
     }
 
     fn unknown(&mut self, reason: impl Into<String>) -> Val {
-        self.reason = Some(reason.into());
+        let reason = reason.into();
+        if self.first_cause.is_none() && !is_derived_reason(&reason) {
+            self.first_cause = Some(reason.clone());
+        }
+        self.reason = Some(reason);
         None
     }
 
@@ -839,11 +855,23 @@ impl<'s> Interp<'s> {
                         }
                     }
                 }
+                // `x: int` declares a name and assigns nothing.
+                Stmt::AnnAssign(s) if s.value.is_none() => {}
+                // `self.x: int = v`, `d[k]: T = v`: an ordinary assignment.
+                Stmt::AnnAssign(s) if !matches!(s.target.as_ref(), Expr::Name(_)) => {
+                    let value = s.value.as_deref().unwrap_or(&s.annotation);
+                    let id = self.id(f, "expr", value.range(), b'e');
+                    let v = self.eval(f, value, depth);
+                    let label = f.module.text[s.target.range()].to_owned();
+                    self.record(f, id, NodeKind::Expression, label, &v, Provenance::Computed);
+                    let v = v?;
+                    if let Some(ctl) = self.assign(f, &s.target, v, depth)? {
+                        return Ok(ctl);
+                    }
+                }
                 Stmt::AnnAssign(s) => {
                     let (Some(value), Expr::Name(target)) = (&s.value, s.target.as_ref()) else {
-                        return Ok(Ctl::Blocked(
-                            "annotated assignment without a value or to a non-name".into(),
-                        ));
+                        unreachable!()
                     };
                     let id = self.id(f, "expr", value.range(), b'e');
                     let v = self.eval(f, value, depth);
@@ -1756,6 +1784,14 @@ impl<'s> Interp<'s> {
                     if let Some(v) = self.snap.enums().class_attr(&o.class, attr) {
                         return Ok(Some(v));
                     }
+                    // An object synthesized by exploration has only the
+                    // attributes the explored function reads.
+                    if value::is_synthesized(&o.class) {
+                        return Ok(self.unknown(format!(
+                            "attribute .{attr} of a synthesized {} input is not known",
+                            value::synthesized_label(&o.class)
+                        )));
+                    }
                     return Err(Abort::Raise {
                         exc: "AttributeError".into(),
                         msg: format!("'{}' object has no attribute '{attr}'", o.class_name()),
@@ -2442,6 +2478,27 @@ impl<'s> Interp<'s> {
             {
                 return Some(Value::Class(full.as_str().into()));
             }
+            // `text_type = str`: a module-level alias of a builtin type.
+            if let Some(text) = self.snap.enums().type_aliases.get(&full)
+                && matches!(
+                    text.as_str(),
+                    "int"
+                        | "float"
+                        | "str"
+                        | "bool"
+                        | "list"
+                        | "tuple"
+                        | "dict"
+                        | "bytes"
+                        | "bytearray"
+                        | "set"
+                        | "frozenset"
+                        | "type"
+                        | "object"
+                )
+            {
+                return Some(Value::Class(text.as_str().into()));
+            }
             return None;
         }
         matches!(
@@ -2460,8 +2517,86 @@ impl<'s> Interp<'s> {
                 | "object"
                 | "set"
                 | "NotImplemented"
+                | "bytearray"
+                | "complex"
+                | "range"
+                | "memoryview"
         )
         .then(|| Value::Class(name.into()))
+        .or_else(|| is_known_exception(name).then(|| Value::Class(name.into())))
+    }
+
+    /// `super().method(*args)` inside a method of a class of the analyzed
+    /// code: the method of the nearest base class that defines it.
+    fn call_super(
+        &mut self,
+        f: &Frame<'_>,
+        method: &str,
+        args: Vec<Val>,
+        kwargs: Vec<(String, Val)>,
+        depth: usize,
+    ) -> R<Val> {
+        let Some((owner, _)) = f.symbol.rsplit_once('.') else {
+            return Ok(self.unknown("super() outside a method"));
+        };
+        let Some(record) = self.snap.enums().record_def(owner).cloned() else {
+            return Ok(self.unknown(format!(
+                "super() in {owner}, a class outside the simulation subset"
+            )));
+        };
+        // `self` (or `cls`) is the method's first parameter.
+        let Some((def, _, _)) = self.snap.function(&f.symbol) else {
+            return Ok(self.unknown("super() outside a method"));
+        };
+        let p = &def.parameters;
+        let Some(first) = p.posonlyargs.iter().chain(p.args.iter()).next() else {
+            return Ok(self.unknown("super() in a method without parameters"));
+        };
+        let me = f
+            .env
+            .get(first.parameter.name.id.as_str())
+            .cloned()
+            .flatten();
+        let mro_known = !record.multiple_bases
+            && record.bases.iter().all(|b| {
+                self.snap
+                    .enums()
+                    .record_def(b)
+                    .is_none_or(|r| !r.multiple_bases)
+            });
+        if !mro_known {
+            return Ok(self.unknown(format!(
+                "super().{method} in {owner}: multiple inheritance is outside the simulation subset"
+            )));
+        }
+        for base in &record.bases {
+            let Some(base_def) = self.snap.enums().record_def(base) else {
+                return Ok(self.unknown(format!(
+                    "super().{method} reaches {base}, a base class outside the analyzed code"
+                )));
+            };
+            if let Some(kind) = base_def.methods.get(method).cloned() {
+                let symbol = format!("{base}.{method}");
+                let mut all = Vec::new();
+                if kind != "staticmethod" {
+                    all.push(me.clone());
+                }
+                all.extend(args);
+                return self.invoke(&symbol, Binding::Call { args: all, kwargs }, depth + 1);
+            }
+        }
+        // No base defines it: object's own methods.
+        match method {
+            "__init__" if args.is_empty() && kwargs.is_empty() => Ok(Some(Value::None)),
+            "__init__" => Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: "object.__init__() takes exactly one argument (the instance to initialize)"
+                    .into(),
+            }),
+            _ => Ok(self.unknown(format!(
+                "super().{method} reaches object, which is outside the simulation subset"
+            ))),
+        }
     }
 
     /// Call a function or class held in a value.
@@ -3073,6 +3208,15 @@ impl<'s> Interp<'s> {
         let Some(v) = self.eval(f, x, depth)? else {
             return Ok(Some(None));
         };
+        // The real class of a synthesized input is not known.
+        if let Value::Object(o) = &v
+            && value::is_synthesized(&o.class)
+        {
+            return Ok(Some(self.unknown(format!(
+                "isinstance() of a synthesized {} input is not known",
+                value::synthesized_label(&o.class)
+            ))));
+        }
         let is = |name: &str| -> bool {
             match (name, &v) {
                 ("int", Value::Int(_) | Value::Bool(_)) => true,
@@ -3677,7 +3821,21 @@ impl<'s> Interp<'s> {
             return Ok(r);
         }
         let mut receiver = None;
-        if enum_class.is_none()
+        // `super().method(...)` (or `super(Class, self)`): dispatched below
+        // once the arguments are evaluated.
+        let super_method = match call.func.as_ref() {
+            Expr::Attribute(a)
+                if matches!(a.value.as_ref(), Expr::Call(c)
+                    if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super" && !shadowed(f, "super"))
+                        && c.arguments.keywords.is_empty()
+                        && c.arguments.args.len() <= 2) =>
+            {
+                Some(a.attr.id.to_string())
+            }
+            _ => None,
+        };
+        if super_method.is_none()
+            && enum_class.is_none()
             && record_class.is_none()
             && stdlib_call.is_none()
             && let Expr::Attribute(a) = call.func.as_ref()
@@ -3789,6 +3947,9 @@ impl<'s> Interp<'s> {
         }
         if let Some(class) = record_class {
             return self.construct(&class, args, kwargs, depth);
+        }
+        if let Some(method) = &super_method {
+            return self.call_super(f, method, args, kwargs, depth);
         }
         if let Some((Some(cv @ (Value::Class(_) | Value::Func(_))), method)) = &receiver {
             // `cls.create(...)`, `Version.parse(...)`, `func.attr(...)`.
@@ -3951,6 +4112,10 @@ impl<'s> Interp<'s> {
                         Ok(self
                             .unknown("calling an attribute value is outside the simulation subset"))
                     }
+                    None if value::is_synthesized(&o.class) => Ok(self.unknown(format!(
+                        "method .{method}() of a synthesized {} input is not known",
+                        value::synthesized_label(&o.class)
+                    ))),
                     None => Err(Abort::Raise {
                         exc: "AttributeError".into(),
                         msg: format!("'{}' object has no attribute '{method}'", o.class_name()),
@@ -4166,6 +4331,12 @@ impl<'s> Interp<'s> {
                 args: all_args,
             });
             return Ok(Some(v.deep_copy()));
+        }
+        if callee == "<builtin>.print" {
+            // Output is not part of the compared behavior; print returns None.
+            self.notes
+                .insert("print() output is not modeled; it returns None".into());
+            return Ok(Some(Value::None));
         }
         if callee == "<builtin>.dict" && args.len() <= 1 {
             // dict(), dict(mapping), dict(pairs), dict(key=value).
@@ -5096,6 +5267,22 @@ fn is_method_kind_decorator(expr: &Expr) -> bool {
 /// Decorators that return the function unchanged for the evaluator.
 /// Captured-variable key prefix for defaults evaluated when a nested `def` ran.
 const DEFAULT_KEY: &str = "\u{0}default:";
+
+/// Reasons that only report a consequence of an earlier unknown value.
+fn is_derived_reason(reason: &str) -> bool {
+    reason.starts_with("unknown predicate")
+        || reason.starts_with("unknown iterable")
+        || reason.starts_with("unknown operand")
+        || reason.starts_with("unknown loop condition")
+        || reason.starts_with("unknown assertion")
+        || reason.starts_with("unknown test in")
+        || reason.starts_with("attribute assignment with an unknown")
+        || reason.starts_with("item assignment with an unknown")
+        || reason.starts_with("augmented assignment to an attribute of an unknown")
+        || reason.contains(" is unknown")
+        || reason.starts_with("not reached")
+        || reason.contains("stopped before finishing")
+}
 
 /// Methods that change their receiver.
 const MUTATING_METHODS: &[&str] = &[

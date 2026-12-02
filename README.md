@@ -70,7 +70,7 @@ Exit codes: `0` report written (the analysis may be partial, see `completeness`)
 
 ## Options
 
-`--base <ref>` (required), `--head <ref>` (default `HEAD`), `--comparison merge-base|direct`, `--repo <dir>`, `--source-root <dir>`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files), `--symbol <name>`, `--scenario <file>`, `--explore`, `--explore-cases <n>` (default 64), `--graph scope|full`, `--max-nodes <n>`, `--no-html`, `--artifact-url <https URL>`, `--strict`. `ripplediff analyze --help` describes each.
+`--base <ref>` (required), `--head <ref>` (default `HEAD`), `--comparison merge-base|direct`, `--repo <dir>`, `--source-root <dir>`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files), `--symbol <name>`, `--scenario <file>`, `--explore`, `--explore-cases <n>` (default 64), `--explore-functions <n>` (default 100), `--graph scope|full`, `--max-nodes <n>`, `--no-html`, `--artifact-url <https URL>`, `--strict`. `ripplediff analyze --help` describes each.
 
 ## Limitations
 

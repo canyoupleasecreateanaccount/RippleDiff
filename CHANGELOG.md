@@ -4,6 +4,9 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ## Unreleased
 
+- Fourth pilot (153 repositories, 446 pull requests): Explore synthesizes objects for parameters used through their attributes (`config.verbose`), also when the parameter is only passed on to a helper, and tries None for `=None` parameters; types inferred from iteration, `len()`, indexing, membership and string concatenation; up to 100 explored functions per run (`--explore-functions`), counting only functions that are actually explored, with a step budget per run; nested functions are explored through their enclosing function.
+- Simulation: `super()` in single-inheritance classes, explicit `Base.method(self, ...)`, annotated attribute assignments and bare annotations, `metaclass=ABCMeta`, `from module import *`, builtin types, builtin exceptions and module-level aliases such as `text_type = str` as values, and `print()` (returns None). An UNKNOWN result that only says where a run stopped ("unknown predicate") now names the first value in the run that was not known.
+- Fixed: a stack overflow when copying or serializing values that refer to themselves; a dict with the single key `"int"` or `"new"` was read back as a marker.
 - Explore uses deterministic pairwise sampling on large grids, replays concrete return changes through resolved caller arguments in the CLI, and can generate field-based scenarios for some otherwise unavailable method receivers.
 - Explore honors explicit external assumptions from scenarios while keeping changed project implementations in the comparison.
 - Analysis schema 0.6 adds `same_error` to Explore counts and cases. `output_changed` compares returned values, and runs that raise the same exception type have a separate classification. Explore reports why unsupported methods and functions excluded by its budget were skipped.

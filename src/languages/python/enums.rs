@@ -134,6 +134,22 @@ pub struct EnumIndex {
     pub type_aliases: BTreeMap<String, String>,
     #[serde(default)]
     aliases: BTreeMap<String, BTreeMap<String, String>>,
+    /// Module-level objects by full symbol.
+    #[serde(default)]
+    pub module_objects: BTreeMap<String, ModuleObject>,
+    /// Initial values of module names that functions rebind with `global`.
+    #[serde(default)]
+    pub global_initials: BTreeMap<String, Lit>,
+}
+
+/// A module-level object built by a constructor call with constant
+/// arguments (`MISSING = object()`, `T = TType()`), built once per run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ModuleObject {
+    /// The class's dotted symbol, or `object`.
+    pub class: String,
+    pub args: Vec<Lit>,
+    pub kwargs: Vec<(String, Lit)>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +241,8 @@ pub const CUSTOM_DUNDERS: &[&str] = &[
 struct Stores {
     counts: BTreeMap<String, u32>,
     unsafe_names: std::collections::BTreeSet<String>,
+    /// Names some function declares `global`.
+    globals: std::collections::BTreeSet<String>,
     depth: u32,
 }
 
@@ -233,6 +251,8 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
         match stmt {
             Stmt::Global(g) => {
                 self.unsafe_names
+                    .extend(g.names.iter().map(|n| n.id.to_string()));
+                self.globals
                     .extend(g.names.iter().map(|n| n.id.to_string()));
             }
             Stmt::Delete(d) => {
@@ -599,6 +619,83 @@ fn module_constants(m: &ParsedModule, aliases: &BTreeMap<String, String>) -> BTr
     out
 }
 
+/// Module-level objects built by constructor calls with constant arguments,
+/// and initial values of names that functions rebind with `global`.
+fn module_state(
+    m: &ParsedModule,
+    aliases: &BTreeMap<String, String>,
+    constants: &BTreeMap<String, Lit>,
+) -> (BTreeMap<String, ModuleObject>, BTreeMap<String, Lit>) {
+    use ruff_python_ast::visitor::Visitor;
+    let mut stores = Stores::default();
+    stores.visit_body(&m.ast.body);
+    let mut objects = BTreeMap::new();
+    let mut initials = BTreeMap::new();
+    let lit = |e: &Expr| {
+        const_eval(e, constants, aliases)
+            .as_ref()
+            .and_then(Lit::from_value)
+    };
+    for stmt in &m.ast.body {
+        let (name, value) = match stmt {
+            Stmt::Assign(a) => match a.targets.as_slice() {
+                [Expr::Name(n)] => (n.id.as_str(), a.value.as_ref()),
+                _ => continue,
+            },
+            Stmt::AnnAssign(a) => match (a.target.as_ref(), &a.value) {
+                (Expr::Name(n), Some(v)) => (n.id.as_str(), v.as_ref()),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if stores.counts.get(name) != Some(&1) {
+            continue;
+        }
+        if stores.globals.contains(name) {
+            if let Some(v) = lit(value) {
+                initials.insert(name.to_owned(), v);
+            }
+            continue;
+        }
+        if stores.unsafe_names.contains(name) || constants.contains_key(name) {
+            continue;
+        }
+        let Expr::Call(c) = value else { continue };
+        let Some(parts) = dotted(&c.func) else {
+            continue;
+        };
+        let class = match aliases.get(parts[0]) {
+            Some(base) => std::iter::once(base.as_str())
+                .chain(parts[1..].iter().copied())
+                .collect::<Vec<_>>()
+                .join("."),
+            None if parts == ["object"] => "object".to_owned(),
+            None => continue,
+        };
+        let Some(args) = c.arguments.args.iter().map(lit).collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        let Some(kwargs) = c
+            .arguments
+            .keywords
+            .iter()
+            .map(|k| Some((k.arg.as_ref()?.id.to_string(), lit(&k.value)?)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        objects.insert(
+            name.to_owned(),
+            ModuleObject {
+                class,
+                args,
+                kwargs,
+            },
+        );
+    }
+    (objects, initials)
+}
+
 /// A module's `__all__` when it is a literal list or tuple of strings.
 fn literal_all(m: &ParsedModule) -> Option<Vec<String>> {
     m.ast.body.iter().rev().find_map(|stmt| {
@@ -845,7 +942,14 @@ impl EnumIndex {
                         .insert(format!("{name}.{target}"), text_of(name, value));
                 }
             }
+            let (objects, initials) = module_state(m, &aliases, &constants);
             index.aliases.insert(name.clone(), aliases);
+            for (k, v) in objects {
+                index.module_objects.insert(format!("{name}.{k}"), v);
+            }
+            for (k, v) in initials {
+                index.global_initials.insert(format!("{name}.{k}"), v);
+            }
             for (k, v) in constants {
                 index.constants.insert(format!("{name}.{k}"), v);
             }
@@ -1288,7 +1392,12 @@ impl EnumIndex {
     /// The part a slice bundle needs: all classes and constants, the names
     /// of `modules`, and the names of modules that re-export one of them.
     pub fn slice(&self, modules: &std::collections::BTreeSet<&str>) -> EnumIndex {
-        if self.classes.is_empty() && self.constants.is_empty() && self.records.is_empty() {
+        if self.classes.is_empty()
+            && self.constants.is_empty()
+            && self.records.is_empty()
+            && self.module_objects.is_empty()
+            && self.global_initials.is_empty()
+        {
             return EnumIndex::default();
         }
         let targets: std::collections::BTreeSet<&str> = self
@@ -1296,6 +1405,8 @@ impl EnumIndex {
             .keys()
             .chain(self.constants.keys())
             .chain(self.records.keys())
+            .chain(self.module_objects.keys())
+            .chain(self.global_initials.keys())
             .map(String::as_str)
             .collect();
         let record_modules: std::collections::BTreeSet<&str> =
@@ -1322,6 +1433,8 @@ impl EnumIndex {
             records: self.records.clone(),
             type_aliases: self.type_aliases.clone(),
             aliases,
+            module_objects: self.module_objects.clone(),
+            global_initials: self.global_initials.clone(),
         }
     }
 

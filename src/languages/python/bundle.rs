@@ -193,6 +193,7 @@ impl PythonSnapshot {
                 .chain(super::eval::STDLIB_METHODS)
                 .chain(super::eval::GETTEXT_CALLS)
                 .chain(super::eval::MATH_CALLS)
+                .chain(super::eval::OPERATOR_CALLS)
                 .map(|s| (*s).to_owned())
                 .collect(),
         }

@@ -45,7 +45,8 @@ classes from the analyzed code.
 base), `float`, `str`, `bool`, `repr`, `list`, `tuple`, `dict`, `range`,
 `enumerate`, `zip`, `reversed`, `map`, `filter`, `isinstance`, `type`,
 `getattr`, `hasattr`, `callable`, `slice`, `format`, `pow`, `hex`, `oct`,
-`bin`, `chr`, `ord`, `typing.cast`, `operator.index` and most of the
+`bin`, `chr`, `ord`, `typing.cast`, the `operator` module (also
+`itemgetter`, `attrgetter` and its functions as values) and most of the
 `math` module. Builtins can be passed as values (`key=len`,
 `map(str.strip, xs)`).
 
@@ -83,6 +84,13 @@ names). Builtin types and exceptions are values (`kinds = (bytes,
 bytearray)`), as are module-level aliases such as `text_type = str`.
 `print()` returns None; its output is not compared.
 
+Each run starts from a freshly imported module: a name that functions
+rebind with `global` starts at its module-level value and keeps what the
+run assigns to it; a module-level object built by a constructor call with
+constant arguments (`MISSING = object()`, `RAISE = Sentinel("RAISE")`) is
+built once per run, so `x is MISSING` and defaults such as
+`default=MISSING` keep its identity.
+
 ## Inputs Explore builds
 
 For a parameter used through its attributes (`config.verbose`,
@@ -116,7 +124,7 @@ and only the call's result unknown.
 
 ## Outside the subset
 
-Sets, generators and `yield`, `async`, `@contextmanager`, `global`, `nonlocal`,
+Sets, generators and `yield`, `async`, `@contextmanager`, `nonlocal`,
 `match`, metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
 aware datetimes, I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration

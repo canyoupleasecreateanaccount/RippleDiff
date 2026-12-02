@@ -862,6 +862,21 @@ pub fn exception_object(name: &str, msg: &str) -> Value {
     }
 }
 
+/// An instance of a class without fields (`object()`), compared by identity.
+pub fn plain_object(class: &str) -> Value {
+    Value::Object(Rc::new(Object {
+        class: class.to_owned(),
+        kind: ObjectKind::Plain,
+        frozen: false,
+        eq: false,
+        order: false,
+        fields: Vec::new(),
+        attrs: RefCell::new(Vec::new()),
+        unresolved: false,
+        custom: false,
+    }))
+}
+
 /// A builtin exception object with the given `args`.
 pub fn exception_with_args(name: &str, args: Vec<Value>) -> Value {
     let args = Value::tuple(args);

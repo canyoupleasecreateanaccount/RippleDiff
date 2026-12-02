@@ -1735,8 +1735,9 @@ def shadow(x):
         }
     };
     differential(module, &cases, &params);
-    // Reassigned or `global` names are not constants; a local assigned later
-    // in the function is not the module constant.
+    // Reassigned names are not constants; a local assigned later in the
+    // function is not the module constant. A `global` name starts at its
+    // module-level value (each run is a fresh import).
     let repo = scenario_repo(module, &format!("{module}\n# head\n"));
     let out = tempfile::tempdir().unwrap();
     let files: Vec<PathBuf> = [("counter", serde_json::json!({})), ("twice", serde_json::json!({})), ("shadow", serde_json::json!({"x": 0}))]
@@ -1745,7 +1746,11 @@ def shadow(x):
         .collect();
     let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
     for run in r["scenario_runs"].as_array().unwrap() {
-        assert_eq!(run["after"]["status"], "UNKNOWN", "{}", run["scenario_id"]);
+        if run["scenario_id"] == "counter" {
+            assert_eq!(run["after"]["result"]["repr"], "0", "{run}");
+        } else {
+            assert_eq!(run["after"]["status"], "UNKNOWN", "{}", run["scenario_id"]);
+        }
     }
 }
 

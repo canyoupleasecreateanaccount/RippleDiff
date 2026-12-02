@@ -257,6 +257,7 @@ fn boundaries(
                 || SIMULATED_CALLS.contains(&t.as_str())
                 || STDLIB_CALLS.contains(&t.as_str())
                 || crate::languages::python::eval::MATH_CALLS.contains(&t.as_str())
+                || crate::languages::python::eval::OPERATOR_CALLS.contains(&t.as_str())
                 || STDLIB_METHODS.contains(&t.as_str());
             let exception = t.strip_prefix("<builtin>.").is_some_and(|n| {
                 n.ends_with("Error") || n.ends_with("Exception") || n.ends_with("Warning")

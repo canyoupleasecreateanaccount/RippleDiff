@@ -295,12 +295,14 @@ impl<'a, 'c> Analysis<'a, 'c> {
                         Stmt::Import(i) => {
                             for a in &i.names {
                                 let n = a.asname.as_ref().unwrap_or(&a.name).id.to_string();
-                                self.0.insert(n.split('.').next().unwrap_or_default().to_owned());
+                                self.0
+                                    .insert(n.split('.').next().unwrap_or_default().to_owned());
                             }
                         }
                         Stmt::ImportFrom(i) => {
                             for a in &i.names {
-                                self.0.insert(a.asname.as_ref().unwrap_or(&a.name).id.to_string());
+                                self.0
+                                    .insert(a.asname.as_ref().unwrap_or(&a.name).id.to_string());
                             }
                         }
                         _ => walk_stmt(self, s),
@@ -381,7 +383,12 @@ impl<'a, 'c> Analysis<'a, 'c> {
                             .env
                             .enums()
                             .resolve(&self.module, &[name])
-                            .is_some_and(|full| self.env.enums().constant(&full).is_some());
+                            .is_some_and(|full| {
+                                let e = self.env.enums();
+                                e.constant(&full).is_some()
+                                    || e.module_objects.contains_key(&full)
+                                    || e.global_initials.contains_key(&full)
+                            });
                 }
                 _ => return false,
             }

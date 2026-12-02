@@ -98,6 +98,16 @@ pub struct ParsedModule {
 }
 
 impl ParsedModule {
+    #[cfg(feature = "cli")]
+    pub(crate) fn source_at(&self, span: &Span) -> Option<&str> {
+        if span.path != self.path {
+            return None;
+        }
+        let start = self.offset(span.start_line, span.start_column.checked_sub(1)?)?;
+        let end = self.offset(span.end_line, span.end_column.checked_sub(1)?)?;
+        self.text.get(usize::from(start)..usize::from(end))
+    }
+
     fn span(&self, range: TextRange) -> Span {
         let pos = |offset: TextSize| {
             let line = self.index.line_index(offset);

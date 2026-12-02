@@ -251,11 +251,13 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                 );
             }
         }
-        let explored: Vec<_> = report
+        let (skipped, explored): (Vec<_>, Vec<_>) = report
             .explorations
             .iter()
-            .filter(|e| set.scope_functions.contains(&e.entry) && e.skipped.is_none())
-            .collect();
+            .filter(|e| {
+                set.scope_functions.contains(&e.entry) || set.changed_symbols.contains(&e.entry)
+            })
+            .partition(|e| e.skipped.is_some());
         if !explored.is_empty() {
             let cases: usize = explored.iter().map(|e| e.cases.len()).sum();
             let _ = writeln!(
@@ -267,13 +269,30 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                 let c = &e.counts;
                 let _ = writeln!(
                     out,
-                    "  - {}: output changed in {}, branch changed in {}, errors changed in {}, unknown {} of {}",
+                    "  - {}: output changed in {}, branch changed in {}, errors changed in {}, same exception type in {}, unchanged in {}, unknown {} of {}",
                     code(&e.entry),
                     c.output_changed,
                     c.branch_changed,
                     c.error_changed,
+                    c.same_error,
+                    c.same,
                     c.unknown,
                     e.cases.len()
+                );
+            }
+        }
+        if !skipped.is_empty() {
+            let _ = writeln!(out, "- Explore skipped {} function(s).", skipped.len());
+            for e in skipped.iter().take(MAX_NAMES) {
+                if let Some(reason) = &e.skipped {
+                    let _ = writeln!(out, "  - {} skipped ({})", code(&e.entry), code(reason));
+                }
+            }
+            if skipped.len() > MAX_NAMES {
+                let _ = writeln!(
+                    out,
+                    "  - {} more listed in `analysis.json`.",
+                    skipped.len() - MAX_NAMES
                 );
             }
         }

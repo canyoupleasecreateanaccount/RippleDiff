@@ -3437,6 +3437,132 @@ fn exploration_uses_module_constants_as_boundaries() {
 }
 
 #[test]
+fn exploration_distinguishes_matching_errors_from_matching_returns() {
+    let before =
+        "def f(ok: bool) -> int:\n    if ok:\n        return 1\n    raise TypeError('invalid')\n";
+    let after = before.replace("'invalid'", "'changed message'");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        out.path(),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("analysis.json")).unwrap()).unwrap();
+    let ex = &report["explorations"][0];
+    assert_eq!(ex["counts"]["same"], 1);
+    assert_eq!(ex["counts"]["same_error"], 1);
+    assert_eq!(ex["counts"]["output_changed"], 0);
+    assert_eq!(ex["counts"]["error_changed"], 0);
+    let cases = ex["cases"].as_array().unwrap();
+    let error_case = cases
+        .iter()
+        .find(|c| c["before"]["status"] == "ERROR")
+        .unwrap();
+    assert_eq!(error_case["same_error"], true);
+    assert_eq!(error_case["after"]["status"], "ERROR");
+    assert!(
+        std::fs::read_to_string(out.path().join("summary.md"))
+            .unwrap()
+            .contains("same exception type in 1")
+    );
+}
+
+#[test]
+fn exploration_reports_an_unsupported_changed_method() {
+    let before = "class Opaque:\n    def __getattr__(self, name):\n        return 0\n\n    def changed(self, x: int) -> int:\n        return x + 1\n";
+    let after = before.replace("return x + 1", "return x + 2");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        out.path(),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("analysis.json")).unwrap()).unwrap();
+    let ex = report["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.Opaque.changed")
+        .expect("changed method must have an explicit Explore entry");
+    assert!(
+        ex["skipped"].as_str().unwrap().contains("__getattr__"),
+        "{ex}"
+    );
+    assert_eq!(ex["cases"].as_array().unwrap().len(), 0);
+    assert!(
+        std::fs::read_to_string(out.path().join("summary.md"))
+            .unwrap()
+            .contains("`m.Opaque.changed` skipped")
+    );
+}
+
+#[test]
+fn exploration_prefers_direct_callers_and_reports_budget_omissions() {
+    let mut before = String::from("def changed(x: int) -> int:\n    return x + 1\n");
+    for i in 0..40 {
+        before.push_str(&format!(
+            "\ndef a{i:02}(x: int) -> int:\n    return z_near(x)\n"
+        ));
+    }
+    before.push_str("\ndef z_near(x: int) -> int:\n    return changed(x)\n");
+    let after = before.replace("return x + 1", "return x + 2");
+    let repo = scenario_repo(&before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        out.path(),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--explore-cases",
+            "2",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("analysis.json")).unwrap()).unwrap();
+    let entries = report["explorations"].as_array().unwrap();
+    assert_eq!(entries.len(), 42, "{entries:?}");
+    let entry = |name: &str| entries.iter().find(|e| e["entry"] == name).unwrap();
+    assert!(entry("m.changed")["skipped"].is_null());
+    assert!(entry("m.z_near")["skipped"].is_null());
+    assert!(
+        entry("m.a39")["skipped"]
+            .as_str()
+            .unwrap()
+            .contains("40-function")
+    );
+    assert_eq!(
+        entries.iter().filter(|e| e["skipped"].is_null()).count(),
+        40
+    );
+}
+
+#[test]
 fn exploration_covers_decimal_dates_and_the_clock() {
     let before = "from datetime import date, timedelta\nfrom decimal import Decimal\n\nLIMIT = Decimal(\"100.00\")\n\n\ndef fee(amount: Decimal) -> Decimal:\n    if amount >= LIMIT:\n        return Decimal(\"0\")\n    return Decimal(\"4.99\")\n\n\ndef overdue(due: date) -> bool:\n    return date.today() > due + timedelta(days=14)\n";
     let after = before
@@ -3808,4 +3934,451 @@ def nested_exc(x):
         ("nested_exc", serde_json::json!([1])),
     ];
     differential(module, &cases, &|_| vec!["x"]);
+}
+
+#[test]
+fn explore_replays_changed_inputs_through_two_callers() {
+    let repo = Repo::new();
+    let code = r#"def fee(amount: int) -> int:
+    if amount >= 100:
+        return amount // 10
+    return 0
+
+def total(amount: int) -> int:
+    return amount + fee(amount)
+
+def invoice(amount: int) -> int:
+    return total(amount - 5) + 5
+"#;
+    repo.write("pricing.py", code);
+    let base = repo.commit("before");
+    repo.write("pricing.py", &code.replace(">= 100", ">= 120"));
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", &base, "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let invoice = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["entry"] == "pricing.invoice")
+        .unwrap();
+    let witness = invoice["cases"].as_array().unwrap().iter().find(|case| {
+        case["inputs"]["amount"]["repr"] == "106"
+            && case["before"]["result"]["repr"] == "116"
+            && case["after"]["result"]["repr"] == "106"
+    });
+    assert!(
+        witness.is_some(),
+        "the fee(101) witness must reach invoice(106): {invoice}"
+    );
+}
+
+#[test]
+fn explore_models_fields_of_receivers_with_unavailable_constructors() {
+    let repo = Repo::new();
+    let before = r#"
+from external import Backend
+
+class Meter:
+    def __init__(self, backend: Backend, amount: int):
+        self.amount = amount
+
+    def charge(self, included: int):
+        if self.amount >= 10:
+            return self.amount - included
+        return 0
+"#;
+    repo.write("meter.py", before);
+    repo.commit("before");
+    repo.write("meter.py", &before.replace(">= 10", ">= 12"));
+    repo.commit("after");
+    let output = tempfile::tempdir().unwrap();
+    let process = analyze(
+        &repo,
+        output.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        process.status.success(),
+        "{}",
+        String::from_utf8_lossy(&process.stderr)
+    );
+    let data = report(output.path());
+    let charge = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entry"] == "meter.Meter.charge")
+        .expect("charge was explored");
+    assert!(charge["skipped"].is_null(), "{charge}");
+    assert!(
+        charge["cases"].as_array().unwrap().iter().any(|case| {
+            case["output_changed"] == true
+                && case["before"]["status"] == "VALUE"
+                && case["after"]["status"] == "VALUE"
+        }),
+        "{charge}"
+    );
+}
+
+#[test]
+fn explore_models_fields_when_environment_blocks_a_no_arg_constructor() {
+    let repo = Repo::new();
+    let before = r#"
+import time
+
+class Clock:
+    def __init__(self):
+        self.names = tuple(time.tzname)
+        self.adjusted = bool(time.daylight)
+
+    def display(self, offset: int):
+        if offset > 0 and self.adjusted:
+            return self.names[1]
+        return self.names[0]
+"#;
+    repo.write("clock.py", before);
+    repo.commit("before");
+    repo.write("clock.py", &before.replace("offset > 0", "offset > 1"));
+    repo.commit("after");
+    let output = tempfile::tempdir().unwrap();
+    let process = analyze(
+        &repo,
+        output.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        process.status.success(),
+        "{}",
+        String::from_utf8_lossy(&process.stderr)
+    );
+    let data = report(output.path());
+    let display = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entry"] == "clock.Clock.display")
+        .expect("display was explored");
+    assert!(
+        display["cases"].as_array().unwrap().iter().any(|case| {
+            case["output_changed"] == true
+                && case["before"]["status"] == "VALUE"
+                && case["after"]["status"] == "VALUE"
+        }),
+        "{display}"
+    );
+}
+
+#[test]
+fn explore_uses_explicit_stubs_for_modeled_and_unmodeled_external_calls() {
+    let repo = Repo::new();
+    let code = r#"import inspect
+from gettext import gettext
+
+def help_text(text: str, deprecated: bool = False) -> str:
+    cleaned = inspect.cleandoc(text)
+    if deprecated:
+        return gettext(cleaned)
+    return cleaned
+"#;
+    repo.write("help_text.py", code);
+    let base = repo.commit("before");
+    repo.write(
+        "help_text.py",
+        &code.replace("return gettext(cleaned)", "return cleaned"),
+    );
+    repo.commit("after");
+    let scenario = repo.path().join("translation.json");
+    std::fs::write(
+        &scenario,
+        r#"{
+        "scenario_version":"0.1", "id":"translation", "entry":"help_text.help_text",
+        "inputs":{"text":"sub help","deprecated":true},
+        "stubs":{"inspect.cleandoc":"sub help","gettext.gettext":"SUB HELP"}
+    }"#,
+    )
+    .unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &[
+            "--base",
+            &base,
+            "--explore",
+            "--no-html",
+            "--scenario",
+            scenario.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "help_text.help_text")
+        .unwrap();
+    assert!(
+        entry["cases"].as_array().unwrap().iter().any(|case| {
+            case["output_changed"] == true
+                && case["before"]["result"]["text"] == "SUB HELP"
+                && case["after"]["result"]["text"] == "sub help"
+        }),
+        "Explore must apply supplied external assumptions: {entry}"
+    );
+}
+
+#[test]
+fn explore_replay_respects_literal_caller_inputs() {
+    let repo = Repo::new();
+    let code = r#"from typing import Literal
+
+def fee(amount: int) -> int:
+    if amount >= 100:
+        return amount // 10
+    return 0
+
+def limited(amount: Literal[1]) -> int:
+    return fee(amount)
+"#;
+    repo.write("pricing.py", code);
+    let base = repo.commit("before");
+    repo.write("pricing.py", &code.replace(">= 100", ">= 120"));
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", &base, "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let cases = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entry"] == "pricing.limited")
+        .unwrap()["cases"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        cases.len(),
+        1,
+        "only Literal[1] is in the caller's input domain"
+    );
+    assert_eq!(cases[0]["inputs"]["amount"]["repr"], "1");
+    assert_eq!(cases[0]["output_changed"], false);
+}
+
+#[test]
+fn explore_declines_receiver_fields_with_unproven_or_shared_sources() {
+    let repo = Repo::new();
+    let before = r#"
+from external import Backend
+
+class Coupled:
+    def __init__(self, backend: Backend, amount: int):
+        self.a = amount
+        self.b = amount
+
+    def charge(self):
+        if self.a == self.b:
+            return 10
+        return 0
+
+class Unproven:
+    def __init__(self, backend: Backend):
+        self.a: int = backend.read()
+
+    def charge(self):
+        if self.a >= 10:
+            return 10
+        return 0
+"#;
+    repo.write("meter.py", before);
+    repo.commit("before");
+    let after = before.replace("return 0", "return 1");
+    repo.write("meter.py", &after);
+    repo.commit("after");
+    let output = tempfile::tempdir().unwrap();
+    let process = analyze(
+        &repo,
+        output.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        process.status.success(),
+        "{}",
+        String::from_utf8_lossy(&process.stderr)
+    );
+    let data = report(output.path());
+    for symbol in ["meter.Coupled.charge", "meter.Unproven.charge"] {
+        let entry = data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["entry"] == symbol)
+            .expect("entry is recorded");
+        assert!(entry["skipped"].is_string(), "{entry}");
+        assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    }
+}
+
+#[test]
+fn explore_keeps_observed_branches_when_returns_are_not_comparable() {
+    let repo = Repo::new();
+    let code = r#"def callback():
+    return 0
+
+def chooser(flag: bool):
+    if flag:
+        n = 1
+    else:
+        n = 2
+    return callback
+"#;
+    repo.write("m.py", code);
+    let base = repo.commit("before");
+    repo.write("m.py", &code.replace("if flag:", "if not flag:"));
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", &base, "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entry"] == "m.chooser")
+        .unwrap();
+    assert_eq!(
+        entry["counts"]["unknown"], 2,
+        "callable return values are not comparable"
+    );
+    assert_eq!(
+        entry["counts"]["branch_changed"], 2,
+        "both branch changes were observed"
+    );
+}
+
+#[test]
+fn explore_preserves_literal_bool_construction_in_receiver_fields() {
+    let repo = Repo::new();
+    let before = r#"
+class Fixed:
+    def __init__(self):
+        self.flag = bool(0)
+
+    def charge(self):
+        if self.flag:
+            return 10
+        return 0
+"#;
+    repo.write("meter.py", before);
+    repo.commit("before");
+    repo.write("meter.py", &before.replace("return 10", "return 11"));
+    repo.commit("after");
+    let output = tempfile::tempdir().unwrap();
+    let process = analyze(
+        &repo,
+        output.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        process.status.success(),
+        "{}",
+        String::from_utf8_lossy(&process.stderr)
+    );
+    let data = report(output.path());
+    let entry = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entry"] == "meter.Fixed.charge")
+        .expect("entry is recorded");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert_eq!(entry["cases"].as_array().unwrap().len(), 1, "{entry}");
+}
+
+#[test]
+fn explore_does_not_stub_over_a_new_project_function() {
+    let repo = Repo::new();
+    repo.write(
+        "m.py",
+        "from inspect import cleandoc\n\ndef caller() -> str:\n    return cleandoc('hello')\n",
+    );
+    let base = repo.commit("before");
+    repo.write(
+        "inspect.py",
+        "def cleandoc(s: str) -> str:\n    return 'local'\n",
+    );
+    repo.commit("after");
+    let scenario = repo.path().join("translation.json");
+    std::fs::write(
+        &scenario,
+        r#"{
+        "scenario_version":"0.1", "id":"translation", "entry":"m.caller",
+        "stubs":{"inspect.cleandoc":"stub"}
+    }"#,
+    )
+    .unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &[
+            "--base",
+            &base,
+            "--explore",
+            "--no-html",
+            "--scenario",
+            scenario.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entry"] == "m.caller")
+        .unwrap();
+    let cases = entry["cases"].as_array().unwrap();
+    assert!(
+        cases.iter().any(|case| {
+            case["after"]["result"]["text"] == "local" && case["before"]["status"] == "UNKNOWN"
+        }),
+        "{entry}"
+    );
 }

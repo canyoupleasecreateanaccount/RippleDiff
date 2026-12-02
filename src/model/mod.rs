@@ -1,4 +1,4 @@
-//! Public report model (`analysis.json`), schema version 0.5.
+//! Public report model (`analysis.json`), schema version 0.6.
 //!
 //! Language-neutral and serialized independently of internal indexes
 //! (SDD §8). All collections are sorted before serialization so identical
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: &str = "0.5";
+pub const SCHEMA_VERSION: &str = "0.6";
 
 #[derive(Serialize, Debug)]
 pub struct AnalysisReport {
@@ -576,17 +576,22 @@ pub struct ExploreCase {
     pub stubs: BTreeMap<String, TypedValue>,
     pub before: CaseResult,
     pub after: CaseResult,
+    /// Both versions returned values and those values differ.
     pub output_changed: bool,
     pub branch_changed: bool,
     /// An exception in only one version, or different exceptions.
     pub error_changed: bool,
-    /// Either version could not be evaluated (unknown or absent).
+    /// Both versions raised the same exception type.
+    pub same_error: bool,
+    /// One side is missing, evaluation stopped, or the returned values cannot be compared.
     pub unknown: bool,
 }
 
 #[derive(Serialize, Debug, Clone, Default)]
 pub struct ExploreCounts {
+    /// Cases with equal returned values and no change in branch.
     pub same: u32,
+    pub same_error: u32,
     pub output_changed: u32,
     pub branch_changed: u32,
     pub error_changed: u32,
@@ -604,4 +609,17 @@ pub struct Exploration {
     pub combinations: u64,
     pub counts: ExploreCounts,
     pub cases: Vec<ExploreCase>,
+}
+
+impl Exploration {
+    pub(crate) fn skipped(entry: &str, reason: String) -> Self {
+        Self {
+            entry: entry.to_owned(),
+            skipped: Some(reason),
+            dimensions: Vec::new(),
+            combinations: 0,
+            counts: ExploreCounts::default(),
+            cases: Vec::new(),
+        }
+    }
 }

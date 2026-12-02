@@ -2,6 +2,12 @@
 
 All notable changes are listed here. Versions before 1.0 are development milestones; nothing has been published to a package registry yet.
 
+## Unreleased
+
+- Explore uses deterministic pairwise sampling on large grids, replays concrete return changes through resolved caller arguments in the CLI, and can generate field-based scenarios for some otherwise unavailable method receivers.
+- Explore honors explicit external assumptions from scenarios while keeping changed project implementations in the comparison.
+- Analysis schema 0.6 adds `same_error` to Explore counts and cases. `output_changed` compares returned values, and runs that raise the same exception type have a separate classification. Explore reports why unsupported methods and functions excluded by its budget were skipped.
+
 ## 0.5.0
 
 - Release preparation: README rewritten as the PyPI description (badges, install, quick start, absolute links), `docs/SIMULATION.md` (the simulation subset), `docs/RELEASING.md`; PyPI metadata (classifiers, project URLs); the release workflow builds an sdist and can publish to PyPI with trusted publishing after approval of the `pypi` environment; a CI job reports line coverage (77%).

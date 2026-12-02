@@ -49,15 +49,18 @@ why it matters; nothing here is promised. Pilots that found an item are in
 
 - Parameters typed with classes whose constructors take other complex
   objects (click's and flask's `Context`, httpx's `Client`): build them
-  recursively, or from fields like a dataclass.
+  recursively. Explore can already generate bounded field-based inputs for
+  some plain method receivers with unchanged initialization.
 - Unannotated parameters used as objects (`p.attr`, `with p:`): avoid
   generating numbers for them.
 - Functions added or removed by the change: show sample outputs of the one
   version instead of skipping them.
-- Smarter sampling for large grids (pairwise coverage) and a per-run time
-  budget in the browser.
-- Explore more than 40 functions per run, prioritized by distance from the
-  change.
+- Add a per-run time budget in the browser. Large grids now sample pairs
+  within the existing case budget.
+- Allow more than 40 functions per CLI run. The existing budget now
+  prioritizes changed functions and nearer callers, and reports omissions.
+- Extend caller replay to receiver fields, local aliases, more argument
+  expressions, and recursive call groups.
 
 ## Analysis
 

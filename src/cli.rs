@@ -589,44 +589,70 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 }
             }
         }
-        // Changed functions first, then the callees and callers they reach.
-        let mut entries: BTreeMap<String, u8> = BTreeMap::new();
+        // Give the budget first to changed functions, then to their nearest
+        // callers. Callees that receive changed values use any remaining slots.
+        let mut relevant = BTreeMap::new();
+        let mut include = |symbol: &str, priority: (u8, u32)| {
+            let current = relevant.entry(symbol.to_owned()).or_insert(priority);
+            *current = (*current).min(priority);
+        };
+        let changed_functions: BTreeSet<&str> = changed
+            .iter()
+            .filter(|c| c.kind == model::NodeKind::Function)
+            .map(|c| c.symbol.as_str())
+            .collect();
+        for &symbol in &changed_functions {
+            include(symbol, (0, 0));
+        }
         for set in &change_sets {
-            // The changed functions, their callers and the callees that
-            // receive a changed value: not everything else in scope.
-            let mut relevant: BTreeMap<&String, u8> =
-                set.changed_symbols.iter().map(|s| (s, 0)).collect();
             for i in impacts
                 .iter()
                 .filter(|i| set.changed_symbols.contains(&i.changed_symbol))
             {
                 for c in &i.callees {
-                    relevant.entry(&c.symbol).or_insert(1);
+                    if set.scope_functions.contains(&c.symbol) {
+                        include(&c.symbol, (2, 0));
+                    }
                 }
                 for c in &i.callers {
-                    relevant.entry(&c.symbol).or_insert(2);
+                    if set.scope_functions.contains(&c.symbol) {
+                        include(&c.symbol, (1, c.distance));
+                    }
                 }
             }
-            for f in set
-                .scope_functions
-                .iter()
-                .filter(|f| relevant.contains_key(f))
+        }
+        let mut entries = Vec::new();
+        for (entry, priority) in relevant {
+            let is_changed = changed_functions.contains(entry.as_str());
+            let has_flow =
+                before.flow.functions.contains(&entry) || after.flow.functions.contains(&entry);
+            if !has_flow && !is_changed {
+                continue;
+            }
+            let non_product = simulation::explore::is_test_or_example(&entry);
+            if non_product && !is_changed {
+                continue;
+            }
+            let skipped = if non_product {
+                Some(
+                    "tests, examples, docs and benchmarks are outside the exploration scope".into(),
+                )
+            } else if !has_flow {
+                Some("the function has no modeled body".into())
+            } else if (before.is_method(&entry) || after.is_method(&entry))
+                && simulation::explore::method_kind(&after, &entry).is_none()
+                && simulation::explore::method_kind(&before, &entry).is_none()
             {
-                // Tests, examples and benchmarks exercise the code; they are
-                // not behavior to compare.
-                if simulation::explore::is_test_or_example(f) {
-                    continue;
-                }
-                let has_flow =
-                    before.flow.functions.contains(f) || after.flow.functions.contains(f);
-                let callable = (!before.is_method(f) && !after.is_method(f))
-                    || simulation::explore::method_kind(&after, f).is_some()
-                    || simulation::explore::method_kind(&before, f).is_some();
-                if has_flow && callable {
-                    let p = relevant[f];
-                    let e = entries.entry(f.clone()).or_insert(p);
-                    *e = (*e).min(p);
-                }
+                Some(simulation::explore::method_skip_reason(
+                    &before, &after, &entry,
+                ))
+            } else {
+                None
+            };
+            if let Some(reason) = skipped {
+                explorations.push(model::Exploration::skipped(&entry, reason));
+            } else {
+                entries.push((entry, priority));
             }
         }
         if entries.len() > MAX_EXPLORED_FUNCTIONS {
@@ -641,23 +667,28 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 path: None,
             });
         }
-        let mut entries: Vec<(String, u8)> = entries.into_iter().collect();
-        entries.sort_by_key(|(_, p)| *p);
-        let mut entries: Vec<String> = entries
-            .into_iter()
-            .map(|(f, _)| f)
-            .take(MAX_EXPLORED_FUNCTIONS)
-            .collect();
-        entries.sort();
-        for entry in entries {
-            explorations.push(simulation::explore::explore(
+        entries.sort_by(|(left, p), (right, q)| p.cmp(q).then_with(|| left.cmp(right)));
+        for (entry, _) in entries.drain(MAX_EXPLORED_FUNCTIONS.min(entries.len())..) {
+            explorations.push(model::Exploration::skipped(
+                &entry,
+                format!("the {MAX_EXPLORED_FUNCTIONS}-function exploration budget was exhausted"),
+            ));
+        }
+        let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
+        let mut replay = simulation::explore::Replay::new(&before, &after, &entries);
+        for entry in replay.order(&entries) {
+            let exploration = simulation::explore::explore_with_inputs(
                 &before,
                 &after,
                 &entry,
                 &fixed,
                 args.explore_cases.min(simulation::explore::HARD_MAX_CASES),
-            )?);
+                replay.inputs_for(&entry),
+            )?;
+            replay.observe(&exploration);
+            explorations.push(exploration);
         }
+        explorations.sort_by(|a, b| a.entry.cmp(&b.entry));
         diagnostics.sort();
         diagnostics.dedup();
     }

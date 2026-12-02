@@ -6,9 +6,9 @@
 //! constants in the entry and every function it reaches, with their
 //! neighbors, because divergences cluster at boundaries (`qty >= 10` gives
 //! 9, 10, 11). Calls that cannot be simulated become stub dimensions.
-//! Combinations are chosen deterministically: every value once with the
-//! others at their first value, then pseudo-random combinations from a
-//! fixed seed, up to a limit. Nothing here is random between runs.
+//! Combinations are chosen deterministically. Large grids sample individual
+//! values and pairs before spending any remaining budget on higher-order
+//! combinations.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -31,6 +31,20 @@ use crate::model::{
 };
 
 use super::{SCENARIO_VERSION, ScenarioLimits, ScenarioSpec};
+
+#[cfg(feature = "cli")]
+mod replay;
+#[cfg(feature = "cli")]
+pub(crate) use replay::Replay;
+
+pub(crate) type Inputs = BTreeMap<String, Value>;
+type Dimension = (String, &'static str, Vec<Value>);
+type Parameter = (String, Option<String>, Option<Value>);
+
+mod sampling;
+use sampling::combinations;
+
+mod receiver;
 
 pub const DEFAULT_MAX_CASES: usize = 64;
 /// Upper bound for a requested number of cases.
@@ -220,7 +234,11 @@ fn closure(env: &dyn SimEnv, entry: &str) -> Vec<String> {
 }
 
 /// Calls in the slice that the evaluator cannot run: they need a stub.
-fn boundaries(env: &dyn SimEnv, functions: &[String]) -> BTreeSet<String> {
+fn boundaries(
+    env: &dyn SimEnv,
+    functions: &[String],
+    fixed_stubs: &BTreeMap<String, Value>,
+) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let set: BTreeSet<&String> = functions.iter().collect();
     for (id, n) in &env.flow().nodes {
@@ -228,6 +246,13 @@ fn boundaries(env: &dyn SimEnv, functions: &[String]) -> BTreeSet<String> {
             continue;
         }
         for t in env.call_targets(id).into_iter().flatten() {
+            // An explicit shared scenario assumption can override a modeled
+            // external call (for example gettext) or supply an unsupported
+            // stdlib result. Keep analyzing calls defined in the snapshot.
+            if fixed_stubs.contains_key(t) && env.function(t).is_none() {
+                out.insert(t.clone());
+                continue;
+            }
             let supported = crate::languages::python::eval::is_gettext(t)
                 || SIMULATED_CALLS.contains(&t.as_str())
                 || STDLIB_CALLS.contains(&t.as_str())
@@ -1025,59 +1050,6 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
     }
 }
 
-/// Deterministic choice of index vectors: all of them when few enough,
-/// otherwise each value once (others at index 0), then a fixed-seed LCG.
-fn combinations(sizes: &[usize], max: usize) -> Vec<Vec<usize>> {
-    let total = sizes
-        .iter()
-        .try_fold(1usize, |acc, &s| acc.checked_mul(s.max(1)));
-    if let Some(t) = total
-        && t <= max
-    {
-        let mut out = Vec::with_capacity(t);
-        for mut k in 0..t {
-            let mut idx = vec![0; sizes.len()];
-            for (d, &s) in sizes.iter().enumerate() {
-                idx[d] = k % s.max(1);
-                k /= s.max(1);
-            }
-            out.push(idx);
-        }
-        return out;
-    }
-    let mut seen: HashSet<Vec<usize>> = HashSet::new();
-    let mut out = Vec::new();
-    let mut add = |idx: Vec<usize>, out: &mut Vec<Vec<usize>>| {
-        if out.len() < max && seen.insert(idx.clone()) {
-            out.push(idx);
-        }
-    };
-    add(vec![0; sizes.len()], &mut out);
-    for (d, &s) in sizes.iter().enumerate() {
-        for v in 1..s {
-            let mut idx = vec![0; sizes.len()];
-            idx[d] = v;
-            add(idx, &mut out);
-        }
-    }
-    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
-    let mut attempts = 0;
-    while out.len() < max && attempts < max * 20 {
-        attempts += 1;
-        let idx = sizes
-            .iter()
-            .map(|&s| {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                ((state >> 33) as usize) % s.max(1)
-            })
-            .collect();
-        add(idx, &mut out);
-    }
-    out
-}
-
 fn case_result(s: &crate::model::SideRun) -> CaseResult {
     CaseResult {
         status: s.status,
@@ -1095,20 +1067,28 @@ pub fn explore(
     fixed_stubs: &BTreeMap<String, Value>,
     max_cases: usize,
 ) -> Result<Exploration> {
+    explore_with_inputs(before, after, entry, fixed_stubs, max_cases, &[])
+}
+
+pub(crate) fn explore_with_inputs(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    entry: &str,
+    fixed_stubs: &BTreeMap<String, Value>,
+    max_cases: usize,
+    preferred: &[Inputs],
+) -> Result<Exploration> {
+    let options = ExploreOptions {
+        fixed_stubs,
+        max_cases,
+        preferred,
+    };
     // Calls whose result was unknown become stub dimensions in the next
     // round, as long as the stub cannot hide the change itself.
     let mut extra: BTreeSet<String> = BTreeSet::new();
     let mut found = Vec::new();
     SPENT.with(|s| s.set(0));
-    let mut best = explore_round(
-        before,
-        after,
-        entry,
-        fixed_stubs,
-        max_cases,
-        &extra,
-        &mut found,
-    )?;
+    let mut best = explore_round(before, after, entry, &options, &extra, &mut found)?;
     for _ in 0..MAX_STUB_ROUNDS {
         if best.skipped.is_some()
             || best.counts.unknown == 0
@@ -1134,15 +1114,7 @@ pub fn explore(
             break;
         }
         extra.extend(new);
-        let next = explore_round(
-            before,
-            after,
-            entry,
-            fixed_stubs,
-            max_cases,
-            &extra,
-            &mut found,
-        )?;
+        let next = explore_round(before, after, entry, &options, &extra, &mut found)?;
         // More settled cases (rounds can differ in their number of cases).
         let settled = |e: &Exploration| e.cases.len() - e.counts.unknown as usize;
         if settled(&next) > settled(&best) {
@@ -1230,23 +1202,88 @@ fn returned_literals(def: &StmtFunctionDef) -> Vec<Value> {
     r.0
 }
 
+struct ExploreOptions<'a> {
+    fixed_stubs: &'a BTreeMap<String, Value>,
+    max_cases: usize,
+    preferred: &'a [Inputs],
+}
+
+fn accepts_new_input(annotation: Option<&str>, value: &Value) -> bool {
+    match annotation {
+        None | Some("Any" | "object" | "?") => true,
+        Some("float") => matches!(value, Value::Int(_) | Value::Float(_)),
+        Some(ty) if ty.starts_with("optional:") => {
+            matches!(value, Value::None) || accepts_new_input(ty.strip_prefix("optional:"), value)
+        }
+        Some(ty) if ty.starts_with("union:") => ty
+            .strip_prefix("union:")
+            .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok())
+            .is_some_and(|types| types.iter().any(|ty| accepts_new_input(Some(ty), value))),
+        Some(ty) => matches!(ty, "int" | "bool" | "str") && ty == value.type_tag(),
+    }
+}
+
+fn input_index(values: &[Value], value: &Value) -> Option<usize> {
+    values
+        .iter()
+        .position(|v| v.type_tag() == value.type_tag() && v.same(value))
+}
+
+fn prefer_inputs(
+    dims: &mut [Dimension],
+    params: &[Parameter],
+    preferred: &[Inputs],
+) -> Vec<Vec<usize>> {
+    let mut vectors = Vec::new();
+    for inputs in preferred {
+        let supported = inputs.iter().all(|(parameter, value)| {
+            let annotation = params
+                .iter()
+                .find(|(name, _, _)| name == parameter)
+                .and_then(|(_, annotation, _)| annotation.as_deref());
+            dims.iter()
+                .find(|(name, kind, _)| name == parameter && *kind == "input")
+                .is_some_and(|(_, _, values)| {
+                    input_index(values, value).is_some() || accepts_new_input(annotation, value)
+                })
+        });
+        if !supported {
+            continue;
+        }
+        let mut vector = vec![0; dims.len()];
+        let mut present = false;
+        for (i, (name, kind, values)) in dims.iter_mut().enumerate() {
+            if *kind == "input"
+                && let Some(value) = inputs.get(name)
+            {
+                present = true;
+                vector[i] = input_index(values, value).unwrap_or_else(|| {
+                    values.push(value.clone());
+                    values.len() - 1
+                });
+            }
+        }
+        if present && !vectors.contains(&vector) {
+            vectors.push(vector);
+        }
+    }
+    vectors
+}
+
 fn explore_round(
     before: &dyn SimEnv,
     after: &dyn SimEnv,
     entry: &str,
-    fixed_stubs: &BTreeMap<String, Value>,
-    max_cases: usize,
+    options: &ExploreOptions<'_>,
     unknown_stubs: &BTreeSet<String>,
     found: &mut Vec<String>,
 ) -> Result<Exploration> {
-    let skipped = |reason: String| Exploration {
-        entry: entry.to_owned(),
-        skipped: Some(reason),
-        dimensions: Vec::new(),
-        combinations: 0,
-        counts: ExploreCounts::default(),
-        cases: Vec::new(),
-    };
+    let &ExploreOptions {
+        fixed_stubs,
+        max_cases,
+        preferred,
+    } = options;
+    let skipped = |reason: String| Exploration::skipped(entry, reason);
     // A method gets `self` from its class's constructor.
     let mut self_class: Option<String> = None;
     if before.is_method(entry) || after.is_method(entry) {
@@ -1254,9 +1291,7 @@ fn explore_round(
             Some(MethodKind::Instance(class)) => self_class = Some(class),
             Some(MethodKind::Static) => {}
             None => {
-                return Ok(skipped(
-                    "this method's class or kind is outside the simulation subset; write a scenario for a caller".into(),
-                ));
+                return Ok(skipped(method_skip_reason(before, after, entry)));
             }
         }
     }
@@ -1278,7 +1313,7 @@ fn explore_round(
         (true, true) => {}
     }
     // Parameters: union of both versions, annotation from the newer one.
-    let mut params: Vec<(String, Option<String>, Option<Value>)> = Vec::new();
+    let mut params: Vec<Parameter> = Vec::new();
     for env in [after, before] {
         let module = env.module_of(entry).unwrap_or_default().to_owned();
         if let Some((def, _, _)) = env.function(entry) {
@@ -1395,6 +1430,7 @@ fn explore_round(
             }
             Some(_) => {
                 let mut args = Vec::new();
+                let mut unavailable = None;
                 let ctor = [after, before].iter().find_map(|e| {
                     let (symbol, _) = e.enums().find_method(class, "__init__")?;
                     let (d, _, _) = e.function(&symbol)?;
@@ -1418,12 +1454,13 @@ fn explore_round(
                         let Some(mut values) =
                             candidates(ty.as_deref(), &lits, 4, &[after, before])
                         else {
-                            if default.is_some() {
+                            if pd.default.is_some()
+                                && constructor_parameter_has_default(before, class, &pname)
+                            {
                                 continue;
                             }
-                            return Ok(skipped(format!(
-                                "constructor parameter '{pname}' of {class} has a type outside the simulation subset"
-                            )));
+                            unavailable = Some(pname);
+                            break;
                         };
                         if let Some(dv) = default {
                             values.retain(|v| !v.same(&dv));
@@ -1434,7 +1471,34 @@ fn explore_round(
                         dims.push((format!("{self_name}.{pname}"), "field", values));
                     }
                 }
-                ctor_group = Some((self_name, class.clone(), args));
+                if unavailable.is_some() || args.is_empty() {
+                    if let Some(mut samples) =
+                        receiver::field_samples(before, after, class, entry, &lits)
+                            .filter(|samples| unavailable.is_some() || samples.len() > 1)
+                    {
+                        if unavailable.is_none() {
+                            samples.insert(
+                                0,
+                                Value::New(std::rc::Rc::new(
+                                    crate::languages::python::value::NewVal {
+                                        class: class.clone(),
+                                        args: Vec::new(),
+                                    },
+                                )),
+                            );
+                        }
+                        dims.truncate(dims.len() - args.len());
+                        dims.push((self_name, "input", samples));
+                    } else if let Some(pname) = unavailable {
+                        return Ok(skipped(format!(
+                            "constructor parameter '{pname}' of {class} has a type outside the simulation subset"
+                        )));
+                    } else {
+                        ctor_group = Some((self_name, class.clone(), args));
+                    }
+                } else {
+                    ctor_group = Some((self_name, class.clone(), args));
+                }
             }
             None => {
                 return Ok(skipped(format!(
@@ -1472,8 +1536,13 @@ fn explore_round(
         dims.push((name.clone(), "input", values));
     }
     let fns: Vec<String> = functions.into_iter().collect();
-    let mut stubs: BTreeSet<String> = boundaries(before, &fns);
-    stubs.extend(boundaries(after, &fns));
+    let mut stubs: BTreeSet<String> = boundaries(before, &fns, fixed_stubs);
+    stubs.extend(boundaries(after, &fns, fixed_stubs));
+    // A shared stub must never mask a project implementation that differs
+    // between snapshots, including a call that became internal on one side.
+    stubs.retain(|s| {
+        (before.function(s).is_none() && after.function(s).is_none()) || unchanged(before, after, s)
+    });
     // Calls whose result was unknown in an earlier round: the values they
     // return literally, then values for their return annotation.
     let mut real_call: HashSet<usize> = HashSet::new();
@@ -1563,16 +1632,22 @@ fn explore_round(
         };
         dims.push((s, "stub", values));
     }
+    // Reserve at most a quarter of the existing budget for caller replay.
+    let preferred = &preferred[..preferred.len().min(max_cases / 4)];
+    let preferred_vectors = prefer_inputs(&mut dims, &params, preferred);
     let sizes: Vec<usize> = dims.iter().map(|d| d.2.len()).collect();
     let total = sizes
         .iter()
         .fold(1u64, |acc, &s| acc.saturating_mul(s.max(1) as u64));
     let mut counts = ExploreCounts::default();
     let mut cases = Vec::new();
-    for (k, idx) in combinations(&sizes, max_cases.max(1))
-        .into_iter()
-        .enumerate()
-    {
+    let ordinary = combinations(&sizes, max_cases.max(1));
+    let vectors = preferred_vectors.iter().cloned().chain(
+        ordinary
+            .into_iter()
+            .filter(|idx| !preferred_vectors.contains(idx)),
+    );
+    for (k, idx) in vectors.take(max_cases.max(1)).enumerate() {
         let mut inputs = BTreeMap::new();
         let mut stub_values = BTreeMap::new();
         let mut field_values = BTreeMap::new();
@@ -1640,24 +1715,27 @@ fn explore_round(
                 found.push(s.clone());
             }
         }
-        let unknown = matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
+        let returned =
+            run.before.status == RunStatus::Value && run.after.status == RunStatus::Value;
+        let incomplete = matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
             || matches!(run.after.status, RunStatus::Unknown | RunStatus::Absent);
+        let unknown =
+            incomplete || (returned && run.result.comparison == Comparison3::NotComparable);
         // A run that stops at an unknown value has no path to compare: what
         // happens after that point is not known.
-        let branch_changed = !unknown
+        let branch_changed = !incomplete
             && run.comparisons.iter().any(|c| {
                 (c.kind == NodeKind::Condition && c.comparison == Comparison3::Different)
                     || c.status_changed
             });
-        let output_changed = !unknown
-            && (run.result.comparison == Comparison3::Different || run.result.status_changed);
+        let output_changed = returned && run.result.comparison == Comparison3::Different;
         // The exception type, not its message, decides an error change; a
         // version where the function is absent or unknown is not compared.
         let exc_type = |r: &Option<String>| {
             r.as_deref()
                 .map(|s| s.split(':').next().unwrap_or(s).to_owned())
         };
-        let error_changed = !unknown
+        let error_changed = !incomplete
             && match (run.before.status, run.after.status) {
                 (RunStatus::Error, RunStatus::Error) => {
                     exc_type(&run.before.reason) != exc_type(&run.after.reason)
@@ -1665,11 +1743,16 @@ fn explore_round(
                 (RunStatus::Error, _) | (_, RunStatus::Error) => true,
                 _ => false,
             };
+        let same_error = run.before.status == RunStatus::Error
+            && run.after.status == RunStatus::Error
+            && !error_changed;
         counts.output_changed += u32::from(output_changed);
         counts.branch_changed += u32::from(branch_changed);
         counts.error_changed += u32::from(error_changed);
+        counts.same_error += u32::from(same_error);
         counts.unknown += u32::from(unknown);
-        counts.same += u32::from(!output_changed && !branch_changed && !error_changed && !unknown);
+        counts.same +=
+            u32::from(returned && run.result.comparison == Comparison3::Same && !branch_changed);
         cases.push(ExploreCase {
             inputs,
             fields: field_values,
@@ -1679,6 +1762,7 @@ fn explore_round(
             output_changed,
             branch_changed,
             error_changed,
+            same_error,
             unknown,
         });
     }
@@ -1713,6 +1797,22 @@ fn explore_round(
     })
 }
 
+fn constructor_parameter_has_default(env: &dyn SimEnv, class: &str, name: &str) -> bool {
+    let Some((symbol, _)) = env.enums().find_method(class, "__init__") else {
+        return true;
+    };
+    let Some((def, _, _)) = env.function(&symbol) else {
+        return false;
+    };
+    let p = &def.parameters;
+    p.posonlyargs
+        .iter()
+        .chain(p.args.iter())
+        .chain(p.kwonlyargs.iter())
+        .find(|param| param.parameter.name.id.as_str() == name)
+        .is_none_or(|param| param.default.is_some())
+}
+
 /// `self` built by a constructor: parameter, class, argument dimensions.
 type CtorGroup = (String, String, Vec<(String, usize)>);
 
@@ -1739,6 +1839,18 @@ pub fn method_kind(env: &dyn SimEnv, symbol: &str) -> Option<MethodKind> {
     }
 }
 
+pub(crate) fn method_skip_reason(before: &dyn SimEnv, after: &dyn SimEnv, symbol: &str) -> String {
+    let opaque = symbol.rsplit_once('.').and_then(|(class, _)| {
+        [after, before]
+            .into_iter()
+            .find_map(|env| env.enums().record_def(class)?.opaque.as_deref())
+    });
+    match opaque {
+        Some(why) => format!("the method's class is outside the simulation subset ({why})"),
+        None => "this method's class or kind is outside the simulation subset".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1757,6 +1869,27 @@ mod tests {
             }
         }
         assert_eq!(combinations(&[10, 10, 10], 40), c, "deterministic");
+    }
+
+    #[test]
+    fn combinations_cover_every_pair_in_the_click_help_grid() {
+        // Command.get_short_help_str has 13 axes and a grid of 12,582,912 inputs.
+        let sizes = [4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 4, 6, 4];
+        let rows = combinations(&sizes, DEFAULT_MAX_CASES);
+        assert_eq!(rows.len(), DEFAULT_MAX_CASES);
+        assert_eq!(rows, combinations(&sizes, DEFAULT_MAX_CASES));
+        for left in 0..sizes.len() {
+            for right in left + 1..sizes.len() {
+                for a in 0..sizes[left] {
+                    for b in 0..sizes[right] {
+                        assert!(
+                            rows.iter().any(|row| row[left] == a && row[right] == b),
+                            "no case covers axis {left}={a} with axis {right}={b}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -83,6 +83,10 @@ pub enum Value {
     New(Rc<NewVal>),
     /// `slice(start, stop, step)`.
     Slice(Rc<[Value; 3]>),
+    /// A `set` (false) or `frozenset` (true): unique items in insertion
+    /// order. CPython iterates sets in hash order, which is not modeled:
+    /// only order-independent operations read the items.
+    Set(Rc<RefCell<Vec<Value>>>, bool),
 }
 
 #[derive(Debug, PartialEq)]
@@ -319,6 +323,12 @@ impl Value {
                 out
             }
             Value::Tuple(items) => Value::tuple(items.iter().map(|v| v.copy_with(memo)).collect()),
+            Value::Set(items, frozen) => Value::Set(
+                Rc::new(RefCell::new(
+                    items.borrow().iter().map(|v| v.copy_with(memo)).collect(),
+                )),
+                *frozen,
+            ),
             Value::Object(o) => {
                 let key = Rc::as_ptr(o) as *const u8 as usize;
                 if let Some(v) = memo.get(&key) {
@@ -373,6 +383,8 @@ impl Value {
             Value::Func(_) => "function",
             Value::New(n) => n.class.rsplit('.').next().unwrap_or(&n.class),
             Value::Slice(_) => "slice",
+            Value::Set(_, false) => "set",
+            Value::Set(_, true) => "frozenset",
         }
     }
 
@@ -400,6 +412,8 @@ impl Value {
             Value::Func(_) => "function",
             Value::New(_) => "object",
             Value::Slice(_) => "slice",
+            Value::Set(_, false) => "set",
+            Value::Set(_, true) => "frozenset",
         }
     }
 
@@ -429,6 +443,7 @@ impl Value {
             Value::Class(_) => true,
             Value::BigInt(_) => true,
             Value::Func(_) | Value::New(_) | Value::Slice(_) => true,
+            Value::Set(items, _) => !items.borrow().is_empty(),
         }
     }
 
@@ -589,6 +604,18 @@ fn repr_at(v: &Value, depth: usize) -> String {
         ),
         Value::Range(a, b, 1) => format!("range({a}, {b})"),
         Value::Range(a, b, s) => format!("range({a}, {b}, {s})"),
+        // Items in sorted order where they compare (CPython prints small
+        // ints this way; its order for other items follows hashes).
+        Value::Set(items, frozen) => {
+            let items = sorted_set_items(&items.borrow());
+            let body = join_repr(&items, depth);
+            match (frozen, items.is_empty()) {
+                (false, true) => "set()".into(),
+                (true, true) => "frozenset()".into(),
+                (false, false) => format!("{{{body}}}"),
+                (true, false) => format!("frozenset({{{body}}})"),
+            }
+        }
         Value::View(k @ (ViewKind::Keys | ViewKind::Values | ViewKind::Items), items) => {
             format!("{}([{}])", k.name(), join_repr(items, depth))
         }
@@ -761,6 +788,12 @@ fn float_pow(x: f64, y: f64) -> Flow {
 
 /// `&`, `|`, `^`, `<<`, `>>` on ints and bools.
 pub fn bitop(op: &str, a: &Value, b: &Value) -> Flow {
+    if let (Value::Set(x, frozen), Value::Set(y, _)) = (a, b)
+        && matches!(op, "|" | "&" | "-" | "^")
+    {
+        let (x, y) = (x.borrow().clone(), y.borrow().clone());
+        return set_op(op, &x, &y, *frozen);
+    }
     let int = |v: &Value| -> Option<BigInt> {
         match v {
             Value::Int(i) => Some(BigInt::from(*i)),
@@ -991,6 +1024,10 @@ fn repeat(s: &str, n: i64) -> Flow {
 }
 
 pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
+    if let (BinOp::Sub, Value::Set(x, frozen), Value::Set(y, _)) = (op, a, b) {
+        let (x, y) = (x.borrow().clone(), y.borrow().clone());
+        return set_op("-", &x, &y, *frozen);
+    }
     let (ua, ub) = match (a.underlying(), b.underlying()) {
         (Ok(x), Ok(y)) => (x, y),
         (Err(e), _) | (_, Err(e)) => return e,
@@ -1129,7 +1166,7 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CmpOp {
     Lt,
     LtE,
@@ -1158,7 +1195,56 @@ pub fn equals(a: &Value, b: &Value) -> Result<bool, Flow> {
     }
 }
 
+/// Set items in a canonical order: sorted when they compare, else by repr.
+fn sorted_set_items(items: &[Value]) -> Vec<Value> {
+    let mut out = items.to_vec();
+    let comparable = out
+        .windows(2)
+        .all(|w| matches!(compare(CmpOp::Lt, &w[0], &w[1]), Flow::Value(_)));
+    if comparable {
+        out.sort_by(|x, y| match compare(CmpOp::Lt, x, y) {
+            Flow::Value(Value::Bool(true)) => std::cmp::Ordering::Less,
+            _ => match compare(CmpOp::Lt, y, x) {
+                Flow::Value(Value::Bool(true)) => std::cmp::Ordering::Greater,
+                _ => std::cmp::Ordering::Equal,
+            },
+        });
+    } else {
+        out.sort_by_key(|v| v.to_string());
+    }
+    out
+}
+
 pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
+    // Sets: equality ignores order and kind; ordering is subset testing.
+    if let (Value::Set(x, _), Value::Set(y, _)) = (a, b) {
+        let (x, y) = (x.borrow().clone(), y.borrow().clone());
+        let sub = |p: &[Value], q: &[Value]| set_subset(p, q);
+        let r = match op {
+            CmpOp::Eq | CmpOp::NotEq => {
+                let eq = x.len() == y.len()
+                    && match sub(&x, &y) {
+                        Ok(b) => b,
+                        Err(e) => return e,
+                    };
+                eq == matches!(op, CmpOp::Eq)
+            }
+            CmpOp::LtE | CmpOp::Lt => match sub(&x, &y) {
+                Ok(b) => b && (op == CmpOp::LtE || x.len() < y.len()),
+                Err(e) => return e,
+            },
+            _ => match sub(&y, &x) {
+                Ok(b) => b && (op == CmpOp::GtE || y.len() < x.len()),
+                Err(e) => return e,
+            },
+        };
+        return Flow::Value(Value::Bool(r));
+    }
+    if matches!(a, Value::Set(..)) != matches!(b, Value::Set(..))
+        && matches!(op, CmpOp::Eq | CmpOp::NotEq)
+    {
+        return Flow::Value(Value::Bool(op == CmpOp::NotEq));
+    }
     let ordering = matches!(op, CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE);
     let result =
         |eq: bool| Flow::Value(Value::Bool(if matches!(op, CmpOp::Eq) { eq } else { !eq }));
@@ -2732,11 +2818,12 @@ fn equals_at(a: &Value, b: &Value, depth: usize) -> Result<bool, Flow> {
 /// Whether `v` can be a dict key.
 fn check_hashable(v: &Value) -> Result<(), Flow> {
     match v {
-        Value::List(_) | Value::Dict(_) | Value::View(..) => Err(raise(
+        Value::List(_) | Value::Dict(_) | Value::View(..) | Value::Set(_, false) => Err(raise(
             "TypeError",
             &format!("unhashable type: '{}'", v.type_name()),
         )),
         Value::Tuple(items) => items.iter().try_for_each(check_hashable),
+        Value::Set(items, true) => items.borrow().iter().try_for_each(check_hashable),
         Value::Object(o) if o.custom => Err(unknown(
             "hashing an object with custom __eq__/__hash__ is outside the subset",
         )),
@@ -2767,6 +2854,87 @@ pub fn dict_find(items: &[(Value, Value)], key: &Value) -> Result<Option<usize>,
         }
     }
     Ok(None)
+}
+
+/// Index of `x` among set items (Python `==` on hashable items).
+pub fn set_find(items: &[Value], x: &Value) -> Result<Option<usize>, Flow> {
+    check_hashable(x)?;
+    for (i, item) in items.iter().enumerate() {
+        if let Flow::Value(Value::Bool(true)) = identical(item, x) {
+            return Ok(Some(i));
+        }
+        if equals(item, x)? {
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
+/// A set of `items` (duplicates dropped, first occurrence kept).
+pub fn make_set(items: Vec<Value>, frozen: bool) -> Flow {
+    let mut out: Vec<Value> = Vec::new();
+    for item in items {
+        match set_find(&out, &item) {
+            Ok(Some(_)) => {}
+            Ok(None) if out.len() >= MAX_ITEMS => return too_long(),
+            Ok(None) => out.push(item),
+            Err(e) => return e,
+        }
+    }
+    Flow::Value(Value::Set(Rc::new(RefCell::new(out)), frozen))
+}
+
+/// Set algebra: `|`, `&`, `-`, `^` (the result has the left operand's kind).
+pub fn set_op(op: &str, a: &[Value], b: &[Value], frozen: bool) -> Flow {
+    let mut out = Vec::new();
+    let has = |items: &[Value], x: &Value| set_find(items, x).map(|i| i.is_some());
+    let push = |out: &mut Vec<Value>, x: &Value| out.push(x.clone());
+    match op {
+        "|" => {
+            out = a.to_vec();
+            for x in b {
+                match has(&out, x) {
+                    Ok(false) => push(&mut out, x),
+                    Ok(true) => {}
+                    Err(e) => return e,
+                }
+            }
+        }
+        "&" | "-" => {
+            for x in a {
+                match has(b, x) {
+                    Ok(found) if found == (op == "&") => push(&mut out, x),
+                    Ok(_) => {}
+                    Err(e) => return e,
+                }
+            }
+        }
+        _ => {
+            for (xs, ys) in [(a, b), (b, a)] {
+                for x in xs {
+                    match has(ys, x) {
+                        Ok(false) => push(&mut out, x),
+                        Ok(true) => {}
+                        Err(e) => return e,
+                    }
+                }
+            }
+        }
+    }
+    if out.len() > MAX_ITEMS {
+        return too_long();
+    }
+    Flow::Value(Value::Set(Rc::new(RefCell::new(out)), frozen))
+}
+
+/// Whether every item of `a` is in `b`.
+pub fn set_subset(a: &[Value], b: &[Value]) -> Result<bool, Flow> {
+    for x in a {
+        if set_find(b, x)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `d[key] = value`.
@@ -2855,10 +3023,24 @@ pub fn iterate(v: &Value) -> Result<Vec<Value>, Flow> {
             }
             Ok(items.into_iter().map(Value::Int).collect())
         }
+        // One item: no order to get wrong.
+        Value::Set(items, _) if items.borrow().len() <= 1 => Ok(items.borrow().clone()),
+        Value::Set(..) => Err(unknown(
+            "the iteration order of a set follows hashes, which is not modeled",
+        )),
         other => Err(raise(
             "TypeError",
             &format!("'{}' object is not iterable", other.type_name()),
         )),
+    }
+}
+
+/// Items of an iterable for a consumer whose result does not depend on
+/// their order (`sorted`, `min`, `set(...)`, `x in ...`): sets included.
+pub fn iterate_unordered(v: &Value) -> Result<Vec<Value>, Flow> {
+    match v {
+        Value::Set(items, _) => Ok(items.borrow().clone()),
+        _ => iterate(v),
     }
 }
 
@@ -2876,6 +3058,7 @@ pub fn length(v: &Value) -> Flow {
         Value::List(l) => l.borrow().len() as i64,
         Value::Tuple(items) => items.len() as i64,
         Value::Dict(d) => d.borrow().len() as i64,
+        Value::Set(items, _) => items.borrow().len() as i64,
         Value::Range(..) => range_len(v),
         Value::View(k @ (ViewKind::Keys | ViewKind::Values | ViewKind::Items), items) => {
             let _ = k;
@@ -2899,6 +3082,12 @@ pub fn contains(x: &Value, container: &Value) -> Flow {
     };
     if let Value::Str(h) = c {
         return contains_str(x, h);
+    }
+    if let Value::Set(items, _) = c {
+        return match set_find(&items.borrow(), x) {
+            Ok(found) => Flow::Value(Value::Bool(found.is_some())),
+            Err(e) => e,
+        };
     }
     if let Value::Dict(d) = c {
         return match dict_find(&d.borrow(), x) {
@@ -3303,6 +3492,13 @@ fn named_tuple_items(v: &Value) -> Option<Vec<Value>> {
 }
 
 fn compare_objects(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
+    // The class of a synthesized or opaque object is not known: it may
+    // define comparison methods.
+    if matches!(a, Value::Object(o) if is_synthesized(&o.class))
+        || matches!(b, Value::Object(o) if is_synthesized(&o.class))
+    {
+        return unknown("comparing an object whose class is not known");
+    }
     if matches!(a, Value::Object(o) if o.custom) || matches!(b, Value::Object(o) if o.custom) {
         return unknown(
             "comparing objects with custom comparison methods here is outside the subset",

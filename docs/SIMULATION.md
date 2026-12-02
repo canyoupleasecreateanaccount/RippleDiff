@@ -11,7 +11,7 @@ compensates int terms in a float sum), results match 3.13.
 ## Values
 
 `int` (arbitrary precision), `float`, `bool`, `None`, `str`, `list`,
-`tuple`, `dict`, `range`, Enum members, `decimal.Decimal`,
+`tuple`, `dict`, `set`, `frozenset`, `range`, Enum members, `decimal.Decimal`,
 `datetime.date`, `datetime.datetime`, `datetime.timedelta`, functions
 (closures, lambdas, bound methods, `functools.partial`) and instances of
 classes from the analyzed code.
@@ -106,6 +106,16 @@ running them.
 Dates are naive. The clock (`date.today()`, `datetime.now()`) is never
 read: it is a stub.
 
+## Sets
+
+CPython iterates a set in the order of its items' hashes, and string
+hashes change between processes. The evaluator keeps a set's items but
+not that order: operations whose result does not depend on it are exact
+(`in`, `len`, `|`, `&`, `-`, `^`, subset comparisons, the set methods,
+`sorted`, `min`, `max`, `any`, `all`, `sum` of ints, `set(...)`, set
+comprehensions); iterating a set where order matters (`for`, `list(s)`,
+`s.pop()`) is unknown. A set in a result is shown with its items sorted.
+
 ## When state becomes unknown
 
 A value that depends on an unknown value is unknown. A container changed
@@ -124,7 +134,7 @@ and only the call's result unknown.
 
 ## Outside the subset
 
-Sets, generators and `yield`, `async`, `@contextmanager`, `nonlocal`,
+Generators and `yield`, `async`, `@contextmanager`, `nonlocal`,
 `match`, metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
 aware datetimes, I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration
@@ -139,6 +149,7 @@ an instance `{"object": "pkg.models.Order", "fields": {...}}` (attributes
 set directly) or `{"new": "pkg.models.Order", "args": {...}}` (built by
 its constructor), `{"decimal": "1.10"}`, `{"date": "2024-01-31"}`,
 `{"datetime": "2024-01-31T10:00:00"}`, `{"timedelta": {"days": 1}}`,
+`{"set": [...]}`, `{"frozenset": [...]}`,
 `{"int": "123456789012345678901234567890"}`. Integers bind as `int`,
 numbers with a decimal point as `float`. See
 [`schema/scenario.schema.json`](schema/scenario.schema.json).

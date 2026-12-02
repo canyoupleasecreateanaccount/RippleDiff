@@ -43,6 +43,8 @@ pub enum Lit {
     DateTime([i64; 7]),
     /// Days, seconds, microseconds.
     TimeDelta([i64; 3]),
+    /// A set (false) or frozenset (true) of unique items.
+    Set(Vec<Lit>, bool),
 }
 
 impl Lit {
@@ -59,6 +61,12 @@ impl Lit {
             Lit::Dict(items) => {
                 Value::dict(items.iter().map(|(k, v)| (k.value(), v.value())).collect())
             }
+            Lit::Set(items, frozen) => Value::Set(
+                Rc::new(std::cell::RefCell::new(
+                    items.iter().map(Lit::value).collect(),
+                )),
+                *frozen,
+            ),
             Lit::BigInt(s) => s
                 .parse::<num_bigint::BigInt>()
                 .map_or(Value::None, super::value::int_value),
@@ -146,7 +154,7 @@ pub struct EnumIndex {
 /// arguments (`MISSING = object()`, `T = TType()`), built once per run.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ModuleObject {
-    /// The class's dotted symbol, or `object`.
+    /// The dotted symbol of the class or function called, or `object`.
     pub class: String,
     pub args: Vec<Lit>,
     pub kwargs: Vec<(String, Lit)>,
@@ -363,6 +371,13 @@ fn const_eval(
                 )
             {
                 let v = const_eval(arg, known, aliases)?;
+                if matches!(n.id.as_str(), "set" | "frozenset") {
+                    let items = super::value::iterate_unordered(&v).ok()?;
+                    return match super::value::make_set(items, n.id.as_str() == "frozenset") {
+                        Flow::Value(v) => Some(v),
+                        _ => None,
+                    };
+                }
                 let items = super::value::iterate(&v).ok()?;
                 return match n.id.as_str() {
                     "tuple" => Some(Value::tuple(items)),
@@ -417,6 +432,17 @@ fn const_eval(
                 .map(|e| const_eval(e, known, aliases))
                 .collect::<Option<Vec<_>>>()?;
             return (items.len() <= super::value::MAX_ITEMS).then(|| Value::list(items));
+        }
+        Expr::Set(l) => {
+            let items = l
+                .elts
+                .iter()
+                .map(|e| const_eval(e, known, aliases))
+                .collect::<Option<Vec<_>>>()?;
+            return match super::value::make_set(items, false) {
+                Flow::Value(v) => Some(v),
+                _ => None,
+            };
         }
         Expr::Tuple(l) => {
             let items = l
@@ -558,6 +584,14 @@ impl Lit {
             Value::Tuple(items) => {
                 Lit::Tuple(items.iter().map(Lit::from_value).collect::<Option<_>>()?)
             }
+            Value::Set(items, frozen) => Lit::Set(
+                items
+                    .borrow()
+                    .iter()
+                    .map(Lit::from_value)
+                    .collect::<Option<_>>()?,
+                *frozen,
+            ),
             Value::Dict(d) => Lit::Dict(
                 d.borrow()
                     .iter()

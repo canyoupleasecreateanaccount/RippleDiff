@@ -63,6 +63,9 @@ pub const SIMULATED_CALLS: &[&str] = &[
     "<builtin>.isinstance",
     "<builtin>.type",
     "<builtin>.getattr",
+    "<builtin>.set",
+    "<builtin>.frozenset",
+    "<builtin>.issubclass",
     "<builtin>.setattr",
     "<builtin>.hasattr",
     "<builtin>.callable",
@@ -224,6 +227,9 @@ enum Ctl {
 /// What a comprehension produces.
 enum CompKind<'e> {
     List(&'e Expr),
+    /// Items for a consumer whose result does not depend on their order
+    /// (a set comprehension, `sorted(...)`, `min(...)`): sets may be iterated.
+    Unordered(&'e Expr),
     Dict(&'e Expr, &'e Expr),
     /// `any(...)` (false) or `all(...)` (true) over a generator: lazy.
     AnyAll(&'e Expr, bool),
@@ -339,25 +345,44 @@ impl<'s> Interp<'s> {
         };
         let v = if obj.class == "object" && obj.args.is_empty() && obj.kwargs.is_empty() {
             Some(value::plain_object("object"))
-        } else if self.snap.enums().record_def(&obj.class).is_some() {
-            let args = obj
+        } else {
+            let args: Vec<Val> = obj
                 .args
                 .iter()
                 .map(|l| Some(Value::from_json_lit(l)))
                 .collect();
-            let kwargs = obj
+            let kwargs: Vec<(String, Val)> = obj
                 .kwargs
                 .iter()
                 .map(|(k, l)| (k.clone(), Some(Value::from_json_lit(l))))
                 .collect();
-            match self.construct(&obj.class, args, kwargs, depth + 1) {
+            let saved = self.reason.clone();
+            let built = if self.snap.enums().record_def(&obj.class).is_some() {
+                self.construct(&obj.class, args, kwargs, depth + 1)
+            } else if self.snap.function(&obj.class).is_some() && !self.snap.is_method(&obj.class) {
+                // A factory of the snapshot (`MIN_MODE = make_sentinel(...)`).
+                self.invoke(&obj.class, Binding::Call { args, kwargs }, depth + 1)
+            } else {
+                Ok(None)
+            };
+            let built = match built {
                 Ok(v) => v,
                 // CPython would fail at import time; the run cannot model it.
                 Err(Abort::Raise { .. }) => None,
                 Err(e) => return Err(e),
+            };
+            // Not computable: an object known only by its identity (`is`,
+            // defaults, dict keys); anything else about it is unknown.
+            match built {
+                Some(v) => Some(v),
+                None => {
+                    self.reason = saved;
+                    Some(value::synthesized_object(
+                        &format!("module-level {full}"),
+                        Vec::new(),
+                    ))
+                }
             }
-        } else {
-            return Ok(None);
         };
         self.module_state.insert(full.to_owned(), v.clone());
         Ok(Some(v))
@@ -2046,9 +2071,28 @@ impl<'s> Interp<'s> {
                     if let Some(v) = self.snap.enums().constant(&full).or_else(|| stdlib_constant(&full)) {
                         return Ok(Some(v));
                     }
-                    // `operator.add` as a value.
-                    if OPERATOR_CALLS.contains(&full.as_str()) {
+                    // `operator.add` as a value (also functions it does not
+                    // compute: calling them is unknown, identity holds).
+                    if full.starts_with("operator.") && full.matches('.').count() == 1 {
                         return Ok(Some(builtin_func(&full)));
+                    }
+                    // `mod.Class`, `mod.function` through a module alias.
+                    if parts.len() > 1
+                        && (self.snap.enums().records.contains_key(&full)
+                            || self.snap.enums().classes.contains_key(&full))
+                    {
+                        return Ok(Some(Value::Class(full.as_str().into())));
+                    }
+                    if parts.len() > 1 && self.snap.function(&full).is_some() && !self.snap.is_method(&full) {
+                        return Ok(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                            symbol: full,
+                            captured: Vec::new(),
+                            bound: None,
+                            raw: false,
+                            lambda: None,
+                            partial: Vec::new(),
+                            partial_kwargs: Vec::new(),
+                        }))));
                     }
                     if let Some(v) = self.module_value(&full, depth)? {
                         return Ok(v);
@@ -2272,6 +2316,17 @@ impl<'s> Interp<'s> {
                     return self.call_dunder(&obj, "__getitem__", vec![Some(key)]);
                 }
                 self.flow(value::index(&obj, &key))
+            }
+            Expr::Set(x) => {
+                let Some(items) = self.display_items(f, &x.elts, depth)? else { return Ok(None) };
+                self.flow(value::make_set(items, false))
+            }
+            Expr::SetComp(c) => {
+                let mut acc = Vec::new();
+                match self.comprehension(f, &c.generators, 0, &CompKind::Unordered(&c.elt), &mut acc, depth)? {
+                    CompEnd::Unknown(r) => Ok(self.unknown(r)),
+                    _ => self.flow(value::make_set(acc.into_iter().map(|(_, v)| v).collect(), false)),
+                }
             }
             Expr::ListComp(c) => {
                 let mut acc = Vec::new();
@@ -4073,7 +4128,15 @@ impl<'s> Interp<'s> {
                 && !f.locals.contains(parts[0])
                 && matches!(
                     parts[0],
-                    "int" | "float" | "str" | "bool" | "list" | "tuple" | "dict"
+                    "int"
+                        | "float"
+                        | "str"
+                        | "bool"
+                        | "list"
+                        | "tuple"
+                        | "dict"
+                        | "set"
+                        | "frozenset"
                 )
                 && self.resolve_in(f, &parts).is_none()
             {
@@ -4145,6 +4208,7 @@ impl<'s> Interp<'s> {
                 | ("list", Value::List(_))
                 | ("dict", Value::Dict(_)) => true,
                 ("tuple", Value::Tuple(_)) => true,
+                ("set", Value::Set(_, false)) | ("frozenset", Value::Set(_, true)) => true,
                 ("object", _) => true,
                 ("slice", Value::Slice(_)) => true,
                 ("datetime.timedelta", Value::TimeDelta(_))
@@ -4239,7 +4303,7 @@ impl<'s> Interp<'s> {
     ) -> R<CompEnd> {
         let Some(g) = gens.get(idx) else {
             match kind {
-                CompKind::List(e) => {
+                CompKind::List(e) | CompKind::Unordered(e) => {
                     let Some(v) = self.eval(f, e, depth)? else {
                         return Ok(CompEnd::Unknown(
                             self.reason
@@ -4290,7 +4354,14 @@ impl<'s> Interp<'s> {
                     .unwrap_or_else(|| "unknown iterable".into()),
             ));
         };
-        let items = match self.iterate(&iterable) {
+        let items = match matches!(kind, CompKind::Unordered(_)) {
+            true => match &iterable {
+                Value::Set(..) => value::iterate_unordered(&iterable),
+                _ => self.iterate(&iterable),
+            },
+            false => self.iterate(&iterable),
+        };
+        let items = match items {
             Ok(items) => items,
             Err(e) => {
                 self.flow(e)?;
@@ -4355,16 +4426,15 @@ impl<'s> Interp<'s> {
         f: &mut Frame<'_>,
         g: &ast::ExprGenerator,
         depth: usize,
+        unordered: bool,
     ) -> R<Option<Vec<Value>>> {
         let mut acc = Vec::new();
-        match self.comprehension(
-            f,
-            &g.generators,
-            0,
-            &CompKind::List(&g.elt),
-            &mut acc,
-            depth,
-        )? {
+        let kind = if unordered {
+            CompKind::Unordered(&g.elt)
+        } else {
+            CompKind::List(&g.elt)
+        };
+        match self.comprehension(f, &g.generators, 0, &kind, &mut acc, depth)? {
             CompEnd::Unknown(r) => {
                 self.reason = Some(r);
                 Ok(None)
@@ -4382,6 +4452,7 @@ impl<'s> Interp<'s> {
             }))
         };
         match obj {
+            Value::Set(items, frozen) => Some(self.set_method(items, *frozen, method, args)),
             Value::List(l) => Some(match (method, args) {
                 ("append", [x]) => {
                     if l.borrow().len() >= value::MAX_ITEMS {
@@ -4578,7 +4649,10 @@ impl<'s> Interp<'s> {
     fn builtin_known(&mut self, builtin: &str, known: Vec<Value>, depth: usize) -> R<Val> {
         match (builtin, known.as_slice()) {
                 ("min" | "max" | "sum" | "sorted" | "list" | "tuple", [one]) => {
-                    let items = match self.iterate(one) {
+                    let unordered = matches!(builtin, "min" | "max" | "sorted")
+                        || (builtin == "sum"
+                            && matches!(one, Value::Set(items, _) if items.borrow().iter().all(|x| matches!(x, Value::Int(_) | Value::Bool(_)))));
+                    let items = match if unordered && matches!(one, Value::Set(..)) { value::iterate_unordered(one) } else { self.iterate(one) } {
                         Ok(items) => items,
                         Err(e) => return self.flow(e),
                     };
@@ -4590,7 +4664,7 @@ impl<'s> Interp<'s> {
                 },
                 ("min", _) => self.extreme(true, &known),
                 ("max", _) => self.extreme(false, &known),
-                ("any" | "all", [one]) => match self.iterate(one) {
+                ("any" | "all", [one]) => match if matches!(one, Value::Set(..)) { value::iterate_unordered(one) } else { self.iterate(one) } {
                     Ok(items) => {
                         let all = builtin == "all";
                         Ok(Some(Value::Bool(if all { items.iter().all(Value::truthy) } else { items.iter().any(Value::truthy) })))
@@ -4759,6 +4833,36 @@ impl<'s> Interp<'s> {
                     };
                     Ok(Some(value::int_value(r)))
                 }
+                ("set" | "frozenset", []) => self.flow(value::make_set(Vec::new(), builtin == "frozenset")),
+                ("set" | "frozenset", [it]) => match value::iterate_unordered(it) {
+                    Ok(items) => self.flow(value::make_set(items, builtin == "frozenset")),
+                    Err(e) => self.flow(e),
+                },
+                ("issubclass", [Value::Class(c), b]) => {
+                    let targets: Vec<Value> = match b {
+                        Value::Tuple(t) => t.to_vec(),
+                        other => vec![other.clone()],
+                    };
+                    let mut any = false;
+                    for t in &targets {
+                        let Value::Class(t) = t else {
+                            return Err(Abort::Raise {
+                                exc: "TypeError".into(),
+                                msg: "issubclass() arg 2 must be a class, a tuple of classes, or a union".into(),
+                            });
+                        };
+                        match self.is_subclass(c, t) {
+                            Some(true) => any = true,
+                            Some(false) => {}
+                            None => return Ok(self.unknown(format!("issubclass({c}, {t}) is outside the simulation subset"))),
+                        }
+                    }
+                    Ok(Some(Value::Bool(any)))
+                }
+                ("issubclass", [other, _]) => Err(Abort::Raise {
+                    exc: "TypeError".into(),
+                    msg: format!("issubclass() arg 1 must be a class, not {}", other.type_name()),
+                }),
                 (op, _) if op.starts_with("operator.") => {
                     self.operator_call(&op["operator.".len()..], &known, depth)
                 }
@@ -4828,6 +4932,203 @@ impl<'s> Interp<'s> {
             }
         }
         Ok(Some(keyed.into_iter().map(|(_, v)| v).collect()))
+    }
+
+    /// Methods of set and frozenset.
+    fn set_method(
+        &mut self,
+        items: &std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
+        frozen: bool,
+        method: &str,
+        args: &[Value],
+    ) -> R<Val> {
+        let raise = |exc: &str, msg: String| {
+            Err(Abort::Raise {
+                exc: exc.into(),
+                msg,
+            })
+        };
+        let mutating = matches!(
+            method,
+            "add"
+                | "discard"
+                | "remove"
+                | "pop"
+                | "clear"
+                | "update"
+                | "intersection_update"
+                | "difference_update"
+                | "symmetric_difference_update"
+        );
+        if frozen && mutating {
+            return raise(
+                "AttributeError",
+                format!("'frozenset' object has no attribute '{method}'"),
+            );
+        }
+        let others = |this: &mut Self| -> R<Option<Vec<Vec<Value>>>> {
+            let mut out = Vec::new();
+            for a in args {
+                match value::iterate_unordered(a) {
+                    Ok(xs) => out.push(xs),
+                    Err(e) => {
+                        this.flow(e)?;
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok(Some(out))
+        };
+        let current = items.borrow().clone();
+        match (method, args) {
+            ("add", [x]) => {
+                match value::set_find(&current, x) {
+                    Ok(Some(_)) => {}
+                    Ok(None) if current.len() >= value::MAX_ITEMS => {
+                        return Ok(self.unknown("set grew beyond the item limit"));
+                    }
+                    Ok(None) => items.borrow_mut().push(x.clone()),
+                    Err(e) => return self.flow(e),
+                }
+                Ok(Some(Value::None))
+            }
+            ("discard" | "remove", [x]) => {
+                match value::set_find(&current, x) {
+                    Ok(Some(i)) => {
+                        items.borrow_mut().remove(i);
+                    }
+                    Ok(None) if method == "remove" => {
+                        return raise("KeyError", x.to_string());
+                    }
+                    Ok(None) => {}
+                    Err(e) => return self.flow(e),
+                }
+                Ok(Some(Value::None))
+            }
+            ("clear", []) => {
+                items.borrow_mut().clear();
+                Ok(Some(Value::None))
+            }
+            ("pop", []) if current.is_empty() => {
+                raise("KeyError", "'pop from an empty set'".into())
+            }
+            ("pop", []) if current.len() == 1 => Ok(items.borrow_mut().pop()),
+            ("pop", []) => {
+                Ok(self.unknown("set.pop() takes an item in hash order, which is not modeled"))
+            }
+            ("copy", []) => Ok(Some(Value::Set(
+                std::rc::Rc::new(std::cell::RefCell::new(current)),
+                frozen,
+            ))),
+            (
+                "union"
+                | "intersection"
+                | "difference"
+                | "symmetric_difference"
+                | "update"
+                | "intersection_update"
+                | "difference_update"
+                | "symmetric_difference_update",
+                _,
+            ) => {
+                if method == "symmetric_difference" && args.len() != 1 {
+                    return raise(
+                        "TypeError",
+                        format!(
+                            "set.symmetric_difference() takes exactly one argument ({} given)",
+                            args.len()
+                        ),
+                    );
+                }
+                let Some(others) = others(self)? else {
+                    return Ok(None);
+                };
+                let op = match method {
+                    "union" | "update" => "|",
+                    "intersection" | "intersection_update" => "&",
+                    "difference" | "difference_update" => "-",
+                    _ => "^",
+                };
+                let mut acc = current;
+                for o in &others {
+                    match value::set_op(op, &acc, o, frozen) {
+                        Flow::Value(Value::Set(r, _)) => acc = r.borrow().clone(),
+                        other => return self.flow(other),
+                    }
+                }
+                if method.ends_with("update") {
+                    *items.borrow_mut() = acc;
+                    Ok(Some(Value::None))
+                } else {
+                    Ok(Some(Value::Set(
+                        std::rc::Rc::new(std::cell::RefCell::new(acc)),
+                        frozen,
+                    )))
+                }
+            }
+            ("issubset" | "issuperset" | "isdisjoint", [other]) => {
+                let other = match value::iterate_unordered(other) {
+                    Ok(xs) => xs,
+                    Err(e) => return self.flow(e),
+                };
+                let r = match method {
+                    "issubset" => value::set_subset(&current, &other),
+                    "issuperset" => value::set_subset(&other, &current),
+                    _ => match value::set_op("&", &current, &other, true) {
+                        Flow::Value(Value::Set(r, _)) => Ok(r.borrow().is_empty()),
+                        other => return self.flow(other),
+                    },
+                };
+                match r {
+                    Ok(b) => Ok(Some(Value::Bool(b))),
+                    Err(e) => self.flow(e),
+                }
+            }
+            _ => Ok(self.unknown(format!(
+                "set.{method}() with these arguments is outside the simulation subset"
+            ))),
+        }
+    }
+
+    /// Whether class `c` derives from class `t` (classes of the snapshot,
+    /// builtin types and exceptions); `None` when that is not known.
+    fn is_subclass(&self, c: &str, t: &str) -> Option<bool> {
+        if c == t || t == "object" {
+            return Some(true);
+        }
+        let e = self.snap.enums();
+        if let Some(r) = e.record_def(c) {
+            if r.bases.iter().any(|b| b == t) {
+                return Some(true);
+            }
+            if r.opaque.is_some() {
+                return None;
+            }
+            if let Some(base) = &r.exception_base
+                && is_known_exception(t)
+            {
+                return Some(exception_matches(base, t) == Some(true));
+            }
+            return Some(false);
+        }
+        if e.classes.contains_key(c) {
+            return Some(false);
+        }
+        if is_known_exception(c) {
+            if is_known_exception(t) {
+                return exception_matches(c, t);
+            }
+            return Some(false);
+        }
+        match (c, t) {
+            ("bool", "int") => Some(true),
+            (
+                "int" | "float" | "str" | "bool" | "list" | "tuple" | "dict" | "set" | "frozenset"
+                | "bytes" | "type",
+                _,
+            ) => Some(false),
+            _ => None,
+        }
     }
 
     /// Functions of the `operator` module, with Python's dunder rules.
@@ -5367,8 +5668,9 @@ impl<'s> Interp<'s> {
                         CompEnd::Unknown(r) => Ok(self.unknown(r)),
                     };
                 }
-                Some("sum" | "min" | "max" | "sorted" | "list" | "tuple" | "join") => {
-                    let Some(items) = self.generator_items(f, g, depth)? else {
+                Some(name @ ("sum" | "min" | "max" | "sorted" | "list" | "tuple" | "join")) => {
+                    let unordered = matches!(name, "min" | "max" | "sorted");
+                    let Some(items) = self.generator_items(f, g, depth, unordered)? else {
                         return Ok(None);
                     };
                     return self.consume(builtin.as_deref().unwrap_or_default(), &receiver, items);
@@ -5403,7 +5705,8 @@ impl<'s> Interp<'s> {
             )
             && !self.stubs.contains_key(t)
         {
-            let Some(items) = self.generator_items(f, g, depth)? else {
+            let unordered = matches!(name, "min" | "max" | "sorted" | "set" | "frozenset");
+            let Some(items) = self.generator_items(f, g, depth, unordered)? else {
                 return Ok(None);
             };
             materialized = Some(Value::list(items));
@@ -5851,7 +6154,7 @@ impl<'s> Interp<'s> {
             return self.flow(value::str_method(&s, method, &known));
         }
         if let Some((Some(obj), method)) = &receiver
-            && matches!(obj, Value::List(_) | Value::Dict(_))
+            && matches!(obj, Value::List(_) | Value::Dict(_) | Value::Set(..))
         {
             // d.update(other, key=value): keywords become str keys.
             if let (Value::Dict(d), "update") = (obj, method.as_str())
@@ -6100,7 +6403,13 @@ impl<'s> Interp<'s> {
             {
                 return Ok(None);
             }
-            let items = match self.iterate(args[0].as_ref().unwrap_or(&Value::None)) {
+            // sorted/min/max: the result does not depend on the items' order.
+            let source = args[0].as_ref().unwrap_or(&Value::None);
+            let items = match if matches!(source, Value::Set(..)) {
+                value::iterate_unordered(source)
+            } else {
+                self.iterate(source)
+            } {
                 Ok(items) => items,
                 Err(e) => return self.flow(e),
             };

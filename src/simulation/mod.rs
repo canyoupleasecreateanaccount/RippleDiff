@@ -47,7 +47,9 @@ const DEFAULT_MAX_DEPTH: usize = 64;
 const HARD_MAX_DEPTH: usize = 200;
 const FILL_ME: &str = "FILL_ME";
 /// One-key objects with these names are markers, not dicts.
-const RESERVED_KEYS: [&str; 9] = [
+const RESERVED_KEYS: [&str; 11] = [
+    "set",
+    "frozenset",
     "enum",
     "tuple",
     "dict",
@@ -168,6 +170,20 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
                 unresolved: true,
                 custom: false,
             })))
+        }
+        serde_json::Value::Object(o)
+            if o.len() == 1
+                && let Some((tag @ ("set" | "frozenset"), serde_json::Value::Array(items))) =
+                    o.iter().next().map(|(k, v)| (k.as_str(), v)) =>
+        {
+            let items = items
+                .iter()
+                .map(|x| json_value(x, what))
+                .collect::<Result<Vec<_>>>()?;
+            match crate::languages::python::value::make_set(items, tag == "frozenset") {
+                crate::languages::python::value::Flow::Value(v) => Ok(v),
+                _ => Err(InputError(format!("{what}: set items must be hashable")).into()),
+            }
         }
         serde_json::Value::Object(o) if o.len() == 1 && o.get("decimal").is_some_and(|x| x.is_string()) => {
             match crate::languages::python::decimal::Dec::parse(o["decimal"].as_str().unwrap_or_default()) {
@@ -291,6 +307,13 @@ pub fn to_json(v: &Value) -> serde_json::Value {
         Value::List(l) => serde_json::Value::Array(l.borrow().iter().map(to_json).collect()),
         Value::Tuple(items) => {
             serde_json::json!({ "tuple": items.iter().map(to_json).collect::<Vec<_>>() })
+        }
+        // Items in a canonical order: CPython's iteration order is not modeled.
+        Value::Set(items, frozen) => {
+            let mut items: Vec<serde_json::Value> = items.borrow().iter().map(to_json).collect();
+            items.sort_by_key(|x| x.to_string());
+            let tag = if *frozen { "frozenset" } else { "set" };
+            serde_json::json!({ tag: items })
         }
         Value::Dict(d) => {
             let d = d.borrow();

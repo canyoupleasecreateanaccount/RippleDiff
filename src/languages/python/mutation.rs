@@ -386,7 +386,9 @@ impl<'a, 'c> Analysis<'a, 'c> {
                             .is_some_and(|full| {
                                 let e = self.env.enums();
                                 e.constant(&full).is_some()
-                                    || e.module_objects.contains_key(&full)
+                                    || e.module_objects.get(&full).is_some_and(|o| {
+                                        o.class == "object" || e.record_def(&o.class).is_some()
+                                    })
                                     || e.global_initials.contains_key(&full)
                             });
                 }

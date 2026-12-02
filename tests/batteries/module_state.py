@@ -15,6 +15,17 @@ class Sentinel:
 
 
 RAISE = Sentinel("RAISE")
+
+
+def make_marker(name):
+    class Marker:
+        def __repr__(self):
+            return name
+
+    return Marker()
+
+
+MIN = make_marker("MIN")
 DEFAULT = Sentinel(name="DEFAULT")
 
 
@@ -86,6 +97,17 @@ def s3(n):
     return [pick(n), pick(None), pick(None, "fallback"), RAISE, repr(DEFAULT), RAISE is RAISE, RAISE == DEFAULT]
 
 
+def low(value, floor=MIN):
+    if floor is MIN:
+        return value
+    return max(value, floor)
+
+
+def s4(n):
+    return [low(n), low(n, 10), MIN is MIN, issubclass(bool, int), issubclass(KeyError, LookupError),
+            issubclass(Sentinel, object), issubclass(int, (str, float)), issubclass(ValueError, Exception)]
+
+
 CASES = [
     ("g1", [5]),
     ("g2", [3]),
@@ -93,4 +115,5 @@ CASES = [
     ("s1", [7]),
     ("s2", [1]),
     ("s3", [2]),
+    ("s4", [3]),
 ]

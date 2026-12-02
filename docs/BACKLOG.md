@@ -41,9 +41,10 @@ reason a run became unknown; the top ones, by explored cases:
   before it stopped instead of dropping the whole object.
 - Methods that need an object receiver (28k, 81 repositories) and calls
   through attribute values (`self.handler(x)`, 24k, 60 repositories).
-- `set()` and set displays (8.6k as the first cause, 30 repositories).
+- Iterating a set where order matters: CPython's hash order (and string
+  hash randomization) would have to be modeled; order-independent set
+  operations are simulated.
 
-- Sets and frozensets (`{...}`, `set()`, `in`, `add`, set operations).
 - Generators and `yield`, `@contextmanager`.
 - Methods built by factories at class level (`visit_Add = binop("+")` in
   jinja).

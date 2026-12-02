@@ -1656,6 +1656,29 @@ impl<'s> Interp<'s> {
                 let Some(v) = v else { return Ok(None) };
                 match u.op {
                     UnaryOp::Not => Ok(self.truth_value(Some(v))?.map(|b| Value::Bool(!b.truthy()))),
+                    UnaryOp::USub | UnaryOp::UAdd | UnaryOp::Invert if matches!(v, Value::Object(_)) => {
+                        let (dunder, sym) = match u.op {
+                            UnaryOp::USub => ("__neg__", "-"),
+                            UnaryOp::UAdd => ("__pos__", "+"),
+                            _ => ("__invert__", "~"),
+                        };
+                        if has_method(self.snap, &v, dunder) {
+                            self.call_dunder(&v, dunder, Vec::new())
+                        } else if value::is_synthesized(match &v {
+                            Value::Object(o) => &o.class,
+                            _ => "",
+                        }) {
+                            Ok(self.unknown(format!("unary {sym} of a synthesized input is not known")))
+                        } else {
+                            Err(Abort::Raise {
+                                exc: "TypeError".into(),
+                                msg: format!("bad operand type for unary {sym}: '{}'", match &v {
+                                    Value::Object(o) => o.class_name().to_owned(),
+                                    _ => String::new(),
+                                }),
+                            })
+                        }
+                    }
                     UnaryOp::USub => self.flow(value::negate(&v)),
                     UnaryOp::UAdd => match v {
                         Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::BigInt(_) => {
@@ -1664,7 +1687,6 @@ impl<'s> Interp<'s> {
                         // +Decimal applies the context (rounds to 28 digits).
                         Value::Decimal(d) => self.flow(value::dec_flow(d.plus())),
                         Value::TimeDelta(_) => Ok(Some(v)),
-                        Value::Object(_) => Ok(self.unknown("unary + of an object is outside the simulation subset")),
                         other => self.flow(value::raise(
                             "TypeError",
                             &format!("bad operand type for unary +: '{}'", other.type_name()),
@@ -1775,6 +1797,30 @@ impl<'s> Interp<'s> {
                                     match l {
                                         Value::Enum(m) => Flow::Value(Value::Bool(self.iterate(r).is_ok_and(|ms| ms.iter().any(|x| matches!(x, Value::Enum(y) if y.symbol() == m.symbol()))))),
                                         _ => Flow::Unknown("membership of a non-member value in an Enum class is outside the simulation subset".into()),
+                                    }
+                                }
+                                ast::CmpOp::In | ast::CmpOp::NotIn
+                                    if matches!(r, Value::List(_) | Value::Tuple(_))
+                                        && (is_custom_object(l) || r.seq_items().is_some_and(|xs| xs.iter().any(is_custom_object))) =>
+                                {
+                                    let items = r.seq_items().unwrap_or_default();
+                                    let mut found = Some(false);
+                                    for item in items.iter() {
+                                        match self.equal_items(l, item)? {
+                                            Some(true) => {
+                                                found = Some(true);
+                                                break;
+                                            }
+                                            Some(false) => {}
+                                            None => {
+                                                found = None;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    match found {
+                                        Some(b) => Flow::Value(Value::Bool(b)),
+                                        None => Flow::Unknown(self.reason.clone().unwrap_or_else(|| "custom comparison result is unknown".into())),
                                     }
                                 }
                                 ast::CmpOp::In | ast::CmpOp::NotIn => value::contains(l, r),
@@ -2911,16 +2957,31 @@ impl<'s> Interp<'s> {
             BinOp::Pow => ("__pow__", "__rpow__"),
         };
         let not_implemented = |v: &Value| matches!(v, Value::Class(c) if &**c == "NotImplemented");
-        if has_method(self.snap, l, name) {
-            match self.call_dunder(l, name, vec![Some(r.clone())])? {
-                Some(v) if not_implemented(&v) => {}
-                other => return Ok(Some(other)),
+        let class = |v: &Value| match v {
+            Value::Object(o) => Some(o.class.clone()),
+            _ => None,
+        };
+        let (lc, rc) = (class(l), class(r));
+        // Python skips the reflected method for operands of the same class,
+        // and tries it first when the right operand's class derives from the
+        // left one's.
+        let same = lc.is_some() && lc == rc;
+        let right_first = matches!((&lc, &rc), (Some(a), Some(b)) if a != b
+            && self.snap.enums().record_def(b).is_some_and(|d| d.bases.iter().any(|x| x == a)));
+        let mut order: Vec<(&Value, &str, &Value)> = vec![(l, name, r)];
+        if !same {
+            if right_first {
+                order.insert(0, (r, rname, l));
+            } else {
+                order.push((r, rname, l));
             }
         }
-        if has_method(self.snap, r, rname) {
-            match self.call_dunder(r, rname, vec![Some(l.clone())])? {
-                Some(v) if not_implemented(&v) => {}
-                other => return Ok(Some(other)),
+        for (obj, method, other) in order {
+            if has_method(self.snap, obj, method) {
+                match self.call_dunder(obj, method, vec![Some(other.clone())])? {
+                    Some(v) if not_implemented(&v) => {}
+                    other => return Ok(Some(other)),
+                }
             }
         }
         Ok(None)
@@ -4151,11 +4212,17 @@ impl<'s> Interp<'s> {
                 ("index", [x]) => {
                     let items = l.borrow().clone();
                     for (i, item) in items.iter().enumerate() {
-                        match value::equals(item, x) {
-                            Ok(true) => return Some(Ok(Some(Value::Int(i as i64)))),
-                            Ok(false) => {}
-                            Err(e) => return Some(self.flow(e)),
+                        match self.equal_items(x, item) {
+                            Ok(Some(true)) => return Some(Ok(Some(Value::Int(i as i64)))),
+                            Ok(Some(false)) => {}
+                            Ok(None) => return Some(Ok(None)),
+                            Err(e) => return Some(Err(e)),
                         }
+                    }
+                    if is_custom_object(x) {
+                        return Some(Ok(
+                            self.unknown("the repr in this error message is outside the subset")
+                        ));
                     }
                     return raise("ValueError", format!("{x} is not in list"));
                 }
@@ -4163,10 +4230,11 @@ impl<'s> Interp<'s> {
                     let items = l.borrow().clone();
                     let mut n = 0;
                     for item in &items {
-                        match value::equals(item, x) {
-                            Ok(true) => n += 1,
-                            Ok(false) => {}
-                            Err(e) => return Some(self.flow(e)),
+                        match self.equal_items(x, item) {
+                            Ok(Some(true)) => n += 1,
+                            Ok(Some(false)) => {}
+                            Ok(None) => return Some(Ok(None)),
+                            Err(e) => return Some(Err(e)),
                         }
                     }
                     Ok(Some(Value::Int(n)))
@@ -4302,8 +4370,8 @@ impl<'s> Interp<'s> {
                     Ok(items) => self.sum_values(&items, start.clone()),
                     Err(e) => self.flow(e),
                 },
-                ("min", _) => self.flow(value::min_max(true, &known)),
-                ("max", _) => self.flow(value::min_max(false, &known)),
+                ("min", _) => self.extreme(true, &known),
+                ("max", _) => self.extreme(false, &known),
                 ("any" | "all", [one]) => match self.iterate(one) {
                     Ok(items) => {
                         let all = builtin == "all";
@@ -4390,6 +4458,7 @@ impl<'s> Interp<'s> {
                         },
                     }
                 }
+                ("abs", [v @ Value::Object(_)]) if has_method(self.snap, v, "__abs__") => self.call_dunder(v, "__abs__", Vec::new()),
                 ("abs", [Value::Float(x)]) => Ok(Some(Value::Float(x.abs()))),
                 ("abs", [Value::Bool(b)]) => Ok(Some(Value::Int(*b as i64))),
                 ("abs", [Value::Decimal(d)]) => self.flow(value::dec_flow(d.abs())),
@@ -4540,6 +4609,45 @@ impl<'s> Interp<'s> {
         Ok(Some(keyed.into_iter().map(|(_, v)| v).collect()))
     }
 
+    /// `min`/`max` of items; objects compare with their own methods.
+    fn extreme(&mut self, min: bool, items: &[Value]) -> R<Val> {
+        if !items.iter().any(is_custom_object) {
+            return self.flow(value::min_max(min, items));
+        }
+        let Some(first) = items.first() else {
+            return self.flow(value::min_max(min, items));
+        };
+        let op = if min { ast::CmpOp::Lt } else { ast::CmpOp::Gt };
+        let mut best = first.clone();
+        for item in &items[1..] {
+            match self.object_compare(&op, item, &best)? {
+                Some(v) if v.truthy() => best = item.clone(),
+                Some(_) => {}
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(best))
+    }
+
+    /// `x == item` for membership, with custom `__eq__`.
+    fn equal_items(&mut self, x: &Value, item: &Value) -> R<Option<bool>> {
+        if let Flow::Value(Value::Bool(true)) = value::identical(x, item) {
+            return Ok(Some(true));
+        }
+        if is_custom_object(x) || is_custom_object(item) {
+            return Ok(self
+                .object_compare(&ast::CmpOp::Eq, item, x)?
+                .map(|v| v.truthy()));
+        }
+        match value::equals(x, item) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) => {
+                self.flow(e)?;
+                Ok(None)
+            }
+        }
+    }
+
     /// `sum()`; objects of the analyzed code add with their dunders.
     fn sum_values(&mut self, items: &[Value], start: Value) -> R<Val> {
         if !matches!(start, Value::Object(_))
@@ -4579,8 +4687,12 @@ impl<'s> Interp<'s> {
                     msg: format!("{name}() iterable argument is empty"),
                 }),
                 1 => Ok(items.into_iter().next()),
-                _ => self.flow(value::min_max(name == "min", &items)),
+                _ => self.extreme(name == "min", &items),
             },
+            "sorted" if items.iter().any(is_custom_object) => {
+                let keyed = items.into_iter().map(|x| (x.clone(), x)).collect();
+                Ok(self.sort_keyed(keyed, false)?.map(Value::list))
+            }
             "sorted" => self.flow(value::sorted(items)),
             "list" => Ok(Some(Value::list(items))),
             "tuple" => Ok(Some(Value::tuple(items))),

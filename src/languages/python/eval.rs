@@ -63,6 +63,7 @@ pub const SIMULATED_CALLS: &[&str] = &[
     "<builtin>.isinstance",
     "<builtin>.type",
     "<builtin>.getattr",
+    "<builtin>.setattr",
     "<builtin>.hasattr",
     "<builtin>.callable",
     "<builtin>.repr",
@@ -970,7 +971,13 @@ impl<'s> Interp<'s> {
                             "attribute update with an unknown value".into(),
                         ));
                     };
-                    self.set_attr(&o, at.attr.id.as_str(), v)?;
+                    if !self.set_attr(&o, at.attr.id.as_str(), v, depth)? {
+                        return Ok(Ctl::Blocked(
+                            self.reason
+                                .clone()
+                                .unwrap_or_else(|| "a property setter stopped".into()),
+                        ));
+                    }
                 }
                 Stmt::AugAssign(s) => {
                     let Expr::Name(target) = s.target.as_ref() else {
@@ -1241,19 +1248,44 @@ impl<'s> Interp<'s> {
                         managers.push(cm);
                     }
                     let outcome = self.block(f, &s.body, depth);
-                    let raised = matches!(outcome, Err(Abort::Raise { .. }));
+                    let exc_info = match &outcome {
+                        Err(Abort::Raise { exc, msg }) => {
+                            let ty = if is_known_exception(exc)
+                                || self.snap.enums().records.contains_key(exc)
+                            {
+                                Some(Value::Class(exc.as_str().into()))
+                            } else {
+                                None
+                            };
+                            Some((ty, self.exception_value(exc, msg)))
+                        }
+                        _ => None,
+                    };
+                    let mut exc_info = exc_info;
+                    let mut outcome = outcome;
                     for cm in managers.iter().rev() {
-                        let args = if raised {
-                            // Exception objects are not modeled: __exit__ sees unknowns.
-                            vec![None, None, None]
+                        let args = if let Some((ty, obj)) = &exc_info {
+                            // The traceback is not modeled.
+                            vec![ty.clone(), obj.clone(), None]
                         } else {
                             vec![Some(Value::None), Some(Value::None), Some(Value::None)]
                         };
                         let suppress = self.call_dunder(cm, "__exit__", args)?;
-                        if raised && suppress.as_ref().is_none_or(|v| v.truthy()) {
-                            return Ok(Ctl::Blocked(
-                                "whether __exit__ suppresses the exception is unknown".into(),
-                            ));
+                        if exc_info.is_some() {
+                            match suppress {
+                                // A true result swallows the exception.
+                                Some(v) if v.truthy() => {
+                                    exc_info = None;
+                                    outcome = Ok(Ctl::Normal);
+                                }
+                                Some(_) => {}
+                                None => {
+                                    return Ok(Ctl::Blocked(
+                                        "whether __exit__ suppresses the exception is unknown"
+                                            .into(),
+                                    ));
+                                }
+                            }
                         }
                     }
                     match outcome? {
@@ -1398,36 +1430,9 @@ impl<'s> Interp<'s> {
                             match handled {
                                 Some(h) => {
                                     if let Some(name) = &h.name {
-                                        // Builtin exceptions become objects with
-                                        // their message; others (attributes of a
-                                        // class of the analyzed code, KeyError's
-                                        // key) are not modeled.
-                                        let short = exc.rsplit('.').next().unwrap_or(&exc);
-                                        // Only for exceptions the analyzed code
-                                        // raised: the evaluator's own messages
-                                        // may differ from CPython's wording.
-                                        let v = match &self.user_raise {
-                                            Some((e, m, obj)) if *e == exc && *m == msg => {
-                                                obj.clone().or_else(|| {
-                                                    (is_known_exception(short)
-                                                        && short != "KeyError")
-                                                        .then(|| {
-                                                            value::exception_object(short, &msg)
-                                                        })
-                                                })
-                                            }
-                                            // KeyError's message is the key's repr.
-                                            _ if short == "KeyError" => {
-                                                ruff_python_parser::parse_expression(&msg)
-                                                    .ok()
-                                                    .and_then(|e| literal_default(e.expr()))
-                                                    .map(|key| {
-                                                        value::exception_with_args(short, vec![key])
-                                                    })
-                                            }
-                                            _ => trusted_message(short, &msg)
-                                                .then(|| value::exception_object(short, &msg)),
-                                        };
+                                        // The exception object when it is known
+                                        // (see `exception_value`); else unknown.
+                                        let v = self.exception_value(&exc, &msg);
                                         f.env.insert(name.id.to_string(), v);
                                     }
                                     let saved = f.handling.replace((exc, msg));
@@ -2282,8 +2287,15 @@ impl<'s> Interp<'s> {
                 let obj = self.eval(f, &a.value, depth)?;
                 match (obj, v) {
                     (Some(Value::Object(o)), Some(v)) => {
-                        self.set_attr(&o, a.attr.id.as_str(), v)?;
-                        Ok(None)
+                        if self.set_attr(&o, a.attr.id.as_str(), v, depth)? {
+                            Ok(None)
+                        } else {
+                            Ok(Some(Ctl::Blocked(
+                                self.reason
+                                    .clone()
+                                    .unwrap_or_else(|| "a property setter stopped".into()),
+                            )))
+                        }
                     }
                     (Some(other), Some(_)) if !matches!(other, Value::Object(_)) => {
                         Err(Abort::Raise {
@@ -2584,6 +2596,24 @@ impl<'s> Interp<'s> {
                 _ => return None,
             },
         ))
+    }
+
+    /// The exception object a handler binds for a raised (type, message),
+    /// when it is known (see `user_raise` and `trusted_message`).
+    fn exception_value(&self, exc: &str, msg: &str) -> Option<Value> {
+        let short = exc.rsplit('.').next().unwrap_or(exc);
+        match &self.user_raise {
+            Some((e, m, obj)) if e == exc && m == msg => obj.clone().or_else(|| {
+                (is_known_exception(short) && short != "KeyError")
+                    .then(|| value::exception_object(short, msg))
+            }),
+            // KeyError's message is the key's repr.
+            _ if short == "KeyError" => ruff_python_parser::parse_expression(msg)
+                .ok()
+                .and_then(|e| literal_default(e.expr()))
+                .map(|key| value::exception_with_args(short, vec![key])),
+            _ => trusted_message(short, msg).then(|| value::exception_object(short, msg)),
+        }
     }
 
     /// `raise C(...)` where `C` is an exception class of the analyzed code or
@@ -3523,7 +3553,37 @@ impl<'s> Interp<'s> {
         Ok(Some(Some(Value::Bool(v))))
     }
 
-    fn set_attr(&mut self, o: &std::rc::Rc<value::Object>, name: &str, v: Value) -> R<()> {
+    /// `o.name = v`; `Ok(false)` when a property setter's effect is unknown.
+    fn set_attr(
+        &mut self,
+        o: &std::rc::Rc<value::Object>,
+        name: &str,
+        v: Value,
+        depth: usize,
+    ) -> R<bool> {
+        if o.kind != value::ObjectKind::NamedTuple
+            && let Some(setter) = self.snap.enums().property_setter(&o.class, name)
+        {
+            let Some(symbol) = setter else {
+                return Err(Abort::Raise {
+                    exc: "AttributeError".into(),
+                    msg: format!(
+                        "property '{name}' of '{}' object has no setter",
+                        o.class_name()
+                    ),
+                });
+            };
+            let args = vec![Some(Value::Object(o.clone())), Some(v)];
+            let r = self.invoke(
+                &symbol,
+                Binding::Call {
+                    args,
+                    kwargs: Vec::new(),
+                },
+                depth + 1,
+            )?;
+            return Ok(r.is_some());
+        }
         match o.kind {
             value::ObjectKind::NamedTuple => Err(Abort::Raise {
                 exc: "AttributeError".into(),
@@ -3535,7 +3595,7 @@ impl<'s> Interp<'s> {
             }),
             _ => {
                 o.set(name, v);
-                Ok(())
+                Ok(true)
             }
         }
     }
@@ -4348,7 +4408,21 @@ impl<'s> Interp<'s> {
                     Some(s) => Ok(Some(Value::str(&s))),
                     None => Ok(None),
                 },
-                ("repr", [v]) => Ok(Some(Value::str(&v.to_string()))),
+                ("repr", [v]) => Ok(self.str_of(v, true)?.map(|s| Value::str(&s))),
+                ("setattr", [Value::Object(o), Value::Str(name), v]) if !value::is_synthesized(&o.class) => {
+                    if self.set_attr(o, name, v.clone(), depth)? {
+                        Ok(Some(Value::None))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                ("setattr", [other, Value::Str(name), _]) if !matches!(other, Value::Object(_)) => Err(Abort::Raise {
+                    exc: "AttributeError".into(),
+                    msg: format!(
+                        "'{}' object has no attribute '{name}' and no __dict__ for setting new attributes",
+                        other.type_name()
+                    ),
+                }),
                 ("bool", [v @ Value::Object(_)]) => self.truth_value(Some(v.clone())),
                 ("int", [v]) => self.flow(value::to_int(v)),
                 ("int", [Value::Str(s), Value::Int(base)]) => self.flow(value::int_with_base(s, *base)),

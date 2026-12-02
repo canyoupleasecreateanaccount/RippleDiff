@@ -198,6 +198,10 @@ pub struct RecordDef {
     /// Class-body aliases of methods (`__radd__ = __add__`).
     #[serde(default)]
     pub method_aliases: BTreeMap<String, String>,
+    /// Properties with a setter: name -> the setter's name in its symbol
+    /// (`celsius#2`, after the getter).
+    #[serde(default)]
+    pub property_setters: BTreeMap<String, String>,
 }
 
 /// Dunder methods whose presence changes behavior the evaluator models
@@ -743,7 +747,9 @@ fn field_call_default(expr: &Expr) -> Option<Lit> {
                     },
                 })
             }
-            "repr" | "compare" | "hash" | "metadata" | "doc" => {}
+            // `repr=False`/`compare=False` change the generated methods.
+            "repr" | "compare" if matches!(literal(&k.value), Some(Lit::Bool(true))) => {}
+            "hash" | "metadata" | "doc" => {}
             _ => return None,
         }
     }
@@ -1030,6 +1036,7 @@ impl EnumIndex {
             total_ordering: false,
             multiple_bases: false,
             method_aliases: BTreeMap::new(),
+            property_setters: BTreeMap::new(),
             exception_base: None,
         };
         for d in &c.decorator_list {
@@ -1120,10 +1127,29 @@ impl EnumIndex {
                 def.opaque = Some("a metaclass or class keyword arguments".into());
             }
         }
+        // Defs with the same name get `#2`, `#3`, ... in their symbols.
+        let mut def_count: BTreeMap<String, u32> = BTreeMap::new();
         for stmt in &c.body {
             match stmt {
                 Stmt::FunctionDef(f) => {
                     let name = f.name.id.to_string();
+                    let n = {
+                        let n = def_count.entry(name.clone()).or_insert(0);
+                        *n += 1;
+                        *n
+                    };
+                    if f.decorator_list.iter().any(|d| {
+                        dotted(&d.expression)
+                            .is_some_and(|p| p.len() == 2 && p[0] == name && p[1] == "setter")
+                    }) && def.methods.get(&name).is_some_and(|k| k == "property")
+                    {
+                        let symbol_name = if n == 1 {
+                            name.clone()
+                        } else {
+                            format!("{name}#{n}")
+                        };
+                        def.property_setters.insert(name.clone(), symbol_name);
+                    }
                     if behavior_dunder(&name) {
                         def.opaque = Some(format!("a custom {name}"));
                     }
@@ -1226,6 +1252,22 @@ impl EnumIndex {
                 let kind = r.methods.get(target)?;
                 Some((format!("{c}.{target}"), kind.as_str()))
             })
+    }
+
+    /// The setter symbol of property `name` (own class first, then bases):
+    /// `Some(None)` for a property without a setter, `None` for no property.
+    pub fn property_setter(&self, class: &str, name: &str) -> Option<Option<String>> {
+        let (getter, kind) = self.find_method(class, name)?;
+        if kind != "property" {
+            return None;
+        }
+        let owner = getter.rsplit_once('.')?.0;
+        Some(
+            self.records
+                .get(owner)
+                .and_then(|r| r.property_setters.get(name))
+                .map(|s| format!("{owner}.{s}")),
+        )
     }
 
     /// Whether instances use custom comparison, hashing, truthiness or length.

@@ -87,6 +87,40 @@ pub enum Value {
     /// order. CPython iterates sets in hash order, which is not modeled:
     /// only order-independent operations read the items.
     Set(Rc<RefCell<Vec<Value>>>, bool),
+    /// A generator, evaluated when it was created: the items it yields and
+    /// how it ended. Iterating consumes it.
+    Gen(Rc<RefCell<GenState>>),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct GenState {
+    /// The function's name (or `<genexpr>`).
+    pub name: String,
+    pub items: Vec<Value>,
+    /// Items already taken.
+    pub pos: usize,
+    pub end: GenEnd,
+}
+
+/// How a generator's body ended after its last item.
+#[derive(Debug, PartialEq, Clone)]
+pub enum GenEnd {
+    Done,
+    /// It raises this exception (type, message) after its items.
+    Raise(String, String),
+    /// What it does after its items is not known.
+    Unknown(String),
+}
+
+impl Value {
+    pub fn generator(name: &str, items: Vec<Value>, end: GenEnd) -> Value {
+        Value::Gen(Rc::new(RefCell::new(GenState {
+            name: name.to_owned(),
+            items,
+            pos: 0,
+            end,
+        })))
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -385,6 +419,7 @@ impl Value {
             Value::Slice(_) => "slice",
             Value::Set(_, false) => "set",
             Value::Set(_, true) => "frozenset",
+            Value::Gen(_) => "generator",
         }
     }
 
@@ -414,6 +449,7 @@ impl Value {
             Value::Slice(_) => "slice",
             Value::Set(_, false) => "set",
             Value::Set(_, true) => "frozenset",
+            Value::Gen(_) => "generator",
         }
     }
 
@@ -444,6 +480,7 @@ impl Value {
             Value::BigInt(_) => true,
             Value::Func(_) | Value::New(_) | Value::Slice(_) => true,
             Value::Set(items, _) => !items.borrow().is_empty(),
+            Value::Gen(_) => true,
         }
     }
 
@@ -602,6 +639,7 @@ fn repr_at(v: &Value, depth: usize) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Value::Gen(g) => format!("<generator object {}>", g.borrow().name),
         Value::Range(a, b, 1) => format!("range({a}, {b})"),
         Value::Range(a, b, s) => format!("range({a}, {b}, {s})"),
         // Items in sorted order where they compare (CPython prints small
@@ -3028,6 +3066,17 @@ pub fn iterate(v: &Value) -> Result<Vec<Value>, Flow> {
         Value::Set(..) => Err(unknown(
             "the iteration order of a set follows hashes, which is not modeled",
         )),
+        // The remaining items; the generator is then exhausted.
+        Value::Gen(g) => {
+            let mut g = g.borrow_mut();
+            let items = g.items[g.pos.min(g.items.len())..].to_vec();
+            g.pos = g.items.len();
+            match g.end.clone() {
+                GenEnd::Done => Ok(items),
+                GenEnd::Raise(exc, msg) => Err(raise(&exc, &msg)),
+                GenEnd::Unknown(r) => Err(unknown(r)),
+            }
+        }
         other => Err(raise(
             "TypeError",
             &format!("'{}' object is not iterable", other.type_name()),

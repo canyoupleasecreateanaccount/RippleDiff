@@ -106,6 +106,20 @@ running them.
 Dates are naive. The clock (`date.today()`, `datetime.now()`) is never
 read: it is a stub.
 
+## Closures and generators
+
+Nested functions and lambdas share the variables they read with the
+enclosing call (closure cells): they see later assignments, `nonlocal`
+rebinds them, and lambdas made in a loop see the loop variable's last
+value, as in Python. A generator function runs when it is called and its
+generator replays what it yielded (`for`, `list`, `next`, `yield from`,
+an exception raised after the items); this is only done when the function
+changes neither its arguments nor module state, since Python runs it
+lazily and interleaves its effects with the consumer's. A generator that
+does not finish within a step allowance is unknown. Generator expressions
+held as values are evaluated the same way; `iter()` and `next()` work on
+them and on containers.
+
 ## Sets
 
 CPython iterates a set in the order of its items' hashes, and string
@@ -134,7 +148,7 @@ and only the call's result unknown.
 
 ## Outside the subset
 
-Generators and `yield`, `async`, `@contextmanager`, `nonlocal`,
+`async`, `@contextmanager`, generators that change state,
 `match`, metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
 aware datetimes, I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration

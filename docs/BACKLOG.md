@@ -45,11 +45,12 @@ reason a run became unknown; the top ones, by explored cases:
   hash randomization) would have to be modeled; order-independent set
   operations are simulated.
 
-- Generators and `yield`, `@contextmanager`.
+- Generators that change state (run lazily, interleaved with their
+  consumer), `send()`, `@contextmanager`.
 - Methods built by factories at class level (`visit_Add = binop("+")` in
   jinja).
-- `global`, `nonlocal` (closures capture values today, not cells) and
-  module-level caches.
+- Module-level caches filled at import by code that is not a constructor
+  call with constant arguments.
 - Exception objects for the remaining errors the evaluator raises itself
   (those whose wording is not yet checked against CPython), and attributes
   set by custom exception constructors beyond `args`.

@@ -185,6 +185,12 @@ impl MutationCache {
         self.analyze(env, symbol, &mut stack)
     }
 
+    /// Whether `symbol` may change any parameter or module state; `None`
+    /// when that is not known.
+    pub fn mutated_any(&mut self, env: &dyn SimEnv, symbol: &str) -> Option<bool> {
+        self.mutated(env, symbol).map(|m| !m.is_empty())
+    }
+
     fn analyze(&mut self, env: &dyn SimEnv, symbol: &str, stack: &mut Vec<String>) -> Mutated {
         if let Some(m) = self.done.get(symbol) {
             return m.clone();
@@ -530,7 +536,8 @@ impl<'a, 'c> Analysis<'a, 'c> {
 
     fn is_pure_builtin(&self, func: &Expr) -> bool {
         matches!(func, Expr::Name(n)
-            if PURE_BUILTINS.contains(&n.id.as_str())
+            if (PURE_BUILTINS.contains(&n.id.as_str())
+                || super::eval::is_builtin_exception(n.id.as_str()))
                 && !self.aliases.contains_key(n.id.as_str())
                 && self.env.enums().resolve(&self.module, &[n.id.as_str()]).is_none())
     }
@@ -759,7 +766,7 @@ impl Visitor<'_> for Analysis<'_, '_> {
                 let r = self.root_refs(e);
                 self.mutated.extend(r);
             }
-            Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Await(_) => {
+            Expr::Await(_) => {
                 self.all = true;
             }
             _ => {}

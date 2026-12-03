@@ -3673,6 +3673,55 @@ fn exploration_covers_decimal_dates_and_the_clock() {
 }
 
 #[test]
+fn exploration_tries_values_of_environment_calls() {
+    // `os.path.exists` and `os.getcwd` query the machine: Explore tries
+    // values of their result type, and the parameter passed to
+    // `os.path.join` is explored as a str.
+    let before = "import os\n\n\ndef config_path(name):\n    p = os.path.join(\"/etc\", name)\n    if os.path.exists(p):\n        return p\n    return os.path.join(os.getcwd(), name)\n";
+    let after = before.replace("return p\n", "return p + \"!\"\n");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.config_path")
+        .unwrap();
+    let dims: Vec<&str> = ex["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        dims.contains(&"os.path.exists") && dims.contains(&"os.getcwd"),
+        "{dims:?}"
+    );
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(ex["counts"]["same"].as_u64().unwrap() > 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}
+
+#[test]
 fn exploration_stubs_calls_whose_result_is_unknown() {
     // `fetch` talks to the network through an object the simulator cannot
     // build; its result becomes a stub dimension and the change behind it

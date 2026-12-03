@@ -22,6 +22,11 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "inspect.isclass",
     "inspect.isfunction",
     "inspect.ismethod",
+    "inspect.isroutine",
+    "functools.update_wrapper",
+    "inspect.iscoroutinefunction",
+    "inspect.isgeneratorfunction",
+    "inspect.isasyncgenfunction",
     "re.escape",
     "posixpath.join",
     "posixpath.basename",
@@ -220,7 +225,43 @@ impl Interp<'_> {
                     && f.partial.is_empty()
                     && f.partial_kwargs.is_empty()
             };
+            // What kind of def a function value runs (`async def`, with
+            // `yield`); `None` when it is not a def of the snapshot.
+            let def_kind = |f: &value::FuncVal| -> Option<(bool, bool)> {
+                if f.lambda.is_some() {
+                    return Some((false, false));
+                }
+                let (def, _, _) = self.snap.function(&f.symbol)?;
+                Some((def.is_async, super::is_generator(&def.body)))
+            };
+            let code_flag = |want: (bool, bool)| -> Option<bool> {
+                match v {
+                    Value::Func(f) if f.symbol.starts_with("<builtin>.") => Some(false),
+                    Value::Func(f) if !f.partial.is_empty() || !f.partial_kwargs.is_empty() => None,
+                    Value::Func(f) => def_kind(f).map(|k| k == want),
+                    Value::Coro(_) | Value::Gen(_) => Some(false),
+                    _ => Some(false),
+                }
+            };
+            let flag = match pred {
+                "iscoroutinefunction" => Some(code_flag((true, false))),
+                "isgeneratorfunction" => Some(code_flag((false, true))),
+                "isasyncgenfunction" => Some(code_flag((true, true))),
+                _ => None,
+            };
+            if let Some(flag) = flag {
+                return Ok(match flag {
+                    Some(b) => Some(Value::Bool(b)),
+                    None => self.unknown(format!(
+                        "{name}() of this value is outside the simulation subset"
+                    )),
+                });
+            }
             let r = match (pred, v) {
+                // `functools.partial` objects are not routines.
+                ("isroutine", Value::Func(f)) => {
+                    f.partial.is_empty() && f.partial_kwargs.is_empty()
+                }
                 ("isclass", v) => matches!(v, Value::Class(_)),
                 ("isfunction", Value::Func(f)) => f.bound.is_none() && plain_func(f),
                 ("ismethod", Value::Func(f)) => f.bound.is_some() && plain_func(f),
@@ -229,6 +270,21 @@ impl Interp<'_> {
             return Ok(Some(Value::Bool(r)));
         }
         match name {
+            "functools.update_wrapper" => {
+                let ([wrapper, wrapped], true) = (args.as_slice(), kwargs.is_empty()) else {
+                    return Ok(self.unknown(
+                        "functools.update_wrapper() with these arguments is outside the simulation subset",
+                    ));
+                };
+                if !matches!(wrapper, Value::Func(_)) {
+                    return Ok(self.unknown(format!(
+                        "functools.update_wrapper() of a {} is outside the simulation subset",
+                        wrapper.type_name()
+                    )));
+                }
+                super::update_wrapper(wrapper, wrapped);
+                Ok(Some(wrapper.clone()))
+            }
             "functools.reduce" => {
                 let (f, it, init) = match args.as_slice() {
                     [f, it] => (f, it, None),

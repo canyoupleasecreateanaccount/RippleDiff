@@ -5247,12 +5247,21 @@ impl<'s> Interp<'s> {
             Expr::Call(c) => c.func.as_ref(),
             other => other,
         };
-        if dotted(head)
+        let full = dotted(head)
             .filter(|p| !shadowed(f, p[0]))
-            .and_then(|p| self.resolve_in(f, &p))
-            .as_deref()
-            .is_some_and(is_identity_decorator)
+            .and_then(|p| self.resolve_in(f, &p));
+        // `@functools.wraps(fn)`: the wrapper takes fn's name and keeps it
+        // as `__wrapped__`.
+        if full.as_deref() == Some("functools.wraps")
+            && let Expr::Call(c) = expr
+            && let [target] = &c.arguments.args[..]
+            && c.arguments.keywords.is_empty()
+            && let Some(wrapped) = self.eval(f, target, depth)?
         {
+            update_wrapper(&func, &wrapped);
+            return Ok(Some(func));
+        }
+        if full.as_deref().is_some_and(is_identity_decorator) {
             return Ok(Some(func));
         }
         let Some(decorator) = self.eval(f, expr, depth)? else {
@@ -7652,6 +7661,11 @@ impl<'s> Interp<'s> {
         }
         if let Some((Some(cv @ (Value::Class(_) | Value::Func(_))), method)) = &receiver {
             // `cls.create(...)`, `Version.parse(...)`, `func.attr(...)`.
+            if let Value::Func(fv) = cv
+                && let Some(callee) = fv.attr(method)
+            {
+                return self.call_value(&callee, args, kwargs, depth);
+            }
             if let Value::Class(c) = cv {
                 let found = self
                     .snap
@@ -8951,6 +8965,45 @@ pub const CLOCK_CALLS: &[&str] = &[
     "datetime.datetime.utcnow",
 ];
 
+/// Calls that query the machine (the file system, the process, the time):
+/// Explore tries a few values of the result's type as a stub, as for the
+/// clock. One value stands for every call of that name in a case.
+pub const ENVIRONMENT_CALLS: &[(&str, &str)] = &[
+    ("os.path.exists", "bool"),
+    ("os.path.isfile", "bool"),
+    ("os.path.isdir", "bool"),
+    ("os.path.islink", "bool"),
+    ("os.path.lexists", "bool"),
+    ("os.access", "bool"),
+    ("os.isatty", "bool"),
+    ("os.getcwd", "str"),
+    ("os.getpid", "int"),
+    ("os.getppid", "int"),
+    ("os.getuid", "int"),
+    ("os.cpu_count", "int"),
+    ("time.time", "float"),
+    ("time.monotonic", "float"),
+    ("time.perf_counter", "float"),
+    ("time.process_time", "float"),
+    ("time.time_ns", "int"),
+    ("time.monotonic_ns", "int"),
+    ("time.perf_counter_ns", "int"),
+];
+
+/// Values Explore tries for an environment call returning `ty`.
+pub fn environment_values(name: &str, ty: &str) -> Vec<Value> {
+    match ty {
+        "bool" => vec![Value::Bool(false), Value::Bool(true)],
+        "str" if name == "os.getcwd" => vec![Value::str("/home/user/project"), Value::str("/")],
+        "int" if name.starts_with("time.") => vec![Value::Int(1_700_000_000_000_000_000)],
+        "int" if name == "os.cpu_count" => vec![Value::Int(1), Value::Int(8)],
+        "int" if name == "os.getuid" => vec![Value::Int(1000), Value::Int(0)],
+        "int" => vec![Value::Int(4242)],
+        "float" => vec![Value::Float(1_700_000_000.0), Value::Float(1_700_000_000.5)],
+        _ => Vec::new(),
+    }
+}
+
 /// `decimal.ROUND_HALF_UP` and friends are plain strings.
 pub(super) fn stdlib_constant(full: &str) -> Option<Value> {
     match full {
@@ -10112,6 +10165,34 @@ fn has_call(e: &Expr) -> bool {
     let mut c = Calls(false);
     c.visit_expr(e);
     c.0
+}
+
+/// `functools.update_wrapper(wrapper, wrapped)` on function values: the
+/// name and attributes of `wrapped` move to `wrapper`, which keeps it as
+/// `__wrapped__`.
+pub(super) fn update_wrapper(wrapper: &Value, wrapped: &Value) {
+    let Value::Func(w) = wrapper else { return };
+    let name = match wrapped {
+        Value::Func(fv) => Some(
+            fv.attr("__name__")
+                .unwrap_or_else(|| Value::str(fv.symbol.rsplit('.').next().unwrap_or(&fv.symbol))),
+        ),
+        Value::Class(c) => Some(Value::str(c.rsplit('.').next().unwrap_or(c))),
+        _ => None,
+    };
+    if let Value::Func(fv) = wrapped {
+        let attrs = fv.attrs.borrow().clone();
+        for (k, v) in attrs {
+            if k != "__wrapped__" {
+                w.set_attr(&k, v);
+            }
+        }
+    }
+    if let Some(name) = name {
+        w.set_attr("__qualname__", name.clone());
+        w.set_attr("__name__", name);
+    }
+    w.set_attr("__wrapped__", wrapped.clone());
 }
 
 fn is_identity_decorator(full: &str) -> bool {

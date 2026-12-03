@@ -21,8 +21,8 @@ use crate::languages::python::dates::{Date, DateTime, TimeDelta};
 use crate::languages::python::decimal::Dec;
 use crate::languages::python::enums::{FieldDefault, Lit, RecordDef, RecordKind, dotted};
 use crate::languages::python::eval::{
-    CLOCK_CALLS, SIMULATED_CALLS, STDLIB_CALLS, STDLIB_METHODS, SimEnv, literal_default,
-    stdlib_construct,
+    CLOCK_CALLS, ENVIRONMENT_CALLS, SIMULATED_CALLS, STDLIB_CALLS, STDLIB_METHODS, SimEnv,
+    environment_values, literal_default, stdlib_construct,
 };
 use crate::languages::python::value::Flow;
 use crate::languages::python::value::{Object, ObjectKind, Value};
@@ -1372,6 +1372,47 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                     {
                         self.list += 1;
                     }
+                    // `os.path.join(root, p)`, `os.path.exists(p)`,
+                    // `re.match(pattern, p)`: a path or a text.
+                    if let Expr::Attribute(a) = c.func.as_ref()
+                        && c.arguments.args.iter().any(&is_param)
+                    {
+                        let module = match a.value.as_ref() {
+                            Expr::Name(n) => Some(n.id.as_str()),
+                            Expr::Attribute(inner) => Some(inner.attr.id.as_str()),
+                            _ => None,
+                        };
+                        let text_call = match module {
+                            Some("path") => matches!(
+                                a.attr.id.as_str(),
+                                "join"
+                                    | "exists"
+                                    | "isfile"
+                                    | "isdir"
+                                    | "basename"
+                                    | "dirname"
+                                    | "splitext"
+                                    | "split"
+                                    | "abspath"
+                                    | "normpath"
+                                    | "expanduser"
+                                    | "realpath"
+                                    | "isabs"
+                                    | "relpath"
+                            ),
+                            Some("re") => {
+                                matches!(
+                                    a.attr.id.as_str(),
+                                    "match" | "search" | "fullmatch" | "findall" | "finditer"
+                                ) && c.arguments.args.len() >= 2
+                                    && is_param(&c.arguments.args[1])
+                            }
+                            _ => false,
+                        };
+                        if text_call {
+                            self.str_ += 2;
+                        }
+                    }
                     if let Expr::Attribute(a) = c.func.as_ref()
                         && is_param(&a.value)
                     {
@@ -1819,7 +1860,8 @@ fn explore_round(
                         lits.add(&v);
                     }
                     if let Some(full) = full
-                        && CLOCK_CALLS.contains(&full.as_str())
+                        && (CLOCK_CALLS.contains(&full.as_str())
+                            || ENVIRONMENT_CALLS.iter().any(|(n, _)| *n == full))
                     {
                         clocks.insert(full);
                     }
@@ -2146,15 +2188,18 @@ fn explore_round(
         stubs.remove(c);
         let values = match fixed_stubs.get(c) {
             Some(v) => vec![v.clone()],
-            None => {
-                let ty = if c == "datetime.date.today" {
-                    "date"
-                } else {
-                    "datetime"
-                };
-                candidates(Some(ty), &lits, MAX_VALUES_PER_STUB, &[after, before])
-                    .unwrap_or_default()
-            }
+            None => match ENVIRONMENT_CALLS.iter().find(|(n, _)| n == c) {
+                Some((name, ty)) => environment_values(name, ty),
+                None => {
+                    let ty = if c == "datetime.date.today" {
+                        "date"
+                    } else {
+                        "datetime"
+                    };
+                    candidates(Some(ty), &lits, MAX_VALUES_PER_STUB, &[after, before])
+                        .unwrap_or_default()
+                }
+            },
         };
         dims.push((c.clone(), "stub", values));
     }

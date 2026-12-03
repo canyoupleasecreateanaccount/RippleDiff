@@ -192,6 +192,8 @@ What the suite showed so far (UNKNOWN share; output/error changes):
 | run10 | 61.7% | 835 | 2321 | inputs that cannot be built counted as unknown |
 | run11 | 45.7% | 504 | 1231 | same build error on both sides is the same error; lazy unknown attributes |
 | run13 | 51.2% | 504 | 1208 | false `AttributeError`s removed (function and class attributes), which were counted as same errors |
+| run14 | 50.7% | 504 | 1208 | stopped callees that only store attributes, object iterators, function attributes, enum and platform constants |
+| run15 | 49.6% | 505 | 1208 | module names computed from their expressions, modules as values, tuple constants, Python 2 guards; the new output change (boltons `pluralize`) is real |
 
 Most false differences the suite found were fixed (generators of bound
 methods compared by identity, constructor keywords added by the new

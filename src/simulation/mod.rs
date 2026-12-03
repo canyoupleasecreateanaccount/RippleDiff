@@ -844,6 +844,60 @@ fn state_of(
     }
 }
 
+/// Whether a value holds a function (bound methods included) or a
+/// generator that is not fully known. Functions compare by identity in
+/// Python, so the two versions' are never equal: such values are not
+/// compared.
+fn holds_function(v: &Value) -> bool {
+    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        let mut key = |p: usize| {
+            if seen.contains(&p) {
+                false
+            } else {
+                seen.push(p);
+                true
+            }
+        };
+        match v {
+            Value::Func(_) | Value::Coro(_) => true,
+            Value::Gen(g) => {
+                let g = g.borrow();
+                g.lazy.is_some()
+                    || matches!(g.end, crate::languages::python::value::GenEnd::Unknown(_))
+                    || g.items[g.pos.min(g.items.len())..]
+                        .iter()
+                        .any(|x| walk(x, depth + 1, seen))
+            }
+            Value::List(l) => {
+                key(Rc::as_ptr(l) as *const u8 as usize)
+                    && l.borrow().iter().any(|x| walk(x, depth + 1, seen))
+            }
+            Value::Tuple(items) | Value::View(_, items) => {
+                items.iter().any(|x| walk(x, depth + 1, seen))
+            }
+            Value::Set(items, _) => items.borrow().iter().any(|x| walk(x, depth + 1, seen)),
+            Value::Dict(d) => {
+                key(Rc::as_ptr(d) as *const u8 as usize)
+                    && d.borrow()
+                        .iter()
+                        .any(|(k, x)| walk(k, depth + 1, seen) || walk(x, depth + 1, seen))
+            }
+            Value::Object(o) => {
+                key(Rc::as_ptr(o) as *const u8 as usize)
+                    && o.attrs
+                        .borrow()
+                        .iter()
+                        .any(|(_, x)| walk(x, depth + 1, seen))
+            }
+            _ => false,
+        }
+    }
+    walk(v, 0, &mut Vec::new())
+}
+
 fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Comparison3, bool) {
     match (b, a) {
         // Function objects compare by identity in Python: two versions'
@@ -854,7 +908,9 @@ fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Compa
             (Comparison3::NotComparable, false)
         }
         (Some((CellStatus::Value, Some(x))), Some((CellStatus::Value, Some(y)))) => (
-            if x.same(&y) {
+            if holds_function(&x) || holds_function(&y) {
+                Comparison3::NotComparable
+            } else if x.same(&y) {
                 Comparison3::Same
             } else {
                 Comparison3::Different

@@ -397,6 +397,12 @@ impl<'s> Interp<'s> {
         if let Some(v) = self.module_state.get(full) {
             return Ok(Some(v.clone()));
         }
+        // The simulation runs with an empty environment (docs/SIMULATION.md).
+        if full == "os.environ" {
+            let v = Some(Value::dict(Vec::new()));
+            self.module_state.insert(full.to_owned(), v.clone());
+            return Ok(Some(v));
+        }
         if let Some(l) = self.snap.enums().global_initials.get(full) {
             let v = Some(Value::from_json_lit(l));
             self.module_state.insert(full.to_owned(), v.clone());
@@ -529,8 +535,18 @@ impl<'s> Interp<'s> {
                     .collect();
                 match self.construct(&n.class, Vec::new(), kwargs, 0) {
                     Ok(obj) => ready.push((name, obj, prov, reason)),
+                    // The input does not exist in this version (a changed
+                    // constructor, an abstract class): the entry never runs,
+                    // so nothing about it is observed.
+                    Err(Abort::Raise { exc, msg }) => {
+                        self.unknown(format!(
+                            "input '{name}' cannot be built in this version ({exc}: {msg})"
+                        ));
+                        failed = Some(Ok(None));
+                        break;
+                    }
                     Err(e) => {
-                        failed = Some(e);
+                        failed = Some(Err(e));
                         break;
                     }
                 }
@@ -539,7 +555,7 @@ impl<'s> Interp<'s> {
             }
         }
         let result = match failed {
-            Some(e) => Err(e),
+            Some(r) => r,
             None => self.invoke(entry, Binding::Named(ready), 0),
         };
         // An `async def` entry's result is what awaiting it gives.
@@ -2534,6 +2550,11 @@ impl<'s> Interp<'s> {
                     if let Some(v) = self.module_value(&full, depth)? {
                         return Ok(v);
                     }
+                    if parts.len() > 1 && is_stdlib_path(self.snap, &full) {
+                        return Ok(self.unknown(format!(
+                            "{full} of the standard library is outside the simulation subset"
+                        )));
+                    }
                     if let Some((class, name)) = full.rsplit_once('.')
                         && self.snap.enums().records.contains_key(class)
                         && let Some(v) = self.snap.enums().class_attr(class, name)
@@ -2646,6 +2667,16 @@ impl<'s> Interp<'s> {
                         return Ok(self.unknown(format!(
                             "attribute .{attr} of a synthesized {} input is not known",
                             value::synthesized_label(&o.class)
+                        )));
+                    }
+                    if attr == "__class__" {
+                        return Ok(Some(Value::Class(o.class.as_str().into())));
+                    }
+                    // `__dict__`, `__module__`, `__doc__`...: every instance
+                    // has them; they are not modeled.
+                    if attr.starts_with("__") && attr.ends_with("__") {
+                        return Ok(self.unknown(format!(
+                            "attribute .{attr} of an object is outside the simulation subset"
                         )));
                     }
                     return Err(Abort::Raise {
@@ -4565,7 +4596,18 @@ impl<'s> Interp<'s> {
                         partial_kwargs: Vec::new(),
                     })))));
                 }
-                Ok(self.snap.enums().class_attr(&o.class, name).map(Some))
+                if let Some(v) = self.snap.enums().class_attr(&o.class, name) {
+                    return Ok(Some(Some(v)));
+                }
+                if name == "__class__" && !value::is_synthesized(&o.class) {
+                    return Ok(Some(Some(Value::Class(o.class.as_str().into()))));
+                }
+                if name.starts_with("__") && name.ends_with("__") {
+                    return Ok(Some(self.unknown(format!(
+                        "attribute .{name} of an object is outside the simulation subset"
+                    ))));
+                }
+                Ok(None)
             }
             Value::Func(fv) if matches!(name, "__name__" | "__qualname__") => Ok(Some(Some(
                 Value::str(fv.symbol.rsplit('.').next().unwrap_or(&fv.symbol)),
@@ -4716,6 +4758,21 @@ impl<'s> Interp<'s> {
             )));
         }
         let short = class.rsplit('.').next().unwrap_or(class).to_owned();
+        let left = self.snap.enums().abstract_left(class);
+        if !left.is_empty() {
+            let names = left
+                .iter()
+                .map(|n| format!("'{n}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let s = if left.len() == 1 { "" } else { "s" };
+            return Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: format!(
+                    "Can't instantiate abstract class {short} without an implementation for abstract method{s} {names}"
+                ),
+            });
+        }
         let kind = match def.kind {
             RecordKind::Dataclass => value::ObjectKind::Dataclass,
             RecordKind::NamedTuple => value::ObjectKind::NamedTuple,
@@ -4871,6 +4928,23 @@ impl<'s> Interp<'s> {
         receiver: &Option<(Val, String)>,
         args: &[Val],
     ) -> Option<Val> {
+        if resolved == Some("os.getenv") {
+            // The environment: empty, plus what the run stored in os.environ.
+            let set = |k: &Value| match self.module_state.get("os.environ") {
+                Some(Some(Value::Dict(d))) => d
+                    .borrow()
+                    .iter()
+                    .find(|(key, _)| key == k)
+                    .map(|(_, v)| v.clone()),
+                _ => None,
+            };
+            return Some(match args {
+                [Some(k @ Value::Str(_))] => Some(set(k).unwrap_or(Value::None)),
+                [Some(k @ Value::Str(_)), d] => set(k).map(Some).unwrap_or_else(|| d.clone()),
+                _ => self
+                    .unknown("os.getenv() with these arguments is outside the simulation subset"),
+            });
+        }
         if let Some(full) = resolved {
             let class = match full {
                 "contextlib.nullcontext" => Some("contextlib.nullcontext"),
@@ -7993,6 +8067,29 @@ fn stdlib_constant(full: &str) -> Option<Value> {
         "os.pathsep" | "os.path.pathsep" => return Some(Value::str(":")),
         "os.linesep" => return Some(Value::str("\n")),
         "os.devnull" | "os.path.devnull" => return Some(Value::str("/dev/null")),
+        // The platform the simulation assumes (docs/SIMULATION.md).
+        "os.name" => return Some(Value::str("posix")),
+        "sys.platform" => return Some(Value::str("linux")),
+        "sys.byteorder" => return Some(Value::str("little")),
+        "sys.maxsize" => return Some(Value::Int(i64::MAX)),
+        "sys.version_info.major" => return Some(Value::Int(3)),
+        "string.ascii_lowercase" => return Some(Value::str("abcdefghijklmnopqrstuvwxyz")),
+        "string.ascii_uppercase" => return Some(Value::str("ABCDEFGHIJKLMNOPQRSTUVWXYZ")),
+        "string.ascii_letters" => {
+            return Some(Value::str(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            ));
+        }
+        "string.digits" => return Some(Value::str("0123456789")),
+        "string.hexdigits" => return Some(Value::str("0123456789abcdefABCDEF")),
+        "string.octdigits" => return Some(Value::str("01234567")),
+        "string.punctuation" => return Some(Value::str("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")),
+        "string.whitespace" => return Some(Value::str(" \t\n\r\x0b\x0c")),
+        "string.printable" => {
+            return Some(Value::str(
+                "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ \t\n\r\x0b\x0c",
+            ));
+        }
         _ => {}
     }
     let name = full.strip_prefix("decimal.")?;
@@ -8147,6 +8244,13 @@ pub fn stdlib_construct(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
         },
         _ => value::unknown(format!("{name}() is outside the simulation subset")),
     }
+}
+
+/// Whether a dotted name is in a standard-library module that the analyzed
+/// code does not define itself.
+fn is_stdlib_path(snap: &dyn SimEnv, full: &str) -> bool {
+    let root = full.split('.').next().unwrap_or(full);
+    super::stdlib_names::STDLIB_MODULES.contains(&root) && !snap.enums().has_module(root)
 }
 
 /// The attributes of a builtin value (not an object of a class), sorted;

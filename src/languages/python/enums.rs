@@ -229,6 +229,59 @@ pub struct RecordDef {
     /// (`celsius#2`, after the getter).
     #[serde(default)]
     pub property_setters: BTreeMap<String, String>,
+    /// Derives from `abc.ABC` or has `metaclass=ABCMeta`.
+    #[serde(default)]
+    pub abc: bool,
+    /// Methods decorated with `@abstractmethod` in this class body.
+    #[serde(default)]
+    pub abstract_methods: std::collections::BTreeSet<String>,
+    /// Every name the class body binds (defs, assignments, annotations
+    /// with a value), which overrides an abstract method of a base.
+    #[serde(default)]
+    pub body_names: std::collections::BTreeSet<String>,
+    /// Abstract methods of `collections.abc` bases (`Mapping`: `__getitem__`,
+    /// `__iter__`, `__len__`).
+    #[serde(default)]
+    pub abstract_inherited: std::collections::BTreeSet<String>,
+}
+
+/// Abstract methods of a `collections.abc` class (CPython 3.13).
+fn abc_abstract_methods(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "Mapping" => &["__getitem__", "__iter__", "__len__"],
+        "MutableMapping" => &[
+            "__delitem__",
+            "__getitem__",
+            "__iter__",
+            "__len__",
+            "__setitem__",
+        ],
+        "Sequence" | "ByteString" => &["__getitem__", "__len__"],
+        "MutableSequence" => &[
+            "__delitem__",
+            "__getitem__",
+            "__len__",
+            "__setitem__",
+            "insert",
+        ],
+        "Set" | "AbstractSet" | "Collection" => &["__contains__", "__iter__", "__len__"],
+        "MutableSet" => &["__contains__", "__iter__", "__len__", "add", "discard"],
+        "Iterable" => &["__iter__"],
+        "Iterator" => &["__next__"],
+        "Container" => &["__contains__"],
+        "Sized" => &["__len__"],
+        "Hashable" => &["__hash__"],
+        "Callable" => &["__call__"],
+        "Reversible" => &["__iter__", "__reversed__"],
+        "Generator" => &["send", "throw"],
+        "Awaitable" => &["__await__"],
+        "AsyncIterable" => &["__aiter__"],
+        "AsyncIterator" => &["__anext__"],
+        "Coroutine" => &["__await__", "send", "throw"],
+        "AsyncGenerator" => &["asend", "athrow"],
+        "KeysView" | "ItemsView" | "ValuesView" | "MappingView" => &[],
+        _ => return None,
+    })
 }
 
 /// Dunder methods whose presence changes behavior the evaluator models
@@ -1227,6 +1280,10 @@ impl EnumIndex {
             method_aliases: BTreeMap::new(),
             property_setters: BTreeMap::new(),
             exception_base: None,
+            abc: false,
+            abstract_methods: Default::default(),
+            body_names: Default::default(),
+            abstract_inherited: Default::default(),
         };
         for d in &c.decorator_list {
             let (func, kwargs) = match &d.expression {
@@ -1290,9 +1347,23 @@ impl EnumIndex {
                 }
                 continue;
             };
+            if let Some(abstracts) = self
+                .resolve(module, &parts)
+                .as_deref()
+                .and_then(|r| {
+                    r.strip_prefix("collections.abc.")
+                        .or_else(|| r.strip_prefix("typing."))
+                })
+                .and_then(abc_abstract_methods)
+            {
+                def.abc = true;
+                def.abstract_inherited
+                    .extend(abstracts.iter().map(|m| (*m).to_owned()));
+            }
             match self.resolve(module, &parts).as_deref() {
                 Some("typing.NamedTuple") => def.kind = RecordKind::NamedTuple,
-                Some("abc.ABC" | "typing.Generic" | "typing.Protocol") => {}
+                Some("abc.ABC") => def.abc = true,
+                Some("typing.Generic" | "typing.Protocol") => {}
                 _ if parts == ["object"] => {}
                 None if parts.len() == 1
                     && crate::languages::python::eval::is_builtin_exception(parts[0]) =>
@@ -1312,7 +1383,9 @@ impl EnumIndex {
                 && dotted(&k.value)
                     .and_then(|p| self.resolve(module, &p))
                     .is_some_and(|m| m == "abc.ABCMeta");
-            if !abc {
+            if abc {
+                def.abc = true;
+            } else {
                 def.opaque = Some("a metaclass or class keyword arguments".into());
             }
         }
@@ -1343,7 +1416,16 @@ impl EnumIndex {
                         def.opaque = Some(format!("a custom {name}"));
                     }
                     let mut kind = String::new();
+                    def.body_names.insert(name.clone());
                     for d in &f.decorator_list {
+                        // `@abstractmethod` keeps the kind the others give.
+                        if dotted(&d.expression)
+                            .and_then(|p| self.resolve(module, &p))
+                            .is_some_and(|r| r == "abc.abstractmethod")
+                        {
+                            def.abstract_methods.insert(name.clone());
+                            continue;
+                        }
                         match dotted(&d.expression).as_deref() {
                             Some(["property"]) => kind = "property".into(),
                             Some(["staticmethod"]) => kind = "staticmethod".into(),
@@ -1363,6 +1445,9 @@ impl EnumIndex {
                     let Expr::Name(n) = a.target.as_ref() else {
                         continue;
                     };
+                    if a.value.is_some() {
+                        def.body_names.insert(n.id.to_string());
+                    }
                     let ann = &text_of(module, a.annotation.as_ref());
                     if ann.starts_with("ClassVar") || ann.contains(".ClassVar") {
                         if let Some(v) = a
@@ -1397,6 +1482,11 @@ impl EnumIndex {
                     });
                 }
                 Stmt::Assign(a) => {
+                    for t in &a.targets {
+                        if let Expr::Name(n) = t {
+                            def.body_names.insert(n.id.to_string());
+                        }
+                    }
                     if let [Expr::Name(n)] = a.targets.as_slice()
                         && let Expr::Name(target) = a.value.as_ref()
                         && def.methods.contains_key(target.id.as_str())
@@ -1426,6 +1516,33 @@ impl EnumIndex {
         self.records.get(symbol)
     }
 
+    /// Abstract methods an abstract class leaves without an implementation,
+    /// sorted (instantiating it raises `TypeError`); empty for other classes.
+    pub fn abstract_left(&self, class: &str) -> Vec<String> {
+        let Some(rec) = self.records.get(class) else {
+            return Vec::new();
+        };
+        let chain: Vec<&RecordDef> = std::iter::once(class)
+            .chain(rec.bases.iter().map(String::as_str))
+            .filter_map(|c| self.records.get(c))
+            .collect();
+        if !chain.iter().any(|r| r.abc) {
+            return Vec::new();
+        }
+        let mut left = std::collections::BTreeSet::new();
+        for r in chain.iter().rev() {
+            left.extend(r.abstract_inherited.iter().cloned());
+            for name in &r.body_names {
+                if r.abstract_methods.contains(name) {
+                    left.insert(name.clone());
+                } else {
+                    left.remove(name);
+                }
+            }
+        }
+        left.into_iter().collect()
+    }
+
     /// The symbol of method `name` for instances of `class` (own class
     /// first, then bases), with its decorator kind.
     pub fn find_method(&self, class: &str, name: &str) -> Option<(String, &str)> {
@@ -1435,12 +1552,19 @@ impl EnumIndex {
             .find_map(|c| {
                 let r = self.records.get(c)?;
                 if let Some(kind) = r.methods.get(name) {
-                    return Some((format!("{c}.{name}"), kind.as_str()));
+                    return Some(Some((format!("{c}.{name}"), kind.as_str())));
                 }
-                let target = r.method_aliases.get(name)?;
-                let kind = r.methods.get(target)?;
-                Some((format!("{c}.{target}"), kind.as_str()))
+                if let Some(target) = r.method_aliases.get(name) {
+                    return Some(
+                        r.methods
+                            .get(target)
+                            .map(|k| (format!("{c}.{target}"), k.as_str())),
+                    );
+                }
+                // A class attribute of a nearer class hides the bases' methods.
+                r.body_names.contains(name).then_some(None)
             })
+            .flatten()
     }
 
     /// The setter symbol of property `name` (own class first, then bases):
@@ -1555,6 +1679,11 @@ impl EnumIndex {
             (Some(EnumKind::Plain), Some(m)) => Some((m, true)),
             (k, _) => k.map(|k| (k, false)),
         }
+    }
+
+    /// Whether the analyzed code has a module of this name.
+    pub fn has_module(&self, module: &str) -> bool {
+        self.aliases.contains_key(module)
     }
 
     /// The dotted target a name chain refers to, following re-exports.

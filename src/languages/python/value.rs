@@ -889,6 +889,25 @@ impl Value {
             }
             (Value::Tuple(a), Value::Tuple(b)) => seq(a, b, seen),
             (Value::View(ka, a), Value::View(kb, b)) => ka == kb && seq(a, b, seen),
+            // Generators: the same function, the items still to come and how
+            // they end.
+            (Value::Gen(a), Value::Gen(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    return true;
+                }
+                let (a, b) = (a.borrow(), b.borrow());
+                a.name == b.name
+                    && a.lazy.is_none()
+                    && b.lazy.is_none()
+                    && a.owner.is_none()
+                    && b.owner.is_none()
+                    && a.end == b.end
+                    && seq(
+                        &a.items[a.pos.min(a.items.len())..],
+                        &b.items[b.pos.min(b.items.len())..],
+                        seen,
+                    )
+            }
             (Value::Object(a), Value::Object(b)) => {
                 if Rc::ptr_eq(a, b)
                     || !seen.insert((

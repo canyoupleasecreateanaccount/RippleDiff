@@ -95,6 +95,18 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `normpath`, `isabs`), `os.fspath` and `os.sep`, `os.pathsep`,
   `os.linesep` and similar constants, with POSIX semantics: runs assume a
   POSIX system, the same for both snapshots.
+- The platform: `os.name` is `"posix"`, `sys.platform` is `"linux"`,
+  `sys.maxsize` is 2**63-1, and the environment starts empty:
+  `os.environ` is a dict without keys (what the run stores in it is kept
+  for the rest of the run) and `os.getenv(key, default)` reads it.
+  `string` constants (`ascii_letters`, `digits`, `punctuation`, ...).
+- `inspect.isclass`, `isfunction`, `ismethod`; `hasattr`/`getattr` on
+  builtin values answer from CPython 3.13's attributes of the type.
+- Classes derived from `abc.ABC`, with `metaclass=ABCMeta` or from a
+  `collections.abc` class raise CPython's `TypeError` when instantiated
+  while abstract methods are left. An Explore input that cannot be built
+  in one version (an abstract class, a constructor argument the version
+  does not have) makes the case unknown: the entry never runs there.
 - No effect on values: loggers and their methods, `logging` module
   functions, `warnings.warn`/`simplefilter`/`filterwarnings`,
   `threading.Lock`/`RLock` (`with`, `acquire`, `release`),

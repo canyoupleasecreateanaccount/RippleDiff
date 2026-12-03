@@ -121,6 +121,7 @@ pub(super) fn field_samples(
             fields: Vec::new(),
             attrs: RefCell::new(dimensions.keys().cloned().zip(values).collect()),
             unresolved: true,
+            unknown: Default::default(),
             custom: false,
         }))
     };

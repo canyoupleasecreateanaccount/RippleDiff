@@ -956,6 +956,7 @@ fn make_record(class: &str, def: &RecordDef, values: Vec<Value>) -> Value {
                 .collect(),
         ),
         unresolved: false,
+        unknown: Default::default(),
         custom: crate::languages::python::enums::CUSTOM_DUNDERS
             .iter()
             .any(|d| def.methods.contains_key(*d)),
@@ -2284,12 +2285,28 @@ fn explore_round(
                 .map(|c| c.callee.clone())
                 .collect()
         };
+        // An input neither version can build, with the same exception in
+        // both: the same observed outcome (the call raises before the entry).
+        let build_error = |r: &crate::model::SideRun| -> Option<String> {
+            if r.status != RunStatus::Unknown {
+                return None;
+            }
+            let reason = r.reason.as_deref()?;
+            let rest = reason.strip_prefix("input '")?;
+            let (_, rest) = rest.split_once("' cannot be built in this version (")?;
+            Some(rest.split(':').next().unwrap_or(rest).to_owned())
+        };
+        let same_build_error = matches!(
+            (build_error(&run.before), build_error(&run.after)),
+            (Some(a), Some(b)) if a == b
+        );
         let (used_before, used_after) = (callees(&run.before), callees(&run.after));
         let unpaired_stubs = used_before.difference(&used_after).next().is_some()
             && used_after.difference(&used_before).next().is_some();
-        let incomplete = unpaired_stubs
-            || matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
-            || matches!(run.after.status, RunStatus::Unknown | RunStatus::Absent);
+        let incomplete = !same_build_error
+            && (unpaired_stubs
+                || matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
+                || matches!(run.after.status, RunStatus::Unknown | RunStatus::Absent));
         let unknown =
             incomplete || (returned && run.result.comparison == Comparison3::NotComparable);
         // A run that stops at an unknown value has no path to compare: what
@@ -2315,10 +2332,11 @@ fn explore_round(
                 (RunStatus::Error, _) | (_, RunStatus::Error) => true,
                 _ => false,
             };
-        let same_error = run.before.status == RunStatus::Error
-            && run.after.status == RunStatus::Error
-            && !error_changed
-            && !incomplete;
+        let same_error = same_build_error
+            || (run.before.status == RunStatus::Error
+                && run.after.status == RunStatus::Error
+                && !error_changed
+                && !incomplete);
         counts.output_changed += u32::from(output_changed);
         counts.branch_changed += u32::from(branch_changed);
         counts.error_changed += u32::from(error_changed);

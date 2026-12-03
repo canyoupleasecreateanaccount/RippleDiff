@@ -536,6 +536,10 @@ pub struct Object {
     /// The class defines comparison, hashing, truthiness or length
     /// methods, which the evaluator calls; value-level rules do not apply.
     pub custom: bool,
+    /// Attributes assigned a value the run does not know, with the reason:
+    /// reading one is unknown, and so is anything that depends on all of
+    /// the object's attributes (equality of fields, repr, the result).
+    pub unknown: RefCell<Vec<(String, String)>>,
 }
 
 thread_local! {
@@ -554,7 +558,10 @@ impl PartialEq for Object {
             return false;
         }
         EQ_DEPTH.with(|d| d.set(depth + 1));
-        let r = self.class == other.class && *self.attrs.borrow() == *other.attrs.borrow();
+        let r = self.class == other.class
+            && *self.attrs.borrow() == *other.attrs.borrow()
+            && self.unknown.borrow().is_empty()
+            && other.unknown.borrow().is_empty();
         EQ_DEPTH.with(|d| d.set(depth));
         r
     }
@@ -570,11 +577,39 @@ impl Object {
     }
 
     pub fn set(&self, name: &str, v: Value) {
+        self.unknown.borrow_mut().retain(|(k, _)| k != name);
         let mut attrs = self.attrs.borrow_mut();
         match attrs.iter_mut().find(|(k, _)| k == name) {
             Some(slot) => slot.1 = v,
             None => attrs.push((name.to_owned(), v)),
         }
+    }
+
+    /// Record that attribute `name` now holds a value the run does not know.
+    pub fn set_unknown(&self, name: &str, reason: String) {
+        self.attrs.borrow_mut().retain(|(k, _)| k != name);
+        let mut unknown = self.unknown.borrow_mut();
+        match unknown.iter_mut().find(|(k, _)| k == name) {
+            Some(slot) => slot.1 = reason,
+            None => unknown.push((name.to_owned(), reason)),
+        }
+    }
+
+    /// Why attribute `name` is unknown, when it is.
+    pub fn unknown_reason(&self, name: &str) -> Option<String> {
+        self.unknown
+            .borrow()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, r)| r.clone())
+    }
+
+    /// Remove attribute `name`; whether it was there.
+    pub fn remove(&self, name: &str) -> bool {
+        let before = self.attrs.borrow().len() + self.unknown.borrow().len();
+        self.attrs.borrow_mut().retain(|(k, _)| k != name);
+        self.unknown.borrow_mut().retain(|(k, _)| k != name);
+        before != self.attrs.borrow().len() + self.unknown.borrow().len()
     }
 
     /// Values of the generated fields, in order.
@@ -735,6 +770,7 @@ impl Value {
                     fields: o.fields.clone(),
                     attrs: RefCell::new(Vec::new()),
                     unresolved: o.unresolved,
+                    unknown: std::cell::RefCell::new(o.unknown.borrow().clone()),
                     custom: o.custom,
                 });
                 memo.insert(key, Value::Object(out.clone()));
@@ -916,6 +952,9 @@ impl Value {
                     ))
                 {
                     return true;
+                }
+                if !a.unknown.borrow().is_empty() || !b.unknown.borrow().is_empty() {
+                    return false;
                 }
                 let (x, y) = (a.attrs.borrow(), b.attrs.borrow());
                 a.class == b.class
@@ -1425,6 +1464,50 @@ pub fn bitop(op: &str, a: &Value, b: &Value) -> Flow {
     Flow::Value(int_value(r))
 }
 
+/// Whether a value holds an object with an attribute the run does not know.
+pub fn holds_unknown_attr(v: &Value) -> bool {
+    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        let mut first = |p: usize| {
+            if seen.contains(&p) {
+                false
+            } else {
+                seen.push(p);
+                true
+            }
+        };
+        match v {
+            Value::Object(o) => {
+                first(Rc::as_ptr(o) as *const u8 as usize)
+                    && (!o.unknown.borrow().is_empty()
+                        || o.attrs
+                            .borrow()
+                            .iter()
+                            .any(|(_, x)| walk(x, depth + 1, seen)))
+            }
+            Value::List(l) => {
+                first(Rc::as_ptr(l) as *const u8 as usize)
+                    && l.borrow().iter().any(|x| walk(x, depth + 1, seen))
+            }
+            Value::Dict(d) => {
+                first(Rc::as_ptr(d) as *const u8 as usize)
+                    && d.borrow()
+                        .iter()
+                        .any(|(k, x)| walk(k, depth + 1, seen) || walk(x, depth + 1, seen))
+            }
+            Value::Tuple(items) | Value::View(_, items) => {
+                items.iter().any(|x| walk(x, depth + 1, seen))
+            }
+            Value::Set(items, _) => items.borrow().iter().any(|x| walk(x, depth + 1, seen)),
+            Value::Gen(g) => g.borrow().items.iter().any(|x| walk(x, depth + 1, seen)),
+            _ => false,
+        }
+    }
+    walk(v, 0, &mut Vec::new())
+}
+
 /// Class prefix of objects exploration builds for parameters from the
 /// attributes a function reads (duck-typed inputs).
 pub const SYNTHESIZED_PREFIX: &str = "<input>.";
@@ -1449,6 +1532,7 @@ pub fn synthesized_object(label: &str, attrs: Vec<(String, Value)>) -> Value {
         fields: Vec::new(),
         attrs: RefCell::new(attrs),
         unresolved: false,
+        unknown: Default::default(),
         custom: false,
     }))
 }
@@ -1476,6 +1560,7 @@ pub fn plain_object(class: &str) -> Value {
         fields: Vec::new(),
         attrs: RefCell::new(Vec::new()),
         unresolved: false,
+        unknown: Default::default(),
         custom: false,
     }))
 }
@@ -1492,6 +1577,7 @@ pub fn exception_with_args(name: &str, args: Vec<Value>) -> Value {
         fields: Vec::new(),
         attrs: RefCell::new(vec![("args".into(), args)]),
         unresolved: false,
+        unknown: Default::default(),
         custom: false,
     }))
 }

@@ -2273,6 +2273,20 @@ impl<'s> Interp<'s> {
                         exc: "NameError".into(),
                         msg: format!("name '{}' is not defined", n.id),
                     }),
+                    // A standard-library module as a value: what matters is
+                    // the call or attribute that uses it, which names itself.
+                    None if self
+                        .snap
+                        .enums()
+                        .resolve(&f.module_name, &[n.id.as_str()])
+                        .is_some_and(|full| is_stdlib_path(self.snap, &full)) =>
+                    {
+                        self.reason = Some(format!(
+                            "module '{}' of the standard library is not a value in the simulation",
+                            n.id
+                        ));
+                        Ok(None)
+                    }
                     None => Ok(self.unknown(format!(
                         "name '{}' is not a local of {} or a module constant",
                         n.id, f.symbol
@@ -2626,6 +2640,9 @@ impl<'s> Interp<'s> {
                     let attr = a.attr.id.as_str();
                     if let Some(v) = o.get(attr) {
                         return Ok(Some(v));
+                    }
+                    if let Some(why) = o.unknown_reason(attr) {
+                        return Ok(self.unknown(format!("attribute .{attr} is unknown ({why})")));
                     }
                     let found = self
                         .snap
@@ -3301,6 +3318,24 @@ impl<'s> Interp<'s> {
                             ),
                         })
                     }
+                    // A known object takes an unknown value: the attribute
+                    // is unknown from here on, the run goes on.
+                    (Some(Value::Object(o)), None)
+                        if o.kind == value::ObjectKind::Plain
+                            && !o.custom
+                            && self
+                                .snap
+                                .enums()
+                                .property_setter(&o.class, a.attr.id.as_str())
+                                .is_none() =>
+                    {
+                        let why = self
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "a value that is not known".into());
+                        o.set_unknown(a.attr.id.as_str(), why);
+                        Ok(None)
+                    }
                     _ => Ok(Some(Ctl::Blocked(
                         "attribute assignment with an unknown object or value".into(),
                     ))),
@@ -3754,6 +3789,10 @@ impl<'s> Interp<'s> {
     }
 
     fn str_of(&mut self, v: &Value, repr: bool) -> R<Option<String>> {
+        if value::holds_unknown_attr(v) {
+            self.unknown("the text of an object with an unknown attribute is not known");
+            return Ok(None);
+        }
         // CPython shows functions, generators and coroutines with their
         // address, which is not reproducible.
         if value::shows_address(v, 0) {
@@ -4570,6 +4609,11 @@ impl<'s> Interp<'s> {
                 if let Some(v) = o.get(name) {
                     return Ok(Some(Some(v)));
                 }
+                if let Some(why) = o.unknown_reason(name) {
+                    return Ok(Some(
+                        self.unknown(format!("attribute .{name} is unknown ({why})")),
+                    ));
+                }
                 if let Some((symbol, kind)) = self
                     .snap
                     .enums()
@@ -4791,6 +4835,7 @@ impl<'s> Interp<'s> {
             },
             attrs: std::cell::RefCell::new(Vec::new()),
             unresolved: false,
+            unknown: Default::default(),
             custom: self.snap.enums().is_custom(class),
         });
         if def.kind == RecordKind::Plain {
@@ -5728,6 +5773,11 @@ impl<'s> Interp<'s> {
                     self.snap.enums().find_method(&o.class, "__call__").is_some(),
                 ))),
                 ("callable", [v]) => Ok(Some(Value::Bool(matches!(v, Value::Func(_) | Value::Class(_))))),
+                ("hasattr", [Value::Object(o), Value::Str(name)])
+                    if o.unknown_reason(name).is_some() =>
+                {
+                    Ok(Some(Value::Bool(true)))
+                }
                 ("hasattr", [obj, Value::Str(name)]) if builtin_attr_table(obj).is_some() => {
                     let attrs = builtin_attr_table(obj).unwrap_or_default();
                     Ok(Some(Value::Bool(attrs.binary_search(&name.as_ref()).is_ok())))
@@ -6955,11 +7005,21 @@ impl<'s> Interp<'s> {
             return self.flow(special_method(obj, method, &args, &kwargs));
         }
         if let Some((Some(Value::Object(o)), method)) = &receiver {
+            if let Some(why) = o.unknown_reason(method) {
+                return Ok(self.unknown(format!("attribute .{method} is unknown ({why})")));
+            }
             let found = self
                 .snap
                 .enums()
                 .find_method(&o.class, method)
                 .map(|(s, k)| (s, k.to_owned()));
+            // An instance attribute hides a method of the class (methods are
+            // non-data descriptors); a property does not.
+            if let Some(v) = o.get(method)
+                && found.as_ref().is_none_or(|(_, k)| k != "property")
+            {
+                return self.call_value(&v, args, kwargs, depth);
+            }
             if let Some((symbol, _)) = &found
                 && let Some(v) = self.stubs.get(symbol)
             {
@@ -7059,6 +7119,7 @@ impl<'s> Interp<'s> {
                             fields: o.fields.clone(),
                             attrs: std::cell::RefCell::new(new_attrs),
                             unresolved: o.unresolved,
+                            unknown: std::cell::RefCell::new(o.unknown.borrow().clone()),
                             custom: o.custom,
                         }))))
                     }

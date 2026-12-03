@@ -168,6 +168,7 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
                 fields: Vec::new(),
                 attrs: std::cell::RefCell::new(attrs),
                 unresolved: true,
+                unknown: Default::default(),
                 custom: false,
             })))
         }
@@ -273,6 +274,8 @@ pub fn representable(v: &Value) -> bool {
                     .flat_map(|(k, x)| [k.clone(), x.clone()])
                     .collect(),
             ),
+            // An attribute the run does not know has no JSON form.
+            Value::Object(o) if !o.unknown.borrow().is_empty() => return false,
             Value::Object(o) => (
                 Some(Rc::as_ptr(o) as *const u8 as usize),
                 o.attrs.borrow().iter().map(|(_, x)| x.clone()).collect(),
@@ -483,6 +486,7 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
                 },
                 attrs: std::cell::RefCell::new(attrs),
                 unresolved: false,
+                unknown: Default::default(),
                 custom: env.enums().is_custom(&o.class),
             })))
         }
@@ -908,7 +912,11 @@ fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Compa
             (Comparison3::NotComparable, false)
         }
         (Some((CellStatus::Value, Some(x))), Some((CellStatus::Value, Some(y)))) => (
-            if holds_function(&x) || holds_function(&y) {
+            if holds_function(&x)
+                || holds_function(&y)
+                || crate::languages::python::value::holds_unknown_attr(&x)
+                || crate::languages::python::value::holds_unknown_attr(&y)
+            {
                 Comparison3::NotComparable
             } else if x.same(&y) {
                 Comparison3::Same

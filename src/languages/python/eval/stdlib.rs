@@ -134,6 +134,14 @@ impl Interp<'_> {
         kwargs: Vec<(String, Value)>,
         depth: usize,
     ) -> R<Val> {
+        if (name.starts_with("json.") || name.starts_with("dataclasses."))
+            && args
+                .iter()
+                .chain(kwargs.iter().map(|(_, v)| v))
+                .any(value::holds_unknown_attr)
+        {
+            return Ok(self.unknown(format!("{name}() of an object with an unknown attribute")));
+        }
         let kw = |k: &str| kwargs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let allowed: &[&str] = match name {
             "itertools.product" => &["repeat"],
@@ -1105,6 +1113,7 @@ impl Interp<'_> {
                 fields: o.fields.clone(),
                 attrs: std::cell::RefCell::new(o.attrs.borrow().clone()),
                 unresolved: o.unresolved,
+                unknown: std::cell::RefCell::new(o.unknown.borrow().clone()),
                 custom: o.custom,
             })),
             other => other.clone(),

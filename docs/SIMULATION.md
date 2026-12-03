@@ -95,6 +95,10 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `normpath`, `isabs`), `os.fspath` and `os.sep`, `os.pathsep`,
   `os.linesep` and similar constants, with POSIX semantics: runs assume a
   POSIX system, the same for both snapshots.
+- An attribute of an object assigned a value the run does not know is
+  unknown only where something reads it (also through `getattr`, a call
+  of it, or the object's repr, field equality or the run's result);
+  `hasattr` finds it. The run goes on past the assignment.
 - The platform: `os.name` is `"posix"`, `sys.platform` is `"linux"`,
   `sys.maxsize` is 2**63-1, and the environment starts empty:
   `os.environ` is a dict without keys (what the run stores in it is kept

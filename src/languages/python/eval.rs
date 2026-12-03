@@ -5819,6 +5819,9 @@ impl<'s> Interp<'s> {
                                 | "datetime.datetime"
                                 | "datetime.timedelta"
                                 | "decimal.Decimal"
+                                | "enum.Enum"
+                                | "re.Pattern"
+                                | "re.Match"
                         ) =>
                 {
                     names.push(full)
@@ -5920,6 +5923,19 @@ impl<'s> Interp<'s> {
         // may register or implement the protocol, so they stay unknown.
         let mut any = false;
         for n in &names {
+            let special = match n.as_str() {
+                "enum.Enum" => Some(matches!(v, Value::Enum(_))),
+                "re.Pattern" => Some(matches!(v, Value::Pattern(_))),
+                "re.Match" => Some(matches!(v, Value::Match(_))),
+                _ => None,
+            };
+            if let Some(hit) = special {
+                if hit {
+                    any = true;
+                    break;
+                }
+                continue;
+            }
             let hit = match abc_name(n) {
                 Some(abc) => match abc_isinstance(abc, &v) {
                     Some(b) => b,
@@ -9076,6 +9092,11 @@ pub(super) fn stdlib_constant(full: &str) -> Option<Value> {
         "sys.version_info.major" => return Some(Value::Int(3)),
         "string.ascii_lowercase" => return Some(Value::str("abcdefghijklmnopqrstuvwxyz")),
         "string.ascii_uppercase" => return Some(Value::str("ABCDEFGHIJKLMNOPQRSTUVWXYZ")),
+        "urllib.parse.scheme_chars" => {
+            return Some(Value::str(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.",
+            ));
+        }
         "string.ascii_letters" => {
             return Some(Value::str(
                 "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",

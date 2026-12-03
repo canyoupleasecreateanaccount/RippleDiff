@@ -19,7 +19,7 @@
 //!
 //! Every observed value is recorded under the flow node id of ADR 0003.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Number, Operator, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
@@ -710,7 +710,7 @@ impl<'s> Interp<'s> {
         let skip = usize::from(symbol.ends_with(".__init__"));
         // Parameters that receive a mutable object (`None`: a parameter
         // that cannot be named, such as an extra positional argument).
-        let mutable_params: Vec<Option<String>> = {
+        let mutable_params: Vec<(Option<String>, Value)> = {
             let names = self.snap.function(symbol).map(|(def, _, _)| {
                 let p = &def.parameters;
                 let positional: Vec<String> = p
@@ -734,26 +734,47 @@ impl<'s> Interp<'s> {
             match &binding {
                 Binding::Named(ps) => ps
                     .iter()
-                    .filter(|p| p.1.as_ref().is_some_and(is_mutable))
-                    .map(|p| Some(p.0.clone()))
+                    .filter_map(|p| {
+                        p.1.as_ref()
+                            .filter(|v| is_mutable(v))
+                            .map(|v| (Some(p.0.clone()), v.clone()))
+                    })
                     .collect(),
                 Binding::Call { args, kwargs } => {
                     let mut out = Vec::new();
                     for (i, a) in args.iter().enumerate().skip(skip) {
-                        if a.as_ref().is_some_and(is_mutable) {
-                            out.push(names.as_ref().and_then(|(pos, _, var, _)| {
+                        if let Some(a) = a.as_ref().filter(|a| is_mutable(a)) {
+                            // An extra positional argument goes into `*args`
+                            // (a tuple), so only a direct parameter counts.
+                            let direct = names.as_ref().and_then(|(pos, _, _, _)| pos.get(i));
+                            let name = names.as_ref().and_then(|(pos, _, var, _)| {
                                 pos.get(i).cloned().or_else(|| var.clone())
-                            }));
+                            });
+                            let v = if direct.is_some() {
+                                a.clone()
+                            } else {
+                                Value::None
+                            };
+                            out.push((name, v));
                         }
                     }
                     for (k, v) in kwargs {
-                        if v.as_ref().is_some_and(is_mutable) {
-                            out.push(names.as_ref().and_then(|(_, kw, _, kwarg)| {
+                        if let Some(v) = v.as_ref().filter(|v| is_mutable(v)) {
+                            let direct = names
+                                .as_ref()
+                                .and_then(|(_, kw, _, _)| kw.iter().find(|n| *n == k));
+                            let name = names.as_ref().and_then(|(_, kw, _, kwarg)| {
                                 kw.iter()
                                     .find(|n| *n == k)
                                     .cloned()
                                     .or_else(|| kwarg.clone())
-                            }));
+                            });
+                            let v = if direct.is_some() {
+                                v.clone()
+                            } else {
+                                Value::None
+                            };
+                            out.push((name, v));
                         }
                     }
                     out
@@ -768,18 +789,49 @@ impl<'s> Interp<'s> {
         // Whether a stopped callee could have changed state the caller reads,
         // from where it stopped on (what it did before is known).
         let (changes_args, changes_module) = if blocked && matches!(r, Ok(None)) {
-            let changed = match stop {
-                Some(stop) => self.mutation.mutated_after(self.snap, symbol, stop),
-                None => self.mutation.mutated(self.snap, symbol),
-            };
-            match changed {
+            match self.mutation.mutated_after_detail(self.snap, symbol, stop) {
                 None => (true, true),
-                Some(changed) => (
-                    mutable_params
-                        .iter()
-                        .any(|p| p.as_ref().is_none_or(|p| changed.contains(p))),
-                    changed.contains(super::mutation::EXTERNAL),
-                ),
+                Some(changed) => {
+                    // Parameters only given new attribute values: when the
+                    // argument is a plain object, those attributes become
+                    // unknown and the rest of it stays known.
+                    let mut lazy: Vec<(std::rc::Rc<value::Object>, &BTreeSet<String>)> = Vec::new();
+                    let mut whole = false;
+                    for (name, v) in &mutable_params {
+                        let Some(name) = name else {
+                            whole = true;
+                            continue;
+                        };
+                        if changed.whole.contains(name) {
+                            whole = true;
+                        } else if let Some(attrs) = changed.attrs.get(name) {
+                            match v {
+                                Value::Object(o)
+                                    if o.kind == value::ObjectKind::Plain
+                                        && !o.custom
+                                        && attrs.iter().all(|a| {
+                                            self.snap.enums().property_setter(&o.class, a).is_none()
+                                        }) =>
+                                {
+                                    lazy.push((o.clone(), attrs));
+                                }
+                                _ => whole = true,
+                            }
+                        }
+                    }
+                    if !whole {
+                        let why = format!(
+                            "{symbol} stopped before finishing ({}) and may have set it",
+                            self.reason.clone().unwrap_or_default()
+                        );
+                        for (o, attrs) in lazy {
+                            for a in attrs {
+                                o.set_unknown(a, why.clone());
+                            }
+                        }
+                    }
+                    (whole, changed.whole.contains(super::mutation::EXTERNAL))
+                }
             }
         } else {
             (false, false)
@@ -3314,6 +3366,14 @@ impl<'s> Interp<'s> {
                             )))
                         }
                     }
+                    (Some(other), Some(_)) if has_dict(&other) => {
+                        let why = format!(
+                            "setting an attribute of a {} is outside the simulation subset",
+                            other.type_name()
+                        );
+                        self.unknown(why.clone());
+                        Ok(Some(Ctl::Blocked(why)))
+                    }
                     (Some(other), Some(_)) if !matches!(other, Value::Object(_)) => {
                         Err(Abort::Raise {
                             exc: "AttributeError".into(),
@@ -5837,6 +5897,10 @@ impl<'s> Interp<'s> {
                         Ok(None)
                     }
                 }
+                ("setattr", [other, Value::Str(_), _]) if has_dict(other) => Ok(self.unknown(format!(
+                    "setting an attribute of a {} is outside the simulation subset",
+                    other.type_name()
+                ))),
                 ("setattr", [other, Value::Str(name), _]) if !matches!(other, Value::Object(_)) => Err(Abort::Raise {
                     exc: "AttributeError".into(),
                     msg: format!(
@@ -5894,6 +5958,9 @@ impl<'s> Interp<'s> {
                     Ok(Some(value::int_value(r)))
                 }
                 ("iter", [g @ Value::Gen(_)]) => Ok(Some(g.clone())),
+                ("iter", [v @ Value::Object(_)]) if has_method(self.snap, v, "__iter__") => {
+                    self.call_dunder(v, "__iter__", Vec::new())
+                }
                 ("iter", [v]) => match self.iterate(v) {
                     Ok(items) => Ok(Some(Value::generator("iterator", items, value::GenEnd::Done))),
                     Err(e) => self.flow(e),
@@ -5907,6 +5974,14 @@ impl<'s> Interp<'s> {
                             None => Err(Abort::Raise { exc: "StopIteration".into(), msg: String::new() }),
                         },
                         Err(flow) => self.flow(flow),
+                    }
+                }
+                ("next", [v @ Value::Object(_), rest @ ..]) if has_method(self.snap, v, "__next__") => {
+                    match self.call_dunder(v, "__next__", Vec::new()) {
+                        Err(Abort::Raise { exc, .. }) if exc == "StopIteration" && !rest.is_empty() => {
+                            Ok(Some(rest[0].clone()))
+                        }
+                        r => r,
                     }
                 }
                 ("next", [other, ..]) => Err(Abort::Raise {
@@ -9343,6 +9418,21 @@ fn class_of(v: &Value) -> String {
 }
 
 /// An object whose class defines a method `name` (own or inherited).
+/// Whether CPython lets code set attributes on a value that is not an
+/// object of the analyzed code (functions, classes, enum members and
+/// generators of the simulation are such values).
+fn has_dict(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Func(_)
+            | Value::Class(_)
+            | Value::Enum(_)
+            | Value::New(_)
+            | Value::Coro(_)
+            | Value::Gen(_)
+    )
+}
+
 fn has_method(snap: &dyn SimEnv, v: &Value, name: &str) -> bool {
     match v {
         Value::Object(o) => snap.enums().find_method(&o.class, name).is_some(),

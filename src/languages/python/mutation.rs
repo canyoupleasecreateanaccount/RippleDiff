@@ -23,6 +23,23 @@ use super::eval::SimEnv;
 /// set holds [`EXTERNAL`] when the function may change a module constant.
 pub type Mutated = Option<BTreeSet<String>>;
 
+/// What a function may change, split by how: parameters changed in any
+/// way (and module state), and parameters only given new attribute values
+/// with a plain `param.attr = value`.
+#[derive(Clone, Debug, Default)]
+pub struct MutationDetail {
+    pub whole: BTreeSet<String>,
+    pub attrs: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl MutationDetail {
+    fn all(&self) -> BTreeSet<String> {
+        let mut out = self.whole.clone();
+        out.extend(self.attrs.keys().cloned());
+        out
+    }
+}
+
 /// Marks a change to state outside the function's parameters that the
 /// evaluator reads as known (module constants).
 pub const EXTERNAL: &str = "\u{0}module";
@@ -247,7 +264,7 @@ const KEEP_DECORATORS: &[&str] = &[
 #[derive(Default)]
 pub struct MutationCache {
     done: HashMap<String, Mutated>,
-    after: HashMap<(String, TextRange), Mutated>,
+    after: HashMap<(String, Option<TextRange>), Option<MutationDetail>>,
 }
 
 impl MutationCache {
@@ -266,6 +283,18 @@ impl MutationCache {
     /// The parameters `symbol` may change from `stop` on, a statement of
     /// its body where a run stopped (what ran before is already known).
     pub fn mutated_after(&mut self, env: &dyn SimEnv, symbol: &str, stop: TextRange) -> Mutated {
+        self.mutated_after_detail(env, symbol, Some(stop))
+            .map(|d| d.all())
+    }
+
+    /// `mutated_after` (or `mutated` without a stop), split into whole
+    /// changes and attribute stores.
+    pub fn mutated_after_detail(
+        &mut self,
+        env: &dyn SimEnv,
+        symbol: &str,
+        stop: Option<TextRange>,
+    ) -> Option<MutationDetail> {
         let key = (symbol.to_owned(), stop);
         if let Some(m) = self.after.get(&key) {
             return m.clone();
@@ -273,7 +302,7 @@ impl MutationCache {
         let (def, _, _) = env.function(symbol)?;
         let module = env.module_of(symbol).unwrap_or_default().to_owned();
         let mut stack = vec![symbol.to_owned()];
-        let result = Analysis::run(self, env, symbol, &module, def, &mut stack, Some(stop));
+        let result = Analysis::run(self, env, symbol, &module, def, &mut stack, stop);
         self.after.insert(key, result.clone());
         result
     }
@@ -289,7 +318,7 @@ impl MutationCache {
         let (def, _, _) = env.function(symbol)?;
         let module = env.module_of(symbol).unwrap_or_default().to_owned();
         stack.push(symbol.to_owned());
-        let result = Analysis::run(self, env, symbol, &module, def, stack, None);
+        let result = Analysis::run(self, env, symbol, &module, def, stack, None).map(|d| d.all());
         stack.pop();
         self.done.insert(symbol.to_owned(), result.clone());
         result
@@ -330,6 +359,10 @@ struct Analysis<'a, 'c> {
     /// Names bound in the function (parameters included).
     locals: BTreeSet<String>,
     mutated: BTreeSet<String>,
+    /// Parameter -> attributes given new values with `param.attr = value`.
+    attr_changes: BTreeMap<String, BTreeSet<String>>,
+    /// Parameters never rebound in the body.
+    stable: BTreeSet<String>,
     all: bool,
     stack: &'c mut Vec<String>,
     /// Where the run stopped: only what can run from there on counts.
@@ -349,7 +382,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
         def: &StmtFunctionDef,
         stack: &'c mut Vec<String>,
         stop: Option<TextRange>,
-    ) -> Mutated {
+    ) -> Option<MutationDetail> {
         for d in &def.decorator_list {
             let keep = dotted(&d.expression)
                 .is_some_and(|p| p.last().is_some_and(|last| KEEP_DECORATORS.contains(last)))
@@ -372,7 +405,8 @@ impl<'a, 'c> Analysis<'a, 'c> {
         {
             aliases.insert(name.clone(), BTreeSet::from([name.clone()]));
         }
-        let mut locals: BTreeSet<String> = aliases.keys().cloned().collect();
+        let params: BTreeSet<String> = aliases.keys().cloned().collect();
+        let mut locals = BTreeSet::new();
         {
             struct Stores<'x>(&'x mut BTreeSet<String>);
             impl Visitor<'_> for Stores<'_> {
@@ -411,6 +445,8 @@ impl<'a, 'c> Analysis<'a, 'c> {
             }
             Stores(&mut locals).visit_body(&def.body);
         }
+        let stable = params.difference(&locals).cloned().collect();
+        locals.extend(params);
         let mut a = Analysis {
             cache,
             env,
@@ -420,6 +456,8 @@ impl<'a, 'c> Analysis<'a, 'c> {
             locals,
             aliases,
             mutated: BTreeSet::new(),
+            attr_changes: BTreeMap::new(),
+            stable,
             all: false,
             stack,
             stop,
@@ -433,7 +471,15 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 return None;
             }
         }
-        Some(a.mutated)
+        let attrs = a
+            .attr_changes
+            .into_iter()
+            .filter(|(p, _)| !a.mutated.contains(p))
+            .collect();
+        Some(MutationDetail {
+            whole: a.mutated,
+            attrs,
+        })
     }
 
     /// Parameters an expression's value may refer to.
@@ -535,6 +581,17 @@ impl<'a, 'c> Analysis<'a, 'c> {
             Expr::Tuple(t) => t.elts.iter().for_each(|e| self.bind(e, refs)),
             Expr::List(t) => t.elts.iter().for_each(|e| self.bind(e, refs)),
             Expr::Starred(s) => self.bind(&s.value, refs),
+            // `param.attr = value`: only that attribute changes.
+            Expr::Attribute(at) if matches!(&*at.value, Expr::Name(n) if self.stable.contains(n.id.as_str())) => {
+                if self.active
+                    && let Expr::Name(n) = &*at.value
+                {
+                    self.attr_changes
+                        .entry(n.id.to_string())
+                        .or_default()
+                        .insert(at.attr.id.to_string());
+                }
+            }
             // Storing into something reachable from a parameter changes it.
             Expr::Attribute(_) | Expr::Subscript(_) => self.changes(target),
             _ => {}
@@ -893,7 +950,10 @@ impl Analysis<'_, '_> {
             }
             Stmt::AugAssign(a) => {
                 // `xs += ...` extends a list in place; `o.n += 1` stores.
-                self.changes(&a.target);
+                match a.target.as_ref() {
+                    Expr::Attribute(_) => self.bind(&a.target, &BTreeSet::new()),
+                    _ => self.changes(&a.target),
+                }
                 let v = self.refs(&a.value);
                 if let Expr::Name(_) = a.target.as_ref() {
                     self.bind(&a.target, &v);

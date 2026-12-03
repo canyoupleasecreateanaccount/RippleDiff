@@ -1,0 +1,102 @@
+"""A callee that stops before finishing after receiving an object, and that
+from there on only assigns attributes of that parameter (`p.attr = value`,
+`p.n += 1`), leaves those attributes unknown; the caller goes on and the
+other attributes stay known. Any other change to the object (a method call,
+a nested store, a container store) still stops the caller."""
+
+import os
+
+
+def opaque():
+    return os.urandom(2)
+
+
+class State:
+    def __init__(self, name):
+        self.name = name
+        self.token = None
+        self.count = 0
+        self.items = []
+
+
+def refresh(state):
+    if opaque():
+        state.token = "a"
+    else:
+        state.token = "b"
+    state.count += 1
+
+
+def refresh_deep(state):
+    if opaque():
+        state.items.append(1)
+
+
+def refresh_list(state):
+    if opaque():
+        state.items[0] = 1
+
+
+def ns_deep(n):
+    s = State(n)
+    refresh_deep(s)
+    return s.name
+
+
+def ns_list(n):
+    s = State(n)
+    refresh_list(s)
+    return s.name
+
+
+def refresh_then_known(state):
+    refresh(state)
+    state.token = "fixed"
+    state.count = 10
+    return state.name, state.token, state.count
+
+
+def refresh_name(state):
+    refresh(state)
+    return state.name.upper()
+
+
+def ns_name(n):
+    return refresh_name(State(n))
+
+
+def ns_known(n):
+    return refresh_then_known(State(n))
+
+
+def ns_hasattr(n):
+    s = State(n)
+    refresh(s)
+    return hasattr(s, "token"), len(s.items)
+
+
+class Session:
+    def __init__(self, user):
+        self.user = user
+        self.key = None
+
+    def login(self):
+        if opaque():
+            self.key = 1
+        self.logged = True
+
+    def greet(self):
+        self.login()
+        return "hi " + self.user
+
+
+def ns_method(u):
+    return Session(u).greet()
+
+
+CASES = [
+    ("ns_name", ["ann"]),
+    ("ns_known", ["bob"]),
+    ("ns_hasattr", ["cy"]),
+    ("ns_method", ["dee"]),
+]

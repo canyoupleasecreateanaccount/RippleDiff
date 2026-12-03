@@ -244,6 +244,15 @@ the callee stopped on is checked: changes made before the stop already
 happened in the simulated run. A stop inside a loop, `try` or `with`
 checks the whole statement, since its body may run again.
 
+When the only changes it may make to an argument are stores to that
+parameter's own attributes (`state.token = value`, `self.count += 1`) and
+the argument is a plain object of the analyzed code, those attributes
+become unknown and the caller goes on: reading one of them is unknown,
+the object's other attributes stay known, and a later assignment makes
+the attribute known again. Changes through another name, a nested
+attribute (`state.items[0] = 1`), a method or a call still stop the
+caller.
+
 A run that computed an unknown value its result does not depend on (an
 assignment to a variable read nowhere after) still ends with a value or
 an exception; the run's diagnostics then say that an exception Python

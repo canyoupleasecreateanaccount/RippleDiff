@@ -38,7 +38,8 @@ for entry, args in ns["CASES"]:
         try:
             r = ns[entry](*args)
             text = repr(r)
-            res = ["VALUE", text] if len(text) <= 4000 else ["SKIP", ""]
+            # Addresses (functions, generators) are not reproducible.
+            res = ["VALUE", text] if len(text) <= 4000 and " at 0x" not in text else ["SKIP", ""]
         except Exception as e:
             res = ["ERROR", type(e).__name__]
         finally:

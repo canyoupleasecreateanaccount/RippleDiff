@@ -48,6 +48,54 @@ impl EnumMember {
     }
 }
 
+/// Which dict class a dict value is.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum DictKind {
+    #[default]
+    Plain,
+    /// `collections.defaultdict` with its default factory (None: none).
+    Default(Value),
+    Counter,
+    Ordered,
+}
+
+/// The items of a dict and its class; derefs to the items.
+#[derive(Debug, PartialEq)]
+pub struct DictObj {
+    items: RefCell<Vec<(Value, Value)>>,
+    pub kind: DictKind,
+}
+
+impl std::ops::Deref for DictObj {
+    type Target = RefCell<Vec<(Value, Value)>>;
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+/// Which sequence class a list value is.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum ListKind {
+    #[default]
+    Plain,
+    /// `collections.deque` with its `maxlen`.
+    Deque(Option<usize>),
+}
+
+/// The items of a list and its class; derefs to the items.
+#[derive(Debug, PartialEq)]
+pub struct ListObj {
+    items: RefCell<Vec<Value>>,
+    pub kind: ListKind,
+}
+
+impl std::ops::Deref for ListObj {
+    type Target = RefCell<Vec<Value>>;
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     None,
@@ -56,11 +104,13 @@ pub enum Value {
     Float(f64),
     Str(Rc<str>),
     Enum(Rc<EnumMember>),
-    /// Mutable and shared, like a Python list object.
-    List(Rc<RefCell<Vec<Value>>>),
+    /// Mutable and shared, like a Python list object (or a
+    /// `collections.deque`).
+    List(Rc<ListObj>),
     Tuple(Rc<[Value]>),
-    /// Insertion-ordered (key, value) pairs; keys compare with Python `==`.
-    Dict(Rc<RefCell<Vec<(Value, Value)>>>),
+    /// Insertion-ordered (key, value) pairs; keys compare with Python `==`
+    /// (also `defaultdict`, `Counter` and `OrderedDict`).
+    Dict(Rc<DictObj>),
     /// `range(start, stop, step)`.
     Range(i64, i64, i64),
     /// An iterable-only snapshot: dict views, `enumerate`, `zip`.
@@ -356,7 +406,14 @@ impl Value {
     }
 
     pub fn list(items: Vec<Value>) -> Value {
-        Value::List(Rc::new(RefCell::new(items)))
+        Value::list_of(ListKind::Plain, items)
+    }
+
+    pub fn list_of(kind: ListKind, items: Vec<Value>) -> Value {
+        Value::List(Rc::new(ListObj {
+            items: RefCell::new(items),
+            kind,
+        }))
     }
 
     pub fn tuple(items: Vec<Value>) -> Value {
@@ -364,7 +421,14 @@ impl Value {
     }
 
     pub fn dict(items: Vec<(Value, Value)>) -> Value {
-        Value::Dict(Rc::new(RefCell::new(items)))
+        Value::dict_of(DictKind::Plain, items)
+    }
+
+    pub fn dict_of(kind: DictKind, items: Vec<(Value, Value)>) -> Value {
+        Value::Dict(Rc::new(DictObj {
+            items: RefCell::new(items),
+            kind,
+        }))
     }
 
     /// An independent copy of nested lists and dicts (for stub results,
@@ -383,18 +447,20 @@ impl Value {
                 if let Some(v) = memo.get(&key) {
                     return v.clone();
                 }
-                let out = Rc::new(RefCell::new(Vec::new()));
-                memo.insert(key, Value::List(out.clone()));
+                let out = Value::list_of(l.kind, Vec::new());
+                memo.insert(key, out.clone());
                 let items: Vec<Value> = l.borrow().iter().map(|v| v.copy_with(memo)).collect();
-                *out.borrow_mut() = items;
-                Value::List(out)
+                if let Value::List(cell) = &out {
+                    *cell.borrow_mut() = items;
+                }
+                out
             }
             Value::Dict(d) => {
                 let key = Rc::as_ptr(d) as *const u8 as usize;
                 if let Some(v) = memo.get(&key) {
                     return v.clone();
                 }
-                let out = Value::dict(Vec::new());
+                let out = Value::dict_of(d.kind.clone(), Vec::new());
                 memo.insert(key, out.clone());
                 let pairs: Vec<(Value, Value)> = d
                     .borrow()
@@ -451,9 +517,15 @@ impl Value {
             Value::Float(_) => "float",
             Value::Str(_) => "str",
             Value::Enum(m) => m.class_name(),
+            Value::List(l) if matches!(l.kind, ListKind::Deque(_)) => "deque",
             Value::List(_) => "list",
             Value::Tuple(_) => "tuple",
-            Value::Dict(_) => "dict",
+            Value::Dict(d) => match d.kind {
+                DictKind::Plain => "dict",
+                DictKind::Default(_) => "defaultdict",
+                DictKind::Counter => "Counter",
+                DictKind::Ordered => "OrderedDict",
+            },
             Value::Range(..) => "range",
             Value::View(k, _) => k.name(),
             Value::Object(o) => o.class_name(),
@@ -483,9 +555,15 @@ impl Value {
             Value::Float(_) => "float",
             Value::Str(_) => "str",
             Value::Enum(_) => "enum",
+            Value::List(l) if l.kind != ListKind::Plain => "deque",
             Value::List(_) => "list",
             Value::Tuple(_) => "tuple",
-            Value::Dict(_) => "dict",
+            Value::Dict(d) => match d.kind {
+                DictKind::Plain => "dict",
+                DictKind::Default(_) => "defaultdict",
+                DictKind::Counter => "Counter",
+                DictKind::Ordered => "OrderedDict",
+            },
             Value::Range(..) => "range",
             Value::View(k, _) => k.name(),
             Value::Object(_) => "object",
@@ -565,7 +643,7 @@ impl Value {
                 {
                     return true;
                 }
-                seq(&a.borrow(), &b.borrow(), seen)
+                a.kind == b.kind && seq(&a.borrow(), &b.borrow(), seen)
             }
             (Value::Tuple(a), Value::Tuple(b)) => seq(a, b, seen),
             (Value::View(ka, a), Value::View(kb, b)) => ka == kb && seq(a, b, seen),
@@ -593,6 +671,9 @@ impl Value {
                     ))
                 {
                     return true;
+                }
+                if a.kind != b.kind {
+                    return false;
                 }
                 let (a, b) = (a.borrow(), b.borrow());
                 a.len() == b.len()
@@ -710,12 +791,66 @@ fn join_repr(items: &[Value], depth: usize) -> String {
         .join(", ")
 }
 
+/// The items of a Counter in `most_common()` order: by count, largest
+/// first, ties in insertion order (insertion order when counts do not
+/// compare).
+pub fn counts_order(items: &[(Value, Value)]) -> Vec<(Value, Value)> {
+    let mut out = items.to_vec();
+    let comparable = out.iter().all(|(_, v)| {
+        matches!(
+            v,
+            Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::BigInt(_)
+        )
+    }) || out.iter().all(|(_, v)| matches!(v, Value::Str(_)));
+    if !comparable {
+        return out;
+    }
+    out.sort_by(|a, b| {
+        let gt = |x: &Value, y: &Value| {
+            matches!(compare(CmpOp::Gt, x, y), Flow::Value(Value::Bool(true)))
+        };
+        if gt(&b.1, &a.1) {
+            std::cmp::Ordering::Greater
+        } else if gt(&a.1, &b.1) {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    });
+    out
+}
+
 fn repr_at(v: &Value, depth: usize) -> String {
     if depth > MAX_DEPTH {
         return "...".into();
     }
     match v {
-        Value::List(l) => format!("[{}]", join_repr(&l.borrow(), depth)),
+        Value::List(l) => match l.kind {
+            ListKind::Plain => format!("[{}]", join_repr(&l.borrow(), depth)),
+            ListKind::Deque(None) => format!("deque([{}])", join_repr(&l.borrow(), depth)),
+            ListKind::Deque(Some(n)) => {
+                format!("deque([{}], maxlen={n})", join_repr(&l.borrow(), depth))
+            }
+        },
+        Value::Dict(d) if d.kind != DictKind::Plain => {
+            let pairs = match d.kind {
+                DictKind::Counter => counts_order(&d.borrow()),
+                _ => d.borrow().clone(),
+            };
+            let body = repr_at(&Value::dict(pairs), depth);
+            match &d.kind {
+                DictKind::Default(f) => format!("defaultdict({}, {body})", repr_at(f, depth + 1)),
+                k if d.borrow().is_empty() => format!(
+                    "{}()",
+                    match k {
+                        DictKind::Counter => "Counter",
+                        _ => "OrderedDict",
+                    }
+                ),
+                DictKind::Counter => format!("Counter({body})"),
+                _ => format!("OrderedDict({body})"),
+            }
+        }
         Value::Tuple(items) if items.len() == 1 => format!("({},)", repr_at(&items[0], depth + 1)),
         Value::Tuple(items) => format!("({})", join_repr(items, depth)),
         Value::Dict(d) => format!(
@@ -865,8 +1000,32 @@ fn float_repr(x: f64) -> String {
     }
 }
 
+/// A value whose repr includes an object address in CPython (functions,
+/// generators, coroutines, directly or inside containers).
+pub fn shows_address(v: &Value, depth: usize) -> bool {
+    if depth > 20 {
+        return false;
+    }
+    match v {
+        Value::Func(_) | Value::Gen(_) | Value::Coro(_) => true,
+        Value::List(l) => l.borrow().iter().any(|x| shows_address(x, depth + 1)),
+        Value::Tuple(items) => items.iter().any(|x| shows_address(x, depth + 1)),
+        Value::Set(items, _) => items.borrow().iter().any(|x| shows_address(x, depth + 1)),
+        Value::Dict(d) => {
+            matches!(&d.kind, DictKind::Default(f) if shows_address(f, depth + 1))
+                || d.borrow()
+                    .iter()
+                    .any(|(k, x)| shows_address(k, depth + 1) || shows_address(x, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 /// Python `str(v)`; `None` when it depends on something not modeled.
 pub fn to_str(v: &Value) -> Option<String> {
+    if shows_address(v, 0) {
+        return None;
+    }
     match v {
         Value::Str(s) => Some(s.to_string()),
         Value::Enum(m) => match m.kind {
@@ -2936,9 +3095,72 @@ fn compare_containers(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
         }
     };
     match (a, b) {
+        // A deque equals only a deque, and orders only against one.
+        (Value::List(x), Value::List(y))
+            if matches!(x.kind, ListKind::Deque(_)) != matches!(y.kind, ListKind::Deque(_)) =>
+        {
+            if ordering {
+                raise(
+                    "TypeError",
+                    &format!(
+                        "'{}' not supported between instances of '{}' and '{}'",
+                        match op {
+                            CmpOp::Lt => "<",
+                            CmpOp::LtE => "<=",
+                            CmpOp::Gt => ">",
+                            _ => ">=",
+                        },
+                        a.type_name(),
+                        b.type_name()
+                    ),
+                )
+            } else {
+                result(false)
+            }
+        }
         (Value::List(x), Value::List(y)) => {
             let (x, y) = (x.borrow().clone(), y.borrow().clone());
             seq_cmp(&x, &y)
+        }
+        // Two OrderedDicts compare in order.
+        (Value::Dict(x), Value::Dict(y))
+            if !ordering && x.kind == DictKind::Ordered && y.kind == DictKind::Ordered =>
+        {
+            let (x, y) = (x.borrow().clone(), y.borrow().clone());
+            if x.len() != y.len() {
+                return result(false);
+            }
+            for ((kx, vx), (ky, vy)) in x.iter().zip(&y) {
+                for (p, q) in [(kx, ky), (vx, vy)] {
+                    match equals_at(p, q, depth + 1) {
+                        Ok(true) => {}
+                        Ok(false) => return result(false),
+                        Err(e) => return e,
+                    }
+                }
+            }
+            result(true)
+        }
+        // Two Counters: a missing element counts as zero.
+        (Value::Dict(x), Value::Dict(y))
+            if !ordering && x.kind == DictKind::Counter && y.kind == DictKind::Counter =>
+        {
+            let (x, y) = (x.borrow().clone(), y.borrow().clone());
+            for (p, q) in [(&x, &y), (&y, &x)] {
+                for (k, v) in p {
+                    let other = match dict_find(q, k) {
+                        Ok(Some(i)) => q[i].1.clone(),
+                        Ok(None) => Value::Int(0),
+                        Err(e) => return e,
+                    };
+                    match equals_at(v, &other, depth + 1) {
+                        Ok(true) => {}
+                        Ok(false) => return result(false),
+                        Err(e) => return e,
+                    }
+                }
+            }
+            result(true)
         }
         (Value::Tuple(x), Value::Tuple(y)) => seq_cmp(x, y),
         (Value::Dict(x), Value::Dict(y)) if !ordering => {
@@ -3122,7 +3344,7 @@ pub fn set_subset(a: &[Value], b: &[Value]) -> Result<bool, Flow> {
 }
 
 /// `d[key] = value`.
-pub fn dict_set(d: &Rc<RefCell<Vec<(Value, Value)>>>, key: Value, value: Value) -> Flow {
+pub fn dict_set(d: &Rc<DictObj>, key: Value, value: Value) -> Flow {
     let found = match dict_find(&d.borrow(), &key) {
         Ok(f) => f,
         Err(e) => return e,

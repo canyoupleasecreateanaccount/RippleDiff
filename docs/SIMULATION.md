@@ -87,6 +87,17 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `ensure_ascii`, `allow_nan`; CPython's key conversion and errors) and
   `json.loads` (errors are `JSONDecodeError`, a `ValueError`).
 - `dataclasses.replace`, `asdict`, `astuple`, `is_dataclass`.
+- `collections`: `defaultdict` (missing keys call the factory),
+  `Counter` (missing keys count 0; `most_common`, `elements`, `total`,
+  `update`/`subtract`, `+ - | &` of Counters, Counter equality),
+  `OrderedDict` (`move_to_end`, `popitem(last=...)`, order-sensitive
+  equality between OrderedDicts) and `deque` (`appendleft`, `popleft`,
+  `extendleft`, `rotate`, `maxlen`, no slicing), with CPython's reprs,
+  `type()` and `isinstance`. Mixing them with other operands in operators
+  other than these is unknown.
+
+`repr()` and `str()` of functions, generators and coroutines (also inside
+containers) are unknown: CPython prints their address.
 
 A `for` loop over a list follows the list as the body changes it (items
 appended are visited, removed ones are skipped); a dict or set whose size

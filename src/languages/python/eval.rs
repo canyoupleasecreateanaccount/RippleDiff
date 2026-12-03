@@ -25,7 +25,7 @@ use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Number, Operator, Stmt, Una
 use ruff_text_size::{Ranged, TextRange};
 
 mod stdlib;
-pub use stdlib::PURE_STDLIB_CALLS;
+pub use stdlib::{COLLECTION_CALLS, PURE_STDLIB_CALLS};
 
 use super::ParsedModule;
 use super::enums::{EnumIndex, dotted};
@@ -1289,7 +1289,10 @@ impl<'s> Interp<'s> {
                             "item update on an unknown container or key".into(),
                         ));
                     };
-                    let old = self.flow(value::index(&obj, &key))?;
+                    let old = match self.collection_index(&obj, &key, depth) {
+                        Some(r) => r?,
+                        None => self.flow(value::index(&obj, &key))?,
+                    };
                     let rhs = self.eval(f, &s.value, depth);
                     let v = rhs.and_then(|r| self.binop(s.op, old, r));
                     let label = f.module.text[s.target.range()].to_owned();
@@ -1358,6 +1361,31 @@ impl<'s> Interp<'s> {
                     let rhs = self.eval(f, &s.value, depth);
                     // `items += other` extends a list in place (aliases see it).
                     let v = match (&old, &rhs, s.op) {
+                        // `dq += xs` extends a deque in place (keeping maxlen).
+                        (Some(o @ Value::List(l)), Ok(Some(r)), Operator::Add)
+                            if l.kind != value::ListKind::Plain =>
+                        {
+                            let r = r.clone();
+                            let o = o.clone();
+                            self.collection_method(&o, "extend", &[Some(r)], &[], depth)
+                                .unwrap_or(Ok(None))
+                                .map(|x| x.map(|_| o))
+                        }
+                        // `c += d` on Counters changes `c` in place.
+                        (Some(o @ Value::Dict(d)), Ok(Some(r)), op)
+                            if d.kind == value::DictKind::Counter =>
+                        {
+                            let (o, r) = (o.clone(), r.clone());
+                            match self.collection_binop(op, &o, &r) {
+                                Some(Ok(Some(Value::Dict(new)))) => {
+                                    let items = new.borrow().clone();
+                                    *d.borrow_mut() = items;
+                                    Ok(Some(o))
+                                }
+                                Some(other) => other,
+                                None => self.binop(op, Some(o), Some(r)),
+                            }
+                        }
                         (Some(Value::List(l)), Ok(Some(r)), Operator::Add) => {
                             match self.iterate(r) {
                                 Ok(more) => {
@@ -2018,6 +2046,9 @@ impl<'s> Interp<'s> {
         let (Some(l), Some(r)) = (l, r) else {
             return Ok(None);
         };
+        if let Some(res) = self.collection_binop(op, &l, &r) {
+            return res;
+        }
         let op = match op {
             Operator::Add => BinOp::Add,
             Operator::Sub => BinOp::Sub,
@@ -2383,6 +2414,9 @@ impl<'s> Interp<'s> {
                     {
                         return Ok(Some(builtin_func(&full)));
                     }
+                    if COLLECTION_CALLS.contains(&full.as_str()) {
+                        return Ok(Some(Value::Class(full.as_str().into())));
+                    }
                     // `mod.Class`, `mod.function` through a module alias.
                     if parts.len() > 1
                         && (self.snap.enums().records.contains_key(&full)
@@ -2662,6 +2696,14 @@ impl<'s> Interp<'s> {
                     let (Some(lo), Some(hi), Some(st)) = (lo, hi, st) else {
                         return Ok(None);
                     };
+                    if let Value::List(l) = &obj
+                        && l.kind != value::ListKind::Plain
+                    {
+                        return Err(Abort::Raise {
+                            exc: "TypeError".into(),
+                            msg: "sequence index must be integer, not 'slice'".into(),
+                        });
+                    }
                     return self.flow(value::slice(&obj, &lo, &hi, &st));
                 }
                 let Some(key) = self.eval(f, &s.slice, depth)? else {
@@ -2669,6 +2711,9 @@ impl<'s> Interp<'s> {
                 };
                 if has_method(self.snap, &obj, "__getitem__") {
                     return self.call_dunder(&obj, "__getitem__", vec![Some(key)]);
+                }
+                if let Some(r) = self.collection_index(&obj, &key, depth) {
+                    return r;
                 }
                 self.flow(value::index(&obj, &key))
             }
@@ -3578,6 +3623,14 @@ impl<'s> Interp<'s> {
     }
 
     fn str_of(&mut self, v: &Value, repr: bool) -> R<Option<String>> {
+        // CPython shows functions, generators and coroutines with their
+        // address, which is not reproducible.
+        if value::shows_address(v, 0) {
+            self.unknown(
+                "the repr of a function or generator shows its address, which is not reproducible",
+            );
+            return Ok(None);
+        }
         if let Value::Class(c) = v
             && self.enum_class(v)
         {
@@ -3837,6 +3890,14 @@ impl<'s> Interp<'s> {
                 )
             {
                 return Some(Value::Class(text.as_str().into()));
+            }
+            // `from collections import Counter`, `from json import dumps`.
+            if COLLECTION_CALLS.contains(&full.as_str()) {
+                return Some(Value::Class(full.as_str().into()));
+            }
+            if OPERATOR_CALLS.contains(&full.as_str()) || PURE_STDLIB_CALLS.contains(&full.as_str())
+            {
+                return Some(builtin_func(&full));
             }
             return None;
         }
@@ -4115,6 +4176,17 @@ impl<'s> Interp<'s> {
                     }),
                     Err(None) => Ok(None),
                 }
+            }
+            Value::Class(c) if COLLECTION_CALLS.contains(&&**c) => {
+                if args.iter().any(Option::is_none) || kwargs.iter().any(|(_, v)| v.is_none()) {
+                    return Ok(None);
+                }
+                let known = args.into_iter().flatten().collect();
+                let kwargs = kwargs
+                    .into_iter()
+                    .map(|(k, v)| (k, v.unwrap_or(Value::None)))
+                    .collect();
+                self.collection_construct(c, known, kwargs, depth)
             }
             Value::Class(c) => {
                 if args.iter().any(Option::is_none) || !kwargs.is_empty() {
@@ -4785,8 +4857,14 @@ impl<'s> Interp<'s> {
                 ("str", Value::Enum(m)) => m.kind == value::EnumKind::Str,
                 ("float", Value::Float(_))
                 | ("bool", Value::Bool(_))
-                | ("list", Value::List(_))
                 | ("dict", Value::Dict(_)) => true,
+                ("list", Value::List(l)) => l.kind == value::ListKind::Plain,
+                ("collections.deque", Value::List(l)) => l.kind != value::ListKind::Plain,
+                ("collections.Counter", Value::Dict(d)) => d.kind == value::DictKind::Counter,
+                ("collections.OrderedDict", Value::Dict(d)) => d.kind == value::DictKind::Ordered,
+                ("collections.defaultdict", Value::Dict(d)) => {
+                    matches!(d.kind, value::DictKind::Default(_))
+                }
                 ("tuple", Value::Tuple(_)) => true,
                 ("set", Value::Set(_, false)) | ("frozenset", Value::Set(_, true)) => true,
                 ("object", _) => true,
@@ -5262,6 +5340,9 @@ impl<'s> Interp<'s> {
     fn builtin_known(&mut self, builtin: &str, known: Vec<Value>, depth: usize) -> R<Val> {
         if PURE_STDLIB_CALLS.contains(&builtin) {
             return self.pure_stdlib_call(builtin, known, Vec::new(), depth);
+        }
+        if COLLECTION_CALLS.contains(&builtin) {
+            return self.collection_construct(builtin, known, Vec::new(), depth);
         }
         match (builtin, known.as_slice()) {
                 ("min" | "max" | "sum" | "sorted" | "list" | "tuple", [one]) => {
@@ -6240,6 +6321,7 @@ impl<'s> Interp<'s> {
                     || MATH_CALLS.contains(&full.as_str())
                     || OPERATOR_CALLS.contains(&full.as_str())
                     || PURE_STDLIB_CALLS.contains(&full.as_str())
+                    || COLLECTION_CALLS.contains(&full.as_str())
             });
         // A callee that is a value: a local holding a function or class,
         // or an expression such as `make()(x)`.
@@ -6558,6 +6640,9 @@ impl<'s> Interp<'s> {
             if PURE_STDLIB_CALLS.contains(&name.as_str()) {
                 return self.pure_stdlib_call(&name, args, kwargs, depth);
             }
+            if COLLECTION_CALLS.contains(&name.as_str()) {
+                return self.collection_construct(&name, args, kwargs, depth);
+            }
             return self.flow(stdlib_construct(&name, &args, &kwargs));
         }
         if let Some((
@@ -6812,6 +6897,9 @@ impl<'s> Interp<'s> {
         if let Some((Some(obj), method)) = &receiver
             && matches!(obj, Value::List(_) | Value::Dict(_) | Value::Set(..))
         {
+            if let Some(r) = self.collection_method(obj, method, &args, &kwargs, depth) {
+                return r;
+            }
             // d.update(other, key=value): keywords become str keys.
             if let (Value::Dict(d), "update") = (obj, method.as_str())
                 && args.len() <= 1
@@ -8596,6 +8684,9 @@ const MUTATING_METHODS: &[&str] = &[
     "appendleft",
     "extendleft",
     "popleft",
+    "rotate",
+    "move_to_end",
+    "subtract",
     "__setitem__",
     "__delitem__",
     "difference_update",
@@ -8769,6 +8860,10 @@ fn class_of(v: &Value) -> String {
         Value::DateTime(_) => "datetime.datetime".into(),
         Value::TimeDelta(_) => "datetime.timedelta".into(),
         Value::None => "NoneType".into(),
+        Value::List(l) if l.kind != value::ListKind::Plain => "collections.deque".into(),
+        Value::Dict(d) if d.kind != value::DictKind::Plain => {
+            format!("collections.{}", v.type_name())
+        }
         other => other.type_name().to_owned(),
     }
 }

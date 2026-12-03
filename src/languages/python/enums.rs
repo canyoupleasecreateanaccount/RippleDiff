@@ -45,6 +45,8 @@ pub enum Lit {
     TimeDelta([i64; 3]),
     /// A set (false) or frozenset (true) of unique items.
     Set(Vec<Lit>, bool),
+    /// A builtin type as a value (`string_types = (str,)`).
+    Class(String),
 }
 
 impl Lit {
@@ -58,6 +60,7 @@ impl Lit {
             Lit::Str(s) => Value::str(s),
             Lit::List(items) => Value::list(items.iter().map(Lit::value).collect()),
             Lit::Tuple(items) => Value::tuple(items.iter().map(Lit::value).collect()),
+            Lit::Class(c) => Value::Class(c.as_str().into()),
             Lit::Dict(items) => {
                 Value::dict(items.iter().map(|(k, v)| (k.value(), v.value())).collect())
             }
@@ -349,6 +352,23 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
 
 /// Value of a constant expression: literals, unary and binary operators,
 /// and earlier constants of the same module.
+/// Builtin types a module constant may hold as values.
+const BUILTIN_TYPES: &[&str] = &[
+    "int",
+    "float",
+    "str",
+    "bool",
+    "bytes",
+    "bytearray",
+    "list",
+    "tuple",
+    "dict",
+    "set",
+    "frozenset",
+    "type",
+    "object",
+];
+
 fn const_eval(
     expr: &Expr,
     known: &BTreeMap<String, Lit>,
@@ -357,6 +377,13 @@ fn const_eval(
     use super::value::{BinOp, Flow, binop, negate};
     if let Some(l) = literal(expr) {
         return Some(l.value());
+    }
+    if let Expr::Name(n) = expr
+        && BUILTIN_TYPES.contains(&n.id.as_str())
+        && !aliases.contains_key(n.id.as_str())
+        && !known.contains_key(n.id.as_str())
+    {
+        return Some(Value::Class(n.id.as_str().into()));
     }
     let flow = match expr {
         Expr::Call(c) => {
@@ -612,6 +639,7 @@ impl Lit {
                 d.micro as i64,
             ]),
             Value::TimeDelta(d) => Lit::TimeDelta([d.days, d.seconds, d.micro]),
+            Value::Class(c) if BUILTIN_TYPES.contains(&&**c) => Lit::Class(c.to_string()),
             Value::Enum(_)
             | Value::Range(..)
             | Value::View(..)
@@ -627,9 +655,11 @@ impl Lit {
 fn module_constants(m: &ParsedModule, aliases: &BTreeMap<String, String>) -> BTreeMap<String, Lit> {
     use ruff_python_ast::visitor::Visitor;
     let mut stores = Stores::default();
-    stores.visit_body(&m.ast.body);
+    for stmt in super::effective_body(&m.ast.body) {
+        stores.visit_stmt(stmt);
+    }
     let mut out = BTreeMap::new();
-    for stmt in &m.ast.body {
+    for stmt in super::effective_body(&m.ast.body) {
         let (name, value) = match stmt {
             Stmt::Assign(a) => match a.targets.as_slice() {
                 [Expr::Name(n)] => (n.id.as_str(), a.value.as_ref()),
@@ -649,6 +679,9 @@ fn module_constants(m: &ParsedModule, aliases: &BTreeMap<String, String>) -> BTr
             .and_then(Lit::from_value)
         {
             out.insert(name.to_owned(), lit);
+        } else if let Some(b) = super::version_truth(value, &m.ast.body, 0) {
+            // `PY2 = sys.version_info[0] == 2`
+            out.insert(name.to_owned(), Lit::Bool(b));
         }
     }
     out
@@ -663,7 +696,9 @@ fn module_state(
 ) -> (BTreeMap<String, ModuleObject>, BTreeMap<String, Lit>) {
     use ruff_python_ast::visitor::Visitor;
     let mut stores = Stores::default();
-    stores.visit_body(&m.ast.body);
+    for stmt in super::effective_body(&m.ast.body) {
+        stores.visit_stmt(stmt);
+    }
     let mut objects = BTreeMap::new();
     let mut initials = BTreeMap::new();
     let lit = |e: &Expr| {
@@ -671,7 +706,7 @@ fn module_state(
             .as_ref()
             .and_then(Lit::from_value)
     };
-    for stmt in &m.ast.body {
+    for stmt in super::effective_body(&m.ast.body) {
         let (name, value) = match stmt {
             Stmt::Assign(a) => match a.targets.as_slice() {
                 [Expr::Name(n)] => (n.id.as_str(), a.value.as_ref()),
@@ -781,7 +816,7 @@ fn absolute(current: &str, package: bool, level: u32, module: Option<&str>) -> O
 
 fn module_aliases(name: &str, m: &ParsedModule) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for stmt in &m.ast.body {
+    for stmt in super::effective_body(&m.ast.body) {
         match stmt {
             Stmt::Import(i) => {
                 for a in &i.names {
@@ -923,7 +958,7 @@ impl EnumIndex {
         for (name, m) in modules {
             let aliases = module_aliases(name, m);
             let constants = module_constants(m, &aliases);
-            for stmt in &m.ast.body {
+            for stmt in super::effective_body(&m.ast.body) {
                 let (target, value) = match stmt {
                     Stmt::Assign(a) => match a.targets.as_slice() {
                         [Expr::Name(n)] => (n.id.as_str(), a.value.as_ref()),
@@ -961,10 +996,8 @@ impl EnumIndex {
                             n.id.as_str(),
                             "int" | "float" | "str" | "bool" | "bytes" | "bytearray" | "list"
                                 | "tuple" | "dict" | "set" | "frozenset" | "type" | "object"
-                        ) && m
-                            .ast
-                            .body
-                            .iter()
+                        ) && super::effective_body(&m.ast.body)
+                            .into_iter()
                             .filter(|s| matches!(s, Stmt::Assign(a) if a.targets.iter().any(|t| matches!(t, Expr::Name(x) if x.id.as_str() == target))))
                             .count()
                             == 1
@@ -994,18 +1027,22 @@ impl EnumIndex {
         let stars: Vec<(String, String)> = modules
             .iter()
             .flat_map(|(name, m)| {
-                m.ast.body.iter().filter_map(move |stmt| match stmt {
-                    Stmt::ImportFrom(f) if f.names.iter().any(|a| a.name.id.as_str() == "*") => {
-                        absolute(
-                            name,
-                            is_package(m),
-                            f.level,
-                            f.module.as_ref().map(|x| x.id.as_str()),
-                        )
-                        .map(|base| (name.clone(), base))
-                    }
-                    _ => None,
-                })
+                super::effective_body(&m.ast.body)
+                    .into_iter()
+                    .filter_map(move |stmt| match stmt {
+                        Stmt::ImportFrom(f)
+                            if f.names.iter().any(|a| a.name.id.as_str() == "*") =>
+                        {
+                            absolute(
+                                name,
+                                is_package(m),
+                                f.level,
+                                f.module.as_ref().map(|x| x.id.as_str()),
+                            )
+                            .map(|base| (name.clone(), base))
+                        }
+                        _ => None,
+                    })
             })
             .collect();
         for _ in 0..3 {
@@ -1031,7 +1068,7 @@ impl EnumIndex {
         for _ in 0..4 {
             let before = index.classes.len();
             for (name, m) in modules {
-                for stmt in &m.ast.body {
+                for stmt in super::effective_body(&m.ast.body) {
                     if let Stmt::ClassDef(c) = stmt {
                         let symbol = format!("{name}.{}", c.name.id);
                         if !index.classes.contains_key(&symbol)
@@ -1063,7 +1100,7 @@ impl EnumIndex {
             }
         }
         for (name, m) in modules {
-            for stmt in &m.ast.body {
+            for stmt in super::effective_body(&m.ast.body) {
                 if let Stmt::ClassDef(c) = stmt {
                     let symbol = format!("{name}.{}", c.name.id);
                     if !index.classes.contains_key(&symbol) {

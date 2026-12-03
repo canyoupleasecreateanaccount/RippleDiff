@@ -3980,6 +3980,9 @@ impl<'s> Interp<'s> {
             {
                 return Some(Value::Class(text.as_str().into()));
             }
+            if abc_name(&full).is_some() {
+                return Some(Value::Class(full.as_str().into()));
+            }
             // `from collections import Counter`, `from json import dumps`.
             if COLLECTION_CALLS.contains(&full.as_str()) {
                 return Some(Value::Class(full.as_str().into()));
@@ -4888,6 +4891,7 @@ impl<'s> Interp<'s> {
                 Some(full)
                     if self.snap.enums().records.contains_key(&full)
                         || self.snap.enums().classes.contains_key(&full)
+                        || abc_name(&full).is_some()
                         || matches!(
                             full.as_str(),
                             "datetime.date"
@@ -4991,7 +4995,28 @@ impl<'s> Interp<'s> {
                 _ => false,
             }
         };
-        Ok(Some(Some(Value::Bool(names.iter().any(|n| is(n))))))
+        // ABCs of `collections.abc`: decided for builtin values; objects
+        // may register or implement the protocol, so they stay unknown.
+        let mut any = false;
+        for n in &names {
+            let hit = match abc_name(n) {
+                Some(abc) => match abc_isinstance(abc, &v) {
+                    Some(b) => b,
+                    None => {
+                        return Ok(Some(self.unknown(format!(
+                            "isinstance() of a {} against {abc} is not known",
+                            v.type_name()
+                        ))));
+                    }
+                },
+                None => is(n),
+            };
+            if hit {
+                any = true;
+                break;
+            }
+        }
+        Ok(Some(Some(Value::Bool(any))))
     }
 
     /// `obj[key] = v` for lists and dicts.
@@ -9045,4 +9070,76 @@ fn find_lambda(root: AnyNodeRef<'_>, range: TextRange) -> Option<&ast::ExprLambd
     let mut f = Finder { range, found: None };
     root.visit_source_order(&mut f);
     f.found
+}
+
+/// The ABC a symbol names: `collections.abc.Mapping` (also through
+/// `typing`).
+fn abc_name(full: &str) -> Option<&str> {
+    let short = full
+        .strip_prefix("collections.abc.")
+        .or_else(|| full.strip_prefix("typing."))?;
+    ABCS.contains(&short).then_some(short)
+}
+
+const ABCS: &[&str] = &[
+    "Mapping",
+    "MutableMapping",
+    "Sequence",
+    "MutableSequence",
+    "Set",
+    "MutableSet",
+    "Iterable",
+    "Iterator",
+    "Generator",
+    "Collection",
+    "Container",
+    "Sized",
+    "Reversible",
+    "Hashable",
+    "Callable",
+];
+
+/// `isinstance(v, abc)` for builtin values (None: not known, e.g. objects).
+fn abc_isinstance(abc: &str, v: &Value) -> Option<bool> {
+    use value::ObjectKind;
+    let named_tuple = matches!(v, Value::Object(o) if o.kind == ObjectKind::NamedTuple);
+    let sequence = matches!(
+        v,
+        Value::Str(_) | Value::Tuple(_) | Value::Range(..) | Value::List(_)
+    ) || named_tuple;
+    let collection = sequence || matches!(v, Value::Dict(_) | Value::Set(..));
+    let scalar = matches!(
+        v,
+        Value::None
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::Float(_)
+            | Value::Decimal(_)
+            | Value::Date(_)
+            | Value::DateTime(_)
+            | Value::TimeDelta(_)
+    );
+    if !(collection || scalar || matches!(v, Value::Gen(_) | Value::Func(_) | Value::Class(_))) {
+        return None;
+    }
+    let generator = matches!(v, Value::Gen(_));
+    Some(match abc {
+        "Mapping" | "MutableMapping" => matches!(v, Value::Dict(_)),
+        "Sequence" => sequence,
+        "MutableSequence" => matches!(v, Value::List(_)),
+        "Set" => matches!(v, Value::Set(..)),
+        "MutableSet" => matches!(v, Value::Set(_, false)),
+        "Iterable" => collection || generator,
+        "Iterator" | "Generator" => generator,
+        "Collection" | "Container" | "Sized" => collection,
+        "Reversible" => sequence || matches!(v, Value::Dict(_)),
+        "Hashable" => match v {
+            Value::List(_) | Value::Dict(_) => false,
+            Value::Set(_, frozen) => *frozen,
+            _ => true,
+        },
+        "Callable" => matches!(v, Value::Func(_) | Value::Class(_)),
+        _ => return None,
+    })
 }

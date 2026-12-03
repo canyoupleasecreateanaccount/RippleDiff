@@ -16,6 +16,7 @@ pub mod eval;
 pub mod flow;
 pub mod mutation;
 pub mod paths;
+pub mod stdlib_names;
 pub mod unicode;
 pub mod value;
 
@@ -390,6 +391,77 @@ fn index_nested(
     path.pop();
 }
 
+/// The module statements Python 3 runs at import, as far as they can be
+/// told statically: the taken branch of a version check (`if PY2:`), and
+/// the `try` body of `try: import ... except ImportError:` when every
+/// import there is from the standard library or relative to the package.
+/// Other statements are kept as they are.
+pub fn effective_body(body: &[Stmt]) -> Vec<&Stmt> {
+    fn walk<'a>(stmts: &'a [Stmt], module: &'a [Stmt], out: &mut Vec<&'a Stmt>) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::If(s) => match taken_branch(s, module) {
+                    Some(Some(b)) => walk(b, module, out),
+                    Some(None) => {}
+                    None => out.push(stmt),
+                },
+                Stmt::Try(t) if import_guard_succeeds(t) => {
+                    walk(&t.body, module, out);
+                    walk(&t.orelse, module, out);
+                    walk(&t.finalbody, module, out);
+                }
+                _ => out.push(stmt),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(body, body, &mut out);
+    out
+}
+
+/// `try:` with only imports and simple assignments, handled by `except
+/// ImportError` (or `ModuleNotFoundError`), whose imports cannot fail.
+fn import_guard_succeeds(t: &ruff_python_ast::StmtTry) -> bool {
+    use ruff_python_ast::{ExceptHandler, Expr};
+    if t.handlers.is_empty() || t.is_star {
+        return false;
+    }
+    let import_error = |e: &Expr| matches!(e, Expr::Name(n) if matches!(n.id.as_str(), "ImportError" | "ModuleNotFoundError"));
+    let handles_import = t.handlers.iter().all(|h| {
+        let ExceptHandler::ExceptHandler(h) = h;
+        match h.type_.as_deref() {
+            Some(Expr::Tuple(tu)) => tu.elts.iter().all(import_error),
+            Some(e) => import_error(e),
+            None => false,
+        }
+    });
+    let stdlib = |name: &str| {
+        let top = name.split('.').next().unwrap_or(name);
+        stdlib_names::STDLIB_MODULES.contains(&top)
+    };
+    let mut any_import = false;
+    for st in &t.body {
+        match st {
+            Stmt::Import(i) => {
+                any_import = true;
+                if !i.names.iter().all(|a| stdlib(a.name.id.as_str())) {
+                    return false;
+                }
+            }
+            Stmt::ImportFrom(f) => {
+                any_import = true;
+                let ok = f.level > 0 || f.module.as_ref().is_some_and(|m| stdlib(m.id.as_str()));
+                if !ok || f.names.iter().any(|a| a.name.id.as_str() == "*") {
+                    return false;
+                }
+            }
+            Stmt::Assign(_) | Stmt::AnnAssign(_) | Stmt::Pass(_) => {}
+            _ => return false,
+        }
+    }
+    handles_import && any_import
+}
+
 /// The block of `s` that Python 3 runs when every test up to it is a
 /// version check: `Some(Some(block))`, `Some(None)` when no branch runs,
 /// `None` when a test is not decidable.
@@ -409,7 +481,7 @@ fn taken_branch<'a>(s: &'a ruff_python_ast::StmtIf, module: &[Stmt]) -> Option<O
 
 /// Whether `e` is true on Python 3.8 or later, for the version checks
 /// compatibility code uses; `None` for anything else.
-fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u8) -> Option<bool> {
+pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u8) -> Option<bool> {
     use ruff_python_ast::{CmpOp, Expr, Number, UnaryOp};
     if depth > 4 {
         return None;
@@ -468,6 +540,12 @@ fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u8) -> Optio
         Expr::Compare(c) if c.ops.len() == 1 => {
             let side = match &c.operands[0] {
                 l if is_version_info(l) => Side::Tuple,
+                // `sys.version_info[:2]`
+                Expr::Subscript(s)
+                    if is_version_info(&s.value) && matches!(&*s.slice, Expr::Slice(_)) =>
+                {
+                    Side::Tuple
+                }
                 Expr::Subscript(s)
                     if is_version_info(&s.value) && small_int(&s.slice) == Some(0) =>
                 {
@@ -485,7 +563,9 @@ fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u8) -> Optio
                     let Expr::Tuple(t) = right else { return None };
                     let parts: Option<Vec<i64>> = t.elts.iter().map(small_int).collect();
                     match parts?.as_slice() {
-                        [major] if *major != 3 => 3.cmp(major),
+                        // (3, x, ...) is greater than (3,).
+                        [3] => std::cmp::Ordering::Greater,
+                        [major] => 3.cmp(major),
                         [3, minor] if *minor <= 8 => {
                             // 3.8+ against (3, m): greater, or equal only
                             // at 3.m itself, which a tuple prefix never is.

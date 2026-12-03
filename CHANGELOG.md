@@ -4,6 +4,7 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ## Unreleased
 
+- Module names assigned once from any expression (`TABLE = build_table()`, `FLAGS = {True: ON, False: OFF}`, `DEBUG = os.getenv(...) == "1"`) are computed the first time a run reads them, as the import would have; names a decorator, attribute store or import-time method call may change stay unknown (module expressions battery). Fixed: the report bundle lacked the module of a module-level object imported from another module (`from pkg.tables import TABLE`), so the report's simulation gave UNKNOWN where the CLI gave a value.
 - Module constants unpacked from a tuple, list or `range` (`COMPARABLE, CALLABLE, OTHER = range(3)`, `A, B = "x", 2`) are known, and Python 2 compatibility guards (`try: basestring except NameError: basestring = str`, `text = unicode`, `range = xrange`) take the handler Python 3 runs (module compat battery, 22 cases).
 - A generator function that changes state runs when its call is read whole right away (`list(w.walk())`, `sorted(...)`, `sum(...)`, `"-".join(...)`): nothing else runs in between, so the order of side effects is Python's (generators battery). Stopped-callee reasons name the first unknown value.
 - Module constants built from platform constants (`WINDOWS = sys.platform == "win32"`, `os.sep`, `from os import sep`) and from Enum members (`DEFAULT = Color.RED`, `{"red": Color.RED}`, `(Level.LOW, Level.HIGH)`) are known (environment and constants batteries).

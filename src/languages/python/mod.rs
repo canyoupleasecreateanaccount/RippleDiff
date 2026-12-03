@@ -1247,6 +1247,9 @@ impl eval::SimEnv for PythonSnapshot {
             .find(|s| s.symbol == symbol)
             .map(|s| s.module.as_str())
     }
+    fn parsed_module(&self, name: &str) -> Option<&ParsedModule> {
+        self.modules.get(name)
+    }
 }
 
 impl PythonSnapshot {

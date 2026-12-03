@@ -164,6 +164,15 @@ run assigns to it; a module-level object built by a constructor call with
 constant arguments (`MISSING = object()`, `RAISE = Sentinel("RAISE")`) is
 built once per run, so `x is MISSING` and defaults such as
 `default=MISSING` keep its identity.
+Any other module name assigned once and never changed in place
+(`TABLE = build_table()`, `FLAGS = {True: ON, False: OFF}`, `DEBUG =
+os.getenv(...) == "1"`) is computed from its expression the first time a
+run reads it, as the import would have, and kept for the rest of the run.
+A name that a decorator, an attribute store or a method call run at
+import time may change (`REGISTRY` filled by `@register`, `app.config =
+...`), in any module, is not computed and stays unknown; so is one whose
+expression is unknown, with the reason (`module-level X: ...`). The report
+bundle carries the modules those expressions need.
 
 ## Inputs Explore builds
 

@@ -1,0 +1,69 @@
+"""Module names assigned once from an expression the evaluator computes
+when a run first reads them, as the import would have: calls of the
+analyzed code, instances of its classes, builtins, the environment. A
+name that a decorator or a function changes is not computed."""
+
+import os
+
+DEBUG = os.getenv("APP_DEBUG", "0") == "1"
+BOOL_MAP = {True: "yes", False: "no"}
+
+
+class Filter:
+    def __init__(self, v):
+        self.v = v
+
+    def __call__(self):
+        return self.v
+
+
+ALWAYS = Filter(True)
+NEVER = Filter(False)
+_bool_to_filter = {True: ALWAYS, False: NEVER}
+
+
+def build_table():
+    return {i: i * i for i in range(5)}
+
+
+TABLE = build_table()
+NAMES = sorted(["b", "a", "c"])
+COMMANDS = {"run": len, "show": str.upper}
+REGISTRY = {}
+
+
+def register(f):
+    REGISTRY[f.__name__] = f
+    return f
+
+
+@register
+def hello():
+    return 1
+
+
+SEP = "-".join(["a", "b"])
+LIMIT = max(3, 7)
+
+
+def to_filter(b):
+    return _bool_to_filter[b]()
+
+
+def square(n):
+    return TABLE.get(n), NAMES, SEP, LIMIT, DEBUG, BOOL_MAP[n > 2]
+
+
+def command(name, arg):
+    return COMMANDS[name](arg)
+
+
+CASES = [
+    ("to_filter", [True]),
+    ("to_filter", [False]),
+    ("square", [3]),
+    ("square", [9]),
+    ("command", ["run", "abc"]),
+    ("command", ["show", "abc"]),
+    ("command", ["nope", "abc"]),
+]

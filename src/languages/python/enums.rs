@@ -172,6 +172,11 @@ pub struct EnumIndex {
     /// Initial values of module names that functions rebind with `global`.
     #[serde(default)]
     pub global_initials: BTreeMap<String, Lit>,
+    /// Other module names assigned once, never changed in place, by full
+    /// symbol: the byte range of the assigned expression, which the
+    /// evaluator computes when a run first reads the name.
+    #[serde(default)]
+    pub module_exprs: BTreeMap<String, [u32; 2]>,
 }
 
 /// A module-level object built by a constructor call with constant
@@ -328,6 +333,9 @@ struct Stores {
     unsafe_names: std::collections::BTreeSet<String>,
     /// Names some function declares `global`.
     globals: std::collections::BTreeSet<String>,
+    /// Names whose object may change: attribute stores (`app.x = 1`),
+    /// decorators (`@registry.add`) and method calls run at import time.
+    changed: std::collections::BTreeSet<String>,
     depth: u32,
 }
 
@@ -363,6 +371,20 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
                 }
             }
             Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {
+                let decorators = match stmt {
+                    Stmt::FunctionDef(f) => &f.decorator_list,
+                    Stmt::ClassDef(c) => &c.decorator_list,
+                    _ => unreachable!(),
+                };
+                for d in decorators {
+                    let mut e = &d.expression;
+                    while let Expr::Call(c) = e {
+                        e = &c.func;
+                    }
+                    if let Some(parts) = dotted(e) {
+                        self.changed.insert(parts[0].to_owned());
+                    }
+                }
                 if self.depth == 0 {
                     let name = match stmt {
                         Stmt::FunctionDef(f) => f.name.id.to_string(),
@@ -388,8 +410,20 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
         {
             *self.counts.entry(n.id.to_string()).or_default() += 1;
         }
+        if let Expr::Call(c) = expr
+            && self.depth == 0
+            && let Expr::Attribute(a) = c.func.as_ref()
+            && let Some(parts) = dotted(&a.value)
+        {
+            self.changed.insert(parts[0].to_owned());
+        }
         // A container changed in place anywhere is not a constant.
         match expr {
+            Expr::Attribute(a) if a.ctx != ast::ExprContext::Load => {
+                if let Some(parts) = dotted(&a.value) {
+                    self.changed.insert(parts[0].to_owned());
+                }
+            }
             Expr::Subscript(s) if s.ctx != ast::ExprContext::Load => {
                 if let Expr::Name(n) = s.value.as_ref() {
                     self.unsafe_names.insert(n.id.to_string());
@@ -860,13 +894,36 @@ fn module_constants_with(
     out
 }
 
+/// Names some module changes the object of (attribute stores, decorators,
+/// method calls run at import time, in-place container changes): a name
+/// imported elsewhere can be changed there.
+fn changed_names(m: &ParsedModule) -> std::collections::BTreeSet<String> {
+    use ruff_python_ast::visitor::Visitor;
+    let mut stores = Stores::default();
+    for stmt in super::effective_body(&m.ast.body) {
+        stores.visit_stmt(stmt);
+    }
+    let mut out = stores.changed;
+    out.extend(stores.unsafe_names);
+    out
+}
+
+type ModuleState = (
+    BTreeMap<String, ModuleObject>,
+    BTreeMap<String, Lit>,
+    BTreeMap<String, [u32; 2]>,
+);
+
 /// Module-level objects built by constructor calls with constant arguments,
-/// and initial values of names that functions rebind with `global`.
+/// initial values of names that functions rebind with `global`, and the
+/// expressions of other names assigned once and never changed (`changed`:
+/// names any module changes).
 fn module_state(
     m: &ParsedModule,
     aliases: &BTreeMap<String, String>,
     constants: &BTreeMap<String, Lit>,
-) -> (BTreeMap<String, ModuleObject>, BTreeMap<String, Lit>) {
+    changed: &std::collections::BTreeSet<String>,
+) -> ModuleState {
     use ruff_python_ast::visitor::Visitor;
     let mut stores = Stores::default();
     for stmt in super::effective_body(&m.ast.body) {
@@ -874,6 +931,7 @@ fn module_state(
     }
     let mut objects = BTreeMap::new();
     let mut initials = BTreeMap::new();
+    let mut exprs = BTreeMap::new();
     let lit = |e: &Expr| {
         const_eval(e, constants, aliases)
             .as_ref()
@@ -903,53 +961,64 @@ fn module_state(
         if stores.unsafe_names.contains(name) || constants.contains_key(name) {
             continue;
         }
-        let Expr::Call(c) = value else { continue };
-        let Some(parts) = dotted(&c.func) else {
-            continue;
-        };
-        let class = match aliases.get(parts[0]) {
-            Some(base) => std::iter::once(base.as_str())
-                .chain(parts[1..].iter().copied())
-                .collect::<Vec<_>>()
-                .join("."),
-            None if parts == ["object"] => "object".to_owned(),
-            None => continue,
-        };
-        // `logger = logging.getLogger(__name__)`: the logger is the same
-        // opaque object whatever its name.
-        if class == "logging.getLogger" {
-            objects.insert(
-                name.to_owned(),
-                ModuleObject {
-                    class,
-                    args: Vec::new(),
-                    kwargs: Vec::new(),
-                },
-            );
-            continue;
+        let expr_ok = !changed.contains(name) && !matches!(value, Expr::Lambda(_));
+        let r = ruff_text_size::Ranged::range(value);
+        let range = [u32::from(r.start()), u32::from(r.end())];
+        match module_object(value, aliases, &lit) {
+            Some(o) => {
+                objects.insert(name.to_owned(), o);
+            }
+            None if expr_ok => {
+                exprs.insert(name.to_owned(), range);
+            }
+            None => {}
         }
-        let Some(args) = c.arguments.args.iter().map(lit).collect::<Option<Vec<_>>>() else {
-            continue;
-        };
-        let Some(kwargs) = c
-            .arguments
-            .keywords
-            .iter()
-            .map(|k| Some((k.arg.as_ref()?.id.to_string(), lit(&k.value)?)))
-            .collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
-        objects.insert(
-            name.to_owned(),
-            ModuleObject {
-                class,
-                args,
-                kwargs,
-            },
-        );
     }
-    (objects, initials)
+    (objects, initials, exprs)
+}
+
+/// `X = Class(constants)`, `X = factory(constants)`, `X = object()`.
+fn module_object(
+    value: &Expr,
+    aliases: &BTreeMap<String, String>,
+    lit: &dyn Fn(&Expr) -> Option<Lit>,
+) -> Option<ModuleObject> {
+    let Expr::Call(c) = value else { return None };
+    let parts = dotted(&c.func)?;
+    let class = match aliases.get(parts[0]) {
+        Some(base) => std::iter::once(base.as_str())
+            .chain(parts[1..].iter().copied())
+            .collect::<Vec<_>>()
+            .join("."),
+        None if parts == ["object"] => "object".to_owned(),
+        None => return None,
+    };
+    // `logger = logging.getLogger(__name__)`: the logger is the same
+    // opaque object whatever its name.
+    if class == "logging.getLogger" {
+        return Some(ModuleObject {
+            class,
+            args: Vec::new(),
+            kwargs: Vec::new(),
+        });
+    }
+    let args = c
+        .arguments
+        .args
+        .iter()
+        .map(lit)
+        .collect::<Option<Vec<_>>>()?;
+    let kwargs = c
+        .arguments
+        .keywords
+        .iter()
+        .map(|k| Some((k.arg.as_ref()?.id.to_string(), lit(&k.value)?)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(ModuleObject {
+        class,
+        args,
+        kwargs,
+    })
 }
 
 /// A module's `__all__` when it is a literal list or tuple of strings.
@@ -1153,6 +1222,8 @@ impl EnumIndex {
     /// Find Enum classes in all modules of a snapshot.
     pub fn build(modules: &BTreeMap<String, ParsedModule>) -> EnumIndex {
         let mut index = EnumIndex::default();
+        let changed: std::collections::BTreeSet<String> =
+            modules.values().flat_map(changed_names).collect();
         for (name, m) in modules {
             let aliases = module_aliases(name, m);
             let constants = module_constants(m, &aliases);
@@ -1208,7 +1279,10 @@ impl EnumIndex {
                         .insert(format!("{name}.{target}"), text_of(name, value));
                 }
             }
-            let (objects, initials) = module_state(m, &aliases, &constants);
+            let (objects, initials, exprs) = module_state(m, &aliases, &constants, &changed);
+            for (k, v) in exprs {
+                index.module_exprs.insert(format!("{name}.{k}"), v);
+            }
             index.aliases.insert(name.clone(), aliases);
             for (k, v) in objects {
                 index.module_objects.insert(format!("{name}.{k}"), v);
@@ -1784,6 +1858,7 @@ impl EnumIndex {
             && self.records.is_empty()
             && self.module_objects.is_empty()
             && self.global_initials.is_empty()
+            && self.module_exprs.is_empty()
         {
             return EnumIndex::default();
         }
@@ -1794,6 +1869,7 @@ impl EnumIndex {
             .chain(self.records.keys())
             .chain(self.module_objects.keys())
             .chain(self.global_initials.keys())
+            .chain(self.module_exprs.keys())
             .map(String::as_str)
             .collect();
         let record_modules: std::collections::BTreeSet<&str> =
@@ -1822,7 +1898,16 @@ impl EnumIndex {
             aliases,
             module_objects: self.module_objects.clone(),
             global_initials: self.global_initials.clone(),
+            module_exprs: self.module_exprs.clone(),
         }
+    }
+
+    /// Full symbols the import names of `module` refer to.
+    pub fn alias_targets(&self, module: &str) -> Vec<String> {
+        self.aliases
+            .get(module)
+            .map(|a| a.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// The value of a module constant by full symbol.

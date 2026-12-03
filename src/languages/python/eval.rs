@@ -49,6 +49,8 @@ pub trait SimEnv {
     fn enums(&self) -> &EnumIndex;
     /// Module that defines a function symbol.
     fn module_of(&self, symbol: &str) -> Option<&str>;
+    /// A parsed module by dotted name.
+    fn parsed_module(&self, name: &str) -> Option<&ParsedModule>;
 }
 
 /// Builtins and methods the evaluator computes itself (never stubbed by
@@ -314,6 +316,10 @@ pub struct Interp<'s> {
     /// Module-level state of this run: names rebound with `global` and
     /// module-level objects, by full symbol.
     module_state: HashMap<String, Val>,
+    /// Why a module name computed from its expression is unknown.
+    module_reasons: HashMap<String, String>,
+    /// Module names whose expression is being computed (cycle guard).
+    module_init: std::collections::HashSet<String>,
     /// Names each module binds at its top level (None: it may bind names
     /// dynamically), by module path.
     module_names: HashMap<String, Option<std::rc::Rc<std::collections::HashSet<String>>>>,
@@ -401,6 +407,11 @@ impl<'s> Interp<'s> {
     /// once per run). `None` when the symbol is neither.
     fn module_value(&mut self, full: &str, depth: usize) -> R<Option<Val>> {
         if let Some(v) = self.module_state.get(full) {
+            if v.is_none()
+                && let Some(r) = self.module_reasons.get(full)
+            {
+                self.reason = Some(r.clone());
+            }
             return Ok(Some(v.clone()));
         }
         // The simulation runs with an empty environment (docs/SIMULATION.md).
@@ -418,7 +429,7 @@ impl<'s> Interp<'s> {
             return Ok(Some(Some(c)));
         }
         let Some(obj) = self.snap.enums().module_objects.get(full).cloned() else {
-            return Ok(None);
+            return self.module_expr_value(full, depth);
         };
         let v = if obj.class == "object" && obj.args.is_empty() && obj.kwargs.is_empty() {
             Some(value::plain_object("object"))
@@ -463,6 +474,76 @@ impl<'s> Interp<'s> {
                 }
             }
         };
+        self.module_state.insert(full.to_owned(), v.clone());
+        Ok(Some(v))
+    }
+
+    /// A module name assigned once (`URL_RE = re.compile(...)`, `TABLE =
+    /// build_table()`), computed from its expression the first time a run
+    /// reads it, as the import would have, and kept for the rest of the run.
+    fn module_expr_value(&mut self, full: &str, depth: usize) -> R<Option<Val>> {
+        let snap = self.snap;
+        let Some(&[start, end]) = snap.enums().module_exprs.get(full) else {
+            return Ok(None);
+        };
+        let Some((module_name, short)) = full.rsplit_once('.') else {
+            return Ok(None);
+        };
+        let Some(module) = snap.parsed_module(module_name) else {
+            return Ok(None);
+        };
+        let range = TextRange::new(start.into(), end.into());
+        let Some(expr) = super::effective_body(&module.ast.body)
+            .into_iter()
+            .find_map(|stmt| match stmt {
+                Stmt::Assign(a) if a.value.range() == range => Some(a.value.as_ref()),
+                Stmt::AnnAssign(a) => a.value.as_deref().filter(|v| v.range() == range),
+                _ => None,
+            })
+        else {
+            return Ok(None);
+        };
+        if depth >= self.limits.max_depth || !self.module_init.insert(full.to_owned()) {
+            return Ok(None);
+        }
+        let mut frame = Frame {
+            symbol: module_name.to_owned(),
+            root: AnyNodeRef::from(&module.ast),
+            module,
+            module_name: module_name.to_owned(),
+            locals: Default::default(),
+            imports: HashMap::new(),
+            handling: None,
+            env: HashMap::new(),
+            blocked: None,
+            current_stmt: None,
+            globals: Default::default(),
+            cells: HashMap::new(),
+            yields: None,
+        };
+        let saved = self.reason.take();
+        let r = self.eval(&mut frame, expr, depth + 1);
+        self.module_init.remove(full);
+        let v = match r {
+            Ok(v) => v,
+            // CPython would fail at import time; the run cannot model it.
+            Err(Abort::Raise { exc, .. }) => {
+                self.reason = Some(format!("computing it raised {exc} at import time"));
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        if v.is_none() {
+            let why = self
+                .reason
+                .take()
+                .unwrap_or_else(|| "its value is unknown".into());
+            let r = format!("module-level {short}: {why}");
+            self.module_reasons.insert(full.to_owned(), r.clone());
+            self.reason = Some(r);
+        } else {
+            self.reason = saved;
+        }
         self.module_state.insert(full.to_owned(), v.clone());
         Ok(Some(v))
     }
@@ -517,6 +598,8 @@ impl<'s> Interp<'s> {
             mutation: Default::default(),
             contained_unknown: false,
             module_state: HashMap::new(),
+            module_reasons: HashMap::new(),
+            module_init: Default::default(),
             module_names: HashMap::new(),
             cell_store: Vec::new(),
             cell_bound: Vec::new(),
@@ -689,6 +772,10 @@ impl<'s> Interp<'s> {
         v: &R<Val>,
         provenance: Provenance,
     ) {
+        // A module-level expression's own cells belong to no function.
+        if matches!(f.root, AnyNodeRef::ModModule(_)) {
+            return;
+        }
         let n = self.occurrences.entry(id.clone()).or_insert(0);
         *n += 1;
         let occurrence = *n;

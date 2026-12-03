@@ -1072,4 +1072,61 @@ mod tests {
             data.modules.iter().map(|m| &m.name).collect::<Vec<_>>()
         );
     }
+
+    /// Module names computed from their expressions (a factory call, an
+    /// instance of a class) in another module: the bundle carries that
+    /// module and simulates as the snapshot does.
+    #[test]
+    fn bundle_carries_module_expressions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let pkg = repo.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("__init__.py"), "").unwrap();
+        std::fs::write(
+            pkg.join("tables.py"),
+            "class Flag:\n    def __init__(self, v):\n        self.v = v\n\n\ndef build(n):\n    return {i: i * i for i in range(n)}\n\n\nTABLE = build(5)\nON = Flag(True)\nFLAGS = {True: ON, False: Flag(False)}\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let api = |op: &str| {
+            format!(
+                "from pkg.tables import TABLE, FLAGS\n\n\ndef lookup(n, b):\n    return TABLE.get(n) {op} 1, FLAGS[b].v\n"
+            )
+        };
+        std::fs::write(pkg.join("api.py"), api("+")).unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        std::fs::write(pkg.join("api.py"), api("-")).unwrap();
+        git(&["commit", "-qam", "head"]);
+        let l = load(&repo, "HEAD~1", "HEAD", ModeArg::Direct, ".").unwrap();
+        let entry: BTreeSet<String> = ["pkg.api.lookup".to_owned()].into();
+        let roundtrip = |b: BundleData| {
+            SimBundle::from_data(serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap())
+                .unwrap()
+        };
+        let bb = roundtrip(l.before.bundle(&entry));
+        let ba = roundtrip(l.after.bundle(&entry));
+        let spec = simulation::parse(
+            r#"{"scenario_version": "0.1", "id": "t", "entry": "pkg.api.lookup", "inputs": {"n": 3, "b": false}}"#,
+            "test",
+        )
+        .unwrap();
+        let native =
+            serde_json::to_value(simulation::run(&spec, &l.before, &l.after).unwrap()).unwrap();
+        let bundled = serde_json::to_value(simulation::run(&spec, &bb, &ba).unwrap()).unwrap();
+        assert_eq!(native, bundled);
+        let text = native.to_string();
+        assert!(text.contains("10") && text.contains("8"), "{text}");
+    }
 }

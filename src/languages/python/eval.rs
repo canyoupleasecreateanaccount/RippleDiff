@@ -24,6 +24,9 @@ use std::collections::{BTreeMap, HashMap};
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Number, Operator, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
 
+mod stdlib;
+pub use stdlib::PURE_STDLIB_CALLS;
+
 use super::ParsedModule;
 use super::enums::{EnumIndex, dotted};
 use super::paths::find_path;
@@ -1405,11 +1408,11 @@ impl<'s> Interp<'s> {
                     // A generator gives its items, then raises or stops
                     // after the body ran on them.
                     let (items, after) = match &iterable {
+                        // Taken one at a time below: the generator's
+                        // position follows the loop.
                         Value::Gen(g) => {
-                            let mut g = g.borrow_mut();
-                            let items = g.items[g.pos.min(g.items.len())..].to_vec();
-                            g.pos = g.items.len();
-                            (items, g.end.clone())
+                            let g = g.borrow();
+                            (g.rest().to_vec(), g.end.clone())
                         }
                         _ => match self.iterate(&iterable) {
                             Ok(items) => (items, value::GenEnd::Done),
@@ -1467,6 +1470,14 @@ impl<'s> Interp<'s> {
                                 "the keys of the iterated dict or set changed during the loop"
                                     .into(),
                             ));
+                        }
+                        if let Value::Gen(g) = &iterable {
+                            let mut g = g.borrow_mut();
+                            if item.is_some() {
+                                g.pos += 1;
+                            } else {
+                                g.pos = g.items.len() + 1;
+                            }
                         }
                         let Some(item) = item else { break };
                         self.step()?;
@@ -2367,7 +2378,9 @@ impl<'s> Interp<'s> {
                     }
                     // `operator.add` as a value (also functions it does not
                     // compute: calling them is unknown, identity holds).
-                    if full.starts_with("operator.") && full.matches('.').count() == 1 {
+                    if (full.starts_with("operator.") && full.matches('.').count() == 1)
+                        || PURE_STDLIB_CALLS.contains(&full.as_str())
+                    {
                         return Ok(Some(builtin_func(&full)));
                     }
                     // `mod.Class`, `mod.function` through a module alias.
@@ -3858,8 +3871,7 @@ impl<'s> Interp<'s> {
         .or_else(|| {
             // `from operator import itemgetter`
             let full = self.snap.enums().resolve(&f.module_name, &[name])?;
-            OPERATOR_CALLS
-                .contains(&full.as_str())
+            (OPERATOR_CALLS.contains(&full.as_str()) || PURE_STDLIB_CALLS.contains(&full.as_str()))
                 .then(|| builtin_func(&full))
         })
     }
@@ -4922,7 +4934,14 @@ impl<'s> Interp<'s> {
                     .unwrap_or_else(|| "unknown iterable".into()),
             ));
         };
+        // A generator that ends normally is taken one item at a time, so
+        // its position follows the comprehension (groups of a groupby).
+        let stepped = match &iterable {
+            Value::Gen(g) if g.borrow().end == value::GenEnd::Done => Some(g.clone()),
+            _ => None,
+        };
         let items = match matches!(kind, CompKind::Unordered(_)) {
+            _ if let Some(g) = &stepped => Ok(g.borrow().rest().to_vec()),
             true => match &iterable {
                 Value::Set(..) => value::iterate_unordered(&iterable),
                 _ => self.iterate(&iterable),
@@ -4951,6 +4970,9 @@ impl<'s> Interp<'s> {
             .collect();
         let mut end = CompEnd::Done;
         'items: for item in items {
+            if let Some(g) = &stepped {
+                g.borrow_mut().pos += 1;
+            }
             self.step()?;
             if let Some(ctl) = self.assign(f, &g.target, Some(item), depth)? {
                 end = CompEnd::Unknown(match ctl {
@@ -4981,6 +5003,12 @@ impl<'s> Interp<'s> {
                     break;
                 }
             }
+        }
+        if let Some(g) = &stepped
+            && matches!(end, CompEnd::Done)
+        {
+            let mut g = g.borrow_mut();
+            g.pos = g.items.len() + 1;
         }
         for (n, old) in saved {
             match old {
@@ -5232,6 +5260,9 @@ impl<'s> Interp<'s> {
 
     /// A builtin function called with known positional arguments.
     fn builtin_known(&mut self, builtin: &str, known: Vec<Value>, depth: usize) -> R<Val> {
+        if PURE_STDLIB_CALLS.contains(&builtin) {
+            return self.pure_stdlib_call(builtin, known, Vec::new(), depth);
+        }
         match (builtin, known.as_slice()) {
                 ("min" | "max" | "sum" | "sorted" | "list" | "tuple", [one]) => {
                     let unordered = matches!(builtin, "min" | "max" | "sorted")
@@ -5431,10 +5462,11 @@ impl<'s> Interp<'s> {
                 },
                 ("next", [Value::Gen(g)] | [Value::Gen(g), _]) => {
                     let mut st = g.borrow_mut();
-                    if st.pos < st.items.len() {
+                    if let Some(item) = st.rest().first().cloned() {
                         st.pos += 1;
-                        return Ok(Some(st.items[st.pos - 1].clone()));
+                        return Ok(Some(item));
                     }
+                    st.pos = st.items.len() + 1;
                     let end = st.end.clone();
                     drop(st);
                     match end {
@@ -6207,6 +6239,7 @@ impl<'s> Interp<'s> {
                     || CLOCK_CALLS.contains(&full.as_str())
                     || MATH_CALLS.contains(&full.as_str())
                     || OPERATOR_CALLS.contains(&full.as_str())
+                    || PURE_STDLIB_CALLS.contains(&full.as_str())
             });
         // A callee that is a value: a local holding a function or class,
         // or an expression such as `make()(x)`.
@@ -6522,6 +6555,9 @@ impl<'s> Interp<'s> {
                 .into_iter()
                 .map(|(k, v)| (k, v.unwrap_or(Value::None)))
                 .collect();
+            if PURE_STDLIB_CALLS.contains(&name.as_str()) {
+                return self.pure_stdlib_call(&name, args, kwargs, depth);
+            }
             return self.flow(stdlib_construct(&name, &args, &kwargs));
         }
         if let Some((
@@ -7081,6 +7117,19 @@ impl<'s> Interp<'s> {
             }
             let reverse = get("reverse").is_some_and(|r| r.truthy());
             return Ok(self.sort_keyed(keyed, reverse)?.map(Value::list));
+        }
+        if let Some(name) = callee.strip_prefix("<builtin>.")
+            && PURE_STDLIB_CALLS.contains(&name)
+        {
+            if args.iter().any(Option::is_none) || kwargs.iter().any(|(_, v)| v.is_none()) {
+                return Ok(None);
+            }
+            let known: Vec<Value> = args.iter().flatten().cloned().collect();
+            let kwargs = kwargs
+                .into_iter()
+                .map(|(k, v)| (k, v.unwrap_or(Value::None)))
+                .collect();
+            return self.pure_stdlib_call(name, known, kwargs, depth);
         }
         if let Some(builtin) = callee.strip_prefix("<builtin>.") {
             if !kwargs.is_empty() {
@@ -7767,7 +7816,7 @@ pub fn stdlib_construct(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
 /// Builtin functions a name can hold as a value.
 const BUILTIN_FUNCTION_VALUES: &[&str] = &[
     "len", "abs", "repr", "min", "max", "sum", "sorted", "round", "any", "all", "callable", "hex",
-    "oct", "bin", "chr", "ord",
+    "oct", "bin", "chr", "ord", "pow", "divmod",
 ];
 
 fn builtin_func(name: &str) -> Value {

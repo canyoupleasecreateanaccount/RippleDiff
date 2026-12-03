@@ -63,7 +63,8 @@ unknown; the top ones, by explored cases:
 - Aware datetimes and `tzinfo` subclasses (dateutil).
 - `getattr` on str and other builtin values, `hasattr` beyond objects.
 - More of the standard library: `re`, `collections` (`defaultdict`,
-  `Counter`, `OrderedDict`), `itertools`, `json`, `os.path` (pure parts).
+  `Counter`, `OrderedDict`, `deque`), `os.path` (pure parts); infinite
+  `itertools` (`count`, `cycle`, `repeat` without a count).
 - `asyncio` beyond `sleep` (`gather`, tasks), `async for`/`async with`.
 
 ## Explore

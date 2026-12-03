@@ -113,6 +113,42 @@ pub struct GenState {
     /// Items already taken.
     pub pos: usize,
     pub end: GenEnd,
+    /// A group of `itertools.groupby`: its groupby and the group's index.
+    /// The groups share one iterator, so a group is empty once its groupby
+    /// moved past it.
+    pub owner: Option<GroupOwner>,
+}
+
+/// The groupby a group belongs to, and the group's index in it.
+#[derive(Debug, Clone)]
+pub struct GroupOwner(pub std::rc::Weak<RefCell<GenState>>, pub usize);
+
+impl PartialEq for GroupOwner {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0) && self.1 == other.1
+    }
+}
+
+impl GenState {
+    /// Items not taken yet (none for a group its groupby moved past).
+    pub fn rest(&self) -> &[Value] {
+        let stale = self
+            .owner
+            .as_ref()
+            .and_then(|GroupOwner(o, i)| o.upgrade().map(|o| o.borrow().pos > i + 1))
+            .unwrap_or(false);
+        if stale {
+            return &[];
+        }
+        &self.items[self.pos.min(self.items.len())..]
+    }
+
+    /// Takes the remaining items; the generator is then past its end.
+    pub fn take_rest(&mut self) -> Vec<Value> {
+        let items = self.rest().to_vec();
+        self.pos = self.items.len() + 1;
+        items
+    }
 }
 
 /// How a generator's body ended after its last item.
@@ -132,6 +168,7 @@ impl Value {
             items,
             pos: 0,
             end,
+            owner: None,
         })))
     }
 }
@@ -845,6 +882,10 @@ pub fn to_str(v: &Value) -> Option<String> {
         // str() of a builtin exception: its message.
         Value::Object(o) if o.class.starts_with(EXCEPTION_PREFIX) => match o.get("args") {
             Some(Value::Tuple(args)) if args.is_empty() => Some(String::new()),
+            // KeyError shows its key as a repr.
+            Some(Value::Tuple(args)) if args.len() == 1 && o.class_name() == "KeyError" => {
+                Some(repr_at(&args[0], 0))
+            }
             Some(Value::Tuple(args)) if args.len() == 1 => to_str(&args[0]),
             Some(args) => Some(args.to_string()),
             None => Some(String::new()),
@@ -3174,8 +3215,7 @@ pub fn iterate(v: &Value) -> Result<Vec<Value>, Flow> {
         // The remaining items; the generator is then exhausted.
         Value::Gen(g) => {
             let mut g = g.borrow_mut();
-            let items = g.items[g.pos.min(g.items.len())..].to_vec();
-            g.pos = g.items.len();
+            let items = g.take_rest();
             match g.end.clone() {
                 GenEnd::Done => Ok(items),
                 GenEnd::Raise(exc, msg) => Err(raise(&exc, &msg)),

@@ -198,6 +198,7 @@ impl PythonSnapshot {
                 .chain(super::eval::GETTEXT_CALLS)
                 .chain(super::eval::MATH_CALLS)
                 .chain(super::eval::OPERATOR_CALLS)
+                .chain(super::eval::PURE_STDLIB_CALLS)
                 .map(|s| (*s).to_owned())
                 .collect(),
             samples: BTreeMap::new(),

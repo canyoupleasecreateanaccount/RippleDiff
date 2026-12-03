@@ -313,6 +313,9 @@ pub struct Interp<'s> {
     /// The last invoked function returned an unknown result without being
     /// able to change state its caller reads.
     contained_unknown: bool,
+    /// The last stopped `__init__` may only have set attributes of its
+    /// object from the stop on (they were made unknown).
+    init_kept: bool,
     /// Module-level state of this run: names rebound with `global` and
     /// module-level objects, by full symbol.
     module_state: HashMap<String, Val>,
@@ -675,6 +678,7 @@ impl<'s> Interp<'s> {
             user_raise: None,
             mutation: Default::default(),
             contained_unknown: false,
+            init_kept: false,
             module_state: HashMap::new(),
             module_reasons: HashMap::new(),
             module_init: Default::default(),
@@ -967,6 +971,22 @@ impl<'s> Interp<'s> {
                 }
             }
         };
+        // The object an `__init__` builds, with the name of its `self`.
+        let init_self = match (&binding, skip) {
+            (Binding::Call { args, .. }, 1) => match args.first() {
+                Some(Some(Value::Object(o))) => self
+                    .snap
+                    .function(symbol)
+                    .and_then(|(def, _, _)| {
+                        let p = &def.parameters;
+                        p.posonlyargs.iter().chain(p.args.iter()).next()
+                    })
+                    .map(|a| (a.parameter.name.id.to_string(), o.clone())),
+                _ => None,
+            },
+            _ => None,
+        };
+        self.init_kept = false;
         self.frame_blocked = false;
         self.frame_stop = None;
         let r = self.invoke_body(symbol, binding, depth);
@@ -1005,7 +1025,28 @@ impl<'s> Interp<'s> {
                             }
                         }
                     }
+                    // A stopped `__init__` keeps its object when, from the
+                    // stop on, it may only give it new attribute values.
+                    let mut kept = false;
+                    if let Some((name, o)) = &init_self
+                        && !changed.whole.contains(name)
+                        && o.kind == value::ObjectKind::Plain
+                        && !o.custom
+                    {
+                        let attrs = changed.attrs.get(name);
+                        if attrs.is_none_or(|attrs| {
+                            attrs
+                                .iter()
+                                .all(|a| self.snap.enums().property_setter(&o.class, a).is_none())
+                        }) {
+                            kept = true;
+                            if let Some(attrs) = attrs {
+                                lazy.push((o.clone(), attrs));
+                            }
+                        }
+                    }
                     if !whole {
+                        self.init_kept = kept;
                         let why = format!(
                             "{symbol} stopped before finishing ({}) and may have set it",
                             self.reason.clone().unwrap_or_default()
@@ -5178,8 +5219,14 @@ impl<'s> Interp<'s> {
                 Some(symbol) => {
                     let mut all = vec![Some(Value::Object(obj.clone()))];
                     all.extend(args);
+                    self.contained_unknown = false;
                     let r = self.invoke(&symbol, Binding::Call { args: all, kwargs }, depth + 1)?;
-                    if r.is_none() {
+                    // A constructor that stopped although what it could
+                    // still change is known: the attributes it may set from
+                    // there on are unknown, the rest of the object is kept.
+                    let contained = std::mem::take(&mut self.contained_unknown)
+                        && std::mem::take(&mut self.init_kept);
+                    if r.is_none() && !contained {
                         return Ok(None);
                     }
                 }

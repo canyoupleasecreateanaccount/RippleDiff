@@ -2,7 +2,8 @@
 from there on only assigns attributes of that parameter (`p.attr = value`,
 `p.n += 1`), leaves those attributes unknown; the caller goes on and the
 other attributes stay known. Any other change to the object (a method call,
-a nested store, a container store) still stops the caller."""
+a nested store, a container store) still stops the caller. A constructor
+that stops that way still builds its object."""
 
 import os
 
@@ -135,6 +136,29 @@ def ns_via_helper(n):
     return j.name, j.tries
 
 
+class Conn:
+    def __init__(self, name, retries=3):
+        self.name = name
+        self.retries = retries
+        if opaque():
+            self.mode = "fast"
+        else:
+            self.mode = "safe"
+        self.open = False
+
+    def label(self):
+        return self.name + ":" + str(self.retries)
+
+
+def ns_ctor_attr(n):
+    return Conn(n).name
+
+
+def ns_ctor_method(n):
+    c = Conn(n, retries=1)
+    return c.label(), hasattr(c, "name")
+
+
 CASES = [
     ("ns_name", ["ann"]),
     ("ns_known", ["bob"]),
@@ -142,4 +166,6 @@ CASES = [
     ("ns_method", ["dee"]),
     ("ns_via_method", ["build"]),
     ("ns_via_helper", ["deploy"]),
+    ("ns_ctor_attr", ["db"]),
+    ("ns_ctor_method", ["db"]),
 ]

@@ -295,6 +295,12 @@ pub struct Interp<'s> {
     unknown_calls: Vec<String>,
     /// The function that just returned stopped at an unknown construct.
     frame_blocked: bool,
+    /// One entry per call being evaluated: whether its result is consumed
+    /// whole right away (`list(gen())`), so a generator it creates may run
+    /// now without reordering side effects.
+    consume_stack: Vec<bool>,
+    /// The argument of a whole-consuming call, about to be evaluated.
+    consumed_whole: Option<TextRange>,
     /// Where the last invoked function stopped, when it did.
     frame_stop: Option<TextRange>,
     /// The exception the analyzed code raised last (type, message) and,
@@ -504,6 +510,8 @@ impl<'s> Interp<'s> {
             depth_now: 0,
             unknown_calls: Vec::new(),
             frame_blocked: false,
+            consume_stack: Vec::new(),
+            consumed_whole: None,
             frame_stop: None,
             user_raise: None,
             mutation: Default::default(),
@@ -1274,8 +1282,12 @@ impl<'s> Interp<'s> {
         def: &ast::StmtFunctionDef,
         depth: usize,
     ) -> R<Val> {
+        // Read whole at once by its caller (`list(gen())`): running it now
+        // keeps the order of side effects.
+        let whole = self.consume_stack.last_mut().is_some_and(std::mem::take);
         match self.mutation.mutated_any(self.snap, symbol) {
             Some(false) => {}
+            _ if whole => {}
             _ => {
                 return Ok(self.unknown(format!(
                     "{symbol} is a generator that may change state; Python runs it lazily, which is not modeled"
@@ -6781,7 +6793,19 @@ impl<'s> Interp<'s> {
     ) -> R<Val> {
         let id = self.id(f, "call", expr.range(), b'c');
         let label = f.module.text[call.func.range()].to_owned();
+        let whole = self.consumed_whole.take() == Some(expr.range());
+        // `list(gen())`, `"".join(gen())`: the argument call's result is
+        // read to its end before anything else runs.
+        if let [Expr::Call(_)] = &call.arguments.args[..]
+            && call.arguments.keywords.is_empty()
+            && self.consumes_whole(f, &call.func)
+        {
+            self.consumed_whole = Some(call.arguments.args[0].range());
+        }
+        self.consume_stack.push(whole);
         let v = self.call_inner(f, &id, call, depth);
+        self.consume_stack.pop();
+        self.consumed_whole = None;
         // `out.append(x)` with an unknown `x` (or an unmodeled mutation):
         // the receiver's contents are no longer known, so the function stops
         // at the next statement instead of reading stale contents.
@@ -6804,6 +6828,34 @@ impl<'s> Interp<'s> {
         };
         self.record(f, id, NodeKind::Callsite, label, &v, prov);
         v
+    }
+
+    /// Builtins that read an iterable to its end at once.
+    fn consumes_whole(&self, f: &Frame<'_>, func: &Expr) -> bool {
+        match func {
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                matches!(
+                    name,
+                    "list"
+                        | "tuple"
+                        | "set"
+                        | "frozenset"
+                        | "sorted"
+                        | "sum"
+                        | "min"
+                        | "max"
+                        | "dict"
+                ) && !shadowed(f, name)
+                    && self
+                        .resolve_in(f, &[name])
+                        .is_none_or(|full| full.starts_with("<builtin>"))
+            }
+            Expr::Attribute(a) => {
+                a.attr.id.as_str() == "join" && matches!(a.value.as_ref(), Expr::StringLiteral(_))
+            }
+            _ => false,
+        }
     }
 
     fn call_inner(

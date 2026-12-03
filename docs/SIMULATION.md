@@ -201,7 +201,10 @@ value, as in Python. A generator function runs when it is called and its
 generator replays what it yielded (`for`, `list`, `next`, `yield from`,
 an exception raised after the items); this is only done when the function
 changes neither its arguments nor module state, since Python runs it
-lazily and interleaves its effects with the consumer's. A generator that
+lazily and interleaves its effects with the consumer's, or when its call
+is read whole right away (`list(gen())`, `tuple`, `set`, `sorted`, `sum`,
+`min`, `max`, `dict`, `"sep".join(gen())`), where no other code runs in
+between. A generator that
 does not finish within a step allowance is unknown. Generator expressions
 held as values are evaluated the same way; `iter()` and `next()` work on
 them and on containers.

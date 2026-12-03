@@ -70,7 +70,68 @@ def g6(n):
     return next(count_up(0))
 
 
+
+# Generators that change state, read whole by their caller at once.
+
+
+class Walker:
+    def __init__(self, items):
+        self.items = items
+        self.seen = 0
+
+    def walk(self):
+        for x in self.items:
+            self.seen += 1
+            yield x * 2
+
+
+def drain(log, xs):
+    for x in xs:
+        log.append(x)
+        yield x + 1
+
+
+def gw_list(xs):
+    w = Walker(xs)
+    out = list(w.walk())
+    return out, w.seen
+
+
+def gw_sorted(xs):
+    log = []
+    return sorted(drain(log, xs)), log
+
+
+def gw_join(words):
+    log = []
+    return "-".join(drain_str(log, words)), log
+
+
+def drain_str(log, words):
+    for w in words:
+        log.append(len(w))
+        yield w.upper()
+
+
+def gw_sum_tuple(xs):
+    w = Walker(xs)
+    return sum(w.walk()), tuple(w.walk()), w.seen
+
+
+def gw_raise(xs):
+    log = []
+    try:
+        return list(drain(log, xs))
+    except TypeError:
+        return "err", log
+
+
 CASES = [
+    ("gw_list", [[1, 2, 3]]),
+    ("gw_sorted", [[3, 1, 2]]),
+    ("gw_join", [["ab", "c"]]),
+    ("gw_sum_tuple", [[1, 2]]),
+    ("gw_raise", [[1, "x", 3]]),
     ("g1", [5]),
     ("g2", [4]),
     ("g3", [3]),

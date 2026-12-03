@@ -25,7 +25,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Number, Operator, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
 
+mod re_calls;
 mod stdlib;
+pub use re_calls::RE_CALLS;
 pub use stdlib::{COLLECTION_CALLS, PURE_STDLIB_CALLS};
 
 use super::ParsedModule;
@@ -475,7 +477,15 @@ impl<'s> Interp<'s> {
                 .map(|(k, l)| (k.clone(), Some(Value::from_json_lit(l))))
                 .collect();
             let saved = self.reason.clone();
-            let built = if self.snap.enums().record_def(&obj.class).is_some() {
+            let built = if RE_CALLS.contains(&obj.class.as_str()) {
+                // `WORD = re.compile(r"\w+")`.
+                let args = args.into_iter().flatten().collect();
+                let kwargs = kwargs
+                    .into_iter()
+                    .map(|(k, v)| (k, v.unwrap_or(Value::None)))
+                    .collect();
+                self.re_call(&obj.class, args, kwargs, depth + 1)
+            } else if self.snap.enums().record_def(&obj.class).is_some() {
                 self.construct(&obj.class, args, kwargs, depth + 1)
             } else if self.snap.function(&obj.class).is_some() && !self.snap.is_method(&obj.class) {
                 // A factory of the snapshot (`MIN_MODE = make_sentinel(...)`).
@@ -3272,6 +3282,17 @@ impl<'s> Interp<'s> {
                         _ => {}
                     }
                 }
+                if let Some(v) = re_calls::re_attribute(&obj, a.attr.id.as_str()) {
+                    return Ok(Some(v));
+                }
+                if matches!(obj, Value::Pattern(_) | Value::Match(_))
+                    && matches!(a.attr.id.as_str(), "lastindex" | "lastgroup" | "regs")
+                {
+                    return Ok(self.unknown(format!(
+                        "re.Match.{} is outside the simulation subset",
+                        a.attr.id
+                    )));
+                }
                 match (&obj, a.attr.id.as_str()) {
                     (Value::Enum(m), "__class__") => {
                         Ok(Some(Value::Class(m.class.as_str().into())))
@@ -3414,6 +3435,9 @@ impl<'s> Interp<'s> {
                 };
                 if has_method(self.snap, &obj, "__getitem__") {
                     return self.call_dunder(&obj, "__getitem__", vec![Some(key)]);
+                }
+                if let Value::Match(m) = &obj {
+                    return self.match_method(m, "__getitem__", vec![key], Vec::new());
                 }
                 if let Some(r) = self.collection_index(&obj, &key, depth) {
                     return r;
@@ -7444,6 +7468,7 @@ impl<'s> Interp<'s> {
                     || OPERATOR_CALLS.contains(&full.as_str())
                     || PURE_STDLIB_CALLS.contains(&full.as_str())
                     || COLLECTION_CALLS.contains(&full.as_str())
+                    || RE_CALLS.contains(&full.as_str())
             });
         // A callee that is a value: a local holding a function or class,
         // or an expression such as `make()(x)`.
@@ -7798,6 +7823,9 @@ impl<'s> Interp<'s> {
                 .into_iter()
                 .map(|(k, v)| (k, v.unwrap_or(Value::None)))
                 .collect();
+            if RE_CALLS.contains(&name.as_str()) {
+                return self.re_call(&name, args, kwargs, depth);
+            }
             if PURE_STDLIB_CALLS.contains(&name.as_str()) {
                 return self.pure_stdlib_call(&name, args, kwargs, depth);
             }
@@ -7825,6 +7853,21 @@ impl<'s> Interp<'s> {
                 .map(|(k, v)| (k, v.unwrap_or(Value::None)))
                 .collect();
             return self.flow(special_method(obj, method, &args, &kwargs));
+        }
+        if let Some((Some(obj @ (Value::Pattern(_) | Value::Match(_))), method)) = &receiver {
+            if args.iter().any(Option::is_none) || kwargs.iter().any(|(_, v)| v.is_none()) {
+                return Ok(None);
+            }
+            let args: Vec<Value> = args.into_iter().flatten().collect();
+            let kwargs: Vec<(String, Value)> = kwargs
+                .into_iter()
+                .map(|(k, v)| (k, v.unwrap_or(Value::None)))
+                .collect();
+            return match obj {
+                Value::Pattern(r) => self.pattern_method(r, method, args, kwargs, depth),
+                Value::Match(m) => self.match_method(m, method, args, kwargs),
+                _ => unreachable!(),
+            };
         }
         if let Some((Some(Value::Object(o)), method)) = &receiver {
             if let Some(why) = o.unknown_reason(method) {
@@ -9006,6 +9049,9 @@ pub fn environment_values(name: &str, ty: &str) -> Vec<Value> {
 
 /// `decimal.ROUND_HALF_UP` and friends are plain strings.
 pub(super) fn stdlib_constant(full: &str) -> Option<Value> {
+    if let Some(v) = re_calls::re_constant(full) {
+        return Some(v);
+    }
     match full {
         "math.pi" => return Some(Value::Float(std::f64::consts::PI)),
         "math.e" => return Some(Value::Float(std::f64::consts::E)),

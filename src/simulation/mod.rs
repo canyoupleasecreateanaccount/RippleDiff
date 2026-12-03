@@ -312,7 +312,7 @@ pub fn to_json(v: &Value) -> serde_json::Value {
         Value::Tuple(items) => {
             serde_json::json!({ "tuple": items.iter().map(to_json).collect::<Vec<_>>() })
         }
-        Value::Gen(_) | Value::Coro(_) | Value::Module(_) => {
+        Value::Gen(_) | Value::Coro(_) | Value::Module(_) | Value::Pattern(_) | Value::Match(_) => {
             serde_json::Value::String(v.to_string())
         }
         // Items in a canonical order: CPython's iteration order is not modeled.

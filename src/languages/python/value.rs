@@ -145,6 +145,43 @@ pub enum Value {
     Coro(Rc<CoroVal>),
     /// A module of the analyzed code used as a value (`m = block_token`).
     Module(Rc<str>),
+    /// A compiled `re` pattern.
+    Pattern(Rc<super::regex::Regex>),
+    /// A match of a pattern (`re.Match`).
+    Match(Rc<MatchVal>),
+}
+
+/// An `re.Match`: the pattern, the text and the group spans (in chars).
+#[derive(Debug)]
+pub struct MatchVal {
+    pub re: Rc<super::regex::Regex>,
+    pub string: Rc<str>,
+    pub text: Rc<[char]>,
+    pub spans: super::regex::Spans,
+    pub pos: usize,
+    pub endpos: usize,
+}
+
+impl MatchVal {
+    /// The text of group `g`, `None` when it did not take part.
+    pub fn group(&self, g: usize) -> Option<String> {
+        match (self.spans.get(2 * g)?, self.spans.get(2 * g + 1)?) {
+            (Some(s), Some(e)) => Some(self.text[*s..*e].iter().collect()),
+            _ => None,
+        }
+    }
+}
+
+/// Structural (results of two runs compare this way); Python's `==` on
+/// matches is identity, see [`equals`].
+impl PartialEq for MatchVal {
+    fn eq(&self, other: &Self) -> bool {
+        self.re == other.re
+            && self.string == other.string
+            && self.spans == other.spans
+            && self.pos == other.pos
+            && self.endpos == other.endpos
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -939,6 +976,8 @@ impl Value {
             Value::Gen(_) => "generator",
             Value::Coro(_) => "coroutine",
             Value::Module(_) => "module",
+            Value::Pattern(_) => "Pattern",
+            Value::Match(_) => "Match",
         }
     }
 
@@ -977,6 +1016,8 @@ impl Value {
             Value::Gen(_) => "generator",
             Value::Coro(_) => "coroutine",
             Value::Module(_) => "module",
+            Value::Pattern(_) => "Pattern",
+            Value::Match(_) => "Match",
         }
     }
 
@@ -1008,6 +1049,7 @@ impl Value {
             Value::Func(_) | Value::New(_) | Value::Slice(_) => true,
             Value::Set(items, _) => !items.borrow().is_empty(),
             Value::Gen(_) | Value::Coro(_) | Value::Module(_) => true,
+            Value::Pattern(_) | Value::Match(_) => true,
         }
     }
 
@@ -1303,6 +1345,32 @@ fn repr_at(v: &Value, depth: usize) -> String {
         ),
         // CPython adds the file path, which differs between checkouts.
         Value::Module(m) => format!("<module '{m}'>"),
+        Value::Pattern(r) => {
+            let pat = repr_at(&Value::str(&r.pattern), depth + 1);
+            let names = [
+                (super::regex::IGNORECASE, "re.IGNORECASE"),
+                (super::regex::MULTILINE, "re.MULTILINE"),
+                (super::regex::DOTALL, "re.DOTALL"),
+                (super::regex::VERBOSE, "re.VERBOSE"),
+                (super::regex::ASCII, "re.ASCII"),
+            ];
+            let shown: Vec<&str> = names
+                .iter()
+                .filter(|(f, _)| r.flags & f != 0)
+                .map(|(_, n)| *n)
+                .collect();
+            if shown.is_empty() {
+                format!("re.compile({pat})")
+            } else {
+                format!("re.compile({pat}, {})", shown.join("|"))
+            }
+        }
+        Value::Match(m) => format!(
+            "<re.Match object; span=({}, {}), match={}>",
+            m.spans[0].unwrap_or(0),
+            m.spans[1].unwrap_or(0),
+            repr_at(&Value::str(&m.group(0).unwrap_or_default()), depth + 1)
+        ),
         Value::Range(a, b, 1) => format!("range({a}, {b})"),
         Value::Range(a, b, s) => format!("range({a}, {b}, {s})"),
         // Items in sorted order where they compare (CPython prints small
@@ -2100,6 +2168,18 @@ pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
         }
         return result(matches!((a, b), (Value::Module(x), Value::Module(y)) if x == y));
     }
+    if matches!(a, Value::Pattern(_) | Value::Match(_))
+        || matches!(b, Value::Pattern(_) | Value::Match(_))
+    {
+        if ordering {
+            return compare_objects_unsupported(op, a, b);
+        }
+        return result(match (a, b) {
+            (Value::Pattern(x), Value::Pattern(y)) => x == y,
+            (Value::Match(x), Value::Match(y)) => Rc::ptr_eq(x, y),
+            _ => false,
+        });
+    }
     if is_container(a) || is_container(b) {
         return compare_containers(op, a, b, 0);
     }
@@ -2158,6 +2238,10 @@ pub fn identical(a: &Value, b: &Value) -> Flow {
         (Value::Object(x), Value::Object(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
         (Value::Class(x), Value::Class(y)) => Flow::Value(Value::Bool(x == y)),
         (Value::Module(x), Value::Module(y)) => Flow::Value(Value::Bool(x == y)),
+        // `re.compile` caches patterns: the same text and flags give the
+        // same object.
+        (Value::Pattern(x), Value::Pattern(y)) => Flow::Value(Value::Bool(x == y)),
+        (Value::Match(x), Value::Match(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
         (Value::Func(x), Value::Func(y)) => Flow::Value(Value::Bool(
             Rc::ptr_eq(x, y) || (x.symbol == y.symbol && x.bound.is_none() && y.bound.is_none()),
         )),
@@ -3738,7 +3822,11 @@ fn check_hashable(v: &Value) -> Result<(), Flow> {
         Value::Object(o) if o.custom => Err(unknown(
             "hashing an object with custom __eq__/__hash__ is outside the subset",
         )),
-        Value::Func(_) | Value::Class(_) | Value::Module(_) => Ok(()),
+        Value::Func(_)
+        | Value::Class(_)
+        | Value::Module(_)
+        | Value::Pattern(_)
+        | Value::Match(_) => Ok(()),
         Value::Object(o) if o.kind == ObjectKind::NamedTuple => o
             .field_values()
             .unwrap_or_default()

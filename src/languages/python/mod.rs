@@ -17,6 +17,7 @@ pub mod eval;
 pub mod flow;
 pub mod mutation;
 pub mod paths;
+pub mod regex;
 pub mod stdlib_names;
 pub mod unicode;
 pub mod value;

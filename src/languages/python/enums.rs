@@ -833,7 +833,11 @@ impl Lit {
             Value::Tuple(items) => {
                 Lit::Tuple(items.iter().map(Lit::from_value).collect::<Option<_>>()?)
             }
-            Value::Gen(_) | Value::Coro(_) | Value::Module(_) => return None,
+            Value::Gen(_)
+            | Value::Coro(_)
+            | Value::Module(_)
+            | Value::Pattern(_)
+            | Value::Match(_) => return None,
             Value::Set(items, frozen) => Lit::Set(
                 items
                     .borrow()

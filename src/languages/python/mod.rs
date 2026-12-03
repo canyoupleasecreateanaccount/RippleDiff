@@ -406,6 +406,13 @@ pub fn effective_body(body: &[Stmt]) -> Vec<&Stmt> {
                     Some(None) => {}
                     None => out.push(stmt),
                 },
+                // `try: basestring` / `except NameError: basestring = str`:
+                // the name is not a Python 3 builtin, so the handler runs.
+                Stmt::Try(t) if py2_name_guard(t) => {
+                    let ruff_python_ast::ExceptHandler::ExceptHandler(h) = &t.handlers[0];
+                    walk(&h.body, module, out);
+                    walk(&t.finalbody, module, out);
+                }
                 Stmt::Try(t) if import_guard_succeeds(t) => {
                     walk(&t.body, module, out);
                     walk(&t.orelse, module, out);
@@ -418,6 +425,53 @@ pub fn effective_body(body: &[Stmt]) -> Vec<&Stmt> {
     let mut out = Vec::new();
     walk(body, body, &mut out);
     out
+}
+
+/// Python 2 builtins that do not exist in Python 3 (and that code rarely
+/// defines or imports under the same name).
+const PY2_ONLY_NAMES: &[&str] = &[
+    "basestring",
+    "unicode",
+    "long",
+    "xrange",
+    "unichr",
+    "raw_input",
+    "execfile",
+    "coerce",
+];
+
+/// `try:` whose first statement fails on a Python 2 builtin (`basestring`,
+/// `text = unicode`, `range = xrange`, `unicode("")`), handled by `except
+/// NameError` (or a bare `except`/`except Exception`): Python 3 runs the
+/// first handler, and nothing after the failing statement.
+fn py2_name_guard(t: &ruff_python_ast::StmtTry) -> bool {
+    use ruff_python_ast::{ExceptHandler, Expr};
+    if t.handlers.is_empty() || t.is_star || t.body.is_empty() {
+        return false;
+    }
+    fn py2(e: &Expr) -> bool {
+        match e {
+            Expr::Name(n) => PY2_ONLY_NAMES.contains(&n.id.as_str()),
+            Expr::Call(c) => py2(&c.func),
+            _ => false,
+        }
+    }
+    let fails = match &t.body[0] {
+        Stmt::Expr(e) => py2(&e.value),
+        Stmt::Assign(a) => py2(&a.value),
+        _ => false,
+    };
+    let ExceptHandler::ExceptHandler(h) = &t.handlers[0];
+    let catches = match h.type_.as_deref() {
+        None => true,
+        Some(Expr::Name(n)) => matches!(n.id.as_str(), "NameError" | "Exception" | "BaseException"),
+        Some(Expr::Tuple(tu)) => tu
+            .elts
+            .iter()
+            .any(|e| matches!(e, Expr::Name(n) if n.id.as_str() == "NameError")),
+        _ => false,
+    };
+    fails && catches
 }
 
 /// `try:` with only imports and simple assignments, handled by `except

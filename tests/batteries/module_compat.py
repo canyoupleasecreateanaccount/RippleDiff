@@ -89,6 +89,25 @@ def abc_gen(n):
     g = (i for i in range(n))
     return isinstance(g, Iterator), isinstance(g, Sized)
 
+
+try:
+    unicode_type = basestring  # noqa: F821
+except NameError:
+    unicode_type = str
+
+COMPARABLE, CALLABLE, OTHER = range(3)
+PAIR_A, PAIR_B = "x", 2
+[LIST_A, LIST_B] = [1.5, None]
+
+
+def compat_name(x):
+    return isinstance(x, unicode_type)
+
+
+def unpacked(x):
+    return x == COMPARABLE, x < OTHER, CALLABLE, PAIR_A, PAIR_B, LIST_A, LIST_B
+
+
 CASES = [
     ("is_string", ["a"]),
     ("is_string", [1]),
@@ -108,4 +127,8 @@ CASES = [
     ("abc_direct", [3]),
     ("abc_direct", [None]),
     ("abc_gen", [3]),
+    ("compat_name", ["s"]),
+    ("compat_name", [1]),
+    ("unpacked", [0]),
+    ("unpacked", [2]),
 ]

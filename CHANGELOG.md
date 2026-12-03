@@ -4,6 +4,7 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ## Unreleased
 
+- Module constants unpacked from a tuple, list or `range` (`COMPARABLE, CALLABLE, OTHER = range(3)`, `A, B = "x", 2`) are known, and Python 2 compatibility guards (`try: basestring except NameError: basestring = str`, `text = unicode`, `range = xrange`) take the handler Python 3 runs (module compat battery, 22 cases).
 - A generator function that changes state runs when its call is read whole right away (`list(w.walk())`, `sorted(...)`, `sum(...)`, `"-".join(...)`): nothing else runs in between, so the order of side effects is Python's (generators battery). Stopped-callee reasons name the first unknown value.
 - Module constants built from platform constants (`WINDOWS = sys.platform == "win32"`, `os.sep`, `from os import sep`) and from Enum members (`DEFAULT = Color.RED`, `{"red": Color.RED}`, `(Level.LOW, Level.HIGH)`) are known (environment and constants batteries).
 - A callee that stops before finishing after receiving an object no longer stops the caller when, from where it stopped, it only assigns attributes of that parameter (`state.token = ...`, `self.count += 1`): those attributes become unknown and the object's other attributes stay known, also when the stores happen in a method it calls on that parameter (`self._mark(...)`) or in a function it passes the parameter to (stopped attribute stores battery).

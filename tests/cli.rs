@@ -4726,7 +4726,7 @@ fn batteries_match_cpython() {
         let module = std::fs::read_to_string(&file).unwrap();
         let meta = Command::new("python3")
             .args(["-I", "-c"])
-            .arg("import ast, json, sys\nt = ast.parse(open(sys.argv[1]).read())\nparams = {f.name: [a.arg for a in f.args.args] for f in t.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}\ncases = next(ast.literal_eval(s.value) for s in t.body if isinstance(s, ast.Assign) and s.targets[0].id == 'CASES')\nprint(json.dumps([params, cases]))")
+            .arg("import ast, json, sys\nt = ast.parse(open(sys.argv[1]).read())\nparams = {f.name: [a.arg for a in f.args.args] for f in t.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}\ncases = next(ast.literal_eval(s.value) for s in t.body if isinstance(s, ast.Assign) and getattr(s.targets[0], 'id', None) == 'CASES')\nprint(json.dumps([params, cases]))")
             .arg(&file)
             .output()
             .unwrap();

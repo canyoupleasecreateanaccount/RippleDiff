@@ -512,6 +512,28 @@ fn const_eval(
                     _ => None,
                 };
             }
+            // range(n), range(a, b[, step]) of int constants.
+            if let Expr::Name(n) = c.func.as_ref()
+                && n.id.as_str() == "range"
+                && !aliases.contains_key("range")
+                && !known.contains_key("range")
+                && c.arguments.keywords.is_empty()
+                && (1..=3).contains(&c.arguments.args.len())
+            {
+                let mut xs = Vec::new();
+                for a in &*c.arguments.args {
+                    match const_eval(a, known, aliases)? {
+                        Value::Int(i) => xs.push(i),
+                        _ => return None,
+                    }
+                }
+                return match xs.as_slice() {
+                    [stop] => Some(Value::Range(0, *stop, 1)),
+                    [start, stop] => Some(Value::Range(*start, *stop, 1)),
+                    [start, stop, step] if *step != 0 => Some(Value::Range(*start, *stop, *step)),
+                    _ => None,
+                };
+            }
             return const_call(c, aliases);
         }
         Expr::ListComp(lc) => {
@@ -773,6 +795,43 @@ fn module_constants_with(
     }
     let mut out = seed.clone();
     for stmt in super::effective_body(&m.ast.body) {
+        // `A, B, C = range(3)`, `X, Y = "x", 2`: one constant per name.
+        if let Stmt::Assign(a) = stmt
+            && let [
+                Expr::Tuple(ast::ExprTuple { elts, .. }) | Expr::List(ast::ExprList { elts, .. }),
+            ] = a.targets.as_slice()
+            && elts.iter().all(|e| {
+                matches!(e, Expr::Name(n) if stores.counts.get(n.id.as_str()) == Some(&1)
+                    && !stores.unsafe_names.contains(n.id.as_str()))
+            })
+            && let Some(v) = const_eval(&a.value, &out, aliases)
+        {
+            let items: Option<Vec<Value>> = match &v {
+                Value::Tuple(t) => Some(t.to_vec()),
+                Value::List(l) => Some(l.borrow().to_vec()),
+                Value::Range(start, stop, step) if *step != 0 => {
+                    let mut xs = Vec::new();
+                    let mut i = *start;
+                    while (*step > 0 && i < *stop) || (*step < 0 && i > *stop) {
+                        xs.push(Value::Int(i));
+                        i += step;
+                        if xs.len() > elts.len() {
+                            break;
+                        }
+                    }
+                    Some(xs)
+                }
+                _ => None,
+            };
+            if let Some(items) = items.filter(|xs| xs.len() == elts.len()) {
+                for (e, item) in elts.iter().zip(items) {
+                    if let (Expr::Name(n), Some(lit)) = (e, Lit::from_value(&item)) {
+                        out.insert(n.id.to_string(), lit);
+                    }
+                }
+            }
+            continue;
+        }
         let (name, value) = match stmt {
             Stmt::Assign(a) => match a.targets.as_slice() {
                 [Expr::Name(n)] => (n.id.as_str(), a.value.as_ref()),
@@ -980,11 +1039,23 @@ fn module_aliases(name: &str, m: &ParsedModule) -> BTreeMap<String, String> {
             Stmt::FunctionDef(f) => {
                 out.insert(f.name.id.to_string(), format!("{name}.{}", f.name.id));
             }
-            Stmt::Assign(a) => {
-                if let [Expr::Name(n)] = a.targets.as_slice() {
+            Stmt::Assign(a) => match a.targets.as_slice() {
+                [Expr::Name(n)] => {
                     out.insert(n.id.to_string(), format!("{name}.{}", n.id));
                 }
-            }
+                // `A, B = ...`: module-level names too.
+                [
+                    Expr::Tuple(ast::ExprTuple { elts, .. })
+                    | Expr::List(ast::ExprList { elts, .. }),
+                ] => {
+                    for e in elts {
+                        if let Expr::Name(n) = e {
+                            out.insert(n.id.to_string(), format!("{name}.{}", n.id));
+                        }
+                    }
+                }
+                _ => {}
+            },
             Stmt::AnnAssign(a) => {
                 if let Expr::Name(n) = a.target.as_ref() {
                     out.insert(n.id.to_string(), format!("{name}.{}", n.id));

@@ -83,6 +83,9 @@ unknown; the top ones, by explored cases:
   build it only for the modules a change reaches.
 - Extend caller replay to receiver fields, local aliases, more argument
   expressions, and recursive call groups.
+- Mined inputs: also mine instance-method calls whose receiver class is
+  known (`Thing(...).method(1)`), fixture return values, and non-literal
+  arguments built from constructors with literal arguments.
 
 ## Analysis
 

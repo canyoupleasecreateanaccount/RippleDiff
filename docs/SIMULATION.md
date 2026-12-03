@@ -102,6 +102,18 @@ also get None. Reading any other attribute, calling a method or
 Enum classes (`Enum`, `IntEnum`, `StrEnum`, mixins) are read without
 running them.
 
+Values the repository itself passes come first: literal arguments of calls
+to the explored function anywhere in the after snapshot (tests and scripts
+included, through imports and re-exports) and the rows of
+`@pytest.mark.parametrize` tests that pass their parameters on to it, up to
+six per parameter. These files are parsed, never run; instance methods are
+not mined, since a call site does not say the receiver's class. A
+parameter used as a dict (`p["age"]`, `p.get("name")`, `"k" in p`) gets
+dict shapes with exactly the keys read: all keys present with two value
+sets (a literal the code compares a key with, and its neighbour, come
+first), an empty dict, and dicts each missing one key. The report carries
+the mined values, so exploring in the browser gives the same cases.
+
 `Decimal` follows the default context (28 digits, `ROUND_HALF_EVEN`).
 Dates are naive. The clock (`date.today()`, `datetime.now()`) is never
 read: it is a stub.

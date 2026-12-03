@@ -45,6 +45,7 @@ mod sampling;
 use sampling::combinations;
 
 mod receiver;
+pub mod samples;
 
 pub const DEFAULT_MAX_CASES: usize = 64;
 /// Upper bound for a requested number of cases.
@@ -1133,6 +1134,224 @@ fn infer_attribute_usage(def: &StmtFunctionDef, param: &str, attr: &str) -> Opti
     infer_from_usage(&copy, &name)
 }
 
+/// Keys a function reads from a parameter used as a dict, with the type
+/// tag each key's value is used as (when that is clear).
+fn dict_keys_read(
+    def: &StmtFunctionDef,
+    param: &str,
+) -> Vec<(String, Option<&'static str>, Vec<Value>)> {
+    struct Keys<'a> {
+        param: &'a str,
+        keys: Vec<(String, Option<&'static str>, Vec<Value>)>,
+    }
+    impl Keys<'_> {
+        /// `p["k"]`, `p.get("k", ...)`, `p.pop("k")`, `p.setdefault("k")`.
+        fn key_of(&self, e: &Expr) -> Option<String> {
+            let is_param = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == self.param);
+            match e {
+                Expr::Subscript(s) if is_param(&s.value) => match s.slice.as_ref() {
+                    Expr::StringLiteral(k) => Some(k.value.to_str().to_owned()),
+                    _ => None,
+                },
+                Expr::Call(c)
+                    if matches!(c.func.as_ref(), Expr::Attribute(a)
+                        if is_param(&a.value) && matches!(a.attr.id.as_str(), "get" | "pop" | "setdefault")) =>
+                {
+                    match c.arguments.args.first() {
+                        Some(Expr::StringLiteral(k)) => Some(k.value.to_str().to_owned()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        fn note(&mut self, key: String, tag: Option<&'static str>) {
+            self.note_with(key, tag, None);
+        }
+        /// A key, its value's type and a literal it is compared with.
+        fn note_with(&mut self, key: String, tag: Option<&'static str>, lit: Option<Value>) {
+            if let Some((_, t, lits)) = self.keys.iter_mut().find(|(k, _, _)| *k == key) {
+                if t.is_none() {
+                    *t = tag;
+                }
+                if let Some(l) = lit
+                    && !lits.iter().any(|x| x.same(&l))
+                {
+                    lits.push(l);
+                }
+            } else if self.keys.len() < MAX_SYNTHESIZED_ATTRS {
+                self.keys.push((key, tag, lit.into_iter().collect()));
+            }
+        }
+    }
+    impl Visitor<'_> for Keys<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            let tag_of_other = |e: &Expr| match e {
+                Expr::StringLiteral(_) | Expr::FString(_) => Some("str"),
+                Expr::NumberLiteral(n) => Some(match n.value {
+                    ruff_python_ast::Number::Float(_) => "float",
+                    _ => "int",
+                }),
+                Expr::BooleanLiteral(_) => Some("bool"),
+                _ => None,
+            };
+            match expr {
+                Expr::Compare(c) => {
+                    let ops: Vec<&Expr> = c.operands.iter().collect();
+                    for (i, e) in ops.iter().enumerate() {
+                        if let Some(k) = self.key_of(e) {
+                            let other = ops
+                                .iter()
+                                .enumerate()
+                                .find(|(j, _)| *j != i)
+                                .map(|(_, o)| *o);
+                            let lit = other.and_then(literal_default);
+                            self.note_with(k, other.and_then(tag_of_other), lit);
+                        }
+                    }
+                    // `"k" in p`
+                    if let [Expr::StringLiteral(k), container] = ops.as_slice()
+                        && matches!(container, Expr::Name(n) if n.id.as_str() == self.param)
+                        && matches!(
+                            c.ops.first(),
+                            Some(ruff_python_ast::CmpOp::In | ruff_python_ast::CmpOp::NotIn)
+                        )
+                    {
+                        self.note(k.value.to_str().to_owned(), None);
+                    }
+                }
+                Expr::BinOp(b) => {
+                    if let Some(k) = self.key_of(&b.left) {
+                        self.note(k, tag_of_other(&b.right));
+                    }
+                    if let Some(k) = self.key_of(&b.right) {
+                        self.note(k, tag_of_other(&b.left));
+                    }
+                }
+                Expr::Call(c) => {
+                    // `p["name"].upper()`: a str.
+                    if let Expr::Attribute(a) = c.func.as_ref()
+                        && let Some(k) = self.key_of(&a.value)
+                    {
+                        let str_method = matches!(
+                            a.attr.id.as_str(),
+                            "upper"
+                                | "lower"
+                                | "strip"
+                                | "split"
+                                | "startswith"
+                                | "endswith"
+                                | "replace"
+                                | "title"
+                        );
+                        self.note(k, str_method.then_some("str"));
+                    }
+                    if let Some(k) = self.key_of(expr) {
+                        self.note(k, None);
+                    }
+                }
+                Expr::Subscript(_) => {
+                    if let Some(k) = self.key_of(expr) {
+                        self.note(k, None);
+                    }
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut v = Keys {
+        param,
+        keys: Vec::new(),
+    };
+    v.visit_body(&def.body);
+    v.keys
+}
+
+/// Dicts shaped like a function reads them: all keys with typical values,
+/// with other values, empty, and with each of the first keys missing.
+fn dict_shapes(
+    defs: &[&StmtFunctionDef],
+    param: &str,
+    lits: &Literals,
+    envs: &[&dyn SimEnv],
+) -> Vec<Value> {
+    let mut keys: Vec<(String, Option<&'static str>, Vec<Value>)> = Vec::new();
+    for d in defs {
+        for (k, t, l) in dict_keys_read(d, param) {
+            match keys.iter_mut().find(|(x, _, _)| *x == k) {
+                Some((_, slot, lits)) => {
+                    if slot.is_none() {
+                        *slot = t;
+                    }
+                    lits.extend(l);
+                }
+                None => keys.push((k, t, l)),
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    // Two values per key: from its use, else a str and an int.
+    let per_key: Vec<(String, Vec<Value>)> = keys
+        .iter()
+        .map(|(k, t, compared)| {
+            // A literal the key is compared with, and its neighbour below:
+            // the boundary of the comparison.
+            if let Some(first) = compared.first() {
+                let below = match first {
+                    Value::Int(i) => i.checked_sub(1).map(Value::Int),
+                    Value::Float(f) => Some(Value::Float(f - 1.0)),
+                    _ => compared.get(1).cloned(),
+                };
+                let mut values = vec![first.clone()];
+                values.extend(below);
+                return (k.clone(), values);
+            }
+            let values = match t {
+                Some(tag) => candidates(Some(tag), lits, 3, envs)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|v| !matches!(v, Value::Str(s) if s.is_empty()))
+                    .take(2)
+                    .collect::<Vec<_>>(),
+                None => Vec::new(),
+            };
+            let values = if values.is_empty() {
+                vec![Value::str("x"), Value::Int(1)]
+            } else {
+                values
+            };
+            (k.clone(), values)
+        })
+        .collect();
+    let dict = |pick: &dyn Fn(usize, &[Value]) -> Option<Value>| {
+        Value::dict(
+            per_key
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (k, vs))| pick(i, vs).map(|v| (Value::str(k), v)))
+                .collect(),
+        )
+    };
+    let mut out = vec![
+        dict(&|_, vs| vs.first().cloned()),
+        dict(&|_, vs| vs.get(1).or(vs.first()).cloned()),
+        Value::dict(Vec::new()),
+    ];
+    for missing in 0..per_key.len().min(3) {
+        out.push(dict(&|i, vs| (i != missing).then(|| vs[0].clone())));
+    }
+    let mut unique: Vec<Value> = Vec::new();
+    for v in out {
+        if !unique.iter().any(|x| x.same(&v)) {
+            unique.push(v);
+        }
+    }
+    unique
+}
+
 fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
     struct Votes<'a> {
         param: &'a str,
@@ -1266,7 +1485,20 @@ pub fn explore(
     fixed_stubs: &BTreeMap<String, Value>,
     max_cases: usize,
 ) -> Result<Exploration> {
-    explore_with_inputs(before, after, entry, fixed_stubs, max_cases, &[])
+    explore_with_inputs(before, after, entry, fixed_stubs, max_cases, &[], None)
+}
+
+/// [`explore`] with the repository's own inputs for the entry's parameters
+/// tried first (see [`samples`]).
+pub fn explore_with_samples(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    entry: &str,
+    fixed_stubs: &BTreeMap<String, Value>,
+    max_cases: usize,
+    samples: Option<&BTreeMap<String, Vec<Value>>>,
+) -> Result<Exploration> {
+    explore_with_inputs(before, after, entry, fixed_stubs, max_cases, &[], samples)
 }
 
 pub(crate) fn explore_with_inputs(
@@ -1276,11 +1508,13 @@ pub(crate) fn explore_with_inputs(
     fixed_stubs: &BTreeMap<String, Value>,
     max_cases: usize,
     preferred: &[Inputs],
+    samples: Option<&BTreeMap<String, Vec<Value>>>,
 ) -> Result<Exploration> {
     let options = ExploreOptions {
         fixed_stubs,
         max_cases,
         preferred,
+        samples,
     };
     // Calls whose result was unknown become stub dimensions in the next
     // round, as long as the stub cannot hide the change itself.
@@ -1410,6 +1644,8 @@ struct ExploreOptions<'a> {
     fixed_stubs: &'a BTreeMap<String, Value>,
     max_cases: usize,
     preferred: &'a [Inputs],
+    /// Values the repository passes to the entry (tests, call sites).
+    samples: Option<&'a BTreeMap<String, Vec<Value>>>,
 }
 
 fn accepts_new_input(annotation: Option<&str>, value: &Value) -> bool {
@@ -1486,6 +1722,7 @@ fn explore_round(
         fixed_stubs,
         max_cases,
         preferred,
+        samples,
     } = options;
     let skipped = |reason: String| Exploration::skipped(entry, reason);
     // A method gets `self` from its class's constructor.
@@ -1789,19 +2026,57 @@ fn explore_round(
                 continue;
             }
         }
-        let Some(mut values) =
-            candidates(ty.as_deref(), &lits, MAX_VALUES_PER_INPUT, &[after, before])
-        else {
+        // Values the repository's own tests and callers pass come first
+        // (after the default): real inputs, also for types Explore cannot
+        // generate.
+        let seen: &[Value] = samples.and_then(|m| m.get(name)).map_or(&[], Vec::as_slice);
+        // Without an annotation, the default's type (`region="eu"`) or the
+        // type every sample shares says what to generate.
+        let ty = ty.clone().or_else(|| {
+            let scalar = |v: &Value| match v {
+                Value::Str(_) => Some("str"),
+                Value::Bool(_) => Some("bool"),
+                Value::Int(_) => Some("int"),
+                Value::Float(_) => Some("float"),
+                _ => None,
+            };
+            if let Some(d) = default.as_ref().filter(|d| !matches!(d, Value::None)) {
+                return scalar(d).map(str::to_owned);
+            }
+            let first = scalar(seen.first()?)?;
+            seen.iter()
+                .all(|v| scalar(v) == Some(first))
+                .then(|| first.to_owned())
+        });
+        let mut generated =
+            candidates(ty.as_deref(), &lits, MAX_VALUES_PER_INPUT, &[after, before]);
+        // A dict read by key (`d["name"]`, `d.get("age")`): dicts with
+        // exactly those keys, then each one left out.
+        if ty.as_deref().is_none_or(|t| t.starts_with("dict:")) {
+            let shapes = dict_shapes(&entry_defs, name, &lits, &[after, before]);
+            if !shapes.is_empty() {
+                let mut all = shapes;
+                all.extend(generated.unwrap_or_default());
+                generated = Some(all);
+            }
+        }
+        if generated.is_none() && seen.is_empty() {
             return Ok(skipped(format!(
                 "parameter '{name}' has type {} outside the simulation subset",
                 ty.as_deref().map_or("?", |t| t.trim_start_matches("enum:"))
             )));
-        };
-        if let Some(d) = default {
-            values.retain(|v| !v.same(d));
-            values.insert(0, d.clone());
-            values.truncate(MAX_VALUES_PER_INPUT);
         }
+        let mut values: Vec<Value> = Vec::new();
+        for v in default
+            .iter()
+            .chain(seen.iter())
+            .chain(generated.iter().flatten())
+        {
+            if !values.iter().any(|x| x.same(v)) {
+                values.push(v.clone());
+            }
+        }
+        values.truncate(MAX_VALUES_PER_INPUT);
         dims.push((name.clone(), "input", values));
     }
     let fns: Vec<String> = functions.into_iter().collect();

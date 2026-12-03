@@ -139,7 +139,8 @@ pub extern "C" fn explore(ptr: *mut u8, len: usize) -> i32 {
             .max_cases
             .unwrap_or(simulation::explore::DEFAULT_MAX_CASES)
             .min(simulation::explore::HARD_MAX_CASES);
-        match simulation::explore::explore(b, a, &spec.entry, &fixed, max) {
+        let samples = a.samples().get(&spec.entry);
+        match simulation::explore::explore_with_samples(b, a, &spec.entry, &fixed, max, samples) {
             Ok(ex) => match serde_json::to_string(&ex) {
                 Ok(json) => {
                     set_output(json);

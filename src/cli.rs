@@ -586,6 +586,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let change_sets =
         analysis::change_sets::group(&changed, &impacts, &value_impacts, &scenario_runs);
     let mut explorations = Vec::new();
+    let mut explore_samples = simulation::explore::samples::Samples::new();
     if args.explore {
         // Stub values from saved scenarios are kept fixed.
         let mut fixed = std::collections::BTreeMap::new();
@@ -693,6 +694,14 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         entries.sort_by(|(left, p), (right, q)| p.cmp(q).then_with(|| left.cmp(right)));
         let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
         let mut replay = simulation::explore::Replay::new(&before, &after, &entries);
+        // Inputs the repository itself passes (tests, call sites).
+        explore_samples = simulation::explore::samples::mine(
+            after_snap.dir.path(),
+            &after_snap.files,
+            &entries,
+            &after,
+        );
+        let samples = &explore_samples;
         let max_functions = args.explore_functions.max(1);
         let (mut explored, mut steps, mut omitted) = (0usize, 0u64, 0usize);
         for entry in replay.order(&entries) {
@@ -715,6 +724,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 &fixed,
                 args.explore_cases.min(simulation::explore::HARD_MAX_CASES),
                 replay.inputs_for(&entry),
+                samples.get(&entry),
             )?;
             steps += simulation::explore::spent_steps();
             if exploration.skipped.is_none() {
@@ -739,7 +749,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let changed_symbols: BTreeSet<String> = changed.iter().map(|c| c.symbol.clone()).collect();
     let keep_before: BTreeSet<String> = scope_before.union(&changed_symbols).cloned().collect();
     let keep_after: BTreeSet<String> = scope_after.union(&changed_symbols).cloned().collect();
-    let bundles = (before.bundle(&keep_before), after.bundle(&keep_after));
+    let mut bundles = (before.bundle(&keep_before), after.bundle(&keep_after));
+    bundles.1.samples = simulation::explore::samples::to_source(&explore_samples);
     let mut before_graph = before.graph;
     before_graph.sha = base_sha.clone();
     add_flow(

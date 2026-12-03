@@ -52,6 +52,10 @@ pub struct BundleData {
     /// Calls the evaluator computes itself (for the report's stub list).
     #[serde(default)]
     pub simulated_calls: Vec<String>,
+    /// Inputs the repository passes to explored functions (Python literal
+    /// source by entry and parameter), so the report explores as the CLI did.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub samples: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
 impl PythonSnapshot {
@@ -196,6 +200,7 @@ impl PythonSnapshot {
                 .chain(super::eval::OPERATOR_CALLS)
                 .map(|s| (*s).to_owned())
                 .collect(),
+            samples: BTreeMap::new(),
         }
     }
 }
@@ -286,9 +291,15 @@ pub struct SimBundle {
     methods: BTreeSet<String>,
     flow: FlowGraph,
     enums: EnumIndex,
+    samples: crate::simulation::explore::samples::Samples,
 }
 
 impl SimBundle {
+    /// Repository inputs for exploration carried by the bundle.
+    pub fn samples(&self) -> &crate::simulation::explore::samples::Samples {
+        &self.samples
+    }
+
     pub fn from_data(data: BundleData) -> Result<SimBundle, String> {
         if data.bundle_version != BUNDLE_VERSION {
             return Err(format!(
@@ -343,6 +354,7 @@ impl SimBundle {
             methods: data.methods.into_iter().collect(),
             flow: data.flow,
             enums: data.enums,
+            samples: crate::simulation::explore::samples::from_source(&data.samples),
         })
     }
 }

@@ -3314,7 +3314,13 @@ fn enum_members_and_strings_flow_through_scenarios_and_exploration() {
                 "<Status.CANCELLED: 4>"
             ]
         );
-        assert_eq!(dim("channel")[0], "'partner'");
+        // Values the repository passes (its scripts and scenarios) first,
+        // then the code's own literals.
+        assert!(
+            dim("channel").contains(&"'partner'".to_owned()),
+            "{:?}",
+            dim("channel")
+        );
         assert_eq!(
             e["dimensions"].as_array().unwrap().len(),
             2,
@@ -4983,4 +4989,108 @@ def method_writes(n):
     assert_eq!(status(2), "VALUE", "{:#}", runs[2]);
     assert_eq!(runs[2]["after"]["result"]["repr"], "[1]");
     assert_eq!(status(3), "UNKNOWN", "{:#}", runs[3]);
+}
+
+/// Explore takes inputs from the repository itself: literal arguments of
+/// calls in tests (outside the source root too, with pytest parametrize
+/// rows), types from defaults and samples, and dicts shaped like the code
+/// reads them. Changes visible only at those inputs are found.
+#[test]
+fn exploration_uses_test_inputs_and_dict_shapes() {
+    let repo = Repo::new();
+    repo.write(
+        "src/pkg/__init__.py",
+        "from .core import slug, classify, describe\n",
+    );
+    let core = "def slug(text):\n    return \"-\".join(text.lower().split())\n\n\ndef classify(code, region=\"eu\"):\n    if code >= 500:\n        return \"server\"\n    if code >= 400:\n        return \"client\"\n    return \"ok\"\n\n\ndef describe(user):\n    name = user[\"name\"].title()\n    if user.get(\"age\", 0) >= 18:\n        return f\"{name} (adult)\"\n    return name\n";
+    repo.write("src/pkg/core.py", core);
+    repo.write(
+        "tests/test_core.py",
+        "import pytest\nfrom pkg import slug, classify\n\n\ndef test_slug():\n    assert slug(\"Hello  World\") == \"hello-world\"\n\n\n@pytest.mark.parametrize(\"code, expected\", [(404, \"client\"), pytest.param(503, \"server\", id=\"s\")])\ndef test_classify(code, expected):\n    assert classify(code) == expected\n\n\ndef test_region():\n    assert classify(200, region=\"us\") == \"ok\"\n",
+    );
+    repo.commit("before");
+    repo.write(
+        "src/pkg/core.py",
+        &core
+            .replace(".split())", ".split(\" \"))")
+            .replace("code >= 400", "code > 404")
+            .replace(">= 18", "> 18"),
+    );
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--source-root",
+            "src",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"].as_array().unwrap();
+    let get = |n: &str| {
+        ex.iter()
+            .find(|e| e["entry"] == n)
+            .unwrap_or_else(|| panic!("{n}"))
+    };
+    let values = |e: &Value, dim: &str| -> Vec<String> {
+        e["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == dim)
+            .unwrap()["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["repr"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let changed = |e: &Value| -> Vec<String> {
+        e["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["output_changed"] == true)
+            .map(|c| c["inputs"].to_string())
+            .collect()
+    };
+    // Test inputs come first; the str default makes region generate strs.
+    let classify = get("pkg.core.classify");
+    assert_eq!(values(classify, "code")[..2], ["404", "503"]);
+    assert!(
+        values(classify, "region")
+            .iter()
+            .all(|v| v.starts_with('\'')),
+        "{classify:#}"
+    );
+    assert!(values(classify, "region").contains(&"'us'".to_owned()));
+    assert!(
+        changed(classify).iter().any(|c| c.contains("\"404\"")),
+        "{classify:#}"
+    );
+    let slug = get("pkg.core.slug");
+    assert_eq!(values(slug, "text")[0], "'Hello  World'");
+    assert!(
+        changed(slug).iter().any(|c| c.contains("Hello  World")),
+        "{slug:#}"
+    );
+    // A dict read by key: those keys, with the compared boundary.
+    let describe = get("pkg.core.describe");
+    let users = values(describe, "user");
+    assert!(
+        users[0].contains("'name'") && users[0].contains("'age': 18"),
+        "{users:?}"
+    );
+    assert!(users.contains(&"{}".to_owned()));
+    assert!(!changed(describe).is_empty(), "{describe:#}");
 }

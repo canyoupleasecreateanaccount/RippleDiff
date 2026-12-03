@@ -2689,6 +2689,12 @@ impl<'s> Interp<'s> {
                     if attr == "__class__" {
                         return Ok(Some(Value::Class(o.class.as_str().into())));
                     }
+                    if self.snap.enums().class_binds(&o.class, attr) {
+                        return Ok(self.unknown(format!(
+                            "class attribute .{attr} of {} is not a known constant",
+                            o.class_name()
+                        )));
+                    }
                     // `__dict__`, `__module__`, `__doc__`...: every instance
                     // has them; they are not modeled.
                     if attr.starts_with("__") && attr.ends_with("__") {
@@ -4645,6 +4651,12 @@ impl<'s> Interp<'s> {
                 }
                 if name == "__class__" && !value::is_synthesized(&o.class) {
                     return Ok(Some(Some(Value::Class(o.class.as_str().into()))));
+                }
+                if self.snap.enums().class_binds(&o.class, name) {
+                    return Ok(Some(self.unknown(format!(
+                        "class attribute .{name} of {} is not a known constant",
+                        o.class_name()
+                    ))));
                 }
                 if name.starts_with("__") && name.ends_with("__") {
                     return Ok(Some(self.unknown(format!(
@@ -7072,6 +7084,12 @@ impl<'s> Interp<'s> {
                         "method .{method}() of a synthesized {} input is not known",
                         value::synthesized_label(&o.class)
                     ))),
+                    None if self.snap.enums().class_binds(&o.class, method) => {
+                        Ok(self.unknown(format!(
+                            "class attribute .{method} of {} is not a known constant",
+                            o.class_name()
+                        )))
+                    }
                     None if o.kind == value::ObjectKind::NamedTuple
                         && matches!(method.as_str(), "_replace" | "_asdict") =>
                     {
@@ -7421,7 +7439,13 @@ impl<'s> Interp<'s> {
                 )));
             }
             [one] => one.clone(),
-            many => return Ok(self.unknown(format!("{} possible call targets", many.len()))),
+            many => {
+                return Ok(self.unknown(format!(
+                    "{} possible call targets ({})",
+                    many.len(),
+                    f.module.text[call.func.range()].to_owned()
+                )));
+            }
         };
         if let Some(v) = self.stubs.get(&callee) {
             let mut all_args = args.clone();

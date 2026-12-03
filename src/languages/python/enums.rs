@@ -1516,6 +1516,18 @@ impl EnumIndex {
         self.records.get(symbol)
     }
 
+    /// Whether the body of `class` or of a base binds `name` (a class
+    /// attribute whose value may not be a known constant).
+    pub fn class_binds(&self, class: &str, name: &str) -> bool {
+        let Some(rec) = self.records.get(class) else {
+            return false;
+        };
+        std::iter::once(class)
+            .chain(rec.bases.iter().map(String::as_str))
+            .filter_map(|c| self.records.get(c))
+            .any(|r| r.body_names.contains(name))
+    }
+
     /// Abstract methods an abstract class leaves without an implementation,
     /// sorted (instantiating it raises `TypeError`); empty for other classes.
     pub fn abstract_left(&self, class: &str) -> Vec<String> {

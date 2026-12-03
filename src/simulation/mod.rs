@@ -15,6 +15,7 @@
 
 pub mod explore;
 
+use crate::languages::python::watch::Tracked;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -166,7 +167,7 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
                 eq: false,
                 order: false,
                 fields: Vec::new(),
-                attrs: std::cell::RefCell::new(attrs),
+                attrs: Tracked::new(attrs),
                 unresolved: true,
                 unknown: Default::default(),
                 custom: false,
@@ -275,7 +276,7 @@ pub fn representable(v: &Value) -> bool {
                     .collect(),
             ),
             // An attribute the run does not know has no JSON form.
-            Value::Object(o) if !o.unknown.borrow().is_empty() => return false,
+            Value::Object(o) if o.has_unknown() => return false,
             Value::Object(o) => (
                 Some(Rc::as_ptr(o) as *const u8 as usize),
                 o.attrs.borrow().iter().map(|(_, x)| x.clone()).collect(),
@@ -486,7 +487,7 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
                 } else {
                     fields
                 },
-                attrs: std::cell::RefCell::new(attrs),
+                attrs: Tracked::new(attrs),
                 unresolved: false,
                 unknown: Default::default(),
                 custom: env.enums().is_custom(&o.class),
@@ -871,7 +872,9 @@ fn holds_function(v: &Value) -> bool {
             Value::Func(_) | Value::Coro(_) | Value::Module(_) => true,
             Value::Gen(g) => {
                 let g = g.borrow();
+                // A group of `itertools.groupby` shares its iterator.
                 g.lazy.is_some()
+                    || g.owner.is_some()
                     || matches!(g.end, crate::languages::python::value::GenEnd::Unknown(_))
                     || g.items[g.pos.min(g.items.len())..]
                         .iter()

@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::languages::python::value::{ComboKind, DictKind, GenEnd, Lazy, ListKind, ObjectKind};
+use crate::languages::python::watch::Tracked;
 
 /// Pure stdlib functions (full names) the evaluator computes.
 pub const PURE_STDLIB_CALLS: &[&str] = &[
@@ -1101,7 +1102,9 @@ impl Interp<'_> {
             Value::List(l) => Value::list_of(l.kind, l.borrow().clone()),
             Value::Dict(d) => Value::dict_of(d.kind.clone(), d.borrow().clone()),
             Value::Set(s, false) => Value::Set(
-                std::rc::Rc::new(std::cell::RefCell::new(s.borrow().clone())),
+                std::rc::Rc::new(crate::languages::python::watch::Tracked::new(
+                    s.borrow().clone(),
+                )),
                 false,
             ),
             Value::Object(o) => Value::Object(std::rc::Rc::new(value::Object {
@@ -1111,9 +1114,9 @@ impl Interp<'_> {
                 eq: o.eq,
                 order: o.order,
                 fields: o.fields.clone(),
-                attrs: std::cell::RefCell::new(o.attrs.borrow().clone()),
+                attrs: Tracked::new(o.attrs.borrow().clone()),
                 unresolved: o.unresolved,
-                unknown: std::cell::RefCell::new(o.unknown.borrow().clone()),
+                unknown: std::cell::RefCell::new(o.unknown_list()),
                 custom: o.custom,
             })),
             other => other.clone(),

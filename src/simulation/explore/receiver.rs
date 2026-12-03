@@ -2,7 +2,7 @@
 //! environment cannot be modeled. Only use fields initialized in the same
 //! constructor in both versions. The generated scenario records every field.
 
-use std::cell::RefCell;
+use crate::languages::python::watch::Tracked;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -119,7 +119,7 @@ pub(super) fn field_samples(
             eq: false,
             order: false,
             fields: Vec::new(),
-            attrs: RefCell::new(dimensions.keys().cloned().zip(values).collect()),
+            attrs: Tracked::new(dimensions.keys().cloned().zip(values).collect()),
             unresolved: true,
             unknown: Default::default(),
             custom: false,

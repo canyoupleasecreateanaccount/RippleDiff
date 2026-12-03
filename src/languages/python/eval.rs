@@ -19,6 +19,7 @@
 //!
 //! Every observed value is recorded under the flow node id of ADR 0003.
 
+use crate::languages::python::watch::Tracked;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Number, Operator, Stmt, UnaryOp};
@@ -31,6 +32,7 @@ use super::ParsedModule;
 use super::enums::{EnumIndex, dotted};
 use super::paths::find_path;
 use super::value::{self, BinOp, CmpOp, Flow, Value, as_str};
+use super::watch;
 use crate::analysis::value::FlowGraph;
 use crate::model::NodeKind;
 
@@ -271,6 +273,8 @@ struct Frame<'a> {
     cells: HashMap<String, usize>,
     /// A generator function's yielded items so far.
     yields: Option<Vec<Value>>,
+    /// The laziness check of the generator this frame runs ahead of time.
+    watch: Option<u64>,
 }
 
 pub struct Interp<'s> {
@@ -601,6 +605,7 @@ impl<'s> Interp<'s> {
             globals: Default::default(),
             cells: HashMap::new(),
             yields: None,
+            watch: None,
         };
         let saved = self.reason.take();
         let r = self.eval(&mut frame, expr, depth + 1);
@@ -696,6 +701,7 @@ impl<'s> Interp<'s> {
         entry: &str,
         params: Vec<(String, Val, Provenance, Option<String>)>,
     ) -> RunResult {
+        watch::reset();
         // `{"new": ...}` inputs: build the object with its constructor.
         let mut ready = Vec::new();
         let mut failed = None;
@@ -1223,6 +1229,7 @@ impl<'s> Interp<'s> {
             globals: declared_globals(&def.body),
             cells: HashMap::new(),
             yields: None,
+            watch: None,
         };
         self.entered.entry(symbol.to_owned()).or_insert(false);
         let p = &def.parameters;
@@ -1479,8 +1486,10 @@ impl<'s> Interp<'s> {
     }
 
     /// A generator function's call: its body runs now, collecting what it
-    /// yields, when that cannot reorder side effects (it changes neither its
-    /// arguments nor module state); the generator then replays the items.
+    /// yields, and the generator then replays the items. Until it is
+    /// exhausted, a change to state it read cuts its remaining items, and
+    /// attributes it changed read as unknown (`watch`), so the result is
+    /// Python's lazy one or unknown.
     fn run_generator(
         &mut self,
         symbol: &str,
@@ -1491,14 +1500,21 @@ impl<'s> Interp<'s> {
         // Read whole at once by its caller (`list(gen())`): running it now
         // keeps the order of side effects.
         let whole = self.consume_stack.last_mut().is_some_and(std::mem::take);
-        match self.mutation.mutated_any(self.snap, symbol) {
-            Some(false) => {}
-            _ if whole => {}
+        // Otherwise it runs now and is checked against Python's lazy order
+        // until it is exhausted (`watch`); a generator that shares closure
+        // cells with other code is not checked.
+        let checked = match self.mutation.mutated_any(self.snap, symbol) {
+            _ if whole => false,
+            _ if frame.cells.is_empty() => true,
+            Some(false) => false,
             _ => {
                 return Ok(self.unknown(format!(
                     "{symbol} is a generator that may change state; Python runs it lazily, which is not modeled"
                 )));
             }
+        };
+        if checked {
+            frame.watch = Some(watch::start(symbol));
         }
         frame.yields = Some(Vec::new());
         // Its own step allowance: an endless generator ends as unknown.
@@ -1517,10 +1533,27 @@ impl<'s> Interp<'s> {
             Err(Abort::Budget(r)) if cap < saved_max => value::GenEnd::Unknown(format!(
                 "the generator did not finish within its steps ({r})"
             )),
-            Err(e) => return Err(e),
+            Err(e) => {
+                if let Some(id) = frame.watch {
+                    watch::stop(id);
+                }
+                return Err(e);
+            }
         };
         let name = symbol.rsplit('.').next().unwrap_or(symbol);
-        Ok(Some(Value::generator(name, items, end)))
+        let generator = Value::generator(name, items, end);
+        if let Some(id) = frame.watch
+            && let Value::Gen(g) = &generator
+        {
+            if let Some(why) = watch::stop(id) {
+                return Ok(self.unknown(format!(
+                    "{symbol} is a generator Python runs lazily, and running it ahead of time may differ: {why}"
+                )));
+            }
+            watch::attach(id, std::rc::Rc::downgrade(g));
+            g.borrow_mut().watch = Some(id);
+        }
+        Ok(Some(generator))
     }
 
     fn block(&mut self, f: &mut Frame<'_>, body: &[Stmt], depth: usize) -> R<Ctl> {
@@ -1852,8 +1885,11 @@ impl<'s> Interp<'s> {
                     // An iterator that makes its items on demand is asked for
                     // each one (an infinite one ends with `break` or the
                     // step budget).
+                    // A generator is asked for each item too: one run ahead
+                    // of time can lose its remaining items while the body
+                    // runs (`watch`).
                     let lazy = match &iterable {
-                        Value::Gen(g) if g.borrow().lazy.is_some() => Some(g.clone()),
+                        Value::Gen(g) => Some(g.clone()),
                         _ => None,
                     };
                     let mut items = items.into_iter();
@@ -1911,7 +1947,7 @@ impl<'s> Interp<'s> {
                             if item.is_some() {
                                 g.pos += 1;
                             } else {
-                                g.pos = g.items.len() + 1;
+                                g.past_end();
                             }
                         }
                         let Some(item) = item else { break };
@@ -3375,6 +3411,9 @@ impl<'s> Interp<'s> {
                     f.blocked = Some("the generator yielded more items than the limit".into());
                     return Ok(None);
                 }
+                if let Some(id) = f.watch {
+                    watch::yielded(id, value::container_serials(&v));
+                }
                 if let Some(ys) = f.yields.as_mut() {
                     ys.push(v);
                 }
@@ -3392,6 +3431,11 @@ impl<'s> Interp<'s> {
                 };
                 match self.iterate(&it) {
                     Ok(items) => {
+                        if let Some(id) = f.watch {
+                            for item in &items {
+                                watch::yielded(id, value::container_serials(item));
+                            }
+                        }
                         let ys = f.yields.get_or_insert_with(Vec::new);
                         if ys.len() + items.len() > value::MAX_ITEMS {
                             f.blocked =
@@ -3443,6 +3487,7 @@ impl<'s> Interp<'s> {
             Expr::Name(n) if f.globals.contains(n.id.as_str()) => {
                 match self.snap.enums().resolve(&f.module_name, &[n.id.as_str()]) {
                     Some(full) => {
+                        watch::global_write();
                         self.module_state.insert(full, v);
                         Ok(None)
                     }
@@ -3634,6 +3679,7 @@ impl<'s> Interp<'s> {
                                 .unwrap_or_else(|| "an unknown value was assigned to it".into());
                             self.module_reasons.insert(full.clone(), why);
                         }
+                        watch::global_write();
                         self.module_state.insert(full, v);
                         Ok(None)
                     }
@@ -4824,6 +4870,7 @@ impl<'s> Interp<'s> {
                 })
                 .collect(),
             yields: None,
+            watch: None,
         };
         let mut all = func.partial.clone();
         all.extend(args);
@@ -5204,7 +5251,7 @@ impl<'s> Interp<'s> {
             } else {
                 def.fields.iter().map(|f| f.name.clone()).collect()
             },
-            attrs: std::cell::RefCell::new(Vec::new()),
+            attrs: Tracked::new(Vec::new()),
             unresolved: false,
             unknown: Default::default(),
             custom: self.snap.enums().is_custom(class),
@@ -5717,7 +5764,15 @@ impl<'s> Interp<'s> {
         let mut end = CompEnd::Done;
         'items: for item in items {
             if let Some(g) = &stepped {
-                g.borrow_mut().pos += 1;
+                let mut g = g.borrow_mut();
+                // Its remaining items were lost (`watch`).
+                if g.pos >= g.items.len()
+                    && let value::GenEnd::Unknown(r) = &g.end
+                {
+                    end = CompEnd::Unknown(r.clone());
+                    break;
+                }
+                g.pos += 1;
             }
             self.step()?;
             if let Some(ctl) = self.assign(f, &g.target, Some(item), depth)? {
@@ -5753,8 +5808,7 @@ impl<'s> Interp<'s> {
         if let Some(g) = &stepped
             && matches!(end, CompEnd::Done)
         {
-            let mut g = g.borrow_mut();
-            g.pos = g.items.len() + 1;
+            g.borrow_mut().past_end();
         }
         for (n, old) in saved {
             match old {
@@ -6401,7 +6455,7 @@ impl<'s> Interp<'s> {
     /// Methods of set and frozenset.
     fn set_method(
         &mut self,
-        items: &std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
+        items: &std::rc::Rc<crate::languages::python::watch::Tracked<Vec<Value>>>,
         frozen: bool,
         method: &str,
         args: &[Value],
@@ -6481,7 +6535,7 @@ impl<'s> Interp<'s> {
                 Ok(self.unknown("set.pop() takes an item in hash order, which is not modeled"))
             }
             ("copy", []) => Ok(Some(Value::Set(
-                std::rc::Rc::new(std::cell::RefCell::new(current)),
+                std::rc::Rc::new(crate::languages::python::watch::Tracked::new(current)),
                 frozen,
             ))),
             (
@@ -6525,7 +6579,7 @@ impl<'s> Interp<'s> {
                     Ok(Some(Value::None))
                 } else {
                     Ok(Some(Value::Set(
-                        std::rc::Rc::new(std::cell::RefCell::new(acc)),
+                        std::rc::Rc::new(crate::languages::python::watch::Tracked::new(acc)),
                         frozen,
                     )))
                 }
@@ -7589,9 +7643,9 @@ impl<'s> Interp<'s> {
                             eq: o.eq,
                             order: o.order,
                             fields: o.fields.clone(),
-                            attrs: std::cell::RefCell::new(new_attrs),
+                            attrs: Tracked::new(new_attrs),
                             unresolved: o.unresolved,
-                            unknown: std::cell::RefCell::new(o.unknown.borrow().clone()),
+                            unknown: std::cell::RefCell::new(o.unknown_list()),
                             custom: o.custom,
                         }))))
                     }

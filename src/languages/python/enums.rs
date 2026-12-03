@@ -86,7 +86,7 @@ impl Lit {
                 Value::dict(items.iter().map(|(k, v)| (k.value(), v.value())).collect())
             }
             Lit::Set(items, frozen) => Value::Set(
-                Rc::new(std::cell::RefCell::new(
+                Rc::new(crate::languages::python::watch::Tracked::new(
                     items.iter().map(Lit::value).collect(),
                 )),
                 *frozen,

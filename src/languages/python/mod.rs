@@ -20,6 +20,7 @@ pub mod paths;
 pub mod stdlib_names;
 pub mod unicode;
 pub mod value;
+pub mod watch;
 
 use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "cli")]

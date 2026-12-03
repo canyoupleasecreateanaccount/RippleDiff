@@ -14,6 +14,7 @@ use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 
 use super::dates::{self, Date, DateTime, TimeDelta};
 use super::decimal::{Dec, DecError, Rounding};
+use super::watch::{self, Tracked};
 
 /// How an Enum class compares: a plain `Enum` member equals only itself;
 /// `IntEnum`/`StrEnum` (and `int`/`str` mixins) behave like their value.
@@ -62,12 +63,12 @@ pub enum DictKind {
 /// The items of a dict and its class; derefs to the items.
 #[derive(Debug)]
 pub struct DictObj {
-    items: RefCell<Vec<(Value, Value)>>,
+    items: Tracked<Vec<(Value, Value)>>,
     pub kind: DictKind,
 }
 
 impl std::ops::Deref for DictObj {
-    type Target = RefCell<Vec<(Value, Value)>>;
+    type Target = Tracked<Vec<(Value, Value)>>;
     fn deref(&self) -> &Self::Target {
         &self.items
     }
@@ -85,12 +86,12 @@ pub enum ListKind {
 /// The items of a list and its class; derefs to the items.
 #[derive(Debug)]
 pub struct ListObj {
-    items: RefCell<Vec<Value>>,
+    items: Tracked<Vec<Value>>,
     pub kind: ListKind,
 }
 
 impl std::ops::Deref for ListObj {
-    type Target = RefCell<Vec<Value>>;
+    type Target = Tracked<Vec<Value>>;
     fn deref(&self) -> &Self::Target {
         &self.items
     }
@@ -136,7 +137,7 @@ pub enum Value {
     /// A `set` (false) or `frozenset` (true): unique items in insertion
     /// order. CPython iterates sets in hash order, which is not modeled:
     /// only order-independent operations read the items.
-    Set(Rc<RefCell<Vec<Value>>>, bool),
+    Set(Rc<Tracked<Vec<Value>>>, bool),
     /// A generator, evaluated when it was created: the items it yields and
     /// how it ended. Iterating consumes it.
     Gen(Rc<RefCell<GenState>>),
@@ -173,6 +174,17 @@ pub struct GenState {
     /// `cycle`, `repeat` without a count, large combinatoric results).
     /// Consumers that read it to the end see `end` (unknown).
     pub lazy: Option<Lazy>,
+    /// The laziness check of a generator run ahead of time
+    /// ([`watch`]), until it is exhausted.
+    pub watch: Option<u64>,
+}
+
+impl Drop for GenState {
+    fn drop(&mut self) {
+        if let Some(id) = self.watch.take() {
+            watch::abandon(id);
+        }
+    }
 }
 
 /// Items made on demand.
@@ -335,7 +347,7 @@ impl GenState {
             self.pos += 1;
             return Ok(Some(v));
         }
-        self.pos = self.items.len() + 1;
+        self.past_end();
         match self.end.clone() {
             GenEnd::Done => Ok(None),
             GenEnd::Raise(exc, msg) => {
@@ -349,9 +361,66 @@ impl GenState {
     /// Takes the remaining items; the generator is then past its end.
     pub fn take_rest(&mut self) -> Vec<Value> {
         let items = self.rest().to_vec();
-        self.pos = self.items.len() + 1;
+        self.past_end();
         items
     }
+
+    /// Moves past the last item: a generator run ahead of time has then
+    /// made all its changes (unless how it ends is unknown).
+    pub fn past_end(&mut self) {
+        self.pos = self.items.len() + 1;
+        if !matches!(self.end, GenEnd::Unknown(_))
+            && let Some(id) = self.watch.take()
+        {
+            watch::finish(id);
+        }
+    }
+}
+
+/// Serials of the containers and objects in `v` (nested ones too, a few
+/// levels deep).
+pub fn container_serials(v: &Value) -> Vec<u64> {
+    fn walk(v: &Value, depth: usize, out: &mut Vec<u64>) {
+        if depth > 4 || out.len() > 256 {
+            return;
+        }
+        match v {
+            Value::List(l) => {
+                out.push(l.serial());
+                for x in l.quiet().iter() {
+                    walk(x, depth + 1, out);
+                }
+            }
+            Value::Dict(d) => {
+                out.push(d.serial());
+                for (k, x) in d.quiet().iter() {
+                    walk(k, depth + 1, out);
+                    walk(x, depth + 1, out);
+                }
+            }
+            Value::Set(items, _) => {
+                out.push(items.serial());
+                for x in items.quiet().iter() {
+                    walk(x, depth + 1, out);
+                }
+            }
+            Value::Object(o) => {
+                out.push(o.attrs.serial());
+                for (_, x) in o.attrs.quiet().iter() {
+                    walk(x, depth + 1, out);
+                }
+            }
+            Value::Tuple(items) => {
+                for x in items.iter() {
+                    walk(x, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, 0, &mut out);
+    out
 }
 
 /// How a generator's body ended after its last item.
@@ -373,6 +442,7 @@ impl Value {
             end,
             owner: None,
             lazy: None,
+            watch: None,
         })))
     }
 
@@ -393,6 +463,7 @@ impl Value {
             end: GenEnd::Unknown(reason.into()),
             owner: None,
             lazy: Some(lazy),
+            watch: None,
         })))
     }
 }
@@ -413,7 +484,7 @@ pub struct FuncVal {
     pub partial: Vec<Option<Value>>,
     pub partial_kwargs: Vec<(String, Option<Value>)>,
     /// Attributes code set on the function (`func.is_idempotent = True`).
-    pub attrs: RefCell<Vec<(String, Value)>>,
+    pub attrs: Tracked<Vec<(String, Value)>>,
 }
 
 impl FuncVal {
@@ -552,7 +623,7 @@ pub struct Object {
     pub order: bool,
     /// Fields shown by the generated repr (dataclass and NamedTuple).
     pub fields: Vec<String>,
-    pub attrs: RefCell<Vec<(String, Value)>>,
+    pub attrs: Tracked<Vec<(String, Value)>>,
     /// Set by a scenario before the class is looked up in a version.
     pub unresolved: bool,
     /// The class defines comparison, hashing, truthiness or length
@@ -582,8 +653,8 @@ impl PartialEq for Object {
         EQ_DEPTH.with(|d| d.set(depth + 1));
         let r = self.class == other.class
             && *self.attrs.borrow() == *other.attrs.borrow()
-            && self.unknown.borrow().is_empty()
-            && other.unknown.borrow().is_empty();
+            && !self.has_unknown()
+            && !other.has_unknown();
         EQ_DEPTH.with(|d| d.set(depth));
         r
     }
@@ -591,6 +662,11 @@ impl PartialEq for Object {
 
 impl Object {
     pub fn get(&self, name: &str) -> Option<Value> {
+        // Changed by a generator ahead of Python: unknown, like an
+        // attribute assigned an unknown value.
+        if watch::pending(self.attrs.serial(), name).is_some() {
+            return None;
+        }
         self.attrs
             .borrow()
             .iter()
@@ -599,8 +675,9 @@ impl Object {
     }
 
     pub fn set(&self, name: &str, v: Value) {
+        watch::write(self.attrs.serial(), Some(name));
         self.unknown.borrow_mut().retain(|(k, _)| k != name);
-        let mut attrs = self.attrs.borrow_mut();
+        let mut attrs = self.attrs.quiet_mut();
         match attrs.iter_mut().find(|(k, _)| k == name) {
             Some(slot) => slot.1 = v,
             None => attrs.push((name.to_owned(), v)),
@@ -609,7 +686,8 @@ impl Object {
 
     /// Record that attribute `name` now holds a value the run does not know.
     pub fn set_unknown(&self, name: &str, reason: String) {
-        self.attrs.borrow_mut().retain(|(k, _)| k != name);
+        watch::write(self.attrs.serial(), Some(name));
+        self.attrs.quiet_mut().retain(|(k, _)| k != name);
         let mut unknown = self.unknown.borrow_mut();
         match unknown.iter_mut().find(|(k, _)| k == name) {
             Some(slot) => slot.1 = reason,
@@ -624,6 +702,23 @@ impl Object {
             .iter()
             .find(|(k, _)| k == name)
             .map(|(_, r)| r.clone())
+            .or_else(|| watch::pending(self.attrs.serial(), name))
+    }
+
+    /// Whether some attribute is unknown.
+    pub fn has_unknown(&self) -> bool {
+        !self.unknown.borrow().is_empty() || !watch::pending_all(self.attrs.serial()).is_empty()
+    }
+
+    /// The unknown attributes with their reasons.
+    pub fn unknown_list(&self) -> Vec<(String, String)> {
+        let mut out = self.unknown.borrow().clone();
+        for (k, r) in watch::pending_all(self.attrs.serial()) {
+            if !out.iter().any(|(n, _)| *n == k) {
+                out.push((k, r));
+            }
+        }
+        out
     }
 
     /// Remove attribute `name`; whether it was there.
@@ -710,7 +805,7 @@ impl Value {
 
     pub fn list_of(kind: ListKind, items: Vec<Value>) -> Value {
         Value::List(Rc::new(ListObj {
-            items: RefCell::new(items),
+            items: Tracked::new(items),
             kind,
         }))
     }
@@ -725,7 +820,7 @@ impl Value {
 
     pub fn dict_of(kind: DictKind, items: Vec<(Value, Value)>) -> Value {
         Value::Dict(Rc::new(DictObj {
-            items: RefCell::new(items),
+            items: Tracked::new(items),
             kind,
         }))
     }
@@ -773,7 +868,7 @@ impl Value {
             }
             Value::Tuple(items) => Value::tuple(items.iter().map(|v| v.copy_with(memo)).collect()),
             Value::Set(items, frozen) => Value::Set(
-                Rc::new(RefCell::new(
+                Rc::new(Tracked::new(
                     items.borrow().iter().map(|v| v.copy_with(memo)).collect(),
                 )),
                 *frozen,
@@ -790,9 +885,9 @@ impl Value {
                     eq: o.eq,
                     order: o.order,
                     fields: o.fields.clone(),
-                    attrs: RefCell::new(Vec::new()),
+                    attrs: Tracked::new(Vec::new()),
                     unresolved: o.unresolved,
-                    unknown: std::cell::RefCell::new(o.unknown.borrow().clone()),
+                    unknown: std::cell::RefCell::new(o.unknown_list()),
                     custom: o.custom,
                 });
                 memo.insert(key, Value::Object(out.clone()));
@@ -977,7 +1072,7 @@ impl Value {
                 {
                     return true;
                 }
-                if !a.unknown.borrow().is_empty() || !b.unknown.borrow().is_empty() {
+                if a.has_unknown() || b.has_unknown() {
                     return false;
                 }
                 let (x, y) = (a.attrs.borrow(), b.attrs.borrow());
@@ -1507,7 +1602,7 @@ pub fn holds_unknown_attr(v: &Value) -> bool {
         match v {
             Value::Object(o) => {
                 first(Rc::as_ptr(o) as *const u8 as usize)
-                    && (!o.unknown.borrow().is_empty()
+                    && (o.has_unknown()
                         || o.attrs
                             .borrow()
                             .iter()
@@ -1556,7 +1651,7 @@ pub fn synthesized_object(label: &str, attrs: Vec<(String, Value)>) -> Value {
         eq: false,
         order: false,
         fields: Vec::new(),
-        attrs: RefCell::new(attrs),
+        attrs: Tracked::new(attrs),
         unresolved: false,
         unknown: Default::default(),
         custom: false,
@@ -1584,7 +1679,7 @@ pub fn plain_object(class: &str) -> Value {
         eq: false,
         order: false,
         fields: Vec::new(),
-        attrs: RefCell::new(Vec::new()),
+        attrs: Tracked::new(Vec::new()),
         unresolved: false,
         unknown: Default::default(),
         custom: false,
@@ -1601,7 +1696,7 @@ pub fn exception_with_args(name: &str, args: Vec<Value>) -> Value {
         eq: false,
         order: false,
         fields: Vec::new(),
-        attrs: RefCell::new(vec![("args".into(), args)]),
+        attrs: Tracked::new(vec![("args".into(), args)]),
         unresolved: false,
         unknown: Default::default(),
         custom: false,
@@ -3697,7 +3792,7 @@ pub fn make_set(items: Vec<Value>, frozen: bool) -> Flow {
             Err(e) => return e,
         }
     }
-    Flow::Value(Value::Set(Rc::new(RefCell::new(out)), frozen))
+    Flow::Value(Value::Set(Rc::new(Tracked::new(out)), frozen))
 }
 
 /// Set algebra: `|`, `&`, `-`, `^` (the result has the left operand's kind).
@@ -3740,7 +3835,7 @@ pub fn set_op(op: &str, a: &[Value], b: &[Value], frozen: bool) -> Flow {
     if out.len() > MAX_ITEMS {
         return too_long();
     }
-    Flow::Value(Value::Set(Rc::new(RefCell::new(out)), frozen))
+    Flow::Value(Value::Set(Rc::new(Tracked::new(out)), frozen))
 }
 
 /// Whether every item of `a` is in `b`.

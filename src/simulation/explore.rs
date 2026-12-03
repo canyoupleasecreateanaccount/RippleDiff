@@ -10,6 +10,7 @@
 //! values and pairs before spending any remaining budget on higher-order
 //! combinations.
 
+use crate::languages::python::watch::Tracked;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::Result;
@@ -948,7 +949,7 @@ fn make_record(class: &str, def: &RecordDef, values: Vec<Value>) -> Value {
         eq: def.eq,
         order: def.order,
         fields: def.fields.iter().map(|f| f.name.clone()).collect(),
-        attrs: std::cell::RefCell::new(
+        attrs: Tracked::new(
             def.fields
                 .iter()
                 .map(|f| f.name.clone())

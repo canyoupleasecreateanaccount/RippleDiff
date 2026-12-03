@@ -217,12 +217,20 @@ enclosing call (closure cells): they see later assignments, `nonlocal`
 rebinds them, and lambdas made in a loop see the loop variable's last
 value, as in Python. A generator function runs when it is called and its
 generator replays what it yielded (`for`, `list`, `next`, `yield from`,
-an exception raised after the items); this is only done when the function
-changes neither its arguments nor module state, since Python runs it
-lazily and interleaves its effects with the consumer's, or when its call
-is read whole right away (`list(gen())`, `tuple`, `set`, `sorted`, `sum`,
-`min`, `max`, `dict`, `"sep".join(gen())`), where no other code runs in
-between. A generator that
+an exception raised after the items). Python runs it lazily, interleaving
+its steps with the consumer's code, so until the generator is exhausted
+the run checks that the two orders agree: containers and objects carry a
+serial number, and the state that existed before the generator started
+is logged as it reads and changes it. A change by other code to state it
+read makes its remaining items unknown; attributes of earlier objects it
+assigned (`self.pos += 1` in a tokenizer) read as unknown until it is
+exhausted, and stay unknown if it never is; changing an earlier list,
+dict or set, changing an item after yielding it, or rebinding a global
+makes the generator unknown. A generator sharing closure cells with other
+code runs this way only when it changes neither its arguments nor module
+state. Its call read whole right away (`list(gen())`, `tuple`, `set`,
+`sorted`, `sum`, `min`, `max`, `dict`, `"sep".join(gen())`) needs no
+check, since no other code runs in between. A generator that
 does not finish within a step allowance is unknown. Generator expressions
 held as values are evaluated the same way; `iter()` and `next()` work on
 them and on containers.
@@ -288,7 +296,7 @@ dynamically (`import *`, `globals()`, `exec`).
 
 ## Outside the subset
 
-`async for`, `asyncio` beyond `sleep`, `@contextmanager`, generators that change state,
+`async for`, `asyncio` beyond `sleep`, `@contextmanager`, generators that change earlier containers,
 `match`, metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
 aware datetimes, I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration

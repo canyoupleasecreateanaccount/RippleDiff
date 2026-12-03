@@ -4572,6 +4572,11 @@ impl<'s> Interp<'s> {
             ))),
             Value::Enum(m) if name == "name" => Ok(Some(Some(Value::str(&m.name)))),
             Value::Enum(m) if name == "value" => Ok(Some(m.value.clone())),
+            // A builtin value without that attribute: absent. One it has
+            // (a method) is not modeled as a value.
+            _ if builtin_attr_table(obj).is_some_and(|a| a.binary_search(&name).is_err()) => {
+                Ok(None)
+            }
             _ => Ok(Some(self.unknown(format!(
                 "getattr on a {} is outside the simulation subset",
                 obj.type_name()
@@ -5649,6 +5654,10 @@ impl<'s> Interp<'s> {
                     self.snap.enums().find_method(&o.class, "__call__").is_some(),
                 ))),
                 ("callable", [v]) => Ok(Some(Value::Bool(matches!(v, Value::Func(_) | Value::Class(_))))),
+                ("hasattr", [obj, Value::Str(name)]) if builtin_attr_table(obj).is_some() => {
+                    let attrs = builtin_attr_table(obj).unwrap_or_default();
+                    Ok(Some(Value::Bool(attrs.binary_search(&name.as_ref()).is_ok())))
+                }
                 ("getattr" | "hasattr", [obj, Value::Str(name)]) | ("getattr", [obj, Value::Str(name), _]) => {
                     let found = self.get_attribute(obj, name, depth)?;
                     match (builtin, found) {
@@ -8140,7 +8149,31 @@ pub fn stdlib_construct(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
     }
 }
 
-/// Methods of Decimal, date, datetime and timedelta values.
+/// The attributes of a builtin value (not an object of a class), sorted;
+/// `None` for other values.
+fn builtin_attr_table(v: &Value) -> Option<&'static [&'static str]> {
+    let name = match v {
+        Value::None
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::BigInt(_)
+        | Value::Float(_)
+        | Value::Str(_)
+        | Value::List(_)
+        | Value::Tuple(_)
+        | Value::Dict(_)
+        | Value::Set(..)
+        | Value::Range(..)
+        | Value::Slice(_)
+        | Value::Decimal(_)
+        | Value::Date(_)
+        | Value::DateTime(_)
+        | Value::TimeDelta(_) => v.type_name(),
+        _ => return None,
+    };
+    super::builtin_attrs::instance_attrs(name)
+}
+
 /// Builtin functions a name can hold as a value.
 const BUILTIN_FUNCTION_VALUES: &[&str] = &[
     "len", "abs", "repr", "min", "max", "sum", "sorted", "round", "any", "all", "callable", "hex",
@@ -9220,7 +9253,7 @@ fn abc_isinstance(abc: &str, v: &Value) -> Option<bool> {
 
 /// Calls whose only effect is outside the simulation (warnings, logging
 /// configuration and messages): they return None.
-const NOOP_CALLS: &[&str] = &[
+pub(crate) const NOOP_CALLS: &[&str] = &[
     "warnings.warn",
     "warnings.simplefilter",
     "warnings.filterwarnings",
@@ -9250,7 +9283,7 @@ fn opaque_enter(cm: &Value) -> Option<Val> {
 }
 
 /// Logger methods with no effect on values.
-const LOGGER_NOOPS: &[&str] = &[
+pub(crate) const LOGGER_NOOPS: &[&str] = &[
     "debug",
     "info",
     "warning",

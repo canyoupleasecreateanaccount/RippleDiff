@@ -18,6 +18,9 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "os.path.normpath",
     "os.path.isabs",
     "os.fspath",
+    "inspect.isclass",
+    "inspect.isfunction",
+    "inspect.ismethod",
     "posixpath.join",
     "posixpath.basename",
     "posixpath.dirname",
@@ -171,6 +174,30 @@ impl Interp<'_> {
             .or_else(|| (name == "os.fspath").then_some("fspath"))
         {
             return posix_path(func, &args).map(Some);
+        }
+        if let Some(pred) = name.strip_prefix("inspect.") {
+            let [v] = args.as_slice() else {
+                return Ok(self.unknown(format!(
+                    "{name}() with these arguments is outside the simulation subset"
+                )));
+            };
+            if let Value::Object(o) = v
+                && value::is_synthesized(&o.class)
+            {
+                return Ok(self.unknown(format!("{name}() of an object whose class is not known")));
+            }
+            let plain_func = |f: &value::FuncVal| {
+                !f.symbol.starts_with("<builtin>.")
+                    && f.partial.is_empty()
+                    && f.partial_kwargs.is_empty()
+            };
+            let r = match (pred, v) {
+                ("isclass", v) => matches!(v, Value::Class(_)),
+                ("isfunction", Value::Func(f)) => f.bound.is_none() && plain_func(f),
+                ("ismethod", Value::Func(f)) => f.bound.is_some() && plain_func(f),
+                _ => false,
+            };
+            return Ok(Some(Value::Bool(r)));
         }
         match name {
             "functools.reduce" => {

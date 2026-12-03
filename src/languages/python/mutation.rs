@@ -158,6 +158,76 @@ const PURE_METHODS: &[&str] = &[
     "to_bytes",
 ];
 
+/// Logger methods that write a message and change nothing the simulation reads.
+const LOG_MESSAGES: &[&str] = &[
+    "debug",
+    "info",
+    "warning",
+    "warn",
+    "error",
+    "exception",
+    "critical",
+    "fatal",
+    "log",
+];
+
+/// Names conventionally bound to a logger.
+fn is_logger_name(name: &str) -> bool {
+    matches!(
+        name.trim_start_matches('_').to_ascii_lowercase().as_str(),
+        "log" | "logger"
+    )
+}
+
+/// Standard-library functions (full names) that never change their
+/// arguments.
+fn readonly_stdlib(full: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "math.",
+        "cmath.",
+        "os.path.",
+        "posixpath.",
+        "ntpath.",
+        "textwrap.",
+        "unicodedata.",
+        "keyword.",
+        "string.",
+        "re.",
+    ];
+    const NAMES: &[&str] = &[
+        "os.getenv",
+        "os.fspath",
+        "os.getcwd",
+        "os.environ.get",
+        "time.time",
+        "time.monotonic",
+        "time.perf_counter",
+        "inspect.isclass",
+        "inspect.isfunction",
+        "inspect.ismethod",
+        "inspect.iscoroutinefunction",
+        "inspect.isgeneratorfunction",
+        "inspect.signature",
+        "inspect.getmro",
+        "operator.itemgetter",
+        "operator.attrgetter",
+        "functools.partial",
+        "typing.cast",
+        "warnings.warn",
+    ];
+    // copy, json, itertools, ... computed by the evaluator. functools.reduce
+    // calls its function argument: not read-only.
+    (super::eval::PURE_STDLIB_CALLS.contains(&full)
+        && full != "functools.reduce"
+        && !full.starts_with("itertools.")
+        && full != "dataclasses.replace")
+        || super::eval::NOOP_CALLS.contains(&full)
+        || NAMES.contains(&full)
+        || PREFIXES
+            .iter()
+            .any(|p| full.starts_with(p) && !full.ends_with(".sub") && !full.ends_with(".subn"))
+}
+
 /// Decorators that keep the function as written (the analysis reads its body).
 const KEEP_DECORATORS: &[&str] = &[
     "property",
@@ -582,7 +652,63 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 && self.env.enums().resolve(&self.module, &[n.id.as_str()]).is_none())
     }
 
+    /// A call into the standard library known to leave its arguments and
+    /// receiver as they are: pure functions the evaluator computes, calls
+    /// whose only effect is outside the simulation (warnings, logging) and
+    /// logger messages.
+    fn is_readonly_external(&self, func: &Expr) -> bool {
+        if let Some(parts) = dotted(func)
+            && !self.aliases.contains_key(parts[0])
+            && !self.locals.contains(parts[0])
+            && let Some(full) = self.env.enums().resolve(&self.module, &parts)
+            && self.env.function(&full).is_none()
+            && self.env.enums().record_def(&full).is_none()
+            && readonly_stdlib(&full)
+        {
+            return true;
+        }
+        // logger.debug(...), self.logger.info(...), logging.getLogger(n).warning(...)
+        let Expr::Attribute(a) = func else {
+            return false;
+        };
+        if !LOG_MESSAGES.contains(&a.attr.id.as_str()) {
+            return false;
+        }
+        match a.value.as_ref() {
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                if self.aliases.contains_key(name) {
+                    return false;
+                }
+                let module_logger = self
+                    .env
+                    .enums()
+                    .resolve(&self.module, &[name])
+                    .and_then(|full| {
+                        self.env
+                            .enums()
+                            .module_objects
+                            .get(&full)
+                            .map(|o| o.class == "logging.Logger")
+                    })
+                    .unwrap_or(false);
+                module_logger || (is_logger_name(name) && !self.locals.contains(name))
+            }
+            Expr::Attribute(inner) => {
+                matches!(inner.value.as_ref(), Expr::Name(n) if Some(n.id.as_str()) == self.first.as_deref() || n.id.as_str() == "cls")
+                    && is_logger_name(inner.attr.id.as_str())
+            }
+            Expr::Call(inner) => dotted(&inner.func)
+                .and_then(|p| self.env.enums().resolve(&self.module, &p))
+                .is_some_and(|f| f == "logging.getLogger"),
+            _ => false,
+        }
+    }
+
     fn call(&mut self, c: &ast::ExprCall) {
+        if self.is_readonly_external(&c.func) {
+            return;
+        }
         // Calling a local function or lambda that refers to parameters.
         if let Expr::Name(n) = c.func.as_ref()
             && let Some(r) = self.aliases.get(n.id.as_str())

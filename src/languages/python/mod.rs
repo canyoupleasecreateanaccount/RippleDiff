@@ -8,6 +8,7 @@
 //!   indexed scope whose *body* contains the site, so decorators and default
 //!   values belong to the enclosing scope, as in Python.
 
+pub mod builtin_attrs;
 pub mod bundle;
 pub mod dates;
 pub mod decimal;

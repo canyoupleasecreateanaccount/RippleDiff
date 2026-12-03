@@ -1221,6 +1221,23 @@ fn a06_missing_stub_keeps_independent_values() {
 }
 
 #[test]
+fn stub_of_an_awaited_call_is_the_awaited_result() {
+    let src =
+        "import aiofoo\n\n\nasync def f(x):\n    v = await aiofoo.fetch(x)\n    return v + x\n";
+    let repo = scenario_repo(src, &src.replace("v + x", "v + 2 * x"));
+    let out = tempfile::tempdir().unwrap();
+    let s = write_scenario(
+        out.path(),
+        "s.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "s", "entry": "m.f", "inputs": {"x": 2}, "stubs": {"aiofoo.fetch": 10}}),
+    );
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &[s]);
+    let run = &r["scenario_runs"][0];
+    assert_eq!(run["before"]["result"]["repr"], "12", "{run}");
+    assert_eq!(run["after"]["result"]["repr"], "14");
+}
+
+#[test]
 fn a06_unknown_predicate_blocks_only_dependent_code() {
     let src = "import os\n\n\ndef f(x):\n    base = x + 1\n    flag = os.getenv(x)\n    if flag:\n        y = 1\n    else:\n        y = 2\n    return base + y\n";
     let repo = scenario_repo(src, &src.replace("x + 1", "x + 2"));

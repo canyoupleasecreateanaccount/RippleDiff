@@ -366,7 +366,10 @@ impl TypedValue {
         use crate::languages::python::value::Value;
         TypedValue {
             ty: v.type_tag(),
-            repr: v.to_string(),
+            repr: match v {
+                Value::Gen(g) => gen_repr(v, &g.borrow()),
+                _ => v.to_string(),
+            },
             text: match v {
                 Value::Str(s) => Some(s.to_string()),
                 Value::Decimal(_) | Value::Date(_) | Value::DateTime(_) | Value::TimeDelta(_) => {
@@ -623,4 +626,39 @@ impl Exploration {
             cases: Vec::new(),
         }
     }
+}
+
+/// A generator's repr with what is left of it (items and end), so two
+/// results that differ only there do not read the same in the report.
+fn gen_repr(
+    v: &crate::languages::python::value::Value,
+    g: &crate::languages::python::value::GenState,
+) -> String {
+    use crate::languages::python::value::GenEnd;
+    let head = v.to_string();
+    if g.lazy.is_some() {
+        return head;
+    }
+    let rest = &g.items[g.pos.min(g.items.len())..];
+    let mut out = head;
+    if !rest.is_empty() {
+        let shown: Vec<String> = rest.iter().take(5).map(|x| x.to_string()).collect();
+        out.push_str(&format!(
+            " yielding {}{}",
+            shown.join(", "),
+            if rest.len() > 5 {
+                format!(" (+{} more)", rest.len() - 5)
+            } else {
+                String::new()
+            }
+        ));
+    }
+    let then = if rest.is_empty() { " " } else { ", then " };
+    match &g.end {
+        GenEnd::Done => {}
+        GenEnd::Raise(ty, msg) if msg.is_empty() => out.push_str(&format!("{then}raising {ty}")),
+        GenEnd::Raise(ty, msg) => out.push_str(&format!("{then}raising {ty}: {msg}")),
+        GenEnd::Unknown(_) => out.push_str(&format!("{then}unknown")),
+    }
+    out
 }

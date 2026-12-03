@@ -322,6 +322,8 @@ pub struct Interp<'s> {
     consume_stack: Vec<bool>,
     /// The argument of a whole-consuming call, about to be evaluated.
     consumed_whole: Option<TextRange>,
+    /// The last call's result came from a stub.
+    last_call_stubbed: bool,
     /// Where the last invoked function stopped, when it did.
     frame_stop: Option<TextRange>,
     /// The exception the analyzed code raised last (type, message) and,
@@ -699,6 +701,7 @@ impl<'s> Interp<'s> {
             frame_blocked: false,
             consume_stack: Vec::new(),
             consumed_whole: None,
+            last_call_stubbed: false,
             frame_stop: None,
             user_raise: None,
             mutation: Default::default(),
@@ -3560,9 +3563,17 @@ impl<'s> Interp<'s> {
                         .insert("asyncio.sleep() does not wait; it gives None".into());
                     return Ok(Some(Value::None));
                 }
+                self.last_call_stubbed = false;
                 let Some(v) = self.eval(f, &a.value, depth)? else {
                     return Ok(None);
                 };
+                // A stub of an awaited call stands for the awaited result.
+                if matches!(a.value.as_ref(), Expr::Call(_))
+                    && std::mem::take(&mut self.last_call_stubbed)
+                    && !matches!(v, Value::Coro(_))
+                {
+                    return Ok(Some(v));
+                }
                 match &v {
                     Value::Coro(c) => self.await_coroutine(c, depth),
                     Value::Object(o) if value::is_synthesized(&o.class) => {
@@ -4428,7 +4439,12 @@ impl<'s> Interp<'s> {
     }
 
     fn str_of(&mut self, v: &Value, repr: bool) -> R<Option<String>> {
-        if value::holds_unknown_attr(v) {
+        // The text of an exception without its own `__str__`/`__repr__`
+        // comes from its args alone.
+        let from_args = !has_method(self.snap, v, "__repr__")
+            && (repr || !has_method(self.snap, v, "__str__"))
+            && self.exception_view(v).is_some();
+        if !from_args && value::holds_unknown_attr(v) {
             self.unknown("the text of an object with an unknown attribute is not known");
             return Ok(None);
         }
@@ -5302,6 +5318,36 @@ impl<'s> Interp<'s> {
                     ))));
                 }
                 Ok(None)
+            }
+            Value::Class(c) if !name.starts_with("__") => {
+                // Found as `C.name` would find it; a missing one is not
+                // modeled (bases outside the snapshot may have it).
+                if let Some(v) = self.snap.enums().class_attr(c, name) {
+                    return Ok(Some(Some(v)));
+                }
+                if let Some((symbol, kind)) = self
+                    .snap
+                    .enums()
+                    .find_method(c, name)
+                    .map(|(s, k)| (s, k.to_owned()))
+                {
+                    return Ok(Some(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                        symbol,
+                        captured: Vec::new(),
+                        bound: (kind == "classmethod").then(|| obj.clone()),
+                        raw: false,
+                        lambda: None,
+                        partial: Vec::new(),
+                        partial_kwargs: Vec::new(),
+                        attrs: Default::default(),
+                    })))));
+                }
+                if let Some(m) = self.snap.enums().member(c, name) {
+                    return Ok(Some(Some(m)));
+                }
+                Ok(Some(self.unknown(format!(
+                    "attribute .{name} of class {c} is outside the simulation subset"
+                ))))
             }
             Value::Func(fv) if fv.attr(name).is_some() => Ok(Some(fv.attr(name))),
             Value::Func(fv) if !name.starts_with("__") => {
@@ -7329,6 +7375,7 @@ impl<'s> Interp<'s> {
         } else {
             Provenance::Computed
         };
+        self.last_call_stubbed = matches!(prov, Provenance::Stub);
         self.record(f, id, NodeKind::Callsite, label, &v, prov);
         v
     }

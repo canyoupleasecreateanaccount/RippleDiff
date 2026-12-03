@@ -6692,7 +6692,19 @@ impl<'s> Interp<'s> {
             && stdlib_call.is_none()
             && let Expr::Attribute(a) = call.func.as_ref()
         {
-            receiver = Some((self.eval(f, &a.value, depth)?, a.attr.id.to_string()));
+            // `os.path.exists(p)`: the receiver is a standard-library module,
+            // which the call names itself when it is not modeled.
+            let first = self.first_cause.clone();
+            let value = self.eval(f, &a.value, depth)?;
+            if value.is_none()
+                && dotted(&a.value)
+                    .filter(|p| !shadowed(f, p[0]))
+                    .and_then(|p| self.resolve_in(f, &p))
+                    .is_some_and(|full| is_stdlib_path(self.snap, &full))
+            {
+                self.first_cause = first;
+            }
+            receiver = Some((value, a.attr.id.to_string()));
         }
         if let [_, value_expr] = &*call.arguments.args
             && dotted(&call.func)

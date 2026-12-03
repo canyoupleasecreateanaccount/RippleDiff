@@ -40,7 +40,7 @@ unknown; the top ones, by explored cases:
   `os.name`, `os.environ` in Explore.
 - A callee that stops early and may change a mutable object it received
   (82k, 98): the mutation analysis is conservative about objects passed to
-  calls it cannot resolve.
+  calls it cannot resolve. Only the code after the stop is checked now.
 - Generators that may change state (28k, 56): the same analysis decides;
   finer tracking of what a generator changes would let more of them run.
 - Methods that need an object receiver (25k, 80) and boundary calls

@@ -258,6 +258,8 @@ struct Frame<'a> {
     handling: Option<(String, String)>,
     env: HashMap<String, Val>,
     blocked: Option<String>,
+    /// The statement being run (the innermost one when the frame stops).
+    current_stmt: Option<TextRange>,
     /// Names the function declares `global`: they live in the module.
     globals: std::collections::HashSet<String>,
     /// Variables shared with nested functions (closure cells), by name.
@@ -290,6 +292,8 @@ pub struct Interp<'s> {
     unknown_calls: Vec<String>,
     /// The function that just returned stopped at an unknown construct.
     frame_blocked: bool,
+    /// Where the last invoked function stopped, when it did.
+    frame_stop: Option<TextRange>,
     /// The exception the analyzed code raised last (type, message) and,
     /// when it is known, the exception object a handler binds.
     user_raise: Option<(String, String, Option<Value>)>,
@@ -472,6 +476,7 @@ impl<'s> Interp<'s> {
             depth_now: 0,
             unknown_calls: Vec::new(),
             frame_blocked: false,
+            frame_stop: None,
             user_raise: None,
             mutation: Default::default(),
             contained_unknown: false,
@@ -717,11 +722,18 @@ impl<'s> Interp<'s> {
             }
         };
         self.frame_blocked = false;
+        self.frame_stop = None;
         let r = self.invoke_body(symbol, binding, depth);
         let blocked = std::mem::take(&mut self.frame_blocked);
-        // Whether a stopped callee could have changed state the caller reads.
+        let stop = self.frame_stop.take();
+        // Whether a stopped callee could have changed state the caller reads,
+        // from where it stopped on (what it did before is known).
         let (changes_args, changes_module) = if blocked && matches!(r, Ok(None)) {
-            match self.mutation.mutated(self.snap, symbol) {
+            let changed = match stop {
+                Some(stop) => self.mutation.mutated_after(self.snap, symbol, stop),
+                None => self.mutation.mutated(self.snap, symbol),
+            };
+            match changed {
                 None => (true, true),
                 Some(changed) => (
                     mutable_params
@@ -849,6 +861,7 @@ impl<'s> Interp<'s> {
             handling: None,
             env: HashMap::new(),
             blocked: None,
+            current_stmt: None,
             globals: declared_globals(&def.body),
             cells: HashMap::new(),
             yields: None,
@@ -1078,6 +1091,7 @@ impl<'s> Interp<'s> {
             }
         };
         self.frame_blocked = frame.blocked.is_some();
+        self.frame_stop = frame.blocked.as_ref().and(frame.current_stmt);
         if frame.blocked.is_some() {
             self.entered.insert(symbol.to_owned(), true);
         }
@@ -1153,6 +1167,7 @@ impl<'s> Interp<'s> {
             if let Some(reason) = f.blocked.clone() {
                 return Ok(Ctl::Blocked(reason));
             }
+            f.current_stmt = Some(stmt.range());
             match stmt {
                 Stmt::Pass(_) => {}
                 Stmt::FunctionDef(d) => {
@@ -4183,6 +4198,7 @@ impl<'s> Interp<'s> {
             handling: None,
             env: func.captured.iter().cloned().collect(),
             blocked: None,
+            current_stmt: None,
             globals: Default::default(),
             cells: func
                 .captured

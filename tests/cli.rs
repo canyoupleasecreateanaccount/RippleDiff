@@ -4922,7 +4922,8 @@ fn exploration_covers_method_kinds() {
 }
 
 /// A callee that stops at an unknown value leaves the caller's objects known
-/// when it cannot change them, and unknown when it may.
+/// when it cannot change them from where it stopped on, and unknown when it
+/// may.
 #[test]
 fn callees_that_stop_keep_objects_they_cannot_change() {
     let module = r#"import os
@@ -4976,13 +4977,46 @@ def method_writes(n):
     b = Box([n])
     b.add(5)
     return b.items
+
+
+def prepare(d):
+    d["seen"] = True
+    if os.getcwd() == "/":
+        return 1
+    return 2
+
+
+def fill_in_loop(d):
+    for k in ["x", "y"]:
+        if os.getcwd() == "/":
+            break
+        d[k] = 1
+
+
+def writes_before_stop(n):
+    d = {"a": n}
+    prepare(d)
+    return d
+
+
+def writes_in_loop(n):
+    d = {"a": n}
+    fill_in_loop(d)
+    return d
 "#;
     let repo = scenario_repo(module, &format!("{module}\n# head\n"));
     let out = tempfile::tempdir().unwrap();
     let mut files = Vec::new();
-    for (i, entry) in ["reads", "writes", "method_reads", "method_writes"]
-        .iter()
-        .enumerate()
+    for (i, entry) in [
+        "reads",
+        "writes",
+        "method_reads",
+        "method_writes",
+        "writes_before_stop",
+        "writes_in_loop",
+    ]
+    .iter()
+    .enumerate()
     {
         files.push(write_scenario(
             out.path(),
@@ -4999,6 +5033,11 @@ def method_writes(n):
     assert_eq!(status(2), "VALUE", "{:#}", runs[2]);
     assert_eq!(runs[2]["after"]["result"]["repr"], "[1]");
     assert_eq!(status(3), "UNKNOWN", "{:#}", runs[3]);
+    // Changes made before the stop are known; only later ones count, and a
+    // loop around the stop runs again.
+    assert_eq!(status(4), "VALUE", "{:#}", runs[4]);
+    assert_eq!(runs[4]["after"]["result"]["repr"], "{'a': 1, 'seen': True}");
+    assert_eq!(status(5), "UNKNOWN", "{:#}", runs[5]);
 }
 
 /// Explore takes inputs from the repository itself: literal arguments of

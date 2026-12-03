@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt, StmtFunctionDef};
+use ruff_text_size::{Ranged, TextRange};
 
 use super::enums::dotted;
 use super::eval::SimEnv;
@@ -176,6 +177,7 @@ const KEEP_DECORATORS: &[&str] = &[
 #[derive(Default)]
 pub struct MutationCache {
     done: HashMap<String, Mutated>,
+    after: HashMap<(String, TextRange), Mutated>,
 }
 
 impl MutationCache {
@@ -191,6 +193,21 @@ impl MutationCache {
         self.mutated(env, symbol).map(|m| !m.is_empty())
     }
 
+    /// The parameters `symbol` may change from `stop` on, a statement of
+    /// its body where a run stopped (what ran before is already known).
+    pub fn mutated_after(&mut self, env: &dyn SimEnv, symbol: &str, stop: TextRange) -> Mutated {
+        let key = (symbol.to_owned(), stop);
+        if let Some(m) = self.after.get(&key) {
+            return m.clone();
+        }
+        let (def, _, _) = env.function(symbol)?;
+        let module = env.module_of(symbol).unwrap_or_default().to_owned();
+        let mut stack = vec![symbol.to_owned()];
+        let result = Analysis::run(self, env, symbol, &module, def, &mut stack, Some(stop));
+        self.after.insert(key, result.clone());
+        result
+    }
+
     fn analyze(&mut self, env: &dyn SimEnv, symbol: &str, stack: &mut Vec<String>) -> Mutated {
         if let Some(m) = self.done.get(symbol) {
             return m.clone();
@@ -202,7 +219,7 @@ impl MutationCache {
         let (def, _, _) = env.function(symbol)?;
         let module = env.module_of(symbol).unwrap_or_default().to_owned();
         stack.push(symbol.to_owned());
-        let result = Analysis::run(self, env, symbol, &module, def, stack);
+        let result = Analysis::run(self, env, symbol, &module, def, stack, None);
         stack.pop();
         self.done.insert(symbol.to_owned(), result.clone());
         result
@@ -245,6 +262,12 @@ struct Analysis<'a, 'c> {
     mutated: BTreeSet<String>,
     all: bool,
     stack: &'c mut Vec<String>,
+    /// Where the run stopped: only what can run from there on counts.
+    stop: Option<TextRange>,
+    /// Whether the statement being read can run after the stop.
+    active: bool,
+    /// Inside a loop, `try` or `with` around the stop: all of it can.
+    forced: bool,
 }
 
 impl<'a, 'c> Analysis<'a, 'c> {
@@ -255,6 +278,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
         module: &str,
         def: &StmtFunctionDef,
         stack: &'c mut Vec<String>,
+        stop: Option<TextRange>,
     ) -> Mutated {
         for d in &def.decorator_list {
             let keep = dotted(&d.expression)
@@ -328,6 +352,9 @@ impl<'a, 'c> Analysis<'a, 'c> {
             mutated: BTreeSet::new(),
             all: false,
             stack,
+            stop,
+            active: true,
+            forced: false,
         };
         // Twice, so aliases made later in a loop reach earlier uses.
         for _ in 0..2 {
@@ -403,12 +430,25 @@ impl<'a, 'c> Analysis<'a, 'c> {
         }
     }
 
+    /// Parameters changed by code that can run after the stop.
+    fn mark(&mut self, ps: impl IntoIterator<Item = String>) {
+        if self.active {
+            self.mutated.extend(ps);
+        }
+    }
+
+    fn mark_external(&mut self) {
+        if self.active {
+            self.mutated.insert(EXTERNAL.to_owned());
+        }
+    }
+
     /// Changes to what `e` refers to: its parameters, or module state.
     fn changes(&mut self, e: &Expr) {
         let r = self.root_refs(e);
-        self.mutated.extend(r);
+        self.mark(r);
         if self.root_is_constant(e) {
-            self.mutated.insert(EXTERNAL.to_owned());
+            self.mark_external();
         }
     }
 
@@ -548,7 +588,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
             && let Some(r) = self.aliases.get(n.id.as_str())
         {
             let r = r.clone();
-            self.mutated.extend(r);
+            self.mark(r);
         }
         // super().method(...) may change `self`.
         if let Expr::Attribute(a) = c.func.as_ref()
@@ -561,7 +601,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
             };
             if changes {
                 let r = self.aliases.get(&first).cloned().unwrap_or_default();
-                self.mutated.extend(r);
+                self.mark(r);
             }
         }
         // A method call on something reachable from a parameter.
@@ -572,10 +612,10 @@ impl<'a, 'c> Analysis<'a, 'c> {
                     Some((sym, 1)) => {
                         // self.method(): does it change `self`?
                         if self.callee_mutates(&sym, 0, Some(0), None) {
-                            self.mutated.extend(recv);
+                            self.mark(recv);
                         }
                     }
-                    _ => self.mutated.extend(recv),
+                    _ => self.mark(recv),
                 }
             }
         }
@@ -584,7 +624,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
         if let Some((sym, _)) = &target {
             let sym = sym.clone();
             if self.callee_external(&sym) {
-                self.mutated.insert(EXTERNAL.to_owned());
+                self.mark_external();
             }
         }
         // A method call on a module constant, or a constant passed on.
@@ -592,7 +632,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
             && !PURE_METHODS.contains(&a.attr.id.as_str())
             && self.root_is_constant(&a.value)
         {
-            self.mutated.insert(EXTERNAL.to_owned());
+            self.mark_external();
         }
         if !pure
             && c.arguments
@@ -601,7 +641,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 .chain(c.arguments.keywords.iter().map(|k| &k.value))
                 .any(|a| self.root_is_constant(a))
         {
-            self.mutated.insert(EXTERNAL.to_owned());
+            self.mark_external();
         }
         for (i, arg) in c.arguments.args.iter().enumerate() {
             let r = self.refs(arg);
@@ -617,7 +657,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 (None, _) => true,
             };
             if changes {
-                self.mutated.extend(r);
+                self.mark(r);
             }
         }
         for k in c.arguments.keywords.iter() {
@@ -633,7 +673,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 _ => true,
             };
             if changes {
-                self.mutated.extend(r);
+                self.mark(r);
             }
         }
     }
@@ -645,7 +685,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
             found: BTreeSet::new(),
         };
         body(&mut v);
-        self.mutated.extend(v.found);
+        self.mark(v.found);
     }
 }
 
@@ -667,6 +707,26 @@ impl Visitor<'_> for NestedRefs<'_> {
 
 impl Visitor<'_> for Analysis<'_, '_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
+        let (active, forced) = (self.active, self.forced);
+        if let Some(stop) = self.stop {
+            let encloses = matches!(
+                stmt,
+                Stmt::For(_) | Stmt::While(_) | Stmt::Try(_) | Stmt::With(_)
+            ) && stmt.range().contains_range(stop);
+            self.forced |= encloses;
+            self.active = self.forced || stmt.range().start() >= stop.start();
+        }
+        self.statement(stmt);
+        (self.active, self.forced) = (active, forced);
+    }
+
+    fn visit_expr(&mut self, e: &Expr) {
+        self.expression(e);
+    }
+}
+
+impl Analysis<'_, '_> {
+    fn statement(&mut self, stmt: &Stmt) {
         match stmt {
             // A nested function is a value that refers to parameters: calling
             // it or passing it on may change them.
@@ -728,7 +788,7 @@ impl Visitor<'_> for Analysis<'_, '_> {
                 for item in &w.items {
                     // __enter__/__exit__ may change the manager.
                     let r = self.root_refs(&item.context_expr);
-                    self.mutated.extend(r.iter().cloned());
+                    self.mark(r.iter().cloned());
                     if let Some(t) = &item.optional_vars {
                         let all = self.refs(&item.context_expr);
                         self.bind(t, &all);
@@ -740,7 +800,7 @@ impl Visitor<'_> for Analysis<'_, '_> {
         walk_stmt(self, stmt);
     }
 
-    fn visit_expr(&mut self, e: &Expr) {
+    fn expression(&mut self, e: &Expr) {
         match e {
             // A lambda is a value: its references flow with it (see `refs`).
             Expr::Lambda(_) => return,
@@ -764,10 +824,10 @@ impl Visitor<'_> for Analysis<'_, '_> {
             }
             Expr::Attribute(a) if a.ctx == ExprContext::Del => {
                 let r = self.root_refs(e);
-                self.mutated.extend(r);
+                self.mark(r);
             }
             Expr::Await(_) => {
-                self.all = true;
+                self.all |= self.active;
             }
             _ => {}
         }

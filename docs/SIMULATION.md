@@ -178,7 +178,10 @@ in place (attribute or item assignment, in-place operators, methods not
 known to be read-only, passing the object to code that may change it) and
 whether it may change a module constant. When it can change neither what
 it received nor module state, the caller goes on with its objects known
-and only the call's result unknown.
+and only the call's result unknown. Only the code from the point where
+the callee stopped on is checked: changes made before the stop already
+happened in the simulated run. A stop inside a loop, `try` or `with`
+checks the whole statement, since its body may run again.
 
 A run that computed an unknown value its result does not depend on (an
 assignment to a variable read nowhere after) still ends with a value or

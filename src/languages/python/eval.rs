@@ -2700,6 +2700,15 @@ impl<'s> Interp<'s> {
                 }
                 Ok(last)
             }
+            // `sys.version_info >= (3, 8)` in a function: decided for
+            // Python 3 as at module level (docs/SIMULATION.md).
+            Expr::Compare(c)
+                if mentions_version_info(&c.operands[0])
+                    && !shadowed(f, "sys")
+                    && let Some(b) = super::version_truth(expr, &f.module.ast.body, 0) =>
+            {
+                Ok(Some(Value::Bool(b)))
+            }
             Expr::Compare(c) => {
                 let mut left = self.eval(f, &c.operands[0], depth)?;
                 let mut result = Some(Value::Bool(true));
@@ -9733,6 +9742,19 @@ fn class_of(v: &Value) -> String {
 /// Whether CPython lets code set attributes on a value that is not an
 /// object of the analyzed code (functions, classes, enum members and
 /// generators of the simulation are such values).
+/// `sys.version_info` or a part of it (`[0]`, `[:2]`, `.major`).
+fn mentions_version_info(e: &Expr) -> bool {
+    match e {
+        Expr::Attribute(a) => {
+            a.attr.as_str() == "version_info"
+                && matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "sys")
+                || mentions_version_info(&a.value)
+        }
+        Expr::Subscript(s) => mentions_version_info(&s.value),
+        _ => false,
+    }
+}
+
 fn has_dict(v: &Value) -> bool {
     matches!(
         v,

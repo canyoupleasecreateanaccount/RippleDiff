@@ -108,6 +108,12 @@ def unpacked(x):
     return x == COMPARABLE, x < OTHER, CALLABLE, PAIR_A, PAIR_B, LIST_A, LIST_B
 
 
+def version_checks(x):
+    # Inside a function, decided for Python 3 as at module level.
+    return (sys.version_info[0] == 3, sys.version_info < (3,), sys.version_info.major >= 3,
+            sys.version_info[:2] >= (3, 6), x)
+
+
 CASES = [
     ("is_string", ["a"]),
     ("is_string", [1]),
@@ -131,4 +137,5 @@ CASES = [
     ("compat_name", [1]),
     ("unpacked", [0]),
     ("unpacked", [2]),
+    ("version_checks", [1]),
 ]

@@ -94,6 +94,54 @@ def rebinding(n):
     return n
 
 
+def unbound_free(p):
+    if p > 5:
+        v1 = 1
+    else:
+
+        def h(k):
+            return k + v1
+
+        h(2)
+    return 7
+
+
+def late_binding(n):
+    def get():
+        return x
+
+    x = n * 2
+    return get()
+
+
+def annotated_cell(n):
+    def get():
+        return y
+
+    y: int = n + 1
+    return get()
+
+
+def except_cell(n):
+    def get():
+        return e
+
+    try:
+        1 // n
+    except ZeroDivisionError as e:
+        return str(get())
+    return "ok"
+
+
+def own_unbound(p):
+    def get():
+        return z
+
+    if p:
+        z = 1
+    return z + 0 * len([get])
+
+
 CASES = [
     ("late", [5]),
     ("counter", [4]),
@@ -104,4 +152,12 @@ CASES = [
     ("shadow", [7]),
     ("factory", [0]),
     ("rebinding", [3]),
+    ("unbound_free", [1]),
+    ("unbound_free", [9]),
+    ("late_binding", [3]),
+    ("annotated_cell", [3]),
+    ("except_cell", [0]),
+    ("except_cell", [1]),
+    ("own_unbound", [0]),
+    ("own_unbound", [1]),
 ]

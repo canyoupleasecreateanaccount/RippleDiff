@@ -6,7 +6,7 @@
 //! reaches that point.
 
 use super::*;
-use crate::languages::python::value::{DictKind, GenEnd, ListKind, ObjectKind};
+use crate::languages::python::value::{ComboKind, DictKind, GenEnd, Lazy, ListKind, ObjectKind};
 
 /// Pure stdlib functions (full names) the evaluator computes.
 pub const PURE_STDLIB_CALLS: &[&str] = &[
@@ -22,6 +22,8 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "itertools.groupby",
     "itertools.zip_longest",
     "itertools.repeat",
+    "itertools.count",
+    "itertools.cycle",
     "itertools.pairwise",
     "itertools.starmap",
     "itertools.takewhile",
@@ -52,6 +54,15 @@ fn value_error(msg: impl Into<String>) -> Abort {
     Abort::Raise {
         exc: "ValueError".into(),
         msg: msg.into(),
+    }
+}
+
+/// How a generator ends after a pull that returned no item.
+fn flow_end(flow: Flow) -> GenEnd {
+    match flow {
+        Flow::Raise { exc, msg } => GenEnd::Raise(exc, msg),
+        Flow::Unknown(r) => GenEnd::Unknown(r),
+        Flow::Value(_) => GenEnd::Done,
     }
 }
 
@@ -113,6 +124,7 @@ impl Interp<'_> {
             "itertools.zip_longest" => &["fillvalue"],
             "itertools.permutations" | "itertools.combinations" => &["r"],
             "itertools.repeat" => &["times"],
+            "itertools.count" => &["start", "step"],
             "json.dumps" => &[
                 "indent",
                 "sort_keys",
@@ -226,6 +238,46 @@ impl Interp<'_> {
                     }
                     _ => return Err(type_error("islice expected 2 to 4 arguments")),
                 };
+                // A generator is read item by item, as CPython's islice
+                // does: it stays where islice stopped reading.
+                if let Value::Gen(g) = it {
+                    if stop.is_none() && g.borrow().lazy.is_some() {
+                        return Ok(self.unknown(
+                            "islice() of an infinite iterator without a stop is outside the simulation subset",
+                        ));
+                    }
+                    let (mut cnt, mut next, mut out) = (0i64, start, Vec::new());
+                    let end = 'read: loop {
+                        while cnt < next {
+                            self.step()?;
+                            match g.borrow_mut().pull() {
+                                Ok(Some(_)) => cnt += 1,
+                                Ok(None) => break 'read GenEnd::Done,
+                                Err(flow) => break 'read flow_end(flow),
+                            }
+                        }
+                        if stop.is_some_and(|s| cnt >= s) {
+                            break GenEnd::Done;
+                        }
+                        self.step()?;
+                        match g.borrow_mut().pull() {
+                            Ok(Some(v)) => out.push(v),
+                            Ok(None) => break GenEnd::Done,
+                            Err(flow) => break flow_end(flow),
+                        }
+                        cnt += 1;
+                        if out.len() > value::MAX_ITEMS {
+                            return Ok(self.unknown("too many items for the simulation subset"));
+                        }
+                        next = next.saturating_add(step);
+                        if let Some(s) = stop
+                            && next > s
+                        {
+                            next = s;
+                        }
+                    };
+                    return gen_of(out, end);
+                }
                 let Some((items, end)) = self.items_and_end(it)? else {
                     return Ok(None);
                 };
@@ -256,10 +308,17 @@ impl Interp<'_> {
                 let total = pools
                     .iter()
                     .try_fold(1usize, |acc, p| acc.checked_mul(p.len()));
+                // Larger results are made one tuple at a time.
                 if total.is_none_or(|t| t > MAX_COMBINATIONS) {
-                    return Ok(self.unknown(
-                        "product() with this many items is outside the simulation subset",
-                    ));
+                    let idx = Some(vec![0; pools.len()]);
+                    return Ok(Some(Value::lazy_generator(
+                        "product",
+                        Lazy::Combo {
+                            kind: ComboKind::Product,
+                            pools,
+                            idx,
+                        },
+                    )));
                 }
                 let mut out: Vec<Vec<Value>> = vec![Vec::new()];
                 for pool in &pools {
@@ -343,8 +402,18 @@ impl Interp<'_> {
                     return gen_of(Vec::new(), GenEnd::Done);
                 }
                 if !walk(name, n, r, &mut idx, &mut out) {
-                    return Ok(self.unknown(format!(
-                        "{name}() with this many items is outside the simulation subset"
+                    let (kind, first) = match name {
+                        "itertools.permutations" => (ComboKind::Permutations, (0..r).collect()),
+                        "itertools.combinations" => (ComboKind::Combinations, (0..r).collect()),
+                        _ => (ComboKind::WithReplacement, vec![0; r]),
+                    };
+                    return Ok(Some(Value::lazy_generator(
+                        &name[10..],
+                        Lazy::Combo {
+                            kind,
+                            pools: vec![pool],
+                            idx: Some(first),
+                        },
                     )));
                 }
                 let items = out
@@ -466,12 +535,79 @@ impl Interp<'_> {
                 let times = match (args.as_slice(), kw("times")) {
                     ([_, t], None) => int_arg(t, "times")?.max(0) as usize,
                     ([_], Some(t)) => int_arg(&t, "times")?.max(0) as usize,
-                    _ => return Ok(self.unknown("itertools.repeat() without times is infinite")),
+                    ([x], None) => {
+                        return Ok(Some(Value::lazy_generator(
+                            "repeat",
+                            Lazy::Repeat(x.clone()),
+                        )));
+                    }
+                    _ => return Err(type_error("repeat() takes 1 or 2 arguments")),
                 };
                 if times > value::MAX_ITEMS {
                     return Ok(self.unknown("too many items for the simulation subset"));
                 }
                 gen_of(vec![args[0].clone(); times], GenEnd::Done)
+            }
+            "itertools.count" => {
+                let mut start = args.first().cloned().or_else(|| kw("start"));
+                let mut step = args.get(1).cloned().or_else(|| kw("step"));
+                if args.len() > 2 {
+                    return Err(type_error(format!(
+                        "count expected at most 2 arguments, got {}",
+                        args.len()
+                    )));
+                }
+                let start = start.take().unwrap_or(Value::Int(0));
+                let step = step.take().unwrap_or(Value::Int(1));
+                let numeric =
+                    |v: &Value| matches!(v, Value::Int(_) | Value::Float(_) | Value::BigInt(_));
+                if !numeric(&start) || !numeric(&step) {
+                    return match (&start, &step) {
+                        (
+                            Value::Str(_)
+                            | Value::None
+                            | Value::List(_)
+                            | Value::Tuple(_)
+                            | Value::Dict(_),
+                            _,
+                        )
+                        | (
+                            _,
+                            Value::Str(_)
+                            | Value::None
+                            | Value::List(_)
+                            | Value::Tuple(_)
+                            | Value::Dict(_),
+                        ) => Err(type_error("a number is required")),
+                        _ => Ok(self
+                            .unknown("count() of these values is outside the simulation subset")),
+                    };
+                }
+                Ok(Some(Value::lazy_generator(
+                    "count",
+                    Lazy::Count { next: start, step },
+                )))
+            }
+            "itertools.cycle" => {
+                let [it] = args.as_slice() else {
+                    return Err(type_error(format!(
+                        "cycle expected 1 argument, got {}",
+                        args.len()
+                    )));
+                };
+                let Some(saved) = self.all_items(it)? else {
+                    return Ok(None);
+                };
+                if saved.is_empty() {
+                    return gen_of(Vec::new(), GenEnd::Done);
+                }
+                if saved.len() > value::MAX_ITEMS {
+                    return Ok(self.unknown("too many items for the simulation subset"));
+                }
+                Ok(Some(Value::lazy_generator(
+                    "cycle",
+                    Lazy::Cycle { saved, idx: 0 },
+                )))
             }
             "itertools.pairwise" => {
                 let [it] = args.as_slice() else {
@@ -509,6 +645,34 @@ impl Interp<'_> {
                         &name[10..]
                     )));
                 };
+                // takewhile reads a generator only up to the first item
+                // that fails (that item is consumed).
+                if name == "itertools.takewhile"
+                    && let Value::Gen(g) = it
+                {
+                    let mut out = Vec::new();
+                    let end = loop {
+                        self.step()?;
+                        let pulled = g.borrow_mut().pull();
+                        let x = match pulled {
+                            Ok(Some(x)) => x,
+                            Ok(None) => break GenEnd::Done,
+                            Err(flow) => break flow_end(flow),
+                        };
+                        let t = self.call1(f, vec![x.clone()], depth)?;
+                        let Some(t) = self.truth_value(t)? else {
+                            return Ok(None);
+                        };
+                        if !t.truthy() {
+                            break GenEnd::Done;
+                        }
+                        out.push(x);
+                        if out.len() > value::MAX_ITEMS {
+                            return Ok(self.unknown("too many items for the simulation subset"));
+                        }
+                    };
+                    return gen_of(out, end);
+                }
                 let Some((items, end)) = self.items_and_end(it)? else {
                     return Ok(None);
                 };
@@ -552,6 +716,52 @@ impl Interp<'_> {
                 let [data, sel] = args.as_slice() else {
                     return Err(type_error("compress() takes exactly 2 arguments"));
                 };
+                // Generators are read in step: a datum, then its selector.
+                if matches!(data, Value::Gen(_)) || matches!(sel, Value::Gen(_)) {
+                    let mut srcs = Vec::new();
+                    for v in [data, sel] {
+                        srcs.push(match v {
+                            Value::Gen(g) => (Some(g.clone()), Vec::new()),
+                            other => match self.all_items(other)? {
+                                Some(items) => (None, items),
+                                None => return Ok(None),
+                            },
+                        });
+                    }
+                    let mut i = 0;
+                    let mut out = Vec::new();
+                    let end = 'read: loop {
+                        self.step()?;
+                        let mut pair = Vec::new();
+                        for (g, items) in &srcs {
+                            let next = match g {
+                                Some(g) => {
+                                    let pulled = g.borrow_mut().pull();
+                                    match pulled {
+                                        Ok(v) => v,
+                                        Err(flow) => break 'read flow_end(flow),
+                                    }
+                                }
+                                None => items.get(i).cloned(),
+                            };
+                            match next {
+                                Some(v) => pair.push(v),
+                                None => break 'read GenEnd::Done,
+                            }
+                        }
+                        i += 1;
+                        let Some(t) = self.truth_value(Some(pair[1].clone()))? else {
+                            return Ok(None);
+                        };
+                        if t.truthy() {
+                            out.push(pair[0].clone());
+                        }
+                        if out.len() > value::MAX_ITEMS {
+                            return Ok(self.unknown("too many items for the simulation subset"));
+                        }
+                    };
+                    return gen_of(out, end);
+                }
                 let Some(data) = self.all_items(data)? else {
                     return Ok(None);
                 };
@@ -961,8 +1171,56 @@ fn json_encode(v: &Value, opts: &JsonOpts, level: usize, out: &mut String) -> Re
             out.push(']');
         }
         Value::Dict(d) => {
+            let mut entries: Vec<(Value, Value)> = d.borrow().clone();
+            if opts.sort_keys && entries.len() > 1 {
+                // CPython sorts the original keys (`sorted(d.items())`)
+                // before converting them. Strs and numbers sort; other
+                // mixes raise a TypeError whose wording depends on the
+                // order the sort compares in, so they stay unknown.
+                let numeric = |k: &Value| {
+                    matches!(
+                        k,
+                        Value::Bool(_) | Value::Int(_) | Value::BigInt(_) | Value::Float(_)
+                    )
+                };
+                let all_str = entries.iter().all(|(k, _)| matches!(k, Value::Str(_)));
+                if !all_str && !entries.iter().all(|(k, _)| numeric(k)) {
+                    return Err(JsonErr::Unknown(
+                        "sort_keys with keys of different kinds is outside the simulation subset"
+                            .into(),
+                    ));
+                }
+                if entries
+                    .iter()
+                    .any(|(k, _)| matches!(k, Value::Float(f) if f.is_nan()))
+                {
+                    return Err(JsonErr::Unknown(
+                        "sort_keys with a NaN key is outside the simulation subset".into(),
+                    ));
+                }
+                // Keys are distinct, so a stable insertion sort gives
+                // CPython's order.
+                for i in 1..entries.len() {
+                    let mut j = i;
+                    while j > 0 {
+                        let lt = match value::compare(
+                            value::CmpOp::Lt,
+                            &entries[j].0,
+                            &entries[j - 1].0,
+                        ) {
+                            value::Flow::Value(v) => v.truthy(),
+                            _ => return Err(JsonErr::Unknown("unorderable dict keys".into())),
+                        };
+                        if !lt {
+                            break;
+                        }
+                        entries.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
+            }
             let mut pairs: Vec<(String, Value)> = Vec::new();
-            for (k, x) in d.borrow().iter() {
+            for (k, x) in &entries {
                 let key = match k {
                     Value::Str(s) => s.to_string(),
                     Value::None => "null".into(),
@@ -980,30 +1238,6 @@ fn json_encode(v: &Value, opts: &JsonOpts, level: usize, out: &mut String) -> Re
                     }
                 };
                 pairs.push((key, x.clone()));
-            }
-            if opts.sort_keys {
-                // Keys are compared before conversion in CPython; mixed key
-                // types raise there.
-                let kinds: std::collections::BTreeSet<String> = d
-                    .borrow()
-                    .iter()
-                    .map(|(k, _)| k.type_name().to_string())
-                    .collect();
-                if kinds.len() > 1 {
-                    return Err(JsonErr::Unknown(
-                        "sort_keys with mixed key types is outside the simulation subset".into(),
-                    ));
-                }
-                if kinds.iter().any(|k| k != "str") {
-                    return Err(JsonErr::Unknown(
-                        "sort_keys with non-str keys is outside the simulation subset".into(),
-                    ));
-                }
-                pairs.sort_by(|a, b| {
-                    a.0.chars()
-                        .map(|c| c as u32)
-                        .cmp(b.0.chars().map(|c| c as u32))
-                });
             }
             if pairs.is_empty() {
                 out.push_str("{}");
@@ -1316,6 +1550,36 @@ pub const COLLECTION_CALLS: &[&str] = &[
     "collections.OrderedDict",
     "collections.deque",
 ];
+
+pub(super) fn op_symbol(op: ast::Operator) -> &'static str {
+    match op {
+        ast::Operator::Add => "+",
+        ast::Operator::Sub => "-",
+        ast::Operator::Mult => "*",
+        ast::Operator::MatMult => "@",
+        ast::Operator::Div => "/",
+        ast::Operator::Mod => "%",
+        ast::Operator::Pow => "** or pow()",
+        ast::Operator::LShift => "<<",
+        ast::Operator::RShift => ">>",
+        ast::Operator::BitOr => "|",
+        ast::Operator::BitXor => "^",
+        ast::Operator::BitAnd => "&",
+        ast::Operator::FloorDiv => "//",
+    }
+}
+
+/// The type name CPython prints in operator errors (C types of
+/// `collections` are qualified).
+fn op_type_name(v: &Value) -> String {
+    match v {
+        Value::Dict(d) if matches!(d.kind, DictKind::Ordered | DictKind::Default(_)) => {
+            format!("collections.{}", v.type_name())
+        }
+        Value::List(l) if l.kind != ListKind::Plain => "collections.deque".into(),
+        other => other.type_name().to_owned(),
+    }
+}
 
 fn dict_kind(v: &Value) -> Option<&DictKind> {
     match v {
@@ -1937,6 +2201,145 @@ impl Interp<'_> {
     /// `+`, `-`, `|`, `&` of two Counters and `+` of two deques; other
     /// operators on collections are unknown unless they act as on plain
     /// lists and dicts (`None`: the generic rules apply).
+    /// Augmented assignment that changes a dict in place: `Counter`'s
+    /// `__iadd__`, `__isub__`, `__ior__` and `__iand__` take any mapping,
+    /// and `d |= x` updates any dict like `d.update(x)`. `None` leaves the
+    /// operation to the ordinary rules.
+    pub(super) fn collection_inplace(
+        &mut self,
+        op: ast::Operator,
+        target: &Value,
+        r: &Value,
+    ) -> Option<R<Val>> {
+        let Value::Dict(d) = target else { return None };
+        if d.kind != DictKind::Counter {
+            if !matches!(op, ast::Operator::BitOr) {
+                return None;
+            }
+            let pairs: Vec<(Value, Value)> = match r {
+                Value::Dict(o) => o.borrow().clone(),
+                Value::List(_) | Value::Tuple(_) => {
+                    let mut pairs = Vec::new();
+                    for item in value::iterate(r).ok()? {
+                        match item {
+                            Value::Tuple(t) if t.len() == 2 => {
+                                pairs.push((t[0].clone(), t[1].clone()))
+                            }
+                            _ => return None,
+                        }
+                    }
+                    pairs
+                }
+                _ => return None,
+            };
+            for (k, v) in pairs {
+                if let Err(e) = self.flow(value::dict_set(d, k, v)) {
+                    return Some(Err(e));
+                }
+            }
+            return Some(Ok(Some(target.clone())));
+        }
+        if !matches!(
+            op,
+            ast::Operator::Add | ast::Operator::Sub | ast::Operator::BitOr | ast::Operator::BitAnd
+        ) {
+            return None;
+        }
+        let other = match r {
+            Value::Dict(o) => o,
+            // `other.items()` on a value without it.
+            Value::List(_)
+            | Value::Tuple(_)
+            | Value::Str(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::None
+            | Value::Set(..)
+                if !matches!(op, ast::Operator::BitAnd) =>
+            {
+                return Some(Err(Abort::Raise {
+                    exc: "AttributeError".into(),
+                    msg: format!("'{}' object has no attribute 'items'", r.type_name()),
+                }));
+            }
+            _ => return None,
+        };
+        let count = |v: &Value| match v {
+            Value::Int(n) => Some(*n),
+            Value::Bool(b) => Some(*b as i64),
+            _ => None,
+        };
+        let mine = d.borrow().clone();
+        let theirs = other.borrow().clone();
+        if mine.iter().chain(&theirs).any(|(_, v)| count(v).is_none()) {
+            return Some(Ok(self.unknown(
+                "Counter arithmetic on non-int counts is outside the simulation subset",
+            )));
+        }
+        let get = |m: &[(Value, Value)], k: &Value| -> Option<i64> {
+            match value::dict_find(m, k) {
+                Ok(Some(i)) => count(&m[i].1),
+                _ => None,
+            }
+        };
+        let set = |this: &mut Self, k: Value, n: i64| -> Result<(), Abort> {
+            this.flow(value::dict_set(d, k, Value::Int(n))).map(|_| ())
+        };
+        match op {
+            ast::Operator::BitAnd => {
+                // `other[elem]`: a plain dict raises KeyError for a missing
+                // key, a defaultdict would insert one.
+                let missing_zero = other.kind == DictKind::Counter;
+                if matches!(other.kind, DictKind::Default(_)) {
+                    return Some(Ok(
+                        self.unknown("Counter &= defaultdict is outside the simulation subset")
+                    ));
+                }
+                for (k, v) in &mine {
+                    let n = count(v).unwrap_or(0);
+                    let o = match get(&theirs, k) {
+                        Some(o) => o,
+                        None if missing_zero => 0,
+                        None => {
+                            return Some(Err(Abort::Raise {
+                                exc: "KeyError".into(),
+                                msg: k.to_string(),
+                            }));
+                        }
+                    };
+                    if o < n
+                        && let Err(e) = set(self, k.clone(), o)
+                    {
+                        return Some(Err(e));
+                    }
+                }
+            }
+            _ => {
+                for (k, v) in &theirs {
+                    let o = count(v).unwrap_or(0);
+                    let n = get(&d.borrow(), k).unwrap_or(0);
+                    let new = match op {
+                        ast::Operator::Add => n.checked_add(o),
+                        ast::Operator::Sub => n.checked_sub(o),
+                        _ if o > n => Some(o),
+                        _ => continue,
+                    };
+                    let Some(new) = new else {
+                        return Some(Ok(self.unknown("Counter count overflow")));
+                    };
+                    if let Err(e) = set(self, k.clone(), new) {
+                        return Some(Err(e));
+                    }
+                }
+            }
+        }
+        // `_keep_positive`: drop counts that are not above zero.
+        d.borrow_mut()
+            .retain(|(_, v)| count(v).is_some_and(|n| n > 0));
+        Some(Ok(Some(target.clone())))
+    }
+
     pub(super) fn collection_binop(
         &mut self,
         op: ast::Operator,
@@ -2001,21 +2404,45 @@ impl Interp<'_> {
             return Some(Ok(Some(Value::dict_of(DictKind::Counter, out))));
         }
         let special = |k: Option<&DictKind>| k.is_some_and(|k| *k != DictKind::Plain);
+        let unsupported = |op: ast::Operator, l: &Value, r: &Value| {
+            Err(type_error(format!(
+                "unsupported operand type(s) for {}: '{}' and '{}'",
+                op_symbol(op),
+                op_type_name(l),
+                op_type_name(r)
+            )))
+        };
+        // `|` of dicts: the left items updated with the right ones, of the
+        // class whose `__or__`/`__ror__` answers (OrderedDict and
+        // defaultdict have both, Counter only `__or__` with a Counter).
         if special(lk) || special(rk) {
-            return match op {
-                ast::Operator::Add
-                | ast::Operator::Sub
-                | ast::Operator::BitAnd
-                | ast::Operator::BitOr
-                    if matches!(op, ast::Operator::BitOr) || lk.is_some() || rk.is_some() =>
-                {
-                    Some(Ok(self.unknown(format!(
-                        "this operator on {} and {} is outside the simulation subset",
-                        l.type_name(),
-                        r.type_name()
-                    ))))
+            return match (lk, rk) {
+                (Some(a), Some(b)) if matches!(op, ast::Operator::BitOr) => {
+                    let (Value::Dict(x), Value::Dict(y)) = (l, r) else {
+                        unreachable!()
+                    };
+                    let own = |k: &DictKind| matches!(k, DictKind::Ordered | DictKind::Default(_));
+                    let kind = if own(b) && matches!(a, DictKind::Plain | DictKind::Counter) {
+                        b.clone()
+                    } else if own(a) {
+                        a.clone()
+                    } else {
+                        DictKind::Plain
+                    };
+                    let out = Value::dict_of(kind, x.borrow().clone());
+                    let Value::Dict(cell) = &out else {
+                        unreachable!()
+                    };
+                    for (k, v) in y.borrow().clone() {
+                        if let Err(e) = self.flow(value::dict_set(cell, k, v)) {
+                            return Some(Err(e));
+                        }
+                    }
+                    Some(Ok(Some(out)))
                 }
-                _ => None,
+                (Some(_), _) => Some(unsupported(op, l, r)),
+                (None, Some(_)) => None,
+                (None, None) => None,
             };
         }
         let (ld, rd) = (deque_maxlen(l), deque_maxlen(r));
@@ -2055,19 +2482,16 @@ impl Interp<'_> {
                     }
                     Ok(Some(Value::list_of(ListKind::Deque(m), items)))
                 }
-                (ast::Operator::Add, _, _) => Err(type_error(format!(
+                (ast::Operator::Add, Some(_), None) => Err(type_error(format!(
                     "can only concatenate deque (not \"{}\") to deque",
-                    if ld.is_some() {
-                        r.type_name()
-                    } else {
-                        l.type_name()
-                    }
+                    op_type_name(r)
                 ))),
-                _ => Ok(self.unknown(format!(
-                    "this operator on {} and {} is outside the simulation subset",
-                    l.type_name(),
-                    r.type_name()
-                ))),
+                (ast::Operator::Add, None, Some(_)) if matches!(l, Value::List(_)) => Err(
+                    type_error("can only concatenate list (not \"collections.deque\") to list"),
+                ),
+                // `"%s" % dq` formats the deque.
+                (ast::Operator::Mod, None, Some(_)) if matches!(l, Value::Str(_)) => return None,
+                _ => unsupported(op, l, r),
             });
         }
         None

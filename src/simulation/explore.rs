@@ -2273,7 +2273,22 @@ fn explore_round(
         }
         let returned =
             run.before.status == RunStatus::Value && run.after.status == RunStatus::Value;
-        let incomplete = matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
+        // Generated stub values for different external calls on each side
+        // (`zlib.decompress` before, `gzip.decompress` after) are drawn
+        // independently, so a difference between the runs says nothing.
+        // Values the user supplied are deliberate assumptions and count.
+        let callees = |r: &crate::model::SideRun| -> BTreeSet<String> {
+            r.stub_calls
+                .iter()
+                .filter(|c| !fixed_stubs.contains_key(&c.callee))
+                .map(|c| c.callee.clone())
+                .collect()
+        };
+        let (used_before, used_after) = (callees(&run.before), callees(&run.after));
+        let unpaired_stubs = used_before.difference(&used_after).next().is_some()
+            && used_after.difference(&used_before).next().is_some();
+        let incomplete = unpaired_stubs
+            || matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
             || matches!(run.after.status, RunStatus::Unknown | RunStatus::Absent);
         let unknown =
             incomplete || (returned && run.result.comparison == Comparison3::NotComparable);
@@ -2284,7 +2299,8 @@ fn explore_round(
                 (c.kind == NodeKind::Condition && c.comparison == Comparison3::Different)
                     || c.status_changed
             });
-        let output_changed = returned && run.result.comparison == Comparison3::Different;
+        let output_changed =
+            !incomplete && returned && run.result.comparison == Comparison3::Different;
         // The exception type, not its message, decides an error change; a
         // version where the function is absent or unknown is not compared.
         let exc_type = |r: &Option<String>| {
@@ -2301,14 +2317,19 @@ fn explore_round(
             };
         let same_error = run.before.status == RunStatus::Error
             && run.after.status == RunStatus::Error
-            && !error_changed;
+            && !error_changed
+            && !incomplete;
         counts.output_changed += u32::from(output_changed);
         counts.branch_changed += u32::from(branch_changed);
         counts.error_changed += u32::from(error_changed);
         counts.same_error += u32::from(same_error);
         counts.unknown += u32::from(unknown);
-        counts.same +=
-            u32::from(returned && run.result.comparison == Comparison3::Same && !branch_changed);
+        counts.same += u32::from(
+            !incomplete
+                && returned
+                && run.result.comparison == Comparison3::Same
+                && !branch_changed,
+        );
         cases.push(ExploreCase {
             inputs,
             fields: field_values,

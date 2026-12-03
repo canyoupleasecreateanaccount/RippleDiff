@@ -167,6 +167,129 @@ pub struct GenState {
     /// The groups share one iterator, so a group is empty once its groupby
     /// moved past it.
     pub owner: Option<GroupOwner>,
+    /// An iterator that makes its items when asked (`itertools.count`,
+    /// `cycle`, `repeat` without a count, large combinatoric results).
+    /// Consumers that read it to the end see `end` (unknown).
+    pub lazy: Option<Lazy>,
+}
+
+/// Items made on demand.
+#[derive(Debug, PartialEq, Clone)]
+pub enum Lazy {
+    Count {
+        next: Value,
+        step: Value,
+    },
+    Cycle {
+        saved: Vec<Value>,
+        idx: usize,
+    },
+    Repeat(Value),
+    /// Index tuples over pools, in Python's order (`idx` is the tuple to
+    /// make next; `None` once exhausted).
+    Combo {
+        kind: ComboKind,
+        pools: Vec<Vec<Value>>,
+        idx: Option<Vec<usize>>,
+    },
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum ComboKind {
+    Product,
+    Permutations,
+    Combinations,
+    WithReplacement,
+}
+
+impl Lazy {
+    /// The next item, `Ok(None)` at the end.
+    fn produce(&mut self) -> Result<Option<Value>, Flow> {
+        match self {
+            Lazy::Count { next, step } => {
+                let v = next.clone();
+                *next = match binop(BinOp::Add, next, step) {
+                    Flow::Value(x) => x,
+                    other => return Err(other),
+                };
+                Ok(Some(v))
+            }
+            Lazy::Cycle { saved, idx } => {
+                if saved.is_empty() {
+                    return Ok(None);
+                }
+                let v = saved[*idx].clone();
+                *idx = (*idx + 1) % saved.len();
+                Ok(Some(v))
+            }
+            Lazy::Repeat(v) => Ok(Some(v.clone())),
+            Lazy::Combo { kind, pools, idx } => {
+                let Some(cur) = idx.clone() else {
+                    return Ok(None);
+                };
+                let item = Value::tuple(
+                    cur.iter()
+                        .enumerate()
+                        .map(|(i, &j)| match kind {
+                            ComboKind::Product => pools[i][j].clone(),
+                            _ => pools[0][j].clone(),
+                        })
+                        .collect(),
+                );
+                *idx = combo_next(*kind, pools, cur);
+                Ok(Some(item))
+            }
+        }
+    }
+}
+
+/// The index tuple after `cur`, in itertools order.
+fn combo_next(kind: ComboKind, pools: &[Vec<Value>], mut cur: Vec<usize>) -> Option<Vec<usize>> {
+    let r = cur.len();
+    match kind {
+        ComboKind::Product => {
+            for i in (0..r).rev() {
+                cur[i] += 1;
+                if cur[i] < pools[i].len() {
+                    return Some(cur);
+                }
+                cur[i] = 0;
+            }
+            None
+        }
+        ComboKind::Combinations => {
+            let n = pools[0].len();
+            let i = (0..r).rev().find(|&i| cur[i] != i + n - r)?;
+            cur[i] += 1;
+            for j in i + 1..r {
+                cur[j] = cur[j - 1] + 1;
+            }
+            Some(cur)
+        }
+        ComboKind::WithReplacement => {
+            let n = pools[0].len();
+            let i = (0..r).rev().find(|&i| cur[i] != n - 1)?;
+            let v = cur[i] + 1;
+            for x in cur.iter_mut().skip(i) {
+                *x = v;
+            }
+            Some(cur)
+        }
+        ComboKind::Permutations => {
+            let n = pools[0].len();
+            for i in (0..r).rev() {
+                let used = &cur[..i];
+                if let Some(c) = (cur[i] + 1..n).find(|c| !used.contains(c)) {
+                    cur[i] = c;
+                    for j in i + 1..r {
+                        cur[j] = (0..n).find(|c| !cur[..j].contains(c))?;
+                    }
+                    return Some(cur);
+                }
+            }
+            None
+        }
+    }
 }
 
 /// The groupby a group belongs to, and the group's index in it.
@@ -191,6 +314,34 @@ impl GenState {
             return &[];
         }
         &self.items[self.pos.min(self.items.len())..]
+    }
+
+    /// The next item, `Ok(None)` at the end, or how the generator ends
+    /// (an exception ends it: later pulls stop).
+    pub fn pull(&mut self) -> Result<Option<Value>, Flow> {
+        if let Some(lazy) = &mut self.lazy {
+            let r = lazy.produce();
+            if matches!(r, Ok(None)) {
+                self.lazy = None;
+                self.items.clear();
+                self.pos = 1;
+                self.end = GenEnd::Done;
+            }
+            return r;
+        }
+        if let Some(v) = self.rest().first().cloned() {
+            self.pos += 1;
+            return Ok(Some(v));
+        }
+        self.pos = self.items.len() + 1;
+        match self.end.clone() {
+            GenEnd::Done => Ok(None),
+            GenEnd::Raise(exc, msg) => {
+                self.end = GenEnd::Done;
+                Err(raise(&exc, &msg))
+            }
+            GenEnd::Unknown(r) => Err(unknown(r)),
+        }
     }
 
     /// Takes the remaining items; the generator is then past its end.
@@ -219,6 +370,27 @@ impl Value {
             pos: 0,
             end,
             owner: None,
+            lazy: None,
+        })))
+    }
+
+    /// A generator that makes its items on demand.
+    pub fn lazy_generator(name: &str, lazy: Lazy) -> Value {
+        let reason = match lazy {
+            Lazy::Combo { .. } => {
+                "reading this many combinations to the end is outside the simulation subset"
+            }
+            _ => {
+                "an infinite iterator never ends; reading it to the end is outside the simulation subset"
+            }
+        };
+        Value::Gen(Rc::new(RefCell::new(GenState {
+            name: name.to_owned(),
+            items: Vec::new(),
+            pos: 0,
+            end: GenEnd::Unknown(reason.into()),
+            owner: None,
+            lazy: Some(lazy),
         })))
     }
 }
@@ -861,7 +1033,23 @@ fn repr_at(v: &Value, depth: usize) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Value::Gen(g) => format!("<generator object {}>", g.borrow().name),
+        Value::Gen(g) => match &g.borrow().lazy {
+            Some(Lazy::Count {
+                next,
+                step: Value::Int(1),
+            }) => {
+                format!("count({})", repr_at(next, depth + 1))
+            }
+            Some(Lazy::Count { next, step }) => {
+                format!(
+                    "count({}, {})",
+                    repr_at(next, depth + 1),
+                    repr_at(step, depth + 1)
+                )
+            }
+            Some(Lazy::Repeat(v)) => format!("repeat({})", repr_at(v, depth + 1)),
+            _ => format!("<generator object {}>", g.borrow().name),
+        },
         Value::Coro(c) => format!(
             "<coroutine object {}>",
             c.symbol.rsplit('.').next().unwrap_or(&c.symbol)
@@ -1007,7 +1195,8 @@ pub fn shows_address(v: &Value, depth: usize) -> bool {
         return false;
     }
     match v {
-        Value::Func(_) | Value::Gen(_) | Value::Coro(_) => true,
+        Value::Gen(g) => !matches!(g.borrow().lazy, Some(Lazy::Count { .. } | Lazy::Repeat(_))),
+        Value::Func(_) | Value::Coro(_) => true,
         Value::List(l) => l.borrow().iter().any(|x| shows_address(x, depth + 1)),
         Value::Tuple(items) => items.iter().any(|x| shows_address(x, depth + 1)),
         Value::Set(items, _) => items.borrow().iter().any(|x| shows_address(x, depth + 1)),

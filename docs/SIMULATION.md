@@ -74,27 +74,33 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
 - `functools.reduce`.
 - `itertools`: `chain` (and `chain.from_iterable`), `islice`, `product`,
   `permutations`, `combinations`, `combinations_with_replacement`,
-  `accumulate`, `groupby`, `zip_longest`, `repeat` (with a count),
+  `accumulate`, `groupby`, `zip_longest`, `repeat`, `count`, `cycle`,
   `pairwise`, `starmap`, `takewhile`, `dropwhile`, `filterfalse`,
   `compress`. Results are one-pass iterators; an input generator that
   raises after its items raises when the result reaches that point, and
   the groups of `groupby` share its iterator (a group is empty once the
-  groupby moved past it). Combinatoric results over 10,000 items are
-  unknown.
+  groupby moved past it). Infinite iterators (`count`, `cycle`, `repeat`
+  without a count) and combinatoric results over 10,000 items are lazy:
+  `next()`, `islice`, `zip`, `takewhile`, `compress` and a `for` loop
+  that breaks take items one at a time; reading one to the end (`list()`,
+  `sum()`) is unknown.
 - `copy.copy` and `copy.deepcopy` (unknown for classes with copy hooks
   such as `__copy__` or `__reduce__`).
-- `json.dumps` (`indent`, `separators`, `sort_keys` for str keys,
+- `json.dumps` (`indent`, `separators`, `sort_keys` for str or number
+  keys, sorted before conversion as in CPython,
   `ensure_ascii`, `allow_nan`; CPython's key conversion and errors) and
   `json.loads` (errors are `JSONDecodeError`, a `ValueError`).
 - `dataclasses.replace`, `asdict`, `astuple`, `is_dataclass`.
 - `collections`: `defaultdict` (missing keys call the factory),
   `Counter` (missing keys count 0; `most_common`, `elements`, `total`,
-  `update`/`subtract`, `+ - | &` of Counters, Counter equality),
+  `update`/`subtract`, `+ - | &` of Counters, `+= -= |= &=` with any
+  mapping, in place, Counter equality),
   `OrderedDict` (`move_to_end`, `popitem(last=...)`, order-sensitive
   equality between OrderedDicts) and `deque` (`appendleft`, `popleft`,
   `extendleft`, `rotate`, `maxlen`, no slicing), with CPython's reprs,
-  `type()` and `isinstance`. Mixing them with other operands in operators
-  other than these is unknown.
+  `type()` and `isinstance`. `|` and `|=` with other dicts follow the
+  class that answers (`OrderedDict | dict` is an OrderedDict, `Counter |
+  dict` a dict); other operators raise CPython's `TypeError`.
 
 `repr()` and `str()` of functions, generators and coroutines (also inside
 containers) are unknown: CPython prints their address.

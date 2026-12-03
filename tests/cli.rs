@@ -4166,6 +4166,49 @@ def help_text(text: str, deprecated: bool = False) -> str:
 }
 
 #[test]
+fn explore_does_not_compare_stubs_of_different_external_calls() {
+    // `zlib.decompress` before and `gzip.decompress` after get independent
+    // stub values: their difference is not a behavior change.
+    let repo = Repo::new();
+    repo.write(
+        "codec.py",
+        "import zlib\n\ndef unpack(data):\n    return zlib.decompress(data, 31)\n",
+    );
+    let base = repo.commit("before");
+    repo.write(
+        "codec.py",
+        "from gzip import decompress\n\ndef unpack(data):\n    return decompress(data)\n",
+    );
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", &base, "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "codec.unpack")
+        .unwrap();
+    let cases = entry["cases"].as_array().unwrap();
+    assert!(!cases.is_empty(), "{entry}");
+    assert!(
+        cases
+            .iter()
+            .all(|c| c["output_changed"] == false && c["error_changed"] == false),
+        "{entry}"
+    );
+}
+
+#[test]
 fn explore_replay_respects_literal_caller_inputs() {
     let repo = Repo::new();
     let code = r#"from typing import Literal

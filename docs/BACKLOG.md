@@ -62,9 +62,10 @@ unknown; the top ones, by explored cases:
   analyzed code (each 6-8k cases in the fourth pilot).
 - Aware datetimes and `tzinfo` subclasses (dateutil).
 - `getattr` on str and other builtin values, `hasattr` beyond objects.
-- More of the standard library: `re`, `os.path` (pure parts), infinite
-  `itertools` (`count`, `cycle`, `repeat` without a count), `ChainMap`
-  and `namedtuple()` from `collections`.
+- More of the standard library: `re`, `os.path` (pure parts), `ChainMap`
+  and `namedtuple()` from `collections`; `map()` over several iterables;
+  `sort_keys` with keys of mixed kinds (CPython's error text depends on
+  its sort's comparison order).
 - `asyncio` beyond `sleep` (`gather`, tasks), `async for`/`async with`.
 
 ## Explore

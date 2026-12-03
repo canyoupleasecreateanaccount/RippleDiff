@@ -313,6 +313,8 @@ pub struct Interp<'s> {
     module_names: HashMap<String, Option<std::rc::Rc<std::collections::HashSet<String>>>>,
     /// Closure cells of this run.
     cell_store: Vec<Val>,
+    /// Whether each cell was ever assigned (an unknown value is still bound).
+    cell_bound: Vec<bool>,
     /// The next `async def` call runs its body (it is being awaited).
     run_coroutine: bool,
     /// The first reason in the run that a value is unknown which is not a
@@ -345,6 +347,20 @@ pub fn literal_default(expr: &Expr) -> Option<Value> {
 }
 
 impl<'s> Interp<'s> {
+    /// Bind a local name, also in its closure cell when nested functions
+    /// share it.
+    fn bind_local(&mut self, f: &mut Frame<'_>, name: &str, v: Val) {
+        if let Some(&id) = f.cells.get(name) {
+            if let Some(slot) = self.cell_store.get_mut(id) {
+                *slot = v.clone();
+            }
+            if let Some(b) = self.cell_bound.get_mut(id) {
+                *b = true;
+            }
+        }
+        f.env.insert(name.to_owned(), v);
+    }
+
     /// Make the outer variables in `free` closure cells of `f` and pass
     /// their ids to the nested function being created.
     fn share_cells(
@@ -365,6 +381,7 @@ impl<'s> Interp<'s> {
                 None => {
                     let id = self.cell_store.len();
                     self.cell_store.push(f.env.get(name).cloned().flatten());
+                    self.cell_bound.push(f.env.contains_key(name));
                     f.cells.insert(name.clone(), id);
                     id
                 }
@@ -486,6 +503,7 @@ impl<'s> Interp<'s> {
             module_state: HashMap::new(),
             module_names: HashMap::new(),
             cell_store: Vec::new(),
+            cell_bound: Vec::new(),
             run_coroutine: false,
             first_cause: None,
         }
@@ -1211,7 +1229,7 @@ impl<'s> Interp<'s> {
                         let Some(v) = value.clone() else { break };
                         value = self.decorate_in_frame(f, &dec.expression, v, depth)?;
                     }
-                    f.env.insert(name, value);
+                    self.bind_local(f, &name, value);
                 }
                 Stmt::Expr(s) => {
                     // A call whose result is unknown may not have finished
@@ -1275,7 +1293,8 @@ impl<'s> Interp<'s> {
                         &v,
                         Provenance::Computed,
                     );
-                    f.env.insert(target.id.to_string(), v?);
+                    let v = v?;
+                    self.bind_local(f, target.id.as_str(), v);
                 }
                 Stmt::AugAssign(s) if matches!(s.target.as_ref(), Expr::Subscript(_)) => {
                     let Expr::Subscript(sub) = s.target.as_ref() else {
@@ -1371,18 +1390,12 @@ impl<'s> Interp<'s> {
                                 .unwrap_or(Ok(None))
                                 .map(|x| x.map(|_| o))
                         }
-                        // `c += d` on Counters changes `c` in place.
-                        (Some(o @ Value::Dict(d)), Ok(Some(r)), op)
-                            if d.kind == value::DictKind::Counter =>
-                        {
+                        // `c += d` on Counters and `d |= x` on dicts change
+                        // the target in place.
+                        (Some(o @ Value::Dict(_)), Ok(Some(r)), op) => {
                             let (o, r) = (o.clone(), r.clone());
-                            match self.collection_binop(op, &o, &r) {
-                                Some(Ok(Some(Value::Dict(new)))) => {
-                                    let items = new.borrow().clone();
-                                    *d.borrow_mut() = items;
-                                    Ok(Some(o))
-                                }
-                                Some(other) => other,
+                            match self.collection_inplace(op, &o, &r) {
+                                Some(res) => res,
                                 None => self.binop(op, Some(o), Some(r)),
                             }
                         }
@@ -1400,6 +1413,27 @@ impl<'s> Interp<'s> {
                             }
                         }
                         _ => rhs.and_then(|r| self.binop(s.op, old, r)),
+                    };
+                    // CPython names the augmented operator: `+=`, not `+`.
+                    let v = match v {
+                        Err(Abort::Raise { exc, msg }) if exc == "TypeError" => {
+                            let plain = format!(
+                                "unsupported operand type(s) for {}:",
+                                stdlib::op_symbol(s.op)
+                            );
+                            let msg = match msg.strip_prefix(&plain) {
+                                Some(rest) => format!(
+                                    "unsupported operand type(s) for {}=:{rest}",
+                                    match s.op {
+                                        Operator::Pow => "**",
+                                        op => stdlib::op_symbol(op),
+                                    }
+                                ),
+                                None => msg,
+                            };
+                            Err(Abort::Raise { exc, msg })
+                        }
+                        other => other,
                     };
                     self.record(
                         f,
@@ -1435,7 +1469,7 @@ impl<'s> Interp<'s> {
                     };
                     // A generator gives its items, then raises or stops
                     // after the body ran on them.
-                    let (items, after) = match &iterable {
+                    let (items, mut after) = match &iterable {
                         // Taken one at a time below: the generator's
                         // position follows the loop.
                         Value::Gen(g) => {
@@ -1469,13 +1503,38 @@ impl<'s> Interp<'s> {
                         _ => Vec::new(),
                     };
                     let start_keys = keys(&iterable);
+                    // An iterator that makes its items on demand is asked for
+                    // each one (an infinite one ends with `break` or the
+                    // step budget).
+                    let lazy = match &iterable {
+                        Value::Gen(g) if g.borrow().lazy.is_some() => Some(g.clone()),
+                        _ => None,
+                    };
                     let mut items = items.into_iter();
                     let mut pos = 0usize;
                     let mut broke = false;
                     loop {
-                        let item = match &live {
-                            Some(l) => l.borrow().get(pos).cloned(),
-                            None => items.next(),
+                        let item = match (&live, &lazy) {
+                            (Some(l), _) => l.borrow().get(pos).cloned(),
+                            (None, Some(g)) => {
+                                let pulled = g.borrow_mut().pull();
+                                match pulled {
+                                    Ok(Some(v)) => Some(v),
+                                    Ok(None) | Err(Flow::Value(_)) => {
+                                        after = value::GenEnd::Done;
+                                        None
+                                    }
+                                    Err(Flow::Raise { exc, msg }) => {
+                                        after = value::GenEnd::Raise(exc, msg);
+                                        None
+                                    }
+                                    Err(Flow::Unknown(r)) => {
+                                        after = value::GenEnd::Unknown(r);
+                                        None
+                                    }
+                                }
+                            }
+                            (None, None) => items.next(),
                         };
                         pos += 1;
                         if let Some((n, kind)) = start_size
@@ -1499,7 +1558,9 @@ impl<'s> Interp<'s> {
                                     .into(),
                             ));
                         }
-                        if let Value::Gen(g) = &iterable {
+                        if let Value::Gen(g) = &iterable
+                            && lazy.is_none()
+                        {
                             let mut g = g.borrow_mut();
                             if item.is_some() {
                                 g.pos += 1;
@@ -1904,7 +1965,7 @@ impl<'s> Interp<'s> {
                                         // The exception object when it is known
                                         // (see `exception_value`); else unknown.
                                         let v = self.exception_value(&exc, &msg);
-                                        f.env.insert(name.id.to_string(), v);
+                                        self.bind_local(f, name.id.as_str(), v);
                                     }
                                     let saved = f.handling.replace((exc, msg));
                                     let r = self.block(f, &h.body, depth);
@@ -2101,6 +2162,27 @@ impl<'s> Interp<'s> {
         match expr {
             Expr::Name(n) if f.cells.contains_key(n.id.as_str()) => {
                 let id = f.cells[n.id.as_str()];
+                if self.cell_bound.get(id) == Some(&false) {
+                    // Never assigned: the enclosing function's own read is
+                    // an UnboundLocalError, a nested function's a NameError.
+                    return Err(if f.locals.contains(n.id.as_str()) {
+                        Abort::Raise {
+                            exc: "UnboundLocalError".into(),
+                            msg: format!(
+                                "cannot access local variable '{}' where it is not associated with a value",
+                                n.id
+                            ),
+                        }
+                    } else {
+                        Abort::Raise {
+                            exc: "NameError".into(),
+                            msg: format!(
+                                "cannot access free variable '{}' where it is not associated with a value in enclosing scope",
+                                n.id
+                            ),
+                        }
+                    });
+                }
                 let v = self.cell_store.get(id).cloned().flatten();
                 if v.is_none() {
                     self.reason
@@ -2968,6 +3050,9 @@ impl<'s> Interp<'s> {
                 if let Some(slot) = self.cell_store.get_mut(id) {
                     *slot = v;
                 }
+                if let Some(b) = self.cell_bound.get_mut(id) {
+                    *b = true;
+                }
                 Ok(None)
             }
             Expr::Name(n) if f.globals.contains(n.id.as_str()) => {
@@ -3821,9 +3906,13 @@ impl<'s> Interp<'s> {
     /// module nor the builtins define, in a module that binds no names
     /// dynamically: Python raises `NameError`.
     fn undefined_global(&mut self, f: &Frame<'_>, name: &str) -> bool {
+        // A name the function binds itself (an import inside the body,
+        // `global`) is not an undefined module name.
         if PY_BUILTIN_NAMES.contains(&name)
             || name == "_"
             || (name.starts_with("__") && name.ends_with("__"))
+            || f.locals.contains(name)
+            || f.imports.contains_key(name)
         {
             return false;
         }
@@ -5391,6 +5480,51 @@ impl<'s> Interp<'s> {
                     exc: "TypeError".into(),
                     msg: format!("'{}' object is not reversible", v.type_name()),
                 }),
+                // Generators are read one item per round, as Python does
+                // (an infinite one stops with the shortest input).
+                ("zip", seqs) if seqs.iter().any(|s| matches!(s, Value::Gen(_))) => {
+                    enum Src {
+                        Items(Vec<Value>, usize),
+                        Gen(std::rc::Rc<std::cell::RefCell<value::GenState>>),
+                    }
+                    let mut srcs = Vec::new();
+                    for s in seqs {
+                        srcs.push(match s {
+                            Value::Gen(g) => Src::Gen(g.clone()),
+                            other => match self.iterate(other) {
+                                Ok(items) => Src::Items(items, 0),
+                                Err(e) => return self.flow(e),
+                            },
+                        });
+                    }
+                    let mut out = Vec::new();
+                    'rounds: loop {
+                        self.step()?;
+                        let mut row = Vec::new();
+                        for src in &mut srcs {
+                            let next = match src {
+                                Src::Items(items, i) => {
+                                    let v = items.get(*i).cloned();
+                                    *i += 1;
+                                    v
+                                }
+                                Src::Gen(g) => match g.borrow_mut().pull() {
+                                    Ok(v) => v,
+                                    Err(flow) => return self.flow(flow),
+                                },
+                            };
+                            match next {
+                                Some(v) => row.push(v),
+                                None => break 'rounds,
+                            }
+                        }
+                        out.push(Value::tuple(row));
+                        if out.len() > value::MAX_ITEMS {
+                            return Ok(self.unknown("too many items for the simulation subset"));
+                        }
+                    }
+                    Ok(Some(Value::View(value::ViewKind::Zip, out.into())))
+                }
                 ("zip", seqs) if !seqs.is_empty() => {
                     let mut lists = Vec::new();
                     for s in seqs {
@@ -5542,25 +5676,14 @@ impl<'s> Interp<'s> {
                     Err(e) => self.flow(e),
                 },
                 ("next", [Value::Gen(g)] | [Value::Gen(g), _]) => {
-                    let mut st = g.borrow_mut();
-                    if let Some(item) = st.rest().first().cloned() {
-                        st.pos += 1;
-                        return Ok(Some(item));
-                    }
-                    st.pos = st.items.len() + 1;
-                    let end = st.end.clone();
-                    drop(st);
-                    match end {
-                        value::GenEnd::Unknown(r) => Ok(self.unknown(r)),
-                        value::GenEnd::Raise(exc, msg) => {
-                            // The exception ends the generator: later calls stop.
-                            g.borrow_mut().end = value::GenEnd::Done;
-                            Err(Abort::Raise { exc, msg })
-                        }
-                        value::GenEnd::Done => match known.get(1) {
+                    let pulled = g.borrow_mut().pull();
+                    match pulled {
+                        Ok(Some(item)) => Ok(Some(item)),
+                        Ok(None) => match known.get(1) {
                             Some(d) => Ok(Some(d.clone())),
                             None => Err(Abort::Raise { exc: "StopIteration".into(), msg: String::new() }),
                         },
+                        Err(flow) => self.flow(flow),
                     }
                 }
                 ("next", [other, ..]) => Err(Abort::Raise {
@@ -7569,14 +7692,32 @@ fn module_bindings(module: &ParsedModule) -> Option<std::collections::HashSet<St
         names: std::collections::HashSet<String>,
         dynamic: bool,
     }
+    struct Globals<'n>(&'n mut std::collections::HashSet<String>);
+    impl<'a> Visitor<'a> for Globals<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if let Stmt::Global(g) = stmt {
+                self.0.extend(g.names.iter().map(|n| n.id.to_string()));
+            }
+            walk_stmt(self, stmt);
+        }
+    }
     impl<'a> Visitor<'a> for V {
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
             match stmt {
                 Stmt::FunctionDef(f) => {
                     self.names.insert(f.name.id.to_string());
+                    // `global x` in a function binds the module name `x`.
+                    let mut g = Globals(&mut self.names);
+                    for st in &f.body {
+                        g.visit_stmt(st);
+                    }
                 }
                 Stmt::ClassDef(c) => {
                     self.names.insert(c.name.id.to_string());
+                    let mut g = Globals(&mut self.names);
+                    for st in &c.body {
+                        g.visit_stmt(st);
+                    }
                 }
                 Stmt::Import(i) => {
                     for a in &i.names {

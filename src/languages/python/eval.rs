@@ -571,6 +571,19 @@ impl<'s> Interp<'s> {
                 "an unknown value the result does not depend on was computed ({first}); an exception there is not modeled"
             ));
         }
+        // A callee that stopped with the caller's objects: name the first
+        // value in the run that was not known, too.
+        let result = match result {
+            Err(Abort::Budget(m)) if m.contains(" stopped before finishing (") => {
+                match &self.first_cause {
+                    Some(first) if !m.contains(first.as_str()) => {
+                        Err(Abort::Budget(format!("{m} (first unknown value: {first})")))
+                    }
+                    _ => Err(Abort::Budget(m)),
+                }
+            }
+            other => other,
+        };
         // A reason such as "unknown predicate" only says where the run
         // stopped; name the first value in the run that was not known.
         let result_reason = match &result {

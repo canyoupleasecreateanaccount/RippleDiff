@@ -301,6 +301,9 @@ pub struct Interp<'s> {
     /// Module-level state of this run: names rebound with `global` and
     /// module-level objects, by full symbol.
     module_state: HashMap<String, Val>,
+    /// Names each module binds at its top level (None: it may bind names
+    /// dynamically), by module path.
+    module_names: HashMap<String, Option<std::rc::Rc<std::collections::HashSet<String>>>>,
     /// Closure cells of this run.
     cell_store: Vec<Val>,
     /// The next `async def` call runs its body (it is being awaited).
@@ -473,6 +476,7 @@ impl<'s> Interp<'s> {
             mutation: Default::default(),
             contained_unknown: false,
             module_state: HashMap::new(),
+            module_names: HashMap::new(),
             cell_store: Vec::new(),
             run_coroutine: false,
             first_cause: None,
@@ -515,6 +519,14 @@ impl<'s> Interp<'s> {
             Ok(Some(Value::Coro(c))) => self.await_coroutine(&c, 0),
             other => other,
         };
+        // A run that ends although it computed an unknown value it did not
+        // use: an exception Python may raise there is not modeled.
+        if let (Some(first), Ok(Some(_)) | Err(Abort::Raise { .. })) = (&self.first_cause, &result)
+        {
+            self.notes.insert(format!(
+                "an unknown value the result does not depend on was computed ({first}); an exception there is not modeled"
+            ));
+        }
         // A reason such as "unknown predicate" only says where the run
         // stopped; name the first value in the run that was not known.
         let result_reason = match &result {
@@ -1392,8 +1404,56 @@ impl<'s> Interp<'s> {
                             }
                         },
                     };
+                    // A list is iterated by position, as Python does: items
+                    // the body appends are visited, removed ones are not.
+                    // A dict or set whose size the body changes raises.
+                    let live = match &iterable {
+                        Value::List(l) => Some(l.clone()),
+                        _ => None,
+                    };
+                    let size = |v: &Value| match v {
+                        Value::Dict(d) => Some((d.borrow().len(), "dictionary")),
+                        Value::Set(x, _) => Some((x.borrow().len(), "Set")),
+                        _ => None,
+                    };
+                    let start_size = size(&iterable);
+                    let keys = |v: &Value| match v {
+                        Value::Dict(d) => d.borrow().iter().map(|(k, _)| k.clone()).collect(),
+                        Value::Set(x, _) => x.borrow().clone(),
+                        _ => Vec::new(),
+                    };
+                    let start_keys = keys(&iterable);
+                    let mut items = items.into_iter();
+                    let mut pos = 0usize;
                     let mut broke = false;
-                    for item in items {
+                    loop {
+                        let item = match &live {
+                            Some(l) => l.borrow().get(pos).cloned(),
+                            None => items.next(),
+                        };
+                        pos += 1;
+                        if let Some((n, kind)) = start_size
+                            && pos > 1
+                            && size(&iterable).is_some_and(|(m, _)| m != n)
+                        {
+                            return Err(Abort::Raise {
+                                exc: "RuntimeError".into(),
+                                msg: format!("{kind} changed size during iteration"),
+                            });
+                        }
+                        // Same size, other keys: where Python's iterator
+                        // goes on depends on its hash table.
+                        if start_size.is_some() && pos > 1 && {
+                            let now = keys(&iterable);
+                            now.len() != start_keys.len()
+                                || now.iter().zip(&start_keys).any(|(a, b)| !a.same(b))
+                        } {
+                            return Ok(Ctl::Blocked(
+                                "the keys of the iterated dict or set changed during the loop"
+                                    .into(),
+                            ));
+                        }
+                        let Some(item) = item else { break };
                         self.step()?;
                         if let Some(ctl) = self.assign(f, &s.target, Some(item), depth)? {
                             return Ok(ctl);
@@ -1795,6 +1855,11 @@ impl<'s> Interp<'s> {
                                     let saved = f.handling.replace((exc, msg));
                                     let r = self.block(f, &h.body, depth);
                                     f.handling = saved;
+                                    // Python deletes the `as` name when the
+                                    // handler ends.
+                                    if let Some(name) = &h.name {
+                                        f.env.remove(name.id.as_str());
+                                    }
                                     r
                                 }
                                 None => Err(Abort::Raise { exc, msg }),
@@ -2005,13 +2070,18 @@ impl<'s> Interp<'s> {
                     }
                     Ok(v.clone())
                 }
+                // Python decides at compile time which names are local: one
+                // read before any assignment on this path raises.
                 None if f.locals.contains(n.id.as_str())
                     && !f.imports.contains_key(n.id.as_str()) =>
                 {
-                    Ok(self.unknown(format!(
-                        "local '{}' is read before it is assigned on this path",
-                        n.id
-                    )))
+                    Err(Abort::Raise {
+                        exc: "UnboundLocalError".into(),
+                        msg: format!(
+                            "cannot access local variable '{}' where it is not associated with a value",
+                            n.id
+                        ),
+                    })
                 }
                 None => match self
                     .snap
@@ -2033,6 +2103,10 @@ impl<'s> Interp<'s> {
                     None if self.name_value(f, n.id.as_str()).is_some() => {
                         Ok(self.name_value(f, n.id.as_str()))
                     }
+                    None if self.undefined_global(f, n.id.as_str()) => Err(Abort::Raise {
+                        exc: "NameError".into(),
+                        msg: format!("name '{}' is not defined", n.id),
+                    }),
                     None => Ok(self.unknown(format!(
                         "name '{}' is not a local of {} or a module constant",
                         n.id, f.symbol
@@ -2978,9 +3052,8 @@ impl<'s> Interp<'s> {
                 let clamp = |b: Option<Value>, default: i64| -> Option<i64> {
                     match b {
                         None | Some(Value::None) => Some(default),
-                        Some(Value::Int(i)) => Some(if i < 0 { (i + n).max(0) } else { i.min(n) }),
-                        Some(Value::Bool(b)) => Some((b as i64).min(n)),
-                        _ => None,
+                        Some(v) => value::slice_int(&v)
+                            .map(|i| if i < 0 { (i + n).max(0) } else { i.min(n) }),
                     }
                 };
                 let (Some(a), Some(b)) = (clamp(lower, 0), clamp(upper, n)) else {
@@ -3663,6 +3736,41 @@ impl<'s> Interp<'s> {
     }
 
     /// A module-level name as a value: a function, a class, or a builtin type.
+    /// A name read in a module-level function or method that neither the
+    /// module nor the builtins define, in a module that binds no names
+    /// dynamically: Python raises `NameError`.
+    fn undefined_global(&mut self, f: &Frame<'_>, name: &str) -> bool {
+        if PY_BUILTIN_NAMES.contains(&name)
+            || name == "_"
+            || (name.starts_with("__") && name.ends_with("__"))
+        {
+            return false;
+        }
+        // Only frames whose enclosing scope is the module: nested functions
+        // also read their enclosing function's names.
+        let Some(rest) = f
+            .symbol
+            .strip_prefix(f.module_name.as_str())
+            .and_then(|r| r.strip_prefix('.'))
+        else {
+            return false;
+        };
+        let top_level = match rest.matches('.').count() {
+            0 => true,
+            1 => self.snap.is_method(&f.symbol),
+            _ => false,
+        };
+        if !top_level || self.snap.function(&f.symbol).is_none() {
+            return false;
+        }
+        let module = f.module;
+        let names = self
+            .module_names
+            .entry(module.path.clone())
+            .or_insert_with(|| module_bindings(module).map(std::rc::Rc::new));
+        names.as_ref().is_some_and(|n| !n.contains(name))
+    }
+
     fn name_value(&self, f: &Frame<'_>, name: &str) -> Val {
         if let Some(full) = self.resolve_in(f, &[name]) {
             if self.snap.function(&full).is_some() && !self.snap.is_method(&full) {
@@ -7038,7 +7146,10 @@ fn member_of(x: &Value, items: &[Val]) -> Flow {
 /// functions or classes).
 fn local_names(def: &ast::StmtFunctionDef) -> std::collections::HashSet<String> {
     use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-    struct V(std::collections::HashSet<String>);
+    struct V(
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    );
     impl<'a> Visitor<'a> for V {
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
             match stmt {
@@ -7067,8 +7178,16 @@ fn local_names(def: &ast::StmtFunctionDef) -> std::collections::HashSet<String> 
                     // Declared global: reads go to the module, which may change it.
                     self.0.extend(g.names.iter().map(|n| n.id.to_string()));
                 }
+                Stmt::Nonlocal(n) => self.1.extend(n.names.iter().map(|n| n.id.to_string())),
                 _ => walk_stmt(self, stmt),
             }
+        }
+        fn visit_except_handler(&mut self, h: &'a ast::ExceptHandler) {
+            let ast::ExceptHandler::ExceptHandler(e) = h;
+            if let Some(n) = &e.name {
+                self.0.insert(n.id.to_string());
+            }
+            ruff_python_ast::visitor::walk_except_handler(self, h);
         }
         fn visit_expr(&mut self, expr: &'a Expr) {
             match expr {
@@ -7076,11 +7195,31 @@ fn local_names(def: &ast::StmtFunctionDef) -> std::collections::HashSet<String> 
                     self.0.insert(n.id.to_string());
                 }
                 Expr::Lambda(_) => {}
+                // Comprehension variables belong to the comprehension; only
+                // `:=` inside one binds in the function.
+                Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
+                    struct W<'b>(&'b mut std::collections::HashSet<String>);
+                    impl<'a> Visitor<'a> for W<'_> {
+                        fn visit_expr(&mut self, expr: &'a Expr) {
+                            match expr {
+                                Expr::Named(n) => {
+                                    if let Expr::Name(t) = n.target.as_ref() {
+                                        self.0.insert(t.id.to_string());
+                                    }
+                                    walk_expr(self, expr);
+                                }
+                                Expr::Lambda(_) => {}
+                                _ => walk_expr(self, expr),
+                            }
+                        }
+                    }
+                    walk_expr(&mut W(&mut self.0), expr);
+                }
                 _ => walk_expr(self, expr),
             }
         }
     }
-    let mut v = V(std::collections::HashSet::new());
+    let mut v = V(Default::default(), Default::default());
     let p = &def.parameters;
     for pd in p
         .posonlyargs
@@ -7094,7 +7233,241 @@ fn local_names(def: &ast::StmtFunctionDef) -> std::collections::HashSet<String> 
         v.0.insert(a.name.id.to_string());
     }
     v.visit_body(&def.body);
-    v.0
+    let V(mut names, nonlocal) = v;
+    names.retain(|n| !nonlocal.contains(n));
+    names
+}
+
+/// Every builtin name of CPython 3.8 to 3.13.
+const PY_BUILTIN_NAMES: &[&str] = &[
+    "ArithmeticError",
+    "AssertionError",
+    "AttributeError",
+    "BaseException",
+    "BaseExceptionGroup",
+    "BlockingIOError",
+    "BrokenPipeError",
+    "BufferError",
+    "BytesWarning",
+    "ChildProcessError",
+    "ConnectionAbortedError",
+    "ConnectionError",
+    "ConnectionRefusedError",
+    "ConnectionResetError",
+    "DeprecationWarning",
+    "EOFError",
+    "Ellipsis",
+    "EncodingWarning",
+    "EnvironmentError",
+    "Exception",
+    "ExceptionGroup",
+    "False",
+    "FileExistsError",
+    "FileNotFoundError",
+    "FloatingPointError",
+    "FutureWarning",
+    "GeneratorExit",
+    "IOError",
+    "ImportError",
+    "ImportWarning",
+    "IndentationError",
+    "IndexError",
+    "InterruptedError",
+    "IsADirectoryError",
+    "KeyError",
+    "KeyboardInterrupt",
+    "LookupError",
+    "MemoryError",
+    "ModuleNotFoundError",
+    "NameError",
+    "None",
+    "NotADirectoryError",
+    "NotImplemented",
+    "NotImplementedError",
+    "OSError",
+    "OverflowError",
+    "PendingDeprecationWarning",
+    "PermissionError",
+    "ProcessLookupError",
+    "PythonFinalizationError",
+    "RecursionError",
+    "ReferenceError",
+    "ResourceWarning",
+    "RuntimeError",
+    "RuntimeWarning",
+    "StopAsyncIteration",
+    "StopIteration",
+    "SyntaxError",
+    "SyntaxWarning",
+    "SystemError",
+    "SystemExit",
+    "TabError",
+    "TimeoutError",
+    "True",
+    "TypeError",
+    "UnboundLocalError",
+    "UnicodeDecodeError",
+    "UnicodeEncodeError",
+    "UnicodeError",
+    "UnicodeTranslateError",
+    "UnicodeWarning",
+    "UserWarning",
+    "ValueError",
+    "Warning",
+    "ZeroDivisionError",
+    "abs",
+    "aiter",
+    "all",
+    "anext",
+    "any",
+    "ascii",
+    "bin",
+    "bool",
+    "breakpoint",
+    "bytearray",
+    "bytes",
+    "callable",
+    "chr",
+    "classmethod",
+    "compile",
+    "complex",
+    "copyright",
+    "credits",
+    "delattr",
+    "dict",
+    "dir",
+    "divmod",
+    "enumerate",
+    "eval",
+    "exec",
+    "exit",
+    "filter",
+    "float",
+    "format",
+    "frozenset",
+    "getattr",
+    "globals",
+    "hasattr",
+    "hash",
+    "help",
+    "hex",
+    "id",
+    "input",
+    "int",
+    "isinstance",
+    "issubclass",
+    "iter",
+    "len",
+    "license",
+    "list",
+    "locals",
+    "map",
+    "max",
+    "memoryview",
+    "min",
+    "next",
+    "object",
+    "oct",
+    "open",
+    "ord",
+    "pow",
+    "print",
+    "property",
+    "quit",
+    "range",
+    "repr",
+    "reversed",
+    "round",
+    "set",
+    "setattr",
+    "slice",
+    "sorted",
+    "staticmethod",
+    "str",
+    "sum",
+    "super",
+    "tuple",
+    "type",
+    "vars",
+    "zip",
+];
+
+/// Names a module binds at its top level (also inside its `if`, `try`,
+/// `for` and `with` blocks), or None when it may bind names in ways the
+/// source does not show (`import *`, `globals()`, `exec`, builtins edits).
+fn module_bindings(module: &ParsedModule) -> Option<std::collections::HashSet<String>> {
+    use ruff_python_ast::visitor::{Visitor, walk_except_handler, walk_expr, walk_stmt};
+    let text = &module.text;
+    if [
+        "globals()",
+        "exec(",
+        "__builtins__",
+        "builtins",
+        "setattr(sys.modules",
+        "vars()",
+        "locals()",
+    ]
+    .iter()
+    .any(|t| text.contains(t))
+    {
+        return None;
+    }
+    struct V {
+        names: std::collections::HashSet<String>,
+        dynamic: bool,
+    }
+    impl<'a> Visitor<'a> for V {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::FunctionDef(f) => {
+                    self.names.insert(f.name.id.to_string());
+                }
+                Stmt::ClassDef(c) => {
+                    self.names.insert(c.name.id.to_string());
+                }
+                Stmt::Import(i) => {
+                    for a in &i.names {
+                        self.names.insert(a.asname.as_ref().map_or_else(
+                            || a.name.id.split('.').next().unwrap_or("").to_owned(),
+                            |n| n.id.to_string(),
+                        ));
+                    }
+                }
+                Stmt::ImportFrom(f) => {
+                    for a in &f.names {
+                        if a.name.id.as_str() == "*" {
+                            self.dynamic = true;
+                        }
+                        self.names
+                            .insert(a.asname.as_ref().unwrap_or(&a.name).id.to_string());
+                    }
+                }
+                Stmt::Match(_) | Stmt::TypeAlias(_) => self.dynamic = true,
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_except_handler(&mut self, h: &'a ast::ExceptHandler) {
+            let ast::ExceptHandler::ExceptHandler(e) = h;
+            if let Some(n) = &e.name {
+                self.names.insert(n.id.to_string());
+            }
+            walk_except_handler(self, h);
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Name(n) = expr
+                && n.ctx != ast::ExprContext::Load
+            {
+                self.names.insert(n.id.to_string());
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut v = V {
+        names: Default::default(),
+        dynamic: false,
+    };
+    v.visit_body(&module.ast.body);
+    (!v.dynamic).then_some(v.names)
 }
 
 /// Names bound by an assignment target.
@@ -7446,6 +7819,8 @@ fn trusted_message(exc: &str, msg: &str) -> bool {
                 | "range object index out of range"
         )
     ) || (exc == "ValueError" && msg.starts_with("invalid literal for int() with base "))
+        || (exc == "UnboundLocalError" && msg.starts_with("cannot access local variable '"))
+        || (exc == "NameError" && msg.starts_with("name '") && msg.ends_with("' is not defined"))
         || (exc == "ValueError" && msg.starts_with("could not convert string to float: "))
 }
 
@@ -7591,22 +7966,48 @@ fn gettext_kind(target: &str) -> Option<&'static str> {
     }
 }
 
-/// Parents of builtin exceptions (and those the evaluator raises).
+/// Parents of builtin exceptions (CPython's hierarchy) and of the library
+/// exceptions the evaluator raises.
 fn exception_parents(name: &str) -> &'static [&'static str] {
     match name {
         "ZeroDivisionError" | "OverflowError" | "FloatingPointError" => &["ArithmeticError"],
         "KeyError" | "IndexError" => &["LookupError"],
         "UnicodeError" => &["ValueError"],
-        "RecursionError" | "NotImplementedError" => &["RuntimeError"],
+        "UnicodeDecodeError" | "UnicodeEncodeError" | "UnicodeTranslateError" => &["UnicodeError"],
+        "RecursionError" | "NotImplementedError" | "PythonFinalizationError" => &["RuntimeError"],
+        "UnboundLocalError" => &["NameError"],
         "ModuleNotFoundError" => &["ImportError"],
-        "FileNotFoundError" | "PermissionError" | "TimeoutError" => &["OSError"],
+        "IndentationError" => &["SyntaxError"],
+        "TabError" => &["IndentationError"],
+        "BlockingIOError" | "ChildProcessError" | "ConnectionError" | "FileExistsError"
+        | "FileNotFoundError" | "InterruptedError" | "IsADirectoryError" | "NotADirectoryError"
+        | "PermissionError" | "ProcessLookupError" | "TimeoutError" => &["OSError"],
+        "BrokenPipeError"
+        | "ConnectionAbortedError"
+        | "ConnectionRefusedError"
+        | "ConnectionResetError" => &["ConnectionError"],
+        "DeprecationWarning"
+        | "PendingDeprecationWarning"
+        | "RuntimeWarning"
+        | "SyntaxWarning"
+        | "UserWarning"
+        | "FutureWarning"
+        | "ImportWarning"
+        | "UnicodeWarning"
+        | "BytesWarning"
+        | "ResourceWarning"
+        | "EncodingWarning" => &["Warning"],
         "FrozenInstanceError" => &["AttributeError"],
         "DivisionByZero" => &["DecimalException", "ZeroDivisionError"],
         "InvalidOperation" => &["DecimalException"],
         "DecimalException" => &["ArithmeticError"],
+        "ExceptionGroup" => &["BaseExceptionGroup", "Exception"],
         "ArithmeticError" | "LookupError" | "ValueError" | "TypeError" | "AttributeError"
         | "RuntimeError" | "ImportError" | "OSError" | "NameError" | "AssertionError"
-        | "StopIteration" => &["Exception"],
+        | "StopIteration" | "StopAsyncIteration" | "BufferError" | "EOFError" | "MemoryError"
+        | "ReferenceError" | "SyntaxError" | "SystemError" | "Warning" => &["Exception"],
+        "Exception" | "GeneratorExit" | "KeyboardInterrupt" | "SystemExit"
+        | "BaseExceptionGroup" => &["BaseException"],
         _ => &[],
     }
 }

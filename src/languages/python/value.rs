@@ -589,6 +589,43 @@ impl Value {
     }
 }
 
+/// Python's `str.isprintable()` for one character, which `repr` keeps
+/// as is: not a control, format, separator (other than space) or
+/// private-use character. Matches CPython for every assigned character of
+/// Unicode 15.1; unassigned ones are kept, where CPython escapes them.
+fn py_printable(c: char) -> bool {
+    const FORMAT: &[(u32, u32)] = &[
+        (0xAD, 0xAD),
+        (0x600, 0x605),
+        (0x61C, 0x61C),
+        (0x6DD, 0x6DD),
+        (0x70F, 0x70F),
+        (0x890, 0x891),
+        (0x8E2, 0x8E2),
+        (0x180E, 0x180E),
+        (0x200B, 0x200F),
+        (0x202A, 0x202E),
+        (0x2060, 0x2064),
+        (0x2066, 0x206F),
+        (0xFEFF, 0xFEFF),
+        (0xFFF9, 0xFFFB),
+        (0x110BD, 0x110BD),
+        (0x110CD, 0x110CD),
+        (0x13430, 0x1343F),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0001, 0xE0001),
+        (0xE0020, 0xE007F),
+    ];
+    let n = c as u32;
+    !(n < 0x20
+        || (0x7f..=0x9f).contains(&n)
+        || (c != ' ' && is_py_space(c))
+        || FORMAT.iter().any(|&(a, b)| (a..=b).contains(&n))
+        || (0xE000..=0xF8FF).contains(&n)
+        || n >= 0xF0000)
+}
+
 /// Python `repr` of a str.
 pub fn str_repr(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') {
@@ -608,13 +645,11 @@ pub fn str_repr(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c if c.is_control() && (c as u32) <= 0xff => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if !py_printable(c) => match c as u32 {
+                n @ 0..=0xff => out.push_str(&format!("\\x{n:02x}")),
+                n @ 0x100..=0xffff => out.push_str(&format!("\\u{n:04x}")),
+                n => out.push_str(&format!("\\U{n:08x}")),
+            },
             c => out.push(c),
         }
     }
@@ -989,6 +1024,19 @@ fn as_int(v: &Value) -> Option<i64> {
         Value::Int(i) => Some(*i),
         Value::Bool(b) => Some(*b as i64),
         _ => None,
+    }
+}
+
+/// A slice bound: big ints are clipped, as CPython clips them to the
+/// size limit, far beyond any sequence the subset holds.
+pub fn slice_int(v: &Value) -> Option<i64> {
+    match v {
+        Value::BigInt(b) => Some(if b.sign() == num_bigint::Sign::Minus {
+            -(1 << 62)
+        } else {
+            1 << 62
+        }),
+        other => as_int(other),
     }
 }
 
@@ -1500,22 +1548,28 @@ pub fn min_max(is_min: bool, items: &[Value]) -> Flow {
     Flow::Value(best.clone())
 }
 
-/// ASCII-only str methods with exact CPython results.
+/// Python's `str.isspace()` for one character: Unicode White_Space plus
+/// the ASCII separators U+001C..U+001F.
+pub fn is_py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// str methods with exact CPython results (case mappings ASCII only).
 pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
     let ascii = s.is_ascii();
     match (method, args) {
         ("lower" | "casefold", []) if ascii => Flow::Value(Value::str(&s.to_ascii_lowercase())),
         ("upper", []) if ascii => Flow::Value(Value::str(&s.to_ascii_uppercase())),
-        ("strip", []) if ascii => Flow::Value(Value::str(s.trim_matches(is_py_ascii_space))),
-        ("lstrip", []) if ascii => Flow::Value(Value::str(s.trim_start_matches(is_py_ascii_space))),
-        ("rstrip", []) if ascii => Flow::Value(Value::str(s.trim_end_matches(is_py_ascii_space))),
-        ("split", []) if ascii => Flow::Value(Value::list(
-            s.split(is_py_ascii_space)
+        ("strip", []) => Flow::Value(Value::str(s.trim_matches(is_py_space))),
+        ("lstrip", []) => Flow::Value(Value::str(s.trim_start_matches(is_py_space))),
+        ("rstrip", []) => Flow::Value(Value::str(s.trim_end_matches(is_py_space))),
+        ("split", []) => Flow::Value(Value::list(
+            s.split(is_py_space)
                 .filter(|x| !x.is_empty())
                 .map(Value::str)
                 .collect(),
         )),
-        ("split", [Value::None]) if ascii => str_method(s, "split", &[]),
+        ("split", [Value::None]) => str_method(s, "split", &[]),
         ("split", [sep]) => match as_str(sep) {
             Some("") => raise("ValueError", "empty separator"),
             Some(sep) => Flow::Value(Value::list(s.split(sep).map(Value::str).collect())),
@@ -1582,7 +1636,7 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
             Ok(items) => join(s, &items),
             Err(e) => e,
         },
-        ("strip" | "lstrip" | "rstrip", [Value::None]) if ascii => str_method(s, method, &[]),
+        ("strip" | "lstrip" | "rstrip", [Value::None]) => str_method(s, method, &[]),
         ("strip" | "lstrip" | "rstrip", [c]) => match as_str(c) {
             Some(chars) => {
                 let set = |ch: char| chars.contains(ch);
@@ -1603,7 +1657,7 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
             let bound = |v: Option<&Value>, default: i64| -> Option<i64> {
                 match v {
                     None | Some(Value::None) => Some(default),
-                    Some(x) => as_int(x).map(|i| if i < 0 { (i + n).max(0) } else { i.min(n) }),
+                    Some(x) => slice_int(x).map(|i| if i < 0 { (i + n).max(0) } else { i.min(n) }),
                 }
             };
             let (Some(start), Some(end)) = (bound(rest.first(), 0), bound(rest.get(1), n)) else {
@@ -1711,9 +1765,35 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
             Flow::Value(Value::Bool(s.bytes().all(|b| (0x20..0x7f).contains(&b))))
         }
         ("isascii", []) => Flow::Value(Value::Bool(ascii)),
+        ("isspace", []) => Flow::Value(Value::Bool(!s.is_empty() && s.chars().all(is_py_space))),
+        ("islower" | "isupper" | "istitle", []) if !ascii => {
+            match super::unicode::predicate(s, method) {
+                Some(b) => Flow::Value(Value::Bool(b)),
+                None => unknown(format!(
+                    "str.{method}() of characters whose case data differ between Unicode versions is outside the subset"
+                )),
+            }
+        }
+        ("lower" | "upper" | "swapcase" | "title" | "capitalize", []) if !ascii => {
+            let r = match method {
+                "lower" => super::unicode::lower(s),
+                "upper" => super::unicode::upper(s),
+                "swapcase" => super::unicode::swapcase(s),
+                "title" => super::unicode::title(s),
+                _ => super::unicode::capitalize(s),
+            };
+            match r {
+                Some(out) if out.len() <= MAX_STR_LEN => Flow::Value(Value::str(&out)),
+                Some(_) => unknown(format!(
+                    "strings longer than {MAX_STR_LEN} bytes are outside the subset"
+                )),
+                None => unknown(format!(
+                    "str.{method}() of these characters is outside the subset (Unicode version differences, capital sigma)"
+                )),
+            }
+        }
         (
-            "isdigit" | "isalpha" | "isalnum" | "isspace" | "islower" | "isupper" | "isdecimal"
-            | "isnumeric",
+            "isdigit" | "isalpha" | "isalnum" | "islower" | "isupper" | "isdecimal" | "isnumeric",
             [],
         ) if ascii => {
             let r = match method {
@@ -1722,7 +1802,6 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                 }
                 "isalpha" => !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic()),
                 "isalnum" => !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()),
-                "isspace" => !s.is_empty() && s.chars().all(is_py_ascii_space),
                 "islower" => {
                     s.bytes().any(|b| b.is_ascii_lowercase())
                         && !s.bytes().any(|b| b.is_ascii_uppercase())
@@ -1815,10 +1894,10 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
         ("split" | "rsplit", [sep, Value::Int(max)]) => {
             let max = if *max < 0 { usize::MAX } else { *max as usize };
             match sep {
-                Value::None if ascii => {
+                Value::None => {
                     // Whitespace split with a limit: the rest after `max`
                     // splits keeps its inner and far-side whitespace.
-                    let ws = |c: char| is_py_ascii_space(c);
+                    let ws = is_py_space;
                     let mut out: Vec<&str> = Vec::new();
                     if method == "split" {
                         let mut rest = s.trim_start_matches(ws);
@@ -1864,7 +1943,7 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
         }
         ("rsplit", []) => str_method(s, "split", &[]),
         ("rsplit", [sep]) => str_method(s, "rsplit", &[sep.clone(), Value::Int(-1)]),
-        ("splitlines", [] | [_]) if ascii => {
+        ("splitlines", [] | [_]) => {
             // `splitlines(True)` keeps the line endings.
             let keep = args.first().is_some_and(Value::truthy);
             let mut out = Vec::new();
@@ -1884,7 +1963,8 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                         }
                         out.push(Value::str(&std::mem::take(&mut cur)));
                     }
-                    '\n' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' => {
+                    '\n' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}'
+                    | '\u{2029}' => {
                         if keep {
                             cur.push(c);
                         }
@@ -1903,7 +1983,7 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
             let bound = |v: Option<&Value>, default: i64| -> Option<i64> {
                 match v {
                     None | Some(Value::None) => Some(default),
-                    Some(x) => as_int(x).map(|i| if i < 0 { (i + n).max(0) } else { i }),
+                    Some(x) => slice_int(x).map(|i| if i < 0 { (i + n).max(0) } else { i }),
                 }
             };
             let (Some(start), Some(end)) = (bound(rest.first(), 0), bound(rest.get(1), n)) else {
@@ -1992,14 +2072,6 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
             "str.{method}() with these arguments is outside the simulation subset"
         )),
     }
-}
-
-/// `str.isspace` for ASCII: space, \t \n \v \f \r and \x1c-\x1f.
-fn is_py_ascii_space(c: char) -> bool {
-    matches!(
-        c,
-        ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '\x1c'..='\x1f'
-    )
 }
 
 /// `format(v, spec)` for the specs `""`, `"d"` and `".Nf"`.
@@ -2470,9 +2542,17 @@ pub fn to_int(v: &Value) -> Flow {
             None => unknown("int() of this float is outside the subset"),
         },
         Value::Str(s) => {
-            let t = s.trim_matches(is_py_ascii_space);
-            if !s.is_ascii() {
-                return unknown("int() of a non-ASCII string is outside the subset");
+            let t = s.trim_matches(is_py_space);
+            if !t.is_ascii() {
+                // Python also reads non-ASCII decimal digits; any other
+                // non-ASCII character makes the text invalid.
+                if t.chars().any(|c| !c.is_ascii() && !c.is_numeric()) {
+                    return raise(
+                        "ValueError",
+                        &format!("invalid literal for int() with base 10: {}", str_repr(s)),
+                    );
+                }
+                return unknown("int() of non-ASCII digits is outside the subset");
             }
             let (sign, digits) = match t.as_bytes().first() {
                 Some(b'-') => (-1, &t[1..]),
@@ -2531,10 +2611,16 @@ pub fn to_float(v: &Value) -> Flow {
             Err(e) => e,
         },
         Value::Str(s) => {
-            if !s.is_ascii() {
-                return unknown("float() of a non-ASCII string is outside the subset");
+            let t = s.trim_matches(is_py_space);
+            if !t.is_ascii() {
+                if t.chars().any(|c| !c.is_ascii() && !c.is_numeric()) {
+                    return raise(
+                        "ValueError",
+                        &format!("could not convert string to float: {}", str_repr(s)),
+                    );
+                }
+                return unknown("float() of non-ASCII digits is outside the subset");
             }
-            let t = s.trim_matches(is_py_ascii_space);
             let lower = t.to_ascii_lowercase();
             let (neg, body) = match lower.as_bytes().first() {
                 Some(b'-') => (true, &lower[1..]),
@@ -3279,7 +3365,7 @@ pub fn slice(v: &Value, lo: &Value, hi: &Value, step: &Value) -> Flow {
     let bound = |b: &Value| -> Result<Option<i64>, Flow> {
         match b {
             Value::None => Ok(None),
-            other => as_int(other).map(Some).ok_or_else(|| {
+            other => slice_int(other).map(Some).ok_or_else(|| {
                 raise(
                     "TypeError",
                     "slice indices must be integers or None or have an __index__ method",

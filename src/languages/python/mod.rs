@@ -16,6 +16,7 @@ pub mod eval;
 pub mod flow;
 pub mod mutation;
 pub mod paths;
+pub mod unicode;
 pub mod value;
 
 use std::collections::{BTreeMap, HashMap};

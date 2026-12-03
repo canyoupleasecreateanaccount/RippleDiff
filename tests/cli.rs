@@ -1736,7 +1736,7 @@ def shadow(x):
     };
     differential(module, &cases, &params);
     // Reassigned names are not constants; a local assigned later in the
-    // function is not the module constant. A `global` name starts at its
+    // function is not the module constant (reading it first raises). A `global` name starts at its
     // module-level value (each run is a fresh import).
     let repo = scenario_repo(module, &format!("{module}\n# head\n"));
     let out = tempfile::tempdir().unwrap();
@@ -1748,6 +1748,16 @@ def shadow(x):
     for run in r["scenario_runs"].as_array().unwrap() {
         if run["scenario_id"] == "counter" {
             assert_eq!(run["after"]["result"]["repr"], "0", "{run}");
+        } else if run["scenario_id"] == "shadow" {
+            // As in Python: the local is read before it is assigned.
+            assert_eq!(run["after"]["status"], "ERROR", "{run}");
+            assert!(
+                run["after"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("UnboundLocalError"),
+                "{run}"
+            );
         } else {
             assert_eq!(run["after"]["status"], "UNKNOWN", "{}", run["scenario_id"]);
         }
@@ -5093,4 +5103,43 @@ fn exploration_uses_test_inputs_and_dict_shapes() {
     );
     assert!(users.contains(&"{}".to_owned()));
     assert!(!changed(describe).is_empty(), "{describe:#}");
+}
+
+/// Differential fuzzing smoke run (scripts/fuzz): random functions over
+/// ints, floats, strs, lists and dicts give CPython's value or exception,
+/// or UNKNOWN. Wider runs: see scripts/fuzz/gen.py.
+#[test]
+fn fuzzed_functions_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = tempfile::tempdir().unwrap();
+    for seed in ["11", "29"] {
+        let generated = Command::new("python3")
+            .arg("-I")
+            .arg(root.join("scripts/fuzz/gen.py"))
+            .args([seed, "60"])
+            .output()
+            .unwrap();
+        assert!(
+            generated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        let module = tmp.path().join(format!("m{seed}.py"));
+        std::fs::write(&module, &generated.stdout).unwrap();
+        let run = Command::new("python3")
+            .arg("-I")
+            .arg(root.join("scripts/fuzz/run.py"))
+            .arg(env!("CARGO_BIN_EXE_ripplediff"))
+            .arg(&module)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&run.stdout);
+        let last: Value = serde_json::from_str(out.lines().last().unwrap_or("{}"))
+            .unwrap_or_else(|_| panic!("{out}\n{}", String::from_utf8_lossy(&run.stderr)));
+        assert_eq!(last["mismatch"], 0, "seed {seed}:\n{out}");
+        assert!(last["same"].as_u64().unwrap() > 120, "seed {seed}: {out}");
+    }
 }

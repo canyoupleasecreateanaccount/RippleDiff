@@ -45,3 +45,16 @@ numbers and big ints, containers, statements and calls, classes,
 operators, module constants, Enum, Decimal and dates. To cover a new
 construct, add cases that settle; cases the evaluator leaves UNKNOWN do
 not belong in a battery.
+
+Differential fuzzing complements the batteries: `scripts/fuzz/gen.py SEED
+N` writes N random functions (ints, floats, strs, lists, dicts, tuples;
+branches, loops, `try`, nested functions, comprehensions, f-strings, str
+and container methods) with their `CASES`, and `scripts/fuzz/run.py
+BINARY MODULE` runs them through RippleDiff and CPython and lists the
+cases where a value or exception differs (UNKNOWN is allowed;
+`extract.py` cuts one function out for a reproduction). The test suite
+runs two seeds (`fuzzed_functions_match_cpython`); before a release, run
+a few hundred seeds. The first 260 seeds (about 60,000 cases) found unbound
+locals and undefined names read as unknown instead of raising, lists
+changed while iterated, big-int slice bounds and Unicode whitespace; the
+cases are kept in `tests/batteries/fuzz_regressions.py`.

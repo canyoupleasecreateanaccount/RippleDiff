@@ -59,6 +59,19 @@ str methods: case conversion, `strip` family, `split`/`rsplit`,
 `popitem`, `setdefault`, `update`, `copy`, `clear`. tuple: `count`,
 `index`. Containers alias as in Python.
 
+Non-ASCII text: whitespace (`strip`, `split`, `splitlines`, `isspace`)
+follows Python's Unicode rules; case conversion (`lower`, `upper`,
+`swapcase`, `title`, `capitalize`) and `islower`/`isupper`/`istitle` use
+Unicode case data checked against CPython 3.13 (Unicode 15.1). Characters
+whose case data differ between Unicode versions, and capital sigma for
+the context-dependent operations, give UNKNOWN; so do `casefold`, the
+other `is*` checks and `int()`/`float()` of non-ASCII digits. `repr()`
+escapes the characters CPython escapes.
+
+A `for` loop over a list follows the list as the body changes it (items
+appended are visited, removed ones are skipped); a dict or set whose size
+changes during its loop raises `RuntimeError` as in Python.
+
 ## Calls and classes
 
 Functions of the snapshot with positional, keyword, `*args`, `**kwargs`,
@@ -166,6 +179,17 @@ known to be read-only, passing the object to code that may change it) and
 whether it may change a module constant. When it can change neither what
 it received nor module state, the caller goes on with its objects known
 and only the call's result unknown.
+
+A run that computed an unknown value its result does not depend on (an
+assignment to a variable read nowhere after) still ends with a value or
+an exception; the run's diagnostics then say that an exception Python
+might raise at that point is not modeled.
+
+Names follow Python's scoping: reading a local before it is assigned
+raises `UnboundLocalError` (also the name of an `except ... as e` after
+its handler), and a name that neither the function, its module nor the
+builtins define raises `NameError`, in modules that bind no names
+dynamically (`import *`, `globals()`, `exec`).
 
 ## Outside the subset
 

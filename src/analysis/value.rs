@@ -48,6 +48,9 @@ pub struct FlowGraph {
     pub functions: BTreeSet<String>,
     /// Call nodes with no modeled callee (external, class, unresolved).
     pub opaque_calls: BTreeSet<String>,
+    /// Node ids by function, built on first use once the graph is complete.
+    #[serde(skip)]
+    by_function: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>>,
 }
 
 /// `inner` lies within `outer` (same file assumed).
@@ -57,10 +60,30 @@ pub fn span_contains(outer: &Span, inner: &Span) -> bool {
 }
 
 impl FlowGraph {
+    /// The nodes of one function, in id order. Simulation asks this for
+    /// every run, so the grouping is computed once.
+    pub fn nodes_of<'g>(
+        &'g self,
+        function: &str,
+    ) -> impl Iterator<Item = (&'g String, &'g FlowNodeInfo)> + 'g {
+        let index = self.by_function.get_or_init(|| {
+            let mut m: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            for (id, n) in &self.nodes {
+                m.entry(n.function.clone()).or_default().push(id.clone());
+            }
+            m
+        });
+        index
+            .get(function)
+            .into_iter()
+            .flatten()
+            .filter_map(move |id| self.nodes.get_key_value(id))
+    }
+
     pub fn returns_of(&self, function: &str) -> Vec<String> {
-        self.nodes
-            .iter()
-            .filter(|(_, n)| n.function == function && n.kind == NodeKind::Return)
+        self.nodes_of(function)
+            .filter(|(_, n)| n.kind == NodeKind::Return)
             .map(|(id, _)| id.clone())
             .collect()
     }

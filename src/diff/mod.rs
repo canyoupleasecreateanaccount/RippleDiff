@@ -76,11 +76,7 @@ pub fn align_flow(
         g: &'g crate::analysis::value::FlowGraph,
         function: &str,
     ) -> Vec<(&'g String, &'g crate::analysis::value::FlowNodeInfo)> {
-        let mut v: Vec<_> = g
-            .nodes
-            .iter()
-            .filter(|(_, n)| n.function == function)
-            .collect();
+        let mut v: Vec<_> = g.nodes_of(function).collect();
         v.sort_by(|a, b| {
             (a.1.span.start_line, a.1.span.start_column, a.1.kind, a.0).cmp(&(
                 b.1.span.start_line,

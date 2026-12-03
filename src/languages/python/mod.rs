@@ -893,7 +893,10 @@ pub fn analyze(
             warnings.push(w.to_string_lossy().into_owned())
         })
         .map_err(|e| anyhow!("call graph analysis failed ({}): {e}", side.name()))?;
+        // Paths relative to the snapshot, not its temporary checkout.
+        let prefix = format!("{}/", dir.display());
         for w in warnings {
+            let w = w.replace(&prefix, "");
             diagnostics.push(diag(
                 "RD301",
                 Severity::Warning,
@@ -1264,6 +1267,16 @@ fn build_flow(
         .iter()
         .map(|(s, c)| (c.id.as_str(), s.clone()))
         .collect();
+    // Flow nodes by function, for finding the node around an implicit call.
+    let mut nodes_of: HashMap<&str, Vec<(&String, &FlowNodeInfo)>> = HashMap::new();
+    for (id, n) in &g.nodes {
+        if n.kind != NodeKind::Parameter {
+            nodes_of
+                .entry(n.function.as_str())
+                .or_default()
+                .push((id, n));
+        }
+    }
     for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
         let Some(cs) = &e.callsite else { continue };
         let Some(info) = infos.get(&e.to) else {
@@ -1276,14 +1289,12 @@ fn build_flow(
             let (Some(site), Some(caller)) = (&cs.source, symbol_of.get(e.from.as_str())) else {
                 continue;
             };
-            let container = g
-                .nodes
-                .iter()
-                .filter(|(_, n)| {
-                    n.function == *caller
-                        && n.kind != NodeKind::Parameter
-                        && crate::analysis::value::span_contains(&n.span, site)
-                })
+            let container = nodes_of
+                .get(caller.as_str())
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|(_, n)| crate::analysis::value::span_contains(&n.span, site))
                 .min_by_key(|(id, n)| {
                     (
                         n.span.end_line - n.span.start_line,

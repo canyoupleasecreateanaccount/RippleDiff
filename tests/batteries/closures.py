@@ -142,6 +142,18 @@ def own_unbound(p):
     return z + 0 * len([get])
 
 
+def self_registry(n):
+    registry = {}
+
+    def handler():
+        return registry
+
+    registry["h"] = handler
+    copy = dict(registry)
+    items = [registry]
+    items.append(items)
+    return copy == registry, items == items, len(handler()) + n
+
 CASES = [
     ("late", [5]),
     ("counter", [4]),
@@ -160,4 +172,5 @@ CASES = [
     ("except_cell", [1]),
     ("own_unbound", [0]),
     ("own_unbound", [1]),
+    ("self_registry", [1]),
 ]

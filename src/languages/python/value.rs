@@ -60,7 +60,7 @@ pub enum DictKind {
 }
 
 /// The items of a dict and its class; derefs to the items.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct DictObj {
     items: RefCell<Vec<(Value, Value)>>,
     pub kind: DictKind,
@@ -83,7 +83,7 @@ pub enum ListKind {
 }
 
 /// The items of a list and its class; derefs to the items.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct ListObj {
     items: RefCell<Vec<Value>>,
     pub kind: ListKind,
@@ -395,7 +395,7 @@ impl Value {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct FuncVal {
     /// Scope symbol of the `def`.
     pub symbol: String,
@@ -410,6 +410,76 @@ pub struct FuncVal {
     /// Arguments bound by `functools.partial`.
     pub partial: Vec<Option<Value>>,
     pub partial_kwargs: Vec<(String, Option<Value>)>,
+}
+
+// Containers can hold themselves (`d["f"] = f` where `f` closes over
+// `d`): equality short-cuts on identity and compares a function's
+// captured variables by identity, so it never loops.
+impl PartialEq for DictObj {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+            || (self.kind == other.kind && guarded_eq(|| self.items == other.items))
+    }
+}
+
+impl PartialEq for ListObj {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+            || (self.kind == other.kind && guarded_eq(|| self.items == other.items))
+    }
+}
+
+/// `f()` one level deeper in a nested equality; false past the depth limit
+/// (two different self-containing values; CPython raises RecursionError).
+fn guarded_eq(f: impl FnOnce() -> bool) -> bool {
+    let depth = EQ_DEPTH.with(|d| d.get());
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    EQ_DEPTH.with(|d| d.set(depth + 1));
+    let r = f();
+    EQ_DEPTH.with(|d| d.set(depth));
+    r
+}
+
+/// The same value for a function's captured variable: identity for shared
+/// objects, structure for the rest.
+fn same_capture(a: &Option<Value>, b: &Option<Value>) -> bool {
+    match (a, b) {
+        (Some(Value::List(x)), Some(Value::List(y))) => Rc::ptr_eq(x, y),
+        (Some(Value::Dict(x)), Some(Value::Dict(y))) => Rc::ptr_eq(x, y),
+        (Some(Value::Object(x)), Some(Value::Object(y))) => Rc::ptr_eq(x, y),
+        (Some(Value::Func(x)), Some(Value::Func(y))) => Rc::ptr_eq(x, y),
+        (Some(Value::Gen(x)), Some(Value::Gen(y))) => Rc::ptr_eq(x, y),
+        (Some(Value::Set(x, _)), Some(Value::Set(y, _))) => Rc::ptr_eq(x, y),
+        _ => a == b,
+    }
+}
+
+impl PartialEq for FuncVal {
+    fn eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        let pairs = |a: &[(String, Option<Value>)], b: &[(String, Option<Value>)]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((n, x), (m, y))| n == m && same_capture(x, y))
+        };
+        self.symbol == other.symbol
+            && self.raw == other.raw
+            && self.lambda == other.lambda
+            && same_capture(&self.bound, &other.bound)
+            && pairs(&self.captured, &other.captured)
+            && self.partial.len() == other.partial.len()
+            && self
+                .partial
+                .iter()
+                .zip(&other.partial)
+                .all(|(x, y)| same_capture(x, y))
+            && pairs(&self.partial_kwargs, &other.partial_kwargs)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -3393,6 +3463,19 @@ fn compare_containers(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
 }
 
 fn equals_at(a: &Value, b: &Value, depth: usize) -> Result<bool, Flow> {
+    // Items of containers compare with `PyObject_RichCompareBool`, which
+    // takes the same object as equal (also a list that holds itself).
+    let same_object = match (a, b) {
+        (Value::List(x), Value::List(y)) => Rc::ptr_eq(x, y),
+        (Value::Dict(x), Value::Dict(y)) => Rc::ptr_eq(x, y),
+        (Value::Set(x, _), Value::Set(y, _)) => Rc::ptr_eq(x, y),
+        (Value::Object(x), Value::Object(y)) => Rc::ptr_eq(x, y),
+        (Value::Func(x), Value::Func(y)) => Rc::ptr_eq(x, y),
+        _ => false,
+    };
+    if same_object {
+        return Ok(true);
+    }
     let (ua, ub) = match (a.underlying(), b.underlying()) {
         (Ok(x), Ok(y)) => (x, y),
         (Err(e), _) | (_, Err(e)) => return Err(e),

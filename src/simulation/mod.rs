@@ -766,7 +766,7 @@ fn run_side(
         .collect();
     // Nodes of entered functions that produced no value.
     let seen: BTreeSet<&str> = out.cells.iter().map(|c| c.id.as_str()).collect();
-    for (id, n) in &snap.flow().nodes {
+    for (id, n) in out.entered.keys().flat_map(|f| snap.flow().nodes_of(f)) {
         let Some(blocked) = out.entered.get(&n.function) else {
             continue;
         };
@@ -901,7 +901,7 @@ pub fn run(spec: &ScenarioSpec, before: &dyn SimEnv, after: &dyn SimEnv) -> Resu
             } else {
                 (after.flow(), false)
             };
-            for (id, n) in g.nodes.iter().filter(|(_, n)| &n.function == f) {
+            for (id, n) in g.nodes_of(f) {
                 let (bi, ai) = if is_b {
                     (Some(id.clone()), None)
                 } else {

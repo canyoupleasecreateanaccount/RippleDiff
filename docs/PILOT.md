@@ -159,3 +159,46 @@ What remains unknown, and why: functions built by factories at class level
 generators, parameters typed with classes whose constructors take other
 complex objects (click's `Context`, httpx's `Client`), and values that
 depend on attributes of objects Explore cannot build.
+
+## Fourth pilot as a regression suite: 153 projects, 446 pull requests
+
+`scripts/pilot/picks.tsv` lists 446 merged pull requests from 153
+open-source Python projects (up to three per project, small to large).
+`scripts/pilot/run.sh` clones each project shallowly, runs
+`analyze --explore` on every listed commit (the analyzed code is never
+executed) and keeps one JSON summary per run; `scripts/pilot/check.py`
+compares two such result directories:
+
+```sh
+scripts/pilot/run.sh target/release/ripplediff /tmp/pilot-base 3
+# ... change the evaluator, rebuild ...
+scripts/pilot/run.sh target/release/ripplediff /tmp/pilot-new 3
+python3 -I scripts/pilot/check.py /tmp/pilot-base/results /tmp/pilot-new/results
+```
+
+`check.py` prints the case totals over the runs both sides share, the
+UNKNOWN share (UNKNOWN cases over all compared cases) and the top causes of
+UNKNOWN cases, and exits with 1 on a regression: a run that now fails or
+times out, a run with more output or error changes (look at each one: a
+new difference is false until the code says otherwise), or an UNKNOWN share
+that rose by more than half a point. A full run takes about an hour with
+three jobs and a 150 s limit per run (`PILOT_TIMEOUT`).
+
+What the suite showed so far (UNKNOWN share; output/error changes):
+
+| Run | UNKNOWN | Output changes | Error changes | Notes |
+|---|---|---|---|---|
+| run8 | 52.7% | | | before the read-only call and platform work |
+| run10 | 61.7% | 835 | 2321 | inputs that cannot be built counted as unknown |
+| run11 | 45.7% | 504 | 1231 | same build error on both sides is the same error; lazy unknown attributes |
+| run13 | 51.2% | 504 | 1208 | false `AttributeError`s removed (function and class attributes), which were counted as same errors |
+
+Most false differences the suite found were fixed (generators of bound
+methods compared by identity, constructor keywords added by the new
+version, dunder attributes of objects, non-constant class attributes);
+checking the remaining output and error changes against the code is part
+of every run. The largest causes of UNKNOWN cases are callees that stop
+after receiving an object and may change it in ways other than storing
+its attributes, calls into libraries outside the analyzed code, generators
+that change state and are not read whole at once, and receivers of
+methods Explore cannot build.

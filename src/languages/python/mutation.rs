@@ -263,7 +263,7 @@ const KEEP_DECORATORS: &[&str] = &[
 
 #[derive(Default)]
 pub struct MutationCache {
-    done: HashMap<String, Mutated>,
+    done: HashMap<String, Option<MutationDetail>>,
     after: HashMap<(String, Option<TextRange>), Option<MutationDetail>>,
 }
 
@@ -308,6 +308,15 @@ impl MutationCache {
     }
 
     fn analyze(&mut self, env: &dyn SimEnv, symbol: &str, stack: &mut Vec<String>) -> Mutated {
+        self.analyze_detail(env, symbol, stack).map(|d| d.all())
+    }
+
+    fn analyze_detail(
+        &mut self,
+        env: &dyn SimEnv,
+        symbol: &str,
+        stack: &mut Vec<String>,
+    ) -> Option<MutationDetail> {
         if let Some(m) = self.done.get(symbol) {
             return m.clone();
         }
@@ -318,7 +327,7 @@ impl MutationCache {
         let (def, _, _) = env.function(symbol)?;
         let module = env.module_of(symbol).unwrap_or_default().to_owned();
         stack.push(symbol.to_owned());
-        let result = Analysis::run(self, env, symbol, &module, def, stack, None).map(|d| d.all());
+        let result = Analysis::run(self, env, symbol, &module, def, stack, None);
         stack.pop();
         self.done.insert(symbol.to_owned(), result.clone());
         result
@@ -627,6 +636,63 @@ impl<'a, 'c> Analysis<'a, 'c> {
         }
     }
 
+    /// How the callee changes what it receives at `position`/`keyword`:
+    /// `None` not at all, `Some(attrs)` only those attributes of it, and
+    /// `Err(())` in any other way (or not known).
+    fn param_change(
+        &mut self,
+        symbol: &str,
+        offset: usize,
+        position: Option<usize>,
+        keyword: Option<&str>,
+    ) -> Result<Option<BTreeSet<String>>, ()> {
+        let Some((def, _, _)) = self.env.function(symbol) else {
+            return Err(());
+        };
+        let (positional, kwonly, _, _) = signature(def);
+        let param = match (position, keyword) {
+            (Some(i), _) => positional.get(i + offset).cloned(),
+            (None, Some(k)) => positional
+                .iter()
+                .chain(kwonly.iter())
+                .find(|p| p.as_str() == k)
+                .cloned(),
+            _ => None,
+        };
+        let Some(param) = param else {
+            return if self.callee_mutates(symbol, offset, position, keyword) {
+                Err(())
+            } else {
+                Ok(None)
+            };
+        };
+        let Some(d) = self.cache.analyze_detail(self.env, symbol, self.stack) else {
+            return Err(());
+        };
+        if d.whole.contains(&param) {
+            return Err(());
+        }
+        Ok(d.attrs.get(&param).cloned())
+    }
+
+    /// The stable parameter an expression names directly (`state`).
+    fn stable_name(&self, e: &Expr) -> Option<String> {
+        match e {
+            Expr::Name(n) if self.stable.contains(n.id.as_str()) => Some(n.id.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Record attribute changes of a stable parameter (from the stop on).
+    fn mark_attrs(&mut self, param: &str, attrs: BTreeSet<String>) {
+        if self.active && !attrs.is_empty() {
+            self.attr_changes
+                .entry(param.to_owned())
+                .or_default()
+                .extend(attrs);
+        }
+    }
+
     /// Whether a callee of the snapshot may change module state.
     fn callee_external(&mut self, symbol: &str) -> bool {
         match self.cache.analyze(self.env, symbol, self.stack) {
@@ -793,9 +859,14 @@ impl<'a, 'c> Analysis<'a, 'c> {
             if !recv.is_empty() && !PURE_METHODS.contains(&a.attr.id.as_str()) {
                 match self.target(&c.func) {
                     Some((sym, 1)) => {
-                        // self.method(): does it change `self`?
-                        if self.callee_mutates(&sym, 0, Some(0), None) {
-                            self.mark(recv);
+                        // self.method(): does it change `self`, and how?
+                        match (
+                            self.stable_name(&a.value),
+                            self.param_change(&sym, 0, Some(0), None),
+                        ) {
+                            (_, Ok(None)) => {}
+                            (Some(p), Ok(Some(attrs))) => self.mark_attrs(&p, attrs),
+                            _ => self.mark(recv),
                         }
                     }
                     _ => self.mark(recv),
@@ -834,8 +905,18 @@ impl<'a, 'c> Analysis<'a, 'c> {
             let changes = match (&target, arg) {
                 (_, Expr::Starred(_)) => true,
                 (Some((sym, offset)), _) => {
-                    let sym = sym.clone();
-                    self.callee_mutates(&sym, *offset, Some(i), None)
+                    let (sym, offset) = (sym.clone(), *offset);
+                    match (
+                        self.stable_name(arg),
+                        self.param_change(&sym, offset, Some(i), None),
+                    ) {
+                        (_, Ok(None)) => false,
+                        (Some(p), Ok(Some(attrs))) => {
+                            self.mark_attrs(&p, attrs);
+                            false
+                        }
+                        _ => true,
+                    }
                 }
                 (None, _) => true,
             };
@@ -850,8 +931,18 @@ impl<'a, 'c> Analysis<'a, 'c> {
             }
             let changes = match (&target, &k.arg) {
                 (Some((sym, offset)), Some(name)) => {
-                    let sym = sym.clone();
-                    self.callee_mutates(&sym, *offset, None, Some(name.as_str()))
+                    let (sym, offset, name) = (sym.clone(), *offset, name.to_string());
+                    match (
+                        self.stable_name(&k.value),
+                        self.param_change(&sym, offset, None, Some(&name)),
+                    ) {
+                        (_, Ok(None)) => false,
+                        (Some(p), Ok(Some(attrs))) => {
+                            self.mark_attrs(&p, attrs);
+                            false
+                        }
+                        _ => true,
+                    }
                 }
                 _ => true,
             };

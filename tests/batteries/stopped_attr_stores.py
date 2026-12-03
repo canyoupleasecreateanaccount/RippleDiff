@@ -94,9 +94,52 @@ def ns_method(u):
     return Session(u).greet()
 
 
+class Job:
+    def __init__(self, name):
+        self.name = name
+        self.status = "new"
+        self.tries = 0
+
+    def _mark(self, status):
+        self.status = status
+        self.tries += 1
+
+    def run(self):
+        if opaque():
+            self._mark("ok")
+        else:
+            self._mark("failed")
+
+    def describe(self):
+        self.run()
+        return self.name + "!"
+
+
+def set_state(job, value):
+    job.status = value
+
+
+def run_with_helper(job):
+    if opaque():
+        set_state(job, "a")
+    set_state(job=job, value="b")
+
+
+def ns_via_method(n):
+    return Job(n).describe()
+
+
+def ns_via_helper(n):
+    j = Job(n)
+    run_with_helper(j)
+    return j.name, j.tries
+
+
 CASES = [
     ("ns_name", ["ann"]),
     ("ns_known", ["bob"]),
     ("ns_hasattr", ["cy"]),
     ("ns_method", ["dee"]),
+    ("ns_via_method", ["build"]),
+    ("ns_via_helper", ["deploy"]),
 ]

@@ -742,6 +742,19 @@ fn module_state(
             None if parts == ["object"] => "object".to_owned(),
             None => continue,
         };
+        // `logger = logging.getLogger(__name__)`: the logger is the same
+        // opaque object whatever its name.
+        if class == "logging.getLogger" {
+            objects.insert(
+                name.to_owned(),
+                ModuleObject {
+                    class,
+                    args: Vec::new(),
+                    kwargs: Vec::new(),
+                },
+            );
+            continue;
+        }
         let Some(args) = c.arguments.args.iter().map(lit).collect::<Option<Vec<_>>>() else {
             continue;
         };

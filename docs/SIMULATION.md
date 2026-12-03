@@ -91,6 +91,14 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `ensure_ascii`, `allow_nan`; CPython's key conversion and errors) and
   `json.loads` (errors are `JSONDecodeError`, a `ValueError`).
 - `dataclasses.replace`, `asdict`, `astuple`, `is_dataclass`.
+- `os.path` (`join`, `split`, `basename`, `dirname`, `splitext`,
+  `normpath`, `isabs`), `os.fspath` and `os.sep`, `os.pathsep`,
+  `os.linesep` and similar constants, with POSIX semantics: runs assume a
+  POSIX system, the same for both snapshots.
+- No effect on values: loggers and their methods, `logging` module
+  functions, `warnings.warn`/`simplefilter`/`filterwarnings`,
+  `threading.Lock`/`RLock` (`with`, `acquire`, `release`),
+  `warnings.catch_warnings()` and `contextlib.nullcontext(x)` in `with`.
 - `collections`: `defaultdict` (missing keys call the factory),
   `Counter` (missing keys count 0; `most_common`, `elements`, `total`,
   `update`/`subtract`, `+ - | &` of Counters, `+= -= |= &=` with any

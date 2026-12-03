@@ -10,6 +10,21 @@ use crate::languages::python::value::{ComboKind, DictKind, GenEnd, Lazy, ListKin
 
 /// Pure stdlib functions (full names) the evaluator computes.
 pub const PURE_STDLIB_CALLS: &[&str] = &[
+    "os.path.join",
+    "os.path.basename",
+    "os.path.dirname",
+    "os.path.split",
+    "os.path.splitext",
+    "os.path.normpath",
+    "os.path.isabs",
+    "os.fspath",
+    "posixpath.join",
+    "posixpath.basename",
+    "posixpath.dirname",
+    "posixpath.split",
+    "posixpath.splitext",
+    "posixpath.normpath",
+    "posixpath.isabs",
     "functools.reduce",
     "itertools.chain",
     "itertools.chain.from_iterable",
@@ -150,6 +165,13 @@ impl Interp<'_> {
                 end,
             )))
         };
+        if let Some(func) = name
+            .strip_prefix("os.path.")
+            .or_else(|| name.strip_prefix("posixpath."))
+            .or_else(|| (name == "os.fspath").then_some("fspath"))
+        {
+            return posix_path(func, &args).map(Some);
+        }
         match name {
             "functools.reduce" => {
                 let (f, it, init) = match args.as_slice() {
@@ -2496,4 +2518,119 @@ impl Interp<'_> {
         }
         None
     }
+}
+
+/// `os.path` functions with POSIX semantics (`posixpath`), for str paths.
+fn posix_path(func: &str, args: &[Value]) -> R<Value> {
+    let check = |v: &Value| -> R<std::rc::Rc<str>> {
+        match v {
+            Value::Str(s) => Ok(s.clone()),
+            other => Err(type_error(format!(
+                "{}() argument must be str, bytes, or os.PathLike object, not '{}'",
+                if func == "fspath" {
+                    "expected str, bytes or os.PathLike object, not"
+                } else {
+                    func
+                },
+                other.type_name()
+            ))),
+        }
+    };
+    let one = || -> R<std::rc::Rc<str>> {
+        match args {
+            [a] => check(a),
+            _ => Err(type_error(format!(
+                "{func}() takes exactly one argument ({} given)",
+                args.len()
+            ))),
+        }
+    };
+    // head and tail as `posixpath.split`.
+    fn split(p: &str) -> (String, String) {
+        let i = p.rfind('/').map_or(0, |i| i + 1);
+        let (mut head, tail) = (p[..i].to_owned(), p[i..].to_owned());
+        if !head.is_empty() && head.chars().any(|c| c != '/') {
+            head = head.trim_end_matches('/').to_owned();
+        }
+        (head, tail)
+    }
+    Ok(match func {
+        "join" => {
+            let Some((first, rest)) = args.split_first() else {
+                return Err(type_error(
+                    "join() missing 1 required positional argument: 'a'",
+                ));
+            };
+            let mut path = check(first)?.to_string();
+            for b in rest {
+                let b = check(b)?;
+                if b.starts_with('/') {
+                    path = b.to_string();
+                } else if path.is_empty() || path.ends_with('/') {
+                    path.push_str(&b);
+                } else {
+                    path.push('/');
+                    path.push_str(&b);
+                }
+            }
+            Value::str(&path)
+        }
+        "split" => {
+            let (h, t) = split(&one()?);
+            Value::tuple(vec![Value::str(&h), Value::str(&t)])
+        }
+        "basename" => Value::str(&split(&one()?).1),
+        "dirname" => Value::str(&split(&one()?).0),
+        "isabs" => Value::Bool(one()?.starts_with('/')),
+        "fspath" => match args {
+            [Value::Str(s)] => Value::Str(s.clone()),
+            [other] => {
+                return Err(type_error(format!(
+                    "expected str, bytes or os.PathLike object, not {}",
+                    other.type_name()
+                )));
+            }
+            _ => return Err(type_error("fspath() takes exactly one argument")),
+        },
+        "splitext" => {
+            let p = one()?;
+            let sep = p.rfind('/').map_or(-1, |i| i as i64);
+            if let Some(dot) = p.rfind('.')
+                && dot as i64 > sep
+            {
+                let start = (sep + 1) as usize;
+                if p[start..dot].chars().any(|c| c != '.') {
+                    return Ok(Value::tuple(vec![
+                        Value::str(&p[..dot]),
+                        Value::str(&p[dot..]),
+                    ]));
+                }
+            }
+            Value::tuple(vec![Value::Str(p.clone()), Value::str("")])
+        }
+        "normpath" => {
+            let p = one()?;
+            if p.is_empty() {
+                return Ok(Value::str("."));
+            }
+            let mut initial = usize::from(p.starts_with('/'));
+            if p.starts_with("//") && !p.starts_with("///") {
+                initial = 2;
+            }
+            let mut comps: Vec<&str> = Vec::new();
+            for c in p.split('/') {
+                if c.is_empty() || c == "." {
+                    continue;
+                }
+                if c != ".." || (initial == 0 && comps.is_empty()) || comps.last() == Some(&"..") {
+                    comps.push(c);
+                } else if !comps.is_empty() {
+                    comps.pop();
+                }
+            }
+            let out = format!("{}{}", "/".repeat(initial), comps.join("/"));
+            Value::str(if out.is_empty() { "." } else { &out })
+        }
+        _ => unreachable!("posix_path: {func}"),
+    })
 }

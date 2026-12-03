@@ -410,6 +410,8 @@ impl<'s> Interp<'s> {
         };
         let v = if obj.class == "object" && obj.args.is_empty() && obj.kwargs.is_empty() {
             Some(value::plain_object("object"))
+        } else if let Some(class) = opaque_stdlib_class(&obj.class) {
+            Some(value::plain_object(class))
         } else {
             let args: Vec<Val> = obj
                 .args
@@ -1763,6 +1765,15 @@ impl<'s> Interp<'s> {
                             }
                             continue;
                         };
+                        if let Some(entered) = opaque_enter(&cm) {
+                            if let Some(target) = &item.optional_vars
+                                && let Some(ctl) = self.assign(f, target, entered, depth)?
+                            {
+                                return Ok(ctl);
+                            }
+                            managers.push(cm);
+                            continue;
+                        }
                         if !(has_method(self.snap, &cm, "__enter__")
                             && has_method(self.snap, &cm, "__exit__"))
                         {
@@ -3299,6 +3310,10 @@ impl<'s> Interp<'s> {
 
     /// Call a dunder method of an object value.
     fn call_dunder(&mut self, obj: &Value, name: &str, args: Vec<Val>) -> R<Val> {
+        // Standard-library managers never suppress exceptions.
+        if name == "__exit__" && opaque_enter(obj).is_some() {
+            return Ok(Some(Value::Bool(false)));
+        }
         let class = match obj {
             Value::Object(o) => o.class.clone(),
             Value::Enum(m) => m.class.clone(),
@@ -4841,6 +4856,44 @@ impl<'s> Interp<'s> {
             }
         }
         Ok(Some(Value::Object(obj)))
+    }
+
+    /// Calls that make or use an opaque standard-library object: `Some`
+    /// with the result, `None` when the call is something else.
+    fn opaque_stdlib_call(
+        &mut self,
+        resolved: Option<&str>,
+        receiver: &Option<(Val, String)>,
+        args: &[Val],
+    ) -> Option<Val> {
+        if let Some(full) = resolved {
+            let class = match full {
+                "contextlib.nullcontext" => Some("contextlib.nullcontext"),
+                other => opaque_stdlib_class(other),
+            };
+            if let Some(class) = class {
+                let obj = value::plain_object(class);
+                if class == "contextlib.nullcontext"
+                    && let Value::Object(o) = &obj
+                {
+                    match args.first() {
+                        Some(Some(v)) => o.set("enter_result", v.clone()),
+                        Some(None) => return Some(None),
+                        None => o.set("enter_result", Value::None),
+                    }
+                }
+                return Some(Some(obj));
+            }
+        }
+        let Some((Some(Value::Object(o)), method)) = receiver else {
+            return None;
+        };
+        match (o.class.as_str(), method.as_str()) {
+            ("logging.Logger", m) if LOGGER_NOOPS.contains(&m) => Some(Some(Value::None)),
+            ("threading.Lock" | "threading.RLock", "acquire") => Some(Some(Value::Bool(true))),
+            ("threading.Lock" | "threading.RLock", "release") => Some(Some(Value::None)),
+            _ => None,
+        }
     }
 
     /// `isinstance(x, T)` for builtin types and classes of the snapshot.
@@ -6745,9 +6798,14 @@ impl<'s> Interp<'s> {
             }
             _ => {}
         }
+        // Objects of the standard library that only matter for side effects
+        // the simulation does not model: loggers, locks, warning filters.
+        if let Some(r) = self.opaque_stdlib_call(resolved_name.as_deref(), &receiver, &args) {
+            return Ok(r);
+        }
         if let Some(name) = resolved_name
             .as_ref()
-            .filter(|full| *full == "warnings.warn")
+            .filter(|full| NOOP_CALLS.contains(&full.as_str()))
         {
             self.notes
                 .insert(format!("{name}() calls are not modeled; they return None"));
@@ -7413,6 +7471,12 @@ impl<'s> Interp<'s> {
             }
             return self.invoke(&callee, Binding::Call { args, kwargs }, depth + 1);
         }
+        // A logger method PyCG resolved statically (`self.log.debug(...)`).
+        if let Some(m) = callee.strip_prefix("logging.Logger.")
+            && LOGGER_NOOPS.contains(&m)
+        {
+            return Ok(Some(Value::None));
+        }
         Ok(self.unknown(format!("boundary call to {callee} has no stub")))
     }
 }
@@ -7910,6 +7974,16 @@ fn stdlib_constant(full: &str) -> Option<Value> {
         "math.tau" => return Some(Value::Float(std::f64::consts::TAU)),
         "math.inf" => return Some(Value::Float(f64::INFINITY)),
         "math.nan" => return Some(Value::Float(f64::NAN)),
+        // POSIX values, as `os.path` (docs/SIMULATION.md).
+        "os.sep" | "os.path.sep" | "posixpath.sep" => return Some(Value::str("/")),
+        "os.extsep" | "os.path.extsep" | "os.curdir" | "os.path.curdir" => {
+            return Some(Value::str("."));
+        }
+        "os.pardir" | "os.path.pardir" => return Some(Value::str("..")),
+        "os.altsep" | "os.path.altsep" => return Some(Value::None),
+        "os.pathsep" | "os.path.pathsep" => return Some(Value::str(":")),
+        "os.linesep" => return Some(Value::str("\n")),
+        "os.devnull" | "os.path.devnull" => return Some(Value::str("/dev/null")),
         _ => {}
     }
     let name = full.strip_prefix("decimal.")?;
@@ -9140,6 +9214,66 @@ fn abc_isinstance(abc: &str, v: &Value) -> Option<bool> {
             _ => true,
         },
         "Callable" => matches!(v, Value::Func(_) | Value::Class(_)),
+        _ => return None,
+    })
+}
+
+/// Calls whose only effect is outside the simulation (warnings, logging
+/// configuration and messages): they return None.
+const NOOP_CALLS: &[&str] = &[
+    "warnings.warn",
+    "warnings.simplefilter",
+    "warnings.filterwarnings",
+    "logging.debug",
+    "logging.info",
+    "logging.warning",
+    "logging.error",
+    "logging.exception",
+    "logging.critical",
+    "logging.log",
+    "logging.basicConfig",
+    "logging.captureWarnings",
+];
+
+/// What `with` binds for a standard-library context manager the
+/// simulation treats as having no effect (`None`: not one).
+fn opaque_enter(cm: &Value) -> Option<Val> {
+    let Value::Object(o) = cm else { return None };
+    match o.class.as_str() {
+        "threading.Lock" | "threading.RLock" => Some(Some(Value::Bool(true))),
+        "contextlib.nullcontext" => Some(o.get("enter_result")),
+        // `catch_warnings(record=True)` binds a list of warnings: not
+        // modeled, so unknown.
+        "warnings.catch_warnings" => Some(None),
+        _ => None,
+    }
+}
+
+/// Logger methods with no effect on values.
+const LOGGER_NOOPS: &[&str] = &[
+    "debug",
+    "info",
+    "warning",
+    "warn",
+    "error",
+    "exception",
+    "critical",
+    "fatal",
+    "log",
+    "setLevel",
+    "addHandler",
+    "removeHandler",
+    "addFilter",
+    "removeFilter",
+];
+
+/// The opaque object a standard-library constructor makes.
+fn opaque_stdlib_class(constructor: &str) -> Option<&'static str> {
+    Some(match constructor {
+        "logging.getLogger" => "logging.Logger",
+        "threading.Lock" => "threading.Lock",
+        "threading.RLock" => "threading.RLock",
+        "warnings.catch_warnings" => "warnings.catch_warnings",
         _ => return None,
     })
 }

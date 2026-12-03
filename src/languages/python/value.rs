@@ -410,6 +410,26 @@ pub struct FuncVal {
     /// Arguments bound by `functools.partial`.
     pub partial: Vec<Option<Value>>,
     pub partial_kwargs: Vec<(String, Option<Value>)>,
+    /// Attributes code set on the function (`func.is_idempotent = True`).
+    pub attrs: RefCell<Vec<(String, Value)>>,
+}
+
+impl FuncVal {
+    pub fn attr(&self, name: &str) -> Option<Value> {
+        self.attrs
+            .borrow()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    }
+
+    pub fn set_attr(&self, name: &str, v: Value) {
+        let mut attrs = self.attrs.borrow_mut();
+        match attrs.iter_mut().find(|(k, _)| k == name) {
+            Some(slot) => slot.1 = v,
+            None => attrs.push((name.to_owned(), v)),
+        }
+    }
 }
 
 // Containers can hold themselves (`d["f"] = f` where `f` closes over

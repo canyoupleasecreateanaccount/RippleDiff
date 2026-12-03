@@ -862,6 +862,62 @@ impl<'s> Interp<'s> {
         r
     }
 
+    /// `install.is_idempotent`: an attribute the decorators of a
+    /// module-level function set on what they return.
+    fn decorator_attr(
+        &mut self,
+        fv: &value::FuncVal,
+        name: &str,
+        depth: usize,
+    ) -> R<Option<Value>> {
+        let decorated = !fv.raw
+            && fv.bound.is_none()
+            && fv.captured.is_empty()
+            && fv.lambda.is_none()
+            && fv.partial.is_empty()
+            && self.snap.function(&fv.symbol).is_some_and(|(def, _, _)| {
+                def.decorator_list
+                    .iter()
+                    .any(|d| !is_method_kind_decorator(&d.expression))
+            });
+        if !decorated {
+            return Ok(None);
+        }
+        Ok(match self.decorated(&fv.symbol, depth)? {
+            Ok(Value::Func(d)) => d.attr(name),
+            _ => None,
+        })
+    }
+
+    /// What the decorators of a module-level `def` made of it, or the text
+    /// of the first decorator the simulation cannot apply.
+    fn decorated(&mut self, symbol: &str, depth: usize) -> R<Result<Value, String>> {
+        let Some((def, _, module)) = self.snap.function(symbol) else {
+            return Ok(Err(symbol.to_owned()));
+        };
+        let module_name = self.snap.module_of(symbol).unwrap_or_default().to_owned();
+        let mut value = Value::Func(std::rc::Rc::new(value::FuncVal {
+            symbol: symbol.to_owned(),
+            captured: Vec::new(),
+            bound: None,
+            raw: true,
+            lambda: None,
+            partial: Vec::new(),
+            partial_kwargs: Vec::new(),
+            attrs: Default::default(),
+        }));
+        for d in def.decorator_list.iter().rev() {
+            if is_method_kind_decorator(&d.expression) {
+                continue;
+            }
+            match self.decorate_static(&module_name, &d.expression, value, depth)? {
+                Some(v) => value = v,
+                None => return Ok(Err(module.text[d.expression.range()].to_owned())),
+            }
+        }
+        Ok(Ok(value))
+    }
+
     fn invoke_body(&mut self, symbol: &str, binding: Binding, depth: usize) -> R<Val> {
         if depth >= self.limits.max_depth {
             return Err(Abort::Raise {
@@ -891,30 +947,14 @@ impl<'s> Interp<'s> {
                 .any(|d| !is_method_kind_decorator(&d.expression))
         {
             // Call what the decorators made of the function.
-            let module_name = self.snap.module_of(symbol).unwrap_or_default().to_owned();
-            let mut value = Value::Func(std::rc::Rc::new(value::FuncVal {
-                symbol: symbol.to_owned(),
-                captured: Vec::new(),
-                bound: None,
-                raw: true,
-                lambda: None,
-                partial: Vec::new(),
-                partial_kwargs: Vec::new(),
-            }));
-            for d in def.decorator_list.iter().rev() {
-                if is_method_kind_decorator(&d.expression) {
-                    continue;
+            let value = match self.decorated(symbol, depth)? {
+                Ok(v) => v,
+                Err(text) => {
+                    return Ok(self.unknown(format!(
+                        "decorator @{text} is outside the simulation subset"
+                    )));
                 }
-                match self.decorate_static(&module_name, &d.expression, value, depth)? {
-                    Some(v) => value = v,
-                    None => {
-                        let text = module.text[d.expression.range()].to_owned();
-                        return Ok(self.unknown(format!(
-                            "decorator @{text} is outside the simulation subset"
-                        )));
-                    }
-                }
-            }
+            };
             let (args, kwargs) = match binding {
                 Binding::Call { args, kwargs } => (args, kwargs),
                 Binding::Named(values) => (
@@ -1294,6 +1334,7 @@ impl<'s> Interp<'s> {
                         lambda: None,
                         partial: Vec::new(),
                         partial_kwargs: Vec::new(),
+                        attrs: Default::default(),
                     })));
                     for dec in d.decorator_list.iter().rev() {
                         let Some(v) = value.clone() else { break };
@@ -2615,6 +2656,7 @@ impl<'s> Interp<'s> {
                             lambda: None,
                             partial: Vec::new(),
                             partial_kwargs: Vec::new(),
+                            attrs: Default::default(),
                         }))));
                     }
                     if let Some(v) = self.module_value(&full, depth)? {
@@ -2644,6 +2686,12 @@ impl<'s> Interp<'s> {
                 let obj = self.eval(f, &a.value, depth)?;
                 let Some(obj) = obj else { return Ok(None) };
                 if let Value::Func(fv) = &obj {
+                    if let Some(v) = fv.attr(a.attr.id.as_str()) {
+                        return Ok(Some(v));
+                    }
+                    if let Some(v) = self.decorator_attr(fv, a.attr.id.as_str(), depth)? {
+                        return Ok(Some(v));
+                    }
                     return match a.attr.id.as_str() {
                         "__name__" | "__qualname__" => Ok(Some(Value::str(
                             fv.symbol.rsplit('.').next().unwrap_or(&fv.symbol),
@@ -2681,6 +2729,7 @@ impl<'s> Interp<'s> {
                             lambda: None,
                             partial: Vec::new(),
                             partial_kwargs: Vec::new(),
+                            attrs: Default::default(),
                         }))));
                     }
                     if let Some(m) = self.snap.enums().member(c, attr) {
@@ -2729,6 +2778,7 @@ impl<'s> Interp<'s> {
                             lambda: None,
                             partial: Vec::new(),
                             partial_kwargs: Vec::new(),
+                            attrs: Default::default(),
                         }))));
                     }
                     if let Some(v) = self.snap.enums().class_attr(&o.class, attr) {
@@ -3034,6 +3084,7 @@ impl<'s> Interp<'s> {
                     )),
                     partial: Vec::new(),
                     partial_kwargs: Vec::new(),
+                    attrs: Default::default(),
                 }))))
             }
             Expr::Named(n) => {
@@ -3369,6 +3420,11 @@ impl<'s> Interp<'s> {
                                     .unwrap_or_else(|| "a property setter stopped".into()),
                             )))
                         }
+                    }
+                    // `func.flag = value` (decorators mark functions).
+                    (Some(Value::Func(fv)), Some(v)) => {
+                        fv.set_attr(a.attr.id.as_str(), v);
+                        Ok(None)
                     }
                     (Some(other), Some(_)) if has_dict(&other) => {
                         let why = format!(
@@ -4107,6 +4163,7 @@ impl<'s> Interp<'s> {
                     lambda: None,
                     partial: Vec::new(),
                     partial_kwargs: Vec::new(),
+                    attrs: Default::default(),
                 })));
             }
             if self.snap.enums().records.contains_key(&full)
@@ -4613,6 +4670,7 @@ impl<'s> Interp<'s> {
             lambda: None,
             partial: Vec::new(),
             partial_kwargs: Vec::new(),
+            attrs: Default::default(),
         }));
         let decorator = match call {
             None => factory,
@@ -4708,6 +4766,7 @@ impl<'s> Interp<'s> {
                         lambda: None,
                         partial: Vec::new(),
                         partial_kwargs: Vec::new(),
+                        attrs: Default::default(),
                     })))));
                 }
                 if let Some(v) = self.snap.enums().class_attr(&o.class, name) {
@@ -4728,6 +4787,15 @@ impl<'s> Interp<'s> {
                     ))));
                 }
                 Ok(None)
+            }
+            Value::Func(fv) if fv.attr(name).is_some() => Ok(Some(fv.attr(name))),
+            Value::Func(fv) if !name.starts_with("__") => {
+                match self.decorator_attr(fv, name, depth)? {
+                    Some(v) => Ok(Some(Some(v))),
+                    None => Ok(Some(self.unknown(format!(
+                        "attribute .{name} of a function is outside the simulation subset"
+                    )))),
+                }
             }
             Value::Func(fv) if matches!(name, "__name__" | "__qualname__") => Ok(Some(Some(
                 Value::str(fv.symbol.rsplit('.').next().unwrap_or(&fv.symbol)),
@@ -5901,6 +5969,10 @@ impl<'s> Interp<'s> {
                         Ok(None)
                     }
                 }
+                ("setattr", [Value::Func(fv), Value::Str(name), v]) => {
+                    fv.set_attr(name, v.clone());
+                    Ok(Some(Value::None))
+                }
                 ("setattr", [other, Value::Str(_), _]) if has_dict(other) => Ok(self.unknown(format!(
                     "setting an attribute of a {} is outside the simulation subset",
                     other.type_name()
@@ -6429,6 +6501,7 @@ impl<'s> Interp<'s> {
                     lambda: None,
                     partial: args.iter().cloned().map(Some).collect(),
                     partial_kwargs: Vec::new(),
+                    attrs: Default::default(),
                 }))))
             }
             "_itemgetter" | "_attrgetter" if args.len() >= 2 => {
@@ -7008,6 +7081,7 @@ impl<'s> Interp<'s> {
                             lambda: func.lambda.clone(),
                             partial: func.partial.clone(),
                             partial_kwargs: func.partial_kwargs.clone(),
+                            attrs: Default::default(),
                         };
                         nf.partial.extend(it);
                         nf.partial_kwargs.extend(kwargs);
@@ -8469,6 +8543,7 @@ fn builtin_func(name: &str) -> Value {
         lambda: None,
         partial: Vec::new(),
         partial_kwargs: Vec::new(),
+        attrs: Default::default(),
     }))
 }
 

@@ -235,6 +235,15 @@ does not finish within a step allowance is unknown. Generator expressions
 held as values are evaluated the same way; `iter()` and `next()` work on
 them and on containers.
 
+A one-item `with` on a call of a generator function decorated with
+`contextlib.contextmanager` (a function or a method) runs the generator up
+to its `yield`, binds the yielded value, runs the body there, and goes on
+with the generator: an exception from the body is raised at the `yield`,
+so the generator's `try`/`except`/`finally` handle it, a generator that
+finishes after it suppresses it, `return` in the body runs the code after
+the `yield` first, and a generator that does not yield raises
+`RuntimeError`.
+
 ## Async functions and callable objects
 
 Calling an `async def` function makes a coroutine; `await` runs it (a
@@ -296,7 +305,7 @@ dynamically (`import *`, `globals()`, `exec`).
 
 ## Outside the subset
 
-`async for`, `asyncio` beyond `sleep`, `@contextmanager`, generators that change earlier containers,
+`async for`, `asyncio` beyond `sleep`, `@contextmanager` outside a one-item `with`, `@asynccontextmanager`, generators that change earlier containers,
 `match`, metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
 aware datetimes, I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration

@@ -275,6 +275,21 @@ struct Frame<'a> {
     yields: Option<Vec<Value>>,
     /// The laziness check of the generator this frame runs ahead of time.
     watch: Option<u64>,
+    /// The `with` statement this `@contextmanager` generator serves.
+    cm: Option<usize>,
+}
+
+/// The `with` statement of a `@contextmanager` generator being run: its
+/// body runs where the generator yields.
+struct CmHook<'s> {
+    /// The frame of the code with the `with` statement, moved here while
+    /// the generator runs.
+    frame: Frame<'s>,
+    body: &'s [Stmt],
+    target: Option<&'s Expr>,
+    depth: usize,
+    /// How the body ended, once it ran.
+    outcome: Option<R<Ctl>>,
 }
 
 pub struct Interp<'s> {
@@ -317,6 +332,10 @@ pub struct Interp<'s> {
     /// The last invoked function returned an unknown result without being
     /// able to change state its caller reads.
     contained_unknown: bool,
+    /// `with` statements of `@contextmanager` generators being run.
+    cm_hooks: Vec<Option<CmHook<'s>>>,
+    /// The hook the next generator call runs with.
+    cm_pending: Option<usize>,
     /// The last stopped `__init__` may only have set attributes of its
     /// object from the stop on (they were made unknown).
     init_kept: bool,
@@ -368,7 +387,7 @@ pub fn literal_default(expr: &Expr) -> Option<Value> {
 impl<'s> Interp<'s> {
     /// Bind a local name, also in its closure cell when nested functions
     /// share it.
-    fn bind_local(&mut self, f: &mut Frame<'_>, name: &str, v: Val) {
+    fn bind_local(&mut self, f: &mut Frame<'s>, name: &str, v: Val) {
         if let Some(&id) = f.cells.get(name) {
             if let Some(slot) = self.cell_store.get_mut(id) {
                 *slot = v.clone();
@@ -384,7 +403,7 @@ impl<'s> Interp<'s> {
     /// their ids to the nested function being created.
     fn share_cells(
         &mut self,
-        f: &mut Frame<'_>,
+        f: &mut Frame<'s>,
         free: &std::collections::HashSet<String>,
         captured: &mut Vec<(String, Val)>,
     ) {
@@ -606,6 +625,7 @@ impl<'s> Interp<'s> {
             cells: HashMap::new(),
             yields: None,
             watch: None,
+            cm: None,
         };
         let saved = self.reason.take();
         let r = self.eval(&mut frame, expr, depth + 1);
@@ -636,7 +656,7 @@ impl<'s> Interp<'s> {
 
     /// A module-level object as a parameter default (`default=MISSING`):
     /// the same object on every call.
-    fn module_object_default(&mut self, f: &Frame<'_>, d: &Expr, depth: usize) -> Option<Value> {
+    fn module_object_default(&mut self, f: &Frame<'s>, d: &Expr, depth: usize) -> Option<Value> {
         let parts = dotted(d)?;
         let full = self.snap.enums().resolve(&f.module_name, &parts)?;
         self.snap.enums().module_objects.get(&full)?;
@@ -683,6 +703,8 @@ impl<'s> Interp<'s> {
             user_raise: None,
             mutation: Default::default(),
             contained_unknown: false,
+            cm_hooks: Vec::new(),
+            cm_pending: None,
             init_kept: false,
             module_state: HashMap::new(),
             module_reasons: HashMap::new(),
@@ -817,7 +839,7 @@ impl<'s> Interp<'s> {
         Ok(())
     }
 
-    fn path(&mut self, f: &Frame<'_>, range: TextRange, tag: u8) -> String {
+    fn path(&mut self, f: &Frame<'s>, range: TextRange, tag: u8) -> String {
         let key = (
             f.symbol.clone(),
             u32::from(range.start()),
@@ -840,7 +862,7 @@ impl<'s> Interp<'s> {
         p
     }
 
-    fn id(&mut self, f: &Frame<'_>, tag: &str, range: TextRange, pred: u8) -> String {
+    fn id(&mut self, f: &Frame<'s>, tag: &str, range: TextRange, pred: u8) -> String {
         let path = self.path(f, range, pred);
         format!("{}:{tag}:{}@{path}", self.snap_prefix(), f.symbol)
     }
@@ -853,7 +875,7 @@ impl<'s> Interp<'s> {
     #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
-        f: &Frame<'_>,
+        f: &Frame<'s>,
         id: String,
         kind: NodeKind,
         label: String,
@@ -1230,6 +1252,7 @@ impl<'s> Interp<'s> {
             cells: HashMap::new(),
             yields: None,
             watch: None,
+            cm: None,
         };
         self.entered.entry(symbol.to_owned()).or_insert(false);
         let p = &def.parameters;
@@ -1493,10 +1516,22 @@ impl<'s> Interp<'s> {
     fn run_generator(
         &mut self,
         symbol: &str,
-        mut frame: Frame<'_>,
-        def: &ast::StmtFunctionDef,
+        mut frame: Frame<'s>,
+        def: &'s ast::StmtFunctionDef,
         depth: usize,
     ) -> R<Val> {
+        // The generator of a `@contextmanager` in a `with` statement: the
+        // statement's body runs where it yields.
+        if let Some(hook) = self.cm_pending.take() {
+            frame.cm = Some(hook);
+            let outer_depth = std::mem::replace(&mut self.depth_now, depth);
+            let ctl = self.block(&mut frame, &def.body, depth);
+            self.depth_now = outer_depth;
+            return match ctl? {
+                Ctl::Blocked(r) => Ok(self.unknown(r)),
+                _ => Ok(Some(Value::None)),
+            };
+        }
         // Read whole at once by its caller (`list(gen())`): running it now
         // keeps the order of side effects.
         let whole = self.consume_stack.last_mut().is_some_and(std::mem::take);
@@ -1556,7 +1591,162 @@ impl<'s> Interp<'s> {
         Ok(Some(generator))
     }
 
-    fn block(&mut self, f: &mut Frame<'_>, body: &[Stmt], depth: usize) -> R<Ctl> {
+    /// `with cm(...) as x:` where `cm` is a generator function of the
+    /// analyzed code decorated with `contextlib.contextmanager`: the
+    /// generator runs up to its `yield`, the body runs there, and an
+    /// exception from the body is raised at the `yield`, as Python does.
+    /// `None` when the manager is not such a call.
+    fn with_contextmanager(
+        &mut self,
+        f: &mut Frame<'s>,
+        item: &'s ast::WithItem,
+        body: &'s [Stmt],
+        depth: usize,
+    ) -> R<Option<Ctl>> {
+        let Expr::Call(call) = &item.context_expr else {
+            return Ok(None);
+        };
+        if call
+            .arguments
+            .args
+            .iter()
+            .any(|a| matches!(a, Expr::Starred(_)))
+            || call.arguments.keywords.iter().any(|k| k.arg.is_none())
+        {
+            return Ok(None);
+        }
+        let is_cm = |me: &Self, symbol: &str| {
+            me.snap.function(symbol).is_some_and(|(def, _, module)| {
+                let [d] = def.decorator_list.as_slice() else {
+                    return false;
+                };
+                is_generator(&def.body)
+                    && !def.is_async
+                    && dotted(&d.expression).is_some_and(|p| {
+                        let module_name = me.snap.module_of(symbol).unwrap_or_default();
+                        let _ = module;
+                        me.snap
+                            .enums()
+                            .resolve(module_name, &p)
+                            .is_some_and(|full| full == "contextlib.contextmanager")
+                    })
+            })
+        };
+        // The generator function, and `self` for a method.
+        let (symbol, receiver) = match call.func.as_ref() {
+            Expr::Name(n) if !shadowed(f, n.id.as_str()) => {
+                match self.resolve_in(f, &[n.id.as_str()]) {
+                    Some(sym) if is_cm(self, &sym) => (sym, None),
+                    _ => return Ok(None),
+                }
+            }
+            Expr::Attribute(a) => {
+                if let Some(sym) = dotted(&call.func)
+                    .filter(|p| !shadowed(f, p[0]))
+                    .and_then(|p| self.resolve_in(f, &p))
+                    .filter(|sym| is_cm(self, sym) && !self.snap.is_method(sym))
+                {
+                    (sym, None)
+                } else {
+                    let found = match self.eval(f, &a.value, depth)? {
+                        Some(Value::Object(o))
+                            if o.unknown_reason(a.attr.id.as_str()).is_none() =>
+                        {
+                            self.snap
+                                .enums()
+                                .find_method(&o.class, a.attr.id.as_str())
+                                .filter(|(sym, kind)| *kind == "decorated" && is_cm(self, sym))
+                                .map(|(sym, _)| (sym, Value::Object(o.clone())))
+                        }
+                        _ => None,
+                    };
+                    match found {
+                        Some((sym, o)) => (sym, Some(o)),
+                        None => return Ok(None),
+                    }
+                }
+            }
+            _ => return Ok(None),
+        };
+        let mut args: Vec<Val> = receiver.map(Some).into_iter().collect();
+        for a in &call.arguments.args {
+            args.push(self.eval(f, a, depth)?);
+        }
+        let mut kwargs = Vec::new();
+        for k in &call.arguments.keywords {
+            let name = k.arg.as_ref().map(|n| n.id.to_string()).unwrap_or_default();
+            kwargs.push((name, self.eval(f, &k.value, depth)?));
+        }
+        // The caller's frame waits in the hook while the generator runs.
+        let placeholder = Frame {
+            symbol: f.symbol.clone(),
+            root: f.root,
+            module: f.module,
+            module_name: f.module_name.clone(),
+            locals: Default::default(),
+            imports: HashMap::new(),
+            handling: None,
+            env: HashMap::new(),
+            blocked: None,
+            current_stmt: None,
+            globals: Default::default(),
+            cells: HashMap::new(),
+            yields: None,
+            watch: None,
+            cm: None,
+        };
+        let caller = std::mem::replace(f, placeholder);
+        let index = self.cm_hooks.len();
+        self.cm_hooks.push(Some(CmHook {
+            frame: caller,
+            body,
+            target: item.optional_vars.as_deref(),
+            depth,
+            outcome: None,
+        }));
+        self.cm_pending = Some(index);
+        self.raw_next = true;
+        let r = self.invoke(&symbol, Binding::Call { args, kwargs }, depth + 1);
+        self.cm_pending = None;
+        self.raw_next = false;
+        let hook = self.cm_hooks.pop().flatten();
+        let Some(hook) = hook else {
+            return Err(Abort::Budget("a @contextmanager hook was lost".into()));
+        };
+        *f = hook.frame;
+        let Some(outcome) = hook.outcome else {
+            // It never yielded.
+            return match r {
+                Err(e) => Err(e),
+                Ok(None) => {
+                    Ok(Some(Ctl::Blocked(self.reason.clone().unwrap_or_else(
+                        || "the context manager is unknown".into(),
+                    ))))
+                }
+                Ok(Some(_)) => Err(Abort::Raise {
+                    exc: "RuntimeError".into(),
+                    msg: "generator didn't yield".into(),
+                }),
+            };
+        };
+        match (r, outcome) {
+            (_, Err(Abort::Budget(m))) | (Err(Abort::Budget(m)), _) => Err(Abort::Budget(m)),
+            (_, Ok(Ctl::Blocked(r))) => Ok(Some(Ctl::Blocked(r))),
+            // The generator raised (the body's exception again, or its own).
+            (Err(e), _) => Err(e),
+            (Ok(None), _) => {
+                Ok(Some(Ctl::Blocked(self.reason.clone().unwrap_or_else(
+                    || "the context manager is unknown".into(),
+                ))))
+            }
+            // It finished after the body's exception: the exception is
+            // suppressed.
+            (Ok(Some(_)), Err(Abort::Raise { .. })) => Ok(Some(Ctl::Normal)),
+            (Ok(Some(_)), Ok(ctl)) => Ok(Some(ctl)),
+        }
+    }
+
+    fn block(&mut self, f: &mut Frame<'s>, body: &'s [Stmt], depth: usize) -> R<Ctl> {
         for stmt in body {
             self.step()?;
             if let Some(reason) = f.blocked.clone() {
@@ -2128,6 +2318,14 @@ impl<'s> Interp<'s> {
                     }
                 }
                 Stmt::With(s) if !s.is_async => {
+                    if let [item] = s.items.as_slice()
+                        && let Some(ctl) = self.with_contextmanager(f, item, &s.body, depth)?
+                    {
+                        match ctl {
+                            Ctl::Normal => continue,
+                            other => return Ok(other),
+                        }
+                    }
                     // Context managers defined in the analyzed code.
                     let mut managers = Vec::new();
                     for item in &s.items {
@@ -2545,7 +2743,7 @@ impl<'s> Interp<'s> {
         }
     }
 
-    fn eval(&mut self, f: &mut Frame<'_>, expr: &Expr, depth: usize) -> R<Val> {
+    fn eval(&mut self, f: &mut Frame<'s>, expr: &Expr, depth: usize) -> R<Val> {
         self.step()?;
         if let Some(v) = literal(expr) {
             return Ok(Some(v));
@@ -3391,6 +3589,48 @@ impl<'s> Interp<'s> {
                 ))),
                 None => Ok(None),
             },
+            Expr::Yield(y) if f.cm.is_some() => {
+                let i = f.cm.unwrap_or_default();
+                let v = match &y.value {
+                    Some(e) => self.eval(f, e, depth)?,
+                    None => Some(Value::None),
+                };
+                let Some(Some(mut hook)) = self.cm_hooks.get_mut(i).map(Option::take) else {
+                    return Ok(None);
+                };
+                if hook.outcome.is_some() {
+                    self.cm_hooks[i] = Some(hook);
+                    f.blocked = Some("a @contextmanager generator that yields twice".into());
+                    return Ok(None);
+                }
+                let mut out = match hook.target {
+                    Some(t) => match self.assign(&mut hook.frame, t, v, hook.depth) {
+                        Ok(Some(ctl)) => Ok(ctl),
+                        Ok(None) => Ok(Ctl::Normal),
+                        Err(e) => Err(e),
+                    },
+                    None => Ok(Ctl::Normal),
+                };
+                if matches!(out, Ok(Ctl::Normal)) {
+                    out = self.block(&mut hook.frame, hook.body, hook.depth);
+                }
+                // What the generator sees at its `yield`.
+                let seen = match &out {
+                    Ok(Ctl::Blocked(r)) => {
+                        f.blocked = Some(r.clone());
+                        Ok(None)
+                    }
+                    Ok(_) => Ok(Some(Value::None)),
+                    Err(Abort::Raise { exc, msg }) => Err(Abort::Raise {
+                        exc: exc.clone(),
+                        msg: msg.clone(),
+                    }),
+                    Err(Abort::Budget(r)) => Err(Abort::Budget(r.clone())),
+                };
+                hook.outcome = Some(out);
+                self.cm_hooks[i] = Some(hook);
+                seen
+            }
             Expr::Yield(y) if f.yields.is_some() => {
                 let v = match &y.value {
                     Some(e) => self.eval(f, e, depth)?,
@@ -3472,7 +3712,7 @@ impl<'s> Interp<'s> {
     }
 
     /// Bind `v` to an assignment target. `Some(ctl)` stops the block.
-    fn assign(&mut self, f: &mut Frame<'_>, target: &Expr, v: Val, depth: usize) -> R<Option<Ctl>> {
+    fn assign(&mut self, f: &mut Frame<'s>, target: &Expr, v: Val, depth: usize) -> R<Option<Ctl>> {
         match target {
             Expr::Name(n) if f.cells.contains_key(n.id.as_str()) => {
                 let id = f.cells[n.id.as_str()];
@@ -3610,7 +3850,7 @@ impl<'s> Interp<'s> {
                 let obj = self.eval(f, &s.value, depth)?;
                 let bound = |e: &Option<Box<Expr>>,
                              this: &mut Self,
-                             f: &mut Frame<'_>|
+                             f: &mut Frame<'s>|
                  -> R<Option<Option<Value>>> {
                     match e {
                         None => Ok(Some(None)),
@@ -3749,7 +3989,7 @@ impl<'s> Interp<'s> {
 
     /// A parameter default that can be known without running module code:
     /// a literal, a tuple of literals, or a module constant / Enum member.
-    fn default_value(&self, f: &Frame<'_>, d: &Expr) -> Option<Value> {
+    fn default_value(&self, f: &Frame<'s>, d: &Expr) -> Option<Value> {
         if let Some(v) = literal(d) {
             return Some(v);
         }
@@ -4052,7 +4292,7 @@ impl<'s> Interp<'s> {
     /// a builtin exception with known arguments: the raised object.
     fn raised_object(
         &mut self,
-        f: &mut Frame<'_>,
+        f: &mut Frame<'s>,
         c: &ast::ExprCall,
         depth: usize,
     ) -> R<Option<(String, Value)>> {
@@ -4389,7 +4629,7 @@ impl<'s> Interp<'s> {
     /// A name read in a module-level function or method that neither the
     /// module nor the builtins define, in a module that binds no names
     /// dynamically: Python raises `NameError`.
-    fn undefined_global(&mut self, f: &Frame<'_>, name: &str) -> bool {
+    fn undefined_global(&mut self, f: &Frame<'s>, name: &str) -> bool {
         // A name the function binds itself (an import inside the body,
         // `global`) is not an undefined module name.
         if PY_BUILTIN_NAMES.contains(&name)
@@ -4425,7 +4665,7 @@ impl<'s> Interp<'s> {
         names.as_ref().is_some_and(|n| !n.contains(name))
     }
 
-    fn name_value(&self, f: &Frame<'_>, name: &str) -> Val {
+    fn name_value(&self, f: &Frame<'s>, name: &str) -> Val {
         if let Some(full) = self.resolve_in(f, &[name]) {
             if self.snap.function(&full).is_some() && !self.snap.is_method(&full) {
                 return Some(Value::Func(std::rc::Rc::new(value::FuncVal {
@@ -4517,7 +4757,7 @@ impl<'s> Interp<'s> {
     /// Items of a list or tuple display; `*xs` spreads an iterable.
     fn display_items(
         &mut self,
-        f: &mut Frame<'_>,
+        f: &mut Frame<'s>,
         elts: &[Expr],
         depth: usize,
     ) -> R<Option<Vec<Value>>> {
@@ -4553,7 +4793,7 @@ impl<'s> Interp<'s> {
     /// code: the method of the nearest base class that defines it.
     fn call_super(
         &mut self,
-        f: &Frame<'_>,
+        f: &Frame<'s>,
         method: &str,
         args: Vec<Val>,
         kwargs: Vec<(String, Val)>,
@@ -4633,7 +4873,7 @@ impl<'s> Interp<'s> {
 
     /// Whether `except <handler>` (source text in `f`) catches `raised`
     /// (a builtin name, or the symbol of a class of the analyzed code).
-    fn handler_matches(&self, f: &Frame<'_>, raised: &str, handler: &str) -> Option<bool> {
+    fn handler_matches(&self, f: &Frame<'s>, raised: &str, handler: &str) -> Option<bool> {
         let handler_full = ruff_python_parser::parse_expression(handler)
             .ok()
             .and_then(|e| {
@@ -4871,6 +5111,7 @@ impl<'s> Interp<'s> {
                 .collect(),
             yields: None,
             watch: None,
+            cm: None,
         };
         let mut all = func.partial.clone();
         all.extend(args);
@@ -4981,7 +5222,7 @@ impl<'s> Interp<'s> {
     /// Apply a decorator inside a function body (nested defs).
     fn decorate_in_frame(
         &mut self,
-        f: &mut Frame<'_>,
+        f: &mut Frame<'s>,
         expr: &Expr,
         func: Value,
         depth: usize,
@@ -5089,7 +5330,7 @@ impl<'s> Interp<'s> {
     }
 
     /// Resolve a name chain with the function's own imports first.
-    fn resolve_in(&self, f: &Frame<'_>, parts: &[&str]) -> Option<String> {
+    fn resolve_in(&self, f: &Frame<'s>, parts: &[&str]) -> Option<String> {
         if let Some(target) = f.imports.get(parts[0]) {
             let full = std::iter::once(target.as_str())
                 .chain(parts[1..].iter().copied())
@@ -5447,7 +5688,7 @@ impl<'s> Interp<'s> {
     /// `isinstance(x, T)` for builtin types and classes of the snapshot.
     fn isinstance(
         &mut self,
-        f: &mut Frame<'_>,
+        f: &mut Frame<'s>,
         call: &ast::ExprCall,
         depth: usize,
     ) -> R<Option<Val>> {
@@ -5667,7 +5908,7 @@ impl<'s> Interp<'s> {
     /// leak into the function.
     fn comprehension(
         &mut self,
-        f: &mut Frame<'_>,
+        f: &mut Frame<'s>,
         gens: &[ast::Comprehension],
         idx: usize,
         kind: &CompKind<'_>,
@@ -5836,7 +6077,7 @@ impl<'s> Interp<'s> {
     /// Items of a call's only argument when it is a generator expression.
     fn generator_items(
         &mut self,
-        f: &mut Frame<'_>,
+        f: &mut Frame<'s>,
         g: &ast::ExprGenerator,
         depth: usize,
         unordered: bool,
@@ -6939,7 +7180,7 @@ impl<'s> Interp<'s> {
 
     /// f-strings whose fields have no conversion or `!s`/`!r` and a literal
     /// format spec of `d` or `.Nf`.
-    fn fstring(&mut self, f: &mut Frame<'_>, fs: &ast::ExprFString, depth: usize) -> R<Val> {
+    fn fstring(&mut self, f: &mut Frame<'s>, fs: &ast::ExprFString, depth: usize) -> R<Val> {
         let mut out = String::new();
         for part in fs.value.iter() {
             let elements = match part {
@@ -7048,7 +7289,7 @@ impl<'s> Interp<'s> {
 
     fn call(
         &mut self,
-        f: &mut Frame<'_>,
+        f: &mut Frame<'s>,
         expr: &Expr,
         call: &ast::ExprCall,
         depth: usize,
@@ -7093,7 +7334,7 @@ impl<'s> Interp<'s> {
     }
 
     /// Builtins that read an iterable to its end at once.
-    fn consumes_whole(&self, f: &Frame<'_>, func: &Expr) -> bool {
+    fn consumes_whole(&self, f: &Frame<'s>, func: &Expr) -> bool {
         match func {
             Expr::Name(n) => {
                 let name = n.id.as_str();
@@ -7122,7 +7363,7 @@ impl<'s> Interp<'s> {
 
     fn call_inner(
         &mut self,
-        f: &mut Frame<'_>,
+        f: &mut Frame<'s>,
         id: &str,
         call: &ast::ExprCall,
         depth: usize,

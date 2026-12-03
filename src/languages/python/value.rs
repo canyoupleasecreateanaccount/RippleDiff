@@ -142,6 +142,8 @@ pub enum Value {
     Gen(Rc<RefCell<GenState>>),
     /// A call of an `async def` function, run when it is awaited.
     Coro(Rc<CoroVal>),
+    /// A module of the analyzed code used as a value (`m = block_token`).
+    Module(Rc<str>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -841,6 +843,7 @@ impl Value {
             Value::Set(_, true) => "frozenset",
             Value::Gen(_) => "generator",
             Value::Coro(_) => "coroutine",
+            Value::Module(_) => "module",
         }
     }
 
@@ -878,6 +881,7 @@ impl Value {
             Value::Set(_, true) => "frozenset",
             Value::Gen(_) => "generator",
             Value::Coro(_) => "coroutine",
+            Value::Module(_) => "module",
         }
     }
 
@@ -908,7 +912,7 @@ impl Value {
             Value::BigInt(_) => true,
             Value::Func(_) | Value::New(_) | Value::Slice(_) => true,
             Value::Set(items, _) => !items.borrow().is_empty(),
-            Value::Gen(_) | Value::Coro(_) => true,
+            Value::Gen(_) | Value::Coro(_) | Value::Module(_) => true,
         }
     }
 
@@ -1202,6 +1206,8 @@ fn repr_at(v: &Value, depth: usize) -> String {
             "<coroutine object {}>",
             c.symbol.rsplit('.').next().unwrap_or(&c.symbol)
         ),
+        // CPython adds the file path, which differs between checkouts.
+        Value::Module(m) => format!("<module '{m}'>"),
         Value::Range(a, b, 1) => format!("range({a}, {b})"),
         Value::Range(a, b, s) => format!("range({a}, {b}, {s})"),
         // Items in sorted order where they compare (CPython prints small
@@ -1344,7 +1350,7 @@ pub fn shows_address(v: &Value, depth: usize) -> bool {
     }
     match v {
         Value::Gen(g) => !matches!(g.borrow().lazy, Some(Lazy::Count { .. } | Lazy::Repeat(_))),
-        Value::Func(_) | Value::Coro(_) => true,
+        Value::Func(_) | Value::Coro(_) | Value::Module(_) => true,
         Value::List(l) => l.borrow().iter().any(|x| shows_address(x, depth + 1)),
         Value::Tuple(items) => items.iter().any(|x| shows_address(x, depth + 1)),
         Value::Set(items, _) => items.borrow().iter().any(|x| shows_address(x, depth + 1)),
@@ -1993,6 +1999,12 @@ pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
         }
         return result(matches!((a, b), (Value::Class(x), Value::Class(y)) if x == y));
     }
+    if matches!(a, Value::Module(_)) || matches!(b, Value::Module(_)) {
+        if ordering {
+            return compare_objects_unsupported(op, a, b);
+        }
+        return result(matches!((a, b), (Value::Module(x), Value::Module(y)) if x == y));
+    }
     if is_container(a) || is_container(b) {
         return compare_containers(op, a, b, 0);
     }
@@ -2050,6 +2062,7 @@ pub fn identical(a: &Value, b: &Value) -> Flow {
         }
         (Value::Object(x), Value::Object(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
         (Value::Class(x), Value::Class(y)) => Flow::Value(Value::Bool(x == y)),
+        (Value::Module(x), Value::Module(y)) => Flow::Value(Value::Bool(x == y)),
         (Value::Func(x), Value::Func(y)) => Flow::Value(Value::Bool(
             Rc::ptr_eq(x, y) || (x.symbol == y.symbol && x.bound.is_none() && y.bound.is_none()),
         )),
@@ -3630,7 +3643,7 @@ fn check_hashable(v: &Value) -> Result<(), Flow> {
         Value::Object(o) if o.custom => Err(unknown(
             "hashing an object with custom __eq__/__hash__ is outside the subset",
         )),
-        Value::Func(_) | Value::Class(_) => Ok(()),
+        Value::Func(_) | Value::Class(_) | Value::Module(_) => Ok(()),
         Value::Object(o) if o.kind == ObjectKind::NamedTuple => o
             .field_values()
             .unwrap_or_default()

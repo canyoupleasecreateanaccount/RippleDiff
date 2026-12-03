@@ -478,6 +478,84 @@ impl<'s> Interp<'s> {
         Ok(Some(v))
     }
 
+    /// The value of a dotted symbol of the analyzed code or the standard
+    /// library (`mod.CONST`, `mod.func`, `Class.attr`, a submodule);
+    /// `qualified` when it was written with a dot. None when it names
+    /// nothing the run knows.
+    fn symbol_value(&mut self, full: &str, qualified: bool, depth: usize) -> R<Option<Val>> {
+        // Assigned during this run (`global`, `module.attr = ...`).
+        if self.module_state.contains_key(full) {
+            return self.module_value(full, depth);
+        }
+        if let Some(v) = self.snap.enums().member_by_symbol(full) {
+            return Ok(Some(Some(v)));
+        }
+        if let Some(v) = self
+            .snap
+            .enums()
+            .constant(full)
+            .or_else(|| stdlib_constant(full))
+        {
+            return Ok(Some(Some(v)));
+        }
+        // `operator.add` as a value (also functions it does not
+        // compute: calling them is unknown, identity holds).
+        if (full.starts_with("operator.") && full.matches('.').count() == 1)
+            || PURE_STDLIB_CALLS.contains(&full)
+        {
+            return Ok(Some(Some(builtin_func(full))));
+        }
+        if COLLECTION_CALLS.contains(&full) {
+            return Ok(Some(Some(Value::Class(full.into()))));
+        }
+        // `mod.Class`, `mod.function` through a module alias.
+        if qualified
+            && (self.snap.enums().records.contains_key(full)
+                || self.snap.enums().classes.contains_key(full))
+        {
+            return Ok(Some(Some(Value::Class(full.into()))));
+        }
+        if qualified && self.snap.function(full).is_some() && !self.snap.is_method(full) {
+            return Ok(Some(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                symbol: full.to_owned(),
+                captured: Vec::new(),
+                bound: None,
+                raw: false,
+                lambda: None,
+                partial: Vec::new(),
+                partial_kwargs: Vec::new(),
+                attrs: Default::default(),
+            })))));
+        }
+        if let Some(v) = self.module_value(full, depth)? {
+            return Ok(Some(v));
+        }
+        if qualified && is_stdlib_path(self.snap, full) {
+            return Ok(Some(self.unknown(format!(
+                "{full} of the standard library is outside the simulation subset"
+            ))));
+        }
+        if let Some((class, name)) = full.rsplit_once('.')
+            && self.snap.enums().records.contains_key(class)
+            && let Some(v) = self.snap.enums().class_attr(class, name)
+        {
+            return Ok(Some(Some(v)));
+        }
+        if let Some((class, name)) = full.rsplit_once('.')
+            && self.snap.enums().classes.contains_key(class)
+        {
+            let short = class.rsplit('.').next().unwrap_or(class);
+            return Err(Abort::Raise {
+                exc: "AttributeError".into(),
+                msg: format!("type object '{short}' has no attribute '{name}'"),
+            });
+        }
+        if qualified && self.snap.enums().modules.contains(full) {
+            return Ok(Some(Some(Value::Module(full.into()))));
+        }
+        Ok(None)
+    }
+
     /// A module name assigned once (`URL_RE = re.compile(...)`, `TABLE =
     /// build_table()`), computed from its expression the first time a run
     /// reads it, as the import would have, and kept for the rest of the run.
@@ -2458,6 +2536,12 @@ impl<'s> Interp<'s> {
                         ),
                     })
                 }
+                None if let Some(full) =
+                    self.snap.enums().resolve(&f.module_name, &[n.id.as_str()])
+                    && self.module_state.contains_key(&full) =>
+                {
+                    Ok(self.module_value(&full, depth)?.flatten())
+                }
                 None => match self
                     .snap
                     .enums()
@@ -2478,6 +2562,13 @@ impl<'s> Interp<'s> {
                     None if self.name_value(f, n.id.as_str()).is_some() => {
                         Ok(self.name_value(f, n.id.as_str()))
                     }
+                    // `from pkg import tokens`, `import pkg.util as util`.
+                    None if let Some(full) =
+                        self.snap.enums().resolve(&f.module_name, &[n.id.as_str()])
+                        && self.snap.enums().modules.contains(&full) =>
+                    {
+                        Ok(Some(Value::Module(full.into())))
+                    }
                     None if self.undefined_global(f, n.id.as_str()) => Err(Abort::Raise {
                         exc: "NameError".into(),
                         msg: format!("name '{}' is not defined", n.id),
@@ -2495,6 +2586,17 @@ impl<'s> Interp<'s> {
                             n.id
                         ));
                         Ok(None)
+                    }
+                    None if self
+                        .snap
+                        .enums()
+                        .resolve(&f.module_name, &[n.id.as_str()])
+                        .is_some_and(|full| self.snap.enums().module_changed.contains(&full)) =>
+                    {
+                        Ok(self.unknown(format!(
+                            "module-level '{}' may be changed at import time (a decorator, an attribute store or a method call), which is not modeled",
+                            n.id
+                        )))
                     }
                     None => Ok(self.unknown(format!(
                         "name '{}' is not a local of {} or a module constant",
@@ -2727,76 +2829,25 @@ impl<'s> Interp<'s> {
                 if let Some(parts) = dotted(expr)
                     && !shadowed(f, parts[0])
                     && let Some(full) = self.resolve_in(f, &parts)
+                    && let Some(v) = self.symbol_value(&full, parts.len() > 1, depth)?
                 {
-                    if let Some(v) = self.snap.enums().member_by_symbol(&full) {
-                        return Ok(Some(v));
-                    }
-                    if let Some(v) = self
-                        .snap
-                        .enums()
-                        .constant(&full)
-                        .or_else(|| stdlib_constant(&full))
-                    {
-                        return Ok(Some(v));
-                    }
-                    // `operator.add` as a value (also functions it does not
-                    // compute: calling them is unknown, identity holds).
-                    if (full.starts_with("operator.") && full.matches('.').count() == 1)
-                        || PURE_STDLIB_CALLS.contains(&full.as_str())
-                    {
-                        return Ok(Some(builtin_func(&full)));
-                    }
-                    if COLLECTION_CALLS.contains(&full.as_str()) {
-                        return Ok(Some(Value::Class(full.as_str().into())));
-                    }
-                    // `mod.Class`, `mod.function` through a module alias.
-                    if parts.len() > 1
-                        && (self.snap.enums().records.contains_key(&full)
-                            || self.snap.enums().classes.contains_key(&full))
-                    {
-                        return Ok(Some(Value::Class(full.as_str().into())));
-                    }
-                    if parts.len() > 1
-                        && self.snap.function(&full).is_some()
-                        && !self.snap.is_method(&full)
-                    {
-                        return Ok(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
-                            symbol: full,
-                            captured: Vec::new(),
-                            bound: None,
-                            raw: false,
-                            lambda: None,
-                            partial: Vec::new(),
-                            partial_kwargs: Vec::new(),
-                            attrs: Default::default(),
-                        }))));
-                    }
-                    if let Some(v) = self.module_value(&full, depth)? {
-                        return Ok(v);
-                    }
-                    if parts.len() > 1 && is_stdlib_path(self.snap, &full) {
-                        return Ok(self.unknown(format!(
-                            "{full} of the standard library is outside the simulation subset"
-                        )));
-                    }
-                    if let Some((class, name)) = full.rsplit_once('.')
-                        && self.snap.enums().records.contains_key(class)
-                        && let Some(v) = self.snap.enums().class_attr(class, name)
-                    {
-                        return Ok(Some(v));
-                    }
-                    if let Some((class, name)) = full.rsplit_once('.')
-                        && self.snap.enums().classes.contains_key(class)
-                    {
-                        let short = class.rsplit('.').next().unwrap_or(class);
-                        return Err(Abort::Raise {
-                            exc: "AttributeError".into(),
-                            msg: format!("type object '{short}' has no attribute '{name}'"),
-                        });
-                    }
+                    return Ok(v);
                 }
                 let obj = self.eval(f, &a.value, depth)?;
                 let Some(obj) = obj else { return Ok(None) };
+                if let Value::Module(m) = &obj {
+                    let attr = a.attr.id.as_str();
+                    if attr == "__name__" {
+                        return Ok(Some(Value::str(m)));
+                    }
+                    let full = format!("{m}.{attr}");
+                    if let Some(v) = self.symbol_value(&full, true, depth)? {
+                        return Ok(v);
+                    }
+                    return Ok(self.unknown(format!(
+                        "attribute .{attr} of module {m} is outside the simulation subset"
+                    )));
+                }
                 if let Value::Func(fv) = &obj {
                     if let Some(v) = fv.attr(a.attr.id.as_str()) {
                         return Ok(Some(v));
@@ -3522,6 +3573,20 @@ impl<'s> Interp<'s> {
             Expr::Attribute(a) => {
                 let obj = self.eval(f, &a.value, depth)?;
                 match (obj, v) {
+                    // `token._root_node = self`: a global of that module,
+                    // for the rest of the run.
+                    (Some(Value::Module(m)), v) => {
+                        let full = format!("{m}.{}", a.attr.id);
+                        if v.is_none() {
+                            let why = self
+                                .reason
+                                .clone()
+                                .unwrap_or_else(|| "an unknown value was assigned to it".into());
+                            self.module_reasons.insert(full.clone(), why);
+                        }
+                        self.module_state.insert(full, v);
+                        Ok(None)
+                    }
                     (Some(Value::Object(o)), Some(v)) => {
                         if self.set_attr(&o, a.attr.id.as_str(), v, depth)? {
                             Ok(None)
@@ -7171,6 +7236,22 @@ impl<'s> Interp<'s> {
         if let Some(method) = &super_method {
             return self.call_super(f, method, args, kwargs, depth);
         }
+        // `token_module.add_token(t)` with a module held in a variable.
+        if let Some((Some(Value::Module(m)), method)) = &receiver
+            && dotted(&call.func)
+                .filter(|p| !shadowed(f, p[0]))
+                .and_then(|p| self.resolve_in(f, &p))
+                .is_none()
+        {
+            let full = format!("{m}.{method}");
+            return match self.symbol_value(&full, true, depth)? {
+                Some(Some(v)) => self.call_value(&v, args, kwargs, depth),
+                Some(None) => Ok(None),
+                None => Ok(self.unknown(format!(
+                    "attribute .{method} of module {m} is outside the simulation subset"
+                ))),
+            };
+        }
         if let Some((Some(cv @ (Value::Class(_) | Value::Func(_))), method)) = &receiver {
             // `cls.create(...)`, `Version.parse(...)`, `func.attr(...)`.
             if let Value::Class(c) = cv {
@@ -9661,6 +9742,7 @@ fn has_dict(v: &Value) -> bool {
             | Value::New(_)
             | Value::Coro(_)
             | Value::Gen(_)
+            | Value::Module(_)
     )
 }
 

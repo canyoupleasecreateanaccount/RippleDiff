@@ -311,7 +311,9 @@ pub fn to_json(v: &Value) -> serde_json::Value {
         Value::Tuple(items) => {
             serde_json::json!({ "tuple": items.iter().map(to_json).collect::<Vec<_>>() })
         }
-        Value::Gen(_) | Value::Coro(_) => serde_json::Value::String(v.to_string()),
+        Value::Gen(_) | Value::Coro(_) | Value::Module(_) => {
+            serde_json::Value::String(v.to_string())
+        }
         // Items in a canonical order: CPython's iteration order is not modeled.
         Value::Set(items, frozen) => {
             let mut items: Vec<serde_json::Value> = items.borrow().iter().map(to_json).collect();
@@ -866,7 +868,7 @@ fn holds_function(v: &Value) -> bool {
             }
         };
         match v {
-            Value::Func(_) | Value::Coro(_) => true,
+            Value::Func(_) | Value::Coro(_) | Value::Module(_) => true,
             Value::Gen(g) => {
                 let g = g.borrow();
                 g.lazy.is_some()

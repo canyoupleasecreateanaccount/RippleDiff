@@ -136,12 +136,19 @@ impl PythonSnapshot {
                 .iter()
                 .filter_map(|f| scope_of.get(f.as_str()).map(|s| s.module.clone()))
                 .chain(expr_modules.iter().cloned())
+                // Modules a function uses as values (`m = block_token`).
+                .chain(
+                    closure
+                        .iter()
+                        .flat_map(|f| self.named_in(f, |full| self.modules.contains_key(full))),
+                )
                 .collect();
             let mut seen: BTreeSet<String> = BTreeSet::new();
             while let Some(m) = pending.pop() {
                 if !seen.insert(m.clone()) {
                     continue;
                 }
+                expr_modules.insert(m.clone());
                 for full in self.module_expr_refs(&m) {
                     let mut named = vec![full.clone()];
                     if let Some(def) = self.enums.records.get(&full) {

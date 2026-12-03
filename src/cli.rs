@@ -1100,7 +1100,7 @@ mod tests {
         };
         let api = |op: &str| {
             format!(
-                "from pkg.tables import TABLE, FLAGS\n\n\ndef lookup(n, b):\n    return TABLE.get(n) {op} 1, FLAGS[b].v\n"
+                "from pkg import tables\nfrom pkg.tables import TABLE, FLAGS\n\n\ndef lookup(n, b):\n    mod = tables\n    return TABLE.get(n) {op} 1, FLAGS[b].v, mod.build(3)[2], mod.__name__\n"
             )
         };
         std::fs::write(pkg.join("api.py"), api("+")).unwrap();
@@ -1127,6 +1127,10 @@ mod tests {
         let bundled = serde_json::to_value(simulation::run(&spec, &bb, &ba).unwrap()).unwrap();
         assert_eq!(native, bundled);
         let text = native.to_string();
-        assert!(text.contains("10") && text.contains("8"), "{text}");
+        assert!(
+            text.contains("(10, False, 4, 'pkg.tables')")
+                && text.contains("(8, False, 4, 'pkg.tables')"),
+            "{text}"
+        );
     }
 }

@@ -548,6 +548,9 @@ impl<'a, 'c> Analysis<'a, 'c> {
                                         o.class == "object" || e.record_def(&o.class).is_some()
                                     })
                                     || e.global_initials.contains_key(&full)
+                                    || e.module_exprs.contains_key(&full)
+                                    // `token._root_node = x`: a module global.
+                                    || e.modules.contains(&full)
                             });
                 }
                 _ => return false,

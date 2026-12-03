@@ -168,11 +168,20 @@ Any other module name assigned once and never changed in place
 (`TABLE = build_table()`, `FLAGS = {True: ON, False: OFF}`, `DEBUG =
 os.getenv(...) == "1"`) is computed from its expression the first time a
 run reads it, as the import would have, and kept for the rest of the run.
-A name that a decorator, an attribute store or a method call run at
-import time may change (`REGISTRY` filled by `@register`, `app.config =
-...`), in any module, is not computed and stays unknown; so is one whose
-expression is unknown, with the reason (`module-level X: ...`). The report
-bundle carries the modules those expressions need.
+Changes made while functions run are kept for the rest of the run
+(`_cache[k] = v`, `_registry.add(x)`). A name whose object may change at
+import time, in any module (`REGISTRY` filled by `@register`, a store or
+method call at module level or in a class body, or in a function or
+class used at import time, such as `setup()` called at module level), is
+not computed or built and stays unknown, as is one whose expression is
+unknown, with the reason (`module-level X: ...`). The report bundle
+carries the modules those expressions need.
+
+Modules of the analyzed code are values (`token_module = block_token`,
+`token_module.add_token(t)`, `mod.__name__`); assigning a module
+attribute (`token._root_node = self`) sets that module's global for the
+rest of the run. A module's repr includes its file path in CPython and is
+not compared.
 
 ## Inputs Explore builds
 

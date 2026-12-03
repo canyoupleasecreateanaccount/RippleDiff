@@ -58,6 +58,32 @@ def command(name, arg):
     return COMMANDS[name](arg)
 
 
+class Reg:
+    def __init__(self):
+        self.items = []
+
+    def add(self, x):
+        self.items.append(x)
+        return x
+
+
+# Changed only while functions run: built once per run, changes kept.
+_reg = Reg()
+_cache = {}
+
+
+def cached(k):
+    if k not in _cache:
+        _cache[k] = k * 2
+    return _cache[k], len(_cache)
+
+
+def reg(x):
+    _reg.add(x)
+    _reg.add(x + 1)
+    return _reg.items
+
+
 CASES = [
     ("to_filter", [True]),
     ("to_filter", [False]),
@@ -66,4 +92,6 @@ CASES = [
     ("command", ["run", "abc"]),
     ("command", ["show", "abc"]),
     ("command", ["nope", "abc"]),
+    ("cached", [2]),
+    ("reg", [1]),
 ]

@@ -8226,7 +8226,7 @@ pub const CLOCK_CALLS: &[&str] = &[
 ];
 
 /// `decimal.ROUND_HALF_UP` and friends are plain strings.
-fn stdlib_constant(full: &str) -> Option<Value> {
+pub(super) fn stdlib_constant(full: &str) -> Option<Value> {
     match full {
         "math.pi" => return Some(Value::Float(std::f64::consts::PI)),
         "math.e" => return Some(Value::Float(std::f64::consts::E)),

@@ -47,6 +47,14 @@ pub enum Lit {
     Set(Vec<Lit>, bool),
     /// A builtin type as a value (`string_types = (str,)`).
     Class(String),
+    /// A member of an Enum class of the analyzed code.
+    Enum {
+        class: String,
+        name: String,
+        kind: EnumKind,
+        mixin: bool,
+        member: Option<Box<Lit>>,
+    },
 }
 
 impl Lit {
@@ -61,6 +69,19 @@ impl Lit {
             Lit::List(items) => Value::list(items.iter().map(Lit::value).collect()),
             Lit::Tuple(items) => Value::tuple(items.iter().map(Lit::value).collect()),
             Lit::Class(c) => Value::Class(c.as_str().into()),
+            Lit::Enum {
+                class,
+                name,
+                kind,
+                mixin,
+                member,
+            } => Value::Enum(Rc::new(EnumMember {
+                class: class.clone(),
+                name: name.clone(),
+                kind: *kind,
+                mixin: *mixin,
+                value: member.as_ref().map(|m| m.value()),
+            })),
             Lit::Dict(items) => {
                 Value::dict(items.iter().map(|(k, v)| (k.value(), v.value())).collect())
             }
@@ -438,6 +459,27 @@ fn const_eval(
     {
         return Some(Value::Class(n.id.as_str().into()));
     }
+    // `Color.RED`: Enum members (found after the classes are known).
+    if let Some(parts) = dotted(expr)
+        && parts.len() > 1
+        && let Some(l) = known.get(&parts.join("."))
+    {
+        return Some(l.value());
+    }
+    // `sys.platform`, `os.sep`, `math.pi`, `from os import sep`: the
+    // platform the simulation assumes.
+    if let Some(parts) = dotted(expr)
+        && !known.contains_key(parts[0])
+        && let Some(root) = aliases.get(parts[0])
+    {
+        let full = std::iter::once(root.as_str())
+            .chain(parts[1..].iter().copied())
+            .collect::<Vec<_>>()
+            .join(".");
+        if let Some(v) = super::eval::stdlib_constant(&full) {
+            return Some(v);
+        }
+    }
     let flow = match expr {
         Expr::Call(c) => {
             // tuple(...), list(...), len(...), sorted(...) of constants.
@@ -693,8 +735,17 @@ impl Lit {
             ]),
             Value::TimeDelta(d) => Lit::TimeDelta([d.days, d.seconds, d.micro]),
             Value::Class(c) if BUILTIN_TYPES.contains(&&**c) => Lit::Class(c.to_string()),
-            Value::Enum(_)
-            | Value::Range(..)
+            Value::Enum(m) => Lit::Enum {
+                class: m.class.clone(),
+                name: m.name.clone(),
+                kind: m.kind,
+                mixin: m.mixin,
+                member: match &m.value {
+                    Some(v) => Some(Box::new(Lit::from_value(v)?)),
+                    None => None,
+                },
+            },
+            Value::Range(..)
             | Value::View(..)
             | Value::Object(_)
             | Value::Class(_)
@@ -706,12 +757,21 @@ impl Lit {
 }
 
 fn module_constants(m: &ParsedModule, aliases: &BTreeMap<String, String>) -> BTreeMap<String, Lit> {
+    module_constants_with(m, aliases, &BTreeMap::new())
+}
+
+/// `module_constants`, with dotted names (`Color.RED`) known beforehand.
+fn module_constants_with(
+    m: &ParsedModule,
+    aliases: &BTreeMap<String, String>,
+    seed: &BTreeMap<String, Lit>,
+) -> BTreeMap<String, Lit> {
     use ruff_python_ast::visitor::Visitor;
     let mut stores = Stores::default();
     for stmt in super::effective_body(&m.ast.body) {
         stores.visit_stmt(stmt);
     }
-    let mut out = BTreeMap::new();
+    let mut out = seed.clone();
     for stmt in super::effective_body(&m.ast.body) {
         let (name, value) = match stmt {
             Stmt::Assign(a) => match a.targets.as_slice() {
@@ -737,6 +797,7 @@ fn module_constants(m: &ParsedModule, aliases: &BTreeMap<String, String>) -> BTr
             out.insert(name.to_owned(), Lit::Bool(b));
         }
     }
+    out.retain(|k, _| !k.contains('.'));
     out
 }
 
@@ -1163,6 +1224,40 @@ impl EnumIndex {
             }
             if index.classes.len() == before {
                 break;
+            }
+        }
+        // Module constants that hold Enum members (`DEFAULT = Color.RED`,
+        // `{"a": Color.RED}`), now that the Enum classes are known.
+        if !index.classes.is_empty() {
+            for (name, m) in modules {
+                let Some(aliases) = index.aliases.get(name) else {
+                    continue;
+                };
+                let mut seed = BTreeMap::new();
+                let locals = aliases.iter().map(|(l, f)| (l.clone(), f.clone())).chain(
+                    index.classes.keys().filter_map(|c| {
+                        let (module, local) = c.rsplit_once('.')?;
+                        (module == name).then(|| (local.to_owned(), c.clone()))
+                    }),
+                );
+                for (local, full) in locals {
+                    let Some(def) = index.classes.get(&full) else {
+                        continue;
+                    };
+                    for mem in &def.members {
+                        if let Some(v) = index.member(&full, &mem.name)
+                            && let Some(l) = Lit::from_value(&v)
+                        {
+                            seed.insert(format!("{local}.{}", mem.name), l);
+                        }
+                    }
+                }
+                if seed.is_empty() {
+                    continue;
+                }
+                for (k, v) in module_constants_with(m, aliases, &seed) {
+                    index.constants.entry(format!("{name}.{k}")).or_insert(v);
+                }
             }
         }
         for (name, m) in modules {

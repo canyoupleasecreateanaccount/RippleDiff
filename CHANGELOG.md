@@ -4,6 +4,7 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ## Unreleased
 
+- Module constants built from platform constants (`WINDOWS = sys.platform == "win32"`, `os.sep`, `from os import sep`) and from Enum members (`DEFAULT = Color.RED`, `{"red": Color.RED}`, `(Level.LOW, Level.HIGH)`) are known (environment and constants batteries).
 - A callee that stops before finishing after receiving an object no longer stops the caller when, from where it stopped, it only assigns attributes of that parameter (`state.token = ...`, `self.count += 1`): those attributes become unknown and the object's other attributes stay known (stopped attribute stores battery).
 - `next()` and `iter()` call `__next__`/`__iter__` of objects of the analyzed code (`next(obj, default)` included) instead of raising `TypeError` (object iterators battery). Fixed: setting an attribute of a function, class or enum member (`func.jinja_pass_arg = ...` in decorators) raised a false `AttributeError`; it is now unknown. `obj.attr += x` on an attribute whose value is unknown raised a false `AttributeError` (rich `Emoji`); it is now unknown.
 - Fixed: a class attribute whose value is not a constant (`default_serializer = json`) raised `AttributeError` when read through an instance; it is now unknown (itsdangerous). "N possible call targets" reasons name the call.

@@ -6,6 +6,14 @@ import os
 import string
 import sys
 import warnings
+from os import sep as SEP
+
+WINDOWS = sys.platform == "win32"
+POSIX = os.name == "posix"
+IS_BIG = sys.maxsize > 2**32
+PATH_SEP = os.sep + os.sep
+LETTERS = string.ascii_lowercase[:3]
+JOINER = SEP if not WINDOWS else "\\"
 
 
 def m_environ(k):
@@ -76,7 +84,20 @@ def m_string(s):
     return [c for c in s if c in string.ascii_letters + string.digits], string.punctuation, string.whitespace, string.printable
 
 
+
+def m_const_windows(x):
+    if WINDOWS:
+        return "win"
+    return x
+
+
+def m_const_misc():
+    return POSIX, IS_BIG, PATH_SEP, LETTERS, JOINER
+
+
 CASES = [
+    ("m_const_windows", ["posix"]),
+    ("m_const_misc", []),
     ("m_environ_in", ["RIPPLEDIFF_NOT_SET"]),
     ("m_environ_key", ["RIPPLEDIFF_NOT_SET"]),
     ("m_environ_set", ["RIPPLEDIFF_TMP_KEY"]),

@@ -54,6 +54,27 @@ class Planet(Enum):
     EARTH = (5.97e24, 6.37e6)
 
 
+DEFAULT_COLOR = Color.GREEN
+ALIAS_COLOR = Color.CRIMSON
+COLOR_NAMES = {"red": Color.RED, "blue": Color.BLUE}
+LEVELS = (Level.LOW, Level.HIGH)
+TOP = Level.HIGH + 1
+WARM = {Color.RED, Color.CRIMSON}
+
+
+def enum_default(name):
+    return COLOR_NAMES.get(name, DEFAULT_COLOR)
+
+
+def enum_identity(name):
+    c = COLOR_NAMES.get(name)
+    return c is Color.RED, ALIAS_COLOR is Color.RED, c in WARM
+
+
+def enum_levels(n):
+    return [lv for lv in LEVELS if lv >= n], TOP, repr(DEFAULT_COLOR)
+
+
 class Config:
     RATE = 0.25
     LIMIT = BASE * 3
@@ -105,6 +126,11 @@ def decimal_bad(x):
 
 
 CASES = [
+    ("enum_default", ["red"]),
+    ("enum_default", ["x"]),
+    ("enum_identity", ["red"]),
+    ("enum_identity", ["blue"]),
+    ("enum_levels", [2]),
     ("constants", [4]),
     ("enums", [2]),
     ("enum_error", [1]),

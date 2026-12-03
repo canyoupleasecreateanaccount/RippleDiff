@@ -1401,6 +1401,10 @@ impl<'s> Interp<'s> {
                     let Some(Value::Object(o)) = self.eval(f, &at.value, depth)? else {
                         return Ok(Ctl::Blocked("augmented assignment to an attribute of an unknown or non-object value".into()));
                     };
+                    if let Some(why) = o.unknown_reason(at.attr.id.as_str()) {
+                        self.unknown(why.clone());
+                        return Ok(Ctl::Blocked(why));
+                    }
                     let Some(old) = o.get(at.attr.id.as_str()) else {
                         return Err(Abort::Raise {
                             exc: "AttributeError".into(),

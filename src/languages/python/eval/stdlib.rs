@@ -22,6 +22,7 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "inspect.isclass",
     "inspect.isfunction",
     "inspect.ismethod",
+    "re.escape",
     "posixpath.join",
     "posixpath.basename",
     "posixpath.dirname",
@@ -183,6 +184,25 @@ impl Interp<'_> {
             .or_else(|| (name == "os.fspath").then_some("fspath"))
         {
             return posix_path(func, &args).map(Some);
+        }
+        // `re.escape`: CPython 3.7+ escapes these characters only.
+        if name == "re.escape" {
+            return match args.as_slice() {
+                [Value::Str(s)] => {
+                    let mut out = String::with_capacity(s.len());
+                    for c in s.chars() {
+                        if "()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c".contains(c) {
+                            out.push('\\');
+                        }
+                        out.push(c);
+                    }
+                    Ok(Some(Value::str(&out)))
+                }
+                _ => {
+                    Ok(self
+                        .unknown("re.escape() of a non-str value is outside the simulation subset"))
+                }
+            };
         }
         if let Some(pred) = name.strip_prefix("inspect.") {
             let [v] = args.as_slice() else {

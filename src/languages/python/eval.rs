@@ -8147,6 +8147,27 @@ impl<'s> Interp<'s> {
             }
             return self.invoke(&callee, Binding::Call { args, kwargs }, depth + 1);
         }
+        // A `typing.NewType` is the identity at run time.
+        if callee == "typing.NewType.__call__"
+            && let ([Some(v)], true) = (args.as_slice(), kwargs.is_empty())
+        {
+            return Ok(Some(v.clone()));
+        }
+        // `sys.exit(code)` raises SystemExit.
+        if callee == "sys.exit" && kwargs.is_empty() && args.len() <= 1 {
+            let msg = match args.first() {
+                None | Some(Some(Value::None)) => String::new(),
+                Some(Some(v)) => match value::to_str(v) {
+                    Some(m) => m,
+                    None => return Ok(self.unknown("sys.exit() of this value")),
+                },
+                Some(None) => return Ok(None),
+            };
+            return Err(Abort::Raise {
+                exc: "SystemExit".into(),
+                msg,
+            });
+        }
         // A logger method PyCG resolved statically (`self.log.debug(...)`).
         if let Some(m) = callee.strip_prefix("logging.Logger.")
             && LOGGER_NOOPS.contains(&m)

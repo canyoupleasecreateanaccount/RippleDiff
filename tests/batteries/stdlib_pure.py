@@ -1,11 +1,15 @@
 """Pure standard-library functions: functools.reduce, itertools, copy,
 json and the dataclasses helpers; groups of a groupby that its iterator
-moved past, generators that raise inside itertools, str() of KeyError."""
+moved past, generators that raise inside itertools, str() of KeyError;
+re.escape, typing.NewType and sys.exit."""
 
 import copy
 import functools
 import itertools
 import json
+import re
+import sys
+from typing import NewType
 from dataclasses import asdict, astuple, dataclass, field, is_dataclass, replace
 from functools import reduce
 from itertools import chain, groupby, islice
@@ -340,7 +344,30 @@ def resume_next(xs):
     return a, list(g)
 
 
+UserId = NewType("UserId", int)
+
+
+def escaped(s):
+    return re.escape(s)
+
+
+def new_type(n):
+    return UserId(n) + 1
+
+
+def exits(code):
+    try:
+        sys.exit(code)
+    except Exception:
+        return "exception"
+    except SystemExit:
+        return "exit"
+
+
 CASES = [
+    ("escaped", ["a.b*c d-e\t#&~_x"]),
+    ("new_type", [3]),
+    ("exits", [2]),
     ("as_values", [[[2], {"b": 1, "a": 2}, "s"]]),
     ("reduce_value", [[[1, 2], ["a", "b", "c"]]]),
     ("reduce_sum", [[1, 2, 3, 4]]),

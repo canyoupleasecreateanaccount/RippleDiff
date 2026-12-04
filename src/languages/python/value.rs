@@ -1004,7 +1004,20 @@ impl Value {
             },
             Value::Range(..) => "range",
             Value::View(k, _) => k.name(),
-            Value::Object(_) => "object",
+            // Objects the evaluator builds for the standard library show
+            // their class, as `type(x).__name__` does.
+            Value::Object(o) => match o.class.as_str() {
+                "inspect.FullArgSpec" => "FullArgSpec",
+                "inspect.Signature" => "Signature",
+                "inspect.Parameter" => "Parameter",
+                "io.StringIO" => "StringIO",
+                "io.BytesIO" => "BytesIO",
+                "asyncio.Lock" => "Lock",
+                "asyncio.Event" => "Event",
+                "asyncio.Semaphore" => "Semaphore",
+                "asyncio.BoundedSemaphore" => "BoundedSemaphore",
+                _ => "object",
+            },
             Value::Decimal(_) => "decimal",
             Value::Date(_) => "date",
             Value::DateTime(_) => "datetime",
@@ -1541,6 +1554,8 @@ pub fn to_str(v: &Value) -> Option<String> {
     match v {
         Value::Str(s) => Some(s.to_string()),
         Value::Bytes(b) => Some(super::bytes::repr(b)),
+        // `inspect.Parameter.KEYWORD_ONLY` formats as its name.
+        Value::Enum(m) if m.class == "inspect._ParameterKind" => Some(m.name.clone()),
         Value::Enum(m) => match m.kind {
             // Python 3.11+: IntEnum/StrEnum format as their value; plain Enum
             // and mixins as `Class.MEMBER`.

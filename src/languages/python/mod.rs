@@ -1140,9 +1140,25 @@ pub fn analyze(
             order: Order::Canonical,
         };
         let mut warnings = Vec::new();
-        let analysed = analyse(&request, &cwd, &mut |w| {
-            warnings.push(w.to_string_lossy().into_owned())
-        })
+        // An internal assertion of PyCG on unusual code is an analysis error,
+        // not a crash of the whole run.
+        let analysed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            analyse(&request, &cwd, &mut |w| {
+                warnings.push(w.to_string_lossy().into_owned())
+            })
+        }))
+        .map_err(|p| {
+            let msg = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_default();
+            let first = msg.lines().next().unwrap_or("").to_owned();
+            anyhow!(
+                "call graph analysis failed ({}): PyCG stopped on an internal error: {first}",
+                side.name()
+            )
+        })?
         .map_err(|e| anyhow!("call graph analysis failed ({}): {e}", side.name()))?;
         // Paths relative to the snapshot, not its temporary checkout.
         let prefix = format!("{}/", dir.display());

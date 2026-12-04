@@ -5468,6 +5468,77 @@ fn exploration_builds_abstract_receivers_from_a_subclass() {
 }
 
 #[test]
+fn exploration_types_constructor_parameters_from_attribute_use() {
+    // `self.opts = opts` in `__init__` and `self.opts.get(...)` in a method:
+    // Explore builds `opts` as a dict, not a str.
+    let before = "class Conf:\n    def __init__(self, opts):\n        self.opts = opts\n\n    def width(self):\n        return self.opts.get('width', 80)\n";
+    let after = before.replace("80", "100");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.Conf.width")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}
+
+#[test]
+fn module_name_and_file_are_known() {
+    // `__name__` is the module's name and `__file__` its path under
+    // `/checkout`.
+    let before =
+        "import os\n\n\ndef where(k):\n    return __name__, os.path.basename(__file__), k\n";
+    let after = before.replace(", k\n", ", k + 1\n");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(out.path().join("r/analysis.json")).unwrap();
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.where")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(text.contains("('m', 'm.py', "), "{ex:#}");
+}
+
+#[test]
 fn exploration_compares_returned_functions_by_code() {
     // A returned closure is never `==` across versions, but it behaves the
     // same when the code it can run is unchanged and what it captured is
@@ -5511,6 +5582,28 @@ fn exploration_compares_returned_functions_by_code() {
     let ex = find("m.make2");
     assert_eq!(ex["counts"]["same"], 0, "{ex:#}");
     assert!(ex["counts"]["unknown"].as_u64().unwrap() > 0, "{ex:#}");
+}
+
+#[test]
+fn six_compat_calls_are_computed() {
+    // Expected value from CPython with six 1.17 (the full battery is
+    // tests/batteries/third_party/six_compat.py).
+    let module = "import six\n\n\ndef run(i):\n    d = {'a': i}\n    return [six.ensure_binary('h\\xe9'), six.ensure_str(b'x'), isinstance('s', six.string_types), six.PY3, sorted(six.iteritems(d))]\n";
+    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
+    let out = tempfile::tempdir().unwrap();
+    let s = write_scenario(
+        out.path(),
+        "c.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "c", "entry": "m.run", "inputs": {"i": 3}}),
+    );
+    let (o, r) = run_scenarios(&repo, &out.path().join("r"), &[s]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let run = &r["scenario_runs"][0]["after"];
+    assert_eq!(run["status"], "VALUE", "{run}");
+    assert_eq!(
+        run["result"]["repr"], r#"[b'h\xc3\xa9', 'x', True, True, [('a', 3)]]"#,
+        "{run}"
+    );
 }
 
 #[test]

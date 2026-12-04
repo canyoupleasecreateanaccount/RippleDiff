@@ -28,6 +28,7 @@ use ruff_text_size::{Ranged, TextRange};
 mod asyncprim;
 mod iobuf;
 mod re_calls;
+mod signature;
 mod stdlib;
 pub use re_calls::RE_CALLS;
 pub use stdlib::{COLLECTION_CALLS, PURE_STDLIB_CALLS};
@@ -1274,14 +1275,19 @@ impl<'s> Interp<'s> {
             partial_kwargs: Vec::new(),
             attrs: Default::default(),
         }));
+        let saved = self.reason.take();
         for d in def.decorator_list.iter().rev() {
             if is_method_kind_decorator(&d.expression) {
                 continue;
             }
             match self.decorate_static(&module_name, &d.expression, value, depth)? {
                 Some(v) => value = v,
+                // `self.reason` holds why the decorator gave no value.
                 None => return Ok(Err(module.text[d.expression.range()].to_owned())),
             }
+        }
+        if self.reason.is_none() {
+            self.reason = saved;
         }
         Ok(Ok(value))
     }
@@ -1318,9 +1324,11 @@ impl<'s> Interp<'s> {
             let value = match self.decorated(symbol, depth)? {
                 Ok(v) => v,
                 Err(text) => {
-                    return Ok(self.unknown(format!(
-                        "decorator @{text} is outside the simulation subset"
-                    )));
+                    let why = match self.reason.take() {
+                        Some(r) => format!("decorator @{text} could not be applied ({r})"),
+                        None => format!("decorator @{text} is outside the simulation subset"),
+                    };
+                    return Ok(self.unknown(why));
                 }
             };
             let (args, kwargs) = match binding {
@@ -3006,6 +3014,19 @@ impl<'s> Interp<'s> {
                         && let Some(v) = self.module_value(&full, depth)? =>
                     {
                         Ok(v)
+                    }
+                    // The module's own name, and its file under the checkout
+                    // root `/checkout` (the same place in both versions).
+                    None if n.id.as_str() == "__name__" && !f.module_name.is_empty() => {
+                        Ok(Some(Value::str(&f.module_name)))
+                    }
+                    None if n.id.as_str() == "__file__"
+                        && let Some(m) = self.snap.parsed_module(&f.module_name) =>
+                    {
+                        Ok(Some(Value::str(&format!(
+                            "/checkout/{}",
+                            m.path.trim_start_matches("./")
+                        ))))
                     }
                     None if self.name_value(f, n.id.as_str()).is_some() => {
                         Ok(self.name_value(f, n.id.as_str()))
@@ -5481,19 +5502,30 @@ impl<'s> Interp<'s> {
         if full.as_deref().is_some_and(is_identity_decorator) {
             return Ok(Some(func));
         }
-        let Some(full) = full.filter(|s| self.snap.function(s).is_some()) else {
+        let Some(full) = full else {
             return Ok(None);
         };
-        let factory = Value::Func(std::rc::Rc::new(value::FuncVal {
-            symbol: full,
-            captured: Vec::new(),
-            bound: None,
-            raw: false,
-            lambda: None,
-            partial: Vec::new(),
-            partial_kwargs: Vec::new(),
-            attrs: Default::default(),
-        }));
+        let factory = if self.snap.function(&full).is_some() {
+            Value::Func(std::rc::Rc::new(value::FuncVal {
+                symbol: full,
+                captured: Vec::new(),
+                bound: None,
+                raw: false,
+                lambda: None,
+                partial: Vec::new(),
+                partial_kwargs: Vec::new(),
+                attrs: Default::default(),
+            }))
+        } else if self.snap.enums().record_def(&full).is_some() {
+            // A class used as a decorator (`@cached`, `@dispatch(...)`).
+            Value::Class(full.as_str().into())
+        } else {
+            // A module-level object with `__call__` (`deprecated = Handler()`).
+            match self.module_value(&full, depth)? {
+                Some(Some(v @ Value::Object(_))) => v,
+                _ => return Ok(None),
+            }
+        };
         let decorator = match call {
             None => factory,
             Some(c) => {
@@ -6017,6 +6049,55 @@ impl<'s> Interp<'s> {
 
     /// Calls that make or use an opaque standard-library object: `Some`
     /// with the result, `None` when the call is something else.
+    /// `six.ensure_binary`, `ensure_str`, `ensure_text`, `iteritems`, ...
+    fn six_call(&mut self, func: &str, args: Vec<Value>, kwargs: Vec<(String, Value)>) -> R<Val> {
+        let not_expecting = |v: &Value| Abort::Raise {
+            exc: "TypeError".into(),
+            msg: format!("not expecting type '<class '{}'>'", v.type_name()),
+        };
+        let (first, rest) = match args.split_first() {
+            Some((a, rest)) => (a.clone(), rest.to_vec()),
+            None => return Ok(self.unknown(format!("six.{func}() without arguments"))),
+        };
+        match (func, &first) {
+            ("ensure_binary", Value::Bytes(_)) => Ok(Some(first)),
+            ("ensure_binary", Value::Str(s)) => self.flow(super::bytes::encode(s, &rest, &kwargs)),
+            ("ensure_str" | "ensure_text", Value::Str(_)) => Ok(Some(first)),
+            ("ensure_str" | "ensure_text", Value::Bytes(b)) => {
+                self.flow(super::bytes::decode(b, &rest, &kwargs))
+            }
+            ("ensure_binary" | "ensure_str" | "ensure_text", other) => Err(not_expecting(other)),
+            ("u", Value::Str(_)) if rest.is_empty() => Ok(Some(first)),
+            ("b", Value::Str(s)) if rest.is_empty() => {
+                self.flow(super::bytes::encode(s, &[Value::str("latin-1")], &[]))
+            }
+            ("iteritems" | "iterkeys" | "itervalues", Value::Dict(d))
+                if rest.is_empty() && kwargs.is_empty() =>
+            {
+                // An iterator over a copy: a dict changed while iterated is
+                // an error in Python, which the run would not see.
+                let items: Vec<Value> = d
+                    .borrow()
+                    .iter()
+                    .map(|(k, v)| match func {
+                        "iteritems" => Value::tuple(vec![k.clone(), v.clone()]),
+                        "iterkeys" => k.clone(),
+                        _ => v.clone(),
+                    })
+                    .collect();
+                let name = match func {
+                    "iteritems" => "dict_itemiterator",
+                    "iterkeys" => "dict_keyiterator",
+                    _ => "dict_valueiterator",
+                };
+                Ok(Some(Value::generator(name, items, value::GenEnd::Done)))
+            }
+            _ => Ok(self.unknown(format!(
+                "six.{func}() with these arguments is outside the simulation subset"
+            ))),
+        }
+    }
+
     /// `io.StringIO` and `io.BytesIO`: an in-memory buffer and a position.
     fn io_buffer_call(
         &mut self,
@@ -7905,6 +7986,64 @@ impl<'s> Interp<'s> {
         call: &ast::ExprCall,
         depth: usize,
     ) -> R<Val> {
+        // `sys.exc_info()`: the exception this frame's `except` block handles.
+        if call.arguments.is_empty()
+            && dotted(&call.func)
+                .filter(|p| !shadowed(f, p[0]))
+                .and_then(|p| self.resolve_in(f, &p))
+                .as_deref()
+                == Some("sys.exc_info")
+        {
+            return Ok(match f.handling.clone() {
+                Some((exc, msg)) => {
+                    let short = exc.rsplit('.').next().unwrap_or(&exc).to_owned();
+                    let ty = if is_known_exception(&short) || self.snap.enums().records.contains_key(&exc) {
+                        Some(Value::Class(exc.as_str().into()))
+                    } else {
+                        None
+                    };
+                    match (ty, self.exception_value(&exc, &msg)) {
+                        (Some(ty), Some(v)) => Some(Value::tuple(vec![ty, v, value::plain_object("traceback")])),
+                        _ => self.unknown("sys.exc_info() of this exception is outside the simulation subset"),
+                    }
+                }
+                // The entry is not called from an `except` block.
+                None if depth == 0 => Some(Value::tuple(vec![Value::None, Value::None, Value::None])),
+                None => self.unknown(
+                    "sys.exc_info() outside an except block reads the caller's exception, which is not modeled",
+                ),
+            });
+        }
+        // The `six` compatibility package on Python 3.
+        if let Some(func) = dotted(&call.func)
+            .filter(|p| !shadowed(f, p[0]))
+            .and_then(|p| self.resolve_in(f, &p))
+            .and_then(|full| full.strip_prefix("six.").map(str::to_owned))
+            .filter(|_| !self.snap.enums().modules.contains("six"))
+            && SIX_CALLS.contains(&func.as_str())
+        {
+            let mut args = Vec::new();
+            for a in call.arguments.args.iter() {
+                if matches!(a, Expr::Starred(_)) {
+                    return Ok(self.unknown("six with *args is outside the simulation subset"));
+                }
+                match self.eval(f, a, depth)? {
+                    Some(v) => args.push(v),
+                    None => return Ok(None),
+                }
+            }
+            let mut kwargs = Vec::new();
+            for k in call.arguments.keywords.iter() {
+                let Some(name) = &k.arg else {
+                    return Ok(self.unknown("six with **kwargs is outside the simulation subset"));
+                };
+                match self.eval(f, &k.value, depth)? {
+                    Some(v) => kwargs.push((name.id.to_string(), v)),
+                    None => return Ok(None),
+                }
+            }
+            return self.six_call(&func, args, kwargs);
+        }
         // Python evaluates the callee expression, then arguments left to right.
         // `Color(value)`: look up an Enum member by value.
         let enum_class = dotted(&call.func)
@@ -9617,8 +9756,42 @@ pub fn environment_values(name: &str, ty: &str) -> Vec<Value> {
 }
 
 /// `decimal.ROUND_HALF_UP` and friends are plain strings.
+/// Functions of the `six` package the evaluator computes.
+const SIX_CALLS: &[&str] = &[
+    "ensure_binary",
+    "ensure_str",
+    "ensure_text",
+    "u",
+    "b",
+    "iteritems",
+    "iterkeys",
+    "itervalues",
+];
+
+/// Constants of the `six` package on Python 3.
+fn six_constant(full: &str) -> Option<Value> {
+    let class = |c: &str| Value::Class(c.into());
+    Some(match full.strip_prefix("six.")? {
+        "PY2" => Value::Bool(false),
+        "PY3" | "PY34" => Value::Bool(true),
+        "text_type" => class("str"),
+        "binary_type" => class("bytes"),
+        "string_types" => Value::tuple(vec![class("str")]),
+        "integer_types" => Value::tuple(vec![class("int")]),
+        "class_types" => Value::tuple(vec![class("type")]),
+        "MAXSIZE" => Value::Int(i64::MAX),
+        _ => return None,
+    })
+}
+
 pub(super) fn stdlib_constant(full: &str) -> Option<Value> {
+    if let Some(v) = six_constant(full) {
+        return Some(v);
+    }
     if let Some(v) = re_calls::re_constant(full) {
+        return Some(v);
+    }
+    if let Some(v) = signature::constant(full) {
         return Some(v);
     }
     match full {
@@ -9985,6 +10158,7 @@ fn trusted_message(exc: &str, msg: &str) -> bool {
             ("RuntimeError", "Lock is not acquired.")
                 | ("ValueError", "BoundedSemaphore released too many times")
         )
+        || (exc == "TypeError" && msg.starts_with("not expecting type '<class '"))
         || (exc == "TypeError"
             && (msg.starts_with("string argument expected, got '")
                 || msg.starts_with("a bytes-like object is required, not '")))
@@ -11228,6 +11402,7 @@ fn is_opaque_stdlib_object(class: &str) -> bool {
             | "io.StringIO"
             | "io.BytesIO"
             | asyncprim::AWAITABLE
+            | "traceback"
     )
 }
 

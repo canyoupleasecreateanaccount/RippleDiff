@@ -22,6 +22,8 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "posixpath.abspath",
     "os.fspath",
     "inspect.isclass",
+    "inspect.signature",
+    "inspect.getfullargspec",
     "inspect.isfunction",
     "inspect.ismethod",
     "inspect.isroutine",
@@ -210,6 +212,9 @@ impl Interp<'_> {
                         .unknown("re.escape() of a non-str value is outside the simulation subset"))
                 }
             };
+        }
+        if matches!(name, "inspect.signature" | "inspect.getfullargspec") {
+            return Ok(self.signature_call(name, &args, &kwargs));
         }
         if let Some(pred) = name.strip_prefix("inspect.") {
             let [v] = args.as_slice() else {

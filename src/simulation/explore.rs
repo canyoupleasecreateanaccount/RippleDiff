@@ -1118,6 +1118,55 @@ fn forwarded_to<'e>(
     out
 }
 
+/// The type a constructor parameter stored as `self.attr = param` is used
+/// as in the class's methods (the most common answer).
+fn ctor_param_usage(
+    env: &dyn SimEnv,
+    class: &str,
+    init: &StmtFunctionDef,
+    param: &str,
+) -> Option<String> {
+    let first = |d: &StmtFunctionDef| {
+        let p = &d.parameters;
+        p.posonlyargs
+            .iter()
+            .chain(p.args.iter())
+            .next()
+            .map(|x| x.parameter.name.id.to_string())
+    };
+    let me = first(init)?;
+    let attr = init.body.iter().find_map(|stmt| match stmt {
+        Stmt::Assign(a) => match (a.targets.as_slice(), a.value.as_ref()) {
+            ([Expr::Attribute(t)], Expr::Name(v))
+                if v.id.as_str() == param
+                    && matches!(t.value.as_ref(), Expr::Name(n) if n.id.as_str() == me) =>
+            {
+                Some(t.attr.id.to_string())
+            }
+            _ => None,
+        },
+        _ => None,
+    })?;
+    let rec = env.enums().record_def(class)?;
+    let mut votes: BTreeMap<String, u32> = BTreeMap::new();
+    for name in rec.methods.keys() {
+        if name == "__init__" {
+            continue;
+        }
+        let Some((symbol, _)) = env.enums().find_method(class, name) else {
+            continue;
+        };
+        let Some((d, _, _)) = env.function(&symbol) else {
+            continue;
+        };
+        let Some(me) = first(d) else { continue };
+        if let Some(t) = infer_attribute_usage(d, &me, &attr) {
+            *votes.entry(t).or_default() += 1;
+        }
+    }
+    votes.into_iter().max_by_key(|(_, n)| *n).map(|(t, _)| t)
+}
+
 /// The type an attribute `param.attr` is used as, like `infer_from_usage`.
 fn infer_attribute_usage(def: &StmtFunctionDef, param: &str, attr: &str) -> Option<String> {
     // Rewrite `param.attr` reads as a plain name and reuse the name rules.
@@ -1976,7 +2025,8 @@ fn explore_round(
                     {
                         let pname = pd.parameter.name.id.to_string();
                         let ty = annotation_type(env, &module, pd.parameter.annotation.as_deref())
-                            .or_else(|| infer_from_usage(d, &pname));
+                            .or_else(|| infer_from_usage(d, &pname))
+                            .or_else(|| ctor_param_usage(env, class, d, &pname));
                         let default = pd.default.as_deref().and_then(literal_default);
                         let Some(mut values) =
                             candidates(ty.as_deref(), &lits, 4, &[after, before])

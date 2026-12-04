@@ -150,6 +150,15 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   functions, `warnings.warn`/`simplefilter`/`filterwarnings`,
   `threading.Lock`/`RLock` (`with`, `acquire`, `release`),
   `warnings.catch_warnings()` and `contextlib.nullcontext(x)` in `with`.
+- `inspect.signature`/`getfullargspec` of functions, methods and classes
+  of the analyzed code: names, kinds and literal or constant defaults;
+  annotations are not evaluated (unknown). `sys.exc_info()` inside an
+  `except` block of the running function, and `(None, None, None)` at the
+  entry. `__name__` is the module's name and `__file__` its path under
+  `/checkout`, the same in both versions.
+- The `six` package as on Python 3: `ensure_binary`, `ensure_str`,
+  `ensure_text`, `b`, `u`, `iteritems`/`iterkeys`/`itervalues` and the
+  `PY2`/`PY3`/type constants.
 - In-memory streams: `io.StringIO` and `io.BytesIO` (`write`,
   `writelines`, `getvalue`, `read`, `readline`, `readlines`, `seek`,
   `tell`, `truncate`, `close`, `with`), with CPython's errors.

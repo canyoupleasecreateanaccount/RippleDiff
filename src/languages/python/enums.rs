@@ -13,7 +13,7 @@
 //! resolved through module-level imports and class definitions only:
 //! nothing is executed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use ruff_python_ast::{self as ast, Expr, Number, Stmt, UnaryOp};
@@ -1554,16 +1554,32 @@ impl EnumIndex {
         }
         // Inherit fields, methods and opacity from record bases (nearest first).
         let symbols: Vec<String> = index.records.keys().cloned().collect();
+        let direct: HashMap<String, Vec<String>> = index
+            .records
+            .iter()
+            .map(|(k, r)| (k.clone(), r.bases.clone()))
+            .collect();
         for s in &symbols {
-            let mut chain = Vec::new();
-            let mut cur = index.records[s].bases.first().cloned();
-            while let Some(b) = cur {
-                if chain.contains(&b) || chain.len() > 16 {
-                    break;
+            // Python's method resolution order (C3) over record bases; the
+            // first-base chain when it does not exist.
+            let chain = match c3_mro(s, &direct, 0) {
+                Some(mut mro) => {
+                    mro.remove(0);
+                    mro
                 }
-                cur = index.records.get(&b).and_then(|r| r.bases.first().cloned());
-                chain.push(b);
-            }
+                None => {
+                    let mut chain = Vec::new();
+                    let mut cur = index.records[s].bases.first().cloned();
+                    while let Some(b) = cur {
+                        if chain.contains(&b) || chain.len() > 16 {
+                            break;
+                        }
+                        cur = index.records.get(&b).and_then(|r| r.bases.first().cloned());
+                        chain.push(b);
+                    }
+                    chain
+                }
+            };
             let mut fields: Vec<FieldDef> = Vec::new();
             let mut opaque = index.records[s].opaque.clone();
             let inherited_exception = chain
@@ -2724,4 +2740,44 @@ fn expr_names(e: &Expr) -> Vec<String> {
     let mut v = Names(Vec::new());
     v.visit_expr(e);
     v.0
+}
+
+/// The C3 linearization of `class` over `bases` (direct bases of each
+/// record; other classes end a line). `None` when Python would refuse the
+/// class (inconsistent order) or the hierarchy is too deep.
+fn c3_mro(class: &str, bases: &HashMap<String, Vec<String>>, depth: usize) -> Option<Vec<String>> {
+    if depth > 32 {
+        return None;
+    }
+    let direct = bases.get(class).cloned().unwrap_or_default();
+    let mut seqs: Vec<Vec<String>> = Vec::new();
+    for b in &direct {
+        seqs.push(if bases.contains_key(b) {
+            c3_mro(b, bases, depth + 1)?
+        } else {
+            vec![b.clone()]
+        });
+    }
+    seqs.push(direct);
+    let mut out = vec![class.to_owned()];
+    loop {
+        seqs.retain(|s| !s.is_empty());
+        if seqs.is_empty() {
+            return Some(out);
+        }
+        let head = seqs
+            .iter()
+            .map(|s| &s[0])
+            .find(|h| !seqs.iter().any(|s| s[1..].contains(h)))?
+            .clone();
+        for s in &mut seqs {
+            if s[0] == head {
+                s.remove(0);
+            }
+        }
+        if out.contains(&head) {
+            return None;
+        }
+        out.push(head);
+    }
 }

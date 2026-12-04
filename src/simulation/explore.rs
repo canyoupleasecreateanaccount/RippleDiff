@@ -1805,7 +1805,10 @@ fn explore_round(
     let mut skip_first = false;
     if before.is_method(entry) || after.is_method(entry) {
         match method_kind(after, entry).or_else(|| method_kind(before, entry)) {
-            Some(MethodKind::Instance(class)) => self_class = Some(class),
+            Some(MethodKind::Instance(class)) => {
+                self_class =
+                    Some(concrete_receiver(&class, entry, &[after, before]).unwrap_or(class))
+            }
             Some(MethodKind::Static) => {}
             // `cls` is bound to the class by the evaluator.
             Some(MethodKind::Class) => skip_first = true,
@@ -2531,6 +2534,39 @@ pub(crate) fn method_skip_reason(before: &dyn SimEnv, after: &dyn SimEnv, symbol
         Some(why) => format!("the method's class is outside the simulation subset ({why})"),
         None => "this method's class or kind is outside the simulation subset".into(),
     }
+}
+
+/// For a method of an abstract class, the nearest concrete subclass that
+/// inherits that method in every version: CPython cannot build the class
+/// itself, and the method runs the same on the subclass.
+fn concrete_receiver(class: &str, entry: &str, snaps: &[&dyn SimEnv]) -> Option<String> {
+    if snaps
+        .iter()
+        .all(|e| e.enums().abstract_left(class).is_empty())
+    {
+        return None;
+    }
+    let method = entry.rsplit('.').next()?;
+    let first = snaps.first()?.enums();
+    first
+        .records
+        .iter()
+        .filter_map(|(name, r)| {
+            let pos = r.bases.iter().position(|b| b == class)?;
+            snaps
+                .iter()
+                .all(|e| {
+                    let en = e.enums();
+                    en.record_def(name).is_some_and(|d| d.opaque.is_none())
+                        && en.abstract_left(name).is_empty()
+                        && en
+                            .find_method(name, method)
+                            .is_some_and(|(sym, _)| sym == entry)
+                })
+                .then(|| (pos, name.clone()))
+        })
+        .min()
+        .map(|(_, n)| n)
 }
 
 #[cfg(test)]

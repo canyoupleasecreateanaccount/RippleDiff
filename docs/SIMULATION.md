@@ -142,6 +142,10 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   while abstract methods are left. An Explore input that cannot be built
   in one version (an abstract class, a constructor argument the version
   does not have) makes the case unknown: the entry never runs there.
+- Inherited methods, fields and abstract methods follow Python's method
+  resolution order (C3) over the classes of the analyzed code. Explore
+  builds `self` for a method of an abstract class from the nearest
+  concrete subclass that inherits the method.
 - No effect on values: loggers and their methods, `logging` module
   functions, `warnings.warn`/`simplefilter`/`filterwarnings`,
   `threading.Lock`/`RLock` (`with`, `acquire`, `release`),

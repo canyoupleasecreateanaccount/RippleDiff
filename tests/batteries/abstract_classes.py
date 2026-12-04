@@ -164,6 +164,57 @@ def d_missing():
     return Grammar().nope
 
 
+class DirsABC(ABC):
+    def __init__(self, name):
+        self.name = name
+
+    @property
+    @abstractmethod
+    def cache_dir(self):
+        """Doc."""
+
+    @property
+    @abstractmethod
+    def log_dir(self):
+        """Doc."""
+
+    def both(self):
+        return self.cache_dir + "|" + self.log_dir
+
+
+class Mixin(DirsABC):
+    @property
+    def log_dir(self):
+        return "/log/" + self.name
+
+
+class Defaults(DirsABC):
+    @property
+    def cache_dir(self):
+        return "/cache/" + self.name
+
+    @property
+    def log_dir(self):
+        return "/default-log"
+
+
+class Unixish(Mixin, Defaults):
+    pass
+
+
+def mro_dirs(name):
+    u = Unixish(name)
+    return u.both(), u.log_dir
+
+
+def mro_abstract(name):
+    try:
+        Mixin(name)
+    except TypeError as e:
+        return type(e).__name__
+    return "built"
+
+
 CASES = [
     ("make_goodmap", []),
     ("make_badmap", []),
@@ -179,4 +230,6 @@ CASES = [
     ("d_same", []),
     ("d_has", []),
     ("d_missing", []),
+    ("mro_dirs", ["app"]),
+    ("mro_abstract", ["app"]),
 ]

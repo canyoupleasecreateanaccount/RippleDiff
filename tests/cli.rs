@@ -5432,6 +5432,42 @@ fn exploration_varies_working_directory_for_abspath() {
 }
 
 #[test]
+fn exploration_builds_abstract_receivers_from_a_subclass() {
+    // A method of an abstract class runs on the nearest concrete subclass
+    // that inherits it: CPython cannot build the abstract class.
+    let before = "from abc import ABC, abstractmethod\n\n\nclass Base(ABC):\n    def __init__(self, n):\n        self.n = n\n\n    @abstractmethod\n    def unit(self):\n        pass\n\n    def label(self, k):\n        return str(self.n * k) + self.unit()\n\n\nclass Meters(Base):\n    def unit(self):\n        return 'm'\n";
+    let after = before.replace("self.n * k", "self.n + k");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.Base.label")
+        .unwrap();
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}
+
+#[test]
 fn exploration_compares_returned_functions_by_code() {
     // A returned closure is never `==` across versions, but it behaves the
     // same when the code it can run is unchanged and what it captured is

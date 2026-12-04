@@ -196,6 +196,7 @@ What the suite showed so far (UNKNOWN share; output/error changes):
 | run15 | 49.6% | 505 | 1208 | module names computed from their expressions, modules as values, tuple constants, Python 2 guards; the new output change (boltons `pluralize`) is real |
 | run16 | 47.2% | 537 | 1208 | stopped constructors keep their object, lazy stateful generators, `@contextmanager`, `re.escape`, `NewType`, `sys.exit`; the new changes (websocket-client exception text, sanic exceptions) are real |
 | run17 | 45.7% | 573 | 1173 | the `re` module, environment call stubs, `inspect` predicates, `functools.wraps`, awaited stubs; of the new changes, python-fire (a stub on one side only) and boltons `isoparse` (`tzinfo=`) were false and are fixed, the others real |
+| run18 | 45.3% | 518 | 807 | `bytes`, `str.encode`/`bytes.decode`, typed builtin exceptions; a stub on one side only is unknown (366 fewer error changes); the new error changes (websocket-client close frames and address errors) are real |
 
 Most false differences the suite found were fixed (generators of bound
 methods compared by identity, constructor keywords added by the new

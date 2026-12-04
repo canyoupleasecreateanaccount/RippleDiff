@@ -4,6 +4,8 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ## Unreleased
 
+- Scenarios and Explore: inputs that no named parameter takes go into the entry's `**kwargs`, as a call by keyword would (isort: a version with `**interface` showed 64 false `KeyError` changes).
+- Explore: a parameter with a default that only one version has stays at its default, as constructor parameters already did (vcrpy: 51 false error changes from a new `filter_sensitive_data=` the old version cannot receive).
 - Fixed a crash on `os.path.expanduser` used as a value (`map(os.path.expanduser, paths)`), found on nltk by the pilot rerun.
 - Explore: when one side raises and the other finishes only past an unknown value it did not use (an exception there is not modeled), the case is unknown, not an error change; PyMySQL `dump_packet` showed 12 such false changes (`struct.unpack` of a str raises before, too).
 - `collections.namedtuple("Name", "a b")` assigned at module level is a NamedTuple record (field names from a string or a list of strings, literal `defaults=`): construction, fields, indexing, unpacking, `_replace`, `_asdict`, repr and equality; calls of it were `calling an object whose class is not known` (namedtuple factory battery, 10 cases).

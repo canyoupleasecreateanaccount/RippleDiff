@@ -208,7 +208,9 @@ Functions of the snapshot with positional, keyword, `*args`, `**kwargs`,
 keyword-only and default arguments (defaults of nested functions are
 evaluated when the `def` runs); call-site unpacking; decorators defined in
 the analyzed code and identity decorators (`functools.wraps`,
-`lru_cache`, ...).
+`lru_cache`, ...). An entry's `**kwargs` takes the scenario input of its
+name, or else the inputs no named parameter takes; Explore keeps a
+parameter with a default that only one version has at its default.
 
 Classes: `super()` in classes with single inheritance, explicit
 `Base.method(self, ...)`, `metaclass=ABCMeta`, exception classes (`class

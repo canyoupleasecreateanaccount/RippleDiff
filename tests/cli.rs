@@ -5884,3 +5884,71 @@ fn exploration_does_not_count_an_assumed_error_as_changed() {
         .unwrap();
     assert_eq!(ex["counts"]["error_changed"], 0, "{ex:#}");
 }
+
+#[test]
+fn exploration_passes_other_inputs_to_kwargs() {
+    // The old version takes `**interface`; the new one names the
+    // parameters. Inputs no named parameter takes go into `**interface`,
+    // as a call by keyword would.
+    let before = "def wrap(**interface) -> str:\n    if not interface[\"imports\"]:\n        return \"\"\n    return interface[\"statement\"] + \"(\"\n";
+    let after = "def wrap(statement: str, imports: list[str]) -> str:\n    if not imports:\n        return \"\"\n    return statement + \"(\"\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(out.path().join("r/analysis.json")).unwrap();
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.wrap")
+        .unwrap();
+    assert_eq!(ex["counts"]["error_changed"], 0, "{ex:#}");
+    assert_eq!(ex["counts"]["output_changed"], 0, "{ex:#}");
+    assert!(ex["counts"]["same"].as_u64().unwrap() > 0, "{ex:#}");
+}
+
+#[test]
+fn exploration_keeps_new_parameters_at_their_default() {
+    // `strict=False` is new: the old version cannot receive it, so Explore
+    // leaves it at its default instead of reporting what `strict=True` does.
+    let before = "def parse(text: str):\n    return text.strip()\n";
+    let after = "def parse(text: str, strict: bool = False):\n    if strict and not text:\n        raise ValueError(\"empty\")\n    return text.strip()\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(out.path().join("r/analysis.json")).unwrap();
+    assert!(!text.contains("does not match a parameter"), "{text}");
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.parse")
+        .unwrap();
+    assert_eq!(ex["counts"]["error_changed"], 0, "{ex:#}");
+}

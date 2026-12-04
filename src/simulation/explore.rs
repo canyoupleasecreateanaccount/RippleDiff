@@ -1905,6 +1905,15 @@ fn explore_round(
                 if is_self {
                     continue;
                 }
+                // A parameter with a default that one version does not take
+                // stays at its default: the other version cannot receive it.
+                if pd.default.is_some()
+                    && [after, before]
+                        .iter()
+                        .any(|e| !function_accepts(*e, entry, &name))
+                {
+                    continue;
+                }
                 if !params.iter().any(|x| x.0 == name) {
                     let default = pd.default.as_deref().and_then(literal_default);
                     params.push((
@@ -2573,14 +2582,10 @@ fn constructor_parameter_has_default(env: &dyn SimEnv, class: &str, name: &str) 
         .is_none_or(|param| param.default.is_some())
 }
 
-/// Whether the class's constructor in `env` takes a keyword `name` (or
-/// any keyword through `**kwargs`). No constructor of the analyzed code:
-/// assumed to take it.
-fn constructor_accepts(env: &dyn SimEnv, class: &str, name: &str) -> bool {
-    let Some((symbol, _)) = env.enums().find_method(class, "__init__") else {
-        return true;
-    };
-    let Some((def, _, _)) = env.function(&symbol) else {
+/// Whether `entry` in `env` takes a keyword `name` (or any keyword through
+/// `**kwargs`). Not a function there: assumed to take it.
+fn function_accepts(env: &dyn SimEnv, entry: &str, name: &str) -> bool {
+    let Some((def, _, _)) = env.function(entry) else {
         return true;
     };
     let p = &def.parameters;
@@ -2589,6 +2594,16 @@ fn constructor_accepts(env: &dyn SimEnv, class: &str, name: &str) -> bool {
             .iter()
             .chain(p.kwonlyargs.iter())
             .any(|param| param.parameter.name.id.as_str() == name)
+}
+
+/// Whether the class's constructor in `env` takes a keyword `name` (or
+/// any keyword through `**kwargs`). No constructor of the analyzed code:
+/// assumed to take it.
+fn constructor_accepts(env: &dyn SimEnv, class: &str, name: &str) -> bool {
+    let Some((symbol, _)) = env.enums().find_method(class, "__init__") else {
+        return true;
+    };
+    function_accepts(env, &symbol, name)
 }
 
 /// `self` built by a constructor: parameter, class, argument dimensions.

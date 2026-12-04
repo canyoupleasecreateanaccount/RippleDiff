@@ -695,12 +695,35 @@ fn run_side(
         params.push((name, v, prov, reason));
     }
     // *args and **kwargs take an input of the same name (a list or tuple,
-    // a dict); without one they are empty.
+    // a dict). Without one, *args is empty and **kwargs collects the inputs
+    // no other parameter takes, as a call by keyword would (a version that
+    // replaced named parameters with `**interface`).
+    let named: BTreeSet<String> = params
+        .iter()
+        .map(|p| p.0.clone())
+        .chain(p.vararg.iter().map(|a| a.name.id.to_string()))
+        .collect();
     for (name, tuple) in [(p.vararg.as_ref(), true), (p.kwarg.as_ref(), false)]
         .into_iter()
         .filter_map(|(n, t)| n.map(|n| (n.name.id.to_string(), t)))
     {
-        let Some(v) = inputs.get(&name) else { continue };
+        let rest;
+        let v = match inputs.get(&name) {
+            Some(v) => v,
+            None if !tuple => {
+                let extra: Vec<(Value, Value)> = inputs
+                    .iter()
+                    .filter(|(k, _)| !named.contains(*k))
+                    .map(|(k, v)| (Value::str(k), v.clone()))
+                    .collect();
+                if extra.is_empty() {
+                    continue;
+                }
+                rest = Value::dict(extra);
+                &rest
+            }
+            None => continue,
+        };
         let v = match (tuple, v) {
             (true, Value::List(l)) => Value::tuple(l.borrow().clone()),
             (true, Value::Tuple(_)) | (false, Value::Dict(_)) => v.clone(),
@@ -721,7 +744,10 @@ fn run_side(
         params.push((name, v, eval::Provenance::Input, None));
     }
     let names: BTreeSet<&String> = params.iter().map(|p| &p.0).collect();
-    for k in inputs.keys().filter(|k| !names.contains(k)) {
+    for k in inputs
+        .keys()
+        .filter(|k| !names.contains(k) && p.kwarg.is_none())
+    {
         diagnostics.push(format!(
             "input {k:?} does not match a parameter of {} in this version",
             spec.entry

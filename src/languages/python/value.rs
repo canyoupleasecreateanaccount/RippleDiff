@@ -1569,6 +1569,8 @@ pub fn to_str(v: &Value) -> Option<String> {
             None => Some(String::new()),
         },
         Value::Object(o) if o.kind == ObjectKind::Plain => None,
+        // CPython names these after their C modules (`<class '_io.StringIO'>`).
+        Value::Class(c) if c.starts_with("io.") => None,
         Value::Decimal(d) => Some(d.to_sci_string()),
         Value::Date(d) => Some(d.to_string()),
         Value::DateTime(d) => Some(d.to_string()),

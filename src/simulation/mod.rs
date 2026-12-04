@@ -741,7 +741,21 @@ fn run_side(
     };
     let out = Interp::new(snap, &stubs, limits).run(&spec.entry, params);
     diagnostics.extend(out.notes.iter().cloned());
+    // A returned generator that stops at an unknown value: the result is
+    // unknown for that reason (its items so far are not the whole result).
+    let gen_unknown = match &out.result {
+        Ok(Some(Value::Gen(g))) => match &g.borrow().end {
+            crate::languages::python::value::GenEnd::Unknown(r) => {
+                Some(format!("the generator it returns stops: {r}"))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
     let (status, result, reason, raw_result) = match &out.result {
+        Ok(Some(_)) if gen_unknown.is_some() => {
+            (RunStatus::Unknown, None, gen_unknown.clone(), Ok(None))
+        }
         Ok(Some(v)) => {
             let mut t = typed(v);
             if let Some(r) = &out.result_repr {

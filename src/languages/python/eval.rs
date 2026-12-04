@@ -569,6 +569,13 @@ impl<'s> Interp<'s> {
         if let Some(v) = self.module_value(full, depth)? {
             return Ok(Some(v));
         }
+        if qualified
+            && is_stdlib_path(self.snap, full)
+            && ((foreign_stdlib_class(full) && !is_special_stdlib(full))
+                || numbers_level(full).is_some())
+        {
+            return Ok(Some(Some(Value::Class(full.into()))));
+        }
         if qualified && is_stdlib_path(self.snap, full) {
             return Ok(Some(self.unknown(format!(
                 "{full} of the standard library is outside the simulation subset"
@@ -2862,6 +2869,16 @@ impl<'s> Interp<'s> {
                         exc: "NameError".into(),
                         msg: format!("name '{}' is not defined", n.id),
                     }),
+                    // A standard-library class as a value: `file_types =
+                    // (StringIO, TextIOBase)` for a later isinstance().
+                    None if let Some(full) =
+                        self.snap.enums().resolve(&f.module_name, &[n.id.as_str()])
+                        && is_stdlib_path(self.snap, &full)
+                        && ((foreign_stdlib_class(&full) && !is_special_stdlib(&full))
+                            || numbers_level(&full).is_some()) =>
+                    {
+                        Ok(Some(Value::Class(full.as_str().into())))
+                    }
                     // A standard-library module as a value: what matters is
                     // the call or attribute that uses it, which names itself.
                     None if self
@@ -5849,7 +5866,9 @@ impl<'s> Interp<'s> {
                                 | "enum.Enum"
                                 | "re.Pattern"
                                 | "re.Match"
-                        ) =>
+                        )
+                        || foreign_stdlib_class(&full)
+                        || numbers_level(&full).is_some() =>
                 {
                     names.push(full)
                 }
@@ -5865,10 +5884,15 @@ impl<'s> Interp<'s> {
             let Some(tv) = self.eval(f, types, depth)? else {
                 return Ok(Some(None));
             };
-            let items = match &tv {
-                Value::Tuple(items) => items.to_vec(),
-                other => vec![other.clone()],
-            };
+            // Nested tuples count as their members.
+            let mut items = Vec::new();
+            let mut stack = vec![tv];
+            while let Some(t) = stack.pop() {
+                match t {
+                    Value::Tuple(inner) => stack.extend(inner.iter().rev().cloned()),
+                    other => items.push(other),
+                }
+            }
             for it in items {
                 match it {
                     Value::Class(c) => names.push(c.to_string()),
@@ -5951,6 +5975,33 @@ impl<'s> Interp<'s> {
         let mut any = false;
         for n in &names {
             let special = match n.as_str() {
+                // A builtin value is no instance of a standard-library class
+                // outside its own hierarchy (`io.TextIOBase`, `pathlib.Path`).
+                n if foreign_stdlib_class(n) && !is_special_stdlib(n) => {
+                    if !builtin_value(&v) {
+                        return Ok(Some(self.unknown(format!(
+                            "isinstance() of a {} against {n} is not known",
+                            v.type_name()
+                        ))));
+                    }
+                    Some(false)
+                }
+                n if numbers_level(n).is_some() => {
+                    let need = numbers_level(n).unwrap_or(0);
+                    let have = match &v {
+                        Value::Bool(_) | Value::Int(_) | Value::BigInt(_) => Some(4),
+                        Value::Float(_) => Some(2),
+                        Value::Decimal(_) => Some(0),
+                        v if builtin_value(v) => None,
+                        _ => {
+                            return Ok(Some(self.unknown(format!(
+                                "isinstance() of a {} against {n} is not known",
+                                v.type_name()
+                            ))));
+                        }
+                    };
+                    Some(have.is_some_and(|h| h >= need))
+                }
                 "enum.Enum" => Some(matches!(v, Value::Enum(_))),
                 "re.Pattern" => Some(matches!(v, Value::Pattern(_))),
                 "re.Match" => Some(matches!(v, Value::Match(_))),
@@ -10453,6 +10504,79 @@ fn find_lambda(root: AnyNodeRef<'_>, range: TextRange) -> Option<&ast::ExprLambd
 
 /// The ABC a symbol names: `collections.abc.Mapping` (also through
 /// `typing`).
+/// A class of the standard library that builtin values (str, int, list,
+/// bytes, ...) are never instances of: not in `typing`, `numbers`, `abc`,
+/// `types`, `enum`, `collections.abc` (registrations and subclass hooks
+/// decide those), nor a builtin.
+fn foreign_stdlib_class(full: &str) -> bool {
+    let Some((module, name)) = full.rsplit_once('.') else {
+        return false;
+    };
+    let top = module.split('.').next().unwrap_or(module);
+    name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && super::stdlib_names::STDLIB_MODULES.contains(&top)
+        && !matches!(
+            top,
+            "typing" | "typing_extensions" | "numbers" | "abc" | "builtins" | "types" | "enum"
+        )
+        && !module.starts_with("collections.abc")
+        && !module.starts_with("_collections_abc")
+}
+
+/// The level of a `numbers` ABC: Number 0, Complex 1, Real 2, Rational 3,
+/// Integral 4.
+fn numbers_level(full: &str) -> Option<u8> {
+    Some(match full {
+        "numbers.Number" => 0,
+        "numbers.Complex" => 1,
+        "numbers.Real" => 2,
+        "numbers.Rational" => 3,
+        "numbers.Integral" => 4,
+        _ => return None,
+    })
+}
+
+/// Standard-library classes the evaluator models itself.
+fn is_special_stdlib(full: &str) -> bool {
+    matches!(
+        full,
+        "datetime.date"
+            | "datetime.datetime"
+            | "datetime.timedelta"
+            | "decimal.Decimal"
+            | "re.Pattern"
+            | "re.Match"
+            | "collections.deque"
+            | "collections.Counter"
+            | "collections.OrderedDict"
+            | "collections.defaultdict"
+    )
+}
+
+/// A value of a builtin type the evaluator models whole.
+fn builtin_value(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::None
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::Float(_)
+            | Value::Str(_)
+            | Value::Bytes(_)
+            | Value::List(_)
+            | Value::Tuple(_)
+            | Value::Dict(_)
+            | Value::Set(..)
+            | Value::Range(..)
+            | Value::Slice(_)
+            | Value::Decimal(_)
+            | Value::Date(_)
+            | Value::DateTime(_)
+            | Value::TimeDelta(_)
+    )
+}
+
 fn abc_name(full: &str) -> Option<&str> {
     let short = full
         .strip_prefix("collections.abc.")

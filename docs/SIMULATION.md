@@ -219,6 +219,10 @@ with exactly those attributes (also the ones read by helpers the parameter
 is passed to), each attribute varied like a parameter; `=None` parameters
 also get None. Reading any other attribute, calling a method or
 `isinstance()` on such an object gives UNKNOWN, never an invented answer.
+`isinstance()` of a builtin value against a standard-library class outside
+its hierarchy (`io.TextIOBase`, `pathlib.Path`) is False, and against the
+`numbers` ABCs it follows the numeric tower; such classes are values, so
+type tuples kept in module constants work.
 Enum classes (`Enum`, `IntEnum`, `StrEnum`, mixins) are read without
 running them.
 

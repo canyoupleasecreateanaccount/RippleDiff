@@ -167,6 +167,20 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `locked`) and `Event` (`set`, `clear`, `is_set`, `await wait()` once
   set). Waiting for another task (a held lock, an unset event) is
   unknown. `async with` on other managers is outside the subset.
+- `match` statements: literal, singleton, capture, wildcard and `|`
+  patterns, sequence patterns with `*rest` (lists, tuples, NamedTuples;
+  str and bytes are no sequences), mapping patterns with `**rest`, class
+  patterns for builtin types and for dataclasses, NamedTuples and classes
+  with a literal `__match_args__`, keyword sub-patterns on instance
+  attributes, and guards. An attribute that comes from the class (a
+  property, a method) is unknown.
+- `X | Y` on types is a `types.UnionType` (`isinstance(x, int | None)`,
+  `str(int | str)`); keyword arguments of `str.split`/`rsplit`,
+  `splitlines`, `expandtabs` and `replace`.
+- `@contextmanager` functions explored on their own run as
+  `with entry(...) as value: pass` and give `value`. A value Explore makes
+  up for an external call used in `with` is an unknown manager: its `as`
+  target is unknown and exceptions pass through.
 - `os.path.abspath` of an absolute path is normalized; of a relative path
   it reads the working directory, which Explore varies with `os.getcwd`.
 - `collections`: `defaultdict` (missing keys call the factory),
@@ -396,8 +410,8 @@ dynamically (`import *`, `globals()`, `exec`).
 
 ## Outside the subset
 
-`async for`, `asyncio` beyond `sleep`, `@contextmanager` outside a one-item `with`, `@asynccontextmanager`, generators that change earlier containers,
-`match`, metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
+`async for`, `asyncio` beyond `sleep`, `@contextmanager` outside a one-item `with` (except as an Explore entry), `@asynccontextmanager`, generators that change earlier containers,
+metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
 aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration
 stubs calls into project code whose result is unknown.

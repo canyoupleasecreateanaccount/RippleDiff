@@ -27,6 +27,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 mod asyncprim;
 mod iobuf;
+mod matching;
 mod re_calls;
 mod signature;
 mod stdlib;
@@ -2942,6 +2943,10 @@ impl<'s> Interp<'s> {
                     self.user_raise = msg_known.then(|| (exc.clone(), msg.clone(), obj));
                     return Err(Abort::Raise { exc, msg });
                 }
+                Stmt::Match(m) => match self.match_stmt(f, m, depth)? {
+                    Ctl::Normal => {}
+                    other => return Ok(other),
+                },
                 other => {
                     let kind = format!("{other:?}");
                     let kind = kind.split(['(', ' ', '{']).next().unwrap_or("?").to_owned();
@@ -9399,6 +9404,18 @@ fn local_names(def: &ast::StmtFunctionDef) -> std::collections::HashSet<String> 
                 Stmt::Nonlocal(n) => self.1.extend(n.names.iter().map(|n| n.id.to_string())),
                 _ => walk_stmt(self, stmt),
             }
+        }
+        fn visit_pattern(&mut self, p: &'a ast::Pattern) {
+            // Capture patterns of `match` bind locals.
+            match p {
+                ast::Pattern::MatchAs(ast::PatternMatchAs { name: Some(n), .. })
+                | ast::Pattern::MatchStar(ast::PatternMatchStar { name: Some(n), .. })
+                | ast::Pattern::MatchMapping(ast::PatternMatchMapping { rest: Some(n), .. }) => {
+                    self.0.insert(n.id.to_string());
+                }
+                _ => {}
+            }
+            ruff_python_ast::visitor::walk_pattern(self, p);
         }
         fn visit_except_handler(&mut self, h: &'a ast::ExceptHandler) {
             let ast::ExceptHandler::ExceptHandler(e) = h;

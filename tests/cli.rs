@@ -5814,3 +5814,40 @@ fn exploration_varies_stdout_isatty() {
         "{ex:#}"
     );
 }
+
+#[test]
+fn exploration_keeps_new_constructor_parameters_at_their_default() {
+    // The change adds `verbose=False` to `__init__`: Explore leaves it at
+    // its default, so the old version can build `self` too.
+    let before = "class Job:\n    def __init__(self, n: int):\n        self.n = n\n\n    def total(self):\n        return self.n * 2\n";
+    let after = "class Job:\n    def __init__(self, n: int, verbose: bool = False):\n        self.n = n\n        self.verbose = verbose\n\n    def total(self):\n        return self.n * 3\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(out.path().join("r/analysis.json")).unwrap();
+    assert!(!text.contains("cannot be built"), "{text}");
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.Job.total")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}

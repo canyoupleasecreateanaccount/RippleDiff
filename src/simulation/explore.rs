@@ -2029,6 +2029,16 @@ fn explore_round(
                         .chain(p.kwonlyargs.iter())
                     {
                         let pname = pd.parameter.name.id.to_string();
+                        // A parameter only one version's constructor takes:
+                        // with a default it keeps that default, so both
+                        // versions build the same object.
+                        if pd.default.is_some()
+                            && [after, before]
+                                .iter()
+                                .any(|e| !constructor_accepts(*e, class, &pname))
+                        {
+                            continue;
+                        }
                         let ty = annotation_type(env, &module, pd.parameter.annotation.as_deref())
                             .or_else(|| infer_from_usage(d, &pname))
                             .or_else(|| ctor_param_usage(env, class, d, &pname));
@@ -2548,6 +2558,24 @@ fn constructor_parameter_has_default(env: &dyn SimEnv, class: &str, name: &str) 
         .chain(p.kwonlyargs.iter())
         .find(|param| param.parameter.name.id.as_str() == name)
         .is_none_or(|param| param.default.is_some())
+}
+
+/// Whether the class's constructor in `env` takes a keyword `name` (or
+/// any keyword through `**kwargs`). No constructor of the analyzed code:
+/// assumed to take it.
+fn constructor_accepts(env: &dyn SimEnv, class: &str, name: &str) -> bool {
+    let Some((symbol, _)) = env.enums().find_method(class, "__init__") else {
+        return true;
+    };
+    let Some((def, _, _)) = env.function(&symbol) else {
+        return true;
+    };
+    let p = &def.parameters;
+    p.kwarg.is_some()
+        || p.args
+            .iter()
+            .chain(p.kwonlyargs.iter())
+            .any(|param| param.parameter.name.id.as_str() == name)
 }
 
 /// `self` built by a constructor: parameter, class, argument dimensions.

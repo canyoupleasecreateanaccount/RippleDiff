@@ -1550,6 +1550,14 @@ impl EnumIndex {
                         index.records.insert(symbol, def);
                     }
                 }
+                // `Point = namedtuple("Point", "x y")`.
+                if let Stmt::Assign(a) = stmt
+                    && let [Expr::Name(target)] = a.targets.as_slice()
+                    && let Some(def) = index.namedtuple_call(name, target.id.as_str(), &a.value)
+                {
+                    let symbol = format!("{name}.{}", target.id);
+                    index.records.entry(symbol).or_insert(def);
+                }
             }
         }
         // Inherit fields, methods and opacity from record bases (nearest first).
@@ -1737,6 +1745,106 @@ impl EnumIndex {
     }
 
     /// What the evaluator knows about a class definition.
+    /// A record for `collections.namedtuple("Name", "a b", defaults=...)`
+    /// assigned to `Name`: literal field names (a string or a list of
+    /// strings) and literal defaults for the last fields.
+    fn namedtuple_call(&self, module: &str, target: &str, value: &Expr) -> Option<RecordDef> {
+        let Expr::Call(call) = value else {
+            return None;
+        };
+        let full = dotted(&call.func).and_then(|p| self.resolve(module, &p))?;
+        if full != "collections.namedtuple" {
+            return None;
+        }
+        let [Expr::StringLiteral(type_name), spec] = call.arguments.args.as_ref() else {
+            return None;
+        };
+        if type_name.value.to_str() != target {
+            return None;
+        }
+        let names: Vec<String> = match spec {
+            Expr::StringLiteral(s) => s
+                .value
+                .to_str()
+                .replace(',', " ")
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            Expr::List(ast::ExprList { elts, .. }) | Expr::Tuple(ast::ExprTuple { elts, .. }) => {
+                let mut out = Vec::new();
+                for e in elts {
+                    let Expr::StringLiteral(s) = e else {
+                        return None;
+                    };
+                    out.push(s.value.to_str().to_owned());
+                }
+                out
+            }
+            _ => return None,
+        };
+        let valid = |n: &String| {
+            !n.starts_with('_')
+                && n.chars().next().is_some_and(|c| c.is_alphabetic())
+                && n.chars().all(|c| c.is_alphanumeric() || c == '_')
+        };
+        if names.is_empty() || !names.iter().all(valid) {
+            return None;
+        }
+        let mut defaults: Vec<Lit> = Vec::new();
+        for k in &call.arguments.keywords {
+            match (k.arg.as_ref().map(|a| a.id.as_str()), &k.value) {
+                (Some("defaults"), Expr::List(ast::ExprList { elts, .. }))
+                | (Some("defaults"), Expr::Tuple(ast::ExprTuple { elts, .. })) => {
+                    for e in elts {
+                        defaults.push(literal(e)?);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if defaults.len() > names.len() {
+            return None;
+        }
+        let first_default = names.len() - defaults.len();
+        let fields = names
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| FieldDef {
+                name,
+                default: if i >= first_default {
+                    FieldDefault::Literal(defaults[i - first_default].clone())
+                } else {
+                    FieldDefault::Required
+                },
+                annotation: None,
+            })
+            .collect();
+        Some(RecordDef {
+            kind: RecordKind::NamedTuple,
+            module: module.to_owned(),
+            fields,
+            frozen: false,
+            order: false,
+            eq: true,
+            bases: Vec::new(),
+            methods: BTreeMap::new(),
+            class_attrs: BTreeMap::new(),
+            class_exprs: BTreeMap::new(),
+            opaque: None,
+            total_ordering: false,
+            multiple_bases: false,
+            method_aliases: BTreeMap::new(),
+            property_setters: BTreeMap::new(),
+            exception_base: None,
+            abc: false,
+            abstract_methods: Default::default(),
+            body_names: Default::default(),
+            abstract_inherited: Default::default(),
+            attrs: false,
+            slots: false,
+        })
+    }
+
     fn record(&self, module: &str, c: &ast::StmtClassDef) -> RecordDef {
         let mut def = RecordDef {
             kind: RecordKind::Plain,

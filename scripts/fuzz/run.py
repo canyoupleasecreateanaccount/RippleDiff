@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 CPY = r"""
-import json, resource, signal, sys, warnings
+import asyncio, inspect, json, resource, signal, sys, warnings
 warnings.simplefilter("ignore")
 sys.setrecursionlimit(200)
 resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
@@ -37,6 +37,8 @@ for entry, args in ns["CASES"]:
         signal.alarm(2)
         try:
             r = ns[entry](*args)
+            if inspect.iscoroutine(r):
+                r = asyncio.run(r)
             text = repr(r)
             # Addresses (functions, generators) are not reproducible.
             res = ["VALUE", text] if len(text) <= 4000 and " at 0x" not in text else ["SKIP", ""]
@@ -73,7 +75,7 @@ def main():
     show = int(sys.argv[sys.argv.index("--show") + 1]) if "--show" in sys.argv else 20
     src = open(module).read()
     tree = ast.parse(src)
-    funcs = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef)}
+    funcs = {f.name: f for f in tree.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}
     cases = next(ast.literal_eval(s.value) for s in tree.body
                  if isinstance(s, ast.Assign) and getattr(s.targets[0], "id", "") == "CASES")
     with tempfile.TemporaryDirectory() as tmp:

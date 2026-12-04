@@ -18,6 +18,8 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "os.path.splitext",
     "os.path.normpath",
     "os.path.isabs",
+    "os.path.abspath",
+    "posixpath.abspath",
     "os.fspath",
     "inspect.isclass",
     "inspect.isfunction",
@@ -2638,7 +2640,7 @@ impl Interp<'_> {
 }
 
 /// `os.path` functions with POSIX semantics (`posixpath`), for str paths.
-fn posix_path(func: &str, args: &[Value]) -> R<Value> {
+pub(super) fn posix_path(func: &str, args: &[Value]) -> R<Value> {
     let check = |v: &Value| -> R<std::rc::Rc<str>> {
         match v {
             Value::Str(s) => Ok(s.clone()),

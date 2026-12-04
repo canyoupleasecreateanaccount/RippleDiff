@@ -5395,6 +5395,43 @@ fn exploration_varies_sys_argv() {
 }
 
 #[test]
+fn exploration_varies_working_directory_for_abspath() {
+    // `os.path.abspath` of a relative path reads the working directory:
+    // Explore stubs `os.getcwd`, so the function is decided.
+    let before = "import os\n\n\ndef where(p):\n    full = os.path.abspath(p)\n    return full.split('/')[-1]\n";
+    let after = before.replace("[-1]", "[-1].upper()");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.where")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}
+
+#[test]
 fn exploration_compares_returned_functions_by_code() {
     // A returned closure is never `==` across versions, but it behaves the
     // same when the code it can run is unchanged and what it captured is

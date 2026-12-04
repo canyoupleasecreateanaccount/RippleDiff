@@ -1891,11 +1891,15 @@ fn explore_round(
                     if let Some(v) = full.as_deref().and_then(|full| env.enums().constant(full)) {
                         lits.add(&v);
                     }
-                    if let Some(full) = full
-                        && (CLOCK_CALLS.contains(&full.as_str())
-                            || ENVIRONMENT_CALLS.iter().any(|(n, _)| *n == full))
-                    {
-                        clocks.insert(full);
+                    if let Some(full) = full {
+                        if CLOCK_CALLS.contains(&full.as_str())
+                            || ENVIRONMENT_CALLS.iter().any(|(n, _)| *n == full)
+                        {
+                            clocks.insert(full);
+                        } else if matches!(full.as_str(), "os.path.abspath" | "posixpath.abspath") {
+                            // A relative path joins the working directory.
+                            clocks.insert("os.getcwd".into());
+                        }
                     }
                 }
                 for (parts, args, kwargs) in names.1 {

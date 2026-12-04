@@ -146,6 +146,16 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   functions, `warnings.warn`/`simplefilter`/`filterwarnings`,
   `threading.Lock`/`RLock` (`with`, `acquire`, `release`),
   `warnings.catch_warnings()` and `contextlib.nullcontext(x)` in `with`.
+- In-memory streams: `io.StringIO` and `io.BytesIO` (`write`,
+  `writelines`, `getvalue`, `read`, `readline`, `readlines`, `seek`,
+  `tell`, `truncate`, `close`, `with`), with CPython's errors.
+- asyncio primitives of a single task: `asyncio.Lock`, `Semaphore`,
+  `BoundedSemaphore` (`async with`, `await acquire()`, `release`,
+  `locked`) and `Event` (`set`, `clear`, `is_set`, `await wait()` once
+  set). Waiting for another task (a held lock, an unset event) is
+  unknown. `async with` on other managers is outside the subset.
+- `os.path.abspath` of an absolute path is normalized; of a relative path
+  it reads the working directory, which Explore varies with `os.getcwd`.
 - `collections`: `defaultdict` (missing keys call the factory),
   `Counter` (missing keys count 0; `most_common`, `elements`, `total`,
   `update`/`subtract`, `+ - | &` of Counters, `+= -= |= &=` with any

@@ -84,6 +84,38 @@ def reg(x):
     return _reg.items
 
 
+class _Repr:
+    def __init__(self, prefix):
+        self.prefix = prefix
+
+    def repr(self, x):
+        return self.prefix + repr(x)
+
+
+class _Quoter:
+    def __init__(self, safe):
+        self.safe = safe
+
+    def __call__(self, text):
+        return "".join(c if c in self.safe else "%" for c in text)
+
+
+class _Other:
+    def repr(self, x):
+        return "other"
+
+    def __call__(self, text):
+        return "other"
+
+
+brepr = _Repr("<").repr
+QUOTE = _Quoter("abc")
+
+
+def value_calls(x):
+    return (brepr(x), QUOTE(str(x) + "abz"))
+
+
 CASES = [
     ("to_filter", [True]),
     ("to_filter", [False]),
@@ -94,4 +126,6 @@ CASES = [
     ("command", ["nope", "abc"]),
     ("cached", [2]),
     ("reg", [1]),
+    ("value_calls", [7]),
+    ("value_calls", ["a"]),
 ]

@@ -25,6 +25,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Number, Operator, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
 
+mod asyncprim;
+mod iobuf;
 mod re_calls;
 mod stdlib;
 pub use re_calls::RE_CALLS;
@@ -486,6 +488,8 @@ impl<'s> Interp<'s> {
                     .map(|(k, v)| (k, v.unwrap_or(Value::None)))
                     .collect();
                 self.re_call(&obj.class, args, kwargs, depth + 1)
+            } else if let Some(r) = self.io_buffer_call(Some(&obj.class), &None, &args, &kwargs) {
+                r
             } else if self.snap.enums().record_def(&obj.class).is_some() {
                 self.construct(&obj.class, args, kwargs, depth + 1)
             } else if self.snap.function(&obj.class).is_some() && !self.snap.is_method(&obj.class) {
@@ -1705,6 +1709,62 @@ impl<'s> Interp<'s> {
     /// generator runs up to its `yield`, the body runs there, and an
     /// exception from the body is raised at the `yield`, as Python does.
     /// `None` when the manager is not such a call.
+    /// `async with` on asyncio primitives and `nullcontext`; other
+    /// asynchronous managers are outside the subset.
+    fn async_with(&mut self, f: &mut Frame<'s>, s: &'s ast::StmtWith, depth: usize) -> R<Ctl> {
+        let mut held = Vec::new();
+        let mut blocked = None;
+        for item in &s.items {
+            let Some(cm) = self.eval(f, &item.context_expr, depth)? else {
+                blocked = Some(
+                    "async with on an unknown object is outside the simulation subset".to_string(),
+                );
+                break;
+            };
+            let entered = match &cm {
+                Value::Object(o) if asyncprim::is_primitive(&o.class) => {
+                    match asyncprim::enter(o) {
+                        Ok(v) => {
+                            held.push(o.clone());
+                            Some(v)
+                        }
+                        Err(why) => {
+                            blocked = Some(why.to_string());
+                            break;
+                        }
+                    }
+                }
+                Value::Object(o) if o.class == "contextlib.nullcontext" => o.get("enter_result"),
+                other => {
+                    blocked = Some(format!(
+                        "async with on a {} is outside the simulation subset",
+                        other.type_name()
+                    ));
+                    break;
+                }
+            };
+            if let Some(target) = &item.optional_vars
+                && let Some(ctl) = self.assign(f, target, entered, depth)?
+            {
+                for o in held.iter().rev() {
+                    asyncprim::exit(o);
+                }
+                return Ok(ctl);
+            }
+        }
+        if let Some(why) = blocked {
+            for o in held.iter().rev() {
+                asyncprim::exit(o);
+            }
+            return Ok(Ctl::Blocked(why));
+        }
+        let outcome = self.block(f, &s.body, depth);
+        for o in held.iter().rev() {
+            asyncprim::exit(o);
+        }
+        outcome
+    }
+
     fn with_contextmanager(
         &mut self,
         f: &mut Frame<'s>,
@@ -2426,7 +2486,11 @@ impl<'s> Interp<'s> {
                         }
                     }
                 }
-                Stmt::With(s) if !s.is_async => {
+                Stmt::With(s) if s.is_async => match self.async_with(f, s, depth)? {
+                    Ctl::Normal => {}
+                    other => return Ok(other),
+                },
+                Stmt::With(s) => {
                     if let [item] = s.items.as_slice()
                         && let Some(ctl) = self.with_contextmanager(f, item, &s.body, depth)?
                     {
@@ -3734,6 +3798,12 @@ impl<'s> Interp<'s> {
                 }
                 match &v {
                     Value::Coro(c) => self.await_coroutine(c, depth),
+                    Value::Object(o) if o.class == asyncprim::AWAITABLE => {
+                        match asyncprim::await_pending(o) {
+                            Ok(v) => Ok(v),
+                            Err(why) => Ok(self.unknown(why)),
+                        }
+                    }
                     Value::Object(o) if value::is_synthesized(&o.class) => {
                         Ok(self.unknown("awaiting an object whose class is not known"))
                     }
@@ -4207,6 +4277,11 @@ impl<'s> Interp<'s> {
         }
         // Standard-library managers never suppress exceptions.
         if name == "__exit__" && opaque_enter(obj).is_some() {
+            if let Value::Object(o) = obj
+                && matches!(o.class.as_str(), "io.StringIO" | "io.BytesIO")
+            {
+                o.set("closed", Value::Bool(true));
+            }
             return Ok(Some(Value::Bool(false)));
         }
         let class = match obj {
@@ -5942,6 +6017,77 @@ impl<'s> Interp<'s> {
 
     /// Calls that make or use an opaque standard-library object: `Some`
     /// with the result, `None` when the call is something else.
+    /// `io.StringIO` and `io.BytesIO`: an in-memory buffer and a position.
+    fn io_buffer_call(
+        &mut self,
+        resolved: Option<&str>,
+        receiver: &Option<(Val, String)>,
+        args: &[Val],
+        kwargs: &[(String, Val)],
+    ) -> Option<R<Val>> {
+        if let Some(class @ ("io.StringIO" | "io.BytesIO")) = resolved {
+            let text = class == "io.StringIO";
+            let initial = match (args, kwargs) {
+                ([], []) => Some(if text {
+                    Value::str("")
+                } else {
+                    Value::Bytes(std::rc::Rc::from(&[][..]))
+                }),
+                ([Some(v)], []) | ([], [(_, Some(v))])
+                    if kwargs
+                        .first()
+                        .is_none_or(|(k, _)| k == "initial_value" || k == "initial_bytes") =>
+                {
+                    match v {
+                        Value::Str(_) if text => Some(v.clone()),
+                        Value::Bytes(_) if !text => Some(v.clone()),
+                        Value::None if text => Some(Value::str("")),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let Some(initial) = initial else {
+                return Some(Ok(self.unknown(format!(
+                    "{class}() with these arguments is outside the simulation subset"
+                ))));
+            };
+            let obj = value::plain_object(class);
+            if let Value::Object(o) = &obj {
+                o.set(iobuf::BUF, initial);
+                o.set(iobuf::POS, Value::Int(0));
+                o.set("closed", Value::Bool(false));
+            }
+            return Some(Ok(Some(obj)));
+        }
+        if let Some(class) = resolved.filter(|c| asyncprim::is_primitive(c)) {
+            return Some(Ok(match asyncprim::construct(class, args, kwargs) {
+                Some(v) => Some(v),
+                None => self.unknown(format!(
+                    "{class}() with these arguments is outside the simulation subset"
+                )),
+            }));
+        }
+        let Some((Some(Value::Object(o)), method)) = receiver else {
+            return None;
+        };
+        if asyncprim::is_primitive(&o.class) {
+            return asyncprim::call(o, method, args, kwargs);
+        }
+        if !matches!(o.class.as_str(), "io.StringIO" | "io.BytesIO") {
+            return None;
+        }
+        let r = iobuf::call(o, method, args, kwargs)?;
+        Some(match r {
+            Ok(Some(v)) => Ok(Some(v)),
+            Ok(None) => Ok(self.unknown(format!(
+                "{}.{method}() with these arguments is outside the simulation subset",
+                o.class
+            ))),
+            Err(e) => Err(e),
+        })
+    }
+
     fn opaque_stdlib_call(
         &mut self,
         resolved: Option<&str>,
@@ -7783,7 +7929,27 @@ impl<'s> Interp<'s> {
             });
         // A callee that is a value: a local holding a function or class,
         // or an expression such as `make()(x)`.
+        // A module-level name bound to a value, not a `def` or a class
+        // (`bbrepr = recursive_repr()(_BBRepr().repr)`, `QUOTER = Quoter()`):
+        // called as the value it holds when the call graph has no single
+        // target for it, or only a method (called without its object).
+        let module_value = match call.func.as_ref() {
+            Expr::Name(n) if !shadowed(f, n.id.as_str()) => self
+                .resolve_in(f, &[n.id.as_str()])
+                .filter(|full| {
+                    let e = self.snap.enums();
+                    (e.module_exprs.contains_key(full) || e.module_objects.contains_key(full))
+                        && self.snap.function(full).is_none()
+                        && e.record_def(full).is_none()
+                        && self.snap.call_targets(id).is_none_or(|t| {
+                            t.len() != 1 || t.iter().any(|t| self.snap.is_method(t))
+                        })
+                })
+                .is_some(),
+            _ => false,
+        };
         let callee_value = match call.func.as_ref() {
+            Expr::Name(_) if module_value => Some(self.eval(f, &call.func, depth)?),
             Expr::Name(n) if shadowed(f, n.id.as_str()) => Some(self.eval(f, &call.func, depth)?),
             Expr::Call(_) | Expr::Subscript(_) => Some(self.eval(f, &call.func, depth)?),
             _ => None,
@@ -8106,6 +8272,9 @@ impl<'s> Interp<'s> {
         }
         // Objects of the standard library that only matter for side effects
         // the simulation does not model: loggers, locks, warning filters.
+        if let Some(r) = self.io_buffer_call(resolved_name.as_deref(), &receiver, &args, &kwargs) {
+            return r;
+        }
         if let Some(r) = self.opaque_stdlib_call(resolved_name.as_deref(), &receiver, &args) {
             return Ok(r);
         }
@@ -8137,6 +8306,34 @@ impl<'s> Interp<'s> {
                 return Ok(None);
             }
             let args: Vec<Value> = args.into_iter().flatten().collect();
+            // `os.path.abspath(p)`: a relative path joins the working
+            // directory, a stub Explore varies (`os.getcwd`).
+            if matches!(name.as_str(), "os.path.abspath" | "posixpath.abspath") {
+                let ([Value::Str(p)], true) = (args.as_slice(), kwargs.is_empty()) else {
+                    return Ok(self.unknown(format!(
+                        "{name}() with these arguments is outside the simulation subset"
+                    )));
+                };
+                let path = if p.starts_with('/') {
+                    p.to_string()
+                } else {
+                    let cwd = match self.stubs.get("os.getcwd") {
+                        Some(Value::Str(c)) => c.to_string(),
+                        _ => {
+                            return Ok(self.unknown(
+                                "os.path.abspath of a relative path reads the working directory; stub os.getcwd to supply a value",
+                            ));
+                        }
+                    };
+                    self.stub_calls.push(StubCall {
+                        callsite: id.to_owned(),
+                        callee: "os.getcwd".into(),
+                        args: Vec::new(),
+                    });
+                    format!("{cwd}/{p}")
+                };
+                return stdlib::posix_path("normpath", &[Value::str(&path)]).map(Some);
+            }
             if OPERATOR_CALLS.contains(&name.as_str()) {
                 if !kwargs.is_empty() {
                     return Ok(self.unknown(format!(
@@ -9775,6 +9972,22 @@ fn trusted_message(exc: &str, msg: &str) -> bool {
         || (exc == "AttributeError"
             && msg.starts_with("'_thread._local' object has no attribute '"))
         || super::bytes::trusted_message(exc, msg)
+        || (exc == "ValueError"
+            && matches!(
+                msg,
+                "I/O operation on closed file" | "I/O operation on closed file."
+            ))
+        || (exc == "ValueError"
+            && (msg.starts_with("Negative seek position ")
+                || msg.starts_with("Negative size value ")))
+        || matches!(
+            (exc, msg),
+            ("RuntimeError", "Lock is not acquired.")
+                | ("ValueError", "BoundedSemaphore released too many times")
+        )
+        || (exc == "TypeError"
+            && (msg.starts_with("string argument expected, got '")
+                || msg.starts_with("a bytes-like object is required, not '")))
 }
 
 fn special_method(obj: &Value, method: &str, args: &[Value], kwargs: &[(String, Value)]) -> Flow {
@@ -10959,6 +11172,7 @@ fn opaque_enter(cm: &Value) -> Option<Val> {
         "threading.Lock" | "threading.RLock" => Some(Some(Value::Bool(true))),
         "contextlib.nullcontext" => Some(o.get("enter_result")),
         "contextlib.suppress" => Some(Some(Value::None)),
+        "io.StringIO" | "io.BytesIO" => Some(Some(cm.clone())),
         // `catch_warnings(record=True)` binds a list of warnings: not
         // modeled, so unknown.
         "warnings.catch_warnings" => Some(None),
@@ -11007,6 +11221,13 @@ fn is_opaque_stdlib_object(class: &str) -> bool {
             | "warnings.catch_warnings"
             | "contextlib.nullcontext"
             | "contextlib.suppress"
+            | "asyncio.Lock"
+            | "asyncio.Event"
+            | "asyncio.Semaphore"
+            | "asyncio.BoundedSemaphore"
+            | "io.StringIO"
+            | "io.BytesIO"
+            | asyncprim::AWAITABLE
     )
 }
 

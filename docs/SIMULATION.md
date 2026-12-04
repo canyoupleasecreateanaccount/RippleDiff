@@ -197,7 +197,11 @@ Any other module name assigned once and never changed in place
 os.getenv(...) == "1"`) is computed from its expression the first time a
 run reads it, as the import would have, and kept for the rest of the run.
 Changes made while functions run are kept for the rest of the run
-(`_cache[k] = v`, `_registry.add(x)`). A name whose object may change at
+(`_cache[k] = v`, `_registry.add(x)`). Class attributes assigned once
+from an expression that reads no name of the class body (`_parse =
+re.compile(...)`) and mutable literals (`registry = []`) are computed and
+kept the same way, one object shared through the class, its subclasses and
+instances. A name whose object may change at
 import time, in any module (`REGISTRY` filled by `@register`, a store or
 method call at module level or in a class body, or in a function or
 class used at import time, such as `setup()` called at module level), is

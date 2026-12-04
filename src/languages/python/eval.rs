@@ -588,6 +588,12 @@ impl<'s> Interp<'s> {
             return Ok(Some(Some(v)));
         }
         if let Some((class, name)) = full.rsplit_once('.')
+            && self.snap.enums().records.contains_key(class)
+            && let Some(v) = self.class_expr_value(class, name, false, depth)?
+        {
+            return Ok(Some(v));
+        }
+        if let Some((class, name)) = full.rsplit_once('.')
             && self.snap.enums().classes.contains_key(class)
         {
             let short = class.rsplit('.').next().unwrap_or(class);
@@ -617,16 +623,72 @@ impl<'s> Interp<'s> {
             return Ok(None);
         };
         let range = TextRange::new(start.into(), end.into());
-        let Some(expr) = super::effective_body(&module.ast.body)
-            .into_iter()
-            .find_map(|stmt| match stmt {
-                Stmt::Assign(a) if a.value.range() == range => Some(a.value.as_ref()),
-                Stmt::AnnAssign(a) => a.value.as_deref().filter(|v| v.range() == range),
-                _ => None,
-            })
-        else {
+        let Some(expr) = assigned_value(super::effective_body(&module.ast.body), range) else {
             return Ok(None);
         };
+        self.import_time_value(full, module_name, short, module, expr, depth)
+    }
+
+    /// A class-level name assigned from an expression (`_parse =
+    /// re.compile(...)`), found in `class` or the nearest base that binds
+    /// it, computed in its module's scope the first time a run reads it and
+    /// kept. `None` when the class has no such name. Read through an
+    /// instance, a function would be bound to it: that is not modeled.
+    fn class_expr_value(
+        &mut self,
+        class: &str,
+        name: &str,
+        instance: bool,
+        depth: usize,
+    ) -> R<Option<Val>> {
+        let snap = self.snap;
+        let Some((owner, [start, end])) = snap.enums().class_expr(class, name) else {
+            return Ok(None);
+        };
+        let Some(rec) = snap.enums().records.get(&owner) else {
+            return Ok(None);
+        };
+        let key = format!("{owner}.{name}");
+        let v = if let Some(v) = self.module_state.get(&key) {
+            if v.is_none()
+                && let Some(r) = self.module_reasons.get(&key)
+            {
+                self.reason = Some(r.clone());
+            }
+            v.clone()
+        } else {
+            let Some(module) = snap.parsed_module(&rec.module) else {
+                return Ok(None);
+            };
+            let range = TextRange::new(start.into(), end.into());
+            let Some(expr) = assigned_value(super::effective_body(&module.ast.body), range) else {
+                return Ok(None);
+            };
+            match self.import_time_value(&key, &rec.module, name, module, expr, depth)? {
+                Some(v) => v,
+                None => return Ok(None),
+            }
+        };
+        if instance && matches!(v, Some(Value::Func(_))) {
+            return Ok(Some(self.unknown(format!(
+                "class attribute .{name} of {} is a function computed at import time, which is outside the simulation subset",
+                class.rsplit('.').next().unwrap_or(class)
+            ))));
+        }
+        Ok(Some(v))
+    }
+
+    /// Evaluates `expr` of `module` as its import would, once per run, and
+    /// keeps the value under `full`.
+    fn import_time_value(
+        &mut self,
+        full: &str,
+        module_name: &str,
+        short: &str,
+        module: &'s ParsedModule,
+        expr: &'s Expr,
+        depth: usize,
+    ) -> R<Option<Val>> {
         if depth >= self.limits.max_depth || !self.module_init.insert(full.to_owned()) {
             return Ok(None);
         }
@@ -3193,6 +3255,9 @@ impl<'s> Interp<'s> {
                     if let Some(v) = self.snap.enums().class_attr(c, attr) {
                         return Ok(Some(v));
                     }
+                    if let Some(v) = self.class_expr_value(c, attr, false, depth)? {
+                        return Ok(v);
+                    }
                     if let Some((symbol, kind)) = self
                         .snap
                         .enums()
@@ -3261,6 +3326,9 @@ impl<'s> Interp<'s> {
                     }
                     if let Some(v) = self.snap.enums().class_attr(&o.class, attr) {
                         return Ok(Some(v));
+                    }
+                    if let Some(v) = self.class_expr_value(&o.class, attr, true, depth)? {
+                        return Ok(v);
                     }
                     // An object synthesized by exploration has only the
                     // attributes the explored function reads.
@@ -5377,6 +5445,9 @@ impl<'s> Interp<'s> {
                 if let Some(v) = self.snap.enums().class_attr(&o.class, name) {
                     return Ok(Some(Some(v)));
                 }
+                if let Some(v) = self.class_expr_value(&o.class, name, true, depth)? {
+                    return Ok(Some(v));
+                }
                 if name == "__class__" && !value::is_synthesized(&o.class) {
                     return Ok(Some(Some(Value::Class(o.class.as_str().into()))));
                 }
@@ -5398,6 +5469,9 @@ impl<'s> Interp<'s> {
                 // modeled (bases outside the snapshot may have it).
                 if let Some(v) = self.snap.enums().class_attr(c, name) {
                     return Ok(Some(Some(v)));
+                }
+                if let Some(v) = self.class_expr_value(c, name, false, depth)? {
+                    return Ok(Some(v));
                 }
                 if let Some((symbol, kind)) = self
                     .snap
@@ -8593,6 +8667,11 @@ impl<'s> Interp<'s> {
             return self.flow(super::bytes::construct(&known, &kwargs));
         }
         if let Some(builtin) = callee.strip_prefix("<builtin>.") {
+            // `x.append(v)` on a receiver the run does not know: the
+            // receiver's reason is the cause, not the method.
+            if builtin.contains('.') && matches!(&receiver, Some((None, _))) {
+                return Ok(None);
+            }
             if !kwargs.is_empty() {
                 return Ok(self.unknown(format!(
                     "keyword arguments to {builtin}() are outside the simulation subset"
@@ -10704,5 +10783,18 @@ fn opaque_stdlib_class(constructor: &str) -> Option<&'static str> {
         "threading.RLock" => "threading.RLock",
         "warnings.catch_warnings" => "warnings.catch_warnings",
         _ => return None,
+    })
+}
+
+/// The value of the assignment whose value has `range`, at module level or
+/// in a class body.
+fn assigned_value(body: Vec<&Stmt>, range: TextRange) -> Option<&Expr> {
+    body.into_iter().find_map(|stmt| match stmt {
+        Stmt::Assign(a) if a.value.range() == range => Some(a.value.as_ref()),
+        Stmt::AnnAssign(a) => a.value.as_deref().filter(|v| v.range() == range),
+        Stmt::ClassDef(c) if c.range().contains_range(range) => {
+            assigned_value(c.body.iter().collect(), range)
+        }
+        _ => None,
     })
 }

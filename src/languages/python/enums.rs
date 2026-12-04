@@ -242,6 +242,11 @@ pub struct RecordDef {
     pub methods: BTreeMap<String, String>,
     /// Class-level constants (`RATE = 0.2` in the body).
     pub class_attrs: BTreeMap<String, Lit>,
+    /// Other class-level names assigned once from an expression that reads
+    /// no name of the class body (`_parse = re.compile(...)`): the range of
+    /// the expression, computed in the module's scope when first read.
+    #[serde(default)]
+    pub class_exprs: BTreeMap<String, [u32; 2]>,
     /// Why instances cannot be simulated (custom `__getattr__`, unknown base...).
     pub opaque: Option<String>,
     /// Decorated with `functools.total_ordering`.
@@ -1614,6 +1619,7 @@ impl EnumIndex {
             bases: Vec::new(),
             methods: BTreeMap::new(),
             class_attrs: BTreeMap::new(),
+            class_exprs: BTreeMap::new(),
             opaque: None,
             total_ordering: false,
             multiple_bases: false,
@@ -1731,6 +1737,7 @@ impl EnumIndex {
         }
         // Defs with the same name get `#2`, `#3`, ... in their symbols.
         let mut def_count: BTreeMap<String, u32> = BTreeMap::new();
+        let mut expr_candidates: Vec<(String, [u32; 2], &Expr)> = Vec::new();
         for stmt in &c.body {
             match stmt {
                 Stmt::FunctionDef(f) => {
@@ -1839,13 +1846,62 @@ impl EnumIndex {
                         def.method_aliases.insert(n.id.to_string(), target);
                         continue;
                     }
-                    if let [Expr::Name(n)] = a.targets.as_slice()
-                        && let Some(v) = self.class_const(module, &def.class_attrs, &a.value)
-                    {
-                        def.class_attrs.insert(n.id.to_string(), v);
+                    if let [Expr::Name(n)] = a.targets.as_slice() {
+                        // A mutable literal is one object every instance
+                        // shares, kept for the run like an expression.
+                        let mutable = matches!(
+                            a.value.as_ref(),
+                            Expr::List(_) | Expr::Dict(_) | Expr::Set(_)
+                        );
+                        if !mutable
+                            && let Some(v) = self.class_const(module, &def.class_attrs, &a.value)
+                        {
+                            def.class_attrs.insert(n.id.to_string(), v);
+                        } else {
+                            let r = ruff_text_size::Ranged::range(a.value.as_ref());
+                            expr_candidates.push((
+                                n.id.to_string(),
+                                [r.start().into(), r.end().into()],
+                                a.value.as_ref(),
+                            ));
+                        }
                     }
                 }
                 _ => {}
+            }
+        }
+        // Assigned once, reading no name the class body binds (in a class
+        // body those would shadow the module's).
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        for stmt in &c.body {
+            if let Stmt::Assign(a) = stmt {
+                for t in &a.targets {
+                    if let Expr::Name(n) = t {
+                        *seen.entry(n.id.as_str()).or_default() += 1;
+                    }
+                }
+            }
+            if let Stmt::AnnAssign(a) = stmt
+                && let Expr::Name(n) = a.target.as_ref()
+            {
+                *seen.entry(n.id.as_str()).or_default() += 1;
+            }
+        }
+        for (name, range, value) in expr_candidates {
+            let names = expr_names(value);
+            if seen.get(name.as_str()).copied() == Some(1)
+                && !def.class_attrs.contains_key(&name)
+                && !def.methods.contains_key(&name)
+                && !names.iter().any(|x| {
+                    def.body_names.contains(x)
+                        || def.methods.contains_key(x)
+                        || matches!(
+                            x.as_str(),
+                            "super" | "__class__" | "__name__" | "__qualname__"
+                        )
+                })
+            {
+                def.class_exprs.insert(name, range);
             }
         }
         def
@@ -1854,6 +1910,22 @@ impl EnumIndex {
     /// The record definition of a class symbol.
     pub fn record_def(&self, symbol: &str) -> Option<&RecordDef> {
         self.records.get(symbol)
+    }
+
+    /// The class-level expression `name` of `class` or the nearest base that
+    /// binds it: (the class that binds it, the expression's range).
+    pub fn class_expr(&self, class: &str, name: &str) -> Option<(String, [u32; 2])> {
+        let rec = self.records.get(class)?;
+        for c in std::iter::once(class).chain(rec.bases.iter().map(String::as_str)) {
+            let r = self.records.get(c)?;
+            if let Some(range) = r.class_exprs.get(name) {
+                return Some((c.to_owned(), *range));
+            }
+            if r.body_names.contains(name) || r.methods.contains_key(name) {
+                return None;
+            }
+        }
+        None
     }
 
     /// Whether the body of `class` or of a base binds `name` (a class
@@ -2410,4 +2482,21 @@ pub fn import_aliases(module: &str, package: bool, stmt: &Stmt) -> Vec<(String, 
         _ => {}
     }
     out
+}
+
+/// Every name an expression reads.
+fn expr_names(e: &Expr) -> Vec<String> {
+    use ruff_python_ast::visitor::{Visitor, walk_expr};
+    struct Names(Vec<String>);
+    impl<'a> Visitor<'a> for Names {
+        fn visit_expr(&mut self, e: &'a Expr) {
+            if let Expr::Name(n) = e {
+                self.0.push(n.id.to_string());
+            }
+            walk_expr(self, e);
+        }
+    }
+    let mut v = Names(Vec::new());
+    v.visit_expr(e);
+    v.0
 }

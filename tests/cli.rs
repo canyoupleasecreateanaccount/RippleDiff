@@ -5665,3 +5665,82 @@ def run(i):
         "{run}"
     );
 }
+
+#[test]
+fn exploration_runs_contextmanager_entries_as_with() {
+    // A `@contextmanager` function explored on its own runs as
+    // `with entry(...) as value: pass`: the value it yields, or the
+    // exception raised entering or leaving.
+    let before = "from contextlib import contextmanager\n\n\n@contextmanager\ndef scaled(k: int):\n    if k < 0:\n        raise ValueError('negative')\n    yield k * 2\n    if k == 3:\n        raise KeyError('x')\n";
+    let after = before.replace("k * 2", "k * 3");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.scaled")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+    assert!(ex["counts"]["same_error"].as_u64().unwrap() > 0, "{ex:#}");
+    let text = ex.to_string();
+    assert!(text.contains("KeyError"), "{ex:#}");
+    assert!(text.contains("ValueError"), "{ex:#}");
+}
+
+#[test]
+fn exploration_stub_used_as_context_manager_is_unknown_manager() {
+    // Explore's made-up value for an external call used in `with` is an
+    // unknown manager (exceptions pass through), not `with on a int`.
+    let before = "import extlib\n\n\ndef bump(x: int):\n    with extlib.session() as s:\n        y = x + 1\n    return y\n";
+    let after = before.replace("x + 1", "x + 2");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(out.path().join("r/analysis.json")).unwrap();
+    assert!(!text.contains("with on a"), "{text}");
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.bump")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}

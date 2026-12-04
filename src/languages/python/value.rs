@@ -1008,6 +1008,7 @@ impl Value {
             // their class, as `type(x).__name__` does.
             Value::Object(o) => match o.class.as_str() {
                 "inspect.FullArgSpec" => "FullArgSpec",
+                UNION_CLASS => "UnionType",
                 "inspect.Signature" => "Signature",
                 "inspect.Parameter" => "Parameter",
                 "io.StringIO" => "StringIO",
@@ -1438,6 +1439,9 @@ fn repr_at(v: &Value, depth: usize) -> String {
             Some(args) => format!("{}{}", o.class_name(), repr_at(&args, depth + 1)),
             None => format!("{}()", o.class_name()),
         },
+        Value::Object(o) if o.class == UNION_CLASS => {
+            union_repr(o).unwrap_or_else(|| format!("<{} object>", o.class))
+        }
         Value::Object(o) => format!("<{} object>", o.class),
         Value::Decimal(d) => format!("Decimal('{}')", d.to_sci_string()),
         Value::Date(d) => dates::date_repr(*d),
@@ -1583,6 +1587,7 @@ pub fn to_str(v: &Value) -> Option<String> {
             Some(args) => Some(args.to_string()),
             None => Some(String::new()),
         },
+        Value::Object(o) if o.class == UNION_CLASS => union_repr(o),
         Value::Object(o) if o.kind == ObjectKind::Plain => None,
         // CPython names these after their C modules (`<class '_io.StringIO'>`).
         Value::Class(c) if c.starts_with("io.") => None,
@@ -1614,8 +1619,73 @@ fn float_pow(x: f64, y: f64) -> Flow {
     Flow::Value(Value::Float(r))
 }
 
+/// Class of `X | Y` on types (Python 3.10+).
+pub const UNION_CLASS: &str = "types.UnionType";
+const UNION_ARGS: &str = "\u{0}args";
+
+/// Members of a type union, or the type itself; `None` stands for
+/// `NoneType`. Values that are not types give `None`.
+pub fn union_members(v: &Value) -> Option<Vec<Value>> {
+    match v {
+        Value::Class(_) | Value::None => Some(vec![v.clone()]),
+        Value::Object(o) if o.class == UNION_CLASS => match o.get(UNION_ARGS) {
+            Some(Value::Tuple(items)) => Some(items.to_vec()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `a | b` on types: a `types.UnionType` with the members in order and
+/// without repeats; `None | None` is not a union.
+pub fn type_union(a: &Value, b: &Value) -> Option<Value> {
+    let (x, y) = (union_members(a)?, union_members(b)?);
+    if matches!((a, b), (Value::None, Value::None)) {
+        return None;
+    }
+    let mut members: Vec<Value> = Vec::new();
+    for m in x.into_iter().chain(y) {
+        let dup = members.iter().any(|e| match (e, &m) {
+            (Value::Class(p), Value::Class(q)) => p == q,
+            (Value::None, Value::None) => true,
+            _ => false,
+        });
+        if !dup {
+            members.push(m);
+        }
+    }
+    // `int | int` is `int`.
+    if members.len() == 1 {
+        return members.pop();
+    }
+    let u = plain_object(UNION_CLASS);
+    if let Value::Object(o) = &u {
+        o.set(UNION_ARGS, Value::Tuple(members.into()));
+    }
+    Some(u)
+}
+
+fn union_repr(o: &Object) -> Option<String> {
+    let Some(Value::Tuple(items)) = o.get(UNION_ARGS) else {
+        return None;
+    };
+    let names: Vec<String> = items
+        .iter()
+        .map(|m| match m {
+            Value::Class(c) => c.to_string(),
+            _ => "None".to_owned(),
+        })
+        .collect();
+    Some(names.join(" | "))
+}
+
 /// `&`, `|`, `^`, `<<`, `>>` on ints and bools.
 pub fn bitop(op: &str, a: &Value, b: &Value) -> Flow {
+    if op == "|"
+        && let Some(u) = type_union(a, b)
+    {
+        return Flow::Value(u);
+    }
     if let (Value::Set(x, frozen), Value::Set(y, _)) = (a, b)
         && matches!(op, "|" | "&" | "-" | "^")
     {

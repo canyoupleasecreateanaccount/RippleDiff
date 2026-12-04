@@ -295,6 +295,8 @@ struct CmHook<'s> {
     depth: usize,
     /// How the body ended, once it ran.
     outcome: Option<R<Ctl>>,
+    /// The value the generator yielded.
+    yielded: Option<Val>,
 }
 
 pub struct Interp<'s> {
@@ -1314,6 +1316,9 @@ impl<'s> Interp<'s> {
                 "{symbol} is a nested function called without its enclosing scope"
             )));
         }
+        if !raw && depth == 0 && captured.is_none() && self.is_contextmanager_fn(symbol) {
+            return self.contextmanager_entry(symbol, binding, root, module);
+        }
         if !raw
             && def
                 .decorator_list
@@ -1773,6 +1778,85 @@ impl<'s> Interp<'s> {
         outcome
     }
 
+    /// A generator function whose only decorator is
+    /// `contextlib.contextmanager`.
+    fn is_contextmanager_fn(&self, symbol: &str) -> bool {
+        self.snap.function(symbol).is_some_and(|(def, _, _)| {
+            let [d] = def.decorator_list.as_slice() else {
+                return false;
+            };
+            is_generator(&def.body)
+                && !def.is_async
+                && dotted(&d.expression).is_some_and(|p| {
+                    let module_name = self.snap.module_of(symbol).unwrap_or_default();
+                    self.snap
+                        .enums()
+                        .resolve(module_name, &p)
+                        .is_some_and(|full| full == "contextlib.contextmanager")
+                })
+        })
+    }
+
+    /// A `@contextmanager` function run as an entry: as
+    /// `with entry(...) as value: pass`, giving `value`, or the exception
+    /// entering or leaving raised.
+    fn contextmanager_entry(
+        &mut self,
+        symbol: &str,
+        binding: Binding,
+        root: AnyNodeRef<'s>,
+        module: &'s ParsedModule,
+    ) -> R<Val> {
+        let frame = Frame {
+            symbol: format!("{symbol}.<with>"),
+            root,
+            module,
+            module_name: self.snap.module_of(symbol).unwrap_or_default().to_owned(),
+            locals: Default::default(),
+            imports: HashMap::new(),
+            handling: None,
+            env: HashMap::new(),
+            blocked: None,
+            current_stmt: None,
+            globals: Default::default(),
+            cells: HashMap::new(),
+            yields: None,
+            watch: None,
+            cm: None,
+        };
+        let index = self.cm_hooks.len();
+        self.cm_hooks.push(Some(CmHook {
+            frame,
+            body: &[],
+            target: None,
+            depth: 0,
+            outcome: None,
+            yielded: None,
+        }));
+        self.notes.insert(
+            "a @contextmanager entry runs as `with entry(...) as value: pass` and gives value"
+                .into(),
+        );
+        self.cm_pending = Some(index);
+        self.raw_next = true;
+        let r = self.invoke(symbol, binding, 1);
+        self.cm_pending = None;
+        self.raw_next = false;
+        let Some(hook) = self.cm_hooks.pop().flatten() else {
+            return Err(Abort::Budget("a @contextmanager hook was lost".into()));
+        };
+        match (r, hook.yielded) {
+            (Err(e), _) => Err(e),
+            // It never yielded, or stopped somewhere.
+            (Ok(None), _) => Ok(None),
+            (Ok(Some(_)), None) => Err(Abort::Raise {
+                exc: "RuntimeError".into(),
+                msg: "generator didn't yield".into(),
+            }),
+            (Ok(Some(_)), Some(v)) => Ok(v),
+        }
+    }
+
     fn with_contextmanager(
         &mut self,
         f: &mut Frame<'s>,
@@ -1792,23 +1876,7 @@ impl<'s> Interp<'s> {
         {
             return Ok(None);
         }
-        let is_cm = |me: &Self, symbol: &str| {
-            me.snap.function(symbol).is_some_and(|(def, _, module)| {
-                let [d] = def.decorator_list.as_slice() else {
-                    return false;
-                };
-                is_generator(&def.body)
-                    && !def.is_async
-                    && dotted(&d.expression).is_some_and(|p| {
-                        let module_name = me.snap.module_of(symbol).unwrap_or_default();
-                        let _ = module;
-                        me.snap
-                            .enums()
-                            .resolve(module_name, &p)
-                            .is_some_and(|full| full == "contextlib.contextmanager")
-                    })
-            })
-        };
+        let is_cm = |me: &Self, symbol: &str| me.is_contextmanager_fn(symbol);
         // The generator function, and `self` for a method.
         let (symbol, receiver) = match call.func.as_ref() {
             Expr::Name(n) if !shadowed(f, n.id.as_str()) => {
@@ -1880,6 +1948,7 @@ impl<'s> Interp<'s> {
             target: item.optional_vars.as_deref(),
             depth,
             outcome: None,
+            yielded: None,
         }));
         self.cm_pending = Some(index);
         self.raw_next = true;
@@ -2510,7 +2579,19 @@ impl<'s> Interp<'s> {
                     // Context managers defined in the analyzed code.
                     let mut managers = Vec::new();
                     for item in &s.items {
-                        let Some(cm) = self.eval(f, &item.context_expr, depth)? else {
+                        let stubbed_before = self.stub_calls.len();
+                        let cm = self.eval(f, &item.context_expr, depth)?;
+                        // A stub value Explore made up for a call that
+                        // returns a context manager (`with path.open() as
+                        // fh`): the manager is unknown, not a number.
+                        let cm = cm.filter(|cm| {
+                            !(matches!(item.context_expr, Expr::Call(_))
+                                && self.stub_calls.len() > stubbed_before
+                                && opaque_enter(cm).is_none()
+                                && !(has_method(self.snap, cm, "__enter__")
+                                    && has_method(self.snap, cm, "__exit__")))
+                        });
+                        let Some(cm) = cm else {
                             // An unknown manager: its `as` target is unknown
                             // and exceptions are assumed to pass through.
                             self.notes.insert(
@@ -2879,6 +2960,12 @@ impl<'s> Interp<'s> {
         };
         if let Some(res) = self.collection_binop(op, &l, &r) {
             return res;
+        }
+        // `int | None`, also chained (`A | B | C`).
+        if op == Operator::BitOr
+            && let Some(u) = value::type_union(&l, &r)
+        {
+            return Ok(Some(u));
         }
         let op = match op {
             Operator::Add => BinOp::Add,
@@ -3863,6 +3950,7 @@ impl<'s> Interp<'s> {
                     f.blocked = Some("a @contextmanager generator that yields twice".into());
                     return Ok(None);
                 }
+                hook.yielded = Some(v.clone());
                 let mut out = match hook.target {
                     Some(t) => match self.assign(&mut hook.frame, t, v, hook.depth) {
                         Ok(Some(ctl)) => Ok(ctl),
@@ -6332,12 +6420,20 @@ impl<'s> Interp<'s> {
             while let Some(t) = stack.pop() {
                 match t {
                     Value::Tuple(inner) => stack.extend(inner.iter().rev().cloned()),
+                    Value::Object(o) if o.class == value::UNION_CLASS => {
+                        match value::union_members(&Value::Object(o.clone())) {
+                            Some(members) => stack.extend(members.into_iter().rev()),
+                            None => return Ok(Some(self.unknown("an unknown type union"))),
+                        }
+                    }
                     other => items.push(other),
                 }
             }
             for it in items {
                 match it {
                     Value::Class(c) => names.push(c.to_string()),
+                    // A member of `int | None`.
+                    Value::None => names.push("NoneType".to_owned()),
                     _ => {
                         return Ok(Some(self.unknown(format!(
                             "isinstance() with {} as a type is outside the simulation subset",
@@ -6378,6 +6474,7 @@ impl<'s> Interp<'s> {
                 ("tuple", Value::Tuple(_)) | ("bytes", Value::Bytes(_)) => true,
                 ("set", Value::Set(_, false)) | ("frozenset", Value::Set(_, true)) => true,
                 ("object", _) => true,
+                ("NoneType", Value::None) => true,
                 ("slice", Value::Slice(_)) => true,
                 ("datetime.timedelta", Value::TimeDelta(_))
                 | ("decimal.Decimal", Value::Decimal(_)) => true,
@@ -10546,7 +10643,7 @@ fn str_keywords(
         }
         _ => {
             return Err(Flow::Unknown(format!(
-                "keyword arguments to str.{method}() are outside the subset"
+                "str.{method}() is outside the simulation subset"
             )));
         }
     };

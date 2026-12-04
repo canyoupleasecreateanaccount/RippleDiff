@@ -1136,6 +1136,11 @@ impl<'s> Interp<'s> {
                     let mut lazy: Vec<(std::rc::Rc<value::Object>, &BTreeSet<String>)> = Vec::new();
                     let mut whole = false;
                     for (name, v) in &mutable_params {
+                        // An object only this call held (`f(argv[1:])`):
+                        // nothing can read its state afterwards.
+                        if unreachable_after(v, &mutable_params, &self.stub_calls) {
+                            continue;
+                        }
                         let Some(name) = name else {
                             whole = true;
                             continue;
@@ -5706,8 +5711,26 @@ impl<'s> Interp<'s> {
             }),
             value::ObjectKind::Dataclass if o.frozen => Err(Abort::Raise {
                 exc: "FrozenInstanceError".into(),
-                msg: format!("cannot assign to field '{name}'"),
+                msg: if self
+                    .snap
+                    .enums()
+                    .record_def(&o.class)
+                    .is_some_and(|d| d.attrs)
+                {
+                    "can't set attribute".into()
+                } else {
+                    format!("cannot assign to field '{name}'")
+                },
             }),
+            // A slotted attrs class has no other attributes; the error text
+            // depends on the Python version.
+            value::ObjectKind::Dataclass
+                if self.snap.enums().record_def(&o.class).is_some_and(|d| {
+                    d.attrs && d.slots && !d.fields.iter().any(|f| f.name == name)
+                }) =>
+            {
+                Ok(false)
+            }
             _ => {
                 o.set(name, v);
                 Ok(true)
@@ -5836,8 +5859,16 @@ impl<'s> Interp<'s> {
         for (i, a) in args.into_iter().enumerate() {
             values[i] = Some(a);
         }
+        // attrs drops leading underscores from `__init__` parameters.
+        let param = |f: &super::enums::FieldDef| -> String {
+            if def.attrs {
+                f.name.trim_start_matches('_').to_owned()
+            } else {
+                f.name.clone()
+            }
+        };
         for (name, v) in kwargs {
-            let Some(i) = def.fields.iter().position(|f| f.name == name) else {
+            let Some(i) = def.fields.iter().position(|f| param(f) == name) else {
                 return Err(Abort::Raise {
                     exc: "TypeError".into(),
                     msg: format!("{short}.{what}() got an unexpected keyword argument '{name}'"),
@@ -5867,7 +5898,7 @@ impl<'s> Interp<'s> {
                         exc: "TypeError".into(),
                         msg: format!(
                             "{short}.{what}() missing 1 required positional argument: '{}'",
-                            fd.name
+                            param(fd)
                         ),
                     });
                 }
@@ -5882,7 +5913,14 @@ impl<'s> Interp<'s> {
             && let Some((symbol, "")) = self
                 .snap
                 .enums()
-                .find_method(class, "__post_init__")
+                .find_method(
+                    class,
+                    if def.attrs {
+                        "__attrs_post_init__"
+                    } else {
+                        "__post_init__"
+                    },
+                )
                 .map(|(s, k)| (s, k.to_owned()))
                 .as_ref()
                 .map(|(s, k)| (s.clone(), k.as_str()))
@@ -10457,6 +10495,30 @@ const MUTATING_METHODS: &[&str] = &[
 ];
 
 /// A value whose contents a callee can change.
+/// `v` is referenced only by the entries of `held` (the arguments of a call
+/// that returned) and the record of stub calls it was passed to: no other
+/// value, frame or closure can reach it.
+fn unreachable_after(v: &Value, held: &[(Option<String>, Value)], stubs: &[StubCall]) -> bool {
+    let same = |w: &Value| match (v, w) {
+        (Value::List(a), Value::List(b)) => std::rc::Rc::ptr_eq(a, b),
+        (Value::Dict(a), Value::Dict(b)) => std::rc::Rc::ptr_eq(a, b),
+        (Value::Object(a), Value::Object(b)) => std::rc::Rc::ptr_eq(a, b),
+        _ => false,
+    };
+    let count = match v {
+        Value::List(a) => std::rc::Rc::strong_count(a),
+        Value::Dict(a) => std::rc::Rc::strong_count(a),
+        Value::Object(a) => std::rc::Rc::strong_count(a),
+        _ => return false,
+    };
+    let recorded = stubs
+        .iter()
+        .flat_map(|c| c.args.iter().flatten())
+        .filter(|w| same(w))
+        .count();
+    count == held.iter().filter(|(_, w)| same(w)).count() + recorded
+}
+
 fn is_mutable(v: &Value) -> bool {
     match v {
         Value::List(_) | Value::Dict(_) => true,

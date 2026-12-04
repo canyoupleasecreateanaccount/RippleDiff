@@ -5439,3 +5439,63 @@ fn exploration_compares_returned_functions_by_code() {
     assert_eq!(ex["counts"]["same"], 0, "{ex:#}");
     assert!(ex["counts"]["unknown"].as_u64().unwrap() > 0, "{ex:#}");
 }
+
+#[test]
+fn attrs_classes_are_records() {
+    // Expected values from CPython with attrs 26.1 (the full battery is
+    // tests/batteries/third_party/attrs_classes.py).
+    let module = r#"import attr
+from attrs import define, field, frozen
+
+
+@define
+class Point:
+    x: int
+    y: int = 0
+
+
+@frozen
+class Pair:
+    a: str
+    b: str = "z"
+
+
+@attr.s
+class Old:
+    name = attr.ib()
+    tags = attr.ib(factory=list)
+
+
+@define
+class Post:
+    _n: int
+    double: int = field(default=0)
+
+    def __attrs_post_init__(self):
+        self.double = self._n * 2
+
+
+def run(i):
+    o = Old("a")
+    o.tags.append(i)
+    return [repr(Point(i)), Point(i) == Point(i, 0), repr(Pair(str(i))), {Pair("q"): 1}[Pair("q")],
+            repr(o), Old("a") < Old("b"), repr(Post(n=i)), Post(i).double]
+
+"#;
+    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
+    let out = tempfile::tempdir().unwrap();
+    let s = write_scenario(
+        out.path(),
+        "c.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "c", "entry": "m.run", "inputs": {"i": 3}}),
+    );
+    let (o, r) = run_scenarios(&repo, &out.path().join("r"), &[s]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let run = &r["scenario_runs"][0]["after"];
+    assert_eq!(run["status"], "VALUE", "{run}");
+    assert_eq!(
+        run["result"]["repr"],
+        r#"['Point(x=3, y=0)', True, "Pair(a='3', b='z')", 1, "Old(name='a', tags=[3])", True, 'Post(_n=3, double=6)', 6]"#,
+        "{run}"
+    );
+}

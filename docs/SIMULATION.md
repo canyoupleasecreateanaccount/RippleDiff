@@ -172,7 +172,12 @@ the analyzed code and identity decorators (`functools.wraps`,
 Classes: `super()` in classes with single inheritance, explicit
 `Base.method(self, ...)`, `metaclass=ABCMeta`, exception classes (`class
 ParseError(ValueError)`, matched by `except` through their bases), `@dataclass` (generated `__init__`, `__eq__`, `__repr__`,
-`frozen`, `order`, defaults, `__post_init__`), `NamedTuple`, plain
+`frozen`, `order`, defaults, `__post_init__`), `attrs` classes
+(`@define`, `@frozen`, `@mutable`, `@attr.s` with `attr.ib()` or
+`auto_attribs`: defaults, `factory=`/`Factory(...)`, `__attrs_post_init__`,
+`__init__` parameters without the leading underscore, slots; validators,
+converters, `kw_only`, `init=False` and a hand-written `__init__`,
+`__repr__` or comparison keep instances unknown), `NamedTuple`, plain
 classes whose `__init__` runs in the evaluator, properties and setters,
 static and class methods, class constants, single inheritance,
 `isinstance`, and custom `__eq__`, `__lt__`, `__str__`, `__repr__`,

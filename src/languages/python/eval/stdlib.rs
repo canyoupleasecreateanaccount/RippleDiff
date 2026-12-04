@@ -989,10 +989,9 @@ impl Interp<'_> {
                     _ => None,
                 };
                 Ok(Some(Value::Bool(class.is_some_and(|c| {
-                    self.snap
-                        .enums()
-                        .record_def(c)
-                        .is_some_and(|d| d.kind == super::super::enums::RecordKind::Dataclass)
+                    self.snap.enums().record_def(c).is_some_and(|d| {
+                        d.kind == super::super::enums::RecordKind::Dataclass && !d.attrs
+                    })
                 }))))
             }
             "dataclasses.asdict" | "dataclasses.astuple" => {
@@ -1071,6 +1070,9 @@ impl Interp<'_> {
             return None;
         }
         let def = self.snap.enums().record_def(&o.class)?;
+        if def.attrs {
+            return None;
+        }
         Some(def.fields.iter().map(|f| f.name.clone()).collect())
     }
 

@@ -2455,8 +2455,21 @@ fn explore_round(
         );
         let (used_before, used_after) = (callees(&run.before), callees(&run.after));
         let unpaired_stubs = used_before != used_after;
+        // A side that finished past an unknown value it did not use, where
+        // the other side raises: that value may have raised too.
+        let assumed = |r: &crate::model::SideRun| {
+            r.diagnostics
+                .iter()
+                .any(|d| d.contains("an exception there is not modeled"))
+        };
+        let unsure_error = (run.before.status == RunStatus::Error)
+            != (run.after.status == RunStatus::Error)
+            && [&run.before, &run.after]
+                .iter()
+                .any(|r| r.status != RunStatus::Error && assumed(r));
         let incomplete = !same_build_error
             && (unpaired_stubs
+                || unsure_error
                 || matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
                 || matches!(run.after.status, RunStatus::Unknown | RunStatus::Absent));
         let unknown =

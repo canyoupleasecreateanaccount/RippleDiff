@@ -189,6 +189,19 @@ impl Interp<'_> {
                 end,
             )))
         };
+        // Without a leading `~` the path comes back as it is; with one it
+        // reads the home directory.
+        if matches!(name, "os.path.expanduser" | "posixpath.expanduser") {
+            return Ok(match args.as_slice() {
+                [Value::Str(p)] if !p.starts_with('~') => Some(Value::Str(p.clone())),
+                [Value::Str(_)] => self.unknown(
+                    "os.path.expanduser of a path starting with ~ reads the home directory",
+                ),
+                _ => self.unknown(format!(
+                    "{name}() with these arguments is outside the simulation subset"
+                )),
+            });
+        }
         if let Some(func) = name
             .strip_prefix("os.path.")
             .or_else(|| name.strip_prefix("posixpath."))

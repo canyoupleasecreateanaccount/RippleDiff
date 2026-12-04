@@ -4,6 +4,8 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ## Unreleased
 
+- Fixed a crash on `os.path.expanduser` used as a value (`map(os.path.expanduser, paths)`), found on nltk by the pilot rerun.
+- Explore: when one side raises and the other finishes only past an unknown value it did not use (an exception there is not modeled), the case is unknown, not an error change; PyMySQL `dump_packet` showed 12 such false changes (`struct.unpack` of a str raises before, too).
 - `collections.namedtuple("Name", "a b")` assigned at module level is a NamedTuple record (field names from a string or a list of strings, literal `defaults=`): construction, fields, indexing, unpacking, `_replace`, `_asdict`, repr and equality; calls of it were `calling an object whose class is not known` (namedtuple factory battery, 10 cases).
 - Explore leaves a constructor parameter that only one version takes at its default instead of varying it, so the other version can build `self` too; a change that adds `verbose=False` to `__init__` made every case of the class's methods `input 'self' cannot be built in this version (TypeError: __init__() got an unexpected keyword argument ...)` (13,580 cases in 48 repositories of the sixth pilot; parallel-ssh: 813 -> 131 unknown cases on one PR).
 - Fixed: reading a `functools.cached_property` gave the getter function instead of its value; the getter now runs on first read and the value is stored on the instance (assigning the attribute replaces it, as in CPython). `map()` over several iterables (cached properties battery).

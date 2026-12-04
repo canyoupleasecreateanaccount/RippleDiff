@@ -8615,19 +8615,6 @@ impl<'s> Interp<'s> {
             let args: Vec<Value> = args.into_iter().flatten().collect();
             // `os.path.abspath(p)`: a relative path joins the working
             // directory, a stub Explore varies (`os.getcwd`).
-            // Without a leading `~` the path comes back as it is; with one
-            // it reads the home directory.
-            if matches!(name.as_str(), "os.path.expanduser" | "posixpath.expanduser") {
-                return Ok(match (args.as_slice(), kwargs.is_empty()) {
-                    ([Value::Str(p)], true) if !p.starts_with('~') => Some(Value::Str(p.clone())),
-                    ([Value::Str(_)], true) => self.unknown(
-                        "os.path.expanduser of a path starting with ~ reads the home directory",
-                    ),
-                    _ => self.unknown(format!(
-                        "{name}() with these arguments is outside the simulation subset"
-                    )),
-                });
-            }
             if matches!(name.as_str(), "os.path.abspath" | "posixpath.abspath") {
                 let ([Value::Str(p)], true) = (args.as_slice(), kwargs.is_empty()) else {
                     return Ok(self.unknown(format!(

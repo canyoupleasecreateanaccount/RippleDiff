@@ -5851,3 +5851,36 @@ fn exploration_keeps_new_constructor_parameters_at_their_default() {
         "{ex:#}"
     );
 }
+
+#[test]
+fn exploration_does_not_count_an_assumed_error_as_changed() {
+    // Before, an unknown `struct.unpack(...)` result only reaches `print`,
+    // so the run finishes on an assumption; after, `format` raises. The
+    // unknown call may raise before too: not an error change.
+    let before = "import struct\n\n\ndef dump(data: str):\n    for x in data:\n        print(\"{:02X}\".format(struct.unpack(\"!B\", x)[0]))\n    return None\n";
+    let after = "import struct\n\n\ndef dump(data: str):\n    for x in data:\n        print(\"{:02X}\".format(x))\n    return None\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(out.path().join("r/analysis.json")).unwrap();
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.dump")
+        .unwrap();
+    assert_eq!(ex["counts"]["error_changed"], 0, "{ex:#}");
+}

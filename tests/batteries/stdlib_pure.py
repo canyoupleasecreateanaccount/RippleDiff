@@ -372,6 +372,19 @@ def expand(p):
     return os.path.expanduser(p)
 
 
+# A module constant computed from it (evaluated through the stdlib table).
+EXPANDED = [os.path.expanduser(d) for d in ("/opt/a", "b/c") if d]
+
+
+def expanded():
+    return EXPANDED
+
+
+# The function as a value goes through the same table.
+def expand_all(ps):
+    return list(map(os.path.expanduser, ps))
+
+
 def sleeps(x):
     time.sleep(0)
     return x * 2
@@ -379,6 +392,8 @@ def sleeps(x):
 CASES = [
     ("expand", ["/etc/x"]),
     ("expand", ["rel/~x"]),
+    ("expanded", []),
+    ("expand_all", [["/a", "b"]]),
     ("sleeps", [4]),
     ("escaped", ["a.b*c d-e\t#&~_x"]),
     ("new_type", [3]),

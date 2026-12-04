@@ -1976,6 +1976,13 @@ impl EnumIndex {
                             def.abstract_methods.insert(name.clone());
                             continue;
                         }
+                        if dotted(&d.expression)
+                            .and_then(|p| self.resolve(module, &p))
+                            .is_some_and(|r| r == "functools.cached_property")
+                        {
+                            kind = "cached_property".into();
+                            continue;
+                        }
                         match dotted(&d.expression).as_deref() {
                             Some(["property"]) => kind = "property".into(),
                             Some(["staticmethod"]) => kind = "staticmethod".into(),

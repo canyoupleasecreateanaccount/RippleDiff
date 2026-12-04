@@ -1779,6 +1779,34 @@ impl<'s> Interp<'s> {
         outcome
     }
 
+    /// `obj.name` for a `functools.cached_property`: the getter runs once
+    /// and its value is stored on the instance, which later reads find.
+    fn cached_property(
+        &mut self,
+        o: &value::Object,
+        name: &str,
+        symbol: &str,
+        obj: &Value,
+        depth: usize,
+    ) -> R<Val> {
+        // The getter as written, without the decorator.
+        self.raw_next = true;
+        let v = self.invoke(
+            symbol,
+            Binding::Call {
+                args: vec![Some(obj.clone())],
+                kwargs: Vec::new(),
+            },
+            depth + 1,
+        );
+        self.raw_next = false;
+        let v = v?;
+        if let Some(v) = &v {
+            o.set(name, v.clone());
+        }
+        Ok(v)
+    }
+
     /// A generator function whose only decorator is
     /// `contextlib.contextmanager`.
     fn is_contextmanager_fn(&self, symbol: &str) -> bool {
@@ -3522,6 +3550,9 @@ impl<'s> Interp<'s> {
                                 },
                                 depth + 1,
                             );
+                        }
+                        if kind == "cached_property" {
+                            return self.cached_property(o, attr, &symbol, &obj, depth);
                         }
                         let bound = if kind == "classmethod" {
                             Value::Class(o.class.as_str().into())
@@ -5726,6 +5757,9 @@ impl<'s> Interp<'s> {
                             depth + 1,
                         )?));
                     }
+                    if kind == "cached_property" {
+                        return Ok(Some(self.cached_property(o, name, &symbol, obj, depth)?));
+                    }
                     return Ok(Some(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
                         symbol,
                         captured: Vec::new(),
@@ -7166,6 +7200,26 @@ impl<'s> Interp<'s> {
                     }
                     let kind = if builtin == "map" { value::ViewKind::Map } else { value::ViewKind::Filter };
                     Ok(Some(Value::View(kind, out.into())))
+                }
+                // `map(f, a, b)`: f of the items side by side, up to the shortest.
+                ("map", [func, its @ ..]) if its.len() >= 2 && !matches!(func, Value::None) => {
+                    let mut lists = Vec::new();
+                    for it in its {
+                        match self.iterate(it) {
+                            Ok(items) => lists.push(items),
+                            Err(e) => return self.flow(e),
+                        }
+                    }
+                    let n = lists.iter().map(Vec::len).min().unwrap_or(0);
+                    let mut out = Vec::new();
+                    for i in 0..n {
+                        let args = lists.iter().map(|l| Some(l[i].clone())).collect();
+                        let Some(r) = self.call_value(func, args, Vec::new(), depth)? else {
+                            return Ok(None);
+                        };
+                        out.push(r);
+                    }
+                    Ok(Some(Value::View(value::ViewKind::Map, out.into())))
                 }
                 ("callable", [Value::Object(o)]) if value::is_synthesized(&o.class) => {
                     Ok(self.unknown("callable() of an object whose class is not known"))

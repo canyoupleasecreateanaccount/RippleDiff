@@ -49,8 +49,9 @@ unknown; the top ones, by explored cases:
   hash randomization) would have to be modeled; order-independent set
   operations are simulated.
 
-- Generators that change state (run lazily, interleaved with their
-  consumer), `send()`, `@contextmanager`.
+- Generator `send()`/`throw()`; `@contextmanager` in a `with` of several
+  items or through `ExitStack` (a one-item `with`, an Explore entry and
+  lazily run stateful generators are simulated).
 - Methods built by factories at class level (`visit_Add = binop("+")` in
   jinja).
 - Module-level caches filled at import by code that is not a constructor
@@ -62,11 +63,20 @@ unknown; the top ones, by explored cases:
   analyzed code (each 6-8k cases in the fourth pilot).
 - Aware datetimes and `tzinfo` subclasses (dateutil).
 - `getattr` on str and other builtin values, `hasattr` beyond objects.
-- More of the standard library: `re`, `os.path` (pure parts), `ChainMap`
-  and `namedtuple()` from `collections`; `map()` over several iterables;
-  `sort_keys` with keys of mixed kinds (CPython's error text depends on
-  its sort's comparison order).
-- `asyncio` beyond `sleep` (`gather`, tasks), `async for`/`async with`.
+- More of the standard library: `ChainMap`, `fractions.Fraction`,
+  `urllib.parse`, `pathlib.Path`, `array`; `sort_keys` with keys of mixed
+  kinds (CPython's error text depends on its sort's comparison order).
+  (`re`, the pure parts of `os.path`, `namedtuple()`, `map()` over several
+  iterables, `io.StringIO`/`BytesIO` and `inspect.signature` are done.)
+- `asyncio` beyond `sleep` and the primitives of one task (`gather`,
+  tasks), `async for`, `@asynccontextmanager`.
+- Subclasses of builtin types (`class S(str)`), `__mro__`, classes defined
+  inside functions, `setattr` on classes, `__getattr__`.
+- Explore builds a str for parameters used as `pathlib.Path` or as a
+  dict through an attribute (`self.cfg.get(...)` on a stub result):
+  `str.get()/exists()/resolve() with these arguments` in the sixth pilot.
+- `id()`, `dir()`, `vars()`, `open()` and `input()` stay unknown (the
+  sixth pilot: about 5,000 cases).
 
 ## Explore
 

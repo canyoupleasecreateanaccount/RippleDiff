@@ -197,6 +197,10 @@ What the suite showed so far (UNKNOWN share; output/error changes):
 | run16 | 47.2% | 537 | 1208 | stopped constructors keep their object, lazy stateful generators, `@contextmanager`, `re.escape`, `NewType`, `sys.exit`; the new changes (websocket-client exception text, sanic exceptions) are real |
 | run17 | 45.7% | 573 | 1173 | the `re` module, environment call stubs, `inspect` predicates, `functools.wraps`, awaited stubs; of the new changes, python-fire (a stub on one side only) and boltons `isoparse` (`tzinfo=`) were false and are fixed, the others real |
 | run18 | 45.3% | 518 | 807 | `bytes`, `str.encode`/`bytes.decode`, typed builtin exceptions; a stub on one side only is unknown (366 fewer error changes); the new error changes (websocket-client close frames and address errors) are real |
+| run19 | 44.7% | 518 | 807 | decorators of the analyzed code, `@contextmanager` entries, dict inputs for parameters used with `.get`/`.items`, `__name__`/`__file__` |
+| run20 | 44.2% | 518 | 807 | `inspect.signature`, `MappingProxyType`, `sys.exc_info`, `six`, a guard for PyCG crashes |
+| run22 | 43.3% | 527 | 850 | type unions (`int \| None`), `match` statements, keyword arguments of str methods, `namedtuple()`, `cached_property`, `map()` over several iterables, module `__doc__`, `time.sleep`; constructor parameters only one version has stay at their default. Of the new changes, isort (`**interface` replaced by named parameters, 64) and vcrpy (a new keyword the old version cannot receive, 51) were false and are fixed; sanic `MethodNotAllowed(allowed_methods=None)` and connexion `clone()` are real |
+| run23 | 43.6% | 527 | 554 | inputs no named parameter takes go to `**kwargs`; parameters with a default only one version has stay at their default; a case where one side finishes past an unused unknown value and the other raises is unknown (296 fewer error changes, now counted as unknown: +0.3 points) |
 
 Most false differences the suite found were fixed (generators of bound
 methods compared by identity, constructor keywords added by the new
@@ -207,3 +211,71 @@ after receiving an object and may change it in ways other than storing
 its attributes, calls into libraries outside the analyzed code, generators
 that change state and are not read whole at once, and receivers of
 methods Explore cannot build. Since run16 the timeout per run is 150 s.
+
+## Fifth pilot: 110 other projects, 330 pull requests
+
+110 open-source Python libraries that are not in the fourth pilot, three
+random merged pull requests each (8 to 900 changed Python lines outside
+tests and docs). With the build of that time: 372,546 explored cases,
+UNKNOWN share 44.4%; 3 runs crashed (`rc=101`: pydantic's call graph made
+PyCG fail; now an error with exit code 3) and 8 timed out. Rerun with the
+current build: 387,142 cases, UNKNOWN 44.1%, no crashes, 5 timeouts. The
+rerun found one crash this branch had introduced (`os.path.expanduser`
+passed as a value, nltk) and 12 false error changes (PyMySQL: an unknown
+`struct.unpack` result that only reaches `print`), both fixed.
+
+The largest causes there: names that are neither locals nor module
+constants (17.5k cases), several possible call targets (11.9k), calls into
+libraries outside the analyzed code (10k), `__import__` (8k, one project),
+instances of classes outside the subset (7.2k) and methods that need an
+object Explore cannot build (6.4k).
+
+## Sixth pilot: 1,000 projects, 1,852 pull requests
+
+1,000 Python repositories from GitHub search results of different sizes
+and topics (applications, research code, bots, plugins and libraries, not
+only well-known packages), two random merged pull requests each with the
+same limits. 948 repositories gave at least one run (42 had no matching
+pull request, the clone failed for none); 1,852 runs, 491 of them without
+explored cases (no changed function Explore can call), 49 timeouts at
+120 s, 4 runs with exit code 2, no crashes.
+
+| Outcome | Cases | Share |
+|---|---|---|
+| same | 179,778 | 14.9% |
+| same error | 436,136 | 36.2% |
+| output changed | 2,586 | 0.2% |
+| branch changed | 10,660 | 0.9% |
+| error changed | 1,938 | 0.2% |
+| unknown | 573,785 | 47.6% |
+
+1,204,883 explored cases; UNKNOWN share 48.0%, median per repository
+51.5%; 171 of 811 repositories with explored cases are at or below 30%.
+Application code reaches outside the analyzed code far more often than
+the libraries of the earlier pilots, which is why the share is higher.
+The top causes of UNKNOWN cases (cases, repositories):
+
+| Cause | Cases | Repos |
+|---|---|---|
+| boundary call without a stub (requests, torch, subprocess, ...) | 63,662 | 352 |
+| name that is neither a local nor a module constant (mostly `torch`, `np`, `pd` imported inside functions or conditionally) | 63,468 | 409 |
+| decorator `@X(args)` from outside the analyzed code | 39,231 | 142 |
+| method that needs an object Explore cannot build | 29,100 | 201 |
+| unresolved call target | 25,516 | 260 |
+| input that one version cannot build (a new constructor keyword) | 22,821 | 61 |
+| `super().__init__` into a base class outside the analyzed code | 20,247 | 108 |
+| unknown comparison | 17,064 | 203 |
+| module-level value that may change at import time | 15,497 | 128 |
+| several possible call targets | 15,429 | 109 |
+
+Fixed after the pilot: inputs one version cannot build (constructor and
+entry parameters with a default only one version has stay at their
+default), keyword arguments of str methods (7.8k cases), `with` on an
+unknown stub result (5.2k), type unions, `match` statements, module
+`__doc__`, `time.sleep`, `collections.namedtuple()`, `cached_property`
+and `map()` over several iterables. A rerun of 200 random repositories
+of the pilot (393 shared runs) went from 50.4% to 48.6% UNKNOWN; its new
+output and error changes (Qwen-MM-Plugins backends, a new `StealthMode`
+field in Twitch-Channel-Points-Miner's `BetSettings`, UFO's shell receiver)
+are real.
+

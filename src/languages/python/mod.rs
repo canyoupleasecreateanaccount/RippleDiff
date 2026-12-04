@@ -568,9 +568,122 @@ pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u
         Major,
         Tuple,
     }
+    // A string the interpreter reports: CPython on Linux, as the
+    // evaluator assumes (`sys.platform`, `os.name`, ...).
+    fn interpreter_str(e: &Expr) -> Option<&'static str> {
+        let dotted = |e: &Expr| -> Option<String> {
+            match e {
+                Expr::Attribute(a) => match &*a.value {
+                    Expr::Name(n) => Some(format!("{}.{}", n.id, a.attr)),
+                    Expr::Attribute(b) => match &*b.value {
+                        Expr::Name(n) => Some(format!("{}.{}.{}", n.id, b.attr, a.attr)),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                Expr::Call(c) if c.arguments.args.is_empty() && c.arguments.keywords.is_empty() => {
+                    match &*c.func {
+                        Expr::Attribute(a) => match &*a.value {
+                            Expr::Name(n) => Some(format!("{}.{}()", n.id, a.attr)),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        Some(match dotted(e)?.as_str() {
+            "sys.platform" => "linux",
+            "os.name" => "posix",
+            "sys.implementation.name" => "cpython",
+            "platform.python_implementation()" => "CPython",
+            "platform.system()" => "Linux",
+            _ => return None,
+        })
+    }
+    fn str_lit(e: &Expr) -> Option<&str> {
+        match e {
+            Expr::StringLiteral(s) => Some(s.value.to_str()),
+            _ => None,
+        }
+    }
     match e {
         Expr::UnaryOp(u) if u.op == UnaryOp::Not => {
             version_truth(&u.operand, module, depth + 1).map(|b| !b)
+        }
+        // Every operand decided (the value is then one of these bools).
+        Expr::BoolOp(b) => {
+            let values: Option<Vec<bool>> = b
+                .values
+                .iter()
+                .map(|v| version_truth(v, module, depth + 1))
+                .collect();
+            let values = values?;
+            Some(if b.op == ruff_python_ast::BoolOp::And {
+                values.iter().all(|x| *x)
+            } else {
+                values.iter().any(|x| *x)
+            })
+        }
+        // `hasattr(sys, "pypy_version_info")`: not on CPython.
+        Expr::Call(c)
+            if matches!(&*c.func, Expr::Name(n) if n.id.as_str() == "hasattr")
+                && c.arguments.keywords.is_empty()
+                && matches!(c.arguments.args.as_ref(),
+                    [Expr::Name(m), a] if m.id.as_str() == "sys"
+                        && str_lit(a) == Some("pypy_version_info")) =>
+        {
+            Some(false)
+        }
+        // `sys.platform.startswith("win")`.
+        Expr::Call(c)
+            if c.arguments.keywords.is_empty()
+                && let Expr::Attribute(a) = &*c.func
+                && a.attr.as_str() == "startswith"
+                && let Some(s) = interpreter_str(&a.value)
+                && let [arg] = c.arguments.args.as_ref()
+                && let Some(prefix) = str_lit(arg) =>
+        {
+            Some(s.starts_with(prefix))
+        }
+        // `"__pypy__" in sys.builtin_module_names`.
+        Expr::Compare(c)
+            if c.ops.len() == 1
+                && matches!(c.ops[0], CmpOp::In | CmpOp::NotIn)
+                && str_lit(&c.operands[0]) == Some("__pypy__")
+                && matches!(&c.operands[1], Expr::Attribute(a)
+                    if a.attr.as_str() == "builtin_module_names") =>
+        {
+            Some(c.ops[0] == CmpOp::NotIn)
+        }
+        // `sys.platform == "win32"`, `os.name != "nt"`.
+        Expr::Compare(c)
+            if c.ops.len() == 1
+                && matches!(
+                    c.ops[0],
+                    CmpOp::Eq | CmpOp::NotEq | CmpOp::In | CmpOp::NotIn
+                )
+                && interpreter_str(&c.operands[0]).is_some() =>
+        {
+            let s = interpreter_str(&c.operands[0])?;
+            let hit = match (&c.ops[0], &c.operands[1]) {
+                (CmpOp::Eq | CmpOp::NotEq, r) => s == str_lit(r)?,
+                (_, Expr::Tuple(t)) => {
+                    let items: Option<Vec<&str>> = t.elts.iter().map(str_lit).collect();
+                    items?.contains(&s)
+                }
+                (_, Expr::List(t)) => {
+                    let items: Option<Vec<&str>> = t.elts.iter().map(str_lit).collect();
+                    items?.contains(&s)
+                }
+                _ => return None,
+            };
+            Some(if matches!(c.ops[0], CmpOp::Eq | CmpOp::In) {
+                hit
+            } else {
+                !hit
+            })
         }
         Expr::Attribute(a) if matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "six") => {
             match a.attr.as_str() {

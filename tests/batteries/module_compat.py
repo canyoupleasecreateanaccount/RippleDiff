@@ -2,6 +2,7 @@
 branch for aliases and constants, and `try: import ... except
 ImportError:` takes the import that cannot fail."""
 
+import os
 import sys
 
 PY2 = sys.version_info[0] == 2
@@ -114,6 +115,35 @@ def version_checks(x):
             sys.version_info[:2] >= (3, 6), x)
 
 
+PYPY = hasattr(sys, "pypy_version_info")
+WINDOWS = sys.platform.startswith("win") or (sys.platform == "cli" and os.name == "nt")
+POSIX = os.name == "posix" and not PYPY
+
+
+def describe(x):
+    return "generic %d" % x
+
+
+if PYPY:
+    def describe(x):  # noqa: F811
+        return "pypy %d" % x
+elif WINDOWS:
+    def describe(x):  # noqa: F811
+        return "windows %d" % x
+
+
+if sys.platform in ("win32", "cygwin"):
+    def sep_name():
+        return "backslash"
+else:
+    def sep_name():
+        return "slash"
+
+
+def platform_checks(x):
+    return (describe(x), sep_name(), PYPY, WINDOWS, POSIX)
+
+
 CASES = [
     ("is_string", ["a"]),
     ("is_string", [1]),
@@ -138,4 +168,5 @@ CASES = [
     ("unpacked", [0]),
     ("unpacked", [2]),
     ("version_checks", [1]),
+    ("platform_checks", [2]),
 ]

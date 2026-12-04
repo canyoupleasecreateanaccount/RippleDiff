@@ -124,7 +124,10 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   unknown only where something reads it (also through `getattr`, a call
   of it, or the object's repr, field equality or the run's result);
   `hasattr` finds it. The run goes on past the assignment.
-- The platform: `os.name` is `"posix"`, `sys.platform` is `"linux"`,
+- The platform: `os.name` is `"posix"`, `sys.platform` is `"linux"`, the
+  interpreter is CPython (module-level `if PYPY:`/`if WINDOWS:` blocks
+  built from `hasattr(sys, "pypy_version_info")`, `sys.platform`,
+  `os.name`, `platform.system()` and such checks define nothing),
   `sys.maxsize` is 2**63-1, and the environment starts empty:
   `os.environ` is a dict without keys (what the run stores in it is kept
   for the rest of the run) and `os.getenv(key, default)` reads it.

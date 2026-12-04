@@ -5744,3 +5744,73 @@ fn exploration_stub_used_as_context_manager_is_unknown_manager() {
         "{ex:#}"
     );
 }
+
+#[test]
+fn module_docstring_is_known() {
+    // `__doc__` in a function is the module's docstring.
+    let before = "\"\"\"Tool that greets.\n\nUsage: greet NAME\n\"\"\"\n\n\ndef usage(k):\n    return __doc__.splitlines()[0] + str(k)\n";
+    let after = before.replace("str(k)", "str(k + 1)");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(out.path().join("r/analysis.json")).unwrap();
+    assert!(text.contains("Tool that greets."), "{text}");
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.usage")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+}
+
+#[test]
+fn exploration_varies_stdout_isatty() {
+    // `sys.stdout.isatty()` queries the terminal: Explore tries False and
+    // True, as for `os.path.exists`.
+    let before = "import sys\n\n\ndef color(x: int):\n    if sys.stdout.isatty():\n        return x + 1\n    return x\n";
+    let after = before.replace("x + 1", "x + 2");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.color")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(ex["counts"]["same"].as_u64().unwrap() > 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}

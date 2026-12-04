@@ -3120,6 +3120,18 @@ impl<'s> Interp<'s> {
                             m.path.trim_start_matches("./")
                         ))))
                     }
+                    // The module's docstring (`ArgumentParser(description=__doc__)`).
+                    None if n.id.as_str() == "__doc__"
+                        && let Some(m) = self.snap.parsed_module(&f.module_name) =>
+                    {
+                        Ok(Some(match m.ast.body.first() {
+                            Some(Stmt::Expr(e)) => match e.value.as_ref() {
+                                Expr::StringLiteral(s) => Value::str(s.value.to_str()),
+                                _ => Value::None,
+                            },
+                            _ => Value::None,
+                        }))
+                    }
                     None if self.name_value(f, n.id.as_str()).is_some() => {
                         Ok(self.name_value(f, n.id.as_str()))
                     }
@@ -8549,6 +8561,19 @@ impl<'s> Interp<'s> {
             let args: Vec<Value> = args.into_iter().flatten().collect();
             // `os.path.abspath(p)`: a relative path joins the working
             // directory, a stub Explore varies (`os.getcwd`).
+            // Without a leading `~` the path comes back as it is; with one
+            // it reads the home directory.
+            if matches!(name.as_str(), "os.path.expanduser" | "posixpath.expanduser") {
+                return Ok(match (args.as_slice(), kwargs.is_empty()) {
+                    ([Value::Str(p)], true) if !p.starts_with('~') => Some(Value::Str(p.clone())),
+                    ([Value::Str(_)], true) => self.unknown(
+                        "os.path.expanduser of a path starting with ~ reads the home directory",
+                    ),
+                    _ => self.unknown(format!(
+                        "{name}() with these arguments is outside the simulation subset"
+                    )),
+                });
+            }
             if matches!(name.as_str(), "os.path.abspath" | "posixpath.abspath") {
                 let ([Value::Str(p)], true) = (args.as_slice(), kwargs.is_empty()) else {
                     return Ok(self.unknown(format!(
@@ -9847,6 +9872,8 @@ pub const ENVIRONMENT_CALLS: &[(&str, &str)] = &[
     ("os.path.lexists", "bool"),
     ("os.access", "bool"),
     ("os.isatty", "bool"),
+    // `sys.stdout.isatty()` and the other standard streams.
+    ("io.TextIOWrapper.isatty", "bool"),
     ("os.getcwd", "str"),
     // Read as a value, not called: the command line.
     ("sys.argv", "argv"),
@@ -11521,6 +11548,8 @@ fn abc_isinstance(abc: &str, v: &Value) -> Option<bool> {
 /// Calls whose only effect is outside the simulation (warnings, logging
 /// configuration and messages): they return None.
 pub(crate) const NOOP_CALLS: &[&str] = &[
+    // Waiting changes no value.
+    "time.sleep",
     "warnings.warn",
     "warnings.simplefilter",
     "warnings.filterwarnings",

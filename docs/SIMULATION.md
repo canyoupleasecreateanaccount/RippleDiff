@@ -155,7 +155,8 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   annotations are not evaluated (unknown). `sys.exc_info()` inside an
   `except` block of the running function, and `(None, None, None)` at the
   entry. `__name__` is the module's name and `__file__` its path under
-  `/checkout`, the same in both versions.
+  `/checkout`, the same in both versions; `__doc__` is the module's
+  docstring.
 - The `six` package as on Python 3: `ensure_binary`, `ensure_str`,
   `ensure_text`, `b`, `u`, `iteritems`/`iterkeys`/`itervalues` and the
   `PY2`/`PY3`/type constants.

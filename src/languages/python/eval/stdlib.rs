@@ -17,6 +17,8 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "os.path.split",
     "os.path.splitext",
     "os.path.normpath",
+    "os.path.expanduser",
+    "posixpath.expanduser",
     "os.path.isabs",
     "os.path.abspath",
     "posixpath.abspath",

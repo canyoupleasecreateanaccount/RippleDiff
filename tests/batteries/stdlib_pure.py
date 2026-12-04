@@ -1,14 +1,17 @@
 """Pure standard-library functions: functools.reduce, itertools, copy,
 json and the dataclasses helpers; groups of a groupby that its iterator
 moved past, generators that raise inside itertools, str() of KeyError;
-re.escape, typing.NewType and sys.exit."""
+re.escape, typing.NewType and sys.exit; os.path.expanduser of a path
+without ~ and time.sleep."""
 
 import copy
 import functools
 import itertools
 import json
+import os.path
 import re
 import sys
+import time
 from typing import NewType
 from dataclasses import asdict, astuple, dataclass, field, is_dataclass, replace
 from functools import reduce
@@ -364,7 +367,19 @@ def exits(code):
         return "exit"
 
 
+
+def expand(p):
+    return os.path.expanduser(p)
+
+
+def sleeps(x):
+    time.sleep(0)
+    return x * 2
+
 CASES = [
+    ("expand", ["/etc/x"]),
+    ("expand", ["rel/~x"]),
+    ("sleeps", [4]),
     ("escaped", ["a.b*c d-e\t#&~_x"]),
     ("new_type", [3]),
     ("exits", [2]),

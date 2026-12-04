@@ -1948,6 +1948,11 @@ fn explore_round(
                             || ENVIRONMENT_CALLS.iter().any(|(n, _)| *n == full)
                         {
                             clocks.insert(full);
+                        } else if matches!(
+                            full.as_str(),
+                            "sys.stdout.isatty" | "sys.stderr.isatty" | "sys.stdin.isatty"
+                        ) {
+                            clocks.insert("io.TextIOWrapper.isatty".into());
                         } else if matches!(full.as_str(), "os.path.abspath" | "posixpath.abspath") {
                             // A relative path joins the working directory.
                             clocks.insert("os.getcwd".into());

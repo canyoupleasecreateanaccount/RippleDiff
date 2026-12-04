@@ -14,6 +14,7 @@
 //!   SAME / DIFFERENT / NOT_COMPARABLE, with status changes first-class.
 
 pub mod explore;
+mod funcs;
 
 use crate::languages::python::watch::Tracked;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -880,7 +881,7 @@ fn state_of(
 /// generator that is not fully known. Functions compare by identity in
 /// Python, so the two versions' are never equal: such values are not
 /// compared.
-fn holds_function(v: &Value) -> bool {
+pub(crate) fn holds_function(v: &Value) -> bool {
     fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> bool {
         if depth > 32 {
             return true;
@@ -1079,7 +1080,19 @@ pub fn run(spec: &ScenarioSpec, before: &dyn SimEnv, after: &dyn SimEnv) -> Resu
             Some(Err(_)) => Some((CellStatus::Error, None)),
         }
     };
-    let (rc, rs) = compare(result_state(&b.result), result_state(&a.result));
+    let (mut rc, rs) = compare(result_state(&b.result), result_state(&a.result));
+    // Results holding functions: the same when the code they run is
+    // unchanged and what they captured is equal.
+    if rc == Comparison3::NotComparable
+        && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
+        && (holds_function(x) || holds_function(y))
+    {
+        match funcs::same_behavior(x, y, before, after) {
+            Some(true) => rc = Comparison3::Same,
+            Some(false) => rc = Comparison3::Different,
+            None => {}
+        }
+    }
 
     let mut assumptions = Vec::new();
     let used = |s: &SideOutcome| -> BTreeMap<String, Vec<String>> {

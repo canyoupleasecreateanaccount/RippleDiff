@@ -4389,7 +4389,13 @@ def chooser(flag: bool):
 "#;
     repo.write("m.py", code);
     let base = repo.commit("before");
-    repo.write("m.py", &code.replace("if flag:", "if not flag:"));
+    // `callback` changes too: the returned functions run different code.
+    repo.write(
+        "m.py",
+        &code
+            .replace("if flag:", "if not flag:")
+            .replace("return 0", "return 1"),
+    );
     repo.commit("after");
     let out = tempfile::tempdir().unwrap();
     let result = analyze(
@@ -5374,7 +5380,10 @@ fn exploration_varies_sys_argv() {
         .unwrap();
     assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
     assert!(ex["counts"]["same"].as_u64().unwrap() > 0, "{ex:#}");
-    assert!(ex["counts"]["output_changed"].as_u64().unwrap() > 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
     assert!(
         ex["dimensions"]
             .as_array()
@@ -5383,4 +5392,50 @@ fn exploration_varies_sys_argv() {
             .any(|d| d["name"] == "sys.argv"),
         "{ex:#}"
     );
+}
+
+#[test]
+fn exploration_compares_returned_functions_by_code() {
+    // A returned closure is never `==` across versions, but it behaves the
+    // same when the code it can run is unchanged and what it captured is
+    // equal; a closure that calls changed code stays unknown.
+    let before = "def helper(x):\n    return x * 2\n\n\ndef label(p):\n    return 'n' if p > 0 else 'z'\n\n\ndef make(p):\n    tag = label(p)\n    return tag, (lambda x: helper(x) + p)\n\n\ndef make2(p):\n    return lambda x: label(x) + str(p)\n";
+    let after = before.replace("p > 0", "p >= 0");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let find = |entry: &str| {
+        r["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == entry)
+            .unwrap()
+            .clone()
+    };
+    let ex = find("m.make");
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(ex["counts"]["same"].as_u64().unwrap() > 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+    let ex = find("m.make2");
+    assert_eq!(ex["counts"]["same"], 0, "{ex:#}");
+    assert!(ex["counts"]["unknown"].as_u64().unwrap() > 0, "{ex:#}");
 }

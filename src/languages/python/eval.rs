@@ -5933,7 +5933,9 @@ impl<'s> Interp<'s> {
             for a in args {
                 match a {
                     Some(v @ Value::Class(_)) => excs.push(v.clone()),
-                    Some(Value::Tuple(items)) if items.iter().all(|i| matches!(i, Value::Class(_))) => {
+                    Some(Value::Tuple(items))
+                        if items.iter().all(|i| matches!(i, Value::Class(_))) =>
+                    {
                         excs.extend(items.iter().cloned())
                     }
                     Some(_) => {

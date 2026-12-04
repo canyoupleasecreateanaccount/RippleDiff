@@ -289,6 +289,21 @@ finishes after it suppresses it, `return` in the body runs the code after
 the `yield` first, and a generator that does not yield raises
 `RuntimeError`.
 
+Python compares functions by identity, so a result holding a function (a
+decorator's wrapper, a closure, a bound method, `functools.partial`) is
+never equal across versions. Such results compare as the same when the
+functions behave the same: the same function (or lambda) with the same
+source in both versions, everything it can call and every module name it
+reads unchanged (functions and their callees, records and classes with
+their methods, Enums, sentinels, loggers, type aliases, builtin aliases,
+and values computed once at import time from unchanged names and never
+changed in place), and equal captured values for the names it reads
+(arguments of a `partial`, its bound object and attributes included). A
+closure cell counts only when the enclosing function binds the name once
+and nothing declares it `nonlocal`. Anything else, including a function
+that reads `locals()` or `eval`, keeps the result unknown; plain data that
+differs next to such functions is a change.
+
 ## Async functions and callable objects
 
 Calling an `async def` function makes a coroutine; `await` runs it (a

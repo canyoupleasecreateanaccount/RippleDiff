@@ -392,6 +392,7 @@ impl TypedValue {
                 | Value::Decimal(_)
                 | Value::Date(_)
                 | Value::DateTime(_)
+                | Value::Bytes(_)
                 | Value::TimeDelta(_) => crate::simulation::representable(v)
                     .then(|| crate::simulation::to_json(v).to_string()),
                 _ => None,

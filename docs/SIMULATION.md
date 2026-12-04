@@ -10,9 +10,10 @@ compensates int terms in a float sum), results match 3.13.
 
 ## Values
 
-`int` (arbitrary precision), `float`, `bool`, `None`, `str`, `list`,
+`int` (arbitrary precision), `float`, `bool`, `None`, `str`, `bytes`, `list`,
 `tuple`, `dict`, `set`, `frozenset`, `range`, Enum members, `decimal.Decimal`,
-`datetime.date`, `datetime.datetime`, `datetime.timedelta`, functions
+`datetime.date`, `datetime.datetime`, `datetime.timedelta`, compiled
+`re` patterns and matches, functions
 (closures, lambdas, bound methods, `functools.partial`) and instances of
 classes from the analyzed code.
 
@@ -35,7 +36,8 @@ classes from the analyzed code.
 - Caught exceptions are objects (`str(e)`, `repr(e)`, `e.args`,
   `type(e).__name__`, `isinstance(e, ...)`, `raise e`) when they were
   raised by the analyzed code or by the evaluator with CPython's exact
-  wording; otherwise `e` is unknown.
+  wording. Otherwise a builtin exception's type is known (`type(e)`,
+  `isinstance`, `raise ... from e`) and its text and `args` are unknown.
 
 ## Builtins and methods
 
@@ -58,6 +60,29 @@ str methods: case conversion, `strip` family, `split`/`rsplit`,
 `sort`, `reverse`, `clear`. dict: `get`, `keys`, `values`, `items`, `pop`,
 `popitem`, `setdefault`, `update`, `copy`, `clear`. tuple: `count`,
 `index`. Containers alias as in Python.
+
+bytes: literals, `repr`/`str` (CPython's quoting and escapes), indexing
+(ints), slicing, iteration, `in`, `+`, `*`, comparisons, hashing, `len`,
+`bytes()` (from an int, ints, bytes or a str with an encoding),
+`bytes.fromhex`, `isinstance(x, bytes)`, and the methods `decode`, `hex`,
+`split`/`rsplit`, `strip` family, `startswith`/`endswith`, `find`/`rfind`/
+`index`/`rindex`/`count`, `replace`, `partition`/`rpartition`, `join`,
+`removeprefix`/`removesuffix`, `lower`/`upper`/`swapcase` and the ASCII
+`is*` checks. `str.encode` and `bytes.decode` support UTF-8, ASCII and
+Latin-1 (and their aliases) with the `strict`, `ignore`, `replace`,
+`backslashreplace` and, for encoding, `xmlcharrefreplace` handlers;
+`UnicodeEncodeError`/`UnicodeDecodeError` carry CPython's message and five
+arguments. Other codecs and handlers, `bytearray`, `memoryview` and `%`
+on bytes are unknown.
+
+`re`: `compile`, `match`, `search`, `fullmatch`, `findall`, `finditer`,
+`sub`/`subn`, `split`, `escape`, the flags and inline flags, and the
+methods and attributes of `re.Pattern` and `re.Match`, run by a
+backtracking matcher with CPython's semantics. Unicode rules of `\w`,
+`\d`, `\s`, `\b` and case-insensitive matching on non-ASCII text,
+conditional and atomic groups, possessive quantifiers, repeated
+sub-patterns that can match the empty string and runs over the step budget
+are unknown.
 
 Non-ASCII text: whitespace (`strip`, `split`, `splitlines`, `isspace`)
 follows Python's Unicode rules; case conversion (`lower`, `upper`,
@@ -104,7 +129,10 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `os.environ` is a dict without keys (what the run stores in it is kept
   for the rest of the run) and `os.getenv(key, default)` reads it.
   `string` constants (`ascii_letters`, `digits`, `punctuation`, ...).
-- `inspect.isclass`, `isfunction`, `ismethod`; `hasattr`/`getattr` on
+- `inspect.isclass`, `isfunction`, `ismethod`, `isroutine`,
+  `iscoroutinefunction`, `isgeneratorfunction`, `isasyncgenfunction`;
+  `functools.wraps`/`update_wrapper` copy `__name__`, `__qualname__` and
+  attributes and set `__wrapped__`; `hasattr`/`getattr` on
   builtin values answer from CPython 3.13's attributes of the type.
 - Classes derived from `abc.ABC`, with `metaclass=ABCMeta` or from a
   `collections.abc` class raise CPython's `TypeError` when instantiated
@@ -208,7 +236,12 @@ the mined values, so exploring in the browser gives the same cases.
 
 `Decimal` follows the default context (28 digits, `ROUND_HALF_EVEN`).
 Dates are naive. The clock (`date.today()`, `datetime.now()`) is never
-read: it is a stub.
+read: it is a stub. So are calls that query the machine: Explore tries
+values for `os.path.exists`/`isfile`/`isdir`/`islink`/`lexists`,
+`os.access`, `os.isatty` (False, True), `os.getcwd`, `os.getpid`,
+`os.getuid`, `os.cpu_count` and `time.time`/`monotonic`/`perf_counter`/
+`process_time` (and their `_ns` forms); one value stands for every call of
+that name in a case.
 
 ## Closures and generators
 
@@ -307,7 +340,7 @@ dynamically (`import *`, `globals()`, `exec`).
 
 `async for`, `asyncio` beyond `sleep`, `@contextmanager` outside a one-item `with`, `@asynccontextmanager`, generators that change earlier containers,
 `match`, metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
-aware datetimes, I/O, network and the standard library beyond what is
+aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration
 stubs calls into project code whose result is unknown.
 
@@ -320,7 +353,8 @@ an instance `{"object": "pkg.models.Order", "fields": {...}}` (attributes
 set directly) or `{"new": "pkg.models.Order", "args": {...}}` (built by
 its constructor), `{"decimal": "1.10"}`, `{"date": "2024-01-31"}`,
 `{"datetime": "2024-01-31T10:00:00"}`, `{"timedelta": {"days": 1}}`,
-`{"set": [...]}`, `{"frozenset": [...]}`,
+`{"set": [...]}`, `{"frozenset": [...]}`, `{"bytes": "GIF89a\u00ff"}` (one
+character per byte, U+0000..U+00FF),
 `{"int": "123456789012345678901234567890"}`. Integers bind as `int`,
 numbers with a decimal point as `float`. See
 [`schema/scenario.schema.json`](schema/scenario.schema.json).

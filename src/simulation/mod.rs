@@ -48,7 +48,8 @@ const DEFAULT_MAX_DEPTH: usize = 64;
 const HARD_MAX_DEPTH: usize = 200;
 const FILL_ME: &str = "FILL_ME";
 /// One-key objects with these names are markers, not dicts.
-const RESERVED_KEYS: [&str; 11] = [
+const RESERVED_KEYS: [&str; 12] = [
+    "bytes",
     "set",
     "frozenset",
     "enum",
@@ -187,6 +188,13 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
                 _ => Err(InputError(format!("{what}: set items must be hashable")).into()),
             }
         }
+        serde_json::Value::Object(o) if o.len() == 1 && o.get("bytes").is_some_and(|x| x.is_string()) => {
+            let text = o["bytes"].as_str().unwrap_or_default();
+            match text.chars().map(|c| u8::try_from(c as u32)).collect::<std::result::Result<Vec<u8>, _>>() {
+                Ok(b) => Ok(Value::Bytes(Rc::from(b))),
+                Err(_) => Err(InputError(format!("{what}: bytes are written one character per byte, U+0000..U+00FF")).into()),
+            }
+        }
         serde_json::Value::Object(o) if o.len() == 1 && o.get("decimal").is_some_and(|x| x.is_string()) => {
             match crate::languages::python::decimal::Dec::parse(o["decimal"].as_str().unwrap_or_default()) {
                 Ok(d) => Ok(Value::Decimal(Rc::new(d))),
@@ -314,6 +322,9 @@ pub fn to_json(v: &Value) -> serde_json::Value {
         }
         Value::Gen(_) | Value::Coro(_) | Value::Module(_) | Value::Pattern(_) | Value::Match(_) => {
             serde_json::Value::String(v.to_string())
+        }
+        Value::Bytes(b) => {
+            serde_json::json!({ "bytes": b.iter().map(|&c| c as char).collect::<String>() })
         }
         // Items in a canonical order: CPython's iteration order is not modeled.
         Value::Set(items, frozen) => {

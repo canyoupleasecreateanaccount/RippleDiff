@@ -374,6 +374,7 @@ fn literal(expr: &Expr) -> Option<Value> {
         Expr::BooleanLiteral(b) => Some(Value::Bool(b.value)),
         Expr::NoneLiteral(_) => Some(Value::None),
         Expr::StringLiteral(s) => Some(Value::str(s.value.to_str())),
+        Expr::BytesLiteral(b) => Some(Value::Bytes(b.value.bytes().collect())),
         Expr::UnaryOp(u) if u.op == UnaryOp::USub => match literal(&u.operand)? {
             Value::Int(i) => i.checked_neg().map(Value::Int),
             Value::Float(f) => Some(Value::Float(-f)),
@@ -3268,6 +3269,14 @@ impl<'s> Interp<'s> {
                             "attribute .{attr} of an object is outside the simulation subset"
                         )));
                     }
+                    // Builtin exceptions have attributes of their class
+                    // (`errno`, `filename`, `code`, `value`, ...).
+                    if o.class.starts_with(value::EXCEPTION_PREFIX) {
+                        return Ok(self.unknown(format!(
+                            "attribute .{attr} of a builtin {} is outside the simulation subset",
+                            o.class_name()
+                        )));
+                    }
                     return Err(Abort::Raise {
                         exc: "AttributeError".into(),
                         msg: format!("'{}' object has no attribute '{attr}'", o.class_name()),
@@ -3733,9 +3742,7 @@ impl<'s> Interp<'s> {
             }
 
             Expr::FString(fs) => self.fstring(f, fs, depth),
-            Expr::BytesLiteral(_) => {
-                Ok(self.unknown("bytes values are outside the simulation subset"))
-            }
+            Expr::BytesLiteral(b) => Ok(Some(Value::Bytes(b.value.bytes().collect()))),
             other => {
                 let kind = format!("{other:?}");
                 let kind = kind.split(['(', ' ', '{']).next().unwrap_or("?").to_owned();
@@ -4319,7 +4326,24 @@ impl<'s> Interp<'s> {
                 .ok()
                 .and_then(|e| literal_default(e.expr()))
                 .map(|key| value::exception_with_args(short, vec![key])),
-            _ => trusted_message(short, msg).then(|| value::exception_object(short, msg)),
+            _ if matches!(short, "UnicodeEncodeError" | "UnicodeDecodeError") => {
+                super::bytes::take_error(short, msg)
+            }
+            _ if trusted_message(short, msg) => Some(value::exception_object(short, msg)),
+            // The type is known; the message (its `args`) is not verified.
+            _ if is_known_exception(short) => {
+                let v = value::exception_with_args(short, Vec::new());
+                if let Value::Object(o) = &v {
+                    o.set_unknown(
+                        "args",
+                        format!(
+                            "the arguments of this {short} raised by the evaluator are not verified"
+                        ),
+                    );
+                }
+                Some(v)
+            }
+            _ => None,
         }
     }
 
@@ -5802,6 +5826,9 @@ impl<'s> Interp<'s> {
                         | "dict"
                         | "set"
                         | "frozenset"
+                        | "bytes"
+                        | "bytearray"
+                        | "memoryview"
                 )
                 && self.resolve_in(f, &parts).is_none()
             {
@@ -5882,7 +5909,7 @@ impl<'s> Interp<'s> {
                 ("collections.defaultdict", Value::Dict(d)) => {
                     matches!(d.kind, value::DictKind::Default(_))
                 }
-                ("tuple", Value::Tuple(_)) => true,
+                ("tuple", Value::Tuple(_)) | ("bytes", Value::Bytes(_)) => true,
                 ("set", Value::Set(_, false)) | ("frozenset", Value::Set(_, true)) => true,
                 ("object", _) => true,
                 ("slice", Value::Slice(_)) => true,
@@ -6639,6 +6666,8 @@ impl<'s> Interp<'s> {
                     Some(s) => Ok(Some(Value::str(&s))),
                     None => Ok(self.unknown(format!("str() of {v} is outside the simulation subset"))),
                 },
+                ("str", [Value::Bytes(b), rest @ ..]) => self.flow(super::bytes::decode(b, rest, &[])),
+                ("bytes", _) => self.flow(super::bytes::construct(&known, &[])),
                 ("pow", [a, b]) => self.binop(Operator::Pow, Some(a.clone()), Some(b.clone())),
                 ("pow", [Value::Int(a), Value::Int(b), Value::Int(m)]) => {
                     if *m == 0 {
@@ -7722,6 +7751,21 @@ impl<'s> Interp<'s> {
                     return self.invoke(&symbol, Binding::Call { args: all, kwargs }, depth + 1);
                 }
             }
+            // bytes.fromhex(s).
+            if matches!(&cv, Value::Class(c) if &**c == "bytes")
+                && method == "fromhex"
+                && kwargs.is_empty()
+                && args.len() == 1
+            {
+                return match &args[0] {
+                    None => Ok(None),
+                    Some(Value::Str(s)) => self.flow(super::bytes::fromhex(s)),
+                    Some(other) => Err(Abort::Raise {
+                        exc: "TypeError".into(),
+                        msg: format!("fromhex() argument must be str, not {}", other.type_name()),
+                    }),
+                };
+            }
             // dict.fromkeys(iterable[, value]).
             if matches!(&cv, Value::Class(c) if &**c == "dict")
                 && method == "fromkeys"
@@ -8118,6 +8162,30 @@ impl<'s> Interp<'s> {
         {
             return self.flow(r);
         }
+        if let Some((Some(obj), method)) = &receiver
+            && (matches!(obj, Value::Bytes(_))
+                || (method == "encode" && matches!(obj, Value::Str(_))))
+        {
+            if args.iter().any(Option::is_none) || kwargs.iter().any(|(_, v)| v.is_none()) {
+                return Ok(None);
+            }
+            let args: Vec<Value> = args.iter().flatten().cloned().collect();
+            let kwargs: Vec<(String, Value)> = kwargs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone().unwrap_or(Value::None)))
+                .collect();
+            return match obj {
+                Value::Str(s) => self.flow(super::bytes::encode(s, &args, &kwargs)),
+                Value::Bytes(b) => {
+                    match super::bytes::method(b, method, &args, &kwargs) {
+                        Some(r) => self.flow(r),
+                        None => Ok(self
+                            .unknown(format!("bytes.{method}() is outside the simulation subset"))),
+                    }
+                }
+                _ => unreachable!(),
+            };
+        }
         if let Some((obj, method)) = &receiver
             && obj.as_ref().is_some_and(|o| as_str(o).is_some())
         {
@@ -8461,6 +8529,17 @@ impl<'s> Interp<'s> {
                 .map(|(k, v)| (k, v.unwrap_or(Value::None)))
                 .collect();
             return self.pure_stdlib_call(name, known, kwargs, depth);
+        }
+        if callee == "<builtin>.bytes" {
+            if args.iter().any(Option::is_none) || kwargs.iter().any(|(_, v)| v.is_none()) {
+                return Ok(None);
+            }
+            let known: Vec<Value> = args.iter().flatten().cloned().collect();
+            let kwargs: Vec<(String, Value)> = kwargs
+                .into_iter()
+                .map(|(k, v)| (k, v.unwrap_or(Value::None)))
+                .collect();
+            return self.flow(super::bytes::construct(&known, &kwargs));
         }
         if let Some(builtin) = callee.strip_prefix("<builtin>.") {
             if !kwargs.is_empty() {
@@ -9125,7 +9204,10 @@ fn kw_ints(
 ) -> Result<Vec<Option<i64>>, Flow> {
     let mut out = vec![None; names.len()];
     if args.len() > names.len() {
-        return Err(value::raise("TypeError", "too many arguments"));
+        // `datetime(..., tzinfo)` and `fold` follow the int fields.
+        return Err(value::unknown(
+            "these date/time arguments (tzinfo, fold) are outside the simulation subset",
+        ));
     }
     let as_int = |v: &Value| -> Result<i64, Flow> {
         match v {
@@ -9147,6 +9229,11 @@ fn kw_ints(
         out[i] = Some(as_int(a)?);
     }
     for (k, v) in kwargs {
+        if k == "tzinfo" || k == "fold" {
+            return Err(value::unknown(format!(
+                "{k}= (aware datetimes) is outside the simulation subset"
+            )));
+        }
         let Some(i) = names.iter().position(|n| n == k) else {
             return Err(value::raise(
                 "TypeError",
@@ -9375,6 +9462,7 @@ fn trusted_message(exc: &str, msg: &str) -> bool {
         || (exc == "UnboundLocalError" && msg.starts_with("cannot access local variable '"))
         || (exc == "NameError" && msg.starts_with("name '") && msg.ends_with("' is not defined"))
         || (exc == "ValueError" && msg.starts_with("could not convert string to float: "))
+        || super::bytes::trusted_message(exc, msg)
 }
 
 fn special_method(obj: &Value, method: &str, args: &[Value], kwargs: &[(String, Value)]) -> Flow {

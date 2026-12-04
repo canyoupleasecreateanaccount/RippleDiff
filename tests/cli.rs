@@ -4947,10 +4947,6 @@ fn exploration_covers_annotation_forms() {
     assert_eq!(ex.len(), 12, "{ex:#?}");
     for e in ex {
         let entry = e["entry"].as_str().unwrap();
-        if entry == "m.f_numbers" {
-            assert!(e["skipped"].as_str().unwrap().contains("bytes"), "{e:#}");
-            continue;
-        }
         assert!(e["skipped"].is_null(), "{e:#}");
         assert!(
             e["counts"]["output_changed"].as_u64().unwrap() > 0,
@@ -5290,4 +5286,58 @@ fn fuzzed_functions_match_cpython() {
         assert_eq!(last["mismatch"], 0, "seed {seed}:\n{out}");
         assert!(last["same"].as_u64().unwrap() > 120, "seed {seed}: {out}");
     }
+}
+
+#[test]
+fn exploration_tries_bytes_values() {
+    // A parameter used with `.decode()` (or annotated `bytes`) is explored
+    // with bytes: the code's own bytes literals, ASCII, UTF-8 and invalid
+    // UTF-8; decode errors follow CPython, and a result that is bytes
+    // round-trips through scenario JSON.
+    let before = "BOM = b\"\\xef\\xbb\\xbf\"\n\n\ndef text_of(data):\n    if data.startswith(BOM):\n        data = data[3:]\n    try:\n        return data.decode(\"utf-8\")\n    except UnicodeDecodeError as e:\n        return e.reason\n\n\ndef body(raw: bytes):\n    return raw.strip()\n";
+    let after = before
+        .replace("return e.reason", "return data.decode(\"latin-1\")")
+        .replace("raw.strip()", "raw.strip().lower()");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    for entry in ["m.text_of", "m.body"] {
+        let ex = r["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == entry)
+            .unwrap();
+        assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+        assert!(ex["counts"]["same"].as_u64().unwrap() > 0, "{ex:#}");
+        assert!(
+            ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{ex:#}"
+        );
+        let inputs: Vec<&str> = ex["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|c| c["inputs"].as_object().unwrap().values())
+            .map(|v| v["type"].as_str().unwrap())
+            .collect();
+        assert!(inputs.iter().all(|t| *t == "bytes"), "{inputs:?}");
+    }
+    let text = serde_json::to_string(&r).unwrap();
+    assert!(text.contains("invalid start byte"), "decode error reason");
 }

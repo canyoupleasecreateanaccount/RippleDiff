@@ -60,7 +60,7 @@ struct Literals {
     strs: Vec<String>,
     /// `strs[..compared]` appear in comparisons.
     compared: usize,
-    /// Decimal, date, datetime and timedelta constants of the code.
+    /// Decimal, date, datetime, timedelta and bytes constants of the code.
     special: Vec<Value>,
 }
 
@@ -130,6 +130,12 @@ impl Visitor<'_> for Literals {
             let s = s.value.to_str();
             if s.len() <= 200 && !self.strs.iter().any(|x| x == s) {
                 self.strs.push(s.to_owned());
+            }
+        }
+        if let Expr::BytesLiteral(b) = expr {
+            let v = Value::Bytes(b.value.bytes().collect());
+            if b.value.bytes().count() <= 200 && !self.special.contains(&v) {
+                self.special.push(v);
             }
         }
         if let Expr::NumberLiteral(n) = expr {
@@ -695,6 +701,20 @@ fn candidates(
             out = vec![Value::Bool(false), Value::Bool(true)];
         }
         Some("str") => strs(&mut out),
+        Some("bytes") => {
+            for v in &lits.special {
+                if matches!(v, Value::Bytes(_)) {
+                    push(&mut out, v.clone());
+                }
+            }
+            for s in &lits.strs {
+                push(&mut out, Value::Bytes(s.as_bytes().into()));
+            }
+            // Empty, ASCII, valid UTF-8 beyond ASCII and invalid UTF-8.
+            for b in [&b""[..], b"Ab c", b"caf\xc3\xa9", b"\xff\xfe"] {
+                push(&mut out, Value::Bytes(b.into()));
+            }
+        }
         Some("Decimal") => {
             for v in &lits.special {
                 if let Value::Decimal(d) = v {
@@ -1358,6 +1378,7 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
     struct Votes<'a> {
         param: &'a str,
         str_: u32,
+        bytes_: u32,
         dict: u32,
         list: u32,
     }
@@ -1428,6 +1449,8 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                                 self.dict += 2
                             }
                             "append" | "extend" | "insert" | "sort" => self.list += 2,
+                            // Only bytes have `decode` among the builtin types.
+                            "decode" | "hex" => self.bytes_ += 5,
                             _ => {}
                         }
                     }
@@ -1448,6 +1471,11 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                         && operands.iter().any(|e| matches!(e, Expr::StringLiteral(_)))
                     {
                         self.str_ += 1;
+                    }
+                    if operands.iter().any(|e| is_param(e))
+                        && operands.iter().any(|e| matches!(e, Expr::BytesLiteral(_)))
+                    {
+                        self.bytes_ += 3;
                     }
                     // `x in p`: p is a container.
                     if c.operands.len() == 2
@@ -1493,12 +1521,16 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
     let mut v = Votes {
         param,
         str_: 0,
+        bytes_: 0,
         dict: 0,
         list: 0,
     };
     v.visit_body(&def.body);
     let best = v.str_.max(v.dict).max(v.list);
-    if best == 0 {
+    if v.bytes_ > 0 && v.bytes_ >= best {
+        // `p.decode()` and `p == b"..."` beat the methods str shares.
+        Some("bytes".into())
+    } else if best == 0 {
         None
     } else if best == v.str_ && v.str_ > v.dict && v.str_ > v.list {
         Some("str".into())
@@ -2322,8 +2354,11 @@ fn explore_round(
             run.before.status == RunStatus::Value && run.after.status == RunStatus::Value;
         // Generated stub values for different external calls on each side
         // (`zlib.decompress` before, `gzip.decompress` after) are drawn
-        // independently, so a difference between the runs says nothing.
-        // Values the user supplied are deliberate assumptions and count.
+        // independently, so a difference between the runs says nothing; so
+        // is a stub one side alone uses, where the other computes the value
+        // (`asyncio.iscoroutinefunction` before, `inspect.iscoroutinefunction`
+        // after). Values the user supplied are deliberate assumptions and
+        // count.
         let callees = |r: &crate::model::SideRun| -> BTreeSet<String> {
             r.stub_calls
                 .iter()
@@ -2347,8 +2382,7 @@ fn explore_round(
             (Some(a), Some(b)) if a == b
         );
         let (used_before, used_after) = (callees(&run.before), callees(&run.after));
-        let unpaired_stubs = used_before.difference(&used_after).next().is_some()
-            && used_after.difference(&used_before).next().is_some();
+        let unpaired_stubs = used_before != used_after;
         let incomplete = !same_build_error
             && (unpaired_stubs
                 || matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)

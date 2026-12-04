@@ -837,6 +837,7 @@ impl Lit {
             | Value::Coro(_)
             | Value::Module(_)
             | Value::Pattern(_)
+            | Value::Bytes(_)
             | Value::Match(_) => return None,
             Value::Set(items, frozen) => Lit::Set(
                 items

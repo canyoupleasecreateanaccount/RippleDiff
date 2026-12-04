@@ -10,6 +10,7 @@
 
 pub mod builtin_attrs;
 pub mod bundle;
+pub mod bytes;
 pub mod dates;
 pub mod decimal;
 pub mod enums;

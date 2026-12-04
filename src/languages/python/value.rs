@@ -149,6 +149,8 @@ pub enum Value {
     Pattern(Rc<super::regex::Regex>),
     /// A match of a pattern (`re.Match`).
     Match(Rc<MatchVal>),
+    /// An immutable `bytes` value.
+    Bytes(Rc<[u8]>),
 }
 
 /// An `re.Match`: the pattern, the text and the group spans (in chars).
@@ -978,6 +980,7 @@ impl Value {
             Value::Module(_) => "module",
             Value::Pattern(_) => "Pattern",
             Value::Match(_) => "Match",
+            Value::Bytes(_) => "bytes",
         }
     }
 
@@ -1018,6 +1021,7 @@ impl Value {
             Value::Module(_) => "module",
             Value::Pattern(_) => "Pattern",
             Value::Match(_) => "Match",
+            Value::Bytes(_) => "bytes",
         }
     }
 
@@ -1050,6 +1054,7 @@ impl Value {
             Value::Set(items, _) => !items.borrow().is_empty(),
             Value::Gen(_) | Value::Coro(_) | Value::Module(_) => true,
             Value::Pattern(_) | Value::Match(_) => true,
+            Value::Bytes(b) => !b.is_empty(),
         }
     }
 
@@ -1286,6 +1291,7 @@ fn repr_at(v: &Value, depth: usize) -> String {
         return "...".into();
     }
     match v {
+        Value::Bytes(b) => super::bytes::repr(b),
         Value::List(l) => match l.kind {
             ListKind::Plain => format!("[{}]", join_repr(&l.borrow(), depth)),
             ListKind::Deque(None) => format!("deque([{}])", join_repr(&l.borrow(), depth)),
@@ -1534,6 +1540,7 @@ pub fn to_str(v: &Value) -> Option<String> {
     }
     match v {
         Value::Str(s) => Some(s.to_string()),
+        Value::Bytes(b) => Some(super::bytes::repr(b)),
         Value::Enum(m) => match m.kind {
             // Python 3.11+: IntEnum/StrEnum format as their value; plain Enum
             // and mixins as `Class.MEMBER`.
@@ -1545,6 +1552,7 @@ pub fn to_str(v: &Value) -> Option<String> {
         // str() of a dataclass/NamedTuple is its repr; a plain object's
         // repr has an address, which is not reproducible.
         // str() of a builtin exception: its message.
+        Value::Object(o) if o.class.starts_with(EXCEPTION_PREFIX) && o.has_unknown() => None,
         Value::Object(o) if o.class.starts_with(EXCEPTION_PREFIX) => match o.get("args") {
             Some(Value::Tuple(args)) if args.is_empty() => Some(String::new()),
             // KeyError shows its key as a repr.
@@ -1552,6 +1560,11 @@ pub fn to_str(v: &Value) -> Option<String> {
                 Some(repr_at(&args[0], 0))
             }
             Some(Value::Tuple(args)) if args.len() == 1 => to_str(&args[0]),
+            Some(Value::Tuple(args))
+                if matches!(o.class_name(), "UnicodeEncodeError" | "UnicodeDecodeError") =>
+            {
+                super::bytes::unicode_error_str(o.class_name(), &args)
+            }
             Some(args) => Some(args.to_string()),
             None => Some(String::new()),
         },
@@ -1756,7 +1769,18 @@ pub fn plain_object(class: &str) -> Value {
 
 /// A builtin exception object with the given `args`.
 pub fn exception_with_args(name: &str, args: Vec<Value>) -> Value {
-    let args = Value::tuple(args);
+    let mut attrs = Vec::new();
+    // `UnicodeDecodeError(encoding, object, start, end, reason)` keeps its
+    // arguments as attributes too.
+    if matches!(name, "UnicodeEncodeError" | "UnicodeDecodeError") && args.len() == 5 {
+        for (k, v) in ["encoding", "object", "start", "end", "reason"]
+            .into_iter()
+            .zip(&args)
+        {
+            attrs.push((k.to_owned(), v.clone()));
+        }
+    }
+    attrs.insert(0, ("args".into(), Value::tuple(args)));
     Value::Object(Rc::new(Object {
         class: format!("{EXCEPTION_PREFIX}{name}"),
         kind: ObjectKind::Plain,
@@ -1764,7 +1788,7 @@ pub fn exception_with_args(name: &str, args: Vec<Value>) -> Value {
         eq: false,
         order: false,
         fields: Vec::new(),
-        attrs: Tracked::new(vec![("args".into(), args)]),
+        attrs: Tracked::new(attrs),
         unresolved: false,
         unknown: Default::default(),
         custom: false,
@@ -1897,6 +1921,15 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
         return flow;
     }
     match (ua, ub) {
+        (Value::Bytes(x), y) if matches!(op, BinOp::Add) => return super::bytes::binop_add(x, y),
+        (Value::Bytes(x), n) | (n, Value::Bytes(x))
+            if matches!(op, BinOp::Mul) && as_int(n).is_some() =>
+        {
+            return super::bytes::repeat(x, as_int(n).unwrap_or(0));
+        }
+        (Value::Bytes(_), _) | (_, Value::Bytes(_)) if matches!(op, BinOp::Mod) => {
+            return unknown("bytes % formatting is outside the subset");
+        }
         (Value::Str(x), Value::Str(y)) => {
             return match op {
                 BinOp::Add if x.len() + y.len() <= MAX_STR_LEN => {
@@ -2186,6 +2219,7 @@ pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
     match (a, b) {
         (Value::None, Value::None) if !ordering => return result(true),
         (Value::Str(x), Value::Str(y)) => return Flow::Value(Value::Bool(ordered(op, x, y))),
+        (Value::Bytes(x), Value::Bytes(y)) => return Flow::Value(Value::Bool(ordered(op, x, y))),
         (x, y) if !is_number(x) || !is_number(y) => {
             return if ordering {
                 not_supported()
@@ -3826,6 +3860,7 @@ fn check_hashable(v: &Value) -> Result<(), Flow> {
         | Value::Class(_)
         | Value::Module(_)
         | Value::Pattern(_)
+        | Value::Bytes(_)
         | Value::Match(_) => Ok(()),
         Value::Object(o) if o.kind == ObjectKind::NamedTuple => o
             .field_values()
@@ -4015,6 +4050,7 @@ pub fn iterate(v: &Value) -> Result<Vec<Value>, Flow> {
             }
             Ok(s.chars().map(|c| Value::str(&c.to_string())).collect())
         }
+        Value::Bytes(b) => Ok(b.iter().map(|c| Value::Int(*c as i64)).collect()),
         Value::Range(..) => {
             let items = range_items(v)?;
             if items.len() > MAX_ITEMS {
@@ -4064,6 +4100,7 @@ pub fn length(v: &Value) -> Flow {
     }
     let n = match v {
         Value::Str(s) => s.chars().count() as i64,
+        Value::Bytes(b) => b.len() as i64,
         Value::List(l) => l.borrow().len() as i64,
         Value::Tuple(items) => items.len() as i64,
         Value::Dict(d) => d.borrow().len() as i64,
@@ -4091,6 +4128,9 @@ pub fn contains(x: &Value, container: &Value) -> Flow {
     };
     if let Value::Str(h) = c {
         return contains_str(x, h);
+    }
+    if let Value::Bytes(h) = c {
+        return super::bytes::contains(x, h);
     }
     if let Value::Set(items, _) = c {
         return match set_find(&items.borrow(), x) {
@@ -4184,6 +4224,20 @@ pub fn index(v: &Value, key: &Value) -> Flow {
                 Err(e) => e,
             }
         }
+        Value::Bytes(b) => match seq_index(b.len(), "index") {
+            Ok(i) => Flow::Value(Value::Int(b[i] as i64)),
+            Err(Flow::Raise { exc, .. }) if exc == "IndexError" => {
+                raise("IndexError", "index out of range")
+            }
+            Err(Flow::Raise { exc, .. }) => raise(
+                &exc,
+                &format!(
+                    "byte indices must be integers or slices, not {}",
+                    key.type_name()
+                ),
+            ),
+            Err(e) => e,
+        },
         Value::Range(..) => {
             let n = range_len(v) as usize;
             match seq_index(n, "range object") {
@@ -4296,6 +4350,9 @@ pub fn slice(v: &Value, lo: &Value, hi: &Value, step: &Value) -> Flow {
                 .map(|i| items[i].clone())
                 .collect(),
         )),
+        Value::Bytes(b) => Flow::Value(Value::Bytes(Rc::from(
+            pick(b.len()).into_iter().map(|i| b[i]).collect::<Vec<u8>>(),
+        ))),
         Value::Str(s) => {
             let chars: Vec<char> = s.chars().collect();
             Flow::Value(Value::str(

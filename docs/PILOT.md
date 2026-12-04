@@ -194,6 +194,8 @@ What the suite showed so far (UNKNOWN share; output/error changes):
 | run13 | 51.2% | 504 | 1208 | false `AttributeError`s removed (function and class attributes), which were counted as same errors |
 | run14 | 50.7% | 504 | 1208 | stopped callees that only store attributes, object iterators, function attributes, enum and platform constants |
 | run15 | 49.6% | 505 | 1208 | module names computed from their expressions, modules as values, tuple constants, Python 2 guards; the new output change (boltons `pluralize`) is real |
+| run16 | 47.2% | 537 | 1208 | stopped constructors keep their object, lazy stateful generators, `@contextmanager`, `re.escape`, `NewType`, `sys.exit`; the new changes (websocket-client exception text, sanic exceptions) are real |
+| run17 | 45.7% | 573 | 1173 | the `re` module, environment call stubs, `inspect` predicates, `functools.wraps`, awaited stubs; of the new changes, python-fire (a stub on one side only) and boltons `isoparse` (`tzinfo=`) were false and are fixed, the others real |
 
 Most false differences the suite found were fixed (generators of bound
 methods compared by identity, constructor keywords added by the new
@@ -203,4 +205,4 @@ of every run. The largest causes of UNKNOWN cases are callees that stop
 after receiving an object and may change it in ways other than storing
 its attributes, calls into libraries outside the analyzed code, generators
 that change state and are not read whole at once, and receivers of
-methods Explore cannot build.
+methods Explore cannot build. Since run16 the timeout per run is 150 s.

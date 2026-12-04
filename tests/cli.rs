@@ -5341,3 +5341,46 @@ fn exploration_tries_bytes_values() {
     let text = serde_json::to_string(&r).unwrap();
     assert!(text.contains("invalid start byte"), "decode error reason");
 }
+
+#[test]
+fn exploration_varies_sys_argv() {
+    // `sys.argv` is the command line: Explore tries a few lists as a stub,
+    // one list for the whole run, so a function reading it is decided.
+    let before = "import sys\n\n\ndef main(argv=None):\n    args = argv if argv is not None else sys.argv[1:]\n    if not args:\n        return 'usage'\n    return 'file ' + args[0]\n";
+    let after = before.replace("'file '", "'path '");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.main")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(ex["counts"]["same"].as_u64().unwrap() > 0, "{ex:#}");
+    assert!(ex["counts"]["output_changed"].as_u64().unwrap() > 0, "{ex:#}");
+    assert!(
+        ex["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "sys.argv"),
+        "{ex:#}"
+    );
+}

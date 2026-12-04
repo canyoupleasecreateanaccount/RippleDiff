@@ -569,6 +569,27 @@ impl<'s> Interp<'s> {
         if let Some(v) = self.module_value(full, depth)? {
             return Ok(Some(v));
         }
+        // The command line: a stub Explore varies, one list for the run.
+        if full == "sys.argv" {
+            if let Some(v) = self.module_state.get(full) {
+                return Ok(Some(v.clone()));
+            }
+            return Ok(Some(match self.stubs.get(full) {
+                Some(v) => {
+                    self.stub_calls.push(StubCall {
+                        callsite: full.to_owned(),
+                        callee: full.to_owned(),
+                        args: Vec::new(),
+                    });
+                    let v = Some(v.deep_copy());
+                    self.module_state.insert(full.to_owned(), v.clone());
+                    v
+                }
+                None => {
+                    self.unknown("sys.argv is the command line; stub sys.argv to supply a value")
+                }
+            }));
+        }
         if qualified
             && is_stdlib_path(self.snap, full)
             && ((foreign_stdlib_class(full) && !is_special_stdlib(full))
@@ -3362,6 +3383,20 @@ impl<'s> Interp<'s> {
                             o.class_name()
                         )));
                     }
+                    // `threading.local()` is an empty attribute bag; other
+                    // standard-library objects have attributes not modeled.
+                    if o.class == "_thread._local" {
+                        return Err(Abort::Raise {
+                            exc: "AttributeError".into(),
+                            msg: format!("'_thread._local' object has no attribute '{attr}'"),
+                        });
+                    }
+                    if is_opaque_stdlib_object(&o.class) {
+                        return Ok(self.unknown(format!(
+                            "attribute .{attr} of a {} is outside the simulation subset",
+                            o.class
+                        )));
+                    }
                     return Err(Abort::Raise {
                         exc: "AttributeError".into(),
                         msg: format!("'{}' object has no attribute '{attr}'", o.class_name()),
@@ -4142,6 +4177,29 @@ impl<'s> Interp<'s> {
 
     /// Call a dunder method of an object value.
     fn call_dunder(&mut self, obj: &Value, name: &str, args: Vec<Val>) -> R<Val> {
+        if name == "__exit__"
+            && let Value::Object(o) = obj
+            && o.class == "contextlib.suppress"
+        {
+            let raised = match args.first() {
+                Some(Some(Value::Class(c))) => c.to_string(),
+                Some(Some(Value::None)) => return Ok(Some(Value::Bool(false))),
+                _ => return Ok(None),
+            };
+            let Some(Value::Tuple(excs)) = o.get("excs") else {
+                return Ok(None);
+            };
+            let mut unknown = false;
+            for e in excs.iter() {
+                let Value::Class(h) = e else { continue };
+                match self.exception_class_matches(&raised, h) {
+                    Some(true) => return Ok(Some(Value::Bool(true))),
+                    Some(false) => {}
+                    None => unknown = true,
+                }
+            }
+            return Ok((!unknown).then_some(Value::Bool(false)));
+        }
         // Standard-library managers never suppress exceptions.
         if name == "__exit__" && opaque_enter(obj).is_some() {
             return Ok(Some(Value::Bool(false)));
@@ -5022,6 +5080,26 @@ impl<'s> Interp<'s> {
 
     /// Whether `except <handler>` (source text in `f`) catches `raised`
     /// (a builtin name, or the symbol of a class of the analyzed code).
+    /// Whether an exception of class `raised` is an instance of the class
+    /// `handler` (both resolved names), as `except handler:` decides.
+    fn exception_class_matches(&self, raised: &str, handler: &str) -> Option<bool> {
+        let enums = self.snap.enums();
+        if enums.records.contains_key(handler) {
+            return match enums.record_def(raised) {
+                Some(r) => Some(raised == handler || r.bases.iter().any(|b| b == handler)),
+                None if is_known_exception(raised) => Some(false),
+                None => None,
+            };
+        }
+        match enums.record_def(raised) {
+            Some(r) => match &r.exception_base {
+                Some(base) => exception_matches(base, handler),
+                None => None,
+            },
+            None => exception_matches(raised, handler),
+        }
+    }
+
     fn handler_matches(&self, f: &Frame<'s>, raised: &str, handler: &str) -> Option<bool> {
         let handler_full = ruff_python_parser::parse_expression(handler)
             .ok()
@@ -5848,6 +5926,29 @@ impl<'s> Interp<'s> {
                 _ => self
                     .unknown("os.getenv() with these arguments is outside the simulation subset"),
             });
+        }
+        // `with suppress(KeyError, OSError):` swallows those exceptions.
+        if resolved == Some("contextlib.suppress") {
+            let mut excs = Vec::new();
+            for a in args {
+                match a {
+                    Some(v @ Value::Class(_)) => excs.push(v.clone()),
+                    Some(Value::Tuple(items)) if items.iter().all(|i| matches!(i, Value::Class(_))) => {
+                        excs.extend(items.iter().cloned())
+                    }
+                    Some(_) => {
+                        return Some(self.unknown(
+                            "contextlib.suppress() of these arguments is outside the simulation subset",
+                        ));
+                    }
+                    None => return Some(None),
+                }
+            }
+            let obj = value::plain_object("contextlib.suppress");
+            if let Value::Object(o) = &obj {
+                o.set("excs", Value::tuple(excs));
+            }
+            return Some(Some(obj));
         }
         if let Some(full) = resolved {
             let class = match full {
@@ -9245,6 +9346,8 @@ pub const ENVIRONMENT_CALLS: &[(&str, &str)] = &[
     ("os.access", "bool"),
     ("os.isatty", "bool"),
     ("os.getcwd", "str"),
+    // Read as a value, not called: the command line.
+    ("sys.argv", "argv"),
     ("os.getpid", "int"),
     ("os.getppid", "int"),
     ("os.getuid", "int"),
@@ -9268,6 +9371,10 @@ pub fn environment_values(name: &str, ty: &str) -> Vec<Value> {
         "int" if name == "os.getuid" => vec![Value::Int(1000), Value::Int(0)],
         "int" => vec![Value::Int(4242)],
         "float" => vec![Value::Float(1_700_000_000.0), Value::Float(1_700_000_000.5)],
+        "argv" => vec![
+            Value::list(vec![Value::str("prog")]),
+            Value::list(vec![Value::str("prog"), Value::str("input.txt")]),
+        ],
         _ => Vec::new(),
     }
 }
@@ -9299,6 +9406,39 @@ pub(super) fn stdlib_constant(full: &str) -> Option<Value> {
         "sys.byteorder" => return Some(Value::str("little")),
         "sys.maxsize" => return Some(Value::Int(i64::MAX)),
         "sys.version_info.major" => return Some(Value::Int(3)),
+        // Linux values of plain int and bytes constants (CPython 3.13).
+        "os.SEEK_SET" | "io.SEEK_SET" => return Some(Value::Int(0)),
+        "os.SEEK_CUR" | "io.SEEK_CUR" => return Some(Value::Int(1)),
+        "os.SEEK_END" | "io.SEEK_END" => return Some(Value::Int(2)),
+        "os.O_RDONLY" => return Some(Value::Int(0)),
+        "os.O_WRONLY" => return Some(Value::Int(1)),
+        "os.O_RDWR" => return Some(Value::Int(2)),
+        "os.O_CREAT" => return Some(Value::Int(64)),
+        "os.O_EXCL" => return Some(Value::Int(128)),
+        "os.O_TRUNC" => return Some(Value::Int(512)),
+        "os.O_APPEND" => return Some(Value::Int(1024)),
+        "os.F_OK" => return Some(Value::Int(0)),
+        "os.X_OK" => return Some(Value::Int(1)),
+        "os.W_OK" => return Some(Value::Int(2)),
+        "os.R_OK" => return Some(Value::Int(4)),
+        "subprocess.PIPE" => return Some(Value::Int(-1)),
+        "subprocess.STDOUT" => return Some(Value::Int(-2)),
+        "subprocess.DEVNULL" => return Some(Value::Int(-3)),
+        "select.POLLIN" => return Some(Value::Int(1)),
+        "select.POLLPRI" => return Some(Value::Int(2)),
+        "select.POLLOUT" => return Some(Value::Int(4)),
+        "select.POLLERR" => return Some(Value::Int(8)),
+        "select.POLLHUP" => return Some(Value::Int(16)),
+        "select.POLLNVAL" => return Some(Value::Int(32)),
+        "codecs.BOM_UTF8" => return Some(super::bytes::value(b"\xef\xbb\xbf")),
+        "codecs.BOM_UTF16_LE" | "codecs.BOM_UTF16" | "codecs.BOM" | "codecs.BOM_LE" => {
+            return Some(super::bytes::value(b"\xff\xfe"));
+        }
+        "codecs.BOM_UTF16_BE" | "codecs.BOM_BE" => return Some(super::bytes::value(b"\xfe\xff")),
+        "codecs.BOM_UTF32_LE" | "codecs.BOM_UTF32" => {
+            return Some(super::bytes::value(b"\xff\xfe\x00\x00"));
+        }
+        "codecs.BOM_UTF32_BE" => return Some(super::bytes::value(b"\x00\x00\xfe\xff")),
         "string.ascii_lowercase" => return Some(Value::str("abcdefghijklmnopqrstuvwxyz")),
         "string.ascii_uppercase" => return Some(Value::str("ABCDEFGHIJKLMNOPQRSTUVWXYZ")),
         "urllib.parse.scheme_chars" => {
@@ -9592,6 +9732,8 @@ fn trusted_message(exc: &str, msg: &str) -> bool {
         || (exc == "UnboundLocalError" && msg.starts_with("cannot access local variable '"))
         || (exc == "NameError" && msg.starts_with("name '") && msg.ends_with("' is not defined"))
         || (exc == "ValueError" && msg.starts_with("could not convert string to float: "))
+        || (exc == "AttributeError"
+            && msg.starts_with("'_thread._local' object has no attribute '"))
         || super::bytes::trusted_message(exc, msg)
 }
 
@@ -10741,6 +10883,8 @@ pub(crate) const NOOP_CALLS: &[&str] = &[
     "logging.log",
     "logging.basicConfig",
     "logging.captureWarnings",
+    "logging.addLevelName",
+    "warnings.warn_explicit",
 ];
 
 /// What `with` binds for a standard-library context manager the
@@ -10750,6 +10894,7 @@ fn opaque_enter(cm: &Value) -> Option<Val> {
     match o.class.as_str() {
         "threading.Lock" | "threading.RLock" => Some(Some(Value::Bool(true))),
         "contextlib.nullcontext" => Some(o.get("enter_result")),
+        "contextlib.suppress" => Some(Some(Value::None)),
         // `catch_warnings(record=True)` binds a list of warnings: not
         // modeled, so unknown.
         "warnings.catch_warnings" => Some(None),
@@ -10782,8 +10927,23 @@ fn opaque_stdlib_class(constructor: &str) -> Option<&'static str> {
         "threading.Lock" => "threading.Lock",
         "threading.RLock" => "threading.RLock",
         "warnings.catch_warnings" => "warnings.catch_warnings",
+        "threading.local" => "_thread._local",
         _ => return None,
     })
+}
+
+/// Objects `opaque_stdlib_class` builds, whose other attributes are not
+/// modeled.
+fn is_opaque_stdlib_object(class: &str) -> bool {
+    matches!(
+        class,
+        "logging.Logger"
+            | "threading.Lock"
+            | "threading.RLock"
+            | "warnings.catch_warnings"
+            | "contextlib.nullcontext"
+            | "contextlib.suppress"
+    )
 }
 
 /// The value of the assignment whose value has `range`, at module level or

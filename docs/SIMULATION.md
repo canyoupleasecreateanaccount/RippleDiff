@@ -249,7 +249,11 @@ values for `os.path.exists`/`isfile`/`isdir`/`islink`/`lexists`,
 `os.access`, `os.isatty` (False, True), `os.getcwd`, `os.getpid`,
 `os.getuid`, `os.cpu_count` and `time.time`/`monotonic`/`perf_counter`/
 `process_time` (and their `_ns` forms); one value stands for every call of
-that name in a case.
+that name in a case. `sys.argv` is a stub too (`["prog"]`, `["prog", "input.txt"]`),
+one list for the run. Plain int and bytes constants of `os`, `io`,
+`subprocess`, `select` and `codecs` have their Linux values;
+`contextlib.suppress` swallows the exceptions it lists, and
+`threading.local()` is an attribute bag.
 
 ## Closures and generators
 

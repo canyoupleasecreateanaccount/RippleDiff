@@ -5318,6 +5318,51 @@ fn int_binop(op: BinOp, a: &Value, b: &Value) -> Flow {
     Flow::Value(int_value(out))
 }
 
+/// Whether `name` is a method of `str` in CPython (all of them take their
+/// arguments by position except those `str_keywords` in the evaluator names).
+pub fn is_str_method(name: &str) -> bool {
+    matches!(
+        name,
+        "capitalize"
+            | "casefold"
+            | "center"
+            | "count"
+            | "endswith"
+            | "find"
+            | "index"
+            | "isalnum"
+            | "isalpha"
+            | "isascii"
+            | "isdecimal"
+            | "isdigit"
+            | "isidentifier"
+            | "islower"
+            | "isnumeric"
+            | "isprintable"
+            | "isspace"
+            | "istitle"
+            | "isupper"
+            | "join"
+            | "ljust"
+            | "lower"
+            | "lstrip"
+            | "partition"
+            | "removeprefix"
+            | "removesuffix"
+            | "rfind"
+            | "rindex"
+            | "rjust"
+            | "rpartition"
+            | "rstrip"
+            | "startswith"
+            | "strip"
+            | "swapcase"
+            | "title"
+            | "upper"
+            | "zfill"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

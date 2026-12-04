@@ -8791,13 +8791,25 @@ impl<'s> Interp<'s> {
         if let Some((obj, method)) = &receiver
             && obj.as_ref().is_some_and(|o| as_str(o).is_some())
         {
-            if !kwargs.is_empty() {
-                return Ok(self.unknown("keyword arguments to str methods are outside the subset"));
-            }
-            let (Some(obj), true) = (obj, args.iter().all(Option::is_some)) else {
+            let (Some(obj), true) = (
+                obj,
+                args.iter()
+                    .chain(kwargs.iter().map(|(_, v)| v))
+                    .all(Option::is_some),
+            ) else {
                 return Ok(None);
             };
-            let known: Vec<Value> = args.iter().flatten().cloned().collect();
+            let mut known: Vec<Value> = args.iter().flatten().cloned().collect();
+            if !kwargs.is_empty() {
+                let named: Vec<(String, Value)> = kwargs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone().unwrap_or(Value::None)))
+                    .collect();
+                match str_keywords(method, known, &named) {
+                    Ok(positional) => known = positional,
+                    Err(flow) => return self.flow(flow),
+                }
+            }
             let s = as_str(obj).unwrap_or_default().to_owned();
             return self.flow(value::str_method(&s, method, &known));
         }
@@ -10510,6 +10522,79 @@ fn fsum(items: &[f64]) -> f64 {
         }
     }
     hi
+}
+
+/// Keyword arguments of str methods, moved to their positions.
+///
+/// Only the methods whose parameters have names in CPython accept them;
+/// the others raise `TypeError` like CPython.
+fn str_keywords(
+    method: &str,
+    mut args: Vec<Value>,
+    kwargs: &[(String, Value)],
+) -> Result<Vec<Value>, Flow> {
+    let (names, defaults): (&[&str], Vec<Value>) = match method {
+        "split" | "rsplit" => (&["sep", "maxsplit"], vec![Value::None, Value::Int(-1)]),
+        "splitlines" => (&["keepends"], vec![Value::Bool(false)]),
+        "expandtabs" => (&["tabsize"], vec![Value::Int(8)]),
+        "replace" => (&["old", "new", "count"], vec![Value::Int(-1)]),
+        _ if value::is_str_method(method) => {
+            return Err(value::raise(
+                "TypeError",
+                &format!("str.{method}() takes no keyword arguments"),
+            ));
+        }
+        _ => {
+            return Err(Flow::Unknown(format!(
+                "keyword arguments to str.{method}() are outside the subset"
+            )));
+        }
+    };
+    // `replace` takes `old` and `new` by position only.
+    let first_named = if method == "replace" { 2 } else { 0 };
+    let mut slots: Vec<Option<Value>> = args.drain(..).map(Some).collect();
+    if slots.len() > names.len() {
+        return Err(Flow::Unknown(format!(
+            "str.{method}() with these arguments is outside the subset"
+        )));
+    }
+    slots.resize(names.len(), None);
+    for (key, v) in kwargs {
+        let Some(i) = names
+            .iter()
+            .position(|n| n == key)
+            .filter(|&i| i >= first_named)
+        else {
+            return Err(value::raise(
+                "TypeError",
+                &format!("{method}() got an unexpected keyword argument '{key}'"),
+            ));
+        };
+        if slots[i].is_some() {
+            return Err(value::raise(
+                "TypeError",
+                &format!(
+                    "argument for {method}() given by name ('{key}') and position ({})",
+                    i + 1
+                ),
+            ));
+        }
+        slots[i] = Some(v.clone());
+    }
+    let required = names.len() - defaults.len();
+    let mut out = Vec::new();
+    for (i, slot) in slots.into_iter().enumerate() {
+        match slot {
+            Some(v) => out.push(v),
+            None if i >= required => out.push(defaults[i - required].clone()),
+            None => {
+                return Err(Flow::Unknown(format!(
+                    "str.{method}() with these arguments is outside the subset"
+                )));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// `math` functions with several arguments, keywords or iterables.

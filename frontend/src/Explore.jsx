@@ -16,6 +16,7 @@ const FLAGS = [
   ['error_changed', 'error changed'],
   ['same_error', 'same exception type'],
   ['unknown', 'unknown'],
+  ['external', 'relies on outside code'],
   ['all', 'all cases'],
 ];
 
@@ -272,6 +273,14 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                     {c.error_changed && <span className="rd-badge b-removed">error</span>}
                     {sameError(c) && <span className="rd-badge b-unknown">same exception type</span>}
                     {c.unknown && <span className="rd-badge b-unknown">unknown</span>}
+                    {c.external && (
+                      <span
+                        className="rd-badge b-unknown"
+                        title="This outcome relies on code outside the analyzed repository: its results are placeholders, not real values."
+                      >
+                        relies on outside code
+                      </span>
+                    )}
                   </td>
                   <td><button onClick={() => open(current, c, i)} data-testid="explore-open">Open</button></td>
                 </tr>

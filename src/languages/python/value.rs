@@ -723,6 +723,32 @@ impl Object {
         }
     }
 
+    /// The external value attribute `name` of a placeholder stands for,
+    /// kept so that every read gives the same object. Not a change of the
+    /// object: nothing is recorded as written.
+    pub fn grow(&self, name: &str) -> Option<Value> {
+        self.grow_as(name, &format!(".{name}"))
+    }
+
+    /// The external value this external value gives for `self[key]`,
+    /// stored under the name `[key]`.
+    pub fn grow_item(&self, key: &str) -> Option<Value> {
+        let name = format!("[{key}]");
+        self.grow_as(&name, &name)
+    }
+
+    fn grow_as(&self, name: &str, suffix: &str) -> Option<Value> {
+        let origin = format!("{}{suffix}", placeholder_label(&self.class));
+        if origin.len() > MAX_EXTERNAL_LABEL {
+            return None;
+        }
+        let child = external_named(&origin, &format!("{}{suffix}", question_label(self)));
+        self.attrs
+            .quiet_mut()
+            .push((name.to_owned(), child.clone()));
+        Some(child)
+    }
+
     /// Record that attribute `name` now holds a value the run does not know.
     pub fn set_unknown(&self, name: &str, reason: String) {
         watch::write(self.attrs.serial(), Some(name));
@@ -774,6 +800,11 @@ impl Object {
     }
 
     pub fn class_name(&self) -> &str {
+        // The class of an external value is not known. Error texts built
+        // from this name are recognized by `EXTERNAL_TYPE` and never raised.
+        if is_placeholder(&self.class) {
+            return EXTERNAL_TYPE;
+        }
         self.class.rsplit('.').next().unwrap_or(&self.class)
     }
 }
@@ -1136,6 +1167,34 @@ impl Value {
                 if a.has_unknown() || b.has_unknown() {
                     return false;
                 }
+                // External values are the same when they came from the
+                // same place and the code assigned them the same
+                // attributes; which other attributes a version happened to
+                // read does not matter.
+                if is_placeholder(&a.class) || is_placeholder(&b.class) {
+                    if a.class != b.class {
+                        return false;
+                    }
+                    // A call with an argument the run did not know: two
+                    // runs cannot tell whether they made the same call.
+                    if a.class.contains(UNKNOWN_ARGUMENT) && !Rc::ptr_eq(a, b) {
+                        return false;
+                    }
+                    let assigned = |o: &Object| -> Vec<(String, Value)> {
+                        o.attrs
+                            .borrow()
+                            .iter()
+                            .filter(|(k, v)| !is_grown_child(o, k, v))
+                            .cloned()
+                            .collect()
+                    };
+                    let (x, y) = (assigned(a), assigned(b));
+                    return x.len() == y.len()
+                        && x.iter().all(|(k, va)| {
+                            y.iter()
+                                .any(|(kb, vb)| k == kb && va.same_at(vb, depth + 1, seen))
+                        });
+                }
                 let (x, y) = (a.attrs.borrow(), b.attrs.borrow());
                 a.class == b.class
                     && x.len() == y.len()
@@ -1421,12 +1480,16 @@ fn repr_at(v: &Value, depth: usize) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Value::Object(o) if is_external(&o.class) => {
+            format!("<external {}>", placeholder_label(&o.class))
+        }
         Value::Object(o) if is_synthesized(&o.class) => format!(
             "<{}: {}>",
             synthesized_label(&o.class),
             o.attrs
                 .borrow()
                 .iter()
+                .filter(|(k, v)| !is_grown_child(o, k, v))
                 .map(|(k, v)| format!("{k}={}", repr_at(v, depth + 1)))
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -1537,6 +1600,8 @@ pub fn shows_address(v: &Value, depth: usize) -> bool {
     match v {
         Value::Gen(g) => !matches!(g.borrow().lazy, Some(Lazy::Count { .. } | Lazy::Repeat(_))),
         Value::Func(_) | Value::Coro(_) | Value::Module(_) => true,
+        // The class of an external value is not known, so neither is its text.
+        Value::Object(o) if is_external(&o.class) => true,
         Value::List(l) => l.borrow().iter().any(|x| shows_address(x, depth + 1)),
         Value::Tuple(items) => items.iter().any(|x| shows_address(x, depth + 1)),
         Value::Set(items, _) => items.borrow().iter().any(|x| shows_address(x, depth + 1)),
@@ -1824,6 +1889,221 @@ pub fn synthesized_object(label: &str, attrs: Vec<(String, Value)>) -> Value {
         unknown: Default::default(),
         custom: false,
     }))
+}
+
+/// Class prefix of values from outside the analyzed code (the result of a
+/// call that has no stub, an attribute of an input whose class is not
+/// known). The rest of the class is where the value came from, written as
+/// an expression (`requests.get()#1.status_code`). Such a value is not
+/// known, but it keeps its identity: it can be stored, passed on and
+/// returned, attributes and calls on it give further external values, and
+/// two versions that return the same external value return the same thing.
+/// Anything that would need its real value (truth, comparison, arithmetic,
+/// text) is unknown.
+pub const EXTERNAL_PREFIX: &str = "<external>.";
+/// What stands for the type of an external value in an error text. Python
+/// never writes it, so an exception whose message holds it was made by
+/// treating an external value as an object without the operation: the
+/// evaluator turns it into an unknown result instead of raising it.
+pub const EXTERNAL_TYPE: &str = "<external>";
+
+pub fn is_external(class: &str) -> bool {
+    class.starts_with(EXTERNAL_PREFIX)
+}
+
+/// An object whose class is not known: a synthesized input or an external
+/// value.
+pub fn is_placeholder(class: &str) -> bool {
+    is_synthesized(class) || is_external(class)
+}
+
+/// Where a placeholder came from (`<external>.a.b()#1` -> `a.b()#1`).
+pub fn placeholder_label(class: &str) -> &str {
+    class
+        .strip_prefix(EXTERNAL_PREFIX)
+        .or_else(|| class.strip_prefix(SYNTHESIZED_PREFIX))
+        .unwrap_or(class)
+}
+
+/// How an argument the run does not know is written in the origin of an
+/// external call's result.
+pub const UNKNOWN_ARGUMENT: &str = "<unknown>";
+
+/// Longest origin of an external value; a longer chain is unknown.
+pub const MAX_EXTERNAL_LABEL: usize = 200;
+
+/// An external value that came from `origin`.
+pub fn external_object(origin: &str) -> Value {
+    Value::Object(Rc::new(Object {
+        class: format!("{EXTERNAL_PREFIX}{origin}"),
+        kind: ObjectKind::Plain,
+        frozen: false,
+        eq: false,
+        order: false,
+        fields: Vec::new(),
+        attrs: Tracked::new(Vec::new()),
+        unresolved: false,
+        unknown: Default::default(),
+        custom: false,
+    }))
+}
+
+/// The hidden attribute that holds an external value's name in questions.
+const QUESTION_NAME: &str = "(name)";
+
+/// An external value shown as `origin` (with the arguments of the calls
+/// that gave it) and named `name` in questions (without them, so that one
+/// question covers every input of an exploration).
+pub fn external_named(origin: &str, name: &str) -> Value {
+    let v = external_object(origin);
+    if origin != name
+        && let Value::Object(o) = &v
+    {
+        o.attrs
+            .quiet_mut()
+            .push((QUESTION_NAME.to_owned(), Value::str(name)));
+    }
+    v
+}
+
+/// How a placeholder is named in a question about it.
+pub fn question_label(o: &Object) -> String {
+    match o.get(QUESTION_NAME) {
+        Some(Value::Str(s)) => s.to_string(),
+        _ => placeholder_label(&o.class).to_owned(),
+    }
+}
+
+/// Whether `v` is the external value its holder `parent` gives for
+/// attribute `name` when nothing was assigned to it.
+fn is_grown_child(parent: &Object, name: &str, v: &Value) -> bool {
+    let label = placeholder_label(&parent.class);
+    let origin = if name.starts_with('[') {
+        format!("{label}{name}")
+    } else {
+        format!("{label}.{name}")
+    };
+    matches!(v, Value::Object(c) if is_external(&c.class)
+        && c.class.strip_prefix(EXTERNAL_PREFIX) == Some(origin.as_str()))
+}
+
+/// Whether a value is or holds an external value.
+pub fn holds_external(v: &Value) -> bool {
+    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        let mut first = |p: usize| {
+            if seen.contains(&p) {
+                false
+            } else {
+                seen.push(p);
+                true
+            }
+        };
+        match v {
+            Value::Object(o) => {
+                is_external(&o.class)
+                    || (first(Rc::as_ptr(o) as *const u8 as usize)
+                        && o.attrs
+                            .borrow()
+                            .iter()
+                            .any(|(_, x)| walk(x, depth + 1, seen)))
+            }
+            Value::List(l) => {
+                first(Rc::as_ptr(l) as *const u8 as usize)
+                    && l.borrow().iter().any(|x| walk(x, depth + 1, seen))
+            }
+            Value::Dict(d) => {
+                first(Rc::as_ptr(d) as *const u8 as usize)
+                    && d.borrow()
+                        .iter()
+                        .any(|(k, x)| walk(k, depth + 1, seen) || walk(x, depth + 1, seen))
+            }
+            Value::Tuple(items) | Value::View(_, items) => {
+                items.iter().any(|x| walk(x, depth + 1, seen))
+            }
+            Value::Set(items, _) => items.borrow().iter().any(|x| walk(x, depth + 1, seen)),
+            Value::Gen(g) => g.borrow().items.iter().any(|x| walk(x, depth + 1, seen)),
+            _ => false,
+        }
+    }
+    walk(v, 0, &mut Vec::new())
+}
+
+/// How two results that may hold external values compare: `Some(true)`
+/// when they are the same, `Some(false)` when a part both versions know
+/// differs, `None` when they differ only in external values, which may or
+/// may not be equal (`resp.text` against `resp.content`, or an external
+/// value against a known one).
+pub fn same_known_parts(a: &Value, b: &Value) -> Option<bool> {
+    // (a known part differs, an external part differs)
+    fn walk(a: &Value, b: &Value, depth: usize, out: &mut (bool, bool)) {
+        let external = |v: &Value| matches!(v, Value::Object(o) if is_external(&o.class));
+        if external(a) || external(b) {
+            if !a.same(b) {
+                out.1 = true;
+            }
+            return;
+        }
+        if depth > 32 || !(holds_external(a) || holds_external(b)) {
+            if !a.same(b) {
+                out.0 = true;
+            }
+            return;
+        }
+        let mut seq = |x: &[Value], y: &[Value]| {
+            if x.len() != y.len() {
+                out.0 = true;
+                return;
+            }
+            for (p, q) in x.iter().zip(y) {
+                walk(p, q, depth + 1, out);
+            }
+        };
+        match (a, b) {
+            (Value::List(x), Value::List(y)) if x.kind == y.kind => seq(&x.borrow(), &y.borrow()),
+            (Value::Tuple(x), Value::Tuple(y)) => seq(x, y),
+            (Value::Dict(x), Value::Dict(y)) => {
+                let (x, y) = (x.borrow(), y.borrow());
+                if x.len() != y.len() {
+                    out.0 = true;
+                    return;
+                }
+                for ((ka, va), (kb, vb)) in x.iter().zip(y.iter()) {
+                    walk(ka, kb, depth + 1, out);
+                    walk(va, vb, depth + 1, out);
+                }
+            }
+            (Value::Object(x), Value::Object(y)) if x.class == y.class => {
+                let (x, y) = (x.attrs.borrow(), y.attrs.borrow());
+                if x.len() != y.len() {
+                    out.0 = true;
+                    return;
+                }
+                for ((ka, va), (kb, vb)) in x.iter().zip(y.iter()) {
+                    if ka != kb {
+                        out.0 = true;
+                        return;
+                    }
+                    walk(va, vb, depth + 1, out);
+                }
+            }
+            // Other holders of external values (sets, views, generators).
+            _ => {
+                if !a.same(b) {
+                    out.1 = true;
+                }
+            }
+        }
+    }
+    let mut out = (false, false);
+    walk(a, b, 0, &mut out);
+    match out {
+        (true, _) => Some(false),
+        (false, true) => None,
+        (false, false) => Some(true),
+    }
 }
 
 /// Class prefix of builtin exception instances (`except ValueError as e`).
@@ -2350,6 +2630,15 @@ pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
 /// `bool` and Enum members are singletons; values of different types are
 /// never identical. Two equal ints, floats or strs may or may not be.
 pub fn identical(a: &Value, b: &Value) -> Flow {
+    let external = |v: &Value| matches!(v, Value::Object(o) if is_external(&o.class));
+    if external(a) || external(b) {
+        return match (a, b) {
+            (Value::Object(x), Value::Object(y)) if Rc::ptr_eq(x, y) => {
+                Flow::Value(Value::Bool(true))
+            }
+            _ => unknown("identity of a value from outside the analyzed code is not known"),
+        };
+    }
     match (a, b) {
         (Value::None, Value::None) => Flow::Value(Value::Bool(true)),
         (Value::Bool(x), Value::Bool(y)) => Flow::Value(Value::Bool(x == y)),
@@ -4647,8 +4936,8 @@ fn named_tuple_items(v: &Value) -> Option<Vec<Value>> {
 fn compare_objects(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
     // The class of a synthesized or opaque object is not known: it may
     // define comparison methods.
-    if matches!(a, Value::Object(o) if is_synthesized(&o.class))
-        || matches!(b, Value::Object(o) if is_synthesized(&o.class))
+    if matches!(a, Value::Object(o) if is_placeholder(&o.class))
+        || matches!(b, Value::Object(o) if is_placeholder(&o.class))
     {
         return unknown("comparing an object whose class is not known");
     }

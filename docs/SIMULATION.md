@@ -269,8 +269,11 @@ For a parameter used through its attributes (`config.verbose`,
 `getattr(config, "limit")`) without a modeled type, Explore builds objects
 with exactly those attributes (also the ones read by helpers the parameter
 is passed to), each attribute varied like a parameter; `=None` parameters
-also get None. Reading any other attribute, calling a method or
-`isinstance()` on such an object gives UNKNOWN, never an invented answer.
+also get None. Any other attribute of such an object, and the result of
+calling it or one of its methods, is an external value (see below), and
+`isinstance()` on it is a question; no answer is invented. A parameter
+without a type that the code calls, or whose attributes no builtin type
+has, gets such an object even when no attribute can be given a value.
 `isinstance()` of a builtin value against a standard-library class outside
 its hierarchy (`io.TextIOBase`, `pathlib.Path`) is False, and against the
 `numbers` ABCs it follows the numeric tower; such classes are values, so
@@ -371,6 +374,69 @@ not that order: operations whose result does not depend on it are exact
 comprehensions); iterating a set where order matters (`for`, `list(s)`,
 `s.pop()`) is unknown. A set in a result is shown with its items sorted.
 
+## Values from outside the analyzed code
+
+A call into a package the repository does not contain
+(`requests.get(url)`), a name imported from one (`peewee`, `redis.Redis`),
+a standard-library name or call without a model (`sys.stdout`) and a call
+of a name nothing defines give an *external value*: a placeholder that
+says where the value came from, never a made-up result. It is shown as
+`<external requests.get('https://example.org')#1>`: the call, its
+arguments (a digest when they are long) and how many times that name was
+called in the run so far.
+
+A run can carry an external value (assign it, pass it, store it, return
+it) and can
+
+- read an attribute, an item under a literal key or a plain slice
+  (`resp.status`, `info["role"]`, `argv[1:]`): another external value named
+  after its parent, the same one each time until the code assigns it;
+- call it or one of its methods, `await` it, or enter it in `with`:
+  another external value.
+
+Everything that needs the real value is UNKNOWN: arithmetic, `len()`,
+`str()` and formatting, unpacking, an item under a computed key. An
+exception the evaluator itself would raise about the placeholder's type
+(`'...' object is not iterable`) is not raised and never reaches an
+`except`: that use is UNKNOWN.
+
+A decision about an external value is a *question*: its truth
+(`if resp.ok`), `is None`, `==`, `<` or `in` against a literal,
+`isinstance()`, and whether a loop over it has items. In a scenario a stub
+named after the question answers it (`"?bool(requests.get()#1.ok)": true`;
+the question names the value without its arguments); unanswered, the
+branch is UNKNOWN and the reason names the question. Explore answers each
+question both ways (a stub dimension with two values), for up to six
+rounds, since an answer often leads to the next question. A loop over an
+external value runs with no item or with one.
+
+What this assumes, and each run's diagnostics say so when it applies:
+
+- a call outside the analyzed code does not raise;
+- a third-party call does not change the objects passed to it (a
+  standard-library call without a model that receives a list, dict, set
+  or object stays UNKNOWN: such calls often do);
+- the same call with the same arguments, made the same number of times,
+  stands for the same value in both versions. A call with other arguments,
+  or with an argument the run does not know, is another value;
+- a method called on an object whose class the run does not know (an
+  external value, or an input Explore built for an untyped parameter) is
+  outside the analyzed code. Where the call graph resolves such a call
+  into the analyzed code, the run stops instead: that method could have
+  changed.
+
+Two results that hold external values are the same when their known parts
+are equal and their external parts came from the same calls with the same
+arguments; they differ when a known part differs; when only the external
+parts differ they are not comparable (UNKNOWN), since the two values
+cannot be told apart or alike.
+
+Every Explore case whose outcome relies on this carries `external: true`
+(a call outside the code was made, a question was answered, or the result
+holds an external value), and `counts.external` counts such cases among
+the known ones. They are known only under the assumptions above: count
+them with the known or with the unknown cases as your use requires.
+
 ## When state becomes unknown
 
 A value that depends on an unknown value is unknown. A container changed
@@ -417,7 +483,10 @@ dynamically (`import *`, `globals()`, `exec`).
 metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
 aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration
-stubs calls into project code whose result is unknown.
+stubs calls into project code whose result is unknown. For a call into a
+third-party package Explore tries numbers and strings only where the code
+uses the result as a plain value; where it reads attributes of the result,
+calls it, loops over it or indexes it, the result stays an external value.
 
 ## Scenario values
 

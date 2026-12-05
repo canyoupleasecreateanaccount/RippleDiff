@@ -322,6 +322,14 @@ pub struct Interp<'s> {
     depth_now: usize,
     /// Functions whose call produced an unknown result (stub candidates).
     unknown_calls: Vec<String>,
+    /// How often each origin outside the analyzed code was called.
+    external_calls: HashMap<String, u32>,
+    /// Callees outside the analyzed code that returned an external value.
+    external_origins: Vec<String>,
+    /// Names from outside the analyzed code read in this run: one value per name.
+    external_names: HashMap<String, Value>,
+    /// Questions about external values no stub answered (`?bool(x.ok)`).
+    questions: Vec<String>,
     /// The function that just returned stopped at an unknown construct.
     frame_blocked: bool,
     /// One entry per call being evaluated: whether its result is consumed
@@ -605,10 +613,10 @@ impl<'s> Interp<'s> {
         {
             return Ok(Some(Some(Value::Class(full.into()))));
         }
+        // A standard-library name without a model (`sys.stdout`,
+        // `sys.version_info`): not known, but a value of its own.
         if qualified && is_stdlib_path(self.snap, full) {
-            return Ok(Some(self.unknown(format!(
-                "{full} of the standard library is outside the simulation subset"
-            ))));
+            return Ok(Some(self.external_name(full)));
         }
         if let Some((class, name)) = full.rsplit_once('.')
             && self.snap.enums().records.contains_key(class)
@@ -783,9 +791,23 @@ impl<'s> Interp<'s> {
     }
 
     /// Items of an iterable; an Enum class yields its canonical members.
-    fn iterate(&self, v: &Value) -> Result<Vec<Value>, Flow> {
+    /// The items of an iterable. A value from outside the analyzed code is
+    /// followed with no item or with one (an external value itself): a
+    /// question decides which.
+    fn iterate(&mut self, v: &Value) -> Result<Vec<Value>, Flow> {
         match v {
             Value::Class(c) if self.enum_class(v) => Ok(self.snap.enums().members(c)),
+            Value::Object(o) if value::is_external(&o.class) => {
+                let label = value::question_label(o);
+                match self.decide(&format!("{label} has items")) {
+                    Some(false) => Ok(Vec::new()),
+                    Some(true) => match self.external_item(o, "*") {
+                        Some(item) => Ok(vec![item]),
+                        None => Err(Flow::Unknown(self.reason.clone().unwrap_or_default())),
+                    },
+                    None => Err(Flow::Unknown(unanswered(&format!("{label} has items")))),
+                }
+            }
             _ => value::iterate(v),
         }
     }
@@ -807,6 +829,10 @@ impl<'s> Interp<'s> {
             pending_capture: None,
             depth_now: 0,
             unknown_calls: Vec::new(),
+            external_calls: HashMap::new(),
+            external_origins: Vec::new(),
+            external_names: HashMap::new(),
+            questions: Vec::new(),
             frame_blocked: false,
             consume_stack: Vec::new(),
             consumed_whole: None,
@@ -918,6 +944,21 @@ impl<'s> Interp<'s> {
             }
             _ => None,
         };
+        // A run that did not finish after calls outside the analyzed code
+        // returned external values: values for those calls may settle it,
+        // so exploration can try them as stubs.
+        if !matches!(result, Ok(Some(_)) | Err(Abort::Raise { .. })) {
+            for c in std::mem::take(&mut self.external_origins) {
+                if !self.unknown_calls.contains(&c) {
+                    self.unknown_calls.push(c);
+                }
+            }
+        }
+        // Unanswered questions come first: an answer settles more than a
+        // made-up value for a whole call.
+        let mut asked = std::mem::take(&mut self.questions);
+        asked.append(&mut self.unknown_calls);
+        self.unknown_calls = asked;
         RunResult {
             result,
             result_repr,
@@ -938,6 +979,227 @@ impl<'s> Interp<'s> {
         }
         self.reason = Some(reason);
         None
+    }
+
+    /// A value from outside the analyzed code that came from `origin`
+    /// (unknown when the chain of origins grew too long).
+    fn external(&mut self, origin: &str) -> Val {
+        if origin.len() > value::MAX_EXTERNAL_LABEL {
+            return self.unknown(format!(
+                "a long chain of values from outside the analyzed code ({}...)",
+                origin.chars().take(60).collect::<String>()
+            ));
+        }
+        Some(value::external_object(origin))
+    }
+
+    /// Whether a dotted name belongs to code outside the analyzed
+    /// repository and outside the standard library (a third-party package).
+    fn outside_code(&self, full: &str) -> bool {
+        let root = full.split('.').next().unwrap_or(full);
+        !root.is_empty()
+            && !super::stdlib_names::STDLIB_MODULES.contains(&root)
+            && !self.snap.enums().has_module(root)
+            && !self.snap.enums().modules.iter().any(|m| {
+                m.strip_prefix(root)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            })
+    }
+
+    /// A name from outside the analyzed code (`peewee`, `redis.Redis`,
+    /// `sys.stdout`): one external value per name in a run.
+    fn external_name(&mut self, full: &str) -> Val {
+        if let Some(v) = self.external_names.get(full) {
+            return Some(v.clone());
+        }
+        let v = self.external(full)?;
+        self.external_names.insert(full.to_owned(), v.clone());
+        Some(v)
+    }
+
+    /// The result of calling `origin`, which is outside the analyzed code:
+    /// an external value numbered by how often `origin` was called in this
+    /// run, so two calls give two values and both versions number alike.
+    fn external_call(&mut self, origin: &str, args: &[Val], kwargs: &[(String, Val)]) -> Val {
+        self.external_call_as(origin, origin, args, kwargs)
+    }
+
+    /// A call of an external value or of one of its methods (`suffix` is
+    /// empty or `.method`).
+    fn external_on(
+        &mut self,
+        o: &value::Object,
+        suffix: &str,
+        args: &[Val],
+        kwargs: &[(String, Val)],
+    ) -> Val {
+        let shown = format!("{}{suffix}", value::placeholder_label(&o.class));
+        let name = format!("{}{suffix}", value::question_label(o));
+        self.external_call_as(&shown, &name, args, kwargs)
+    }
+
+    /// `shown` is the origin with the arguments of earlier calls, `name`
+    /// the same without them: calls are counted and questions are asked
+    /// under `name`.
+    fn external_call_as(
+        &mut self,
+        shown: &str,
+        name: &str,
+        args: &[Val],
+        kwargs: &[(String, Val)],
+    ) -> Val {
+        let n = self.external_calls.entry(name.to_owned()).or_insert(0);
+        *n += 1;
+        let n = *n;
+        self.external_note();
+        if args
+            .iter()
+            .chain(kwargs.iter().map(|(_, v)| v))
+            .flatten()
+            .any(is_mutable_arg)
+        {
+            self.notes.insert(
+                "calls outside the analyzed code are assumed not to change the objects passed to them".into(),
+            );
+        }
+        // The arguments are part of where the value came from: the same
+        // call with other arguments gives another value.
+        let show = |v: &Val| match v {
+            Some(v) => v.to_string(),
+            None => value::UNKNOWN_ARGUMENT.to_owned(),
+        };
+        let mut parts: Vec<String> = args.iter().map(show).collect();
+        parts.extend(kwargs.iter().map(|(k, v)| format!("{k}={}", show(v))));
+        let mut text = parts.join(", ");
+        if text.len() > 48 {
+            // FNV-1a: the same digest on every platform and in the browser.
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in text.bytes() {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            let unknown = if text.contains(value::UNKNOWN_ARGUMENT) {
+                value::UNKNOWN_ARGUMENT
+            } else {
+                ""
+            };
+            text = format!("{unknown}...{:08x}", hash as u32);
+        }
+        let origin = format!("{shown}({text})#{n}");
+        self.external(&origin)?;
+        Some(value::external_named(&origin, &format!("{name}()#{n}")))
+    }
+
+    /// `value[key]` of an external value: an external value of its own,
+    /// the same one for the same key until the item is assigned.
+    fn external_item(&mut self, o: &value::Object, key: &str) -> Val {
+        let name = format!("[{key}]");
+        if let Some(v) = o.get(&name) {
+            return Some(v);
+        }
+        match o.grow_item(key) {
+            Some(v) => Some(v),
+            None => self.unknown("a long chain of values from outside the analyzed code"),
+        }
+    }
+
+    /// A yes/no question about a value from outside the analyzed code
+    /// (`bool(resp.ok)`, `cfg.log is None`). A scenario or exploration
+    /// answers it with a stub named `?question`; unanswered, it is listed
+    /// so that exploration can try both answers.
+    fn decide(&mut self, question: &str) -> Option<bool> {
+        let key = format!("?{question}");
+        match self.stubs.get(&key) {
+            Some(v) => Some(v.truthy()),
+            None => {
+                if !self.questions.contains(&key) {
+                    self.questions.push(key);
+                }
+                None
+            }
+        }
+    }
+
+    /// A comparison with a value from outside the analyzed code: the same
+    /// object is itself; otherwise a question, when the other side is a
+    /// plain value that can be written down.
+    fn external_compare(&mut self, op: ast::CmpOp, l: &Value, r: &Value) -> Flow {
+        let label = |v: &Value| match v {
+            Value::Object(o) if value::is_external(&o.class) => Some(value::question_label(o)),
+            _ => None,
+        };
+        let text = |v: &Value| -> Option<String> {
+            if let Some(l) = label(v) {
+                return Some(l);
+            }
+            match v {
+                Value::None | Value::Bool(_) | Value::Int(_) | Value::Float(_) => {
+                    Some(v.to_string())
+                }
+                Value::Str(s) if s.len() <= 40 => Some(v.to_string()),
+                Value::Enum(m) => Some(m.symbol()),
+                Value::Tuple(items) if items.len() <= 6 => {
+                    let simple = items.iter().all(|x| {
+                        matches!(x, Value::None | Value::Bool(_) | Value::Int(_))
+                            || matches!(x, Value::Str(s) if s.len() <= 20)
+                    });
+                    simple.then(|| v.to_string())
+                }
+                _ => None,
+            }
+        };
+        if let (Value::Object(a), Value::Object(b)) = (l, r)
+            && std::rc::Rc::ptr_eq(a, b)
+        {
+            return match op {
+                ast::CmpOp::Is | ast::CmpOp::Eq => Flow::Value(Value::Bool(true)),
+                ast::CmpOp::IsNot | ast::CmpOp::NotEq => Flow::Value(Value::Bool(false)),
+                _ => Flow::Unknown(
+                    "ordering a value from outside the analyzed code against itself".into(),
+                ),
+            };
+        }
+        let (Some(a), Some(b)) = (text(l), text(r)) else {
+            return Flow::Unknown(
+                "comparing a value from outside the analyzed code with this value is not known"
+                    .into(),
+            );
+        };
+        // `!=`, `is not` and `not in` are the negation of one question.
+        let (word, negate) = match op {
+            ast::CmpOp::Eq => ("==", false),
+            ast::CmpOp::NotEq => ("==", true),
+            ast::CmpOp::Is => ("is", false),
+            ast::CmpOp::IsNot => ("is", true),
+            ast::CmpOp::In => ("in", false),
+            ast::CmpOp::NotIn => ("in", true),
+            ast::CmpOp::Lt => ("<", false),
+            ast::CmpOp::LtE => ("<=", false),
+            ast::CmpOp::Gt => (">", false),
+            ast::CmpOp::GtE => (">=", false),
+        };
+        // Known to be None: equal to nothing else.
+        if let (Some(x), None) | (None, Some(x)) = (label(l), label(r))
+            && self
+                .stubs
+                .get(&format!("?{x} is None"))
+                .is_some_and(Value::truthy)
+            && matches!(word, "==" | "is")
+        {
+            let other = if label(l).is_some() { r } else { l };
+            return Flow::Value(Value::Bool(matches!(other, Value::None) != negate));
+        }
+        let question = format!("{a} {word} {b}");
+        match self.decide(&question) {
+            Some(answer) => Flow::Value(Value::Bool(answer != negate)),
+            None => Flow::Unknown(unanswered(&question)),
+        }
+    }
+
+    /// A call outside the analyzed code is assumed to return.
+    fn external_note(&mut self) {
+        self.notes.insert(
+            "a call outside the analyzed code was made; an exception there is not modeled".into(),
+        );
     }
 
     fn step(&mut self) -> R<()> {
@@ -2022,6 +2284,34 @@ impl<'s> Interp<'s> {
     }
 
     fn block(&mut self, f: &mut Frame<'s>, body: &'s [Stmt], depth: usize) -> R<Ctl> {
+        match self.block_inner(f, body, depth) {
+            Err(Abort::Raise { msg, .. }) if msg.contains(value::EXTERNAL_TYPE) => {
+                Ok(Ctl::Blocked(self.external_misuse(&msg)))
+            }
+            other => other,
+        }
+    }
+
+    /// An exception that only says an external value lacks an operation:
+    /// its real class may have it, so the outcome is unknown.
+    fn external_misuse(&mut self, msg: &str) -> String {
+        let stubs = if self.external_origins.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; boundary call to {} has no stub",
+                self.external_origins.join(", ")
+            )
+        };
+        let reason = format!(
+            "this use of a value from outside the analyzed code is not known ({}){stubs}",
+            msg.replace(value::EXTERNAL_TYPE, "external value")
+        );
+        self.unknown(reason.clone());
+        reason
+    }
+
+    fn block_inner(&mut self, f: &mut Frame<'s>, body: &'s [Stmt], depth: usize) -> R<Ctl> {
         for stmt in body {
             self.step()?;
             if let Some(reason) = f.blocked.clone() {
@@ -2620,6 +2910,23 @@ impl<'s> Interp<'s> {
                                 && !(has_method(self.snap, cm, "__enter__")
                                     && has_method(self.snap, cm, "__exit__")))
                         });
+                        // A manager from outside the analyzed code: what
+                        // it gives the `as` target is an external value.
+                        if let Some(Value::Object(o)) = &cm
+                            && value::is_placeholder(&o.class)
+                        {
+                            self.notes.insert(
+                                "an unknown context manager is assumed not to suppress exceptions"
+                                    .into(),
+                            );
+                            let entered = self.external_on(o, ".__enter__", &[], &[]);
+                            if let Some(target) = &item.optional_vars
+                                && let Some(ctl) = self.assign(f, target, entered, depth)?
+                            {
+                                return Ok(ctl);
+                            }
+                            continue;
+                        }
                         let Some(cm) = cm else {
                             // An unknown manager: its `as` target is unknown
                             // and exceptions are assumed to pass through.
@@ -3045,6 +3352,16 @@ impl<'s> Interp<'s> {
     }
 
     fn eval(&mut self, f: &mut Frame<'s>, expr: &Expr, depth: usize) -> R<Val> {
+        match self.eval_inner(f, expr, depth) {
+            Err(Abort::Raise { msg, .. }) if msg.contains(value::EXTERNAL_TYPE) => {
+                self.external_misuse(&msg);
+                Ok(None)
+            }
+            other => other,
+        }
+    }
+
+    fn eval_inner(&mut self, f: &mut Frame<'s>, expr: &Expr, depth: usize) -> R<Val> {
         self.step()?;
         if let Some(v) = literal(expr) {
             return Ok(Some(v));
@@ -3209,6 +3526,22 @@ impl<'s> Interp<'s> {
                             n.id
                         )))
                     }
+                    // A name imported from a package outside the analyzed
+                    // code: not known, but a value of its own.
+                    None if let Some(full) = self.resolve_in(f, &[n.id.as_str()])
+                        && self.outside_code(&full) =>
+                    {
+                        Ok(self.external_name(&full))
+                    }
+                    // `try: from redis import Redis` with a fallback
+                    // assignment in the handler: which one applies depends
+                    // on what is installed, so the name is external and
+                    // `Redis is None` is a question.
+                    None if let Some(full) = imported_in_try(&f.module.ast.body, n.id.as_str())
+                        && self.outside_code(&full) =>
+                    {
+                        Ok(self.external_name(&full))
+                    }
                     None => Ok(self.unknown(format!(
                         "name '{}' is not a local of {} or a module constant",
                         n.id, f.symbol
@@ -3237,7 +3570,7 @@ impl<'s> Interp<'s> {
                         };
                         if has_method(self.snap, &v, dunder) {
                             self.call_dunder(&v, dunder, Vec::new())
-                        } else if value::is_synthesized(match &v {
+                        } else if value::is_placeholder(match &v {
                             Value::Object(o) => &o.class,
                             _ => "",
                         }) {
@@ -3373,6 +3706,12 @@ impl<'s> Interp<'s> {
                                 Some(v) => Flow::Value(v),
                                 None => Flow::Unknown(self.reason.clone().unwrap_or_else(|| "custom comparison result is unknown".into())),
                             },
+                            (Some(l), Some(r))
+                                if matches!(l, Value::Object(o) if value::is_external(&o.class))
+                                    || matches!(r, Value::Object(o) if value::is_external(&o.class)) =>
+                            {
+                                self.external_compare(*op, l, r)
+                            }
                             (Some(l), Some(r)) => match op {
                                 ast::CmpOp::Lt => value::compare(CmpOp::Lt, l, r),
                                 ast::CmpOp::LtE => value::compare(CmpOp::LtE, l, r),
@@ -3578,11 +3917,22 @@ impl<'s> Interp<'s> {
                     }
                     // An object synthesized by exploration has only the
                     // attributes the explored function reads.
-                    if value::is_synthesized(&o.class) {
-                        return Ok(self.unknown(format!(
-                            "attribute .{attr} of a synthesized {} input is not known",
-                            value::synthesized_label(&o.class)
-                        )));
+                    // An object whose class is not known (an input built
+                    // by exploration, a value from outside the analyzed
+                    // code): another attribute is an external value too.
+                    if value::is_placeholder(&o.class) {
+                        if attr.starts_with("__") && attr.ends_with("__") {
+                            return Ok(self.unknown(format!(
+                                "attribute .{attr} of a value from outside the analyzed code is not known"
+                            )));
+                        }
+                        return Ok(match o.grow(attr) {
+                            Some(v) => Some(v),
+                            None => self.unknown(format!(
+                                "attribute .{attr} of {} is not known",
+                                value::placeholder_label(&o.class)
+                            )),
+                        });
                     }
                     if attr == "__class__" {
                         return Ok(Some(Value::Class(o.class.as_str().into())));
@@ -3774,6 +4124,23 @@ impl<'s> Interp<'s> {
                     let (Some(lo), Some(hi), Some(st)) = (lo, hi, st) else {
                         return Ok(None);
                     };
+                    if let Value::Object(o) = &obj
+                        && value::is_external(&o.class)
+                    {
+                        let part = |v: &Value| match v {
+                            Value::None => Some(String::new()),
+                            Value::Int(i) => Some(i.to_string()),
+                            _ => None,
+                        };
+                        return Ok(match (part(&lo), part(&hi), &st) {
+                            (Some(a), Some(b), Value::None) => {
+                                self.external_item(o, &format!("{a}:{b}"))
+                            }
+                            _ => self.unknown(
+                                "this slice of a value from outside the analyzed code",
+                            ),
+                        });
+                    }
                     if let Value::List(l) = &obj
                         && l.kind != value::ListKind::Plain
                     {
@@ -3787,6 +4154,22 @@ impl<'s> Interp<'s> {
                 let Some(key) = self.eval(f, &s.slice, depth)? else {
                     return Ok(None);
                 };
+                if let Value::Object(o) = &obj
+                    && value::is_external(&o.class)
+                {
+                    let text = match &key {
+                        Value::None | Value::Bool(_) | Value::Int(_) => Some(key.to_string()),
+                        Value::Str(k) if k.len() <= 40 => Some(key.to_string()),
+                        Value::Enum(m) => Some(m.symbol()),
+                        _ => None,
+                    };
+                    return Ok(match text {
+                        Some(text) => self.external_item(o, &text),
+                        None => self.unknown(
+                            "an item of a value from outside the analyzed code under this key",
+                        ),
+                    });
+                }
                 if has_method(self.snap, &obj, "__getitem__") {
                     return self.call_dunder(&obj, "__getitem__", vec![Some(key)]);
                 }
@@ -3960,8 +4343,12 @@ impl<'s> Interp<'s> {
                             Err(why) => Ok(self.unknown(why)),
                         }
                     }
-                    Value::Object(o) if value::is_synthesized(&o.class) => {
-                        Ok(self.unknown("awaiting an object whose class is not known"))
+                    Value::Object(o) if value::is_placeholder(&o.class) => {
+                        let origin = format!("(await {})", value::placeholder_label(&o.class));
+                        let name = format!("(await {})", value::question_label(o));
+                        Ok(self
+                            .external(&origin)
+                            .map(|_| value::external_named(&origin, &name)))
                     }
                     Value::Object(_) => Ok(self.unknown(
                         "awaiting an object with __await__ is outside the simulation subset",
@@ -4201,6 +4588,21 @@ impl<'s> Interp<'s> {
                     )));
                 }
                 let items = match &v {
+                    // `a, b = outside()`: the two items of the result.
+                    Some(Value::Object(o)) if value::is_external(&o.class) => {
+                        let mut items = Vec::new();
+                        for i in 0..elts.len() {
+                            match self.external_item(o, &i.to_string()) {
+                                Some(item) => items.push(item),
+                                None => {
+                                    return Ok(Some(Ctl::Blocked(
+                                        self.reason.clone().unwrap_or_default(),
+                                    )));
+                                }
+                            }
+                        }
+                        Some(items)
+                    }
                     Some(v) => Some(match self.iterate(v) {
                         Ok(items) => items,
                         Err(e) => {
@@ -4465,6 +4867,22 @@ impl<'s> Interp<'s> {
     /// The truth of a value, calling `__bool__` or `__len__` of objects.
     fn truth_value(&mut self, v: Val) -> R<Val> {
         let Some(v) = v else { return Ok(None) };
+        if let Value::Object(o) = &v
+            && value::is_external(&o.class)
+        {
+            let label = value::question_label(o);
+            if self
+                .stubs
+                .get(&format!("?{label} is None"))
+                .is_some_and(Value::truthy)
+            {
+                return Ok(Some(Value::Bool(false)));
+            }
+            return Ok(match self.decide(&format!("bool({label})")) {
+                Some(answer) => Some(Value::Bool(answer)),
+                None => self.unknown(unanswered(&format!("bool({label})"))),
+            });
+        }
         if has_method(self.snap, &v, "__bool__") {
             return Ok(self
                 .call_dunder(&v, "__bool__", Vec::new())?
@@ -5516,7 +5934,10 @@ impl<'s> Interp<'s> {
                 all.extend(args);
                 self.invoke(&symbol, Binding::Call { args: all, kwargs }, depth + 1)
             }
-            Value::Object(o) if value::is_synthesized(&o.class) || o.unresolved => {
+            Value::Object(o) if value::is_placeholder(&o.class) => {
+                Ok(self.external_on(o, "", &args, &kwargs))
+            }
+            Value::Object(o) if o.unresolved => {
                 Ok(self.unknown("calling an object whose class is not known"))
             }
             other => Err(Abort::Raise {
@@ -5777,7 +6198,7 @@ impl<'s> Interp<'s> {
                 if let Some(v) = self.class_expr_value(&o.class, name, true, depth)? {
                     return Ok(Some(v));
                 }
-                if name == "__class__" && !value::is_synthesized(&o.class) {
+                if name == "__class__" && !value::is_placeholder(&o.class) {
                     return Ok(Some(Some(Value::Class(o.class.as_str().into()))));
                 }
                 if self.snap.enums().class_binds(&o.class, name) {
@@ -6459,6 +6880,7 @@ impl<'s> Interp<'s> {
                 }
             }
         }
+        let mut outside: Vec<String> = Vec::new();
         if dynamic {
             // `isinstance(x, cls)` with classes held in values.
             names.clear();
@@ -6485,6 +6907,10 @@ impl<'s> Interp<'s> {
                     Value::Class(c) => names.push(c.to_string()),
                     // A member of `int | None`.
                     Value::None => names.push("NoneType".to_owned()),
+                    // A class from outside the analyzed code.
+                    Value::Object(o) if value::is_external(&o.class) => {
+                        outside.push(value::question_label(&o));
+                    }
                     _ => {
                         return Ok(Some(self.unknown(format!(
                             "isinstance() with {} as a type is outside the simulation subset",
@@ -6499,12 +6925,48 @@ impl<'s> Interp<'s> {
         };
         // The real class of a synthesized input is not known.
         if let Value::Object(o) = &v
-            && value::is_synthesized(&o.class)
+            && value::is_placeholder(&o.class)
         {
-            return Ok(Some(self.unknown(format!(
-                "isinstance() of a synthesized {} input is not known",
-                value::synthesized_label(&o.class)
-            ))));
+            // A question both answers of which can be followed.
+            let mut classes = names.clone();
+            classes.extend(outside.iter().cloned());
+            let question = format!(
+                "isinstance({}, {})",
+                value::question_label(o),
+                classes.join(" | ")
+            );
+            if let Some(answer) = self.decide(&question) {
+                return Ok(Some(Some(Value::Bool(answer))));
+            }
+            return Ok(Some(self.unknown(if value::is_external(&o.class) {
+                format!(
+                    "isinstance() of {} is not known: it comes from outside the analyzed code",
+                    value::placeholder_label(&o.class)
+                )
+            } else {
+                format!(
+                    "isinstance() of a synthesized {} input is not known",
+                    value::synthesized_label(&o.class)
+                )
+            })));
+        }
+        // A known value against a class from outside the analyzed code:
+        // one answer for every value of that type.
+        if !outside.is_empty() {
+            if !names.is_empty() {
+                return Ok(Some(self.unknown(
+                    "isinstance() with classes of the analyzed code and outside it together",
+                )));
+            }
+            let question = format!(
+                "isinstance({} value, {})",
+                v.type_name(),
+                outside.join(" | ")
+            );
+            return Ok(Some(match self.decide(&question) {
+                Some(answer) => Some(Value::Bool(answer)),
+                None => self.unknown(unanswered(&question)),
+            }));
         }
         let is = |name: &str| -> bool {
             match (name, &v) {
@@ -7221,7 +7683,7 @@ impl<'s> Interp<'s> {
                     }
                     Ok(Some(Value::View(value::ViewKind::Map, out.into())))
                 }
-                ("callable", [Value::Object(o)]) if value::is_synthesized(&o.class) => {
+                ("callable", [Value::Object(o)]) if value::is_placeholder(&o.class) => {
                     Ok(self.unknown("callable() of an object whose class is not known"))
                 }
                 ("callable", [Value::Object(o)]) => Ok(Some(Value::Bool(
@@ -8699,7 +9161,25 @@ impl<'s> Interp<'s> {
                 _ => unreachable!(),
             };
         }
-        if let Some((Some(Value::Object(o)), method)) = &receiver {
+        // A method of a value from outside the analyzed code that has a stub
+        // or a model under its statically resolved name is handled below.
+        // So is one the call graph resolved into the analyzed code: that
+        // method is not outside code, whatever the receiver is.
+        let modeled = |me: &Self| {
+            me.snap.call_targets(id).is_some_and(|targets| {
+                !targets.is_empty()
+                    && (targets.iter().any(|t| me.snap.function(t).is_some())
+                        || targets.iter().all(|t| {
+                            me.stubs.contains_key(t)
+                                || gettext_kind(t).is_some()
+                                || t.strip_prefix("logging.Logger.")
+                                    .is_some_and(|m| LOGGER_NOOPS.contains(&m))
+                        }))
+            })
+        };
+        if let Some((Some(Value::Object(o)), method)) = &receiver
+            && !(value::is_placeholder(&o.class) && o.get(method).is_none() && modeled(self))
+        {
             if let Some(why) = o.unknown_reason(method) {
                 return Ok(self.unknown(format!("attribute .{method} is unknown ({why})")));
             }
@@ -8751,10 +9231,15 @@ impl<'s> Interp<'s> {
                     // An attribute holding a callable object, or a value
                     // that cannot be called.
                     Some(v) => self.call_value(&v, args, kwargs, depth),
-                    None if value::is_synthesized(&o.class) => Ok(self.unknown(format!(
-                        "method .{method}() of a synthesized {} input is not known",
-                        value::synthesized_label(&o.class)
-                    ))),
+                    None if value::is_placeholder(&o.class) => {
+                        // The names a stub can replace this call under.
+                        for t in self.snap.call_targets(id).cloned().unwrap_or_default() {
+                            if !self.external_origins.contains(&t) {
+                                self.external_origins.push(t);
+                            }
+                        }
+                        Ok(self.external_on(o, &format!(".{method}"), &args, &kwargs))
+                    }
                     None if self.snap.enums().class_binds(&o.class, method) => {
                         Ok(self.unknown(format!(
                             "class attribute .{method} of {} is not a known constant",
@@ -9140,10 +9625,24 @@ impl<'s> Interp<'s> {
         };
         let callee = match targets.as_slice() {
             [] => {
-                return Ok(self.unknown(format!(
-                    "call target is unresolved ({})",
-                    f.module.text[call.func.range()].to_owned()
-                )));
+                // Nothing in the analyzed code is called here: the result
+                // is a value from outside it.
+                let text: String = f.module.text[call.func.range()]
+                    .split_whitespace()
+                    .collect();
+                // Only a name that is not a variable of the run: what an
+                // unknown receiver's method returns says nothing about
+                // which value it is.
+                let origin = dotted(&call.func)
+                    .filter(|p| !shadowed(f, p[0]))
+                    .and_then(|p| match self.resolve_in(f, &p) {
+                        Some(full) => self.outside_code(&full).then_some(full),
+                        None => Some(p.join(".")),
+                    });
+                return Ok(match origin {
+                    Some(origin) => self.external_call(&origin, &args, &kwargs),
+                    None => self.unknown(format!("call target is unresolved ({text})")),
+                });
             }
             [one] => one.clone(),
             many => {
@@ -9401,7 +9900,23 @@ impl<'s> Interp<'s> {
         {
             return Ok(Some(Value::None));
         }
-        Ok(self.unknown(format!("boundary call to {callee} has no stub")))
+        // A call outside the analyzed code without a stub: its result is
+        // not known, but it is a value of its own that the run can carry.
+        if !self.external_origins.contains(&callee) {
+            self.external_origins.push(callee.clone());
+        }
+        // The standard library often changes the containers it is given
+        // (`heapq.heappush`, `random.shuffle`): no assumption there.
+        if is_stdlib_path(self.snap, &callee)
+            && args
+                .iter()
+                .chain(kwargs.iter().map(|(_, v)| v))
+                .flatten()
+                .any(is_mutable_arg)
+        {
+            return Ok(self.unknown(format!("boundary call to {callee} has no stub")));
+        }
+        Ok(self.external_call(&callee, &args, &kwargs))
     }
 }
 
@@ -11171,6 +11686,51 @@ fn unreachable_after(v: &Value, held: &[(Option<String>, Value)], stubs: &[StubC
         .filter(|w| same(w))
         .count();
     count == held.iter().filter(|(_, w)| same(w)).count() + recorded
+}
+
+/// A list, dict or object of the analyzed code (not an external value).
+/// The dotted origin of `name` when a module-level `try` block imports it
+/// (`try: from redis import Redis` / `except ImportError: Redis = None`).
+fn imported_in_try(body: &[Stmt], name: &str) -> Option<String> {
+    fn imported(body: &[Stmt], name: &str) -> Option<String> {
+        body.iter().find_map(|stmt| match stmt {
+            Stmt::Import(i) => i.names.iter().find_map(|a| match &a.asname {
+                Some(alias) => (alias.as_str() == name).then(|| a.name.to_string()),
+                None => (a.name.as_str().split('.').next() == Some(name)).then(|| name.to_owned()),
+            }),
+            Stmt::ImportFrom(i) if i.level == 0 => {
+                let module = i.module.as_ref()?;
+                i.names.iter().find_map(|a| {
+                    let bound = a.asname.as_ref().unwrap_or(&a.name);
+                    (bound.as_str() == name).then(|| format!("{module}.{}", a.name))
+                })
+            }
+            _ => None,
+        })
+    }
+    body.iter().find_map(|stmt| match stmt {
+        Stmt::Try(t) => imported(&t.body, name),
+        Stmt::If(i) => imported_in_try(&i.body, name).or_else(|| {
+            i.elif_else_clauses
+                .iter()
+                .find_map(|c| imported_in_try(&c.body, name))
+        }),
+        _ => None,
+    })
+}
+
+/// The reason for a question about an external value that no stub answers.
+fn unanswered(question: &str) -> String {
+    format!(
+        "{question} is not known: it depends on a value from outside the analyzed code (a stub named '?{question}' with true or false answers it)"
+    )
+}
+
+fn is_mutable_arg(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => !o.frozen && !value::is_external(&o.class),
+        other => is_mutable(other),
+    }
 }
 
 fn is_mutable(v: &Value) -> bool {

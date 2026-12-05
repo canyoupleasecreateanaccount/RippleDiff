@@ -975,10 +975,15 @@ fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Compa
                 || crate::languages::python::value::holds_unknown_attr(&y)
             {
                 Comparison3::NotComparable
-            } else if x.same(&y) {
-                Comparison3::Same
             } else {
-                Comparison3::Different
+                // Values from outside the analyzed code are the same when
+                // they came from the same place; two different ones may or
+                // may not be equal.
+                match crate::languages::python::value::same_known_parts(&x, &y) {
+                    Some(true) => Comparison3::Same,
+                    Some(false) => Comparison3::Different,
+                    None => Comparison3::NotComparable,
+                }
             },
             false,
         ),

@@ -2,6 +2,15 @@
 
 All notable changes are listed here. Versions before 1.0 are development milestones; 0.5.0 and later are published on PyPI.
 
+## Unreleased
+
+- External values: a call into a package the repository does not contain (`requests.get(url)`), a name imported from one (`peewee`, `from redis import Redis`, also inside `try`/`except ImportError`), a standard-library name or call without a model (`sys.stdout`) and a call of a name nothing defines no longer stop the run. They give a placeholder that says where the value came from (`<external requests.get('https://example.org')#1>`); attributes, items under a literal key, slices, calls, `await` and `with` on it give further placeholders, and everything that needs the real value (arithmetic, `len()`, formatting) stays UNKNOWN. No value is made up, and an exception the evaluator would raise about the placeholder never reaches an `except`. See "Values from outside the analyzed code" in `docs/SIMULATION.md` for the assumptions.
+- Questions: a decision about an external value (`if resp.ok`, `x is None`, `x == 200`, `isinstance(x, peewee.Proxy)`, whether a loop over it has items) is answered by a stub named after it (`"?bool(requests.get()#1.ok)": true`). Explore answers each question both ways, for up to six rounds; a loop over an external value runs with no item or with one.
+- Results that hold external values are compared by their known parts and by where the external parts came from: the same call with the same arguments is the same value, a call with other arguments (or with an argument the run does not know) is not comparable.
+- Explore cases carry `external` (the outcome relies on code outside the repository), `counts.external` counts them among the known cases, `summary.md` reports the number and the report has a filter for them. They are known only under the stated assumptions, so they can be counted either way.
+- Explore: an untyped parameter that the code calls, or whose attributes no builtin type has, gets an object placeholder instead of numbers and strings, and a third-party call whose result the code uses as an object or a collection gets no made-up stub value. Both removed many false "same exception type" cases such as `'int' object is not callable`.
+- Fixed: a placeholder input no longer raises errors about its made-up type (`'name' object is not iterable`); that use is UNKNOWN.
+
 ## 0.6.0
 
 - Scenarios and Explore: inputs that no named parameter takes go into the entry's `**kwargs`, as a call by keyword would (isort: a version with `**interface` showed 64 false `KeyError` changes).

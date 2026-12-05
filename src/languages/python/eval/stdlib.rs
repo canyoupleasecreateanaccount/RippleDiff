@@ -238,7 +238,7 @@ impl Interp<'_> {
                 )));
             };
             if let Value::Object(o) = v
-                && value::is_synthesized(&o.class)
+                && value::is_placeholder(&o.class)
             {
                 return Ok(self.unknown(format!("{name}() of an object whose class is not known")));
             }

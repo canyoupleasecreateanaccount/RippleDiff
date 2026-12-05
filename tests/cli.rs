@@ -1197,7 +1197,12 @@ fn a06_missing_stub_keeps_independent_values() {
         val("6"),
         "independent value stays valid"
     );
-    assert_eq!(cell(run, "after", "h:expr:m.f@body[1].value").0, "UNKNOWN");
+    // The call's result is a value from outside the analyzed code: it has
+    // an identity, but adding to it needs the real value.
+    assert_eq!(
+        cell(run, "after", "h:expr:m.f@body[1].value"),
+        val("<external requests.get(2)#1>")
+    );
     assert_eq!(run["after"]["status"], "UNKNOWN");
     assert!(
         run["after"]["reason"]
@@ -3814,7 +3819,7 @@ def collect(items, k):
 /// stops early, is not read afterwards as if it were complete.
 #[test]
 fn stale_containers_make_the_result_unknown() {
-    let module = "def fill(out, v):\n    out.append(1)\n    if v.missing:\n        out.append(2)\n\n\ndef via_call(k):\n    out = []\n    fill(out, k)\n    return out\n\n\ndef via_append(k):\n    out = []\n    out.append(unknown_source(k))\n    return out\n\n\ndef unaffected(k):\n    total = k + 1\n    return total\n";
+    let module = "def fill(out, v):\n    out.append(1)\n    if v.missing:\n        out.append(2)\n\n\ndef via_call(k):\n    out = []\n    fill(out, k)\n    return out\n\n\ndef via_append(k):\n    out = []\n    out.append(int(unknown_source(k)))\n    return out\n\n\ndef unaffected(k):\n    total = k + 1\n    return total\n";
     let repo = scenario_repo(module, &format!("{module}\n# head\n"));
     let out = tempfile::tempdir().unwrap();
     let mut files = Vec::new();
@@ -4514,7 +4519,9 @@ fn explore_does_not_stub_over_a_new_project_function() {
     let cases = entry["cases"].as_array().unwrap();
     assert!(
         cases.iter().any(|case| {
-            case["after"]["result"]["text"] == "local" && case["before"]["status"] == "UNKNOWN"
+            case["after"]["result"]["text"] == "local"
+                && case["before"]["result"]["symbol"] == "<external>.inspect.cleandoc('hello')#1"
+                && case["unknown"] == true
         }),
         "{entry}"
     );
@@ -5951,4 +5958,289 @@ fn exploration_keeps_new_parameters_at_their_default() {
         .find(|e| e["entry"] == "m.parse")
         .unwrap();
     assert_eq!(ex["counts"]["error_changed"], 0, "{ex:#}");
+}
+
+const OUTSIDE_MODULE: &str = r#"import bisect
+import peewee
+import requests
+
+
+def f(url, n):
+    resp = requests.get(url)
+    data = resp.json()
+    return {"n": n * 2, "code": resp.status_code, "first": data["items"][0]}
+
+
+def g(url):
+    return requests.get(url)
+
+
+def h(url):
+    return requests.get(url, timeout=5)
+
+
+def ok(url, n):
+    resp = requests.get(url)
+    if resp.ok:
+        return n + 1
+    return 0
+
+
+def total(url):
+    try:
+        return len(requests.get(url)) + 1
+    except TypeError:
+        return -1
+
+
+def push(x):
+    out = []
+    bisect.insort_right(out, x)
+    return out
+
+
+def count(url):
+    items = requests.get(url).json()
+    seen = 0
+    for item in items:
+        seen += 1
+    return seen
+
+
+def resolve(db, limit):
+    if isinstance(db, peewee.Proxy):
+        db = db.obj
+    if db is None:
+        return 0
+    return limit + 1
+
+
+def plain(n):
+    return n + 1
+"#;
+
+fn outside_repo() -> Repo {
+    let after = OUTSIDE_MODULE
+        .replace("n * 2", "n * 3")
+        .replace(
+            "    return requests.get(url)\n",
+            "    return requests.get(url + \"/v2\")\n",
+        )
+        .replace("n + 1", "n + 2")
+        .replace("seen += 1", "seen += 2")
+        .replace("limit + 1", "limit + 2");
+    scenario_repo(OUTSIDE_MODULE, &after)
+}
+
+/// A call into a package outside the repository gives a placeholder with
+/// an identity: the run goes on, known parts are compared, and the same
+/// call with other arguments is another value.
+#[test]
+fn external_values_keep_calls_outside_the_code_apart() {
+    let repo = outside_repo();
+    let out = tempfile::tempdir().unwrap();
+    let specs = [
+        serde_json::json!({"entry": "m.f", "inputs": {"url": "u", "n": 2}}),
+        serde_json::json!({"entry": "m.g", "inputs": {"url": "u"}}),
+        serde_json::json!({"entry": "m.h", "inputs": {"url": "u"}}),
+        serde_json::json!({"entry": "m.ok", "inputs": {"url": "u", "n": 2}}),
+        serde_json::json!({"entry": "m.ok", "inputs": {"url": "u", "n": 2},
+            "stubs": {"?bool(requests.get()#1.ok)": true}}),
+        serde_json::json!({"entry": "m.ok", "inputs": {"url": "u", "n": 2},
+            "stubs": {"?bool(requests.get()#1.ok)": false}}),
+        serde_json::json!({"entry": "m.total", "inputs": {"url": "u"}}),
+        serde_json::json!({"entry": "m.push", "inputs": {"x": 1}}),
+    ];
+    let files: Vec<PathBuf> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            let mut spec = spec.clone();
+            spec["scenario_version"] = "0.1".into();
+            spec["id"] = format!("s{i}").into();
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    let repr = |i: usize, side: &str| run(i)[side]["result"]["repr"].as_str().unwrap().to_owned();
+
+    // Known parts next to external ones: the known part decides.
+    assert_eq!(
+        repr(0, "before"),
+        "{'n': 4, 'code': <external requests.get('u')#1.status_code>, 'first': <external requests.get('u')#1.json()#1['items'][0]>}"
+    );
+    assert!(
+        repr(0, "after").starts_with("{'n': 6, "),
+        "{}",
+        run(0)["after"]
+    );
+    assert_eq!(run(0)["result"]["comparison"], "DIFFERENT");
+    assert!(
+        run(0)["after"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d
+                .as_str()
+                .unwrap()
+                .starts_with("a call outside the analyzed code")),
+        "{}",
+        run(0)["after"]
+    );
+
+    // Other arguments: another value, so the results cannot be compared.
+    assert_eq!(repr(1, "before"), "<external requests.get('u')#1>");
+    assert_eq!(repr(1, "after"), "<external requests.get('u/v2')#1>");
+    assert_eq!(run(1)["result"]["comparison"], "NOT_COMPARABLE");
+
+    // The same call in both versions: the same value.
+    assert_eq!(
+        repr(2, "after"),
+        "<external requests.get('u', timeout=5)#1>"
+    );
+    assert_eq!(run(2)["result"]["comparison"], "SAME");
+
+    // A decision about an external value is a question a stub answers.
+    assert_eq!(run(3)["after"]["status"], "UNKNOWN");
+    assert!(
+        run(3)["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("a stub named '?bool(requests.get()#1.ok)'"),
+        "{}",
+        run(3)["after"]
+    );
+    assert_eq!(repr(4, "before"), "3");
+    assert_eq!(repr(4, "after"), "4");
+    assert_eq!(repr(5, "before"), "0");
+    assert_eq!(run(5)["result"]["comparison"], "SAME");
+
+    // A use that needs the real value is unknown; the TypeError the
+    // evaluator would raise about the placeholder is never caught.
+    assert_eq!(run(6)["after"]["status"], "UNKNOWN");
+    assert!(
+        run(6)["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("value from outside the analyzed code"),
+        "{}",
+        run(6)["after"]
+    );
+
+    // A standard-library call without a model that receives a list may
+    // change it: no placeholder, the run stops.
+    assert_eq!(run(7)["after"]["status"], "UNKNOWN");
+    assert!(
+        run(7)["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("boundary call to bisect.insort_right has no stub"),
+        "{}",
+        run(7)["after"]
+    );
+}
+
+/// Explore answers the questions about external values both ways, marks
+/// the cases that rely on outside code, and makes up no value for an
+/// outside result the code uses as an object or a collection.
+#[test]
+fn explore_follows_external_values_with_questions() {
+    let repo = outside_repo();
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored"))
+            .clone()
+    };
+    let dims = |e: &Value| -> Vec<String> {
+        e["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let ok = entry("m.ok");
+    assert!(
+        dims(&ok).contains(&"?bool(requests.get()#1.ok)".to_owned()),
+        "{ok}"
+    );
+    assert_eq!(ok["counts"]["unknown"], 0, "{ok}");
+    assert!(ok["counts"]["output_changed"].as_u64().unwrap() > 0, "{ok}");
+    assert!(ok["counts"]["same"].as_u64().unwrap() > 0, "{ok}");
+    // Every case went past the outside call.
+    assert_eq!(
+        ok["counts"]["external"].as_u64().unwrap() as usize,
+        ok["cases"].as_array().unwrap().len(),
+        "{ok}"
+    );
+    assert!(
+        ok["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["external"] == true)
+    );
+
+    // A loop over an outside result: no item or one item, no made-up number.
+    let count = entry("m.count");
+    assert_eq!(
+        dims(&count),
+        ["url", "?requests.get()#1.json()#1 has items"],
+        "{count}"
+    );
+    assert_eq!(count["counts"]["same_error"], 0, "{count}");
+    assert_eq!(count["counts"]["unknown"], 0, "{count}");
+    assert!(
+        count["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{count}"
+    );
+
+    // A class from a third-party package in isinstance(): a question.
+    let resolve = entry("m.resolve");
+    assert!(
+        dims(&resolve)
+            .iter()
+            .any(|d| d.starts_with("?isinstance(") && d.ends_with("peewee.Proxy)")),
+        "{resolve}"
+    );
+    assert_eq!(resolve["counts"]["unknown"], 0, "{resolve}");
+    assert!(
+        resolve["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{resolve}"
+    );
+
+    // Without an outside call nothing is marked.
+    let plain = entry("m.plain");
+    assert_eq!(plain["counts"]["external"], 0, "{plain}");
+    assert!(
+        plain["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["external"] == false)
+    );
+
+    let summary = std::fs::read_to_string(out.path().join("summary.md")).unwrap();
+    assert!(
+        summary.contains("of the known cases rely on code outside the repository"),
+        "{summary}"
+    );
 }

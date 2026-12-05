@@ -1077,6 +1077,391 @@ fn attribute_reads(def: &StmtFunctionDef, param: &str) -> Option<Vec<String>> {
     (!r.attrs.is_empty() && !r.reassigned).then_some(r.attrs)
 }
 
+/// Method and attribute names of the builtin types exploration generates
+/// (str, bytes, list, tuple, dict, set, numbers, dates): reading one of
+/// them says nothing about the value being an object of another class.
+const BUILTIN_ATTRS: &[&str] = &[
+    "add",
+    "append",
+    "as_integer_ratio",
+    "bit_length",
+    "capitalize",
+    "casefold",
+    "center",
+    "clear",
+    "conjugate",
+    "copy",
+    "count",
+    "date",
+    "day",
+    "days",
+    "decode",
+    "denominator",
+    "difference",
+    "difference_update",
+    "discard",
+    "encode",
+    "endswith",
+    "expandtabs",
+    "extend",
+    "find",
+    "format",
+    "format_map",
+    "fromkeys",
+    "get",
+    "hex",
+    "hour",
+    "imag",
+    "index",
+    "insert",
+    "intersection",
+    "intersection_update",
+    "is_integer",
+    "isalnum",
+    "isalpha",
+    "isascii",
+    "isdecimal",
+    "isdigit",
+    "isdisjoint",
+    "isidentifier",
+    "islower",
+    "isnumeric",
+    "isoformat",
+    "isoweekday",
+    "isprintable",
+    "isspace",
+    "issubset",
+    "issuperset",
+    "istitle",
+    "isupper",
+    "items",
+    "join",
+    "keys",
+    "ljust",
+    "lower",
+    "lstrip",
+    "maketrans",
+    "microsecond",
+    "microseconds",
+    "minute",
+    "month",
+    "numerator",
+    "partition",
+    "pop",
+    "popitem",
+    "real",
+    "remove",
+    "removeprefix",
+    "removesuffix",
+    "replace",
+    "reverse",
+    "rfind",
+    "rindex",
+    "rjust",
+    "rpartition",
+    "rsplit",
+    "rstrip",
+    "second",
+    "seconds",
+    "setdefault",
+    "sort",
+    "split",
+    "splitlines",
+    "startswith",
+    "strftime",
+    "strip",
+    "swapcase",
+    "symmetric_difference",
+    "symmetric_difference_update",
+    "time",
+    "timestamp",
+    "title",
+    "to_bytes",
+    "total_seconds",
+    "translate",
+    "union",
+    "update",
+    "upper",
+    "values",
+    "weekday",
+    "year",
+    "zfill",
+];
+
+/// How a function uses a name whose type nothing declares.
+#[derive(Default)]
+struct ObjectUse {
+    /// The name itself is called or awaited (`callback(x)`).
+    called: bool,
+    /// Attributes read from it that no builtin type has (`session.log`).
+    foreign: Vec<String>,
+    /// Attributes of it that are called or read through (`client.send(x)`,
+    /// `app.config.debug`): objects or methods, not plain values.
+    deep: Vec<String>,
+}
+
+impl ObjectUse {
+    /// The name holds an object of a class the analyzed code does not show.
+    fn is_object(&self) -> bool {
+        self.called || !self.foreign.is_empty()
+    }
+}
+
+fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
+    struct V<'a> {
+        param: &'a str,
+        out: ObjectUse,
+    }
+    impl V<'_> {
+        fn attr_of_param<'e>(&self, e: &'e Expr) -> Option<&'e str> {
+            match e {
+                Expr::Attribute(a) if matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.param) => {
+                    Some(a.attr.id.as_str())
+                }
+                _ => None,
+            }
+        }
+    }
+    impl Visitor<'_> for V<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if matches!(stmt, Stmt::ClassDef(_)) {
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            let is_param = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == self.param);
+            match expr {
+                Expr::Call(c) if is_param(c.func.as_ref()) => self.out.called = true,
+                Expr::Await(a) if is_param(a.value.as_ref()) => self.out.called = true,
+                Expr::Call(c) => {
+                    if let Some(a) = self.attr_of_param(c.func.as_ref())
+                        && !self.out.deep.iter().any(|x| x == a)
+                    {
+                        self.out.deep.push(a.to_owned());
+                    }
+                }
+                Expr::Attribute(outer) => {
+                    if let Some(a) = self.attr_of_param(outer.value.as_ref())
+                        && !self.out.deep.iter().any(|x| x == a)
+                    {
+                        self.out.deep.push(a.to_owned());
+                    }
+                    if let Some(a) = self.attr_of_param(expr)
+                        && !a.starts_with("__")
+                        && !BUILTIN_ATTRS.contains(&a)
+                        && !self.out.foreign.iter().any(|x| x == a)
+                    {
+                        self.out.foreign.push(a.to_owned());
+                    }
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut v = V {
+        param,
+        out: ObjectUse::default(),
+    };
+    v.visit_body(&def.body);
+    v.out
+}
+
+/// Whether `def` uses the result of a call to `callee` (matched by its last
+/// name) as an object: an attribute or a call on the result, on the
+/// variable it is assigned to, or a `with` block over it. A made-up number
+/// or string in its place would only raise an error the real code never
+/// raises.
+fn result_used_as_object(def: &StmtFunctionDef, callee: &str) -> bool {
+    let last = callee.rsplit('.').next().unwrap_or(callee);
+    fn calls(e: &Expr, last: &str) -> bool {
+        match e {
+            Expr::Await(a) => calls(&a.value, last),
+            Expr::Call(c) => match c.func.as_ref() {
+                Expr::Name(n) => n.id.as_str() == last,
+                Expr::Attribute(a) => a.attr.id.as_str() == last,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    struct V<'a> {
+        last: &'a str,
+        names: Vec<String>,
+        object: bool,
+    }
+    impl Visitor<'_> for V<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Assign(a) if calls(&a.value, self.last) => {
+                    if let [Expr::Name(n)] = a.targets.as_slice() {
+                        self.names.push(n.id.to_string());
+                    }
+                }
+                Stmt::AnnAssign(a) if a.value.as_deref().is_some_and(|v| calls(v, self.last)) => {
+                    if let Expr::Name(n) = a.target.as_ref() {
+                        self.names.push(n.id.to_string());
+                    }
+                }
+                Stmt::With(w) if w.items.iter().any(|i| calls(&i.context_expr, self.last)) => {
+                    self.object = true;
+                }
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Attribute(a)
+                    if calls(&a.value, self.last)
+                        && !BUILTIN_ATTRS.contains(&a.attr.id.as_str()) =>
+                {
+                    self.object = true;
+                }
+                Expr::Call(c) if calls(&c.func, self.last) => self.object = true,
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut v = V {
+        last,
+        names: Vec::new(),
+        object: false,
+    };
+    v.visit_body(&def.body);
+    v.object
+        || v.names.iter().any(|n| object_use(def, n).is_object())
+        || used_as_collection(def, &|e| calls(e, last))
+        || v.names
+            .iter()
+            .any(|n| used_as_collection(def, &|e| matches!(e, Expr::Name(x) if x.id.as_str() == n)))
+}
+
+/// Whether `def` loops over, indexes, unpacks, measures or awaits an
+/// expression `is_it` accepts: uses a made-up number cannot stand in for.
+fn used_as_collection(def: &StmtFunctionDef, is_it: &dyn Fn(&Expr) -> bool) -> bool {
+    struct V<'a> {
+        is_it: &'a dyn Fn(&Expr) -> bool,
+        found: bool,
+    }
+    const READERS: &[&str] = &[
+        "len",
+        "iter",
+        "next",
+        "sorted",
+        "list",
+        "tuple",
+        "set",
+        "dict",
+        "enumerate",
+        "zip",
+        "sum",
+        "min",
+        "max",
+        "any",
+        "all",
+        "reversed",
+        "map",
+        "filter",
+    ];
+    impl Visitor<'_> for V<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::For(s) if (self.is_it)(&s.iter) => self.found = true,
+                Stmt::Assign(a)
+                    if (self.is_it)(&a.value)
+                        && a.targets
+                            .iter()
+                            .any(|t| matches!(t, Expr::Tuple(_) | Expr::List(_))) =>
+                {
+                    self.found = true;
+                }
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            let comp = |gens: &[ruff_python_ast::Comprehension]| {
+                gens.iter().any(|g| (self.is_it)(&g.iter))
+            };
+            let hit = match expr {
+                Expr::Subscript(s) => (self.is_it)(&s.value),
+                Expr::Starred(s) => (self.is_it)(&s.value),
+                Expr::Await(a) => (self.is_it)(&a.value),
+                Expr::ListComp(c) => comp(&c.generators),
+                Expr::SetComp(c) => comp(&c.generators),
+                Expr::DictComp(c) => comp(&c.generators),
+                Expr::Generator(c) => comp(&c.generators),
+                Expr::Call(c) => {
+                    matches!(c.func.as_ref(), Expr::Name(n) if READERS.contains(&n.id.as_str()))
+                        && c.arguments.args.iter().any(|a| (self.is_it)(a))
+                }
+                Expr::Compare(c) => c.ops.iter().zip(c.operands[1..].iter()).any(|(op, right)| {
+                    matches!(
+                        op,
+                        ruff_python_ast::CmpOp::In | ruff_python_ast::CmpOp::NotIn
+                    ) && (self.is_it)(right)
+                }),
+                _ => false,
+            };
+            self.found |= hit;
+            walk_expr(self, expr);
+        }
+    }
+    let mut v = V {
+        is_it,
+        found: false,
+    };
+    v.visit_body(&def.body);
+    v.found
+}
+
+/// `object_use` of `param.attr`, like `infer_attribute_usage`.
+fn attribute_object_use(def: &StmtFunctionDef, param: &str, attr: &str) -> ObjectUse {
+    let name = format!("__ripplediff_{param}_{attr}");
+    object_use(&rename_attribute(def, param, attr, &name), &name)
+}
+
+/// A copy of `def` with reads of `param.attr` written as the plain `name`.
+fn rename_attribute(def: &StmtFunctionDef, param: &str, attr: &str, name: &str) -> StmtFunctionDef {
+    struct Rename<'a> {
+        param: &'a str,
+        attr: &'a str,
+        name: &'a str,
+    }
+    impl ruff_python_ast::visitor::transformer::Transformer for Rename<'_> {
+        fn visit_expr(&self, expr: &mut Expr) {
+            if let Expr::Attribute(a) = expr
+                && a.attr.id.as_str() == self.attr
+                && matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.param)
+            {
+                *expr = Expr::Name(ruff_python_ast::ExprName {
+                    id: self.name.into(),
+                    ctx: a.ctx,
+                    range: a.range,
+                    node_index: Default::default(),
+                });
+                return;
+            }
+            ruff_python_ast::visitor::transformer::walk_expr(self, expr);
+        }
+    }
+    let mut copy = def.clone();
+    let rename = Rename { param, attr, name };
+    for stmt in copy.body.iter_mut() {
+        ruff_python_ast::visitor::transformer::Transformer::visit_stmt(&rename, stmt);
+    }
+    copy
+}
+
+/// An input whose class the analyzed code does not show: an object that
+/// gives external values for its attributes and calls.
+fn external_input(label: &str) -> Value {
+    crate::languages::python::value::synthesized_object(label, Vec::new())
+}
+
 /// Parameters of resolved callees that receive `param` unchanged from
 /// `entry` (`helper(config)`, `helper(cfg=config)`): their definitions and
 /// parameter names.
@@ -1116,6 +1501,54 @@ fn forwarded_to<'e>(
         }
     }
     out
+}
+
+/// Whether a constructor parameter holds an object of a class the analyzed
+/// code does not show: `__init__` or, for a parameter stored as
+/// `self.attr = param`, a method of the class calls it or reads attributes
+/// from it that no builtin type has (`self.logger.debug(...)`).
+fn ctor_param_is_object(
+    env: &dyn SimEnv,
+    class: &str,
+    init: &StmtFunctionDef,
+    param: &str,
+) -> bool {
+    if object_use(init, param).is_object() {
+        return true;
+    }
+    let first = |d: &StmtFunctionDef| {
+        let p = &d.parameters;
+        p.posonlyargs
+            .iter()
+            .chain(p.args.iter())
+            .next()
+            .map(|x| x.parameter.name.id.to_string())
+    };
+    let Some(me) = first(init) else { return false };
+    let attr = init.body.iter().find_map(|stmt| match stmt {
+        Stmt::Assign(a) => match (a.targets.as_slice(), a.value.as_ref()) {
+            ([Expr::Attribute(t)], Expr::Name(v))
+                if v.id.as_str() == param
+                    && matches!(t.value.as_ref(), Expr::Name(n) if n.id.as_str() == me) =>
+            {
+                Some(t.attr.id.to_string())
+            }
+            _ => None,
+        },
+        _ => None,
+    });
+    let (Some(attr), Some(rec)) = (attr, env.enums().record_def(class)) else {
+        return false;
+    };
+    rec.methods.keys().any(|name| {
+        let Some((symbol, _)) = env.enums().find_method(class, name) else {
+            return false;
+        };
+        let Some((d, _, _)) = env.function(&symbol) else {
+            return false;
+        };
+        first(d).is_some_and(|me| attribute_object_use(d, &me, &attr).is_object())
+    })
 }
 
 /// The type a constructor parameter stored as `self.attr = param` is used
@@ -1170,39 +1603,8 @@ fn ctor_param_usage(
 /// The type an attribute `param.attr` is used as, like `infer_from_usage`.
 fn infer_attribute_usage(def: &StmtFunctionDef, param: &str, attr: &str) -> Option<String> {
     // Rewrite `param.attr` reads as a plain name and reuse the name rules.
-    struct Rename<'a> {
-        param: &'a str,
-        attr: &'a str,
-        name: String,
-    }
-    impl ruff_python_ast::visitor::transformer::Transformer for Rename<'_> {
-        fn visit_expr(&self, expr: &mut Expr) {
-            if let Expr::Attribute(a) = expr
-                && a.attr.id.as_str() == self.attr
-                && matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.param)
-            {
-                *expr = Expr::Name(ruff_python_ast::ExprName {
-                    id: self.name.clone().into(),
-                    ctx: a.ctx,
-                    range: a.range,
-                    node_index: Default::default(),
-                });
-                return;
-            }
-            ruff_python_ast::visitor::transformer::walk_expr(self, expr);
-        }
-    }
     let name = format!("__ripplediff_{param}_{attr}");
-    let mut copy = def.clone();
-    let rename = Rename {
-        param,
-        attr,
-        name: name.clone(),
-    };
-    for stmt in copy.body.iter_mut() {
-        ruff_python_ast::visitor::transformer::Transformer::visit_stmt(&rename, stmt);
-    }
-    infer_from_usage(&copy, &name)
+    infer_from_usage(&rename_attribute(def, param, attr, &name), &name)
 }
 
 /// Keys a function reads from a parameter used as a dict, with the type
@@ -1663,18 +2065,25 @@ pub(crate) fn explore_with_inputs(
                     && !s.rsplit('.').next().is_some_and(|n| n.starts_with("__"))
                     && !extra.contains(s)
                     && !dims.contains(s.as_str())
-                    && unchanged(before, after, s)
+                    // A question about an external value, or a function
+                    // the change left alone. A call outside the analyzed
+                    // code gets no made-up value: it stays external.
+                    && (s.starts_with('?') || unchanged(before, after, s))
             })
             .take(MAX_UNKNOWN_STUBS)
             .collect();
         if new.is_empty() {
             break;
         }
+        let questions = new.iter().all(|s| s.starts_with('?'));
         extra.extend(new);
         let next = explore_round(before, after, entry, &options, &extra, &mut found)?;
         // More settled cases (rounds can differ in their number of cases).
         let settled = |e: &Exploration| e.cases.len() - e.counts.unknown as usize;
-        if settled(&next) > settled(&best) {
+        // An answered question often leads to the next one, so its round
+        // is kept when it settles no smaller a share of the cases.
+        let share = |e: &Exploration| settled(e) as f64 / e.cases.len().max(1) as f64;
+        if settled(&next) > settled(&best) || (questions && share(&next) >= share(&best)) {
             best = next;
         } else {
             break;
@@ -1719,7 +2128,7 @@ pub fn spent_steps() -> u64 {
 }
 
 /// Rounds of stubbing calls whose result was unknown.
-const MAX_STUB_ROUNDS: usize = 3;
+const MAX_STUB_ROUNDS: usize = 6;
 /// At most this many unknown calls are stubbed per round.
 const MAX_UNKNOWN_STUBS: usize = 4;
 
@@ -1918,8 +2327,17 @@ fn explore_round(
                     let default = pd.default.as_deref().and_then(literal_default);
                     params.push((
                         name.clone(),
-                        annotation_type(env, &module, pd.parameter.annotation.as_deref())
-                            .or_else(|| infer_from_usage(def, &name)),
+                        annotation_type(env, &module, pd.parameter.annotation.as_deref()).or_else(
+                            || {
+                                // Used as an object of a class not shown
+                                // here: no builtin type fits.
+                                if object_use(def, &name).is_object() {
+                                    None
+                                } else {
+                                    infer_from_usage(def, &name)
+                                }
+                            },
+                        ),
                         default,
                     ));
                 }
@@ -2048,13 +2466,29 @@ fn explore_round(
                         {
                             continue;
                         }
-                        let ty = annotation_type(env, &module, pd.parameter.annotation.as_deref())
+                        let declared =
+                            annotation_type(env, &module, pd.parameter.annotation.as_deref());
+                        // An object of a class not shown here (a logger, a
+                        // client): numbers would only raise made-up errors.
+                        let object = declared.is_none()
+                            && [after, before].iter().any(|e| {
+                                e.enums()
+                                    .find_method(class, "__init__")
+                                    .and_then(|(symbol, _)| e.function(&symbol))
+                                    .is_some_and(|(d, _, _)| {
+                                        ctor_param_is_object(*e, class, d, &pname)
+                                    })
+                            });
+                        let ty = declared
                             .or_else(|| infer_from_usage(d, &pname))
                             .or_else(|| ctor_param_usage(env, class, d, &pname));
                         let default = pd.default.as_deref().and_then(literal_default);
-                        let Some(mut values) =
+                        let generated = if object {
+                            Some(vec![external_input(&pname)])
+                        } else {
                             candidates(ty.as_deref(), &lits, 4, &[after, before])
-                        else {
+                        };
+                        let Some(mut values) = generated else {
                             if pd.default.is_some()
                                 && constructor_parameter_has_default(before, class, &pname)
                             {
@@ -2133,19 +2567,20 @@ fn explore_round(
         // without a modeled type gets objects with exactly those attributes.
         let modeled =
             ty.is_some() && candidates(ty.as_deref(), &lits, 1, &[after, before]).is_some();
-        let usage_typed = ty.is_none()
-            && entry_defs
-                .iter()
-                .any(|d| infer_from_usage(d, name).is_some());
+        // Reads in the entry, then in callees it passes the parameter to.
+        let mut users: Vec<(&StmtFunctionDef, String)> =
+            entry_defs.iter().map(|d| (*d, name.clone())).collect();
+        for env in [after, before] {
+            users.extend(forwarded_to(env, entry, name));
+        }
+        // Called, or read through attributes no builtin type has: an
+        // object of a class not shown here, whatever else it is used for.
+        let object = ty.is_none() && users.iter().any(|(d, p)| object_use(d, p).is_object());
+        let usage_typed =
+            ty.is_none() && !object && users.iter().any(|(d, p)| infer_from_usage(d, p).is_some());
         // `opts=None` used as `opts.verbose`: None or an object.
         let nullable = matches!(default, Some(Value::None));
         if (default.is_none() || nullable) && !modeled && !usage_typed {
-            // Reads in the entry, then in callees it passes the parameter to.
-            let mut users: Vec<(&StmtFunctionDef, String)> =
-                entry_defs.iter().map(|d| (*d, name.clone())).collect();
-            for env in [after, before] {
-                users.extend(forwarded_to(env, entry, name));
-            }
             let mut attrs: Vec<String> = Vec::new();
             for (d, p) in &users {
                 for a in attribute_reads(d, p).into_iter().flatten() {
@@ -2154,12 +2589,25 @@ fn explore_round(
                     }
                 }
             }
-            if !attrs.is_empty() && attrs.len() <= MAX_SYNTHESIZED_ATTRS {
+            // Attributes that are called or read through are methods or
+            // objects themselves: they get no made-up plain values and
+            // stay values from outside the analyzed code.
+            let plain = |attr: &String| -> Option<Option<String>> {
+                let tag = users
+                    .iter()
+                    .find_map(|(d, p)| infer_attribute_usage(d, p, attr));
+                let deep = users
+                    .iter()
+                    .any(|(d, p)| object_use(d, p).deep.contains(attr));
+                (tag.is_some() || !deep).then_some(tag)
+            };
+            let valued: Vec<(String, Option<String>)> = attrs
+                .iter()
+                .filter_map(|a| plain(a).map(|tag| (a.clone(), tag)))
+                .collect();
+            if (object || !attrs.is_empty()) && (object || attrs.len() <= MAX_SYNTHESIZED_ATTRS) {
                 let mut idx = Vec::new();
-                for attr in &attrs {
-                    let tag = users
-                        .iter()
-                        .find_map(|(d, p)| infer_attribute_usage(d, p, attr));
+                for (attr, tag) in valued.iter().take(MAX_SYNTHESIZED_ATTRS) {
                     let values =
                         candidates(tag.as_deref(), &lits, MAX_VALUES_PER_STUB, &[after, before])
                             .filter(|v| !v.is_empty())
@@ -2200,10 +2648,17 @@ fn explore_round(
             if let Some(d) = default.as_ref().filter(|d| !matches!(d, Value::None)) {
                 return scalar(d).map(str::to_owned);
             }
-            let first = scalar(seen.first()?)?;
-            seen.iter()
-                .all(|v| scalar(v) == Some(first))
-                .then(|| first.to_owned())
+            let first = seen.first().and_then(scalar);
+            if let Some(first) = first
+                && seen.iter().all(|v| scalar(v) == Some(first))
+            {
+                return Some(first.to_owned());
+            }
+            // How a callee that receives it unchanged uses it.
+            if seen.is_empty() {
+                return users.iter().find_map(|(d, p)| infer_from_usage(d, p));
+            }
+            None
         });
         let mut generated =
             candidates(ty.as_deref(), &lits, MAX_VALUES_PER_INPUT, &[after, before]);
@@ -2244,10 +2699,37 @@ fn explore_round(
     stubs.retain(|s| {
         (before.function(s).is_none() && after.function(s).is_none()) || unchanged(before, after, s)
     });
+    // A call outside the analyzed code whose result is used as an object
+    // gets no made-up value: the run carries it as an external value.
+    stubs.retain(|s| {
+        fixed_stubs.contains_key(s)
+            || before.function(s).is_some()
+            || after.function(s).is_some()
+            || ![before, after].iter().any(|e| {
+                fns.iter().any(|f| {
+                    e.function(f)
+                        .is_some_and(|(d, _, _)| result_used_as_object(d, s))
+                })
+            })
+    });
     // Calls whose result was unknown in an earlier round: the values they
     // return literally, then values for their return annotation.
     let mut real_call: HashSet<usize> = HashSet::new();
     for s in unknown_stubs {
+        // A question about a value from outside the analyzed code: both
+        // answers.
+        if s.starts_with('?') && !fixed_stubs.contains_key(s) {
+            stubs.remove(s);
+            // The first answer is the one most cases keep: a value that
+            // is there, true and has items leads further into the code.
+            let first = !s.ends_with(" is None");
+            dims.push((
+                s.clone(),
+                "stub",
+                vec![Value::Bool(first), Value::Bool(!first)],
+            ));
+            continue;
+        }
         let mut values = match fixed_stubs.get(s) {
             Some(v) => vec![v.clone()],
             None => {
@@ -2511,6 +2993,19 @@ fn explore_round(
                 && run.after.status == RunStatus::Error
                 && !error_changed
                 && !incomplete);
+        // The outcome was reached past code outside the repository.
+        let external = !unknown
+            && (stub_values.keys().any(|k| k.starts_with('?'))
+                || [&run.before, &run.after].iter().any(|r| {
+                    r.diagnostics.iter().any(|d| {
+                        d.starts_with("a call outside the analyzed code")
+                            || d.starts_with("calls outside the analyzed code")
+                    }) || r
+                        .result
+                        .as_ref()
+                        .is_some_and(|v| v.repr.contains("<external "))
+                }));
+        counts.external += u32::from(external);
         counts.output_changed += u32::from(output_changed);
         counts.branch_changed += u32::from(branch_changed);
         counts.error_changed += u32::from(error_changed);
@@ -2533,6 +3028,7 @@ fn explore_round(
             error_changed,
             same_error,
             unknown,
+            external,
         });
     }
     Ok(Exploration {

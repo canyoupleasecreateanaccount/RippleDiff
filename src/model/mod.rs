@@ -590,6 +590,11 @@ pub struct ExploreCase {
     pub same_error: bool,
     /// One side is missing, evaluation stopped, or the returned values cannot be compared.
     pub unknown: bool,
+    /// The compared outcome relies on code outside the analyzed repository:
+    /// a call there gave a placeholder value, or a question about such a
+    /// value was answered by a generated stub. The outcome holds only
+    /// under the assumptions listed in docs/SIMULATION.md.
+    pub external: bool,
 }
 
 #[derive(Serialize, Debug, Clone, Default)]
@@ -601,6 +606,9 @@ pub struct ExploreCounts {
     pub branch_changed: u32,
     pub error_changed: u32,
     pub unknown: u32,
+    /// Cases that are not unknown and rely on code outside the analyzed
+    /// repository (`external` of a case).
+    pub external: u32,
 }
 
 /// Automatically generated scenarios for one entry function.

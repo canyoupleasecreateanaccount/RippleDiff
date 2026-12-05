@@ -269,7 +269,7 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                 let c = &e.counts;
                 let _ = writeln!(
                     out,
-                    "  - {}: output changed in {}, branch changed in {}, errors changed in {}, same exception type in {}, unchanged in {}, unknown {} of {}",
+                    "  - {}: output changed in {}, branch changed in {}, errors changed in {}, same exception type in {}, unchanged in {}, unknown {} of {}{}",
                     code(&e.entry),
                     c.output_changed,
                     c.branch_changed,
@@ -277,7 +277,15 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                     c.same_error,
                     c.same,
                     c.unknown,
-                    e.cases.len()
+                    e.cases.len(),
+                    if c.external > 0 {
+                        format!(
+                            "; {} of the known cases rely on code outside the repository",
+                            c.external
+                        )
+                    } else {
+                        String::new()
+                    }
                 );
             }
         }

@@ -1245,6 +1245,11 @@
               "unknown": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "external": {
+                "description": "Cases that are not unknown and rely on code outside the analyzed repository.",
+                "type": "integer",
+                "minimum": 0
               }
             }
           },
@@ -1361,6 +1366,10 @@
                   "type": "boolean"
                 },
                 "unknown": {
+                  "type": "boolean"
+                },
+                "external": {
+                  "description": "The compared outcome relies on code outside the analyzed repository: a call there gave a placeholder value, or a generated stub answered a question about such a value.",
                   "type": "boolean"
                 },
                 "fields": {

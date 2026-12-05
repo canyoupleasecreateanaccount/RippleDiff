@@ -151,11 +151,7 @@ pub fn write(
     after: &BundleData,
 ) -> Result<PathBuf> {
     let html = render(report, before, after)?;
-    let target = dir.join(HTML_FILE);
-    let tmp = dir.join(format!(".ripplediff-tmp-html-{}", std::process::id()));
-    std::fs::write(&tmp, html).with_context(|| format!("cannot write {}", tmp.display()))?;
-    std::fs::rename(&tmp, &target).with_context(|| format!("cannot write {}", target.display()))?;
-    Ok(target)
+    super::write_atomic(dir, HTML_FILE, html.as_bytes())
 }
 
 #[cfg(test)]

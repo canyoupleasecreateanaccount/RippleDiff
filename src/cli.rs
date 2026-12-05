@@ -295,7 +295,13 @@ fn scenario_template(args: &TemplateArgs) -> Result<i32> {
     let text = serde_json::to_string_pretty(&spec)? + "\n";
     match &args.out {
         Some(path) => {
-            std::fs::write(path, text)
+            // Create the file: the check above passes for a symbolic link
+            // to a missing file, which a plain write would follow.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
                 .map_err(|e| ReportError(format!("cannot write {}: {e}", path.display())))?;
             eprintln!(
                 "wrote {}; replace every FILL_ME before running it with --scenario",

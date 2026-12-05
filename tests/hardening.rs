@@ -422,3 +422,71 @@ fn a_repository_of_another_owner_is_read_when_it_is_named() {
     assert!(!stderr.contains("git config --global"), "{stderr}");
     assert!(!out.join("analysis.json").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn links_planted_in_the_output_directory_are_not_written_through() {
+    let repo = two_commits(&module("x + 1"));
+    let dir = tempfile::tempdir().unwrap();
+    let victim = dir.path().join("victim");
+    std::fs::write(&victim, "keep").unwrap();
+    // Under a report name, under the name of a left-over temporary file,
+    // and pointing at a file that does not exist yet.
+    for (i, (name, target)) in [
+        ("analysis.json", "victim"),
+        ("report.html", "victim"),
+        ("summary.md", "victim"),
+        (".ripplediff-tmp-1", "victim"),
+        ("analysis.json", "created"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = dir.path().join(format!("out-{i}"));
+        std::fs::create_dir(&out).unwrap();
+        std::os::unix::fs::symlink(dir.path().join(target), out.join(name)).unwrap();
+        let res = analyze_in(repo.path(), &out, &[]);
+        assert_eq!(res.status.code(), Some(2), "{name}: {}", text(&res.stdout));
+        let stderr = text(&res.stderr);
+        assert!(
+            stderr.contains(&format!("{name}, which is not a regular file")),
+            "{stderr}"
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep", "{name}");
+        assert!(!dir.path().join("created").exists(), "{name}");
+        assert!(out.join(name).symlink_metadata().unwrap().is_symlink());
+    }
+
+    // A directory that holds earlier reports is still reused.
+    let out = dir.path().join("reused");
+    for _ in 0..2 {
+        let res = analyze_in(repo.path(), &out, &[]);
+        assert_eq!(res.status.code(), Some(0), "{}", text(&res.stderr));
+    }
+    let mut names: Vec<String> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["analysis.json", "report.html", "summary.md"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_scenario_template_is_not_written_through_a_link() {
+    let repo = two_commits(&module("x + 1"));
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("scenario.json");
+    // `exists` is false for a link to a missing file.
+    std::os::unix::fs::symlink(dir.path().join("created"), &link).unwrap();
+    let res = Command::new(BIN)
+        .args(["scenario-template", "--base", "HEAD~1", "--entry", "m.f"])
+        .arg("--repo")
+        .arg(repo.path())
+        .arg("--out")
+        .arg(&link)
+        .output()
+        .expect("run ripplediff");
+    assert_ne!(res.status.code(), Some(0), "{}", text(&res.stdout));
+    assert!(!dir.path().join("created").exists());
+}

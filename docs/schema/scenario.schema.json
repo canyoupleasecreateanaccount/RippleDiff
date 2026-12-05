@@ -197,6 +197,20 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
+            "bytes"
+          ],
+          "properties": {
+            "bytes": {
+              "type": "string",
+              "description": "One character per byte, U+0000..U+00FF (Latin-1).",
+              "pattern": "^[\\u0000-\\u00ff]*$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
             "datetime"
           ],
           "properties": {

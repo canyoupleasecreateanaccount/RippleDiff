@@ -1221,6 +1221,23 @@ fn a06_missing_stub_keeps_independent_values() {
 }
 
 #[test]
+fn stub_of_an_awaited_call_is_the_awaited_result() {
+    let src =
+        "import aiofoo\n\n\nasync def f(x):\n    v = await aiofoo.fetch(x)\n    return v + x\n";
+    let repo = scenario_repo(src, &src.replace("v + x", "v + 2 * x"));
+    let out = tempfile::tempdir().unwrap();
+    let s = write_scenario(
+        out.path(),
+        "s.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "s", "entry": "m.f", "inputs": {"x": 2}, "stubs": {"aiofoo.fetch": 10}}),
+    );
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &[s]);
+    let run = &r["scenario_runs"][0];
+    assert_eq!(run["before"]["result"]["repr"], "12", "{run}");
+    assert_eq!(run["after"]["result"]["repr"], "14");
+}
+
+#[test]
 fn a06_unknown_predicate_blocks_only_dependent_code() {
     let src = "import os\n\n\ndef f(x):\n    base = x + 1\n    flag = os.getenv(x)\n    if flag:\n        y = 1\n    else:\n        y = 2\n    return base + y\n";
     let repo = scenario_repo(src, &src.replace("x + 1", "x + 2"));
@@ -1483,8 +1500,9 @@ fn differential(module: &str, cases: &[(&str, Value)], params: &dyn Fn(&str) -> 
             }
             _ => {
                 assert_eq!(run["status"], "ERROR", "{entry}{args}");
+                let reason = run["reason"].as_str().unwrap();
                 assert!(
-                    run["reason"].as_str().unwrap().starts_with(&want[1]),
+                    reason.starts_with(&want[1]) || reason.starts_with(&format!("m.{}", want[1])),
                     "{entry}{args}: {}",
                     run["reason"]
                 );
@@ -1734,8 +1752,9 @@ def shadow(x):
         }
     };
     differential(module, &cases, &params);
-    // Reassigned or `global` names are not constants; a local assigned later
-    // in the function is not the module constant.
+    // Reassigned names are not constants; a local assigned later in the
+    // function is not the module constant (reading it first raises). A `global` name starts at its
+    // module-level value (each run is a fresh import).
     let repo = scenario_repo(module, &format!("{module}\n# head\n"));
     let out = tempfile::tempdir().unwrap();
     let files: Vec<PathBuf> = [("counter", serde_json::json!({})), ("twice", serde_json::json!({})), ("shadow", serde_json::json!({"x": 0}))]
@@ -1744,7 +1763,21 @@ def shadow(x):
         .collect();
     let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
     for run in r["scenario_runs"].as_array().unwrap() {
-        assert_eq!(run["after"]["status"], "UNKNOWN", "{}", run["scenario_id"]);
+        if run["scenario_id"] == "counter" {
+            assert_eq!(run["after"]["result"]["repr"], "0", "{run}");
+        } else if run["scenario_id"] == "shadow" {
+            // As in Python: the local is read before it is assigned.
+            assert_eq!(run["after"]["status"], "ERROR", "{run}");
+            assert!(
+                run["after"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("UnboundLocalError"),
+                "{run}"
+            );
+        } else {
+            assert_eq!(run["after"]["status"], "UNKNOWN", "{}", run["scenario_id"]);
+        }
     }
 }
 
@@ -3308,7 +3341,13 @@ fn enum_members_and_strings_flow_through_scenarios_and_exploration() {
                 "<Status.CANCELLED: 4>"
             ]
         );
-        assert_eq!(dim("channel")[0], "'partner'");
+        // Values the repository passes (its scripts and scenarios) first,
+        // then the code's own literals.
+        assert!(
+            dim("channel").contains(&"'partner'".to_owned()),
+            "{:?}",
+            dim("channel")
+        );
         assert_eq!(
             e["dimensions"].as_array().unwrap().len(),
             2,
@@ -3374,11 +3413,9 @@ fn enum_members_and_strings_flow_through_scenarios_and_exploration() {
             ("order.channel", "field")
         ]
     );
-    assert_eq!(
-        a["cases"].as_array().unwrap().len(),
-        48,
-        "4 x 4 x 3 combinations run in full"
-    );
+    // 4 x 4 x 5 combinations (channel: its literal, "" and two generic
+    // texts) are sampled down to the default budget of 64 cases.
+    assert_eq!(a["cases"].as_array().unwrap().len(), 64);
     for c in a["cases"].as_array().unwrap() {
         let f = &c["fields"];
         let want = f["order.status"]["repr"] == "<Status.SHIPPED: 3>"
@@ -3434,6 +3471,134 @@ fn exploration_uses_module_constants_as_boundaries() {
         .map(|c| c["inputs"]["qty"]["repr"].as_str().unwrap())
         .collect();
     assert_eq!(changed, ["10"]);
+}
+
+#[test]
+fn exploration_distinguishes_matching_errors_from_matching_returns() {
+    let before =
+        "def f(ok: bool) -> int:\n    if ok:\n        return 1\n    raise TypeError('invalid')\n";
+    let after = before.replace("'invalid'", "'changed message'");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        out.path(),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("analysis.json")).unwrap()).unwrap();
+    let ex = &report["explorations"][0];
+    assert_eq!(ex["counts"]["same"], 1);
+    assert_eq!(ex["counts"]["same_error"], 1);
+    assert_eq!(ex["counts"]["output_changed"], 0);
+    assert_eq!(ex["counts"]["error_changed"], 0);
+    let cases = ex["cases"].as_array().unwrap();
+    let error_case = cases
+        .iter()
+        .find(|c| c["before"]["status"] == "ERROR")
+        .unwrap();
+    assert_eq!(error_case["same_error"], true);
+    assert_eq!(error_case["after"]["status"], "ERROR");
+    assert!(
+        std::fs::read_to_string(out.path().join("summary.md"))
+            .unwrap()
+            .contains("same exception type in 1")
+    );
+}
+
+#[test]
+fn exploration_reports_an_unsupported_changed_method() {
+    let before = "class Opaque:\n    def __getattr__(self, name):\n        return 0\n\n    def changed(self, x: int) -> int:\n        return x + 1\n";
+    let after = before.replace("return x + 1", "return x + 2");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        out.path(),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("analysis.json")).unwrap()).unwrap();
+    let ex = report["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.Opaque.changed")
+        .expect("changed method must have an explicit Explore entry");
+    assert!(
+        ex["skipped"].as_str().unwrap().contains("__getattr__"),
+        "{ex}"
+    );
+    assert_eq!(ex["cases"].as_array().unwrap().len(), 0);
+    assert!(
+        std::fs::read_to_string(out.path().join("summary.md"))
+            .unwrap()
+            .contains("`m.Opaque.changed` skipped")
+    );
+}
+
+#[test]
+fn exploration_prefers_direct_callers_and_reports_budget_omissions() {
+    let mut before = String::from("def changed(x: int) -> int:\n    return x + 1\n");
+    for i in 0..40 {
+        before.push_str(&format!(
+            "\ndef a{i:02}(x: int) -> int:\n    return z_near(x)\n"
+        ));
+    }
+    before.push_str("\ndef z_near(x: int) -> int:\n    return changed(x)\n");
+    let after = before.replace("return x + 1", "return x + 2");
+    let repo = scenario_repo(&before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        out.path(),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--explore-cases",
+            "2",
+            "--explore-functions",
+            "40",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("analysis.json")).unwrap()).unwrap();
+    let entries = report["explorations"].as_array().unwrap();
+    assert_eq!(entries.len(), 42, "{entries:?}");
+    let entry = |name: &str| entries.iter().find(|e| e["entry"] == name).unwrap();
+    assert!(entry("m.changed")["skipped"].is_null());
+    assert!(entry("m.z_near")["skipped"].is_null());
+    assert!(
+        entry("m.a39")["skipped"]
+            .as_str()
+            .unwrap()
+            .contains("40-function")
+    );
+    assert_eq!(
+        entries.iter().filter(|e| e["skipped"].is_null()).count(),
+        40
+    );
 }
 
 #[test]
@@ -3505,6 +3670,55 @@ fn exploration_covers_decimal_dates_and_the_clock() {
     for c in od["cases"].as_array().unwrap() {
         assert_eq!(c["unknown"], false, "{c}");
     }
+}
+
+#[test]
+fn exploration_tries_values_of_environment_calls() {
+    // `os.path.exists` and `os.getcwd` query the machine: Explore tries
+    // values of their result type, and the parameter passed to
+    // `os.path.join` is explored as a str.
+    let before = "import os\n\n\ndef config_path(name):\n    p = os.path.join(\"/etc\", name)\n    if os.path.exists(p):\n        return p\n    return os.path.join(os.getcwd(), name)\n";
+    let after = before.replace("return p\n", "return p + \"!\"\n");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.config_path")
+        .unwrap();
+    let dims: Vec<&str> = ex["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        dims.contains(&"os.path.exists") && dims.contains(&"os.getcwd"),
+        "{dims:?}"
+    );
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(ex["counts"]["same"].as_u64().unwrap() > 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
 }
 
 #[test]
@@ -3808,4 +4022,1933 @@ def nested_exc(x):
         ("nested_exc", serde_json::json!([1])),
     ];
     differential(module, &cases, &|_| vec!["x"]);
+}
+
+#[test]
+fn explore_replays_changed_inputs_through_two_callers() {
+    let repo = Repo::new();
+    let code = r#"def fee(amount: int) -> int:
+    if amount >= 100:
+        return amount // 10
+    return 0
+
+def total(amount: int) -> int:
+    return amount + fee(amount)
+
+def invoice(amount: int) -> int:
+    return total(amount - 5) + 5
+"#;
+    repo.write("pricing.py", code);
+    let base = repo.commit("before");
+    repo.write("pricing.py", &code.replace(">= 100", ">= 120"));
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", &base, "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let invoice = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["entry"] == "pricing.invoice")
+        .unwrap();
+    let witness = invoice["cases"].as_array().unwrap().iter().find(|case| {
+        case["inputs"]["amount"]["repr"] == "106"
+            && case["before"]["result"]["repr"] == "116"
+            && case["after"]["result"]["repr"] == "106"
+    });
+    assert!(
+        witness.is_some(),
+        "the fee(101) witness must reach invoice(106): {invoice}"
+    );
+}
+
+#[test]
+fn explore_models_fields_of_receivers_with_unavailable_constructors() {
+    let repo = Repo::new();
+    let before = r#"
+from external import Backend
+
+class Meter:
+    def __init__(self, backend: Backend, amount: int):
+        self.amount = amount
+
+    def charge(self, included: int):
+        if self.amount >= 10:
+            return self.amount - included
+        return 0
+"#;
+    repo.write("meter.py", before);
+    repo.commit("before");
+    repo.write("meter.py", &before.replace(">= 10", ">= 12"));
+    repo.commit("after");
+    let output = tempfile::tempdir().unwrap();
+    let process = analyze(
+        &repo,
+        output.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        process.status.success(),
+        "{}",
+        String::from_utf8_lossy(&process.stderr)
+    );
+    let data = report(output.path());
+    let charge = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entry"] == "meter.Meter.charge")
+        .expect("charge was explored");
+    assert!(charge["skipped"].is_null(), "{charge}");
+    assert!(
+        charge["cases"].as_array().unwrap().iter().any(|case| {
+            case["output_changed"] == true
+                && case["before"]["status"] == "VALUE"
+                && case["after"]["status"] == "VALUE"
+        }),
+        "{charge}"
+    );
+}
+
+#[test]
+fn explore_models_fields_when_environment_blocks_a_no_arg_constructor() {
+    let repo = Repo::new();
+    let before = r#"
+import time
+
+class Clock:
+    def __init__(self):
+        self.names = tuple(time.tzname)
+        self.adjusted = bool(time.daylight)
+
+    def display(self, offset: int):
+        if offset > 0 and self.adjusted:
+            return self.names[1]
+        return self.names[0]
+"#;
+    repo.write("clock.py", before);
+    repo.commit("before");
+    repo.write("clock.py", &before.replace("offset > 0", "offset > 1"));
+    repo.commit("after");
+    let output = tempfile::tempdir().unwrap();
+    let process = analyze(
+        &repo,
+        output.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        process.status.success(),
+        "{}",
+        String::from_utf8_lossy(&process.stderr)
+    );
+    let data = report(output.path());
+    let display = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entry"] == "clock.Clock.display")
+        .expect("display was explored");
+    assert!(
+        display["cases"].as_array().unwrap().iter().any(|case| {
+            case["output_changed"] == true
+                && case["before"]["status"] == "VALUE"
+                && case["after"]["status"] == "VALUE"
+        }),
+        "{display}"
+    );
+}
+
+#[test]
+fn explore_uses_explicit_stubs_for_modeled_and_unmodeled_external_calls() {
+    let repo = Repo::new();
+    let code = r#"import inspect
+from gettext import gettext
+
+def help_text(text: str, deprecated: bool = False) -> str:
+    cleaned = inspect.cleandoc(text)
+    if deprecated:
+        return gettext(cleaned)
+    return cleaned
+"#;
+    repo.write("help_text.py", code);
+    let base = repo.commit("before");
+    repo.write(
+        "help_text.py",
+        &code.replace("return gettext(cleaned)", "return cleaned"),
+    );
+    repo.commit("after");
+    let scenario = repo.path().join("translation.json");
+    std::fs::write(
+        &scenario,
+        r#"{
+        "scenario_version":"0.1", "id":"translation", "entry":"help_text.help_text",
+        "inputs":{"text":"sub help","deprecated":true},
+        "stubs":{"inspect.cleandoc":"sub help","gettext.gettext":"SUB HELP"}
+    }"#,
+    )
+    .unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &[
+            "--base",
+            &base,
+            "--explore",
+            "--no-html",
+            "--scenario",
+            scenario.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "help_text.help_text")
+        .unwrap();
+    assert!(
+        entry["cases"].as_array().unwrap().iter().any(|case| {
+            case["output_changed"] == true
+                && case["before"]["result"]["text"] == "SUB HELP"
+                && case["after"]["result"]["text"] == "sub help"
+        }),
+        "Explore must apply supplied external assumptions: {entry}"
+    );
+}
+
+#[test]
+fn explore_does_not_compare_stubs_of_different_external_calls() {
+    // `zlib.decompress` before and `gzip.decompress` after get independent
+    // stub values: their difference is not a behavior change.
+    let repo = Repo::new();
+    repo.write(
+        "codec.py",
+        "import zlib\n\ndef unpack(data):\n    return zlib.decompress(data, 31)\n",
+    );
+    let base = repo.commit("before");
+    repo.write(
+        "codec.py",
+        "from gzip import decompress\n\ndef unpack(data):\n    return decompress(data)\n",
+    );
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", &base, "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "codec.unpack")
+        .unwrap();
+    let cases = entry["cases"].as_array().unwrap();
+    assert!(!cases.is_empty(), "{entry}");
+    assert!(
+        cases
+            .iter()
+            .all(|c| c["output_changed"] == false && c["error_changed"] == false),
+        "{entry}"
+    );
+}
+
+#[test]
+fn explore_replay_respects_literal_caller_inputs() {
+    let repo = Repo::new();
+    let code = r#"from typing import Literal
+
+def fee(amount: int) -> int:
+    if amount >= 100:
+        return amount // 10
+    return 0
+
+def limited(amount: Literal[1]) -> int:
+    return fee(amount)
+"#;
+    repo.write("pricing.py", code);
+    let base = repo.commit("before");
+    repo.write("pricing.py", &code.replace(">= 100", ">= 120"));
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", &base, "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let cases = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entry"] == "pricing.limited")
+        .unwrap()["cases"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        cases.len(),
+        1,
+        "only Literal[1] is in the caller's input domain"
+    );
+    assert_eq!(cases[0]["inputs"]["amount"]["repr"], "1");
+    assert_eq!(cases[0]["output_changed"], false);
+}
+
+#[test]
+fn explore_declines_receiver_fields_with_unproven_or_shared_sources() {
+    let repo = Repo::new();
+    let before = r#"
+from external import Backend
+
+class Coupled:
+    def __init__(self, backend: Backend, amount: int):
+        self.a = amount
+        self.b = amount
+
+    def charge(self):
+        if self.a == self.b:
+            return 10
+        return 0
+
+class Unproven:
+    def __init__(self, backend: Backend):
+        self.a: int = backend.read()
+
+    def charge(self):
+        if self.a >= 10:
+            return 10
+        return 0
+"#;
+    repo.write("meter.py", before);
+    repo.commit("before");
+    let after = before.replace("return 0", "return 1");
+    repo.write("meter.py", &after);
+    repo.commit("after");
+    let output = tempfile::tempdir().unwrap();
+    let process = analyze(
+        &repo,
+        output.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        process.status.success(),
+        "{}",
+        String::from_utf8_lossy(&process.stderr)
+    );
+    let data = report(output.path());
+    for symbol in ["meter.Coupled.charge", "meter.Unproven.charge"] {
+        let entry = data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["entry"] == symbol)
+            .expect("entry is recorded");
+        assert!(entry["skipped"].is_string(), "{entry}");
+        assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    }
+}
+
+#[test]
+fn explore_keeps_observed_branches_when_returns_are_not_comparable() {
+    let repo = Repo::new();
+    let code = r#"def callback():
+    return 0
+
+def chooser(flag: bool):
+    if flag:
+        n = 1
+    else:
+        n = 2
+    return callback
+"#;
+    repo.write("m.py", code);
+    let base = repo.commit("before");
+    // `callback` changes too: the returned functions run different code.
+    repo.write(
+        "m.py",
+        &code
+            .replace("if flag:", "if not flag:")
+            .replace("return 0", "return 1"),
+    );
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", &base, "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entry"] == "m.chooser")
+        .unwrap();
+    assert_eq!(
+        entry["counts"]["unknown"], 2,
+        "callable return values are not comparable"
+    );
+    assert_eq!(
+        entry["counts"]["branch_changed"], 2,
+        "both branch changes were observed"
+    );
+}
+
+#[test]
+fn explore_preserves_literal_bool_construction_in_receiver_fields() {
+    let repo = Repo::new();
+    let before = r#"
+class Fixed:
+    def __init__(self):
+        self.flag = bool(0)
+
+    def charge(self):
+        if self.flag:
+            return 10
+        return 0
+"#;
+    repo.write("meter.py", before);
+    repo.commit("before");
+    repo.write("meter.py", &before.replace("return 10", "return 11"));
+    repo.commit("after");
+    let output = tempfile::tempdir().unwrap();
+    let process = analyze(
+        &repo,
+        output.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        process.status.success(),
+        "{}",
+        String::from_utf8_lossy(&process.stderr)
+    );
+    let data = report(output.path());
+    let entry = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entry"] == "meter.Fixed.charge")
+        .expect("entry is recorded");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert_eq!(entry["cases"].as_array().unwrap().len(), 1, "{entry}");
+}
+
+#[test]
+fn explore_does_not_stub_over_a_new_project_function() {
+    let repo = Repo::new();
+    repo.write(
+        "m.py",
+        "from inspect import cleandoc\n\ndef caller() -> str:\n    return cleandoc('hello')\n",
+    );
+    let base = repo.commit("before");
+    repo.write(
+        "inspect.py",
+        "def cleandoc(s: str) -> str:\n    return 'local'\n",
+    );
+    repo.commit("after");
+    let scenario = repo.path().join("translation.json");
+    std::fs::write(
+        &scenario,
+        r#"{
+        "scenario_version":"0.1", "id":"translation", "entry":"m.caller",
+        "stubs":{"inspect.cleandoc":"stub"}
+    }"#,
+    )
+    .unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &[
+            "--base",
+            &base,
+            "--explore",
+            "--no-html",
+            "--scenario",
+            scenario.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entry"] == "m.caller")
+        .unwrap();
+    let cases = entry["cases"].as_array().unwrap();
+    assert!(
+        cases.iter().any(|case| {
+            case["after"]["result"]["text"] == "local" && case["before"]["status"] == "UNKNOWN"
+        }),
+        "{entry}"
+    );
+}
+
+/// Parameters used through their attributes get synthesized objects with
+/// exactly those attributes, also when they are only passed on to a helper,
+/// and `=None` parameters try None too. The change behind them is found.
+#[test]
+fn exploration_synthesizes_objects_for_attribute_parameters() {
+    let before = "def render(config, value):\n    if config.verbose:\n        return f\"{config.prefix}{value}\"\n    if value > config.limit:\n        return \"big\"\n    return str(value)\n\n\ndef wrapper(cfg, n):\n    return render(cfg, n) + \"!\"\n\n\ndef optional(n, opts=None):\n    if opts is None:\n        return n\n    return n * opts.factor\n";
+    let after = before
+        .replace("value > config.limit", "value >= config.limit")
+        .replace("n * opts.factor", "n + opts.factor");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"].as_array().unwrap();
+    let get = |n: &str| {
+        ex.iter()
+            .find(|e| e["entry"] == n)
+            .unwrap_or_else(|| panic!("{n}"))
+    };
+    for entry in ["m.render", "m.wrapper", "m.optional"] {
+        let e = get(entry);
+        assert!(e["skipped"].is_null(), "{e:#}");
+        assert!(
+            e["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{entry}: {e:#}"
+        );
+    }
+    let dims: Vec<&str> = get("m.wrapper")["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        dims.contains(&"cfg.limit") && dims.contains(&"cfg.verbose"),
+        "{dims:?}"
+    );
+    let case = get("m.render")["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["output_changed"] == true)
+        .unwrap();
+    assert!(
+        case["inputs"]["config"]["repr"]
+            .as_str()
+            .unwrap()
+            .starts_with("<config: "),
+        "{case:#}"
+    );
+}
+
+/// A nested function is explored through its enclosing function, names from
+/// `from x import *` resolve, and values that refer to themselves do not
+/// overflow the stack.
+#[test]
+fn nested_functions_star_imports_and_cyclic_values() {
+    let repo = Repo::new();
+    repo.write(
+        "consts.py",
+        "__all__ = [\"LIMIT\"]\nLIMIT = 10\n_HIDDEN = 1\n",
+    );
+    let before = "from consts import *\n\n\ndef outer(x: int) -> int:\n    def inner(y):\n        return y + LIMIT\n    return inner(x)\n\n\ndef cycle(x: int):\n    a = [x]\n    a.append(a)\n    return a\n";
+    repo.write("m.py", before);
+    repo.commit("before");
+    repo.write(
+        "m.py",
+        &before
+            .replace("y + LIMIT", "y - LIMIT")
+            .replace("a = [x]", "a = [x, 1]"),
+    );
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"].as_array().unwrap();
+    let get = |n: &str| ex.iter().find(|e| e["entry"] == n);
+    if let Some(inner) = get("m.outer.inner") {
+        assert!(
+            inner["skipped"]
+                .as_str()
+                .unwrap()
+                .contains("explored through m.outer"),
+            "{inner:#}"
+        );
+    }
+    let outer = get("m.outer").unwrap();
+    assert!(
+        outer["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{outer:#}"
+    );
+    let cycle = get("m.cycle").unwrap();
+    assert!(cycle["skipped"].is_null(), "{cycle:#}");
+}
+
+/// super(), explicit base calls, annotated attributes, ABCMeta, builtin
+/// classes and aliases as values, and print, against CPython.
+#[test]
+fn classes_super_and_builtin_values_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"import abc
+import sys
+
+text_type = str
+
+
+class Base(metaclass=abc.ABCMeta):
+    def __init__(self, scale):
+        self.scale: int = scale
+        self.label: str
+        self.items = []
+
+    def describe(self, x):
+        return f"{self.label}:{x * self.scale}"
+
+
+class Child(Base):
+    def __init__(self, scale, label):
+        super().__init__(scale)
+        self.label = label
+
+    def describe(self, x):
+        return "child " + super().describe(x + 1)
+
+
+class Legacy(Base):
+    def __init__(self, scale):
+        Base.__init__(self, scale * 2)
+        self.label = "legacy"
+
+
+class Plain:
+    def __init__(self):
+        super().__init__()
+        self.ok = True
+
+
+def use_child(x):
+    c = Child(3, "c")
+    return c.describe(x), c.scale, c.items
+
+
+def use_legacy(x):
+    return Legacy(x).describe(1)
+
+
+def use_plain(x):
+    return Plain().ok and x
+
+
+def builtin_values(x):
+    kinds = (bytes, bytearray)
+    print("debug", x, sep="-", file=sys.stderr)
+    return isinstance(x, kinds), isinstance(x, text_type), isinstance(x, (ValueError, int))
+
+
+def annotated(x):
+    total: int
+    d = {}
+    d["k"]: int = x * 2
+    return d
+"#;
+    let cases: Vec<(&str, Value)> = vec![
+        ("use_child", serde_json::json!([4])),
+        ("use_legacy", serde_json::json!([5])),
+        ("use_plain", serde_json::json!([7])),
+        ("builtin_values", serde_json::json!(["s"])),
+        ("builtin_values", serde_json::json!([3])),
+        ("annotated", serde_json::json!([2])),
+    ];
+    differential(module, &cases, &|_| vec!["x"]);
+}
+
+/// Exception classes of the analyzed code: hierarchy in except clauses,
+/// super().__init__(message) and args, against CPython.
+#[test]
+fn exception_classes_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
+    let module = r#"class AppError(Exception):
+    pass
+
+
+class ParseError(AppError, ):
+    def __init__(self, text, pos):
+        super().__init__(f"bad {text} at {pos}")
+        self.pos = pos
+
+
+class LimitError(ValueError):
+    pass
+
+
+def parse(x):
+    if x < 0:
+        raise ParseError("neg", x)
+    if x > 100:
+        raise LimitError("too big")
+    return x * 2
+
+
+def safe(x):
+    try:
+        return parse(x)
+    except AppError:
+        return "app"
+    except ValueError:
+        return "value"
+
+
+def make(x):
+    e = ParseError("t", x)
+    return e.pos, e.args, isinstance(e, ParseError)
+
+
+def plain(x):
+    e = LimitError("a", x)
+    return e.args
+"#;
+    let cases: Vec<(&str, Value)> = vec![
+        ("safe", serde_json::json!([-1])),
+        ("safe", serde_json::json!([500])),
+        ("safe", serde_json::json!([3])),
+        ("make", serde_json::json!([7])),
+        ("plain", serde_json::json!([2])),
+    ];
+    differential(module, &cases, &|_| vec!["x"]);
+}
+
+/// Every `tests/batteries/*.py` module lists `CASES = [(function, [args])]`;
+/// each case must give the same value or exception as CPython.
+#[test]
+fn batteries_match_cpython() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/batteries");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "py"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty());
+    for file in files {
+        let module = std::fs::read_to_string(&file).unwrap();
+        let meta = Command::new("python3")
+            .args(["-I", "-c"])
+            .arg("import ast, json, sys\nt = ast.parse(open(sys.argv[1]).read())\nparams = {f.name: [a.arg for a in f.args.args] for f in t.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}\ncases = next(ast.literal_eval(s.value) for s in t.body if isinstance(s, ast.Assign) and getattr(s.targets[0], 'id', None) == 'CASES')\nprint(json.dumps([params, cases]))")
+            .arg(&file)
+            .output()
+            .unwrap();
+        let meta: Value =
+            serde_json::from_slice(&meta.stdout).unwrap_or_else(|_| panic!("{}", file.display()));
+        let params: std::collections::HashMap<String, Vec<&'static str>> = meta[0]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| {
+                let names = v
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| &*String::leak(n.as_str().unwrap().to_owned()))
+                    .collect();
+                (k.clone(), names)
+            })
+            .collect();
+        let cases: Vec<(&str, Value)> = meta[1]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    &*String::leak(c[0].as_str().unwrap().to_owned()),
+                    c[1].clone(),
+                )
+            })
+            .collect();
+        eprintln!("battery {}: {} cases", file.display(), cases.len());
+        battery(&module, &cases, &|e| params[e].clone());
+    }
+}
+
+/// Like `differential`, with one CPython process for all cases.
+fn battery(module: &str, cases: &[(&str, Value)], params: &dyn Fn(&str) -> Vec<&'static str>) {
+    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
+    let out = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    for (i, (entry, args)) in cases.iter().enumerate() {
+        let inputs: serde_json::Map<String, Value> = params(entry)
+            .iter()
+            .zip(args.as_array().unwrap())
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        files.push(write_scenario(out.path(), &format!("c{i}.json"), &serde_json::json!({"scenario_version": "0.1", "id": format!("c{i}"), "entry": format!("m.{entry}"), "inputs": inputs})));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    std::fs::write(out.path().join("m.py"), module).unwrap();
+    let calls: Vec<Value> = cases
+        .iter()
+        .map(|(e, a)| serde_json::json!([e, a]))
+        .collect();
+    std::fs::write(
+        out.path().join("cases.json"),
+        serde_json::to_string(&calls).unwrap(),
+    )
+    .unwrap();
+    let script = r#"
+import asyncio, decimal, enum, inspect, json, re, sys, warnings
+warnings.simplefilter("ignore")
+sys.path.insert(0, sys.argv[1])
+import m
+def conv(a):
+    if isinstance(a, dict):
+        if list(a) == ['int']:
+            return int(a['int'])
+        if list(a) == ['decimal']:
+            return decimal.Decimal(a['decimal'])
+        if list(a) == ['tuple']:
+            return tuple(conv(x) for x in a['tuple'])
+        return {k: conv(v) for k, v in a.items()}
+    if isinstance(a, list):
+        return [conv(x) for x in a]
+    return a
+out = []
+for entry, args in json.load(open(sys.argv[2])):
+    try:
+        r = getattr(m, entry)(*[conv(a) for a in args])
+        # An async entry runs as an event loop would run it.
+        if inspect.iscoroutine(r):
+            r = asyncio.run(r)
+        t = 'enum' if isinstance(r, enum.Enum) else 'object' if type(r).__module__ == 'm' else 'decimal' if type(r).__name__ == 'Decimal' else type(r).__name__
+        out.append(['VALUE', t, re.sub(r' at 0x[0-9a-f]+', '', repr(r))])
+    except Exception as e:
+        out.append(['ERROR', type(e).__name__, ''])
+print(json.dumps(out))
+"#;
+    let py = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(script)
+        .arg(out.path())
+        .arg(out.path().join("cases.json"))
+        .output()
+        .unwrap();
+    let wants: Vec<Vec<String>> = serde_json::from_slice(&py.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&py.stderr)));
+    assert_eq!(wants.len(), cases.len());
+    for (i, ((entry, args), want)) in cases.iter().zip(wants).enumerate() {
+        let run = &r["scenario_runs"][i]["after"];
+        if want[0] == "VALUE" {
+            assert_eq!(run["status"], "VALUE", "{entry}{args}: {run}");
+            assert_eq!(
+                run["result"]["type"],
+                want[1].as_str(),
+                "{entry}{args} type"
+            );
+            assert_eq!(
+                run["result"]["repr"],
+                want[2].as_str(),
+                "{entry}{args} repr"
+            );
+        } else {
+            assert_eq!(run["status"], "ERROR", "{entry}{args}: {run}");
+            let reason = run["reason"].as_str().unwrap();
+            assert!(
+                reason.starts_with(&want[1]) || reason.starts_with(&format!("m.{}", want[1])),
+                "{entry}{args}: {reason}"
+            );
+        }
+    }
+}
+
+/// Explore reads many annotation forms (Optional, unions, aliases,
+/// containers, Literal, Enum, records, Decimal, dates, string annotations)
+/// and finds the changed output of every function.
+#[test]
+fn exploration_covers_annotation_forms() {
+    let before = include_str!("explore/annotations_before.py");
+    let after = include_str!("explore/annotations_after.py");
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"].as_array().unwrap();
+    assert_eq!(ex.len(), 12, "{ex:#?}");
+    for e in ex {
+        let entry = e["entry"].as_str().unwrap();
+        assert!(e["skipped"].is_null(), "{e:#}");
+        assert!(
+            e["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{entry}: {e:#}"
+        );
+        assert_eq!(e["counts"]["unknown"], 0, "{entry}: {e:#}");
+    }
+}
+
+/// Explore enters dataclass methods (fields of `self`), static methods,
+/// classmethods (`cls` is the class) and methods of plain classes (built by
+/// the constructor), and says why it skips the others.
+#[test]
+fn exploration_covers_method_kinds() {
+    let before = include_str!("explore/methods_before.py");
+    let after = include_str!("explore/methods_after.py");
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"].as_array().unwrap();
+    let get = |n: &str| {
+        ex.iter()
+            .find(|e| e["entry"] == n)
+            .unwrap_or_else(|| panic!("{n}: {ex:#?}"))
+    };
+    for entry in [
+        "m.Cart.price",
+        "m.Order.empty",
+        "m.Order.tax",
+        "m.Order.unit",
+        "m.uses_legacy",
+    ] {
+        let e = get(entry);
+        assert!(e["skipped"].is_null(), "{e:#}");
+        assert!(
+            e["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{entry}: {e:#}"
+        );
+        assert_eq!(e["counts"]["unknown"], 0, "{entry}: {e:#}");
+    }
+    let dims: Vec<&str> = get("m.Cart.price")["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        dims,
+        ["self.limit", "self.discount", "self.label", "amount"]
+    );
+    assert!(
+        get("m.Remote.fetch")["skipped"]
+            .as_str()
+            .unwrap()
+            .contains("base class dict")
+    );
+    assert!(
+        get("m.legacy")["skipped"]
+            .as_str()
+            .unwrap()
+            .starts_with("removed by this change")
+    );
+}
+
+/// A callee that stops at an unknown value leaves the caller's objects known
+/// when it cannot change them from where it stopped on, and unknown when it
+/// may.
+#[test]
+fn callees_that_stop_keep_objects_they_cannot_change() {
+    let module = r#"import os
+
+
+def peek(d, key):
+    if os.getcwd() == "/":
+        return d.get(key)
+    return len(d)
+
+
+def fill(d):
+    if os.getcwd() == "/":
+        d["root"] = True
+    d["done"] = True
+
+
+class Box:
+    def __init__(self, items):
+        self.items = items
+
+    def describe(self):
+        if os.getcwd() == "/":
+            return "root"
+        return str(len(self.items))
+
+    def add(self, x):
+        if os.getcwd() == "/":
+            self.items.append(x)
+
+
+def reads(n):
+    d = {"a": n}
+    peek(d, "a")
+    return d
+
+
+def writes(n):
+    d = {"a": n}
+    fill(d)
+    return d
+
+
+def method_reads(n):
+    b = Box([n])
+    b.describe()
+    return b.items
+
+
+def method_writes(n):
+    b = Box([n])
+    b.add(5)
+    return b.items
+
+
+def prepare(d):
+    d["seen"] = True
+    if os.getcwd() == "/":
+        return 1
+    return 2
+
+
+def fill_in_loop(d):
+    for k in ["x", "y"]:
+        if os.getcwd() == "/":
+            break
+        d[k] = 1
+
+
+def writes_before_stop(n):
+    d = {"a": n}
+    prepare(d)
+    return d
+
+
+def writes_in_loop(n):
+    d = {"a": n}
+    fill_in_loop(d)
+    return d
+"#;
+    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
+    let out = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    for (i, entry) in [
+        "reads",
+        "writes",
+        "method_reads",
+        "method_writes",
+        "writes_before_stop",
+        "writes_in_loop",
+    ]
+    .iter()
+    .enumerate()
+    {
+        files.push(write_scenario(
+            out.path(),
+            &format!("c{i}.json"),
+            &serde_json::json!({"scenario_version": "0.1", "id": format!("c{i}"), "entry": format!("m.{entry}"), "inputs": {"n": 1}}),
+        ));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let runs = r["scenario_runs"].as_array().unwrap();
+    let status = |i: usize| runs[i]["after"]["status"].as_str().unwrap().to_owned();
+    assert_eq!(status(0), "VALUE", "{:#}", runs[0]);
+    assert_eq!(runs[0]["after"]["result"]["repr"], "{'a': 1}");
+    assert_eq!(status(1), "UNKNOWN", "{:#}", runs[1]);
+    assert_eq!(status(2), "VALUE", "{:#}", runs[2]);
+    assert_eq!(runs[2]["after"]["result"]["repr"], "[1]");
+    assert_eq!(status(3), "UNKNOWN", "{:#}", runs[3]);
+    // Changes made before the stop are known; only later ones count, and a
+    // loop around the stop runs again.
+    assert_eq!(status(4), "VALUE", "{:#}", runs[4]);
+    assert_eq!(runs[4]["after"]["result"]["repr"], "{'a': 1, 'seen': True}");
+    assert_eq!(status(5), "UNKNOWN", "{:#}", runs[5]);
+}
+
+/// Explore takes inputs from the repository itself: literal arguments of
+/// calls in tests (outside the source root too, with pytest parametrize
+/// rows), types from defaults and samples, and dicts shaped like the code
+/// reads them. Changes visible only at those inputs are found.
+#[test]
+fn exploration_uses_test_inputs_and_dict_shapes() {
+    let repo = Repo::new();
+    repo.write(
+        "src/pkg/__init__.py",
+        "from .core import slug, classify, describe\n",
+    );
+    let core = "def slug(text):\n    return \"-\".join(text.lower().split())\n\n\ndef classify(code, region=\"eu\"):\n    if code >= 500:\n        return \"server\"\n    if code >= 400:\n        return \"client\"\n    return \"ok\"\n\n\ndef describe(user):\n    name = user[\"name\"].title()\n    if user.get(\"age\", 0) >= 18:\n        return f\"{name} (adult)\"\n    return name\n";
+    repo.write("src/pkg/core.py", core);
+    repo.write(
+        "tests/test_core.py",
+        "import pytest\nfrom pkg import slug, classify\n\n\ndef test_slug():\n    assert slug(\"Hello  World\") == \"hello-world\"\n\n\n@pytest.mark.parametrize(\"code, expected\", [(404, \"client\"), pytest.param(503, \"server\", id=\"s\")])\ndef test_classify(code, expected):\n    assert classify(code) == expected\n\n\ndef test_region():\n    assert classify(200, region=\"us\") == \"ok\"\n",
+    );
+    repo.commit("before");
+    repo.write(
+        "src/pkg/core.py",
+        &core
+            .replace(".split())", ".split(\" \"))")
+            .replace("code >= 400", "code > 404")
+            .replace(">= 18", "> 18"),
+    );
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--source-root",
+            "src",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"].as_array().unwrap();
+    let get = |n: &str| {
+        ex.iter()
+            .find(|e| e["entry"] == n)
+            .unwrap_or_else(|| panic!("{n}"))
+    };
+    let values = |e: &Value, dim: &str| -> Vec<String> {
+        e["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == dim)
+            .unwrap()["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["repr"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let changed = |e: &Value| -> Vec<String> {
+        e["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["output_changed"] == true)
+            .map(|c| c["inputs"].to_string())
+            .collect()
+    };
+    // Test inputs come first; the str default makes region generate strs.
+    let classify = get("pkg.core.classify");
+    assert_eq!(values(classify, "code")[..2], ["404", "503"]);
+    assert!(
+        values(classify, "region")
+            .iter()
+            .all(|v| v.starts_with('\'')),
+        "{classify:#}"
+    );
+    assert!(values(classify, "region").contains(&"'us'".to_owned()));
+    assert!(
+        changed(classify).iter().any(|c| c.contains("\"404\"")),
+        "{classify:#}"
+    );
+    let slug = get("pkg.core.slug");
+    assert_eq!(values(slug, "text")[0], "'Hello  World'");
+    assert!(
+        changed(slug).iter().any(|c| c.contains("Hello  World")),
+        "{slug:#}"
+    );
+    // A dict read by key: those keys, with the compared boundary.
+    let describe = get("pkg.core.describe");
+    let users = values(describe, "user");
+    assert!(
+        users[0].contains("'name'") && users[0].contains("'age': 18"),
+        "{users:?}"
+    );
+    assert!(users.contains(&"{}".to_owned()));
+    assert!(!changed(describe).is_empty(), "{describe:#}");
+}
+
+/// Differential fuzzing smoke run (scripts/fuzz): random functions over
+/// ints, floats, strs, lists and dicts give CPython's value or exception,
+/// or UNKNOWN. Wider runs: see scripts/fuzz/gen.py.
+#[test]
+fn fuzzed_functions_match_cpython() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = tempfile::tempdir().unwrap();
+    for seed in ["11", "29"] {
+        let generated = Command::new("python3")
+            .arg("-I")
+            .arg(root.join("scripts/fuzz/gen.py"))
+            .args([seed, "60"])
+            .output()
+            .unwrap();
+        assert!(
+            generated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        let module = tmp.path().join(format!("m{seed}.py"));
+        std::fs::write(&module, &generated.stdout).unwrap();
+        let run = Command::new("python3")
+            .arg("-I")
+            .arg(root.join("scripts/fuzz/run.py"))
+            .arg(env!("CARGO_BIN_EXE_ripplediff"))
+            .arg(&module)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&run.stdout);
+        let last: Value = serde_json::from_str(out.lines().last().unwrap_or("{}"))
+            .unwrap_or_else(|_| panic!("{out}\n{}", String::from_utf8_lossy(&run.stderr)));
+        assert_eq!(last["mismatch"], 0, "seed {seed}:\n{out}");
+        assert!(last["same"].as_u64().unwrap() > 120, "seed {seed}: {out}");
+    }
+}
+
+#[test]
+fn exploration_tries_bytes_values() {
+    // A parameter used with `.decode()` (or annotated `bytes`) is explored
+    // with bytes: the code's own bytes literals, ASCII, UTF-8 and invalid
+    // UTF-8; decode errors follow CPython, and a result that is bytes
+    // round-trips through scenario JSON.
+    let before = "BOM = b\"\\xef\\xbb\\xbf\"\n\n\ndef text_of(data):\n    if data.startswith(BOM):\n        data = data[3:]\n    try:\n        return data.decode(\"utf-8\")\n    except UnicodeDecodeError as e:\n        return e.reason\n\n\ndef body(raw: bytes):\n    return raw.strip()\n";
+    let after = before
+        .replace("return e.reason", "return data.decode(\"latin-1\")")
+        .replace("raw.strip()", "raw.strip().lower()");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    for entry in ["m.text_of", "m.body"] {
+        let ex = r["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == entry)
+            .unwrap();
+        assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+        assert!(ex["counts"]["same"].as_u64().unwrap() > 0, "{ex:#}");
+        assert!(
+            ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{ex:#}"
+        );
+        let inputs: Vec<&str> = ex["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|c| c["inputs"].as_object().unwrap().values())
+            .map(|v| v["type"].as_str().unwrap())
+            .collect();
+        assert!(inputs.iter().all(|t| *t == "bytes"), "{inputs:?}");
+    }
+    let text = serde_json::to_string(&r).unwrap();
+    assert!(text.contains("invalid start byte"), "decode error reason");
+}
+
+#[test]
+fn exploration_varies_sys_argv() {
+    // `sys.argv` is the command line: Explore tries a few lists as a stub,
+    // one list for the whole run, so a function reading it is decided.
+    let before = "import sys\n\n\ndef main(argv=None):\n    args = argv if argv is not None else sys.argv[1:]\n    if not args:\n        return 'usage'\n    return 'file ' + args[0]\n";
+    let after = before.replace("'file '", "'path '");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.main")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(ex["counts"]["same"].as_u64().unwrap() > 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+    assert!(
+        ex["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "sys.argv"),
+        "{ex:#}"
+    );
+}
+
+#[test]
+fn exploration_varies_working_directory_for_abspath() {
+    // `os.path.abspath` of a relative path reads the working directory:
+    // Explore stubs `os.getcwd`, so the function is decided.
+    let before = "import os\n\n\ndef where(p):\n    full = os.path.abspath(p)\n    return full.split('/')[-1]\n";
+    let after = before.replace("[-1]", "[-1].upper()");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.where")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}
+
+#[test]
+fn exploration_builds_abstract_receivers_from_a_subclass() {
+    // A method of an abstract class runs on the nearest concrete subclass
+    // that inherits it: CPython cannot build the abstract class.
+    let before = "from abc import ABC, abstractmethod\n\n\nclass Base(ABC):\n    def __init__(self, n):\n        self.n = n\n\n    @abstractmethod\n    def unit(self):\n        pass\n\n    def label(self, k):\n        return str(self.n * k) + self.unit()\n\n\nclass Meters(Base):\n    def unit(self):\n        return 'm'\n";
+    let after = before.replace("self.n * k", "self.n + k");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.Base.label")
+        .unwrap();
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}
+
+#[test]
+fn exploration_types_constructor_parameters_from_attribute_use() {
+    // `self.opts = opts` in `__init__` and `self.opts.get(...)` in a method:
+    // Explore builds `opts` as a dict, not a str.
+    let before = "class Conf:\n    def __init__(self, opts):\n        self.opts = opts\n\n    def width(self):\n        return self.opts.get('width', 80)\n";
+    let after = before.replace("80", "100");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.Conf.width")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}
+
+#[test]
+fn module_name_and_file_are_known() {
+    // `__name__` is the module's name and `__file__` its path under
+    // `/checkout`.
+    let before =
+        "import os\n\n\ndef where(k):\n    return __name__, os.path.basename(__file__), k\n";
+    let after = before.replace(", k\n", ", k + 1\n");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(out.path().join("r/analysis.json")).unwrap();
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.where")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(text.contains("('m', 'm.py', "), "{ex:#}");
+}
+
+#[test]
+fn exploration_compares_returned_functions_by_code() {
+    // A returned closure is never `==` across versions, but it behaves the
+    // same when the code it can run is unchanged and what it captured is
+    // equal; a closure that calls changed code stays unknown.
+    let before = "def helper(x):\n    return x * 2\n\n\ndef label(p):\n    return 'n' if p > 0 else 'z'\n\n\ndef make(p):\n    tag = label(p)\n    return tag, (lambda x: helper(x) + p)\n\n\ndef make2(p):\n    return lambda x: label(x) + str(p)\n";
+    let after = before.replace("p > 0", "p >= 0");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let find = |entry: &str| {
+        r["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == entry)
+            .unwrap()
+            .clone()
+    };
+    let ex = find("m.make");
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(ex["counts"]["same"].as_u64().unwrap() > 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+    let ex = find("m.make2");
+    assert_eq!(ex["counts"]["same"], 0, "{ex:#}");
+    assert!(ex["counts"]["unknown"].as_u64().unwrap() > 0, "{ex:#}");
+}
+
+#[test]
+fn six_compat_calls_are_computed() {
+    // Expected value from CPython with six 1.17 (the full battery is
+    // tests/batteries/third_party/six_compat.py).
+    let module = "import six\n\n\ndef run(i):\n    d = {'a': i}\n    return [six.ensure_binary('h\\xe9'), six.ensure_str(b'x'), isinstance('s', six.string_types), six.PY3, sorted(six.iteritems(d))]\n";
+    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
+    let out = tempfile::tempdir().unwrap();
+    let s = write_scenario(
+        out.path(),
+        "c.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "c", "entry": "m.run", "inputs": {"i": 3}}),
+    );
+    let (o, r) = run_scenarios(&repo, &out.path().join("r"), &[s]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let run = &r["scenario_runs"][0]["after"];
+    assert_eq!(run["status"], "VALUE", "{run}");
+    assert_eq!(
+        run["result"]["repr"], r#"[b'h\xc3\xa9', 'x', True, True, [('a', 3)]]"#,
+        "{run}"
+    );
+}
+
+#[test]
+fn attrs_classes_are_records() {
+    // Expected values from CPython with attrs 26.1 (the full battery is
+    // tests/batteries/third_party/attrs_classes.py).
+    let module = r#"import attr
+from attrs import define, field, frozen
+
+
+@define
+class Point:
+    x: int
+    y: int = 0
+
+
+@frozen
+class Pair:
+    a: str
+    b: str = "z"
+
+
+@attr.s
+class Old:
+    name = attr.ib()
+    tags = attr.ib(factory=list)
+
+
+@define
+class Post:
+    _n: int
+    double: int = field(default=0)
+
+    def __attrs_post_init__(self):
+        self.double = self._n * 2
+
+
+def run(i):
+    o = Old("a")
+    o.tags.append(i)
+    return [repr(Point(i)), Point(i) == Point(i, 0), repr(Pair(str(i))), {Pair("q"): 1}[Pair("q")],
+            repr(o), Old("a") < Old("b"), repr(Post(n=i)), Post(i).double]
+
+"#;
+    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
+    let out = tempfile::tempdir().unwrap();
+    let s = write_scenario(
+        out.path(),
+        "c.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "c", "entry": "m.run", "inputs": {"i": 3}}),
+    );
+    let (o, r) = run_scenarios(&repo, &out.path().join("r"), &[s]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let run = &r["scenario_runs"][0]["after"];
+    assert_eq!(run["status"], "VALUE", "{run}");
+    assert_eq!(
+        run["result"]["repr"],
+        r#"['Point(x=3, y=0)', True, "Pair(a='3', b='z')", 1, "Old(name='a', tags=[3])", True, 'Post(_n=3, double=6)', 6]"#,
+        "{run}"
+    );
+}
+
+#[test]
+fn exploration_runs_contextmanager_entries_as_with() {
+    // A `@contextmanager` function explored on its own runs as
+    // `with entry(...) as value: pass`: the value it yields, or the
+    // exception raised entering or leaving.
+    let before = "from contextlib import contextmanager\n\n\n@contextmanager\ndef scaled(k: int):\n    if k < 0:\n        raise ValueError('negative')\n    yield k * 2\n    if k == 3:\n        raise KeyError('x')\n";
+    let after = before.replace("k * 2", "k * 3");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.scaled")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+    assert!(ex["counts"]["same_error"].as_u64().unwrap() > 0, "{ex:#}");
+    let text = ex.to_string();
+    assert!(text.contains("KeyError"), "{ex:#}");
+    assert!(text.contains("ValueError"), "{ex:#}");
+}
+
+#[test]
+fn exploration_stub_used_as_context_manager_is_unknown_manager() {
+    // Explore's made-up value for an external call used in `with` is an
+    // unknown manager (exceptions pass through), not `with on a int`.
+    let before = "import extlib\n\n\ndef bump(x: int):\n    with extlib.session() as s:\n        y = x + 1\n    return y\n";
+    let after = before.replace("x + 1", "x + 2");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(out.path().join("r/analysis.json")).unwrap();
+    assert!(!text.contains("with on a"), "{text}");
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.bump")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}
+
+#[test]
+fn module_docstring_is_known() {
+    // `__doc__` in a function is the module's docstring.
+    let before = "\"\"\"Tool that greets.\n\nUsage: greet NAME\n\"\"\"\n\n\ndef usage(k):\n    return __doc__.splitlines()[0] + str(k)\n";
+    let after = before.replace("str(k)", "str(k + 1)");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(out.path().join("r/analysis.json")).unwrap();
+    assert!(text.contains("Tool that greets."), "{text}");
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.usage")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+}
+
+#[test]
+fn exploration_varies_stdout_isatty() {
+    // `sys.stdout.isatty()` queries the terminal: Explore tries False and
+    // True, as for `os.path.exists`.
+    let before = "import sys\n\n\ndef color(x: int):\n    if sys.stdout.isatty():\n        return x + 1\n    return x\n";
+    let after = before.replace("x + 1", "x + 2");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.color")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(ex["counts"]["same"].as_u64().unwrap() > 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}
+
+#[test]
+fn exploration_keeps_new_constructor_parameters_at_their_default() {
+    // The change adds `verbose=False` to `__init__`: Explore leaves it at
+    // its default, so the old version can build `self` too.
+    let before = "class Job:\n    def __init__(self, n: int):\n        self.n = n\n\n    def total(self):\n        return self.n * 2\n";
+    let after = "class Job:\n    def __init__(self, n: int, verbose: bool = False):\n        self.n = n\n        self.verbose = verbose\n\n    def total(self):\n        return self.n * 3\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(out.path().join("r/analysis.json")).unwrap();
+    assert!(!text.contains("cannot be built"), "{text}");
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.Job.total")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}
+
+#[test]
+fn exploration_does_not_count_an_assumed_error_as_changed() {
+    // Before, an unknown `struct.unpack(...)` result only reaches `print`,
+    // so the run finishes on an assumption; after, `format` raises. The
+    // unknown call may raise before too: not an error change.
+    let before = "import struct\n\n\ndef dump(data: str):\n    for x in data:\n        print(\"{:02X}\".format(struct.unpack(\"!B\", x)[0]))\n    return None\n";
+    let after = "import struct\n\n\ndef dump(data: str):\n    for x in data:\n        print(\"{:02X}\".format(x))\n    return None\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(out.path().join("r/analysis.json")).unwrap();
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.dump")
+        .unwrap();
+    assert_eq!(ex["counts"]["error_changed"], 0, "{ex:#}");
+}
+
+#[test]
+fn exploration_passes_other_inputs_to_kwargs() {
+    // The old version takes `**interface`; the new one names the
+    // parameters. Inputs no named parameter takes go into `**interface`,
+    // as a call by keyword would.
+    let before = "def wrap(**interface) -> str:\n    if not interface[\"imports\"]:\n        return \"\"\n    return interface[\"statement\"] + \"(\"\n";
+    let after = "def wrap(statement: str, imports: list[str]) -> str:\n    if not imports:\n        return \"\"\n    return statement + \"(\"\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(out.path().join("r/analysis.json")).unwrap();
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.wrap")
+        .unwrap();
+    assert_eq!(ex["counts"]["error_changed"], 0, "{ex:#}");
+    assert_eq!(ex["counts"]["output_changed"], 0, "{ex:#}");
+    assert!(ex["counts"]["same"].as_u64().unwrap() > 0, "{ex:#}");
+}
+
+#[test]
+fn exploration_keeps_new_parameters_at_their_default() {
+    // `strict=False` is new: the old version cannot receive it, so Explore
+    // leaves it at its default instead of reporting what `strict=True` does.
+    let before = "def parse(text: str):\n    return text.strip()\n";
+    let after = "def parse(text: str, strict: bool = False):\n    if strict and not text:\n        raise ValueError(\"empty\")\n    return text.strip()\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = std::fs::read_to_string(out.path().join("r/analysis.json")).unwrap();
+    assert!(!text.contains("does not match a parameter"), "{text}");
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.parse")
+        .unwrap();
+    assert_eq!(ex["counts"]["error_changed"], 0, "{ex:#}");
 }

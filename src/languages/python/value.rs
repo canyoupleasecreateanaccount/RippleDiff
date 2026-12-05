@@ -14,6 +14,7 @@ use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 
 use super::dates::{self, Date, DateTime, TimeDelta};
 use super::decimal::{Dec, DecError, Rounding};
+use super::watch::{self, Tracked};
 
 /// How an Enum class compares: a plain `Enum` member equals only itself;
 /// `IntEnum`/`StrEnum` (and `int`/`str` mixins) behave like their value.
@@ -48,6 +49,54 @@ impl EnumMember {
     }
 }
 
+/// Which dict class a dict value is.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum DictKind {
+    #[default]
+    Plain,
+    /// `collections.defaultdict` with its default factory (None: none).
+    Default(Value),
+    Counter,
+    Ordered,
+}
+
+/// The items of a dict and its class; derefs to the items.
+#[derive(Debug)]
+pub struct DictObj {
+    items: Tracked<Vec<(Value, Value)>>,
+    pub kind: DictKind,
+}
+
+impl std::ops::Deref for DictObj {
+    type Target = Tracked<Vec<(Value, Value)>>;
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+/// Which sequence class a list value is.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum ListKind {
+    #[default]
+    Plain,
+    /// `collections.deque` with its `maxlen`.
+    Deque(Option<usize>),
+}
+
+/// The items of a list and its class; derefs to the items.
+#[derive(Debug)]
+pub struct ListObj {
+    items: Tracked<Vec<Value>>,
+    pub kind: ListKind,
+}
+
+impl std::ops::Deref for ListObj {
+    type Target = Tracked<Vec<Value>>;
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     None,
@@ -56,11 +105,13 @@ pub enum Value {
     Float(f64),
     Str(Rc<str>),
     Enum(Rc<EnumMember>),
-    /// Mutable and shared, like a Python list object.
-    List(Rc<RefCell<Vec<Value>>>),
+    /// Mutable and shared, like a Python list object (or a
+    /// `collections.deque`).
+    List(Rc<ListObj>),
     Tuple(Rc<[Value]>),
-    /// Insertion-ordered (key, value) pairs; keys compare with Python `==`.
-    Dict(Rc<RefCell<Vec<(Value, Value)>>>),
+    /// Insertion-ordered (key, value) pairs; keys compare with Python `==`
+    /// (also `defaultdict`, `Counter` and `OrderedDict`).
+    Dict(Rc<DictObj>),
     /// `range(start, stop, step)`.
     Range(i64, i64, i64),
     /// An iterable-only snapshot: dict views, `enumerate`, `zip`.
@@ -83,9 +134,380 @@ pub enum Value {
     New(Rc<NewVal>),
     /// `slice(start, stop, step)`.
     Slice(Rc<[Value; 3]>),
+    /// A `set` (false) or `frozenset` (true): unique items in insertion
+    /// order. CPython iterates sets in hash order, which is not modeled:
+    /// only order-independent operations read the items.
+    Set(Rc<Tracked<Vec<Value>>>, bool),
+    /// A generator, evaluated when it was created: the items it yields and
+    /// how it ended. Iterating consumes it.
+    Gen(Rc<RefCell<GenState>>),
+    /// A call of an `async def` function, run when it is awaited.
+    Coro(Rc<CoroVal>),
+    /// A module of the analyzed code used as a value (`m = block_token`).
+    Module(Rc<str>),
+    /// A compiled `re` pattern.
+    Pattern(Rc<super::regex::Regex>),
+    /// A match of a pattern (`re.Match`).
+    Match(Rc<MatchVal>),
+    /// An immutable `bytes` value.
+    Bytes(Rc<[u8]>),
+}
+
+/// An `re.Match`: the pattern, the text and the group spans (in chars).
+#[derive(Debug)]
+pub struct MatchVal {
+    pub re: Rc<super::regex::Regex>,
+    pub string: Rc<str>,
+    pub text: Rc<[char]>,
+    pub spans: super::regex::Spans,
+    pub pos: usize,
+    pub endpos: usize,
+}
+
+impl MatchVal {
+    /// The text of group `g`, `None` when it did not take part.
+    pub fn group(&self, g: usize) -> Option<String> {
+        match (self.spans.get(2 * g)?, self.spans.get(2 * g + 1)?) {
+            (Some(s), Some(e)) => Some(self.text[*s..*e].iter().collect()),
+            _ => None,
+        }
+    }
+}
+
+/// Structural (results of two runs compare this way); Python's `==` on
+/// matches is identity, see [`equals`].
+impl PartialEq for MatchVal {
+    fn eq(&self, other: &Self) -> bool {
+        self.re == other.re
+            && self.string == other.string
+            && self.spans == other.spans
+            && self.pos == other.pos
+            && self.endpos == other.endpos
+    }
 }
 
 #[derive(Debug, PartialEq)]
+pub struct CoroVal {
+    pub symbol: String,
+    pub args: Vec<Option<Value>>,
+    pub kwargs: Vec<(String, Option<Value>)>,
+    /// Variables of the enclosing call (a nested `async def`).
+    pub captured: Option<Vec<(String, Option<Value>)>>,
+    /// Already awaited (Python refuses a second await).
+    pub awaited: std::cell::Cell<bool>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct GenState {
+    /// The function's name (or `<genexpr>`).
+    pub name: String,
+    pub items: Vec<Value>,
+    /// Items already taken.
+    pub pos: usize,
+    pub end: GenEnd,
+    /// A group of `itertools.groupby`: its groupby and the group's index.
+    /// The groups share one iterator, so a group is empty once its groupby
+    /// moved past it.
+    pub owner: Option<GroupOwner>,
+    /// An iterator that makes its items when asked (`itertools.count`,
+    /// `cycle`, `repeat` without a count, large combinatoric results).
+    /// Consumers that read it to the end see `end` (unknown).
+    pub lazy: Option<Lazy>,
+    /// The laziness check of a generator run ahead of time
+    /// ([`watch`]), until it is exhausted.
+    pub watch: Option<u64>,
+}
+
+impl Drop for GenState {
+    fn drop(&mut self) {
+        if let Some(id) = self.watch.take() {
+            watch::abandon(id);
+        }
+    }
+}
+
+/// Items made on demand.
+#[derive(Debug, PartialEq, Clone)]
+pub enum Lazy {
+    Count {
+        next: Value,
+        step: Value,
+    },
+    Cycle {
+        saved: Vec<Value>,
+        idx: usize,
+    },
+    Repeat(Value),
+    /// Index tuples over pools, in Python's order (`idx` is the tuple to
+    /// make next; `None` once exhausted).
+    Combo {
+        kind: ComboKind,
+        pools: Vec<Vec<Value>>,
+        idx: Option<Vec<usize>>,
+    },
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum ComboKind {
+    Product,
+    Permutations,
+    Combinations,
+    WithReplacement,
+}
+
+impl Lazy {
+    /// The next item, `Ok(None)` at the end.
+    fn produce(&mut self) -> Result<Option<Value>, Flow> {
+        match self {
+            Lazy::Count { next, step } => {
+                let v = next.clone();
+                *next = match binop(BinOp::Add, next, step) {
+                    Flow::Value(x) => x,
+                    other => return Err(other),
+                };
+                Ok(Some(v))
+            }
+            Lazy::Cycle { saved, idx } => {
+                if saved.is_empty() {
+                    return Ok(None);
+                }
+                let v = saved[*idx].clone();
+                *idx = (*idx + 1) % saved.len();
+                Ok(Some(v))
+            }
+            Lazy::Repeat(v) => Ok(Some(v.clone())),
+            Lazy::Combo { kind, pools, idx } => {
+                let Some(cur) = idx.clone() else {
+                    return Ok(None);
+                };
+                let item = Value::tuple(
+                    cur.iter()
+                        .enumerate()
+                        .map(|(i, &j)| match kind {
+                            ComboKind::Product => pools[i][j].clone(),
+                            _ => pools[0][j].clone(),
+                        })
+                        .collect(),
+                );
+                *idx = combo_next(*kind, pools, cur);
+                Ok(Some(item))
+            }
+        }
+    }
+}
+
+/// The index tuple after `cur`, in itertools order.
+fn combo_next(kind: ComboKind, pools: &[Vec<Value>], mut cur: Vec<usize>) -> Option<Vec<usize>> {
+    let r = cur.len();
+    match kind {
+        ComboKind::Product => {
+            for i in (0..r).rev() {
+                cur[i] += 1;
+                if cur[i] < pools[i].len() {
+                    return Some(cur);
+                }
+                cur[i] = 0;
+            }
+            None
+        }
+        ComboKind::Combinations => {
+            let n = pools[0].len();
+            let i = (0..r).rev().find(|&i| cur[i] != i + n - r)?;
+            cur[i] += 1;
+            for j in i + 1..r {
+                cur[j] = cur[j - 1] + 1;
+            }
+            Some(cur)
+        }
+        ComboKind::WithReplacement => {
+            let n = pools[0].len();
+            let i = (0..r).rev().find(|&i| cur[i] != n - 1)?;
+            let v = cur[i] + 1;
+            for x in cur.iter_mut().skip(i) {
+                *x = v;
+            }
+            Some(cur)
+        }
+        ComboKind::Permutations => {
+            let n = pools[0].len();
+            for i in (0..r).rev() {
+                let used = &cur[..i];
+                if let Some(c) = (cur[i] + 1..n).find(|c| !used.contains(c)) {
+                    cur[i] = c;
+                    for j in i + 1..r {
+                        cur[j] = (0..n).find(|c| !cur[..j].contains(c))?;
+                    }
+                    return Some(cur);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// The groupby a group belongs to, and the group's index in it.
+#[derive(Debug, Clone)]
+pub struct GroupOwner(pub std::rc::Weak<RefCell<GenState>>, pub usize);
+
+impl PartialEq for GroupOwner {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0) && self.1 == other.1
+    }
+}
+
+impl GenState {
+    /// Items not taken yet (none for a group its groupby moved past).
+    pub fn rest(&self) -> &[Value] {
+        let stale = self
+            .owner
+            .as_ref()
+            .and_then(|GroupOwner(o, i)| o.upgrade().map(|o| o.borrow().pos > i + 1))
+            .unwrap_or(false);
+        if stale {
+            return &[];
+        }
+        &self.items[self.pos.min(self.items.len())..]
+    }
+
+    /// The next item, `Ok(None)` at the end, or how the generator ends
+    /// (an exception ends it: later pulls stop).
+    pub fn pull(&mut self) -> Result<Option<Value>, Flow> {
+        if let Some(lazy) = &mut self.lazy {
+            let r = lazy.produce();
+            if matches!(r, Ok(None)) {
+                self.lazy = None;
+                self.items.clear();
+                self.pos = 1;
+                self.end = GenEnd::Done;
+            }
+            return r;
+        }
+        if let Some(v) = self.rest().first().cloned() {
+            self.pos += 1;
+            return Ok(Some(v));
+        }
+        self.past_end();
+        match self.end.clone() {
+            GenEnd::Done => Ok(None),
+            GenEnd::Raise(exc, msg) => {
+                self.end = GenEnd::Done;
+                Err(raise(&exc, &msg))
+            }
+            GenEnd::Unknown(r) => Err(unknown(r)),
+        }
+    }
+
+    /// Takes the remaining items; the generator is then past its end.
+    pub fn take_rest(&mut self) -> Vec<Value> {
+        let items = self.rest().to_vec();
+        self.past_end();
+        items
+    }
+
+    /// Moves past the last item: a generator run ahead of time has then
+    /// made all its changes (unless how it ends is unknown).
+    pub fn past_end(&mut self) {
+        self.pos = self.items.len() + 1;
+        if !matches!(self.end, GenEnd::Unknown(_))
+            && let Some(id) = self.watch.take()
+        {
+            watch::finish(id);
+        }
+    }
+}
+
+/// Serials of the containers and objects in `v` (nested ones too, a few
+/// levels deep).
+pub fn container_serials(v: &Value) -> Vec<u64> {
+    fn walk(v: &Value, depth: usize, out: &mut Vec<u64>) {
+        if depth > 4 || out.len() > 256 {
+            return;
+        }
+        match v {
+            Value::List(l) => {
+                out.push(l.serial());
+                for x in l.quiet().iter() {
+                    walk(x, depth + 1, out);
+                }
+            }
+            Value::Dict(d) => {
+                out.push(d.serial());
+                for (k, x) in d.quiet().iter() {
+                    walk(k, depth + 1, out);
+                    walk(x, depth + 1, out);
+                }
+            }
+            Value::Set(items, _) => {
+                out.push(items.serial());
+                for x in items.quiet().iter() {
+                    walk(x, depth + 1, out);
+                }
+            }
+            Value::Object(o) => {
+                out.push(o.attrs.serial());
+                for (_, x) in o.attrs.quiet().iter() {
+                    walk(x, depth + 1, out);
+                }
+            }
+            Value::Tuple(items) => {
+                for x in items.iter() {
+                    walk(x, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, 0, &mut out);
+    out
+}
+
+/// How a generator's body ended after its last item.
+#[derive(Debug, PartialEq, Clone)]
+pub enum GenEnd {
+    Done,
+    /// It raises this exception (type, message) after its items.
+    Raise(String, String),
+    /// What it does after its items is not known.
+    Unknown(String),
+}
+
+impl Value {
+    pub fn generator(name: &str, items: Vec<Value>, end: GenEnd) -> Value {
+        Value::Gen(Rc::new(RefCell::new(GenState {
+            name: name.to_owned(),
+            items,
+            pos: 0,
+            end,
+            owner: None,
+            lazy: None,
+            watch: None,
+        })))
+    }
+
+    /// A generator that makes its items on demand.
+    pub fn lazy_generator(name: &str, lazy: Lazy) -> Value {
+        let reason = match lazy {
+            Lazy::Combo { .. } => {
+                "reading this many combinations to the end is outside the simulation subset"
+            }
+            _ => {
+                "an infinite iterator never ends; reading it to the end is outside the simulation subset"
+            }
+        };
+        Value::Gen(Rc::new(RefCell::new(GenState {
+            name: name.to_owned(),
+            items: Vec::new(),
+            pos: 0,
+            end: GenEnd::Unknown(reason.into()),
+            owner: None,
+            lazy: Some(lazy),
+            watch: None,
+        })))
+    }
+}
+
+#[derive(Debug)]
 pub struct FuncVal {
     /// Scope symbol of the `def`.
     pub symbol: String,
@@ -100,6 +522,96 @@ pub struct FuncVal {
     /// Arguments bound by `functools.partial`.
     pub partial: Vec<Option<Value>>,
     pub partial_kwargs: Vec<(String, Option<Value>)>,
+    /// Attributes code set on the function (`func.is_idempotent = True`).
+    pub attrs: Tracked<Vec<(String, Value)>>,
+}
+
+impl FuncVal {
+    pub fn attr(&self, name: &str) -> Option<Value> {
+        self.attrs
+            .borrow()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    }
+
+    pub fn set_attr(&self, name: &str, v: Value) {
+        let mut attrs = self.attrs.borrow_mut();
+        match attrs.iter_mut().find(|(k, _)| k == name) {
+            Some(slot) => slot.1 = v,
+            None => attrs.push((name.to_owned(), v)),
+        }
+    }
+}
+
+// Containers can hold themselves (`d["f"] = f` where `f` closes over
+// `d`): equality short-cuts on identity and compares a function's
+// captured variables by identity, so it never loops.
+impl PartialEq for DictObj {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+            || (self.kind == other.kind && guarded_eq(|| self.items == other.items))
+    }
+}
+
+impl PartialEq for ListObj {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+            || (self.kind == other.kind && guarded_eq(|| self.items == other.items))
+    }
+}
+
+/// `f()` one level deeper in a nested equality; false past the depth limit
+/// (two different self-containing values; CPython raises RecursionError).
+fn guarded_eq(f: impl FnOnce() -> bool) -> bool {
+    let depth = EQ_DEPTH.with(|d| d.get());
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    EQ_DEPTH.with(|d| d.set(depth + 1));
+    let r = f();
+    EQ_DEPTH.with(|d| d.set(depth));
+    r
+}
+
+/// The same value for a function's captured variable: identity for shared
+/// objects, structure for the rest.
+fn same_capture(a: &Option<Value>, b: &Option<Value>) -> bool {
+    match (a, b) {
+        (Some(Value::List(x)), Some(Value::List(y))) => Rc::ptr_eq(x, y),
+        (Some(Value::Dict(x)), Some(Value::Dict(y))) => Rc::ptr_eq(x, y),
+        (Some(Value::Object(x)), Some(Value::Object(y))) => Rc::ptr_eq(x, y),
+        (Some(Value::Func(x)), Some(Value::Func(y))) => Rc::ptr_eq(x, y),
+        (Some(Value::Gen(x)), Some(Value::Gen(y))) => Rc::ptr_eq(x, y),
+        (Some(Value::Set(x, _)), Some(Value::Set(y, _))) => Rc::ptr_eq(x, y),
+        _ => a == b,
+    }
+}
+
+impl PartialEq for FuncVal {
+    fn eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        let pairs = |a: &[(String, Option<Value>)], b: &[(String, Option<Value>)]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((n, x), (m, y))| n == m && same_capture(x, y))
+        };
+        self.symbol == other.symbol
+            && self.raw == other.raw
+            && self.lambda == other.lambda
+            && same_capture(&self.bound, &other.bound)
+            && pairs(&self.captured, &other.captured)
+            && self.partial.len() == other.partial.len()
+            && self
+                .partial
+                .iter()
+                .zip(&other.partial)
+                .all(|(x, y)| same_capture(x, y))
+            && pairs(&self.partial_kwargs, &other.partial_kwargs)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -150,12 +662,16 @@ pub struct Object {
     pub order: bool,
     /// Fields shown by the generated repr (dataclass and NamedTuple).
     pub fields: Vec<String>,
-    pub attrs: RefCell<Vec<(String, Value)>>,
+    pub attrs: Tracked<Vec<(String, Value)>>,
     /// Set by a scenario before the class is looked up in a version.
     pub unresolved: bool,
     /// The class defines comparison, hashing, truthiness or length
     /// methods, which the evaluator calls; value-level rules do not apply.
     pub custom: bool,
+    /// Attributes assigned a value the run does not know, with the reason:
+    /// reading one is unknown, and so is anything that depends on all of
+    /// the object's attributes (equality of fields, repr, the result).
+    pub unknown: RefCell<Vec<(String, String)>>,
 }
 
 thread_local! {
@@ -174,7 +690,10 @@ impl PartialEq for Object {
             return false;
         }
         EQ_DEPTH.with(|d| d.set(depth + 1));
-        let r = self.class == other.class && *self.attrs.borrow() == *other.attrs.borrow();
+        let r = self.class == other.class
+            && *self.attrs.borrow() == *other.attrs.borrow()
+            && !self.has_unknown()
+            && !other.has_unknown();
         EQ_DEPTH.with(|d| d.set(depth));
         r
     }
@@ -182,6 +701,11 @@ impl PartialEq for Object {
 
 impl Object {
     pub fn get(&self, name: &str) -> Option<Value> {
+        // Changed by a generator ahead of Python: unknown, like an
+        // attribute assigned an unknown value.
+        if watch::pending(self.attrs.serial(), name).is_some() {
+            return None;
+        }
         self.attrs
             .borrow()
             .iter()
@@ -190,11 +714,58 @@ impl Object {
     }
 
     pub fn set(&self, name: &str, v: Value) {
-        let mut attrs = self.attrs.borrow_mut();
+        watch::write(self.attrs.serial(), Some(name));
+        self.unknown.borrow_mut().retain(|(k, _)| k != name);
+        let mut attrs = self.attrs.quiet_mut();
         match attrs.iter_mut().find(|(k, _)| k == name) {
             Some(slot) => slot.1 = v,
             None => attrs.push((name.to_owned(), v)),
         }
+    }
+
+    /// Record that attribute `name` now holds a value the run does not know.
+    pub fn set_unknown(&self, name: &str, reason: String) {
+        watch::write(self.attrs.serial(), Some(name));
+        self.attrs.quiet_mut().retain(|(k, _)| k != name);
+        let mut unknown = self.unknown.borrow_mut();
+        match unknown.iter_mut().find(|(k, _)| k == name) {
+            Some(slot) => slot.1 = reason,
+            None => unknown.push((name.to_owned(), reason)),
+        }
+    }
+
+    /// Why attribute `name` is unknown, when it is.
+    pub fn unknown_reason(&self, name: &str) -> Option<String> {
+        self.unknown
+            .borrow()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, r)| r.clone())
+            .or_else(|| watch::pending(self.attrs.serial(), name))
+    }
+
+    /// Whether some attribute is unknown.
+    pub fn has_unknown(&self) -> bool {
+        !self.unknown.borrow().is_empty() || !watch::pending_all(self.attrs.serial()).is_empty()
+    }
+
+    /// The unknown attributes with their reasons.
+    pub fn unknown_list(&self) -> Vec<(String, String)> {
+        let mut out = self.unknown.borrow().clone();
+        for (k, r) in watch::pending_all(self.attrs.serial()) {
+            if !out.iter().any(|(n, _)| *n == k) {
+                out.push((k, r));
+            }
+        }
+        out
+    }
+
+    /// Remove attribute `name`; whether it was there.
+    pub fn remove(&self, name: &str) -> bool {
+        let before = self.attrs.borrow().len() + self.unknown.borrow().len();
+        self.attrs.borrow_mut().retain(|(k, _)| k != name);
+        self.unknown.borrow_mut().retain(|(k, _)| k != name);
+        before != self.attrs.borrow().len() + self.unknown.borrow().len()
     }
 
     /// Values of the generated fields, in order.
@@ -268,7 +839,14 @@ impl Value {
     }
 
     pub fn list(items: Vec<Value>) -> Value {
-        Value::List(Rc::new(RefCell::new(items)))
+        Value::list_of(ListKind::Plain, items)
+    }
+
+    pub fn list_of(kind: ListKind, items: Vec<Value>) -> Value {
+        Value::List(Rc::new(ListObj {
+            items: Tracked::new(items),
+            kind,
+        }))
     }
 
     pub fn tuple(items: Vec<Value>) -> Value {
@@ -276,38 +854,91 @@ impl Value {
     }
 
     pub fn dict(items: Vec<(Value, Value)>) -> Value {
-        Value::Dict(Rc::new(RefCell::new(items)))
+        Value::dict_of(DictKind::Plain, items)
+    }
+
+    pub fn dict_of(kind: DictKind, items: Vec<(Value, Value)>) -> Value {
+        Value::Dict(Rc::new(DictObj {
+            items: Tracked::new(items),
+            kind,
+        }))
     }
 
     /// An independent copy of nested lists and dicts (for stub results,
     /// which must not be shared between calls).
+    /// A copy that shares nothing mutable with the original. Containers
+    /// and objects that refer to each other (or to themselves) are copied
+    /// once each, so cycles and sharing are preserved.
     pub fn deep_copy(&self) -> Value {
+        self.copy_with(&mut std::collections::HashMap::new())
+    }
+
+    fn copy_with(&self, memo: &mut std::collections::HashMap<usize, Value>) -> Value {
         match self {
-            Value::List(l) => Value::list(l.borrow().iter().map(Value::deep_copy).collect()),
-            Value::Dict(d) => Value::dict(
-                d.borrow()
+            Value::List(l) => {
+                let key = Rc::as_ptr(l) as *const u8 as usize;
+                if let Some(v) = memo.get(&key) {
+                    return v.clone();
+                }
+                let out = Value::list_of(l.kind, Vec::new());
+                memo.insert(key, out.clone());
+                let items: Vec<Value> = l.borrow().iter().map(|v| v.copy_with(memo)).collect();
+                if let Value::List(cell) = &out {
+                    *cell.borrow_mut() = items;
+                }
+                out
+            }
+            Value::Dict(d) => {
+                let key = Rc::as_ptr(d) as *const u8 as usize;
+                if let Some(v) = memo.get(&key) {
+                    return v.clone();
+                }
+                let out = Value::dict_of(d.kind.clone(), Vec::new());
+                memo.insert(key, out.clone());
+                let pairs: Vec<(Value, Value)> = d
+                    .borrow()
                     .iter()
-                    .map(|(k, v)| (k.deep_copy(), v.deep_copy()))
-                    .collect(),
+                    .map(|(k, v)| (k.copy_with(memo), v.copy_with(memo)))
+                    .collect();
+                if let Value::Dict(cell) = &out {
+                    *cell.borrow_mut() = pairs;
+                }
+                out
+            }
+            Value::Tuple(items) => Value::tuple(items.iter().map(|v| v.copy_with(memo)).collect()),
+            Value::Set(items, frozen) => Value::Set(
+                Rc::new(Tracked::new(
+                    items.borrow().iter().map(|v| v.copy_with(memo)).collect(),
+                )),
+                *frozen,
             ),
-            Value::Tuple(items) => Value::tuple(items.iter().map(Value::deep_copy).collect()),
-            Value::Object(o) => Value::Object(Rc::new(Object {
-                class: o.class.clone(),
-                kind: o.kind,
-                frozen: o.frozen,
-                eq: o.eq,
-                order: o.order,
-                fields: o.fields.clone(),
-                attrs: RefCell::new(
-                    o.attrs
-                        .borrow()
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.deep_copy()))
-                        .collect(),
-                ),
-                unresolved: o.unresolved,
-                custom: o.custom,
-            })),
+            Value::Object(o) => {
+                let key = Rc::as_ptr(o) as *const u8 as usize;
+                if let Some(v) = memo.get(&key) {
+                    return v.clone();
+                }
+                let out = Rc::new(Object {
+                    class: o.class.clone(),
+                    kind: o.kind,
+                    frozen: o.frozen,
+                    eq: o.eq,
+                    order: o.order,
+                    fields: o.fields.clone(),
+                    attrs: Tracked::new(Vec::new()),
+                    unresolved: o.unresolved,
+                    unknown: std::cell::RefCell::new(o.unknown_list()),
+                    custom: o.custom,
+                });
+                memo.insert(key, Value::Object(out.clone()));
+                let attrs: Vec<(String, Value)> = o
+                    .attrs
+                    .borrow()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.copy_with(memo)))
+                    .collect();
+                *out.attrs.borrow_mut() = attrs;
+                Value::Object(out)
+            }
             other => other.clone(),
         }
     }
@@ -320,9 +951,15 @@ impl Value {
             Value::Float(_) => "float",
             Value::Str(_) => "str",
             Value::Enum(m) => m.class_name(),
+            Value::List(l) if matches!(l.kind, ListKind::Deque(_)) => "deque",
             Value::List(_) => "list",
             Value::Tuple(_) => "tuple",
-            Value::Dict(_) => "dict",
+            Value::Dict(d) => match d.kind {
+                DictKind::Plain => "dict",
+                DictKind::Default(_) => "defaultdict",
+                DictKind::Counter => "Counter",
+                DictKind::Ordered => "OrderedDict",
+            },
             Value::Range(..) => "range",
             Value::View(k, _) => k.name(),
             Value::Object(o) => o.class_name(),
@@ -336,6 +973,14 @@ impl Value {
             Value::Func(_) => "function",
             Value::New(n) => n.class.rsplit('.').next().unwrap_or(&n.class),
             Value::Slice(_) => "slice",
+            Value::Set(_, false) => "set",
+            Value::Set(_, true) => "frozenset",
+            Value::Gen(_) => "generator",
+            Value::Coro(_) => "coroutine",
+            Value::Module(_) => "module",
+            Value::Pattern(_) => "Pattern",
+            Value::Match(_) => "Match",
+            Value::Bytes(_) => "bytes",
         }
     }
 
@@ -348,12 +993,32 @@ impl Value {
             Value::Float(_) => "float",
             Value::Str(_) => "str",
             Value::Enum(_) => "enum",
+            Value::List(l) if l.kind != ListKind::Plain => "deque",
             Value::List(_) => "list",
             Value::Tuple(_) => "tuple",
-            Value::Dict(_) => "dict",
+            Value::Dict(d) => match d.kind {
+                DictKind::Plain => "dict",
+                DictKind::Default(_) => "defaultdict",
+                DictKind::Counter => "Counter",
+                DictKind::Ordered => "OrderedDict",
+            },
             Value::Range(..) => "range",
             Value::View(k, _) => k.name(),
-            Value::Object(_) => "object",
+            // Objects the evaluator builds for the standard library show
+            // their class, as `type(x).__name__` does.
+            Value::Object(o) => match o.class.as_str() {
+                "inspect.FullArgSpec" => "FullArgSpec",
+                UNION_CLASS => "UnionType",
+                "inspect.Signature" => "Signature",
+                "inspect.Parameter" => "Parameter",
+                "io.StringIO" => "StringIO",
+                "io.BytesIO" => "BytesIO",
+                "asyncio.Lock" => "Lock",
+                "asyncio.Event" => "Event",
+                "asyncio.Semaphore" => "Semaphore",
+                "asyncio.BoundedSemaphore" => "BoundedSemaphore",
+                _ => "object",
+            },
             Value::Decimal(_) => "decimal",
             Value::Date(_) => "date",
             Value::DateTime(_) => "datetime",
@@ -363,6 +1028,14 @@ impl Value {
             Value::Func(_) => "function",
             Value::New(_) => "object",
             Value::Slice(_) => "slice",
+            Value::Set(_, false) => "set",
+            Value::Set(_, true) => "frozenset",
+            Value::Gen(_) => "generator",
+            Value::Coro(_) => "coroutine",
+            Value::Module(_) => "module",
+            Value::Pattern(_) => "Pattern",
+            Value::Match(_) => "Match",
+            Value::Bytes(_) => "bytes",
         }
     }
 
@@ -392,6 +1065,10 @@ impl Value {
             Value::Class(_) => true,
             Value::BigInt(_) => true,
             Value::Func(_) | Value::New(_) | Value::Slice(_) => true,
+            Value::Set(items, _) => !items.borrow().is_empty(),
+            Value::Gen(_) | Value::Coro(_) | Value::Module(_) => true,
+            Value::Pattern(_) | Value::Match(_) => true,
+            Value::Bytes(b) => !b.is_empty(),
         }
     }
 
@@ -424,10 +1101,29 @@ impl Value {
                 {
                     return true;
                 }
-                seq(&a.borrow(), &b.borrow(), seen)
+                a.kind == b.kind && seq(&a.borrow(), &b.borrow(), seen)
             }
             (Value::Tuple(a), Value::Tuple(b)) => seq(a, b, seen),
             (Value::View(ka, a), Value::View(kb, b)) => ka == kb && seq(a, b, seen),
+            // Generators: the same function, the items still to come and how
+            // they end.
+            (Value::Gen(a), Value::Gen(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    return true;
+                }
+                let (a, b) = (a.borrow(), b.borrow());
+                a.name == b.name
+                    && a.lazy.is_none()
+                    && b.lazy.is_none()
+                    && a.owner.is_none()
+                    && b.owner.is_none()
+                    && a.end == b.end
+                    && seq(
+                        &a.items[a.pos.min(a.items.len())..],
+                        &b.items[b.pos.min(b.items.len())..],
+                        seen,
+                    )
+            }
             (Value::Object(a), Value::Object(b)) => {
                 if Rc::ptr_eq(a, b)
                     || !seen.insert((
@@ -436,6 +1132,9 @@ impl Value {
                     ))
                 {
                     return true;
+                }
+                if a.has_unknown() || b.has_unknown() {
+                    return false;
                 }
                 let (x, y) = (a.attrs.borrow(), b.attrs.borrow());
                 a.class == b.class
@@ -452,6 +1151,9 @@ impl Value {
                     ))
                 {
                     return true;
+                }
+                if a.kind != b.kind {
+                    return false;
                 }
                 let (a, b) = (a.borrow(), b.borrow());
                 a.len() == b.len()
@@ -485,6 +1187,43 @@ impl Value {
     }
 }
 
+/// Python's `str.isprintable()` for one character, which `repr` keeps
+/// as is: not a control, format, separator (other than space) or
+/// private-use character. Matches CPython for every assigned character of
+/// Unicode 15.1; unassigned ones are kept, where CPython escapes them.
+fn py_printable(c: char) -> bool {
+    const FORMAT: &[(u32, u32)] = &[
+        (0xAD, 0xAD),
+        (0x600, 0x605),
+        (0x61C, 0x61C),
+        (0x6DD, 0x6DD),
+        (0x70F, 0x70F),
+        (0x890, 0x891),
+        (0x8E2, 0x8E2),
+        (0x180E, 0x180E),
+        (0x200B, 0x200F),
+        (0x202A, 0x202E),
+        (0x2060, 0x2064),
+        (0x2066, 0x206F),
+        (0xFEFF, 0xFEFF),
+        (0xFFF9, 0xFFFB),
+        (0x110BD, 0x110BD),
+        (0x110CD, 0x110CD),
+        (0x13430, 0x1343F),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0001, 0xE0001),
+        (0xE0020, 0xE007F),
+    ];
+    let n = c as u32;
+    !(n < 0x20
+        || (0x7f..=0x9f).contains(&n)
+        || (c != ' ' && is_py_space(c))
+        || FORMAT.iter().any(|&(a, b)| (a..=b).contains(&n))
+        || (0xE000..=0xF8FF).contains(&n)
+        || n >= 0xF0000)
+}
+
 /// Python `repr` of a str.
 pub fn str_repr(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') {
@@ -504,13 +1243,11 @@ pub fn str_repr(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c if c.is_control() && (c as u32) <= 0xff => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if !py_printable(c) => match c as u32 {
+                n @ 0..=0xff => out.push_str(&format!("\\x{n:02x}")),
+                n @ 0x100..=0xffff => out.push_str(&format!("\\u{n:04x}")),
+                n => out.push_str(&format!("\\U{n:08x}")),
+            },
             c => out.push(c),
         }
     }
@@ -534,12 +1271,67 @@ fn join_repr(items: &[Value], depth: usize) -> String {
         .join(", ")
 }
 
+/// The items of a Counter in `most_common()` order: by count, largest
+/// first, ties in insertion order (insertion order when counts do not
+/// compare).
+pub fn counts_order(items: &[(Value, Value)]) -> Vec<(Value, Value)> {
+    let mut out = items.to_vec();
+    let comparable = out.iter().all(|(_, v)| {
+        matches!(
+            v,
+            Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::BigInt(_)
+        )
+    }) || out.iter().all(|(_, v)| matches!(v, Value::Str(_)));
+    if !comparable {
+        return out;
+    }
+    out.sort_by(|a, b| {
+        let gt = |x: &Value, y: &Value| {
+            matches!(compare(CmpOp::Gt, x, y), Flow::Value(Value::Bool(true)))
+        };
+        if gt(&b.1, &a.1) {
+            std::cmp::Ordering::Greater
+        } else if gt(&a.1, &b.1) {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    });
+    out
+}
+
 fn repr_at(v: &Value, depth: usize) -> String {
     if depth > MAX_DEPTH {
         return "...".into();
     }
     match v {
-        Value::List(l) => format!("[{}]", join_repr(&l.borrow(), depth)),
+        Value::Bytes(b) => super::bytes::repr(b),
+        Value::List(l) => match l.kind {
+            ListKind::Plain => format!("[{}]", join_repr(&l.borrow(), depth)),
+            ListKind::Deque(None) => format!("deque([{}])", join_repr(&l.borrow(), depth)),
+            ListKind::Deque(Some(n)) => {
+                format!("deque([{}], maxlen={n})", join_repr(&l.borrow(), depth))
+            }
+        },
+        Value::Dict(d) if d.kind != DictKind::Plain => {
+            let pairs = match d.kind {
+                DictKind::Counter => counts_order(&d.borrow()),
+                _ => d.borrow().clone(),
+            };
+            let body = repr_at(&Value::dict(pairs), depth);
+            match &d.kind {
+                DictKind::Default(f) => format!("defaultdict({}, {body})", repr_at(f, depth + 1)),
+                k if d.borrow().is_empty() => format!(
+                    "{}()",
+                    match k {
+                        DictKind::Counter => "Counter",
+                        _ => "OrderedDict",
+                    }
+                ),
+                DictKind::Counter => format!("Counter({body})"),
+                _ => format!("OrderedDict({body})"),
+            }
+        }
         Value::Tuple(items) if items.len() == 1 => format!("({},)", repr_at(&items[0], depth + 1)),
         Value::Tuple(items) => format!("({})", join_repr(items, depth)),
         Value::Dict(d) => format!(
@@ -550,8 +1342,69 @@ fn repr_at(v: &Value, depth: usize) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Value::Gen(g) => match &g.borrow().lazy {
+            Some(Lazy::Count {
+                next,
+                step: Value::Int(1),
+            }) => {
+                format!("count({})", repr_at(next, depth + 1))
+            }
+            Some(Lazy::Count { next, step }) => {
+                format!(
+                    "count({}, {})",
+                    repr_at(next, depth + 1),
+                    repr_at(step, depth + 1)
+                )
+            }
+            Some(Lazy::Repeat(v)) => format!("repeat({})", repr_at(v, depth + 1)),
+            _ => format!("<generator object {}>", g.borrow().name),
+        },
+        Value::Coro(c) => format!(
+            "<coroutine object {}>",
+            c.symbol.rsplit('.').next().unwrap_or(&c.symbol)
+        ),
+        // CPython adds the file path, which differs between checkouts.
+        Value::Module(m) => format!("<module '{m}'>"),
+        Value::Pattern(r) => {
+            let pat = repr_at(&Value::str(&r.pattern), depth + 1);
+            let names = [
+                (super::regex::IGNORECASE, "re.IGNORECASE"),
+                (super::regex::MULTILINE, "re.MULTILINE"),
+                (super::regex::DOTALL, "re.DOTALL"),
+                (super::regex::VERBOSE, "re.VERBOSE"),
+                (super::regex::ASCII, "re.ASCII"),
+            ];
+            let shown: Vec<&str> = names
+                .iter()
+                .filter(|(f, _)| r.flags & f != 0)
+                .map(|(_, n)| *n)
+                .collect();
+            if shown.is_empty() {
+                format!("re.compile({pat})")
+            } else {
+                format!("re.compile({pat}, {})", shown.join("|"))
+            }
+        }
+        Value::Match(m) => format!(
+            "<re.Match object; span=({}, {}), match={}>",
+            m.spans[0].unwrap_or(0),
+            m.spans[1].unwrap_or(0),
+            repr_at(&Value::str(&m.group(0).unwrap_or_default()), depth + 1)
+        ),
         Value::Range(a, b, 1) => format!("range({a}, {b})"),
         Value::Range(a, b, s) => format!("range({a}, {b}, {s})"),
+        // Items in sorted order where they compare (CPython prints small
+        // ints this way; its order for other items follows hashes).
+        Value::Set(items, frozen) => {
+            let items = sorted_set_items(&items.borrow());
+            let body = join_repr(&items, depth);
+            match (frozen, items.is_empty()) {
+                (false, true) => "set()".into(),
+                (true, true) => "frozenset()".into(),
+                (false, false) => format!("{{{body}}}"),
+                (true, false) => format!("frozenset({{{body}}})"),
+            }
+        }
         Value::View(k @ (ViewKind::Keys | ViewKind::Values | ViewKind::Items), items) => {
             format!("{}([{}])", k.name(), join_repr(items, depth))
         }
@@ -568,6 +1421,16 @@ fn repr_at(v: &Value, depth: usize) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Value::Object(o) if is_synthesized(&o.class) => format!(
+            "<{}: {}>",
+            synthesized_label(&o.class),
+            o.attrs
+                .borrow()
+                .iter()
+                .map(|(k, v)| format!("{k}={}", repr_at(v, depth + 1)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Value::Object(o) if o.class.starts_with(EXCEPTION_PREFIX) => match o.get("args") {
             Some(Value::Tuple(args)) if args.len() == 1 => {
                 format!("{}({})", o.class_name(), repr_at(&args[0], depth + 1))
@@ -576,6 +1439,9 @@ fn repr_at(v: &Value, depth: usize) -> String {
             Some(args) => format!("{}{}", o.class_name(), repr_at(&args, depth + 1)),
             None => format!("{}()", o.class_name()),
         },
+        Value::Object(o) if o.class == UNION_CLASS => {
+            union_repr(o).unwrap_or_else(|| format!("<{} object>", o.class))
+        }
         Value::Object(o) => format!("<{} object>", o.class),
         Value::Decimal(d) => format!("Decimal('{}')", d.to_sci_string()),
         Value::Date(d) => dates::date_repr(*d),
@@ -616,8 +1482,7 @@ impl fmt::Display for ScalarRepr<'_> {
             Value::Float(x) if x.is_infinite() => {
                 write!(f, "{}", if *x > 0.0 { "inf" } else { "-inf" })
             }
-            Value::Float(x) if x.fract() == 0.0 && x.abs() < 1e16 => write!(f, "{x:.1}"),
-            Value::Float(x) => write!(f, "{x:?}"),
+            Value::Float(x) => write!(f, "{}", float_repr(*x)),
             Value::Str(s) => write!(f, "{}", str_repr(s)),
             Value::Enum(m) => match &m.value {
                 Some(v) => write!(f, "<{}.{}: {v}>", m.class_name(), m.name),
@@ -628,10 +1493,73 @@ impl fmt::Display for ScalarRepr<'_> {
     }
 }
 
+/// CPython `repr(float)` for a finite value: the shortest round-trip digits,
+/// positional for 1e-4 <= |x| < 1e16, otherwise `d.ddde+XX`.
+fn float_repr(x: f64) -> String {
+    let sci = format!("{x:e}");
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let (sign, mantissa) = match mantissa.strip_prefix('-') {
+        Some(m) => ("-", m),
+        None => ("", mantissa),
+    };
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    if (-4..16).contains(&exp) {
+        let point = exp + 1;
+        let body = if point <= 0 {
+            format!("0.{}{digits}", "0".repeat((-point) as usize))
+        } else if point as usize >= digits.len() {
+            format!("{digits}{}.0", "0".repeat(point as usize - digits.len()))
+        } else {
+            format!(
+                "{}.{}",
+                &digits[..point as usize],
+                &digits[point as usize..]
+            )
+        };
+        format!("{sign}{body}")
+    } else {
+        let mantissa = match digits.len() {
+            1 => digits,
+            _ => format!("{}.{}", &digits[..1], &digits[1..]),
+        };
+        let esign = if exp < 0 { '-' } else { '+' };
+        format!("{sign}{mantissa}e{esign}{:02}", exp.abs())
+    }
+}
+
+/// A value whose repr includes an object address in CPython (functions,
+/// generators, coroutines, directly or inside containers).
+pub fn shows_address(v: &Value, depth: usize) -> bool {
+    if depth > 20 {
+        return false;
+    }
+    match v {
+        Value::Gen(g) => !matches!(g.borrow().lazy, Some(Lazy::Count { .. } | Lazy::Repeat(_))),
+        Value::Func(_) | Value::Coro(_) | Value::Module(_) => true,
+        Value::List(l) => l.borrow().iter().any(|x| shows_address(x, depth + 1)),
+        Value::Tuple(items) => items.iter().any(|x| shows_address(x, depth + 1)),
+        Value::Set(items, _) => items.borrow().iter().any(|x| shows_address(x, depth + 1)),
+        Value::Dict(d) => {
+            matches!(&d.kind, DictKind::Default(f) if shows_address(f, depth + 1))
+                || d.borrow()
+                    .iter()
+                    .any(|(k, x)| shows_address(k, depth + 1) || shows_address(x, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 /// Python `str(v)`; `None` when it depends on something not modeled.
 pub fn to_str(v: &Value) -> Option<String> {
+    if shows_address(v, 0) {
+        return None;
+    }
     match v {
         Value::Str(s) => Some(s.to_string()),
+        Value::Bytes(b) => Some(super::bytes::repr(b)),
+        // `inspect.Parameter.KEYWORD_ONLY` formats as its name.
+        Value::Enum(m) if m.class == "inspect._ParameterKind" => Some(m.name.clone()),
         Value::Enum(m) => match m.kind {
             // Python 3.11+: IntEnum/StrEnum format as their value; plain Enum
             // and mixins as `Class.MEMBER`.
@@ -643,13 +1571,26 @@ pub fn to_str(v: &Value) -> Option<String> {
         // str() of a dataclass/NamedTuple is its repr; a plain object's
         // repr has an address, which is not reproducible.
         // str() of a builtin exception: its message.
+        Value::Object(o) if o.class.starts_with(EXCEPTION_PREFIX) && o.has_unknown() => None,
         Value::Object(o) if o.class.starts_with(EXCEPTION_PREFIX) => match o.get("args") {
             Some(Value::Tuple(args)) if args.is_empty() => Some(String::new()),
+            // KeyError shows its key as a repr.
+            Some(Value::Tuple(args)) if args.len() == 1 && o.class_name() == "KeyError" => {
+                Some(repr_at(&args[0], 0))
+            }
             Some(Value::Tuple(args)) if args.len() == 1 => to_str(&args[0]),
+            Some(Value::Tuple(args))
+                if matches!(o.class_name(), "UnicodeEncodeError" | "UnicodeDecodeError") =>
+            {
+                super::bytes::unicode_error_str(o.class_name(), &args)
+            }
             Some(args) => Some(args.to_string()),
             None => Some(String::new()),
         },
+        Value::Object(o) if o.class == UNION_CLASS => union_repr(o),
         Value::Object(o) if o.kind == ObjectKind::Plain => None,
+        // CPython names these after their C modules (`<class '_io.StringIO'>`).
+        Value::Class(c) if c.starts_with("io.") => None,
         Value::Decimal(d) => Some(d.to_sci_string()),
         Value::Date(d) => Some(d.to_string()),
         Value::DateTime(d) => Some(d.to_string()),
@@ -658,8 +1599,99 @@ pub fn to_str(v: &Value) -> Option<String> {
     }
 }
 
+/// `x ** y` with a float operand (CPython's float_pow).
+fn float_pow(x: f64, y: f64) -> Flow {
+    if x == 0.0 && y < 0.0 {
+        return raise(
+            "ZeroDivisionError",
+            "0.0 cannot be raised to a negative power",
+        );
+    }
+    if x < 0.0 && y.is_finite() && y.fract() != 0.0 {
+        return unknown(
+            "a negative number to a fractional power is complex, which is outside the subset",
+        );
+    }
+    let r = x.powf(y);
+    if r.is_infinite() && x.is_finite() && y.is_finite() {
+        return raise("OverflowError", "(34, 'Numerical result out of range')");
+    }
+    Flow::Value(Value::Float(r))
+}
+
+/// Class of `X | Y` on types (Python 3.10+).
+pub const UNION_CLASS: &str = "types.UnionType";
+const UNION_ARGS: &str = "\u{0}args";
+
+/// Members of a type union, or the type itself; `None` stands for
+/// `NoneType`. Values that are not types give `None`.
+pub fn union_members(v: &Value) -> Option<Vec<Value>> {
+    match v {
+        Value::Class(_) | Value::None => Some(vec![v.clone()]),
+        Value::Object(o) if o.class == UNION_CLASS => match o.get(UNION_ARGS) {
+            Some(Value::Tuple(items)) => Some(items.to_vec()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `a | b` on types: a `types.UnionType` with the members in order and
+/// without repeats; `None | None` is not a union.
+pub fn type_union(a: &Value, b: &Value) -> Option<Value> {
+    let (x, y) = (union_members(a)?, union_members(b)?);
+    if matches!((a, b), (Value::None, Value::None)) {
+        return None;
+    }
+    let mut members: Vec<Value> = Vec::new();
+    for m in x.into_iter().chain(y) {
+        let dup = members.iter().any(|e| match (e, &m) {
+            (Value::Class(p), Value::Class(q)) => p == q,
+            (Value::None, Value::None) => true,
+            _ => false,
+        });
+        if !dup {
+            members.push(m);
+        }
+    }
+    // `int | int` is `int`.
+    if members.len() == 1 {
+        return members.pop();
+    }
+    let u = plain_object(UNION_CLASS);
+    if let Value::Object(o) = &u {
+        o.set(UNION_ARGS, Value::Tuple(members.into()));
+    }
+    Some(u)
+}
+
+fn union_repr(o: &Object) -> Option<String> {
+    let Some(Value::Tuple(items)) = o.get(UNION_ARGS) else {
+        return None;
+    };
+    let names: Vec<String> = items
+        .iter()
+        .map(|m| match m {
+            Value::Class(c) => c.to_string(),
+            _ => "None".to_owned(),
+        })
+        .collect();
+    Some(names.join(" | "))
+}
+
 /// `&`, `|`, `^`, `<<`, `>>` on ints and bools.
 pub fn bitop(op: &str, a: &Value, b: &Value) -> Flow {
+    if op == "|"
+        && let Some(u) = type_union(a, b)
+    {
+        return Flow::Value(u);
+    }
+    if let (Value::Set(x, frozen), Value::Set(y, _)) = (a, b)
+        && matches!(op, "|" | "&" | "-" | "^")
+    {
+        let (x, y) = (x.borrow().clone(), y.borrow().clone());
+        return set_op(op, &x, &y, *frozen);
+    }
     let int = |v: &Value| -> Option<BigInt> {
         match v {
             Value::Int(i) => Some(BigInt::from(*i)),
@@ -721,16 +1753,121 @@ pub fn bitop(op: &str, a: &Value, b: &Value) -> Flow {
     Flow::Value(int_value(r))
 }
 
+/// Whether a value holds an object with an attribute the run does not know.
+pub fn holds_unknown_attr(v: &Value) -> bool {
+    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        let mut first = |p: usize| {
+            if seen.contains(&p) {
+                false
+            } else {
+                seen.push(p);
+                true
+            }
+        };
+        match v {
+            Value::Object(o) => {
+                first(Rc::as_ptr(o) as *const u8 as usize)
+                    && (o.has_unknown()
+                        || o.attrs
+                            .borrow()
+                            .iter()
+                            .any(|(_, x)| walk(x, depth + 1, seen)))
+            }
+            Value::List(l) => {
+                first(Rc::as_ptr(l) as *const u8 as usize)
+                    && l.borrow().iter().any(|x| walk(x, depth + 1, seen))
+            }
+            Value::Dict(d) => {
+                first(Rc::as_ptr(d) as *const u8 as usize)
+                    && d.borrow()
+                        .iter()
+                        .any(|(k, x)| walk(k, depth + 1, seen) || walk(x, depth + 1, seen))
+            }
+            Value::Tuple(items) | Value::View(_, items) => {
+                items.iter().any(|x| walk(x, depth + 1, seen))
+            }
+            Value::Set(items, _) => items.borrow().iter().any(|x| walk(x, depth + 1, seen)),
+            Value::Gen(g) => g.borrow().items.iter().any(|x| walk(x, depth + 1, seen)),
+            _ => false,
+        }
+    }
+    walk(v, 0, &mut Vec::new())
+}
+
+/// Class prefix of objects exploration builds for parameters from the
+/// attributes a function reads (duck-typed inputs).
+pub const SYNTHESIZED_PREFIX: &str = "<input>.";
+
+pub fn is_synthesized(class: &str) -> bool {
+    class.starts_with(SYNTHESIZED_PREFIX)
+}
+
+/// `<input>.config` -> `config`.
+pub fn synthesized_label(class: &str) -> &str {
+    class.strip_prefix(SYNTHESIZED_PREFIX).unwrap_or(class)
+}
+
+/// An object with exactly these attributes.
+pub fn synthesized_object(label: &str, attrs: Vec<(String, Value)>) -> Value {
+    Value::Object(Rc::new(Object {
+        class: format!("{SYNTHESIZED_PREFIX}{label}"),
+        kind: ObjectKind::Plain,
+        frozen: false,
+        eq: false,
+        order: false,
+        fields: Vec::new(),
+        attrs: Tracked::new(attrs),
+        unresolved: false,
+        unknown: Default::default(),
+        custom: false,
+    }))
+}
+
 /// Class prefix of builtin exception instances (`except ValueError as e`).
 pub const EXCEPTION_PREFIX: &str = "<exception>.";
 
 /// A builtin exception instance with one message argument (none if empty).
 pub fn exception_object(name: &str, msg: &str) -> Value {
-    let args = if msg.is_empty() {
-        Value::tuple(Vec::new())
+    if msg.is_empty() {
+        exception_with_args(name, Vec::new())
     } else {
-        Value::tuple(vec![Value::str(msg)])
-    };
+        exception_with_args(name, vec![Value::str(msg)])
+    }
+}
+
+/// An instance of a class without fields (`object()`), compared by identity.
+pub fn plain_object(class: &str) -> Value {
+    Value::Object(Rc::new(Object {
+        class: class.to_owned(),
+        kind: ObjectKind::Plain,
+        frozen: false,
+        eq: false,
+        order: false,
+        fields: Vec::new(),
+        attrs: Tracked::new(Vec::new()),
+        unresolved: false,
+        unknown: Default::default(),
+        custom: false,
+    }))
+}
+
+/// A builtin exception object with the given `args`.
+pub fn exception_with_args(name: &str, args: Vec<Value>) -> Value {
+    let mut attrs = Vec::new();
+    // `UnicodeDecodeError(encoding, object, start, end, reason)` keeps its
+    // arguments as attributes too.
+    if matches!(name, "UnicodeEncodeError" | "UnicodeDecodeError") && args.len() == 5 {
+        for (k, v) in ["encoding", "object", "start", "end", "reason"]
+            .into_iter()
+            .zip(&args)
+        {
+            attrs.push((k.to_owned(), v.clone()));
+        }
+    }
+    attrs.insert(0, ("args".into(), Value::tuple(args)));
     Value::Object(Rc::new(Object {
         class: format!("{EXCEPTION_PREFIX}{name}"),
         kind: ObjectKind::Plain,
@@ -738,8 +1875,9 @@ pub fn exception_object(name: &str, msg: &str) -> Value {
         eq: false,
         order: false,
         fields: Vec::new(),
-        attrs: RefCell::new(vec![("args".into(), args)]),
+        attrs: Tracked::new(attrs),
         unresolved: false,
+        unknown: Default::default(),
         custom: false,
     }))
 }
@@ -753,6 +1891,19 @@ fn as_int(v: &Value) -> Option<i64> {
     }
 }
 
+/// A slice bound: big ints are clipped, as CPython clips them to the
+/// size limit, far beyond any sequence the subset holds.
+pub fn slice_int(v: &Value) -> Option<i64> {
+    match v {
+        Value::BigInt(b) => Some(if b.sign() == num_bigint::Sign::Minus {
+            -(1 << 62)
+        } else {
+            1 << 62
+        }),
+        other => as_int(other),
+    }
+}
+
 fn is_number(v: &Value) -> bool {
     matches!(
         v,
@@ -761,6 +1912,21 @@ fn is_number(v: &Value) -> bool {
 }
 
 const EXACT_F64_INT: i64 = 1 << 53;
+
+/// Float view of a number for arithmetic with a float: ints are rounded to
+/// the nearest float like CPython's int-to-float conversion.
+fn as_float_rounded(v: &Value) -> Result<f64, Flow> {
+    match v {
+        Value::BigInt(b) => match b.to_f64().filter(|f| f.is_finite()) {
+            Some(f) => Ok(f),
+            None => Err(raise("OverflowError", "int too large to convert to float")),
+        },
+        _ => match as_int(v) {
+            Some(i) => Ok(i as f64),
+            None => as_float(v),
+        },
+    }
+}
 
 /// Float view of a number. Ints are converted only when the conversion is
 /// exact; otherwise CPython's arbitrary-precision behavior could differ.
@@ -827,6 +1993,10 @@ fn repeat(s: &str, n: i64) -> Flow {
 }
 
 pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
+    if let (BinOp::Sub, Value::Set(x, frozen), Value::Set(y, _)) = (op, a, b) {
+        let (x, y) = (x.borrow().clone(), y.borrow().clone());
+        return set_op("-", &x, &y, *frozen);
+    }
     let (ua, ub) = match (a.underlying(), b.underlying()) {
         (Ok(x), Ok(y)) => (x, y),
         (Err(e), _) | (_, Err(e)) => return e,
@@ -838,6 +2008,15 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
         return flow;
     }
     match (ua, ub) {
+        (Value::Bytes(x), y) if matches!(op, BinOp::Add) => return super::bytes::binop_add(x, y),
+        (Value::Bytes(x), n) | (n, Value::Bytes(x))
+            if matches!(op, BinOp::Mul) && as_int(n).is_some() =>
+        {
+            return super::bytes::repeat(x, as_int(n).unwrap_or(0));
+        }
+        (Value::Bytes(_), _) | (_, Value::Bytes(_)) if matches!(op, BinOp::Mod) => {
+            return unknown("bytes % formatting is outside the subset");
+        }
         (Value::Str(x), Value::Str(y)) => {
             return match op {
                 BinOp::Add if x.len() + y.len() <= MAX_STR_LEN => {
@@ -875,7 +2054,11 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
         return int_binop(op, a, b);
     }
     if matches!(op, BinOp::Pow) {
-        return unknown("float powers are outside the simulation subset");
+        let (x, y) = match (as_float_rounded(a), as_float_rounded(b)) {
+            (Ok(x), Ok(y)) => (x, y),
+            (Err(e), _) | (_, Err(e)) => return e,
+        };
+        return float_pow(x, y);
     }
     if let (Some(x), Some(y)) = (as_int(a), as_int(b)) {
         let r = match op {
@@ -911,7 +2094,8 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
             None => unknown("integer overflow beyond i64 (CPython has arbitrary precision)"),
         };
     }
-    let (x, y) = match (as_float(a), as_float(b)) {
+    // A float operand: the int is rounded to a float, as in CPython.
+    let (x, y) = match (as_float_rounded(a), as_float_rounded(b)) {
         (Ok(x), Ok(y)) => (x, y),
         (Err(e), _) | (_, Err(e)) => return e,
     };
@@ -921,7 +2105,7 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
         BinOp::Mul => Flow::Value(Value::Float(x * y)),
         BinOp::Div if y == 0.0 => raise("ZeroDivisionError", "float division by zero"),
         BinOp::Div => Flow::Value(Value::Float(x / y)),
-        BinOp::Pow => unknown("float powers are outside the simulation subset"),
+        BinOp::Pow => float_pow(x, y),
         BinOp::FloorDiv | BinOp::Mod if y == 0.0 => raise(
             "ZeroDivisionError",
             if matches!(op, BinOp::FloorDiv) {
@@ -960,7 +2144,7 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CmpOp {
     Lt,
     LtE,
@@ -989,7 +2173,56 @@ pub fn equals(a: &Value, b: &Value) -> Result<bool, Flow> {
     }
 }
 
+/// Set items in a canonical order: sorted when they compare, else by repr.
+fn sorted_set_items(items: &[Value]) -> Vec<Value> {
+    let mut out = items.to_vec();
+    let comparable = out
+        .windows(2)
+        .all(|w| matches!(compare(CmpOp::Lt, &w[0], &w[1]), Flow::Value(_)));
+    if comparable {
+        out.sort_by(|x, y| match compare(CmpOp::Lt, x, y) {
+            Flow::Value(Value::Bool(true)) => std::cmp::Ordering::Less,
+            _ => match compare(CmpOp::Lt, y, x) {
+                Flow::Value(Value::Bool(true)) => std::cmp::Ordering::Greater,
+                _ => std::cmp::Ordering::Equal,
+            },
+        });
+    } else {
+        out.sort_by_key(|v| v.to_string());
+    }
+    out
+}
+
 pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
+    // Sets: equality ignores order and kind; ordering is subset testing.
+    if let (Value::Set(x, _), Value::Set(y, _)) = (a, b) {
+        let (x, y) = (x.borrow().clone(), y.borrow().clone());
+        let sub = |p: &[Value], q: &[Value]| set_subset(p, q);
+        let r = match op {
+            CmpOp::Eq | CmpOp::NotEq => {
+                let eq = x.len() == y.len()
+                    && match sub(&x, &y) {
+                        Ok(b) => b,
+                        Err(e) => return e,
+                    };
+                eq == matches!(op, CmpOp::Eq)
+            }
+            CmpOp::LtE | CmpOp::Lt => match sub(&x, &y) {
+                Ok(b) => b && (op == CmpOp::LtE || x.len() < y.len()),
+                Err(e) => return e,
+            },
+            _ => match sub(&y, &x) {
+                Ok(b) => b && (op == CmpOp::GtE || y.len() < x.len()),
+                Err(e) => return e,
+            },
+        };
+        return Flow::Value(Value::Bool(r));
+    }
+    if matches!(a, Value::Set(..)) != matches!(b, Value::Set(..))
+        && matches!(op, CmpOp::Eq | CmpOp::NotEq)
+    {
+        return Flow::Value(Value::Bool(op == CmpOp::NotEq));
+    }
     let ordering = matches!(op, CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE);
     let result =
         |eq: bool| Flow::Value(Value::Bool(if matches!(op, CmpOp::Eq) { eq } else { !eq }));
@@ -1049,12 +2282,31 @@ pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
         }
         return result(matches!((a, b), (Value::Class(x), Value::Class(y)) if x == y));
     }
+    if matches!(a, Value::Module(_)) || matches!(b, Value::Module(_)) {
+        if ordering {
+            return compare_objects_unsupported(op, a, b);
+        }
+        return result(matches!((a, b), (Value::Module(x), Value::Module(y)) if x == y));
+    }
+    if matches!(a, Value::Pattern(_) | Value::Match(_))
+        || matches!(b, Value::Pattern(_) | Value::Match(_))
+    {
+        if ordering {
+            return compare_objects_unsupported(op, a, b);
+        }
+        return result(match (a, b) {
+            (Value::Pattern(x), Value::Pattern(y)) => x == y,
+            (Value::Match(x), Value::Match(y)) => Rc::ptr_eq(x, y),
+            _ => false,
+        });
+    }
     if is_container(a) || is_container(b) {
         return compare_containers(op, a, b, 0);
     }
     match (a, b) {
         (Value::None, Value::None) if !ordering => return result(true),
         (Value::Str(x), Value::Str(y)) => return Flow::Value(Value::Bool(ordered(op, x, y))),
+        (Value::Bytes(x), Value::Bytes(y)) => return Flow::Value(Value::Bool(ordered(op, x, y))),
         (x, y) if !is_number(x) || !is_number(y) => {
             return if ordering {
                 not_supported()
@@ -1106,6 +2358,11 @@ pub fn identical(a: &Value, b: &Value) -> Flow {
         }
         (Value::Object(x), Value::Object(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
         (Value::Class(x), Value::Class(y)) => Flow::Value(Value::Bool(x == y)),
+        (Value::Module(x), Value::Module(y)) => Flow::Value(Value::Bool(x == y)),
+        // `re.compile` caches patterns: the same text and flags give the
+        // same object.
+        (Value::Pattern(x), Value::Pattern(y)) => Flow::Value(Value::Bool(x == y)),
+        (Value::Match(x), Value::Match(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
         (Value::Func(x), Value::Func(y)) => Flow::Value(Value::Bool(
             Rc::ptr_eq(x, y) || (x.symbol == y.symbol && x.bound.is_none() && y.bound.is_none()),
         )),
@@ -1188,27 +2445,60 @@ pub fn min_max(is_min: bool, items: &[Value]) -> Flow {
     Flow::Value(best.clone())
 }
 
-/// ASCII-only str methods with exact CPython results.
+/// Python's `str.isspace()` for one character: Unicode White_Space plus
+/// the ASCII separators U+001C..U+001F.
+pub fn is_py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// str methods with exact CPython results (case mappings ASCII only).
 pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
     let ascii = s.is_ascii();
     match (method, args) {
         ("lower" | "casefold", []) if ascii => Flow::Value(Value::str(&s.to_ascii_lowercase())),
         ("upper", []) if ascii => Flow::Value(Value::str(&s.to_ascii_uppercase())),
-        ("strip", []) if ascii => Flow::Value(Value::str(s.trim_matches(is_py_ascii_space))),
-        ("lstrip", []) if ascii => Flow::Value(Value::str(s.trim_start_matches(is_py_ascii_space))),
-        ("rstrip", []) if ascii => Flow::Value(Value::str(s.trim_end_matches(is_py_ascii_space))),
-        ("split", []) if ascii => Flow::Value(Value::list(
-            s.split(is_py_ascii_space)
+        ("strip", []) => Flow::Value(Value::str(s.trim_matches(is_py_space))),
+        ("lstrip", []) => Flow::Value(Value::str(s.trim_start_matches(is_py_space))),
+        ("rstrip", []) => Flow::Value(Value::str(s.trim_end_matches(is_py_space))),
+        ("split", []) => Flow::Value(Value::list(
+            s.split(is_py_space)
                 .filter(|x| !x.is_empty())
                 .map(Value::str)
                 .collect(),
         )),
-        ("split", [Value::None]) if ascii => str_method(s, "split", &[]),
+        ("split", [Value::None]) => str_method(s, "split", &[]),
         ("split", [sep]) => match as_str(sep) {
             Some("") => raise("ValueError", "empty separator"),
             Some(sep) => Flow::Value(Value::list(s.split(sep).map(Value::str).collect())),
             None => unknown("split with a non-str separator is outside the subset"),
         },
+        ("replace", [a, b] | [a, b, Value::Int(_)])
+            if as_str(a) == Some("") && as_str(b).is_some() =>
+        {
+            let b = as_str(b).unwrap_or_default();
+            let limit = match args.get(2) {
+                Some(Value::Int(n)) if *n >= 0 => *n as usize,
+                _ => usize::MAX,
+            };
+            let mut out = String::new();
+            let mut done = 0;
+            for c in s.chars() {
+                if done < limit {
+                    out.push_str(b);
+                    done += 1;
+                }
+                out.push(c);
+            }
+            if done < limit {
+                out.push_str(b);
+            }
+            if out.len() > MAX_STR_LEN {
+                return unknown(format!(
+                    "strings longer than {MAX_STR_LEN} bytes are outside the subset"
+                ));
+            }
+            Flow::Value(Value::str(&out))
+        }
         ("replace", [a, b]) => match (as_str(a), as_str(b)) {
             (Some(a), Some(b)) if !a.is_empty() => {
                 let out = s.replace(a, b);
@@ -1243,7 +2533,7 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
             Ok(items) => join(s, &items),
             Err(e) => e,
         },
-        ("strip" | "lstrip" | "rstrip", [Value::None]) if ascii => str_method(s, method, &[]),
+        ("strip" | "lstrip" | "rstrip", [Value::None]) => str_method(s, method, &[]),
         ("strip" | "lstrip" | "rstrip", [c]) => match as_str(c) {
             Some(chars) => {
                 let set = |ch: char| chars.contains(ch);
@@ -1255,6 +2545,49 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
             }
             None => raise("TypeError", &format!("{method} arg must be None or str")),
         },
+        ("find" | "rfind" | "index" | "rindex" | "count", [sub, rest @ ..])
+            if rest.len() <= 2 && !rest.is_empty() =>
+        {
+            // `s.find(sub, start, end)`: search s[start:end] and report
+            // positions in s.
+            let n = s.chars().count() as i64;
+            let bound = |v: Option<&Value>, default: i64| -> Option<i64> {
+                match v {
+                    None | Some(Value::None) => Some(default),
+                    Some(x) => slice_int(x).map(|i| if i < 0 { (i + n).max(0) } else { i.min(n) }),
+                }
+            };
+            let (Some(start), Some(end)) = (bound(rest.first(), 0), bound(rest.get(1), n)) else {
+                return raise(
+                    "TypeError",
+                    "slice indices must be integers or None or have an __index__ method",
+                );
+            };
+            let Some(sub_s) = as_str(sub) else {
+                return raise(
+                    "TypeError",
+                    &format!("must be str, not {}", sub.type_name()),
+                );
+            };
+            if start > end {
+                return match method {
+                    "count" => Flow::Value(Value::Int(0)),
+                    "find" | "rfind" => Flow::Value(Value::Int(-1)),
+                    _ => raise("ValueError", "substring not found"),
+                };
+            }
+            let window: String = s
+                .chars()
+                .skip(start as usize)
+                .take((end - start) as usize)
+                .collect();
+            match str_method(&window, method, &[Value::str(sub_s)]) {
+                Flow::Value(Value::Int(i)) if method != "count" && i >= 0 => {
+                    Flow::Value(Value::Int(i + start))
+                }
+                other => other,
+            }
+        }
         ("find" | "rfind" | "index" | "rindex" | "count", [sub]) => {
             let Some(sub) = as_str(sub) else {
                 return raise(
@@ -1300,9 +2633,64 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                 &format!("must be str, not {}", sep.type_name()),
             ),
         },
+        ("istitle", []) if ascii => {
+            // Uppercase only after uncased characters, lowercase only after
+            // cased ones, and at least one cased character.
+            let (mut cased, mut prev_cased, mut ok) = (false, false, true);
+            for b in s.bytes() {
+                if b.is_ascii_uppercase() {
+                    ok &= !prev_cased;
+                    prev_cased = true;
+                    cased = true;
+                } else if b.is_ascii_lowercase() {
+                    ok &= prev_cased;
+                    prev_cased = true;
+                    cased = true;
+                } else {
+                    prev_cased = false;
+                }
+            }
+            Flow::Value(Value::Bool(ok && cased))
+        }
+        ("isidentifier", []) if ascii => Flow::Value(Value::Bool(
+            s.bytes()
+                .next()
+                .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+                && s.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric()),
+        )),
+        ("isprintable", []) if ascii => {
+            Flow::Value(Value::Bool(s.bytes().all(|b| (0x20..0x7f).contains(&b))))
+        }
+        ("isascii", []) => Flow::Value(Value::Bool(ascii)),
+        ("isspace", []) => Flow::Value(Value::Bool(!s.is_empty() && s.chars().all(is_py_space))),
+        ("islower" | "isupper" | "istitle", []) if !ascii => {
+            match super::unicode::predicate(s, method) {
+                Some(b) => Flow::Value(Value::Bool(b)),
+                None => unknown(format!(
+                    "str.{method}() of characters whose case data differ between Unicode versions is outside the subset"
+                )),
+            }
+        }
+        ("lower" | "upper" | "swapcase" | "title" | "capitalize", []) if !ascii => {
+            let r = match method {
+                "lower" => super::unicode::lower(s),
+                "upper" => super::unicode::upper(s),
+                "swapcase" => super::unicode::swapcase(s),
+                "title" => super::unicode::title(s),
+                _ => super::unicode::capitalize(s),
+            };
+            match r {
+                Some(out) if out.len() <= MAX_STR_LEN => Flow::Value(Value::str(&out)),
+                Some(_) => unknown(format!(
+                    "strings longer than {MAX_STR_LEN} bytes are outside the subset"
+                )),
+                None => unknown(format!(
+                    "str.{method}() of these characters is outside the subset (Unicode version differences, capital sigma)"
+                )),
+            }
+        }
         (
-            "isdigit" | "isalpha" | "isalnum" | "isspace" | "islower" | "isupper" | "isdecimal"
-            | "isnumeric",
+            "isdigit" | "isalpha" | "isalnum" | "islower" | "isupper" | "isdecimal" | "isnumeric",
             [],
         ) if ascii => {
             let r = match method {
@@ -1311,7 +2699,6 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                 }
                 "isalpha" => !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic()),
                 "isalnum" => !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()),
-                "isspace" => !s.is_empty() && s.chars().all(is_py_ascii_space),
                 "islower" => {
                     s.bytes().any(|b| b.is_ascii_lowercase())
                         && !s.bytes().any(|b| b.is_ascii_uppercase())
@@ -1404,18 +2791,36 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
         ("split" | "rsplit", [sep, Value::Int(max)]) => {
             let max = if *max < 0 { usize::MAX } else { *max as usize };
             match sep {
-                Value::None if ascii => {
-                    // Whitespace split with a limit.
-                    let words: Vec<&str> = s
-                        .split(is_py_ascii_space)
-                        .filter(|x| !x.is_empty())
-                        .collect();
-                    if words.len() <= max + 1 {
-                        return Flow::Value(Value::list(
-                            words.into_iter().map(Value::str).collect(),
-                        ));
+                Value::None => {
+                    // Whitespace split with a limit: the rest after `max`
+                    // splits keeps its inner and far-side whitespace.
+                    let ws = is_py_space;
+                    let mut out: Vec<&str> = Vec::new();
+                    if method == "split" {
+                        let mut rest = s.trim_start_matches(ws);
+                        while !rest.is_empty() {
+                            if out.len() == max {
+                                out.push(rest);
+                                break;
+                            }
+                            let end = rest.find(ws).unwrap_or(rest.len());
+                            out.push(&rest[..end]);
+                            rest = rest[end..].trim_start_matches(ws);
+                        }
+                    } else {
+                        let mut rest = s.trim_end_matches(ws);
+                        while !rest.is_empty() {
+                            if out.len() == max {
+                                out.push(rest);
+                                break;
+                            }
+                            let start = rest.rfind(ws).map_or(0, |i| i + 1);
+                            out.push(&rest[start..]);
+                            rest = rest[..start].trim_end_matches(ws);
+                        }
+                        out.reverse();
                     }
-                    unknown("split(None, maxsplit) beyond the limit is outside the subset")
+                    Flow::Value(Value::list(out.into_iter().map(Value::str).collect()))
                 }
                 other => match as_str(other) {
                     Some("") => raise("ValueError", "empty separator"),
@@ -1435,19 +2840,31 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
         }
         ("rsplit", []) => str_method(s, "split", &[]),
         ("rsplit", [sep]) => str_method(s, "rsplit", &[sep.clone(), Value::Int(-1)]),
-        ("splitlines", []) if ascii => {
+        ("splitlines", [] | [_]) => {
+            // `splitlines(True)` keeps the line endings.
+            let keep = args.first().is_some_and(Value::truthy);
             let mut out = Vec::new();
             let mut cur = String::new();
             let mut chars = s.chars().peekable();
             while let Some(c) = chars.next() {
                 match c {
                     '\r' => {
+                        if keep {
+                            cur.push('\r');
+                        }
                         if chars.peek() == Some(&'\n') {
                             chars.next();
+                            if keep {
+                                cur.push('\n');
+                            }
                         }
                         out.push(Value::str(&std::mem::take(&mut cur)));
                     }
-                    '\n' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' => {
+                    '\n' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}'
+                    | '\u{2029}' => {
+                        if keep {
+                            cur.push(c);
+                        }
                         out.push(Value::str(&std::mem::take(&mut cur)))
                     }
                     c => cur.push(c),
@@ -1457,6 +2874,35 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                 out.push(Value::str(&cur));
             }
             Flow::Value(Value::list(out))
+        }
+        ("startswith" | "endswith", [p, rest @ ..]) if !rest.is_empty() && rest.len() <= 2 => {
+            let n = s.chars().count() as i64;
+            let bound = |v: Option<&Value>, default: i64| -> Option<i64> {
+                match v {
+                    None | Some(Value::None) => Some(default),
+                    Some(x) => slice_int(x).map(|i| if i < 0 { (i + n).max(0) } else { i }),
+                }
+            };
+            let (Some(start), Some(end)) = (bound(rest.first(), 0), bound(rest.get(1), n)) else {
+                return raise(
+                    "TypeError",
+                    "slice indices must be integers or None or have an __index__ method",
+                );
+            };
+            if start > n || start > end.min(n) {
+                // Still validates the prefix argument.
+                return match str_method("", method, std::slice::from_ref(p)) {
+                    Flow::Value(_) => Flow::Value(Value::Bool(false)),
+                    other => other,
+                };
+            }
+            let end = end.min(n);
+            let window: String = s
+                .chars()
+                .skip(start as usize)
+                .take((end - start) as usize)
+                .collect();
+            str_method(&window, method, std::slice::from_ref(p))
         }
         ("startswith" | "endswith", [p]) => {
             let prefixes: Vec<&str> = match p {
@@ -1491,18 +2937,38 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
             });
             Flow::Value(Value::Bool(hit))
         }
+        ("expandtabs", [] | [Value::Int(_)] | [Value::Bool(_)]) => {
+            let size = args.first().and_then(as_int).unwrap_or(8);
+            let mut out = String::new();
+            let mut column: i64 = 0;
+            for c in s.chars() {
+                match c {
+                    '\t' => {
+                        if size > 0 {
+                            let n = size - column % size;
+                            out.extend(std::iter::repeat_n(' ', n as usize));
+                            column += n;
+                        }
+                    }
+                    '\n' | '\r' => {
+                        out.push(c);
+                        column = 0;
+                    }
+                    c => {
+                        out.push(c);
+                        column += 1;
+                    }
+                }
+                if out.len() > MAX_STR_LEN {
+                    return unknown("strings longer than the limit are outside the subset");
+                }
+            }
+            Flow::Value(Value::str(&out))
+        }
         _ => unknown(format!(
             "str.{method}() with these arguments is outside the simulation subset"
         )),
     }
-}
-
-/// `str.isspace` for ASCII: space, \t \n \v \f \r and \x1c-\x1f.
-fn is_py_ascii_space(c: char) -> bool {
-    matches!(
-        c,
-        ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '\x1c'..='\x1f'
-    )
 }
 
 /// `format(v, spec)` for the specs `""`, `"d"` and `".Nf"`.
@@ -1545,6 +3011,19 @@ pub fn format_value(v: &Value, spec: &str) -> Flow {
                 "strftime format {spec:?} is outside the simulation subset"
             )),
         };
+    }
+    if matches!(
+        v,
+        Value::None | Value::List(_) | Value::Tuple(_) | Value::Dict(_)
+    ) && !spec.is_empty()
+    {
+        return raise(
+            "TypeError",
+            &format!(
+                "unsupported format string passed to {}.__format__",
+                v.type_name()
+            ),
+        );
     }
     if spec.is_empty() {
         return match to_str(v) {
@@ -1732,6 +3211,37 @@ fn sci(x: f64, p: usize, upper: bool) -> String {
 }
 
 /// Python's `g` format.
+/// A float spec with a precision and no type (`.3`): like `g`, but
+/// scientific from exponent `p - 1` and fixed notation keeps `.0`.
+fn precision_only(x: f64, p: usize) -> String {
+    let p = p.max(1);
+    let s = format!("{:.*e}", p - 1, x);
+    let (mantissa, exp) = s.split_once('e').unwrap_or((&s, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    if exp < -4 || exp >= p as i32 - 1 {
+        let m = if mantissa.contains('.') {
+            mantissa.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            mantissa
+        };
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{m}e{sign}{:02}", exp.abs())
+    } else {
+        let decimals = (p as i32 - 1 - exp).max(0) as usize;
+        let fixed = format!("{x:.decimals$}");
+        if fixed.contains('.') {
+            let t = fixed.trim_end_matches('0');
+            if t.ends_with('.') {
+                format!("{t}0")
+            } else {
+                t.to_owned()
+            }
+        } else {
+            format!("{fixed}.0")
+        }
+    }
+}
+
 fn general(x: f64, p: usize, alt: bool, upper: bool) -> String {
     let p = p.max(1);
     let s = format!("{:.*e}", p - 1, x);
@@ -1765,7 +3275,25 @@ fn format_general(v: &Value, spec: &str) -> Option<Flow> {
     let numeric_only = s.sign != '-' || s.alt || s.grouping.is_some() || s.align == Some('=');
     match v {
         Value::Str(text) => {
-            if numeric_only || !matches!(s.ty, None | Some('s')) {
+            if let Some(t) = s.ty.filter(|t| *t != 's') {
+                return Some(raise(
+                    "ValueError",
+                    &format!("Unknown format code '{t}' for object of type 'str'"),
+                ));
+            }
+            if s.align == Some('=') {
+                return Some(raise(
+                    "ValueError",
+                    "'=' alignment not allowed in string format specifier",
+                ));
+            }
+            if s.sign != '-' {
+                return Some(raise(
+                    "ValueError",
+                    "Sign not allowed in string format specifier",
+                ));
+            }
+            if numeric_only {
                 return None;
             }
             let body: String = match s.precision {
@@ -1790,6 +3318,25 @@ fn format_general(v: &Value, spec: &str) -> Option<Flow> {
                 Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') => {
                     let f = n.to_f64()?;
                     return format_general(&Value::Float(f), spec);
+                }
+                Some('c')
+                    if s.sign == '-' && !s.alt && s.grouping.is_none() && s.precision.is_none() =>
+                {
+                    let c = n.to_u32().and_then(char::from_u32);
+                    return Some(match c {
+                        Some(c) => Flow::Value(Value::str(&pad(&s, "", &c.to_string(), false))),
+                        None => raise("OverflowError", "%c arg not in range(0x110000)"),
+                    });
+                }
+                Some('n') => return None,
+                Some(t) if t.is_ascii_alphabetic() => {
+                    return Some(raise(
+                        "ValueError",
+                        &format!(
+                            "Unknown format code '{t}' for object of type '{}'",
+                            v.type_name()
+                        ),
+                    ));
                 }
                 _ => return None,
             };
@@ -1832,10 +3379,17 @@ fn format_general(v: &Value, spec: &str) -> Option<Flow> {
             } else {
                 match s.ty {
                     None if s.precision.is_none() => to_str(&Value::Float(a)).unwrap_or_default(),
+                    None => precision_only(a, s.precision.unwrap_or(6)),
                     Some('f' | 'F') => format!("{a:.*}", s.precision.unwrap_or(6)),
                     Some('e' | 'E') => sci(a, s.precision.unwrap_or(6), upper),
                     Some('g' | 'G') => general(a, s.precision.unwrap_or(6), s.alt, upper),
                     Some('%') => format!("{:.*}%", s.precision.unwrap_or(6), a * 100.0),
+                    Some(t) if t.is_ascii_alphabetic() && t != 'n' => {
+                        return Some(raise(
+                            "ValueError",
+                            &format!("Unknown format code '{t}' for object of type 'float'"),
+                        ));
+                    }
                     _ => return None,
                 }
             };
@@ -1885,9 +3439,17 @@ pub fn to_int(v: &Value) -> Flow {
             None => unknown("int() of this float is outside the subset"),
         },
         Value::Str(s) => {
-            let t = s.trim_matches(is_py_ascii_space);
-            if !s.is_ascii() {
-                return unknown("int() of a non-ASCII string is outside the subset");
+            let t = s.trim_matches(is_py_space);
+            if !t.is_ascii() {
+                // Python also reads non-ASCII decimal digits; any other
+                // non-ASCII character makes the text invalid.
+                if t.chars().any(|c| !c.is_ascii() && !c.is_numeric()) {
+                    return raise(
+                        "ValueError",
+                        &format!("invalid literal for int() with base 10: {}", str_repr(s)),
+                    );
+                }
+                return unknown("int() of non-ASCII digits is outside the subset");
             }
             let (sign, digits) = match t.as_bytes().first() {
                 Some(b'-') => (-1, &t[1..]),
@@ -1937,15 +3499,25 @@ pub fn to_float(v: &Value) -> Flow {
     match v {
         Value::Decimal(d) => Flow::Value(Value::Float(d.to_f64())),
         Value::Float(f) => Flow::Value(Value::Float(*f)),
+        Value::BigInt(b) => match b.to_f64() {
+            Some(f) if f.is_finite() => Flow::Value(Value::Float(f)),
+            _ => raise("OverflowError", "int too large to convert to float"),
+        },
         Value::Int(_) | Value::Bool(_) => match as_float(v) {
             Ok(f) => Flow::Value(Value::Float(f)),
             Err(e) => e,
         },
         Value::Str(s) => {
-            if !s.is_ascii() {
-                return unknown("float() of a non-ASCII string is outside the subset");
+            let t = s.trim_matches(is_py_space);
+            if !t.is_ascii() {
+                if t.chars().any(|c| !c.is_ascii() && !c.is_numeric()) {
+                    return raise(
+                        "ValueError",
+                        &format!("could not convert string to float: {}", str_repr(s)),
+                    );
+                }
+                return unknown("float() of non-ASCII digits is outside the subset");
             }
-            let t = s.trim_matches(is_py_ascii_space);
             let lower = t.to_ascii_lowercase();
             let (neg, body) = match lower.as_bytes().first() {
                 Some(b'-') => (true, &lower[1..]),
@@ -1960,9 +3532,23 @@ pub fn to_float(v: &Value) -> Flow {
             if let Some(x) = special {
                 return Flow::Value(Value::Float(if neg { -x } else { x }));
             }
-            if body.contains('_') {
-                return unknown("underscores in float() strings are outside the subset");
+            // Underscores are allowed only between two digits.
+            let bytes = body.as_bytes();
+            let underscores_ok = bytes.iter().enumerate().all(|(i, b)| {
+                *b != b'_'
+                    || (i > 0
+                        && i + 1 < bytes.len()
+                        && bytes[i - 1].is_ascii_digit()
+                        && bytes[i + 1].is_ascii_digit())
+            });
+            if !underscores_ok {
+                return raise(
+                    "ValueError",
+                    &format!("could not convert string to float: {}", str_repr(s)),
+                );
             }
+            let body_owned = body.replace('_', "");
+            let body = body_owned.as_str();
             let mut seen_digit = false;
             let mut seen_dot = false;
             let mut seen_exp = false;
@@ -1988,7 +3574,7 @@ pub fn to_float(v: &Value) -> Flow {
                     }
                 }
             }
-            match (seen_digit && exp_digits, t.parse::<f64>()) {
+            match (seen_digit && exp_digits, t.replace('_', "").parse::<f64>()) {
                 (true, Ok(x)) => Flow::Value(Value::Float(x)),
                 _ => raise(
                     "ValueError",
@@ -2077,6 +3663,18 @@ pub fn round_value(v: &Value, ndigits: Option<&Value>) -> Flow {
                 Ok(x) => Flow::Value(Value::Float(x)),
                 Err(_) => unknown("round() result could not be parsed"),
             }
+        }
+        // round(1234.5, -2) == 1200.0: half to even on multiples of 10**-n.
+        (Value::Float(f), Some(n)) if (-30..0).contains(&n) && f.abs() < 1e36 => {
+            let m = 10i128.pow((-n) as u32);
+            let a = f.abs();
+            let i = a.trunc() as i128;
+            let frac = a - a.trunc();
+            let r = i % m;
+            let base = i - r;
+            let up = 2 * r > m || (2 * r == m && (frac > 0.0 || (base / m) % 2 == 1));
+            let x = (base + if up { m } else { 0 }) as f64;
+            Flow::Value(Value::Float(if f.is_sign_negative() { -x } else { x }))
         }
         (Value::Int(_) | Value::Bool(_) | Value::Float(_), Some(_)) => {
             unknown("round() with these ndigits is outside the simulation subset")
@@ -2194,9 +3792,72 @@ fn compare_containers(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
         }
     };
     match (a, b) {
+        // A deque equals only a deque, and orders only against one.
+        (Value::List(x), Value::List(y))
+            if matches!(x.kind, ListKind::Deque(_)) != matches!(y.kind, ListKind::Deque(_)) =>
+        {
+            if ordering {
+                raise(
+                    "TypeError",
+                    &format!(
+                        "'{}' not supported between instances of '{}' and '{}'",
+                        match op {
+                            CmpOp::Lt => "<",
+                            CmpOp::LtE => "<=",
+                            CmpOp::Gt => ">",
+                            _ => ">=",
+                        },
+                        a.type_name(),
+                        b.type_name()
+                    ),
+                )
+            } else {
+                result(false)
+            }
+        }
         (Value::List(x), Value::List(y)) => {
             let (x, y) = (x.borrow().clone(), y.borrow().clone());
             seq_cmp(&x, &y)
+        }
+        // Two OrderedDicts compare in order.
+        (Value::Dict(x), Value::Dict(y))
+            if !ordering && x.kind == DictKind::Ordered && y.kind == DictKind::Ordered =>
+        {
+            let (x, y) = (x.borrow().clone(), y.borrow().clone());
+            if x.len() != y.len() {
+                return result(false);
+            }
+            for ((kx, vx), (ky, vy)) in x.iter().zip(&y) {
+                for (p, q) in [(kx, ky), (vx, vy)] {
+                    match equals_at(p, q, depth + 1) {
+                        Ok(true) => {}
+                        Ok(false) => return result(false),
+                        Err(e) => return e,
+                    }
+                }
+            }
+            result(true)
+        }
+        // Two Counters: a missing element counts as zero.
+        (Value::Dict(x), Value::Dict(y))
+            if !ordering && x.kind == DictKind::Counter && y.kind == DictKind::Counter =>
+        {
+            let (x, y) = (x.borrow().clone(), y.borrow().clone());
+            for (p, q) in [(&x, &y), (&y, &x)] {
+                for (k, v) in p {
+                    let other = match dict_find(q, k) {
+                        Ok(Some(i)) => q[i].1.clone(),
+                        Ok(None) => Value::Int(0),
+                        Err(e) => return e,
+                    };
+                    match equals_at(v, &other, depth + 1) {
+                        Ok(true) => {}
+                        Ok(false) => return result(false),
+                        Err(e) => return e,
+                    }
+                }
+            }
+            result(true)
         }
         (Value::Tuple(x), Value::Tuple(y)) => seq_cmp(x, y),
         (Value::Dict(x), Value::Dict(y)) if !ordering => {
@@ -2240,6 +3901,19 @@ fn compare_containers(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
 }
 
 fn equals_at(a: &Value, b: &Value, depth: usize) -> Result<bool, Flow> {
+    // Items of containers compare with `PyObject_RichCompareBool`, which
+    // takes the same object as equal (also a list that holds itself).
+    let same_object = match (a, b) {
+        (Value::List(x), Value::List(y)) => Rc::ptr_eq(x, y),
+        (Value::Dict(x), Value::Dict(y)) => Rc::ptr_eq(x, y),
+        (Value::Set(x, _), Value::Set(y, _)) => Rc::ptr_eq(x, y),
+        (Value::Object(x), Value::Object(y)) => Rc::ptr_eq(x, y),
+        (Value::Func(x), Value::Func(y)) => Rc::ptr_eq(x, y),
+        _ => false,
+    };
+    if same_object {
+        return Ok(true);
+    }
     let (ua, ub) = match (a.underlying(), b.underlying()) {
         (Ok(x), Ok(y)) => (x, y),
         (Err(e), _) | (_, Err(e)) => return Err(e),
@@ -2260,15 +3934,21 @@ fn equals_at(a: &Value, b: &Value, depth: usize) -> Result<bool, Flow> {
 /// Whether `v` can be a dict key.
 fn check_hashable(v: &Value) -> Result<(), Flow> {
     match v {
-        Value::List(_) | Value::Dict(_) | Value::View(..) => Err(raise(
+        Value::List(_) | Value::Dict(_) | Value::View(..) | Value::Set(_, false) => Err(raise(
             "TypeError",
             &format!("unhashable type: '{}'", v.type_name()),
         )),
         Value::Tuple(items) => items.iter().try_for_each(check_hashable),
+        Value::Set(items, true) => items.borrow().iter().try_for_each(check_hashable),
         Value::Object(o) if o.custom => Err(unknown(
             "hashing an object with custom __eq__/__hash__ is outside the subset",
         )),
-        Value::Func(_) | Value::Class(_) => Ok(()),
+        Value::Func(_)
+        | Value::Class(_)
+        | Value::Module(_)
+        | Value::Pattern(_)
+        | Value::Bytes(_)
+        | Value::Match(_) => Ok(()),
         Value::Object(o) if o.kind == ObjectKind::NamedTuple => o
             .field_values()
             .unwrap_or_default()
@@ -2297,8 +3977,89 @@ pub fn dict_find(items: &[(Value, Value)], key: &Value) -> Result<Option<usize>,
     Ok(None)
 }
 
+/// Index of `x` among set items (Python `==` on hashable items).
+pub fn set_find(items: &[Value], x: &Value) -> Result<Option<usize>, Flow> {
+    check_hashable(x)?;
+    for (i, item) in items.iter().enumerate() {
+        if let Flow::Value(Value::Bool(true)) = identical(item, x) {
+            return Ok(Some(i));
+        }
+        if equals(item, x)? {
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
+/// A set of `items` (duplicates dropped, first occurrence kept).
+pub fn make_set(items: Vec<Value>, frozen: bool) -> Flow {
+    let mut out: Vec<Value> = Vec::new();
+    for item in items {
+        match set_find(&out, &item) {
+            Ok(Some(_)) => {}
+            Ok(None) if out.len() >= MAX_ITEMS => return too_long(),
+            Ok(None) => out.push(item),
+            Err(e) => return e,
+        }
+    }
+    Flow::Value(Value::Set(Rc::new(Tracked::new(out)), frozen))
+}
+
+/// Set algebra: `|`, `&`, `-`, `^` (the result has the left operand's kind).
+pub fn set_op(op: &str, a: &[Value], b: &[Value], frozen: bool) -> Flow {
+    let mut out = Vec::new();
+    let has = |items: &[Value], x: &Value| set_find(items, x).map(|i| i.is_some());
+    let push = |out: &mut Vec<Value>, x: &Value| out.push(x.clone());
+    match op {
+        "|" => {
+            out = a.to_vec();
+            for x in b {
+                match has(&out, x) {
+                    Ok(false) => push(&mut out, x),
+                    Ok(true) => {}
+                    Err(e) => return e,
+                }
+            }
+        }
+        "&" | "-" => {
+            for x in a {
+                match has(b, x) {
+                    Ok(found) if found == (op == "&") => push(&mut out, x),
+                    Ok(_) => {}
+                    Err(e) => return e,
+                }
+            }
+        }
+        _ => {
+            for (xs, ys) in [(a, b), (b, a)] {
+                for x in xs {
+                    match has(ys, x) {
+                        Ok(false) => push(&mut out, x),
+                        Ok(true) => {}
+                        Err(e) => return e,
+                    }
+                }
+            }
+        }
+    }
+    if out.len() > MAX_ITEMS {
+        return too_long();
+    }
+    Flow::Value(Value::Set(Rc::new(Tracked::new(out)), frozen))
+}
+
+/// Whether every item of `a` is in `b`.
+pub fn set_subset(a: &[Value], b: &[Value]) -> Result<bool, Flow> {
+    for x in a {
+        if set_find(b, x)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// `d[key] = value`.
-pub fn dict_set(d: &Rc<RefCell<Vec<(Value, Value)>>>, key: Value, value: Value) -> Flow {
+pub fn dict_set(d: &Rc<DictObj>, key: Value, value: Value) -> Flow {
     let found = match dict_find(&d.borrow(), &key) {
         Ok(f) => f,
         Err(e) => return e,
@@ -2376,6 +4137,7 @@ pub fn iterate(v: &Value) -> Result<Vec<Value>, Flow> {
             }
             Ok(s.chars().map(|c| Value::str(&c.to_string())).collect())
         }
+        Value::Bytes(b) => Ok(b.iter().map(|c| Value::Int(*c as i64)).collect()),
         Value::Range(..) => {
             let items = range_items(v)?;
             if items.len() > MAX_ITEMS {
@@ -2383,10 +4145,34 @@ pub fn iterate(v: &Value) -> Result<Vec<Value>, Flow> {
             }
             Ok(items.into_iter().map(Value::Int).collect())
         }
+        // One item: no order to get wrong.
+        Value::Set(items, _) if items.borrow().len() <= 1 => Ok(items.borrow().clone()),
+        Value::Set(..) => Err(unknown(
+            "the iteration order of a set follows hashes, which is not modeled",
+        )),
+        // The remaining items; the generator is then exhausted.
+        Value::Gen(g) => {
+            let mut g = g.borrow_mut();
+            let items = g.take_rest();
+            match g.end.clone() {
+                GenEnd::Done => Ok(items),
+                GenEnd::Raise(exc, msg) => Err(raise(&exc, &msg)),
+                GenEnd::Unknown(r) => Err(unknown(r)),
+            }
+        }
         other => Err(raise(
             "TypeError",
             &format!("'{}' object is not iterable", other.type_name()),
         )),
+    }
+}
+
+/// Items of an iterable for a consumer whose result does not depend on
+/// their order (`sorted`, `min`, `set(...)`, `x in ...`): sets included.
+pub fn iterate_unordered(v: &Value) -> Result<Vec<Value>, Flow> {
+    match v {
+        Value::Set(items, _) => Ok(items.borrow().clone()),
+        _ => iterate(v),
     }
 }
 
@@ -2401,9 +4187,11 @@ pub fn length(v: &Value) -> Flow {
     }
     let n = match v {
         Value::Str(s) => s.chars().count() as i64,
+        Value::Bytes(b) => b.len() as i64,
         Value::List(l) => l.borrow().len() as i64,
         Value::Tuple(items) => items.len() as i64,
         Value::Dict(d) => d.borrow().len() as i64,
+        Value::Set(items, _) => items.borrow().len() as i64,
         Value::Range(..) => range_len(v),
         Value::View(k @ (ViewKind::Keys | ViewKind::Values | ViewKind::Items), items) => {
             let _ = k;
@@ -2427,6 +4215,15 @@ pub fn contains(x: &Value, container: &Value) -> Flow {
     };
     if let Value::Str(h) = c {
         return contains_str(x, h);
+    }
+    if let Value::Bytes(h) = c {
+        return super::bytes::contains(x, h);
+    }
+    if let Value::Set(items, _) = c {
+        return match set_find(&items.borrow(), x) {
+            Ok(found) => Flow::Value(Value::Bool(found.is_some())),
+            Err(e) => e,
+        };
     }
     if let Value::Dict(d) = c {
         return match dict_find(&d.borrow(), x) {
@@ -2514,6 +4311,20 @@ pub fn index(v: &Value, key: &Value) -> Flow {
                 Err(e) => e,
             }
         }
+        Value::Bytes(b) => match seq_index(b.len(), "index") {
+            Ok(i) => Flow::Value(Value::Int(b[i] as i64)),
+            Err(Flow::Raise { exc, .. }) if exc == "IndexError" => {
+                raise("IndexError", "index out of range")
+            }
+            Err(Flow::Raise { exc, .. }) => raise(
+                &exc,
+                &format!(
+                    "byte indices must be integers or slices, not {}",
+                    key.type_name()
+                ),
+            ),
+            Err(e) => e,
+        },
         Value::Range(..) => {
             let n = range_len(v) as usize;
             match seq_index(n, "range object") {
@@ -2550,7 +4361,7 @@ pub fn slice(v: &Value, lo: &Value, hi: &Value, step: &Value) -> Flow {
     let bound = |b: &Value| -> Result<Option<i64>, Flow> {
         match b {
             Value::None => Ok(None),
-            other => as_int(other).map(Some).ok_or_else(|| {
+            other => slice_int(other).map(Some).ok_or_else(|| {
                 raise(
                     "TypeError",
                     "slice indices must be integers or None or have an __index__ method",
@@ -2592,6 +4403,28 @@ pub fn slice(v: &Value, lo: &Value, hi: &Value, step: &Value) -> Flow {
         out
     };
     match v {
+        // range(a, b, s)[i:j:k] is a range: CPython's slice.indices rule.
+        Value::Range(start, _, rstep) => {
+            let len = range_len(v);
+            let fix = |b: Option<i64>, default: i64, low: i64, high: i64| match b {
+                None => default,
+                Some(x) if x < 0 => (x + len).max(low).min(high),
+                Some(x) => x.max(low).min(high),
+            };
+            let (a, b) = if step > 0 {
+                (fix(lo, 0, 0, len), fix(hi, len, 0, len))
+            } else {
+                (fix(lo, len - 1, -1, len - 1), fix(hi, -1, -1, len - 1))
+            };
+            let (Some(x), Some(y), Some(z)) = (
+                rstep.checked_mul(a).and_then(|o| start.checked_add(o)),
+                rstep.checked_mul(b).and_then(|o| start.checked_add(o)),
+                rstep.checked_mul(step),
+            ) else {
+                return unknown("range slice beyond i64");
+            };
+            Flow::Value(Value::Range(x, y, z))
+        }
         Value::List(l) => {
             let l = l.borrow();
             Flow::Value(Value::list(
@@ -2604,6 +4437,9 @@ pub fn slice(v: &Value, lo: &Value, hi: &Value, step: &Value) -> Flow {
                 .map(|i| items[i].clone())
                 .collect(),
         )),
+        Value::Bytes(b) => Flow::Value(Value::Bytes(Rc::from(
+            pick(b.len()).into_iter().map(|i| b[i]).collect::<Vec<u8>>(),
+        ))),
         Value::Str(s) => {
             let chars: Vec<char> = s.chars().collect();
             Flow::Value(Value::str(
@@ -2809,6 +4645,13 @@ fn named_tuple_items(v: &Value) -> Option<Vec<Value>> {
 }
 
 fn compare_objects(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
+    // The class of a synthesized or opaque object is not known: it may
+    // define comparison methods.
+    if matches!(a, Value::Object(o) if is_synthesized(&o.class))
+        || matches!(b, Value::Object(o) if is_synthesized(&o.class))
+    {
+        return unknown("comparing an object whose class is not known");
+    }
     if matches!(a, Value::Object(o) if o.custom) || matches!(b, Value::Object(o) if o.custom) {
         return unknown(
             "comparing objects with custom comparison methods here is outside the subset",
@@ -2927,7 +4770,18 @@ fn special_binop(op: BinOp, a: &Value, b: &Value) -> Option<Flow> {
                 BinOp::Div => dec_flow(x.div(&y)),
                 BinOp::FloorDiv => dec_flow(x.divmod(&y).map(|r| r.0)),
                 BinOp::Mod => dec_flow(x.divmod(&y).map(|r| r.1)),
-                BinOp::Pow => unknown("Decimal powers are outside the simulation subset"),
+                BinOp::Pow => match (b, y.to_i64(super::decimal::Rounding::Down)) {
+                    // An integral exponent (an int, or a Decimal with no fraction).
+                    (Value::Int(n), _) => dec_flow(x.pow_int(*n)),
+                    (Value::Decimal(d), Some(n))
+                        if d.exp >= 0 || d.normalize().is_ok_and(|z| z.exp >= 0) =>
+                    {
+                        dec_flow(x.pow_int(n))
+                    }
+                    _ => unknown(
+                        "Decimal powers with a fractional exponent are outside the simulation subset",
+                    ),
+                },
             },
             _ => raise(
                 "TypeError",
@@ -3076,7 +4930,43 @@ fn special_compare(op: CmpOp, a: &Value, b: &Value) -> Option<Flow> {
 /// with flags `-+ 0#`, width and precision.
 pub fn percent_format(fmt: &str, args: &Value) -> Flow {
     if fmt.contains("%(") {
-        return unknown("%-formatting with a mapping is outside the simulation subset");
+        // `"%(name)s" % mapping`: look the keys up, then format positionally.
+        let Value::Dict(d) = args else {
+            return raise("TypeError", "format requires a mapping");
+        };
+        let mut plain = String::new();
+        let mut values = Vec::new();
+        let mut chars = fmt.chars().peekable();
+        while let Some(c) = chars.next() {
+            plain.push(c);
+            if c != '%' {
+                continue;
+            }
+            match chars.peek() {
+                Some('%') => {
+                    plain.push('%');
+                    chars.next();
+                }
+                Some('(') => {
+                    chars.next();
+                    let key: String = chars.by_ref().take_while(|&c| c != ')').collect();
+                    let found = match dict_find(&d.borrow(), &Value::str(&key)) {
+                        Ok(found) => found,
+                        Err(e) => return e,
+                    };
+                    match found {
+                        Some(i) => values.push(d.borrow()[i].1.clone()),
+                        None => return raise("KeyError", &str_repr(&key)),
+                    }
+                }
+                _ => {
+                    return unknown(
+                        "mixing mapping and positional %-formatting is outside the subset",
+                    );
+                }
+            }
+        }
+        return percent_format(&plain, &Value::tuple(values));
     }
     let items: Vec<Value> = match args {
         Value::Tuple(items) => items.to_vec(),
@@ -3133,6 +5023,9 @@ pub fn percent_format(fmt: &str, args: &Value) -> Flow {
             return raise("ValueError", "incomplete format");
         };
         if conv == '%' {
+            if !flags.is_empty() || !width.is_empty() || precision.is_some() {
+                return unknown("'%%' with flags or a width is outside the subset");
+            }
             out.push('%');
             continue;
         }
@@ -3297,6 +5190,61 @@ pub fn percent_format(fmt: &str, args: &Value) -> Flow {
                 }
                 (String::new(), s)
             }
+            'e' | 'E' | 'g' | 'G' => {
+                let x = match arg {
+                    Value::Float(f) => *f,
+                    Value::Int(_) | Value::Bool(_) | Value::BigInt(_) => match as_float(arg) {
+                        Ok(f) => f,
+                        Err(e) => return e,
+                    },
+                    other => {
+                        return raise(
+                            "TypeError",
+                            &format!("must be real number, not {}", other.type_name()),
+                        );
+                    }
+                };
+                let upper = conv.is_ascii_uppercase();
+                let p = precision.unwrap_or(6);
+                let a = x.abs();
+                let body = if a.is_nan() {
+                    "nan".to_owned()
+                } else if a.is_infinite() {
+                    "inf".to_owned()
+                } else if matches!(conv, 'e' | 'E') {
+                    sci(a, p, upper)
+                } else {
+                    general(a, if p == 0 { 1 } else { p }, flags.contains('#'), upper)
+                };
+                let body = if upper { body.to_uppercase() } else { body };
+                let neg = x.is_sign_negative() && !x.is_nan();
+                let sign = if neg {
+                    "-"
+                } else if flags.contains('+') {
+                    "+"
+                } else if flags.contains(' ') {
+                    " "
+                } else {
+                    ""
+                };
+                (sign.to_owned(), body)
+            }
+            'c' => {
+                let s = match arg {
+                    Value::Int(i) => match u32::try_from(*i).ok().and_then(char::from_u32) {
+                        Some(c) => c.to_string(),
+                        None => return raise("OverflowError", "%c arg not in range(0x110000)"),
+                    },
+                    Value::Str(s) if s.chars().count() == 1 => s.to_string(),
+                    _ => {
+                        return raise(
+                            "TypeError",
+                            "%c requires an int or a unicode character, not str",
+                        );
+                    }
+                };
+                (String::new(), s)
+            }
             other => {
                 return unknown(format!(
                     "%{other} in %-formatting is outside the simulation subset"
@@ -3415,6 +5363,12 @@ fn int_binop(op: BinOp, a: &Value, b: &Value) -> Flow {
                     let mag = 2f64.powi(-(bits * e));
                     let neg = x.is_negative() && y.is_odd();
                     Flow::Value(Value::Float(if neg { -mag } else { mag }))
+                } else if let (Some(xf), Some(yf)) = (x.to_f64(), y.to_f64())
+                    && xf.abs() <= EXACT_F64_INT as f64
+                    && yf.abs() <= EXACT_F64_INT as f64
+                {
+                    // CPython converts both ints to float and uses float pow.
+                    float_pow(xf, yf)
                 } else {
                     unknown("int to a negative power (a float) is outside the subset")
                 };
@@ -3432,6 +5386,51 @@ fn int_binop(op: BinOp, a: &Value, b: &Value) -> Flow {
         return unknown("ints longer than 20000 digits are outside the subset");
     }
     Flow::Value(int_value(out))
+}
+
+/// Whether `name` is a method of `str` in CPython (all of them take their
+/// arguments by position except those `str_keywords` in the evaluator names).
+pub fn is_str_method(name: &str) -> bool {
+    matches!(
+        name,
+        "capitalize"
+            | "casefold"
+            | "center"
+            | "count"
+            | "endswith"
+            | "find"
+            | "index"
+            | "isalnum"
+            | "isalpha"
+            | "isascii"
+            | "isdecimal"
+            | "isdigit"
+            | "isidentifier"
+            | "islower"
+            | "isnumeric"
+            | "isprintable"
+            | "isspace"
+            | "istitle"
+            | "isupper"
+            | "join"
+            | "ljust"
+            | "lower"
+            | "lstrip"
+            | "partition"
+            | "removeprefix"
+            | "removesuffix"
+            | "rfind"
+            | "rindex"
+            | "rjust"
+            | "rpartition"
+            | "rstrip"
+            | "startswith"
+            | "strip"
+            | "swapcase"
+            | "title"
+            | "upper"
+            | "zfill"
+    )
 }
 
 #[cfg(test)]

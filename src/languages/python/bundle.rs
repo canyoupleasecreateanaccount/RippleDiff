@@ -52,6 +52,10 @@ pub struct BundleData {
     /// Calls the evaluator computes itself (for the report's stub list).
     #[serde(default)]
     pub simulated_calls: Vec<String>,
+    /// Inputs the repository passes to explored functions (Python literal
+    /// source by entry and parameter), so the report explores as the CLI did.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub samples: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
 impl PythonSnapshot {
@@ -78,55 +82,98 @@ impl PythonSnapshot {
             .collect();
         let mut call_targets = BTreeMap::new();
         let mut records_seen: BTreeSet<String> = BTreeSet::new();
-        while let Some(f) = queue.pop_front() {
-            if !closure.insert(f.clone()) {
-                continue;
-            }
-            for (id, targets) in sites_by_fn.get(f.as_str()).into_iter().flatten() {
-                call_targets.insert((*id).clone(), (*targets).clone());
-                for t in targets.iter() {
-                    if scope_of.contains_key(t.as_str()) && !closure.contains(t) {
-                        queue.push_back(t.clone());
-                    }
-                }
-            }
-            // Classes the function names (constructors, annotations, method
-            // owners): all their methods can run on an instance.
-            let mut records: Vec<String> = self.records_named_in(&f);
-            if let Some((owner, _)) = f.rsplit_once('.')
-                && self.enums.records.contains_key(owner)
-            {
-                records.push(owner.to_owned());
-            }
-            // Enum classes with methods (custom ordering): their methods run
-            // when members are compared.
-            for e in self.enums_named_in(&f) {
-                for m in &self.enums.classes[&e].methods {
-                    let symbol = format!("{e}.{m}");
-                    if scope_of.contains_key(symbol.as_str()) && !closure.contains(&symbol) {
-                        queue.push_back(symbol);
-                    }
-                }
-            }
-            while let Some(r) = records.pop() {
-                if !records_seen.insert(r.clone()) {
+        // Modules whose module-level expressions a run may compute, and the
+        // functions and classes those expressions name (fixed point).
+        let mut expr_modules: BTreeSet<String> = BTreeSet::new();
+        loop {
+            while let Some(f) = queue.pop_front() {
+                if !closure.insert(f.clone()) {
                     continue;
                 }
-                let Some(def) = self.enums.records.get(&r) else {
-                    continue;
-                };
-                records.extend(def.bases.iter().cloned());
-                for m in def.methods.keys() {
-                    let symbol = format!("{r}.{m}");
-                    if scope_of.contains_key(symbol.as_str()) && !closure.contains(&symbol) {
-                        queue.push_back(symbol);
+                for (id, targets) in sites_by_fn.get(f.as_str()).into_iter().flatten() {
+                    call_targets.insert((*id).clone(), (*targets).clone());
+                    for t in targets.iter() {
+                        if scope_of.contains_key(t.as_str()) && !closure.contains(t) {
+                            queue.push_back(t.clone());
+                        }
                     }
                 }
+                // Classes the function names (constructors, annotations, method
+                // owners): all their methods can run on an instance.
+                let mut records: Vec<String> = self.records_named_in(&f);
+                if let Some((owner, _)) = f.rsplit_once('.')
+                    && self.enums.records.contains_key(owner)
+                {
+                    records.push(owner.to_owned());
+                }
+                // Enum classes with methods (custom ordering): their methods run
+                // when members are compared.
+                for e in self.enums_named_in(&f) {
+                    for m in &self.enums.classes[&e].methods {
+                        let symbol = format!("{e}.{m}");
+                        if scope_of.contains_key(symbol.as_str()) && !closure.contains(&symbol) {
+                            queue.push_back(symbol);
+                        }
+                    }
+                }
+                while let Some(r) = records.pop() {
+                    if !records_seen.insert(r.clone()) {
+                        continue;
+                    }
+                    let Some(def) = self.enums.records.get(&r) else {
+                        continue;
+                    };
+                    records.extend(def.bases.iter().cloned());
+                    for m in def.methods.keys() {
+                        let symbol = format!("{r}.{m}");
+                        if scope_of.contains_key(symbol.as_str()) && !closure.contains(&symbol) {
+                            queue.push_back(symbol);
+                        }
+                    }
+                }
+            }
+            let mut pending: Vec<String> = closure
+                .iter()
+                .filter_map(|f| scope_of.get(f.as_str()).map(|s| s.module.clone()))
+                .chain(expr_modules.iter().cloned())
+                // Modules a function uses as values (`m = block_token`).
+                .chain(
+                    closure
+                        .iter()
+                        .flat_map(|f| self.named_in(f, |full| self.modules.contains_key(full))),
+                )
+                .collect();
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            while let Some(m) = pending.pop() {
+                if !seen.insert(m.clone()) {
+                    continue;
+                }
+                expr_modules.insert(m.clone());
+                for full in self.module_expr_refs(&m) {
+                    let mut named = vec![full.clone()];
+                    if let Some(def) = self.enums.records.get(&full) {
+                        named.extend(def.methods.keys().map(|k| format!("{full}.{k}")));
+                    }
+                    for symbol in named {
+                        if scope_of.contains_key(symbol.as_str()) && !closure.contains(&symbol) {
+                            queue.push_back(symbol);
+                        }
+                    }
+                    if let Some(owner) = self.owner_module(&full)
+                        && expr_modules.insert(owner.clone())
+                    {
+                        pending.push(owner);
+                    }
+                }
+            }
+            if queue.is_empty() {
+                break;
             }
         }
         let modules_used: BTreeSet<&str> = closure
             .iter()
             .filter_map(|f| scope_of.get(f.as_str()).map(|s| s.module.as_str()))
+            .chain(expr_modules.iter().map(String::as_str))
             .collect();
         let modules = modules_used
             .iter()
@@ -193,8 +240,12 @@ impl PythonSnapshot {
                 .chain(super::eval::STDLIB_METHODS)
                 .chain(super::eval::GETTEXT_CALLS)
                 .chain(super::eval::MATH_CALLS)
+                .chain(super::eval::OPERATOR_CALLS)
+                .chain(super::eval::PURE_STDLIB_CALLS)
+                .chain(super::eval::COLLECTION_CALLS)
                 .map(|s| (*s).to_owned())
                 .collect(),
+            samples: BTreeMap::new(),
         }
     }
 }
@@ -211,6 +262,89 @@ impl PythonSnapshot {
     }
 
     /// Record classes that a function's body or annotations name.
+    /// Full symbols the module-level expressions of `module` name.
+    fn module_expr_refs(&self, module: &str) -> Vec<String> {
+        use ruff_python_ast::visitor::{Visitor, walk_expr};
+        struct Names(Vec<Vec<String>>);
+        impl Visitor<'_> for Names {
+            fn visit_expr(&mut self, expr: &ruff_python_ast::Expr) {
+                if let Some(parts) = super::enums::dotted(expr) {
+                    self.0.push(parts.into_iter().map(str::to_owned).collect());
+                    if !matches!(expr, ruff_python_ast::Expr::Attribute(_)) {
+                        return;
+                    }
+                }
+                walk_expr(self, expr);
+            }
+        }
+        let Some(pm) = self.modules.get(module) else {
+            return Vec::new();
+        };
+        let prefix = format!("{module}.");
+        let ranges: Vec<TextRange> = self
+            .enums
+            .module_exprs
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .filter(|(k, _)| !k[prefix.len()..].contains('.'))
+            .map(|(_, r)| TextRange::new(TextSize::new(r[0]), TextSize::new(r[1])))
+            .collect();
+        let mut names = Names(Vec::new());
+        for stmt in super::effective_body(&pm.ast.body) {
+            let value = match stmt {
+                ruff_python_ast::Stmt::Assign(a) => Some(a.value.as_ref()),
+                ruff_python_ast::Stmt::AnnAssign(a) => a.value.as_deref(),
+                _ => None,
+            };
+            if let Some(v) = value
+                && ranges.contains(&ruff_text_size::Ranged::range(v))
+            {
+                names.visit_expr(v);
+            }
+        }
+        // Names imported from another module that a run computes there.
+        let mut out: Vec<String> = self
+            .enums
+            .alias_targets(module)
+            .into_iter()
+            .filter(|t| {
+                self.enums.module_exprs.contains_key(t) || self.enums.module_objects.contains_key(t)
+            })
+            .collect();
+        for parts in names.0 {
+            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+            for n in (1..=parts.len()).rev() {
+                if let Some(full) = self.enums.resolve(module, &parts[..n]) {
+                    out.push(full);
+                    break;
+                }
+            }
+        }
+        // `X = Class(...)`, `X = factory(...)` built when a run reads them.
+        out.extend(
+            self.enums
+                .module_objects
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&prefix))
+                .filter(|(k, _)| !k[prefix.len()..].contains('.'))
+                .map(|(_, o)| o.class.clone()),
+        );
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The analyzed module that defines (or is) a full symbol.
+    fn owner_module(&self, full: &str) -> Option<String> {
+        let mut cur = full;
+        loop {
+            if self.modules.contains_key(cur) {
+                return Some(cur.to_owned());
+            }
+            cur = cur.rsplit_once('.')?.0;
+        }
+    }
+
     fn records_named_in(&self, function: &str) -> Vec<String> {
         self.named_in(function, |full| self.enums.records.contains_key(full))
     }
@@ -285,9 +419,15 @@ pub struct SimBundle {
     methods: BTreeSet<String>,
     flow: FlowGraph,
     enums: EnumIndex,
+    samples: crate::simulation::explore::samples::Samples,
 }
 
 impl SimBundle {
+    /// Repository inputs for exploration carried by the bundle.
+    pub fn samples(&self) -> &crate::simulation::explore::samples::Samples {
+        &self.samples
+    }
+
     pub fn from_data(data: BundleData) -> Result<SimBundle, String> {
         if data.bundle_version != BUNDLE_VERSION {
             return Err(format!(
@@ -342,6 +482,7 @@ impl SimBundle {
             methods: data.methods.into_iter().collect(),
             flow: data.flow,
             enums: data.enums,
+            samples: crate::simulation::explore::samples::from_source(&data.samples),
         })
     }
 }
@@ -381,5 +522,9 @@ impl SimEnv for SimBundle {
             .iter()
             .find(|s| s.symbol == symbol)
             .map(|s| s.module.as_str())
+    }
+
+    fn parsed_module(&self, name: &str) -> Option<&ParsedModule> {
+        self.modules.get(name)
     }
 }

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/canyoupleasecreateanaccount/RippleDiff/docs/schema/analysis.schema.json",
   "title": "RippleDiff analysis.json",
-  "description": "Schema version 0.5 (unstable before 1.0). Node ids follow ADR 0003; spans use repository-relative paths, 1-based lines, 1-based UTF-8 byte columns, end exclusive.",
+  "description": "Schema version 0.6 (unstable before 1.0). Node ids follow ADR 0003; spans use repository-relative paths, 1-based lines, 1-based UTF-8 byte columns, end exclusive.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -24,7 +24,7 @@
   ],
   "properties": {
     "schema_version": {
-      "const": "0.5"
+      "const": "0.6"
     },
     "tool": {
       "type": "object",
@@ -1213,6 +1213,7 @@
             "additionalProperties": false,
             "required": [
               "same",
+              "same_error",
               "output_changed",
               "branch_changed",
               "error_changed",
@@ -1220,6 +1221,12 @@
             ],
             "properties": {
               "same": {
+                "description": "Cases with equal returned values and no branch change.",
+                "type": "integer",
+                "minimum": 0
+              },
+              "same_error": {
+                "description": "Cases where both versions raised the same exception type.",
                 "type": "integer",
                 "minimum": 0
               },
@@ -1254,6 +1261,7 @@
                 "output_changed",
                 "branch_changed",
                 "error_changed",
+                "same_error",
                 "unknown"
               ],
               "properties": {
@@ -1346,6 +1354,10 @@
                   "type": "boolean"
                 },
                 "error_changed": {
+                  "type": "boolean"
+                },
+                "same_error": {
+                  "description": "Both versions raised the same exception type.",
                   "type": "boolean"
                 },
                 "unknown": {
@@ -1685,6 +1697,7 @@
             "int",
             "float",
             "str",
+            "bytes",
             "enum",
             "list",
             "tuple",
@@ -1716,7 +1729,7 @@
         },
         "json": {
           "type": "string",
-          "description": "A list, tuple, dict or object as scenario JSON text."
+          "description": "A list, tuple, dict, object or bytes value as scenario JSON text."
         }
       }
     }

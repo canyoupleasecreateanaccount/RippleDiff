@@ -45,6 +45,23 @@ function core(run) {
   return JSON.stringify(rest);
 }
 
+/** CLI replay may schedule extra caller inputs. Compare outcomes for the cases
+ * that the browser's per-entry exploration generates independently. */
+function assertSharedCases(nativeRun, browserRun) {
+  assert.equal(browserRun.dimensions.length, nativeRun.dimensions.length);
+  for (const [i, { name, kind, values }] of browserRun.dimensions.entries()) {
+    const nativeDimension = nativeRun.dimensions[i];
+    assert.equal(nativeDimension.name, name);
+    assert.equal(nativeDimension.kind, kind);
+    assert.deepEqual(nativeDimension.values.slice(0, values.length), values);
+  }
+  const key = (c) => JSON.stringify([c.inputs, c.stubs]);
+  const byInput = new Map(browserRun.cases.map((c) => [key(c), c]));
+  const shared = nativeRun.cases.filter((c) => byInput.has(key(c)));
+  assert.ok(shared.length > 0, `native and browser share cases for ${nativeRun.entry}`);
+  for (const c of shared) assert.deepEqual(byInput.get(key(c)), c);
+}
+
 async function setDiscount(page, text) {
   await page.fill('[data-testid="input-discount"]', text);
 }
@@ -164,16 +181,29 @@ async function waitDone(page) {
   assert.match(changed, /m\.tax/);
   assert.doesNotMatch(changed, /m\.price/);
   assert.match(await page.textContent('[data-testid="runs"]'), /inv/);
-  // Explore: CLI results are shown first; the browser rerun gives the same cases.
+  // Explore shows the CLI results first; a reported caller case is replayable
+  // in the browser even when its per-entry exploration samples differently.
   const sets = JSON.parse(readFileSync(join(dirname(setsHtml), 'analysis.json'), 'utf8'));
-  assert.match(await page.textContent('[data-testid="explore-summary"]'), /2 of 2 function\(s\).*CLI run/);
+  assert.match(await page.textContent('[data-testid="explore-summary"]'), /2 of 2 explored function\(s\).*CLI run/);
+  assert.match(await page.textContent('[data-testid="explore-table"] thead'), /Same exception type/);
+  const invoice = sets.explorations.find((ex) => ex.entry === 'm.invoice');
+  const cliCase = invoice.cases.find((c) => c.output_changed);
+  assert.ok(cliCase, 'the CLI found a changed invoice output');
+  await page.click('[data-testid="explore-table"] tr[data-entry="m.invoice"]');
+  await page.click('[data-testid="explore-filter-output_changed"]');
+  await page.locator('[data-testid="explore-open"]').first().click();
+  await waitDone(page);
+  const replay = await page.evaluate(() => window.__RIPPLEDIFF__.lastRun.run);
+  for (const side of ['before', 'after']) {
+    const { status, result, reason } = replay[side];
+    assert.deepEqual({ status, result, reason }, cliCase[side]);
+  }
   await page.click('[data-testid="explore-all"]');
   await page.waitForFunction(() => window.__RIPPLEDIFF__.lastExplore, null, { timeout: 60000 });
   const explored = await page.evaluate(() => window.__RIPPLEDIFF__.lastExplore);
   assert.deepEqual(Object.keys(explored).sort(), ['m.invoice', 'm.tax']);
-  for (const ex of sets.explorations.filter((x) => x.entry in explored)) {
-    assert.equal(JSON.stringify(explored[ex.entry]), JSON.stringify(ex), `browser exploration of ${ex.entry} matches the CLI`);
-  }
+  assert.deepEqual(explored['m.tax'], sets.explorations.find((ex) => ex.entry === 'm.tax'));
+  assertSharedCases(invoice, explored['m.invoice']);
   assert.doesNotMatch(await page.textContent('[data-testid="explore-summary"]'), /CLI run/);
   await page.click('[data-testid="explore-table"] tr[data-entry="m.invoice"]');
   await page.click('[data-testid="explore-filter-branch_changed"]');
@@ -252,13 +282,13 @@ async function waitDone(page) {
   await waitDone(page);
   const deadline = await page.evaluate(() => window.__RIPPLEDIFF__.lastRun.run);
   assert.equal(deadline.after.result.repr, 'datetime.date(2024, 3, 1)');
-  // Exploration in the browser gives the same cases as the CLI.
+  // Explore an enum and date fixture in the browser. Shared inputs must
+  // produce identical outcomes even when the CLI has seeded some callers.
   await page.click('[data-testid="explore-all"]');
   await page.waitForFunction(() => window.__RIPPLEDIFF__.lastExplore, null, { timeout: 60000 });
   const explored = await page.evaluate(() => window.__RIPPLEDIFF__.lastExplore);
-  for (const ex of orders.explorations) {
-    assert.equal(JSON.stringify(explored[ex.entry]), JSON.stringify(ex), `browser exploration of ${ex.entry} matches the CLI`);
-  }
+  assert.deepEqual(Object.keys(explored).sort(), orders.explorations.map((ex) => ex.entry).sort());
+  for (const ex of orders.explorations) assertSharedCases(ex, explored[ex.entry]);
   await page.click('[data-testid="explore-table"] tr[data-entry="shop3.rules.can_refund"]');
   assert.match(await page.textContent('.rd-triggers'), /<Status\.SHIPPED: 3> · \d+\/\d+/);
   assert.deepEqual(blocked, []);

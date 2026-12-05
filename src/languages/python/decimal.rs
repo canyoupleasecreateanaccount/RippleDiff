@@ -373,6 +373,40 @@ impl Dec {
 
     /// `(self // o, self % o)`: the quotient truncates toward zero and the
     /// remainder has the sign of `self`, as for Decimal in CPython.
+    /// `self ** n` for an integer `n`: the exact power, correctly rounded
+    /// to the context precision once (as CPython's decimal).
+    pub fn pow_int(&self, n: i64) -> Result<Dec, DecError> {
+        if self.is_zero() {
+            return Err(DecError::Unknown(
+                "Decimal powers of zero are outside the subset".into(),
+            ));
+        }
+        if n == 0 {
+            return Ok(Dec::one());
+        }
+        let e = n.unsigned_abs();
+        let digits = ndigits(&self.coef) as u64;
+        if e > 10_000 || digits.saturating_mul(e) > 2_000 {
+            return Err(DecError::Unknown(
+                "Decimal power too large for the model".into(),
+            ));
+        }
+        let exp = self
+            .exp
+            .checked_mul(e as i64)
+            .ok_or_else(|| DecError::Unknown("Decimal exponent outside the model".into()))?;
+        let exact = Dec {
+            neg: self.neg && e % 2 == 1,
+            coef: num_traits::pow(self.coef.clone(), e as usize),
+            exp,
+        };
+        if n > 0 {
+            exact.fix()
+        } else {
+            Dec::one().div(&exact)
+        }
+    }
+
     pub fn divmod(&self, o: &Dec) -> Result<(Dec, Dec), DecError> {
         if o.is_zero() {
             return Err(if self.is_zero() {

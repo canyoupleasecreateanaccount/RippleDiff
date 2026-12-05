@@ -31,7 +31,35 @@ Annotated edges: precision=TP/(TP+FP), recall=TP/(TP+FN), report unknown separat
 Line coverage of the Rust code is measured with
 [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) over the whole
 test suite (`cargo llvm-cov --release --summary-only`); the CI job summary
-shows it. At v0.5: 77% of lines overall; the evaluator and value model
-(`eval.rs`, `value.rs`) about 68%, exploration 71%, analysis, diff, report
-and CLI modules above 90%. Semantics of the evaluator are additionally
-checked case by case against CPython (`*_match_cpython` tests).
+shows it. At v0.5: 77% of lines overall; then 85%. Now 80.5% of lines and
+89% of functions over 30,600 lines: the value model (`value.rs`) 84%,
+exploration 87%, Decimal 89%, dates 95%, the evaluator (`eval.rs`) 79%,
+the standard library models 80%, `match` 68%, `re` 63-71%, analysis, diff,
+report and CLI modules above 90%. The drop comes from two table-like
+modules added since: attributes of builtin values (`builtin_attrs.rs`,
+30%) and comparison of function values (`simulation/funcs.rs`, 37%), both
+long tables of cases that the tests reach only in part.
+
+Semantics of the evaluator are checked case by case against CPython: the
+`*_match_cpython` tests and `tests/batteries/*.py`. A battery is a Python
+module whose `CASES = [(function, [args]), ...]` lists calls;
+`batteries_match_cpython` runs every case through RippleDiff and CPython
+(one process per module) and requires the same value (type and repr) or
+exception type. About 1,000 cases: builtins and str methods, formatting,
+numbers and big ints, containers, statements and calls, classes,
+operators, module constants, Enum, Decimal and dates. To cover a new
+construct, add cases that settle; cases the evaluator leaves UNKNOWN do
+not belong in a battery.
+
+Differential fuzzing complements the batteries: `scripts/fuzz/gen.py SEED
+N` writes N random functions (ints, floats, strs, lists, dicts, tuples;
+branches, loops, `try`, nested functions, comprehensions, f-strings, str
+and container methods) with their `CASES`, and `scripts/fuzz/run.py
+BINARY MODULE` runs them through RippleDiff and CPython and lists the
+cases where a value or exception differs (UNKNOWN is allowed;
+`extract.py` cuts one function out for a reproduction). The test suite
+runs two seeds (`fuzzed_functions_match_cpython`); before a release, run
+a few hundred seeds. The first 260 seeds (about 60,000 cases) found unbound
+locals and undefined names read as unknown instead of raising, lists
+changed while iterated, big-int slice bounds and Unicode whitespace; the
+cases are kept in `tests/batteries/fuzz_regressions.py`.

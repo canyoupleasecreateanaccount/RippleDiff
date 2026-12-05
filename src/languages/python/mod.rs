@@ -8,14 +8,21 @@
 //!   indexed scope whose *body* contains the site, so decorators and default
 //!   values belong to the enclosing scope, as in Python.
 
+pub mod builtin_attrs;
 pub mod bundle;
+pub mod bytes;
 pub mod dates;
 pub mod decimal;
 pub mod enums;
 pub mod eval;
 pub mod flow;
+pub mod mutation;
 pub mod paths;
+pub mod regex;
+pub mod stdlib_names;
+pub mod unicode;
 pub mod value;
+pub mod watch;
 
 use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "cli")]
@@ -98,6 +105,15 @@ pub struct ParsedModule {
 }
 
 impl ParsedModule {
+    pub(crate) fn source_at(&self, span: &Span) -> Option<&str> {
+        if span.path != self.path {
+            return None;
+        }
+        let start = self.offset(span.start_line, span.start_column.checked_sub(1)?)?;
+        let end = self.offset(span.end_line, span.end_column.checked_sub(1)?)?;
+        self.text.get(usize::from(start)..usize::from(end))
+    }
+
     fn span(&self, range: TextRange) -> Span {
         let pos = |offset: TextSize| {
             let line = self.index.line_index(offset);
@@ -240,8 +256,16 @@ fn index_defs(
                 );
             }
             Stmt::If(s) => {
-                let mut blocks: Vec<&[Stmt]> = vec![&s.body];
-                blocks.extend(s.elif_else_clauses.iter().map(|c| c.body.as_slice()));
+                // A version check (`if PY2:`, `if sys.version_info[0] == 2:`)
+                // is decided statically: only the branch Python 3 runs
+                // defines anything.
+                let blocks: Vec<&[Stmt]> = match taken_branch(s, &module.ast.body) {
+                    Some(Some(b)) => vec![b],
+                    Some(None) => Vec::new(),
+                    None => std::iter::once(s.body.as_slice())
+                        .chain(s.elif_else_clauses.iter().map(|c| c.body.as_slice()))
+                        .collect(),
+                };
                 for b in blocks {
                     index_nested(
                         b,
@@ -369,6 +393,377 @@ fn index_nested(
         side,
     );
     path.pop();
+}
+
+/// The module statements Python 3 runs at import, as far as they can be
+/// told statically: the taken branch of a version check (`if PY2:`), and
+/// the `try` body of `try: import ... except ImportError:` when every
+/// import there is from the standard library or relative to the package.
+/// Other statements are kept as they are.
+pub fn effective_body(body: &[Stmt]) -> Vec<&Stmt> {
+    fn walk<'a>(stmts: &'a [Stmt], module: &'a [Stmt], out: &mut Vec<&'a Stmt>) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::If(s) => match taken_branch(s, module) {
+                    Some(Some(b)) => walk(b, module, out),
+                    Some(None) => {}
+                    None => out.push(stmt),
+                },
+                // `try: basestring` / `except NameError: basestring = str`:
+                // the name is not a Python 3 builtin, so the handler runs.
+                Stmt::Try(t) if py2_name_guard(t) => {
+                    let ruff_python_ast::ExceptHandler::ExceptHandler(h) = &t.handlers[0];
+                    walk(&h.body, module, out);
+                    walk(&t.finalbody, module, out);
+                }
+                Stmt::Try(t) if import_guard_succeeds(t) => {
+                    walk(&t.body, module, out);
+                    walk(&t.orelse, module, out);
+                    walk(&t.finalbody, module, out);
+                }
+                _ => out.push(stmt),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(body, body, &mut out);
+    out
+}
+
+/// Python 2 builtins that do not exist in Python 3 (and that code rarely
+/// defines or imports under the same name).
+const PY2_ONLY_NAMES: &[&str] = &[
+    "basestring",
+    "unicode",
+    "long",
+    "xrange",
+    "unichr",
+    "raw_input",
+    "execfile",
+    "coerce",
+];
+
+/// `try:` whose first statement fails on a Python 2 builtin (`basestring`,
+/// `text = unicode`, `range = xrange`, `unicode("")`), handled by `except
+/// NameError` (or a bare `except`/`except Exception`): Python 3 runs the
+/// first handler, and nothing after the failing statement.
+fn py2_name_guard(t: &ruff_python_ast::StmtTry) -> bool {
+    use ruff_python_ast::{ExceptHandler, Expr};
+    if t.handlers.is_empty() || t.is_star || t.body.is_empty() {
+        return false;
+    }
+    fn py2(e: &Expr) -> bool {
+        match e {
+            Expr::Name(n) => PY2_ONLY_NAMES.contains(&n.id.as_str()),
+            Expr::Call(c) => py2(&c.func),
+            _ => false,
+        }
+    }
+    let fails = match &t.body[0] {
+        Stmt::Expr(e) => py2(&e.value),
+        Stmt::Assign(a) => py2(&a.value),
+        _ => false,
+    };
+    let ExceptHandler::ExceptHandler(h) = &t.handlers[0];
+    let catches = match h.type_.as_deref() {
+        None => true,
+        Some(Expr::Name(n)) => matches!(n.id.as_str(), "NameError" | "Exception" | "BaseException"),
+        Some(Expr::Tuple(tu)) => tu
+            .elts
+            .iter()
+            .any(|e| matches!(e, Expr::Name(n) if n.id.as_str() == "NameError")),
+        _ => false,
+    };
+    fails && catches
+}
+
+/// `try:` with only imports and simple assignments, handled by `except
+/// ImportError` (or `ModuleNotFoundError`), whose imports cannot fail.
+fn import_guard_succeeds(t: &ruff_python_ast::StmtTry) -> bool {
+    use ruff_python_ast::{ExceptHandler, Expr};
+    if t.handlers.is_empty() || t.is_star {
+        return false;
+    }
+    let import_error = |e: &Expr| matches!(e, Expr::Name(n) if matches!(n.id.as_str(), "ImportError" | "ModuleNotFoundError"));
+    let handles_import = t.handlers.iter().all(|h| {
+        let ExceptHandler::ExceptHandler(h) = h;
+        match h.type_.as_deref() {
+            Some(Expr::Tuple(tu)) => tu.elts.iter().all(import_error),
+            Some(e) => import_error(e),
+            None => false,
+        }
+    });
+    let stdlib = |name: &str| {
+        let top = name.split('.').next().unwrap_or(name);
+        stdlib_names::STDLIB_MODULES.contains(&top)
+    };
+    let mut any_import = false;
+    for st in &t.body {
+        match st {
+            Stmt::Import(i) => {
+                any_import = true;
+                if !i.names.iter().all(|a| stdlib(a.name.id.as_str())) {
+                    return false;
+                }
+            }
+            Stmt::ImportFrom(f) => {
+                any_import = true;
+                let ok = f.level > 0 || f.module.as_ref().is_some_and(|m| stdlib(m.id.as_str()));
+                if !ok || f.names.iter().any(|a| a.name.id.as_str() == "*") {
+                    return false;
+                }
+            }
+            Stmt::Assign(_) | Stmt::AnnAssign(_) | Stmt::Pass(_) => {}
+            _ => return false,
+        }
+    }
+    handles_import && any_import
+}
+
+/// The block of `s` that Python 3 runs when every test up to it is a
+/// version check: `Some(Some(block))`, `Some(None)` when no branch runs,
+/// `None` when a test is not decidable.
+fn taken_branch<'a>(s: &'a ruff_python_ast::StmtIf, module: &[Stmt]) -> Option<Option<&'a [Stmt]>> {
+    if version_truth(&s.test, module, 0)? {
+        return Some(Some(&s.body));
+    }
+    for c in &s.elif_else_clauses {
+        match &c.test {
+            None => return Some(Some(&c.body)),
+            Some(t) if version_truth(t, module, 0)? => return Some(Some(&c.body)),
+            Some(_) => {}
+        }
+    }
+    Some(None)
+}
+
+/// Whether `e` is true on Python 3.8 or later, for the version checks
+/// compatibility code uses; `None` for anything else.
+pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u8) -> Option<bool> {
+    use ruff_python_ast::{CmpOp, Expr, Number, UnaryOp};
+    if depth > 4 {
+        return None;
+    }
+    // `sys.version_info` (or `version_info` imported from sys) and its parts.
+    fn is_version_info(e: &Expr) -> bool {
+        match e {
+            Expr::Attribute(a) => {
+                a.attr.as_str() == "version_info"
+                    && matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "sys")
+            }
+            _ => false,
+        }
+    }
+    fn small_int(e: &Expr) -> Option<i64> {
+        match e {
+            Expr::NumberLiteral(n) => match &n.value {
+                Number::Int(i) => i.as_i64(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    // The left side as a version: major only, or a (major, minor) tuple.
+    enum Side {
+        Major,
+        Tuple,
+    }
+    // A string the interpreter reports: CPython on Linux, as the
+    // evaluator assumes (`sys.platform`, `os.name`, ...).
+    fn interpreter_str(e: &Expr) -> Option<&'static str> {
+        let dotted = |e: &Expr| -> Option<String> {
+            match e {
+                Expr::Attribute(a) => match &*a.value {
+                    Expr::Name(n) => Some(format!("{}.{}", n.id, a.attr)),
+                    Expr::Attribute(b) => match &*b.value {
+                        Expr::Name(n) => Some(format!("{}.{}.{}", n.id, b.attr, a.attr)),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                Expr::Call(c) if c.arguments.args.is_empty() && c.arguments.keywords.is_empty() => {
+                    match &*c.func {
+                        Expr::Attribute(a) => match &*a.value {
+                            Expr::Name(n) => Some(format!("{}.{}()", n.id, a.attr)),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        Some(match dotted(e)?.as_str() {
+            "sys.platform" => "linux",
+            "os.name" => "posix",
+            "sys.implementation.name" => "cpython",
+            "platform.python_implementation()" => "CPython",
+            "platform.system()" => "Linux",
+            _ => return None,
+        })
+    }
+    fn str_lit(e: &Expr) -> Option<&str> {
+        match e {
+            Expr::StringLiteral(s) => Some(s.value.to_str()),
+            _ => None,
+        }
+    }
+    match e {
+        Expr::UnaryOp(u) if u.op == UnaryOp::Not => {
+            version_truth(&u.operand, module, depth + 1).map(|b| !b)
+        }
+        // Every operand decided (the value is then one of these bools).
+        Expr::BoolOp(b) => {
+            let values: Option<Vec<bool>> = b
+                .values
+                .iter()
+                .map(|v| version_truth(v, module, depth + 1))
+                .collect();
+            let values = values?;
+            Some(if b.op == ruff_python_ast::BoolOp::And {
+                values.iter().all(|x| *x)
+            } else {
+                values.iter().any(|x| *x)
+            })
+        }
+        // `hasattr(sys, "pypy_version_info")`: not on CPython.
+        Expr::Call(c)
+            if matches!(&*c.func, Expr::Name(n) if n.id.as_str() == "hasattr")
+                && c.arguments.keywords.is_empty()
+                && matches!(c.arguments.args.as_ref(),
+                    [Expr::Name(m), a] if m.id.as_str() == "sys"
+                        && str_lit(a) == Some("pypy_version_info")) =>
+        {
+            Some(false)
+        }
+        // `sys.platform.startswith("win")`.
+        Expr::Call(c)
+            if c.arguments.keywords.is_empty()
+                && let Expr::Attribute(a) = &*c.func
+                && a.attr.as_str() == "startswith"
+                && let Some(s) = interpreter_str(&a.value)
+                && let [arg] = c.arguments.args.as_ref()
+                && let Some(prefix) = str_lit(arg) =>
+        {
+            Some(s.starts_with(prefix))
+        }
+        // `"__pypy__" in sys.builtin_module_names`.
+        Expr::Compare(c)
+            if c.ops.len() == 1
+                && matches!(c.ops[0], CmpOp::In | CmpOp::NotIn)
+                && str_lit(&c.operands[0]) == Some("__pypy__")
+                && matches!(&c.operands[1], Expr::Attribute(a)
+                    if a.attr.as_str() == "builtin_module_names") =>
+        {
+            Some(c.ops[0] == CmpOp::NotIn)
+        }
+        // `sys.platform == "win32"`, `os.name != "nt"`.
+        Expr::Compare(c)
+            if c.ops.len() == 1
+                && matches!(
+                    c.ops[0],
+                    CmpOp::Eq | CmpOp::NotEq | CmpOp::In | CmpOp::NotIn
+                )
+                && interpreter_str(&c.operands[0]).is_some() =>
+        {
+            let s = interpreter_str(&c.operands[0])?;
+            let hit = match (&c.ops[0], &c.operands[1]) {
+                (CmpOp::Eq | CmpOp::NotEq, r) => s == str_lit(r)?,
+                (_, Expr::Tuple(t)) => {
+                    let items: Option<Vec<&str>> = t.elts.iter().map(str_lit).collect();
+                    items?.contains(&s)
+                }
+                (_, Expr::List(t)) => {
+                    let items: Option<Vec<&str>> = t.elts.iter().map(str_lit).collect();
+                    items?.contains(&s)
+                }
+                _ => return None,
+            };
+            Some(if matches!(c.ops[0], CmpOp::Eq | CmpOp::In) {
+                hit
+            } else {
+                !hit
+            })
+        }
+        Expr::Attribute(a) if matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "six") => {
+            match a.attr.as_str() {
+                "PY2" => Some(false),
+                "PY3" => Some(true),
+                _ => None,
+            }
+        }
+        Expr::Name(n) => {
+            // A module constant bound once to a version check.
+            let mut found = None;
+            for st in module {
+                if let Stmt::Assign(a) = st
+                    && let [Expr::Name(t)] = a.targets.as_slice()
+                    && t.id == n.id
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(&*a.value);
+                }
+            }
+            version_truth(found?, module, depth + 1)
+        }
+        Expr::Compare(c) if c.ops.len() == 1 => {
+            let side = match &c.operands[0] {
+                l if is_version_info(l) => Side::Tuple,
+                // `sys.version_info[:2]`
+                Expr::Subscript(s)
+                    if is_version_info(&s.value) && matches!(&*s.slice, Expr::Slice(_)) =>
+                {
+                    Side::Tuple
+                }
+                Expr::Subscript(s)
+                    if is_version_info(&s.value) && small_int(&s.slice) == Some(0) =>
+                {
+                    Side::Major
+                }
+                Expr::Attribute(a) if a.attr.as_str() == "major" && is_version_info(&a.value) => {
+                    Side::Major
+                }
+                _ => return None,
+            };
+            let right = &c.operands[1];
+            let ord = match side {
+                Side::Major => 3i64.cmp(&small_int(right)?),
+                Side::Tuple => {
+                    let Expr::Tuple(t) = right else { return None };
+                    let parts: Option<Vec<i64>> = t.elts.iter().map(small_int).collect();
+                    match parts?.as_slice() {
+                        // (3, x, ...) is greater than (3,).
+                        [3] => std::cmp::Ordering::Greater,
+                        [major] => 3.cmp(major),
+                        [3, minor] if *minor <= 8 => {
+                            // 3.8+ against (3, m): greater, or equal only
+                            // at 3.m itself, which a tuple prefix never is.
+                            if *minor < 8 {
+                                std::cmp::Ordering::Greater
+                            } else {
+                                return None;
+                            }
+                        }
+                        [major, _] if *major != 3 => 3.cmp(major),
+                        _ => return None,
+                    }
+                }
+            };
+            use std::cmp::Ordering::*;
+            Some(match (c.ops[0], ord) {
+                (CmpOp::Eq, o) => o == Equal,
+                (CmpOp::NotEq, o) => o != Equal,
+                (CmpOp::Lt, o) => o == Less,
+                (CmpOp::LtE, o) => o != Greater,
+                (CmpOp::Gt, o) => o == Greater,
+                (CmpOp::GtE, o) => o != Less,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
 }
 
 fn unique(base: &str, seen: &mut HashMap<String, u32>) -> String {
@@ -745,11 +1140,30 @@ pub fn analyze(
             order: Order::Canonical,
         };
         let mut warnings = Vec::new();
-        let analysed = analyse(&request, &cwd, &mut |w| {
-            warnings.push(w.to_string_lossy().into_owned())
-        })
+        // An internal assertion of PyCG on unusual code is an analysis error,
+        // not a crash of the whole run.
+        let analysed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            analyse(&request, &cwd, &mut |w| {
+                warnings.push(w.to_string_lossy().into_owned())
+            })
+        }))
+        .map_err(|p| {
+            let msg = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_default();
+            let first = msg.lines().next().unwrap_or("").to_owned();
+            anyhow!(
+                "call graph analysis failed ({}): PyCG stopped on an internal error: {first}",
+                side.name()
+            )
+        })?
         .map_err(|e| anyhow!("call graph analysis failed ({}): {e}", side.name()))?;
+        // Paths relative to the snapshot, not its temporary checkout.
+        let prefix = format!("{}/", dir.display());
         for w in warnings {
+            let w = w.replace(&prefix, "");
             diagnostics.push(diag(
                 "RD301",
                 Severity::Warning,
@@ -965,6 +1379,9 @@ impl eval::SimEnv for PythonSnapshot {
             .find(|s| s.symbol == symbol)
             .map(|s| s.module.as_str())
     }
+    fn parsed_module(&self, name: &str) -> Option<&ParsedModule> {
+        self.modules.get(name)
+    }
 }
 
 impl PythonSnapshot {
@@ -1120,6 +1537,16 @@ fn build_flow(
         .iter()
         .map(|(s, c)| (c.id.as_str(), s.clone()))
         .collect();
+    // Flow nodes by function, for finding the node around an implicit call.
+    let mut nodes_of: HashMap<&str, Vec<(&String, &FlowNodeInfo)>> = HashMap::new();
+    for (id, n) in &g.nodes {
+        if n.kind != NodeKind::Parameter {
+            nodes_of
+                .entry(n.function.as_str())
+                .or_default()
+                .push((id, n));
+        }
+    }
     for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
         let Some(cs) = &e.callsite else { continue };
         let Some(info) = infos.get(&e.to) else {
@@ -1132,14 +1559,12 @@ fn build_flow(
             let (Some(site), Some(caller)) = (&cs.source, symbol_of.get(e.from.as_str())) else {
                 continue;
             };
-            let container = g
-                .nodes
-                .iter()
-                .filter(|(_, n)| {
-                    n.function == *caller
-                        && n.kind != NodeKind::Parameter
-                        && crate::analysis::value::span_contains(&n.span, site)
-                })
+            let container = nodes_of
+                .get(caller.as_str())
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|(_, n)| crate::analysis::value::span_contains(&n.span, site))
                 .min_by_key(|(id, n)| {
                     (
                         n.span.end_line - n.span.start_line,

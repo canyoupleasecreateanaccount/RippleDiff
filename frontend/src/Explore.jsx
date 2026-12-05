@@ -14,6 +14,7 @@ const FLAGS = [
   ['output_changed', 'output changed'],
   ['branch_changed', 'branch changed'],
   ['error_changed', 'error changed'],
+  ['same_error', 'same exception type'],
   ['unknown', 'unknown'],
   ['all', 'all cases'],
 ];
@@ -45,14 +46,29 @@ function changedCase(c) {
   return c.output_changed || c.branch_changed || c.error_changed;
 }
 
+function sameError(c) {
+  return c.same_error ?? (c.before.status === 'ERROR' && c.after.status === 'ERROR' && !c.error_changed);
+}
+
+function sameCount(ex) {
+  if (ex.counts.same_error !== undefined) return ex.counts.same;
+  const matchingErrors = ex.cases.filter((c) => sameError(c) && !changedCase(c)).length;
+  return Math.max(0, ex.counts.same - matchingErrors);
+}
+
 function matches(filter, c) {
   if (filter === 'all') return true;
   if (filter === 'changed') return changedCase(c);
+  if (filter === 'same_error') return sameError(c);
   return c[filter];
 }
 
+function valueLabel(v) {
+  return v.type === 'object' && v.json ? v.json : v.repr;
+}
+
 function pairs(map) {
-  return Object.entries(map).map(([k, v]) => `${k}=${v.repr}`).join(', ');
+  return Object.entries(map).map(([k, v]) => `${k}=${valueLabel(v)}`).join(', ');
 }
 
 /** Values that trigger a change: for each dimension, how many of the cases
@@ -64,10 +80,11 @@ function triggers(ex) {
     for (const c of ex.cases) {
       const v = (d.kind === 'input' ? c.inputs : d.kind === 'field' ? c.fields || {} : c.stubs)[d.name];
       if (!v) continue;
-      const s = stats.get(v.repr) || { value: v.repr, total: 0, changed: 0 };
+      const label = valueLabel(v);
+      const s = stats.get(label) || { value: label, total: 0, changed: 0 };
       s.total += 1;
       if (changedCase(c)) s.changed += 1;
-      stats.set(v.repr, s);
+      stats.set(label, s);
     }
     const values = [...stats.values()].filter((s) => s.changed > 0).sort((a, b) => b.changed / b.total - a.changed / a.total || b.changed - a.changed);
     out.push({ name: d.name, kind: d.kind, values, all: stats.size });
@@ -88,13 +105,17 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
       for (const c of i.callers) relevant.add(c.symbol);
       for (const c of i.callees || []) relevant.add(c.symbol);
     }
-    return scope.filter((f) => known.has(f) && relevant.has(f) && !isTestOrExample(f)).sort();
+    // A nested function runs only inside its enclosing call (the CLI
+    // explores the enclosing function instead).
+    const nested = (f) => known.has(f.slice(0, f.lastIndexOf('.')));
+    return scope.filter((f) => known.has(f) && relevant.has(f) && !isTestOrExample(f) && !nested(f)).sort();
   }, [data, set]);
   const embedded = useMemo(() => {
     const m = new Map();
-    for (const ex of data.report.explorations || []) if (functions.includes(ex.entry)) m.set(ex.entry, ex);
+    const scope = set && new Set([...set.changed_symbols, ...set.scope_functions]);
+    for (const ex of data.report.explorations || []) if (!scope || scope.has(ex.entry)) m.set(ex.entry, ex);
     return m;
-  }, [data, functions]);
+  }, [data, set]);
   const [results, setResults] = useState(embedded);
   const [errors, setErrors] = useState(new Map());
   const [busy, setBusy] = useState(null);
@@ -110,7 +131,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
 
   const exploreAll = async () => {
     const stubs = fixedStubs();
-    const next = new Map();
+    const next = new Map([...embedded].filter(([entry, ex]) => ex.skipped && !functions.includes(entry)));
     const errs = new Map();
     for (let i = 0; i < functions.length; i++) {
       const entry = functions[i];
@@ -137,6 +158,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
   };
 
   const rows = [...results.values()];
+  const skippedCount = rows.filter((ex) => ex.skipped).length;
   const withChanges = rows.filter((ex) => ex.cases.some(changedCase));
   const current = selected && results.get(selected);
   const shown = current ? current.cases.map((c, i) => [c, i]).filter(([c]) => matches(filter, c)) : [];
@@ -167,9 +189,8 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
           <li>Calls the simulator cannot run (network, files, missing objects) become stubs: Explore tries a few return values
             for them: values the function returns literally, values of its return annotation, then None and boundary numbers.
             A stub is never placed on a function the change edits, so it cannot hide the change.</li>
-          <li>Each input and stub is a dimension; all their combinations are the number after “of”. When there are more
-            combinations than the case limit, Explore runs a sample: the defaults, every value of every dimension at least
-            once, then a fixed pseudo-random set. “64 of 2400” means 64 cases out of 2400 combinations. Raise
+          <li>Each input and stub is a dimension. When there are more combinations than the case limit,
+            Explore uses a deterministic sample within the budget. “64 of 2400” means 64 cases out of 2400 combinations. Raise
             “Cases per function” to run more.</li>
           <li>Stub values filled in the scenario editor stay fixed. Open a case to load it into the editor and see its path in the graph.</li>
         </ul>
@@ -178,12 +199,13 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
       {rows.length > 0 && (
         <>
           <p role="status" data-testid="explore-summary">
-            {withChanges.length} of {rows.length} function(s) behave differently for at least one case
+            {withChanges.length} of {rows.length - skippedCount} explored function(s) behaved differently for at least one case
             {embedded.size > 0 && results === embedded ? ' (results from the CLI run)' : ''}.
+            {' '}{skippedCount} skipped.
           </p>
           <table className="rd-table" data-testid="explore-table">
             <thead>
-              <tr><th>Function</th><th>Cases</th><th>Output changed</th><th>Branch changed</th><th>Error changed</th><th>Unknown</th></tr>
+              <tr><th>Function</th><th>Cases</th><th>Unchanged</th><th>Output changed</th><th>Branch changed</th><th>Error changed</th><th>Same exception type</th><th>Unknown</th></tr>
             </thead>
             <tbody>
               {rows.map((ex) => (
@@ -191,22 +213,24 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                   onClick={() => setSelected(ex.entry)} onKeyDown={(e) => e.key === 'Enter' && setSelected(ex.entry)} data-entry={ex.entry}>
                   <td title={ex.entry}>{shortSymbol(ex.entry)}</td>
                   {ex.skipped ? (
-                    <td colSpan={5} className="rd-muted">skipped: {ex.skipped}</td>
+                    <td colSpan={7} className="rd-muted">skipped: {ex.skipped}</td>
                   ) : (
                     <>
                       <td title={ex.combinations > ex.cases.length ? `${ex.cases.length} sampled cases out of ${ex.combinations} combinations of the input and stub values` : 'every combination was run'}>
                         {ex.cases.length}{ex.combinations > ex.cases.length ? ` of ${ex.combinations}` : ''}
                       </td>
+                      <td>{sameCount(ex)}</td>
                       <td className={ex.counts.output_changed ? 'rd-hot' : ''}>{ex.counts.output_changed}</td>
                       <td className={ex.counts.branch_changed ? 'rd-hot' : ''}>{ex.counts.branch_changed}</td>
                       <td className={ex.counts.error_changed ? 'rd-hot' : ''}>{ex.counts.error_changed}</td>
+                      <td>{ex.counts.same_error ?? ex.cases.filter(sameError).length}</td>
                       <td>{ex.counts.unknown}</td>
                     </>
                   )}
                 </tr>
               ))}
               {[...errors.entries()].map(([entry, err]) => (
-                <tr key={entry}><td>{shortSymbol(entry)}</td><td colSpan={5} className="rd-error">{err}</td></tr>
+                <tr key={entry}><td>{shortSymbol(entry)}</td><td colSpan={7} className="rd-error">{err}</td></tr>
               ))}
             </tbody>
           </table>
@@ -246,6 +270,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                     {c.output_changed && <span className="rd-badge b-output">output</span>}
                     {c.branch_changed && <span className="rd-badge b-branch">branch</span>}
                     {c.error_changed && <span className="rd-badge b-removed">error</span>}
+                    {sameError(c) && <span className="rd-badge b-unknown">same exception type</span>}
                     {c.unknown && <span className="rd-badge b-unknown">unknown</span>}
                   </td>
                   <td><button onClick={() => open(current, c, i)} data-testid="explore-open">Open</button></td>

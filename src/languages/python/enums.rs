@@ -13,7 +13,7 @@
 //! resolved through module-level imports and class definitions only:
 //! nothing is executed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use ruff_python_ast::{self as ast, Expr, Number, Stmt, UnaryOp};
@@ -43,6 +43,18 @@ pub enum Lit {
     DateTime([i64; 7]),
     /// Days, seconds, microseconds.
     TimeDelta([i64; 3]),
+    /// A set (false) or frozenset (true) of unique items.
+    Set(Vec<Lit>, bool),
+    /// A builtin type as a value (`string_types = (str,)`).
+    Class(String),
+    /// A member of an Enum class of the analyzed code.
+    Enum {
+        class: String,
+        name: String,
+        kind: EnumKind,
+        mixin: bool,
+        member: Option<Box<Lit>>,
+    },
 }
 
 impl Lit {
@@ -56,9 +68,29 @@ impl Lit {
             Lit::Str(s) => Value::str(s),
             Lit::List(items) => Value::list(items.iter().map(Lit::value).collect()),
             Lit::Tuple(items) => Value::tuple(items.iter().map(Lit::value).collect()),
+            Lit::Class(c) => Value::Class(c.as_str().into()),
+            Lit::Enum {
+                class,
+                name,
+                kind,
+                mixin,
+                member,
+            } => Value::Enum(Rc::new(EnumMember {
+                class: class.clone(),
+                name: name.clone(),
+                kind: *kind,
+                mixin: *mixin,
+                value: member.as_ref().map(|m| m.value()),
+            })),
             Lit::Dict(items) => {
                 Value::dict(items.iter().map(|(k, v)| (k.value(), v.value())).collect())
             }
+            Lit::Set(items, frozen) => Value::Set(
+                Rc::new(crate::languages::python::watch::Tracked::new(
+                    items.iter().map(Lit::value).collect(),
+                )),
+                *frozen,
+            ),
             Lit::BigInt(s) => s
                 .parse::<num_bigint::BigInt>()
                 .map_or(Value::None, super::value::int_value),
@@ -134,6 +166,34 @@ pub struct EnumIndex {
     pub type_aliases: BTreeMap<String, String>,
     #[serde(default)]
     aliases: BTreeMap<String, BTreeMap<String, String>>,
+    /// Module-level objects by full symbol.
+    #[serde(default)]
+    pub module_objects: BTreeMap<String, ModuleObject>,
+    /// Initial values of module names that functions rebind with `global`.
+    #[serde(default)]
+    pub global_initials: BTreeMap<String, Lit>,
+    /// Other module names assigned once, never changed in place, by full
+    /// symbol: the byte range of the assigned expression, which the
+    /// evaluator computes when a run first reads the name.
+    #[serde(default)]
+    pub module_exprs: BTreeMap<String, [u32; 2]>,
+    /// Module names assigned once whose object something may change at
+    /// import time (`@registry.add`, `setup()`): not computed.
+    #[serde(default)]
+    pub module_changed: std::collections::BTreeSet<String>,
+    /// Dotted names of the analyzed modules (modules as values).
+    #[serde(default)]
+    pub modules: std::collections::BTreeSet<String>,
+}
+
+/// A module-level object built by a constructor call with constant
+/// arguments (`MISSING = object()`, `T = TType()`), built once per run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ModuleObject {
+    /// The dotted symbol of the class or function called, or `object`.
+    pub class: String,
+    pub args: Vec<Lit>,
+    pub kwargs: Vec<(String, Lit)>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,11 +242,129 @@ pub struct RecordDef {
     pub methods: BTreeMap<String, String>,
     /// Class-level constants (`RATE = 0.2` in the body).
     pub class_attrs: BTreeMap<String, Lit>,
+    /// Other class-level names assigned once from an expression that reads
+    /// no name of the class body (`_parse = re.compile(...)`): the range of
+    /// the expression, computed in the module's scope when first read.
+    #[serde(default)]
+    pub class_exprs: BTreeMap<String, [u32; 2]>,
     /// Why instances cannot be simulated (custom `__getattr__`, unknown base...).
     pub opaque: Option<String>,
     /// Decorated with `functools.total_ordering`.
     #[serde(default)]
     pub total_ordering: bool,
+    /// More than one base class: `bases` follows only the first, so the
+    /// method resolution order of `super()` is not modeled.
+    #[serde(default)]
+    pub multiple_bases: bool,
+    /// A builtin exception base (`class ParseError(ValueError)`), own or
+    /// inherited.
+    #[serde(default)]
+    pub exception_base: Option<String>,
+    /// Class-body aliases of methods (`__radd__ = __add__`).
+    #[serde(default)]
+    pub method_aliases: BTreeMap<String, String>,
+    /// Properties with a setter: name -> the setter's name in its symbol
+    /// (`celsius#2`, after the getter).
+    #[serde(default)]
+    pub property_setters: BTreeMap<String, String>,
+    /// Derives from `abc.ABC` or has `metaclass=ABCMeta`.
+    #[serde(default)]
+    pub abc: bool,
+    /// Methods decorated with `@abstractmethod` in this class body.
+    #[serde(default)]
+    pub abstract_methods: std::collections::BTreeSet<String>,
+    /// Every name the class body binds (defs, assignments, annotations
+    /// with a value), which overrides an abstract method of a base.
+    #[serde(default)]
+    pub body_names: std::collections::BTreeSet<String>,
+    /// Abstract methods of `collections.abc` bases (`Mapping`: `__getitem__`,
+    /// `__iter__`, `__len__`).
+    #[serde(default)]
+    pub abstract_inherited: std::collections::BTreeSet<String>,
+    /// Generated by `attrs` (`@attr.s`, `@define`, `@frozen`) instead of
+    /// `dataclasses`: `__attrs_post_init__`, its frozen error text.
+    #[serde(default)]
+    pub attrs: bool,
+    /// `__slots__` from `attrs` (`@define` by default): no other instance
+    /// attributes.
+    #[serde(default)]
+    pub slots: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttrsStyle {
+    /// `@attr.s`: fields are `attr.ib()` unless `auto_attribs=True`.
+    Classic,
+    /// `@define` / `@mutable`.
+    Define,
+    /// `@frozen`.
+    Frozen,
+}
+
+fn attrs_style(decorator: &str) -> Option<AttrsStyle> {
+    Some(match decorator {
+        "attr.s" | "attr.attrs" | "attr.attributes" => AttrsStyle::Classic,
+        "attr.define" | "attr.mutable" | "attrs.define" | "attrs.mutable" => AttrsStyle::Define,
+        "attr.frozen" | "attrs.frozen" => AttrsStyle::Frozen,
+        _ => return None,
+    })
+}
+
+/// A fresh value of a default factory (`list`, `dict`, ..., or a lambda
+/// returning a literal).
+fn factory_lit(factory: &Expr) -> Option<Lit> {
+    Some(match factory {
+        Expr::Lambda(l) if l.parameters.is_none() => literal(&l.body)?,
+        factory => match dotted(factory)?.as_slice() {
+            ["list"] => Lit::List(Vec::new()),
+            ["dict"] => Lit::Dict(Vec::new()),
+            ["tuple"] => Lit::Tuple(Vec::new()),
+            ["str"] => Lit::Str(String::new()),
+            ["int"] => Lit::Int(0),
+            ["float"] => Lit::Float(0.0),
+            ["bool"] => Lit::Bool(false),
+            _ => return None,
+        },
+    })
+}
+
+/// Abstract methods of a `collections.abc` class (CPython 3.13).
+fn abc_abstract_methods(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "Mapping" => &["__getitem__", "__iter__", "__len__"],
+        "MutableMapping" => &[
+            "__delitem__",
+            "__getitem__",
+            "__iter__",
+            "__len__",
+            "__setitem__",
+        ],
+        "Sequence" | "ByteString" => &["__getitem__", "__len__"],
+        "MutableSequence" => &[
+            "__delitem__",
+            "__getitem__",
+            "__len__",
+            "__setitem__",
+            "insert",
+        ],
+        "Set" | "AbstractSet" | "Collection" => &["__contains__", "__iter__", "__len__"],
+        "MutableSet" => &["__contains__", "__iter__", "__len__", "add", "discard"],
+        "Iterable" => &["__iter__"],
+        "Iterator" => &["__next__"],
+        "Container" => &["__contains__"],
+        "Sized" => &["__len__"],
+        "Hashable" => &["__hash__"],
+        "Callable" => &["__call__"],
+        "Reversible" => &["__iter__", "__reversed__"],
+        "Generator" => &["send", "throw"],
+        "Awaitable" => &["__await__"],
+        "AsyncIterable" => &["__aiter__"],
+        "AsyncIterator" => &["__anext__"],
+        "Coroutine" => &["__await__", "send", "throw"],
+        "AsyncGenerator" => &["asend", "athrow"],
+        "KeysView" | "ItemsView" | "ValuesView" | "MappingView" => &[],
+        _ => return None,
+    })
 }
 
 /// Dunder methods whose presence changes behavior the evaluator models
@@ -210,7 +388,47 @@ pub const CUSTOM_DUNDERS: &[&str] = &[
 struct Stores {
     counts: BTreeMap<String, u32>,
     unsafe_names: std::collections::BTreeSet<String>,
+    /// Names some function declares `global`.
+    globals: std::collections::BTreeSet<String>,
+    /// Names whose object may change: attribute stores (`app.x = 1`),
+    /// decorators (`@registry.add`) and method calls run at import time.
+    changed: std::collections::BTreeSet<String>,
+    /// Bare names called at import time (module level, class bodies,
+    /// decorators).
+    import_calls: std::collections::BTreeSet<String>,
+    /// Names a module-level function calls methods on, by function.
+    fn_receivers: BTreeMap<String, std::collections::BTreeSet<String>>,
+    current_fn: Option<String>,
     depth: u32,
+    fn_depth: u32,
+}
+
+impl Stores {
+    /// An attribute or item store into `root`: at import time it changes
+    /// the object; in a function, when that function runs at import time.
+    fn store_root(&mut self, root: &str) {
+        if self.fn_depth == 0 {
+            self.changed.insert(root.to_owned());
+        } else if let Some(f) = &self.current_fn {
+            self.fn_receivers
+                .entry(f.clone())
+                .or_default()
+                .insert(root.to_owned());
+        }
+    }
+}
+
+/// The name an attribute or item chain starts from (`a` of `a.b[0].c`).
+fn root_name(mut e: &Expr) -> Option<&str> {
+    loop {
+        match e {
+            Expr::Attribute(a) => e = &a.value,
+            Expr::Subscript(s) => e = &s.value,
+            Expr::Call(c) => e = &c.func,
+            Expr::Name(n) => return Some(n.id.as_str()),
+            _ => return None,
+        }
+    }
 }
 
 impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
@@ -219,10 +437,13 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
             Stmt::Global(g) => {
                 self.unsafe_names
                     .extend(g.names.iter().map(|n| n.id.to_string()));
+                self.globals
+                    .extend(g.names.iter().map(|n| n.id.to_string()));
             }
             Stmt::Delete(d) => {
                 for t in &d.targets {
                     if let Expr::Name(n) = t {
+                        self.changed.insert(n.id.to_string());
                         self.unsafe_names.insert(n.id.to_string());
                     }
                 }
@@ -243,17 +464,41 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
                 }
             }
             Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {
+                let decorators = match stmt {
+                    Stmt::FunctionDef(f) => &f.decorator_list,
+                    Stmt::ClassDef(c) => &c.decorator_list,
+                    _ => unreachable!(),
+                };
+                for d in decorators {
+                    let mut e = &d.expression;
+                    while let Expr::Call(c) = e {
+                        e = &c.func;
+                    }
+                    if let Some(parts) = dotted(e) {
+                        self.changed.insert(parts[0].to_owned());
+                        if parts.len() == 1 {
+                            self.import_calls.insert(parts[0].to_owned());
+                        }
+                    }
+                }
+                let is_fn = matches!(stmt, Stmt::FunctionDef(_));
+                let saved_fn = self.current_fn.clone();
                 if self.depth == 0 {
                     let name = match stmt {
                         Stmt::FunctionDef(f) => f.name.id.to_string(),
                         Stmt::ClassDef(c) => c.name.id.to_string(),
                         _ => unreachable!(),
                     };
+                    // Methods run when the class is used at import time.
+                    self.current_fn = Some(name.clone());
                     *self.counts.entry(name).or_default() += 1;
                 }
                 self.depth += 1;
+                self.fn_depth += u32::from(is_fn);
                 ruff_python_ast::visitor::walk_stmt(self, stmt);
+                self.fn_depth -= u32::from(is_fn);
                 self.depth -= 1;
+                self.current_fn = saved_fn;
                 return;
             }
             _ => {}
@@ -268,9 +513,39 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
         {
             *self.counts.entry(n.id.to_string()).or_default() += 1;
         }
+        // Method calls run at import time change their receiver; those in
+        // a function change it when the function runs at import time.
+        if let Expr::Call(c) = expr {
+            match c.func.as_ref() {
+                Expr::Attribute(a) => {
+                    if let Some(root) = root_name(&a.value) {
+                        if self.fn_depth == 0 {
+                            self.changed.insert(root.to_owned());
+                        } else if let Some(f) = &self.current_fn {
+                            self.fn_receivers
+                                .entry(f.clone())
+                                .or_default()
+                                .insert(root.to_owned());
+                        }
+                    }
+                }
+                Expr::Name(n) if self.fn_depth == 0 => {
+                    self.import_calls.insert(n.id.to_string());
+                }
+                _ => {}
+            }
+        }
         // A container changed in place anywhere is not a constant.
         match expr {
+            Expr::Attribute(a) if a.ctx != ast::ExprContext::Load => {
+                if let Some(root) = root_name(&a.value) {
+                    self.store_root(root);
+                }
+            }
             Expr::Subscript(s) if s.ctx != ast::ExprContext::Load => {
+                if let Some(root) = root_name(&s.value) {
+                    self.store_root(root);
+                }
                 if let Expr::Name(n) = s.value.as_ref() {
                     self.unsafe_names.insert(n.id.to_string());
                 }
@@ -306,6 +581,23 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
 
 /// Value of a constant expression: literals, unary and binary operators,
 /// and earlier constants of the same module.
+/// Builtin types a module constant may hold as values.
+const BUILTIN_TYPES: &[&str] = &[
+    "int",
+    "float",
+    "str",
+    "bool",
+    "bytes",
+    "bytearray",
+    "list",
+    "tuple",
+    "dict",
+    "set",
+    "frozenset",
+    "type",
+    "object",
+];
+
 fn const_eval(
     expr: &Expr,
     known: &BTreeMap<String, Lit>,
@@ -314,6 +606,34 @@ fn const_eval(
     use super::value::{BinOp, Flow, binop, negate};
     if let Some(l) = literal(expr) {
         return Some(l.value());
+    }
+    if let Expr::Name(n) = expr
+        && BUILTIN_TYPES.contains(&n.id.as_str())
+        && !aliases.contains_key(n.id.as_str())
+        && !known.contains_key(n.id.as_str())
+    {
+        return Some(Value::Class(n.id.as_str().into()));
+    }
+    // `Color.RED`: Enum members (found after the classes are known).
+    if let Some(parts) = dotted(expr)
+        && parts.len() > 1
+        && let Some(l) = known.get(&parts.join("."))
+    {
+        return Some(l.value());
+    }
+    // `sys.platform`, `os.sep`, `math.pi`, `from os import sep`: the
+    // platform the simulation assumes.
+    if let Some(parts) = dotted(expr)
+        && !known.contains_key(parts[0])
+        && let Some(root) = aliases.get(parts[0])
+    {
+        let full = std::iter::once(root.as_str())
+            .chain(parts[1..].iter().copied())
+            .collect::<Vec<_>>()
+            .join(".");
+        if let Some(v) = super::eval::stdlib_constant(&full) {
+            return Some(v);
+        }
     }
     let flow = match expr {
         Expr::Call(c) => {
@@ -328,6 +648,13 @@ fn const_eval(
                 )
             {
                 let v = const_eval(arg, known, aliases)?;
+                if matches!(n.id.as_str(), "set" | "frozenset") {
+                    let items = super::value::iterate_unordered(&v).ok()?;
+                    return match super::value::make_set(items, n.id.as_str() == "frozenset") {
+                        Flow::Value(v) => Some(v),
+                        _ => None,
+                    };
+                }
                 let items = super::value::iterate(&v).ok()?;
                 return match n.id.as_str() {
                     "tuple" => Some(Value::tuple(items)),
@@ -337,6 +664,28 @@ fn const_eval(
                         Flow::Value(v) => Some(v),
                         _ => None,
                     },
+                    _ => None,
+                };
+            }
+            // range(n), range(a, b[, step]) of int constants.
+            if let Expr::Name(n) = c.func.as_ref()
+                && n.id.as_str() == "range"
+                && !aliases.contains_key("range")
+                && !known.contains_key("range")
+                && c.arguments.keywords.is_empty()
+                && (1..=3).contains(&c.arguments.args.len())
+            {
+                let mut xs = Vec::new();
+                for a in &*c.arguments.args {
+                    match const_eval(a, known, aliases)? {
+                        Value::Int(i) => xs.push(i),
+                        _ => return None,
+                    }
+                }
+                return match xs.as_slice() {
+                    [stop] => Some(Value::Range(0, *stop, 1)),
+                    [start, stop] => Some(Value::Range(*start, *stop, 1)),
+                    [start, stop, step] if *step != 0 => Some(Value::Range(*start, *stop, *step)),
                     _ => None,
                 };
             }
@@ -383,6 +732,17 @@ fn const_eval(
                 .collect::<Option<Vec<_>>>()?;
             return (items.len() <= super::value::MAX_ITEMS).then(|| Value::list(items));
         }
+        Expr::Set(l) => {
+            let items = l
+                .elts
+                .iter()
+                .map(|e| const_eval(e, known, aliases))
+                .collect::<Option<Vec<_>>>()?;
+            return match super::value::make_set(items, false) {
+                Flow::Value(v) => Some(v),
+                _ => None,
+            };
+        }
         Expr::Tuple(l) => {
             let items = l
                 .elts
@@ -408,8 +768,71 @@ fn const_eval(
             match u.op {
                 UnaryOp::USub => negate(&v),
                 UnaryOp::Not => Flow::Value(Value::Bool(!v.truthy())),
+                UnaryOp::Invert
+                    if matches!(v, Value::Int(_) | Value::Bool(_) | Value::BigInt(_)) =>
+                {
+                    super::value::bitop("^", &v, &Value::Int(-1))
+                }
+                UnaryOp::UAdd if matches!(v, Value::Int(_) | Value::Float(_)) => Flow::Value(v),
                 _ => return None,
             }
+        }
+        // `A and B`, `A or B` of constants: the deciding operand.
+        Expr::BoolOp(b) => {
+            let and = b.op == ast::BoolOp::And;
+            let mut last = None;
+            for e in &b.values {
+                let v = const_eval(e, known, aliases)?;
+                let decided = v.truthy() != and;
+                last = Some(v);
+                if decided {
+                    break;
+                }
+            }
+            Flow::Value(last?)
+        }
+        Expr::If(i) => {
+            let test = const_eval(&i.test, known, aliases)?;
+            let branch = if test.truthy() { &i.body } else { &i.orelse };
+            return const_eval(branch, known, aliases);
+        }
+        Expr::Compare(c) if c.ops.len() == 1 => {
+            use super::value::{CmpOp, compare};
+            let l = const_eval(&c.operands[0], known, aliases)?;
+            let r = const_eval(&c.operands[1], known, aliases)?;
+            let op = match c.ops[0] {
+                ast::CmpOp::Eq => CmpOp::Eq,
+                ast::CmpOp::NotEq => CmpOp::NotEq,
+                ast::CmpOp::Lt => CmpOp::Lt,
+                ast::CmpOp::LtE => CmpOp::LtE,
+                ast::CmpOp::Gt => CmpOp::Gt,
+                ast::CmpOp::GtE => CmpOp::GtE,
+                _ => return None,
+            };
+            compare(op, &l, &r)
+        }
+        Expr::BinOp(b)
+            if matches!(
+                b.op,
+                ast::Operator::BitAnd
+                    | ast::Operator::BitOr
+                    | ast::Operator::BitXor
+                    | ast::Operator::LShift
+                    | ast::Operator::RShift
+            ) =>
+        {
+            let sym = match b.op {
+                ast::Operator::BitAnd => "&",
+                ast::Operator::BitOr => "|",
+                ast::Operator::BitXor => "^",
+                ast::Operator::LShift => "<<",
+                _ => ">>",
+            };
+            super::value::bitop(
+                sym,
+                &const_eval(&b.left, known, aliases)?,
+                &const_eval(&b.right, known, aliases)?,
+            )
         }
         Expr::BinOp(b) => {
             let op = match b.op {
@@ -460,6 +883,20 @@ impl Lit {
             Value::Tuple(items) => {
                 Lit::Tuple(items.iter().map(Lit::from_value).collect::<Option<_>>()?)
             }
+            Value::Gen(_)
+            | Value::Coro(_)
+            | Value::Module(_)
+            | Value::Pattern(_)
+            | Value::Bytes(_)
+            | Value::Match(_) => return None,
+            Value::Set(items, frozen) => Lit::Set(
+                items
+                    .borrow()
+                    .iter()
+                    .map(Lit::from_value)
+                    .collect::<Option<_>>()?,
+                *frozen,
+            ),
             Value::Dict(d) => Lit::Dict(
                 d.borrow()
                     .iter()
@@ -479,8 +916,18 @@ impl Lit {
                 d.micro as i64,
             ]),
             Value::TimeDelta(d) => Lit::TimeDelta([d.days, d.seconds, d.micro]),
-            Value::Enum(_)
-            | Value::Range(..)
+            Value::Class(c) if BUILTIN_TYPES.contains(&&**c) => Lit::Class(c.to_string()),
+            Value::Enum(m) => Lit::Enum {
+                class: m.class.clone(),
+                name: m.name.clone(),
+                kind: m.kind,
+                mixin: m.mixin,
+                member: match &m.value {
+                    Some(v) => Some(Box::new(Lit::from_value(v)?)),
+                    None => None,
+                },
+            },
+            Value::Range(..)
             | Value::View(..)
             | Value::Object(_)
             | Value::Class(_)
@@ -492,11 +939,59 @@ impl Lit {
 }
 
 fn module_constants(m: &ParsedModule, aliases: &BTreeMap<String, String>) -> BTreeMap<String, Lit> {
+    module_constants_with(m, aliases, &BTreeMap::new())
+}
+
+/// `module_constants`, with dotted names (`Color.RED`) known beforehand.
+fn module_constants_with(
+    m: &ParsedModule,
+    aliases: &BTreeMap<String, String>,
+    seed: &BTreeMap<String, Lit>,
+) -> BTreeMap<String, Lit> {
     use ruff_python_ast::visitor::Visitor;
     let mut stores = Stores::default();
-    stores.visit_body(&m.ast.body);
-    let mut out = BTreeMap::new();
-    for stmt in &m.ast.body {
+    for stmt in super::effective_body(&m.ast.body) {
+        stores.visit_stmt(stmt);
+    }
+    let mut out = seed.clone();
+    for stmt in super::effective_body(&m.ast.body) {
+        // `A, B, C = range(3)`, `X, Y = "x", 2`: one constant per name.
+        if let Stmt::Assign(a) = stmt
+            && let [
+                Expr::Tuple(ast::ExprTuple { elts, .. }) | Expr::List(ast::ExprList { elts, .. }),
+            ] = a.targets.as_slice()
+            && elts.iter().all(|e| {
+                matches!(e, Expr::Name(n) if stores.counts.get(n.id.as_str()) == Some(&1)
+                    && !stores.unsafe_names.contains(n.id.as_str()))
+            })
+            && let Some(v) = const_eval(&a.value, &out, aliases)
+        {
+            let items: Option<Vec<Value>> = match &v {
+                Value::Tuple(t) => Some(t.to_vec()),
+                Value::List(l) => Some(l.borrow().to_vec()),
+                Value::Range(start, stop, step) if *step != 0 => {
+                    let mut xs = Vec::new();
+                    let mut i = *start;
+                    while (*step > 0 && i < *stop) || (*step < 0 && i > *stop) {
+                        xs.push(Value::Int(i));
+                        i += step;
+                        if xs.len() > elts.len() {
+                            break;
+                        }
+                    }
+                    Some(xs)
+                }
+                _ => None,
+            };
+            if let Some(items) = items.filter(|xs| xs.len() == elts.len()) {
+                for (e, item) in elts.iter().zip(items) {
+                    if let (Expr::Name(n), Some(lit)) = (e, Lit::from_value(&item)) {
+                        out.insert(n.id.to_string(), lit);
+                    }
+                }
+            }
+            continue;
+        }
         let (name, value) = match stmt {
             Stmt::Assign(a) => match a.targets.as_slice() {
                 [Expr::Name(n)] => (n.id.as_str(), a.value.as_ref()),
@@ -516,9 +1011,182 @@ fn module_constants(m: &ParsedModule, aliases: &BTreeMap<String, String>) -> BTr
             .and_then(Lit::from_value)
         {
             out.insert(name.to_owned(), lit);
+        } else if let Some(b) = super::version_truth(value, &m.ast.body, 0) {
+            // `PY2 = sys.version_info[0] == 2`
+            out.insert(name.to_owned(), Lit::Bool(b));
+        }
+    }
+    out.retain(|k, _| !k.contains('.'));
+    out
+}
+
+/// Names some module may change the object of at import time (attribute
+/// and item stores, method calls and decorators run at import time, also
+/// inside functions or classes used then), or rebinds (`global`, `del`): a
+/// name imported elsewhere can be changed there.
+fn changed_names(m: &ParsedModule) -> std::collections::BTreeSet<String> {
+    use ruff_python_ast::visitor::Visitor;
+    let mut stores = Stores::default();
+    for stmt in super::effective_body(&m.ast.body) {
+        stores.visit_stmt(stmt);
+    }
+    let mut out = stores.changed;
+    out.extend(stores.globals);
+    for f in &stores.import_calls {
+        if let Some(r) = stores.fn_receivers.get(f) {
+            out.extend(r.iter().cloned());
         }
     }
     out
+}
+
+type ModuleState = (
+    BTreeMap<String, ModuleObject>,
+    BTreeMap<String, Lit>,
+    BTreeMap<String, [u32; 2]>,
+    std::collections::BTreeSet<String>,
+);
+
+/// Module-level objects built by constructor calls with constant arguments,
+/// initial values of names that functions rebind with `global`, and the
+/// expressions of other names assigned once and never changed (`changed`:
+/// names any module changes).
+fn module_state(
+    m: &ParsedModule,
+    aliases: &BTreeMap<String, String>,
+    constants: &BTreeMap<String, Lit>,
+    changed: &std::collections::BTreeSet<String>,
+) -> ModuleState {
+    use ruff_python_ast::visitor::Visitor;
+    let mut stores = Stores::default();
+    for stmt in super::effective_body(&m.ast.body) {
+        stores.visit_stmt(stmt);
+    }
+    let mut objects = BTreeMap::new();
+    let mut initials = BTreeMap::new();
+    let mut exprs = BTreeMap::new();
+    let mut skipped = std::collections::BTreeSet::new();
+    let lit = |e: &Expr| {
+        const_eval(e, constants, aliases)
+            .as_ref()
+            .and_then(Lit::from_value)
+    };
+    for stmt in super::effective_body(&m.ast.body) {
+        let (name, value) = match stmt {
+            Stmt::Assign(a) => match a.targets.as_slice() {
+                [Expr::Name(n)] => (n.id.as_str(), a.value.as_ref()),
+                _ => continue,
+            },
+            Stmt::AnnAssign(a) => match (a.target.as_ref(), &a.value) {
+                (Expr::Name(n), Some(v)) => (n.id.as_str(), v.as_ref()),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if stores.counts.get(name) != Some(&1) {
+            continue;
+        }
+        if stores.globals.contains(name) {
+            if let Some(v) = lit(value) {
+                initials.insert(name.to_owned(), v);
+            }
+            continue;
+        }
+        // Changed in place only while functions run: built once per run,
+        // the run's own changes are kept (`_cache = {}`, `_reg = Reg()`).
+        if constants.contains_key(name) {
+            continue;
+        }
+        let expr_ok = !changed.contains(name) && !matches!(value, Expr::Lambda(_));
+        let r = ruff_text_size::Ranged::range(value);
+        let range = [u32::from(r.start()), u32::from(r.end())];
+        match module_object(value, aliases, &lit) {
+            // An object something changes at import time is not rebuilt.
+            Some(_) if changed.contains(name) => {
+                skipped.insert(name.to_owned());
+            }
+            Some(o) => {
+                objects.insert(name.to_owned(), o);
+            }
+            None if expr_ok => {
+                exprs.insert(name.to_owned(), range);
+            }
+            None if changed.contains(name) => {
+                skipped.insert(name.to_owned());
+            }
+            None => {}
+        }
+    }
+    (objects, initials, exprs, skipped)
+}
+
+/// `X = Class(constants)`, `X = factory(constants)`, `X = object()`.
+fn module_object(
+    value: &Expr,
+    aliases: &BTreeMap<String, String>,
+    lit: &dyn Fn(&Expr) -> Option<Lit>,
+) -> Option<ModuleObject> {
+    let Expr::Call(c) = value else { return None };
+    let parts = dotted(&c.func)?;
+    let class = match aliases.get(parts[0]) {
+        Some(base) => std::iter::once(base.as_str())
+            .chain(parts[1..].iter().copied())
+            .collect::<Vec<_>>()
+            .join("."),
+        None if parts == ["object"] => "object".to_owned(),
+        None => return None,
+    };
+    // `logger = logging.getLogger(__name__)`: the logger is the same
+    // opaque object whatever its name.
+    if class == "logging.getLogger" {
+        return Some(ModuleObject {
+            class,
+            args: Vec::new(),
+            kwargs: Vec::new(),
+        });
+    }
+    let args = c
+        .arguments
+        .args
+        .iter()
+        .map(lit)
+        .collect::<Option<Vec<_>>>()?;
+    let kwargs = c
+        .arguments
+        .keywords
+        .iter()
+        .map(|k| Some((k.arg.as_ref()?.id.to_string(), lit(&k.value)?)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(ModuleObject {
+        class,
+        args,
+        kwargs,
+    })
+}
+
+/// A module's `__all__` when it is a literal list or tuple of strings.
+fn literal_all(m: &ParsedModule) -> Option<Vec<String>> {
+    m.ast.body.iter().rev().find_map(|stmt| {
+        let Stmt::Assign(a) = stmt else { return None };
+        let [Expr::Name(n)] = a.targets.as_slice() else {
+            return None;
+        };
+        if n.id.as_str() != "__all__" {
+            return None;
+        }
+        let items = match a.value.as_ref() {
+            Expr::List(l) => &l.elts,
+            Expr::Tuple(t) => &t.elts,
+            _ => return None,
+        };
+        items
+            .iter()
+            .map(|e| match e {
+                Expr::StringLiteral(s) => Some(s.value.to_str().to_owned()),
+                _ => None,
+            })
+            .collect()
+    })
 }
 
 fn is_package(m: &ParsedModule) -> bool {
@@ -546,7 +1214,7 @@ fn absolute(current: &str, package: bool, level: u32, module: Option<&str>) -> O
 
 fn module_aliases(name: &str, m: &ParsedModule) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for stmt in &m.ast.body {
+    for stmt in super::effective_body(&m.ast.body) {
         match stmt {
             Stmt::Import(i) => {
                 for a in &i.names {
@@ -583,11 +1251,23 @@ fn module_aliases(name: &str, m: &ParsedModule) -> BTreeMap<String, String> {
             Stmt::FunctionDef(f) => {
                 out.insert(f.name.id.to_string(), format!("{name}.{}", f.name.id));
             }
-            Stmt::Assign(a) => {
-                if let [Expr::Name(n)] = a.targets.as_slice() {
+            Stmt::Assign(a) => match a.targets.as_slice() {
+                [Expr::Name(n)] => {
                     out.insert(n.id.to_string(), format!("{name}.{}", n.id));
                 }
-            }
+                // `A, B = ...`: module-level names too.
+                [
+                    Expr::Tuple(ast::ExprTuple { elts, .. })
+                    | Expr::List(ast::ExprList { elts, .. }),
+                ] => {
+                    for e in elts {
+                        if let Expr::Name(n) = e {
+                            out.insert(n.id.to_string(), format!("{name}.{}", n.id));
+                        }
+                    }
+                }
+                _ => {}
+            },
             Stmt::AnnAssign(a) => {
                 if let Expr::Name(n) = a.target.as_ref() {
                     out.insert(n.id.to_string(), format!("{name}.{}", n.id));
@@ -610,6 +1290,33 @@ pub fn dotted(expr: &Expr) -> Option<Vec<&str>> {
         }
         _ => None,
     }
+}
+
+/// `field(default=<literal>)` or `field(default_factory=list)` (also
+/// `dict`, `tuple`, `str`, `int`, `float`, `bool` or a lambda returning a
+/// literal): a fresh literal value per instance. Options that change the
+/// generated `__init__` (`init`, `kw_only`) stay opaque.
+fn field_call_default(expr: &Expr) -> Option<Lit> {
+    let Expr::Call(call) = expr else { return None };
+    let name = dotted(&call.func)?;
+    if name != ["field"] && name != ["dataclasses", "field"] {
+        return None;
+    }
+    if !call.arguments.args.is_empty() {
+        return None;
+    }
+    let mut default = None;
+    for k in call.arguments.keywords.iter() {
+        match k.arg.as_ref()?.as_str() {
+            "default" => default = Some(literal(&k.value)?),
+            "default_factory" => default = Some(factory_lit(&k.value)?),
+            // `repr=False`/`compare=False` change the generated methods.
+            "repr" | "compare" if matches!(literal(&k.value), Some(Lit::Bool(true))) => {}
+            "hash" | "metadata" | "doc" => {}
+            _ => return None,
+        }
+    }
+    default
 }
 
 fn literal(expr: &Expr) -> Option<Lit> {
@@ -643,11 +1350,16 @@ fn is_auto(expr: &Expr) -> bool {
 impl EnumIndex {
     /// Find Enum classes in all modules of a snapshot.
     pub fn build(modules: &BTreeMap<String, ParsedModule>) -> EnumIndex {
-        let mut index = EnumIndex::default();
+        let mut index = EnumIndex {
+            modules: modules.keys().cloned().collect(),
+            ..EnumIndex::default()
+        };
+        let changed: std::collections::BTreeSet<String> =
+            modules.values().flat_map(changed_names).collect();
         for (name, m) in modules {
             let aliases = module_aliases(name, m);
             let constants = module_constants(m, &aliases);
-            for stmt in &m.ast.body {
+            for stmt in super::effective_body(&m.ast.body) {
                 let (target, value) = match stmt {
                     Stmt::Assign(a) => match a.targets.as_slice() {
                         [Expr::Name(n)] => (n.id.as_str(), a.value.as_ref()),
@@ -678,6 +1390,19 @@ impl EnumIndex {
                         )
                     }),
                     Expr::BinOp(b) => b.op == ast::Operator::BitOr,
+                    // `text_type = str`: an alias of a builtin type, assigned
+                    // once at module level.
+                    Expr::Name(n) => {
+                        matches!(
+                            n.id.as_str(),
+                            "int" | "float" | "str" | "bool" | "bytes" | "bytearray" | "list"
+                                | "tuple" | "dict" | "set" | "frozenset" | "type" | "object"
+                        ) && super::effective_body(&m.ast.body)
+                            .into_iter()
+                            .filter(|s| matches!(s, Stmt::Assign(a) if a.targets.iter().any(|t| matches!(t, Expr::Name(x) if x.id.as_str() == target))))
+                            .count()
+                            == 1
+                    }
                     _ => false,
                 };
                 if typing {
@@ -686,9 +1411,64 @@ impl EnumIndex {
                         .insert(format!("{name}.{target}"), text_of(name, value));
                 }
             }
+            let (objects, initials, exprs, skipped) =
+                module_state(m, &aliases, &constants, &changed);
+            for k in skipped {
+                index.module_changed.insert(format!("{name}.{k}"));
+            }
+            for (k, v) in exprs {
+                index.module_exprs.insert(format!("{name}.{k}"), v);
+            }
             index.aliases.insert(name.clone(), aliases);
+            for (k, v) in objects {
+                index.module_objects.insert(format!("{name}.{k}"), v);
+            }
+            for (k, v) in initials {
+                index.global_initials.insert(format!("{name}.{k}"), v);
+            }
             for (k, v) in constants {
                 index.constants.insert(format!("{name}.{k}"), v);
+            }
+        }
+        // `from pkg.mod import *`: the public names of that module (its
+        // `__all__` when it is a literal list), repeated for chains.
+        let stars: Vec<(String, String)> = modules
+            .iter()
+            .flat_map(|(name, m)| {
+                super::effective_body(&m.ast.body)
+                    .into_iter()
+                    .filter_map(move |stmt| match stmt {
+                        Stmt::ImportFrom(f)
+                            if f.names.iter().any(|a| a.name.id.as_str() == "*") =>
+                        {
+                            absolute(
+                                name,
+                                is_package(m),
+                                f.level,
+                                f.module.as_ref().map(|x| x.id.as_str()),
+                            )
+                            .map(|base| (name.clone(), base))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect();
+        for _ in 0..3 {
+            for (name, base) in &stars {
+                let Some(source) = index.aliases.get(base).cloned() else {
+                    continue;
+                };
+                let exported = modules.get(base).and_then(literal_all);
+                let target = index.aliases.entry(name.clone()).or_default();
+                for (local, full) in source {
+                    let public = match &exported {
+                        Some(all) => all.contains(&local),
+                        None => !local.starts_with('_'),
+                    };
+                    if public {
+                        target.entry(local).or_insert(full);
+                    }
+                }
             }
         }
         // Classes whose bases include an Enum class found so far; repeat so
@@ -696,7 +1476,7 @@ impl EnumIndex {
         for _ in 0..4 {
             let before = index.classes.len();
             for (name, m) in modules {
-                for stmt in &m.ast.body {
+                for stmt in super::effective_body(&m.ast.body) {
                     if let Stmt::ClassDef(c) = stmt {
                         let symbol = format!("{name}.{}", c.name.id);
                         if !index.classes.contains_key(&symbol)
@@ -727,8 +1507,42 @@ impl EnumIndex {
                 break;
             }
         }
+        // Module constants that hold Enum members (`DEFAULT = Color.RED`,
+        // `{"a": Color.RED}`), now that the Enum classes are known.
+        if !index.classes.is_empty() {
+            for (name, m) in modules {
+                let Some(aliases) = index.aliases.get(name) else {
+                    continue;
+                };
+                let mut seed = BTreeMap::new();
+                let locals = aliases.iter().map(|(l, f)| (l.clone(), f.clone())).chain(
+                    index.classes.keys().filter_map(|c| {
+                        let (module, local) = c.rsplit_once('.')?;
+                        (module == name).then(|| (local.to_owned(), c.clone()))
+                    }),
+                );
+                for (local, full) in locals {
+                    let Some(def) = index.classes.get(&full) else {
+                        continue;
+                    };
+                    for mem in &def.members {
+                        if let Some(v) = index.member(&full, &mem.name)
+                            && let Some(l) = Lit::from_value(&v)
+                        {
+                            seed.insert(format!("{local}.{}", mem.name), l);
+                        }
+                    }
+                }
+                if seed.is_empty() {
+                    continue;
+                }
+                for (k, v) in module_constants_with(m, aliases, &seed) {
+                    index.constants.entry(format!("{name}.{k}")).or_insert(v);
+                }
+            }
+        }
         for (name, m) in modules {
-            for stmt in &m.ast.body {
+            for stmt in super::effective_body(&m.ast.body) {
                 if let Stmt::ClassDef(c) = stmt {
                     let symbol = format!("{name}.{}", c.name.id);
                     if !index.classes.contains_key(&symbol) {
@@ -736,22 +1550,49 @@ impl EnumIndex {
                         index.records.insert(symbol, def);
                     }
                 }
+                // `Point = namedtuple("Point", "x y")`.
+                if let Stmt::Assign(a) = stmt
+                    && let [Expr::Name(target)] = a.targets.as_slice()
+                    && let Some(def) = index.namedtuple_call(name, target.id.as_str(), &a.value)
+                {
+                    let symbol = format!("{name}.{}", target.id);
+                    index.records.entry(symbol).or_insert(def);
+                }
             }
         }
         // Inherit fields, methods and opacity from record bases (nearest first).
         let symbols: Vec<String> = index.records.keys().cloned().collect();
+        let direct: HashMap<String, Vec<String>> = index
+            .records
+            .iter()
+            .map(|(k, r)| (k.clone(), r.bases.clone()))
+            .collect();
         for s in &symbols {
-            let mut chain = Vec::new();
-            let mut cur = index.records[s].bases.first().cloned();
-            while let Some(b) = cur {
-                if chain.contains(&b) || chain.len() > 16 {
-                    break;
+            // Python's method resolution order (C3) over record bases; the
+            // first-base chain when it does not exist.
+            let chain = match c3_mro(s, &direct, 0) {
+                Some(mut mro) => {
+                    mro.remove(0);
+                    mro
                 }
-                cur = index.records.get(&b).and_then(|r| r.bases.first().cloned());
-                chain.push(b);
-            }
+                None => {
+                    let mut chain = Vec::new();
+                    let mut cur = index.records[s].bases.first().cloned();
+                    while let Some(b) = cur {
+                        if chain.contains(&b) || chain.len() > 16 {
+                            break;
+                        }
+                        cur = index.records.get(&b).and_then(|r| r.bases.first().cloned());
+                        chain.push(b);
+                    }
+                    chain
+                }
+            };
             let mut fields: Vec<FieldDef> = Vec::new();
             let mut opaque = index.records[s].opaque.clone();
+            let inherited_exception = chain
+                .iter()
+                .find_map(|b| index.records.get(b).and_then(|r| r.exception_base.clone()));
             // A subclass without @dataclass inherits the generated methods
             // of the nearest dataclass or NamedTuple base.
             let inherited = chain.iter().find_map(|b| {
@@ -759,7 +1600,7 @@ impl EnumIndex {
                     .records
                     .get(b)
                     .filter(|r| r.kind != RecordKind::Plain)
-                    .map(|r| (r.kind, r.frozen, r.eq, r.order))
+                    .map(|r| (r.kind, r.frozen, r.eq, r.order, r.attrs, r.slots))
             });
             for b in chain.iter().rev() {
                 if let Some(r) = index.records.get(b) {
@@ -780,8 +1621,11 @@ impl EnumIndex {
             rec.fields = fields;
             rec.bases = chain;
             rec.opaque = opaque;
+            if rec.exception_base.is_none() {
+                rec.exception_base = inherited_exception;
+            }
             if rec.kind == RecordKind::Plain
-                && let Some((kind, frozen, eq, order)) = inherited
+                && let Some((kind, frozen, eq, order, attrs, _)) = inherited
             {
                 if rec.methods.contains_key("__init__") {
                     rec.opaque =
@@ -791,6 +1635,8 @@ impl EnumIndex {
                 rec.frozen = frozen;
                 rec.eq = eq;
                 rec.order = order;
+                // A plain subclass of a slotted attrs class has a `__dict__`.
+                rec.attrs = attrs;
             }
         }
         index
@@ -818,7 +1664,187 @@ impl EnumIndex {
             .and_then(Lit::from_value)
     }
 
+    /// `attr.ib(...)`, `attr.attrib(...)` or `attrs.field(...)`.
+    fn is_attr_ib(&self, module: &str, expr: &Expr) -> bool {
+        let Expr::Call(call) = expr else { return false };
+        dotted(&call.func)
+            .and_then(|p| self.resolve(module, &p))
+            .is_some_and(|f| {
+                matches!(
+                    f.as_str(),
+                    "attr.ib" | "attr.attrib" | "attr.attr" | "attr.field" | "attrs.field"
+                )
+            })
+    }
+
+    /// `attrs.Factory(list)`.
+    fn attrs_factory(&self, module: &str, expr: &Expr) -> Option<Option<Lit>> {
+        let Expr::Call(call) = expr else { return None };
+        let f = dotted(&call.func).and_then(|p| self.resolve(module, &p))?;
+        if f != "attr.Factory" && f != "attrs.Factory" {
+            return None;
+        }
+        Some(
+            match (
+                call.arguments.args.as_ref(),
+                call.arguments.keywords.is_empty(),
+            ) {
+                ([factory], true) => factory_lit(factory),
+                _ => None,
+            },
+        )
+    }
+
+    /// The default of an attrs field, or why its `__init__` differs from
+    /// what the evaluator generates (validators, converters, ...).
+    fn attrs_default(&self, module: &str, v: &Expr) -> Result<FieldDefault, String> {
+        if let Some(l) = literal(v) {
+            return Ok(FieldDefault::Literal(l));
+        }
+        if let Some(f) = self.attrs_factory(module, v) {
+            return Ok(f.map_or(FieldDefault::Opaque, FieldDefault::Literal));
+        }
+        if !self.is_attr_ib(module, v) {
+            return Ok(FieldDefault::Opaque);
+        }
+        let Expr::Call(call) = v else {
+            return Ok(FieldDefault::Opaque);
+        };
+        let mut default = FieldDefault::Required;
+        let value = |e: &Expr| {
+            literal(e)
+                .map(FieldDefault::Literal)
+                .or_else(|| {
+                    self.attrs_factory(module, e)
+                        .map(|f| f.map_or(FieldDefault::Opaque, FieldDefault::Literal))
+                })
+                .unwrap_or(FieldDefault::Opaque)
+        };
+        match call.arguments.args.as_ref() {
+            [] => {}
+            [d] => default = value(d),
+            _ => return Err("attr.ib() with positional options".into()),
+        }
+        for k in call.arguments.keywords.iter() {
+            let Some(arg) = k.arg.as_ref() else {
+                return Err("attr.ib(**options)".into());
+            };
+            match arg.as_str() {
+                "default" => default = value(&k.value),
+                "factory" => {
+                    default =
+                        factory_lit(&k.value).map_or(FieldDefault::Opaque, FieldDefault::Literal)
+                }
+                "type" | "metadata" | "hash" => {}
+                "repr" | "eq" | "order" | "cmp" | "init"
+                    if matches!(literal(&k.value), Some(Lit::Bool(true))) => {}
+                other => return Err(format!("attrs field option {other}")),
+            }
+        }
+        Ok(default)
+    }
+
     /// What the evaluator knows about a class definition.
+    /// A record for `collections.namedtuple("Name", "a b", defaults=...)`
+    /// assigned to `Name`: literal field names (a string or a list of
+    /// strings) and literal defaults for the last fields.
+    fn namedtuple_call(&self, module: &str, target: &str, value: &Expr) -> Option<RecordDef> {
+        let Expr::Call(call) = value else {
+            return None;
+        };
+        let full = dotted(&call.func).and_then(|p| self.resolve(module, &p))?;
+        if full != "collections.namedtuple" {
+            return None;
+        }
+        let [Expr::StringLiteral(type_name), spec] = call.arguments.args.as_ref() else {
+            return None;
+        };
+        if type_name.value.to_str() != target {
+            return None;
+        }
+        let names: Vec<String> = match spec {
+            Expr::StringLiteral(s) => s
+                .value
+                .to_str()
+                .replace(',', " ")
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            Expr::List(ast::ExprList { elts, .. }) | Expr::Tuple(ast::ExprTuple { elts, .. }) => {
+                let mut out = Vec::new();
+                for e in elts {
+                    let Expr::StringLiteral(s) = e else {
+                        return None;
+                    };
+                    out.push(s.value.to_str().to_owned());
+                }
+                out
+            }
+            _ => return None,
+        };
+        let valid = |n: &String| {
+            !n.starts_with('_')
+                && n.chars().next().is_some_and(|c| c.is_alphabetic())
+                && n.chars().all(|c| c.is_alphanumeric() || c == '_')
+        };
+        if names.is_empty() || !names.iter().all(valid) {
+            return None;
+        }
+        let mut defaults: Vec<Lit> = Vec::new();
+        for k in &call.arguments.keywords {
+            match (k.arg.as_ref().map(|a| a.id.as_str()), &k.value) {
+                (Some("defaults"), Expr::List(ast::ExprList { elts, .. }))
+                | (Some("defaults"), Expr::Tuple(ast::ExprTuple { elts, .. })) => {
+                    for e in elts {
+                        defaults.push(literal(e)?);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if defaults.len() > names.len() {
+            return None;
+        }
+        let first_default = names.len() - defaults.len();
+        let fields = names
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| FieldDef {
+                name,
+                default: if i >= first_default {
+                    FieldDefault::Literal(defaults[i - first_default].clone())
+                } else {
+                    FieldDefault::Required
+                },
+                annotation: None,
+            })
+            .collect();
+        Some(RecordDef {
+            kind: RecordKind::NamedTuple,
+            module: module.to_owned(),
+            fields,
+            frozen: false,
+            order: false,
+            eq: true,
+            bases: Vec::new(),
+            methods: BTreeMap::new(),
+            class_attrs: BTreeMap::new(),
+            class_exprs: BTreeMap::new(),
+            opaque: None,
+            total_ordering: false,
+            multiple_bases: false,
+            method_aliases: BTreeMap::new(),
+            property_setters: BTreeMap::new(),
+            exception_base: None,
+            abc: false,
+            abstract_methods: Default::default(),
+            body_names: Default::default(),
+            abstract_inherited: Default::default(),
+            attrs: false,
+            slots: false,
+        })
+    }
+
     fn record(&self, module: &str, c: &ast::StmtClassDef) -> RecordDef {
         let mut def = RecordDef {
             kind: RecordKind::Plain,
@@ -830,9 +1856,22 @@ impl EnumIndex {
             bases: Vec::new(),
             methods: BTreeMap::new(),
             class_attrs: BTreeMap::new(),
+            class_exprs: BTreeMap::new(),
             opaque: None,
             total_ordering: false,
+            multiple_bases: false,
+            method_aliases: BTreeMap::new(),
+            property_setters: BTreeMap::new(),
+            exception_base: None,
+            abc: false,
+            abstract_methods: Default::default(),
+            body_names: Default::default(),
+            abstract_inherited: Default::default(),
+            attrs: false,
+            slots: false,
         };
+        // `auto_attribs` of an attrs class: `None` guesses from the body.
+        let mut attrs_auto: Option<bool> = None;
         for d in &c.decorator_list {
             let (func, kwargs) = match &d.expression {
                 Expr::Call(call) => (call.func.as_ref(), Some(&call.arguments.keywords)),
@@ -862,10 +1901,58 @@ impl EnumIndex {
                         _ => {}
                     }
                 }
+            } else if let Some(style) = resolved.as_deref().and_then(attrs_style) {
+                def.kind = RecordKind::Dataclass;
+                def.attrs = true;
+                let classic = style == AttrsStyle::Classic;
+                def.order = classic;
+                def.slots = !classic;
+                def.frozen = style == AttrsStyle::Frozen;
+                attrs_auto = (classic).then_some(false);
+                let mut order_given = false;
+                for k in kwargs.into_iter().flatten() {
+                    let flag = match (&k.arg, &k.value) {
+                        (Some(a), Expr::BooleanLiteral(b)) => (a.id.as_str(), b.value),
+                        _ => {
+                            def.opaque = Some("attrs options other than literal flags".into());
+                            continue;
+                        }
+                    };
+                    match flag {
+                        ("frozen", v) => def.frozen = v,
+                        ("order", v) => {
+                            def.order = v;
+                            order_given = true;
+                        }
+                        ("eq", v) => def.eq = v,
+                        ("auto_attribs", v) => attrs_auto = Some(v),
+                        ("slots", v) => def.slots = v,
+                        ("weakref_slot" | "collect_by_mro" | "getstate_setstate", _) => {}
+                        _ => def.opaque = Some(format!("attrs option {}", flag.0)),
+                    }
+                }
+                if !def.eq && !order_given {
+                    def.order = false;
+                }
             } else if matches!(resolved.as_deref(), Some("functools.total_ordering")) {
                 def.total_ordering = true;
+            } else if matches!(
+                resolved.as_deref(),
+                Some(
+                    "typing.final"
+                        | "typing_extensions.final"
+                        | "typing.runtime_checkable"
+                        | "typing_extensions.runtime_checkable"
+                )
+            ) {
+                // Markers for type checkers: no runtime behavior.
             } else {
-                def.opaque = Some("class decorators other than @dataclass".into());
+                let name = resolved.unwrap_or_else(|| {
+                    dotted(func)
+                        .map(|p| p.join("."))
+                        .unwrap_or_else(|| "?".into())
+                });
+                def.opaque = Some(format!("class decorator @{name}"));
             }
         }
         for base in c.bases() {
@@ -880,28 +1967,130 @@ impl EnumIndex {
                 }
                 continue;
             };
+            if let Some(abstracts) = self
+                .resolve(module, &parts)
+                .as_deref()
+                .and_then(|r| {
+                    r.strip_prefix("collections.abc.")
+                        .or_else(|| r.strip_prefix("typing."))
+                })
+                .and_then(abc_abstract_methods)
+            {
+                def.abc = true;
+                def.abstract_inherited
+                    .extend(abstracts.iter().map(|m| (*m).to_owned()));
+            }
             match self.resolve(module, &parts).as_deref() {
                 Some("typing.NamedTuple") => def.kind = RecordKind::NamedTuple,
-                Some("abc.ABC" | "typing.Generic" | "typing.Protocol") => {}
+                Some("abc.ABC") => def.abc = true,
+                Some("typing.Generic" | "typing.Protocol") => {}
                 _ if parts == ["object"] => {}
+                None if parts.len() == 1
+                    && crate::languages::python::eval::is_builtin_exception(parts[0]) =>
+                {
+                    def.exception_base = Some(parts[0].to_owned());
+                }
                 Some(other) if !self.classes.contains_key(other) => {
                     def.bases.push(other.to_owned())
                 }
                 _ => def.opaque = Some(format!("base class {}", parts.join("."))),
             }
         }
-        if c.arguments.as_ref().is_some_and(|a| !a.keywords.is_empty()) {
-            def.opaque = Some("a metaclass or class keyword arguments".into());
+        def.multiple_bases = def.bases.len() > 1;
+        // `metaclass=ABCMeta` only forbids instantiating abstract classes.
+        for k in c.arguments.iter().flat_map(|a| a.keywords.iter()) {
+            let abc = k.arg.as_ref().is_some_and(|a| a.id.as_str() == "metaclass")
+                && dotted(&k.value)
+                    .and_then(|p| self.resolve(module, &p))
+                    .is_some_and(|m| m == "abc.ABCMeta");
+            if abc {
+                def.abc = true;
+            } else {
+                def.opaque = Some("a metaclass or class keyword arguments".into());
+            }
         }
+        let attrs_auto = def.attrs.then(|| {
+            let has_ann = c.body.iter().any(|s| {
+                matches!(s, Stmt::AnnAssign(a) if matches!(a.target.as_ref(), Expr::Name(_))
+                    && !text_of(module, a.annotation.as_ref()).contains("ClassVar"))
+            });
+            let unannotated_ib = c
+                .body
+                .iter()
+                .any(|s| matches!(s, Stmt::Assign(a) if self.is_attr_ib(module, &a.value)));
+            let auto = attrs_auto.unwrap_or(has_ann && !unannotated_ib);
+            if auto && unannotated_ib {
+                def.opaque =
+                    Some("an attr.ib() without an annotation in an auto_attribs class".into());
+            }
+            auto
+        });
+        // Defs with the same name get `#2`, `#3`, ... in their symbols.
+        let mut def_count: BTreeMap<String, u32> = BTreeMap::new();
+        let mut expr_candidates: Vec<(String, [u32; 2], &Expr)> = Vec::new();
         for stmt in &c.body {
             match stmt {
                 Stmt::FunctionDef(f) => {
                     let name = f.name.id.to_string();
+                    let n = {
+                        let n = def_count.entry(name.clone()).or_insert(0);
+                        *n += 1;
+                        *n
+                    };
+                    if f.decorator_list.iter().any(|d| {
+                        dotted(&d.expression)
+                            .is_some_and(|p| p.len() == 2 && p[0] == name && p[1] == "setter")
+                    }) && def.methods.get(&name).is_some_and(|k| k == "property")
+                    {
+                        let symbol_name = if n == 1 {
+                            name.clone()
+                        } else {
+                            format!("{name}#{n}")
+                        };
+                        def.property_setters.insert(name.clone(), symbol_name);
+                    }
                     if behavior_dunder(&name) {
                         def.opaque = Some(format!("a custom {name}"));
                     }
+                    if def.attrs
+                        && (matches!(
+                            name.as_str(),
+                            "__init__"
+                                | "__repr__"
+                                | "__eq__"
+                                | "__ne__"
+                                | "__lt__"
+                                | "__le__"
+                                | "__gt__"
+                                | "__ge__"
+                                | "__hash__"
+                        ) || f.decorator_list.iter().any(|d| {
+                            matches!(
+                                dotted(&d.expression).as_deref(),
+                                Some([_, "default" | "validator"])
+                            )
+                        }))
+                    {
+                        def.opaque = Some(format!("{name} in an attrs class"));
+                    }
                     let mut kind = String::new();
+                    def.body_names.insert(name.clone());
                     for d in &f.decorator_list {
+                        // `@abstractmethod` keeps the kind the others give.
+                        if dotted(&d.expression)
+                            .and_then(|p| self.resolve(module, &p))
+                            .is_some_and(|r| r == "abc.abstractmethod")
+                        {
+                            def.abstract_methods.insert(name.clone());
+                            continue;
+                        }
+                        if dotted(&d.expression)
+                            .and_then(|p| self.resolve(module, &p))
+                            .is_some_and(|r| r == "functools.cached_property")
+                        {
+                            kind = "cached_property".into();
+                            continue;
+                        }
                         match dotted(&d.expression).as_deref() {
                             Some(["property"]) => kind = "property".into(),
                             Some(["staticmethod"]) => kind = "staticmethod".into(),
@@ -921,6 +2110,9 @@ impl EnumIndex {
                     let Expr::Name(n) = a.target.as_ref() else {
                         continue;
                     };
+                    if a.value.is_some() {
+                        def.body_names.insert(n.id.to_string());
+                    }
                     let ann = &text_of(module, a.annotation.as_ref());
                     if ann.starts_with("ClassVar") || ann.contains(".ClassVar") {
                         if let Some(v) = a
@@ -932,7 +2124,11 @@ impl EnumIndex {
                         }
                         continue;
                     }
-                    if def.kind == RecordKind::Plain {
+                    let attrs_field = attrs_auto == Some(true)
+                        || a.value
+                            .as_deref()
+                            .is_some_and(|v| self.is_attr_ib(module, v));
+                    if def.kind == RecordKind::Plain || (def.attrs && !attrs_field) {
                         if let Some(v) = a
                             .value
                             .as_deref()
@@ -944,7 +2140,16 @@ impl EnumIndex {
                     }
                     let default = match a.value.as_deref() {
                         None => FieldDefault::Required,
-                        Some(v) => literal(v).map_or(FieldDefault::Opaque, FieldDefault::Literal),
+                        Some(v) if def.attrs => match self.attrs_default(module, v) {
+                            Ok(d) => d,
+                            Err(why) => {
+                                def.opaque = Some(why);
+                                FieldDefault::Opaque
+                            }
+                        },
+                        Some(v) => literal(v)
+                            .or_else(|| field_call_default(v))
+                            .map_or(FieldDefault::Opaque, FieldDefault::Literal),
                     };
                     def.fields.push(FieldDef {
                         name: n.id.to_string(),
@@ -953,13 +2158,106 @@ impl EnumIndex {
                     });
                 }
                 Stmt::Assign(a) => {
-                    if let [Expr::Name(n)] = a.targets.as_slice()
-                        && let Some(v) = self.class_const(module, &def.class_attrs, &a.value)
+                    for t in &a.targets {
+                        if let Expr::Name(n) = t {
+                            def.body_names.insert(n.id.to_string());
+                        }
+                    }
+                    // `x = attr.ib(...)` in an attrs class: a field.
+                    if def.attrs
+                        && let [Expr::Name(n)] = a.targets.as_slice()
+                        && self.is_attr_ib(module, &a.value)
                     {
-                        def.class_attrs.insert(n.id.to_string(), v);
+                        let default = match self.attrs_default(module, &a.value) {
+                            Ok(d) => d,
+                            Err(why) => {
+                                def.opaque = Some(why);
+                                FieldDefault::Opaque
+                            }
+                        };
+                        def.fields.push(FieldDef {
+                            name: n.id.to_string(),
+                            default,
+                            annotation: None,
+                        });
+                        continue;
+                    }
+                    if let [Expr::Name(n)] = a.targets.as_slice()
+                        && let Expr::Name(target) = a.value.as_ref()
+                        && def.methods.contains_key(target.id.as_str())
+                    {
+                        let target = def
+                            .method_aliases
+                            .get(target.id.as_str())
+                            .cloned()
+                            .unwrap_or_else(|| target.id.to_string());
+                        def.method_aliases.insert(n.id.to_string(), target);
+                        continue;
+                    }
+                    if let [Expr::Name(n)] = a.targets.as_slice() {
+                        // A mutable literal is one object every instance
+                        // shares, kept for the run like an expression.
+                        let mutable = matches!(
+                            a.value.as_ref(),
+                            Expr::List(_) | Expr::Dict(_) | Expr::Set(_)
+                        );
+                        if !mutable
+                            && let Some(v) = self.class_const(module, &def.class_attrs, &a.value)
+                        {
+                            def.class_attrs.insert(n.id.to_string(), v);
+                        } else {
+                            let r = ruff_text_size::Ranged::range(a.value.as_ref());
+                            expr_candidates.push((
+                                n.id.to_string(),
+                                [r.start().into(), r.end().into()],
+                                a.value.as_ref(),
+                            ));
+                        }
                     }
                 }
                 _ => {}
+            }
+        }
+        // `__x` in a class body is mangled to `_Class__x`.
+        if def
+            .fields
+            .iter()
+            .any(|f| f.name.starts_with("__") && !f.name.ends_with("__"))
+        {
+            def.opaque = Some("a field with a mangled name (__x)".into());
+        }
+        // Assigned once, reading no name the class body binds (in a class
+        // body those would shadow the module's).
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        for stmt in &c.body {
+            if let Stmt::Assign(a) = stmt {
+                for t in &a.targets {
+                    if let Expr::Name(n) = t {
+                        *seen.entry(n.id.as_str()).or_default() += 1;
+                    }
+                }
+            }
+            if let Stmt::AnnAssign(a) = stmt
+                && let Expr::Name(n) = a.target.as_ref()
+            {
+                *seen.entry(n.id.as_str()).or_default() += 1;
+            }
+        }
+        for (name, range, value) in expr_candidates {
+            let names = expr_names(value);
+            if seen.get(name.as_str()).copied() == Some(1)
+                && !def.class_attrs.contains_key(&name)
+                && !def.methods.contains_key(&name)
+                && !names.iter().any(|x| {
+                    def.body_names.contains(x)
+                        || def.methods.contains_key(x)
+                        || matches!(
+                            x.as_str(),
+                            "super" | "__class__" | "__name__" | "__qualname__"
+                        )
+                })
+            {
+                def.class_exprs.insert(name, range);
             }
         }
         def
@@ -970,19 +2268,99 @@ impl EnumIndex {
         self.records.get(symbol)
     }
 
+    /// The class-level expression `name` of `class` or the nearest base that
+    /// binds it: (the class that binds it, the expression's range).
+    pub fn class_expr(&self, class: &str, name: &str) -> Option<(String, [u32; 2])> {
+        let rec = self.records.get(class)?;
+        for c in std::iter::once(class).chain(rec.bases.iter().map(String::as_str)) {
+            let r = self.records.get(c)?;
+            if let Some(range) = r.class_exprs.get(name) {
+                return Some((c.to_owned(), *range));
+            }
+            if r.body_names.contains(name) || r.methods.contains_key(name) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Whether the body of `class` or of a base binds `name` (a class
+    /// attribute whose value may not be a known constant).
+    pub fn class_binds(&self, class: &str, name: &str) -> bool {
+        let Some(rec) = self.records.get(class) else {
+            return false;
+        };
+        std::iter::once(class)
+            .chain(rec.bases.iter().map(String::as_str))
+            .filter_map(|c| self.records.get(c))
+            .any(|r| r.body_names.contains(name))
+    }
+
+    /// Abstract methods an abstract class leaves without an implementation,
+    /// sorted (instantiating it raises `TypeError`); empty for other classes.
+    pub fn abstract_left(&self, class: &str) -> Vec<String> {
+        let Some(rec) = self.records.get(class) else {
+            return Vec::new();
+        };
+        let chain: Vec<&RecordDef> = std::iter::once(class)
+            .chain(rec.bases.iter().map(String::as_str))
+            .filter_map(|c| self.records.get(c))
+            .collect();
+        if !chain.iter().any(|r| r.abc) {
+            return Vec::new();
+        }
+        let mut left = std::collections::BTreeSet::new();
+        for r in chain.iter().rev() {
+            left.extend(r.abstract_inherited.iter().cloned());
+            for name in &r.body_names {
+                if r.abstract_methods.contains(name) {
+                    left.insert(name.clone());
+                } else {
+                    left.remove(name);
+                }
+            }
+        }
+        left.into_iter().collect()
+    }
+
     /// The symbol of method `name` for instances of `class` (own class
     /// first, then bases), with its decorator kind.
     pub fn find_method(&self, class: &str, name: &str) -> Option<(String, &str)> {
         let rec = self.records.get(class)?;
-        if let Some(kind) = rec.methods.get(name) {
-            return Some((format!("{class}.{name}"), kind.as_str()));
+        std::iter::once(class)
+            .chain(rec.bases.iter().map(String::as_str))
+            .find_map(|c| {
+                let r = self.records.get(c)?;
+                if let Some(kind) = r.methods.get(name) {
+                    return Some(Some((format!("{c}.{name}"), kind.as_str())));
+                }
+                if let Some(target) = r.method_aliases.get(name) {
+                    return Some(
+                        r.methods
+                            .get(target)
+                            .map(|k| (format!("{c}.{target}"), k.as_str())),
+                    );
+                }
+                // A class attribute of a nearer class hides the bases' methods.
+                r.body_names.contains(name).then_some(None)
+            })
+            .flatten()
+    }
+
+    /// The setter symbol of property `name` (own class first, then bases):
+    /// `Some(None)` for a property without a setter, `None` for no property.
+    pub fn property_setter(&self, class: &str, name: &str) -> Option<Option<String>> {
+        let (getter, kind) = self.find_method(class, name)?;
+        if kind != "property" {
+            return None;
         }
-        for b in &rec.bases {
-            if let Some(kind) = self.records.get(b).and_then(|r| r.methods.get(name)) {
-                return Some((format!("{b}.{name}"), kind.as_str()));
-            }
-        }
-        None
+        let owner = getter.rsplit_once('.')?.0;
+        Some(
+            self.records
+                .get(owner)
+                .and_then(|r| r.property_setters.get(name))
+                .map(|s| format!("{owner}.{s}")),
+        )
     }
 
     /// Whether instances use custom comparison, hashing, truthiness or length.
@@ -1003,7 +2381,14 @@ impl EnumIndex {
     /// The part a slice bundle needs: all classes and constants, the names
     /// of `modules`, and the names of modules that re-export one of them.
     pub fn slice(&self, modules: &std::collections::BTreeSet<&str>) -> EnumIndex {
-        if self.classes.is_empty() && self.constants.is_empty() && self.records.is_empty() {
+        if self.classes.is_empty()
+            && self.constants.is_empty()
+            && self.records.is_empty()
+            && self.module_objects.is_empty()
+            && self.global_initials.is_empty()
+            && self.module_exprs.is_empty()
+            && self.modules.is_empty()
+        {
             return EnumIndex::default();
         }
         let targets: std::collections::BTreeSet<&str> = self
@@ -1011,6 +2396,9 @@ impl EnumIndex {
             .keys()
             .chain(self.constants.keys())
             .chain(self.records.keys())
+            .chain(self.module_objects.keys())
+            .chain(self.global_initials.keys())
+            .chain(self.module_exprs.keys())
             .map(String::as_str)
             .collect();
         let record_modules: std::collections::BTreeSet<&str> =
@@ -1037,7 +2425,20 @@ impl EnumIndex {
             records: self.records.clone(),
             type_aliases: self.type_aliases.clone(),
             aliases,
+            module_objects: self.module_objects.clone(),
+            global_initials: self.global_initials.clone(),
+            module_exprs: self.module_exprs.clone(),
+            module_changed: self.module_changed.clone(),
+            modules: self.modules.clone(),
         }
+    }
+
+    /// Full symbols the import names of `module` refer to.
+    pub fn alias_targets(&self, module: &str) -> Vec<String> {
+        self.aliases
+            .get(module)
+            .map(|a| a.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// The value of a module constant by full symbol.
@@ -1072,6 +2473,11 @@ impl EnumIndex {
             (Some(EnumKind::Plain), Some(m)) => Some((m, true)),
             (k, _) => k.map(|k| (k, false)),
         }
+    }
+
+    /// Whether the analyzed code has a module of this name.
+    pub fn has_module(&self, module: &str) -> bool {
+        self.aliases.contains_key(module)
     }
 
     /// The dotted target a name chain refers to, following re-exports.
@@ -1218,6 +2624,14 @@ fn members(kind: EnumKind, c: &ast::StmtClassDef) -> EnumDef {
                     last_int.and_then(|i| i.checked_add(1)).map(Lit::Int)
                 }
             },
+            // A tuple of literals (`EARTH = (5.97e24, 6.37e6)`) is the value
+            // as written, also when the class unpacks it in `__init__`.
+            Some(Expr::Tuple(t)) => t
+                .elts
+                .iter()
+                .map(literal)
+                .collect::<Option<Vec<_>>>()
+                .map(Lit::Tuple),
             Some(v) => literal(v),
             None => None,
         };
@@ -1424,4 +2838,61 @@ pub fn import_aliases(module: &str, package: bool, stmt: &Stmt) -> Vec<(String, 
         _ => {}
     }
     out
+}
+
+/// Every name an expression reads.
+fn expr_names(e: &Expr) -> Vec<String> {
+    use ruff_python_ast::visitor::{Visitor, walk_expr};
+    struct Names(Vec<String>);
+    impl<'a> Visitor<'a> for Names {
+        fn visit_expr(&mut self, e: &'a Expr) {
+            if let Expr::Name(n) = e {
+                self.0.push(n.id.to_string());
+            }
+            walk_expr(self, e);
+        }
+    }
+    let mut v = Names(Vec::new());
+    v.visit_expr(e);
+    v.0
+}
+
+/// The C3 linearization of `class` over `bases` (direct bases of each
+/// record; other classes end a line). `None` when Python would refuse the
+/// class (inconsistent order) or the hierarchy is too deep.
+fn c3_mro(class: &str, bases: &HashMap<String, Vec<String>>, depth: usize) -> Option<Vec<String>> {
+    if depth > 32 {
+        return None;
+    }
+    let direct = bases.get(class).cloned().unwrap_or_default();
+    let mut seqs: Vec<Vec<String>> = Vec::new();
+    for b in &direct {
+        seqs.push(if bases.contains_key(b) {
+            c3_mro(b, bases, depth + 1)?
+        } else {
+            vec![b.clone()]
+        });
+    }
+    seqs.push(direct);
+    let mut out = vec![class.to_owned()];
+    loop {
+        seqs.retain(|s| !s.is_empty());
+        if seqs.is_empty() {
+            return Some(out);
+        }
+        let head = seqs
+            .iter()
+            .map(|s| &s[0])
+            .find(|h| !seqs.iter().any(|s| s[1..].contains(h)))?
+            .clone();
+        for s in &mut seqs {
+            if s[0] == head {
+                s.remove(0);
+            }
+        }
+        if out.contains(&head) {
+            return None;
+        }
+        out.push(head);
+    }
 }

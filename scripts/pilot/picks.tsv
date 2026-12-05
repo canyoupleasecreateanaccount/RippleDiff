@@ -1,0 +1,448 @@
+# repository	commit	changed lines	subject
+Delgan/loguru	b5efa30e7e26090439e1b28e878026fb0b244ad8	19	Fix `opt(colors=True)` rejecting key/attributes on unnumbered fields (#1560)
+Delgan/loguru	3fb23a4f4a9997deda51a102f1f1f7abd93da0a2	70	Improve suport for template strings
+Delgan/loguru	fdeaab0a29ec18696e9d114a653ba6c964bcb78d	332	Convert docstrings from Google to Numpy style
+FactoryBoy/factory_boy	dca3a16e9a4f731a3fe217e0ef6fa558796110aa	14	Improve docstrings of `build`/`create` classmethods
+FactoryBoy/factory_boy	e19142cb6e049e079cd4af36775715fcda47cb8c	70	Perform context unrolling inside declarations
+FactoryBoy/factory_boy	ea37bfeabe24113cc7ddb68b2886395f66541037	264	Remove support for end-of-life Python 2.7
+Kozea/tinycss2	c73bf7135a75e11d58e75cf398f2e11f46282353	14	Merge pull request #78 from ScribleSean/sean/serialize-nth-56
+Kozea/tinycss2	5e6026fd3a0a5c8d594f9fdf0fa1ce348293ea2d	120	Merge pull request #64 from Kozea/css-color5
+Kozea/tinycss2	58e4fa26e3a0fcb3f1095ec073ca22458e469304	485	Merge pull request #53 from Kozea/color4
+PyCQA/astroid	a1753e195f448d35f602f0823149e413ad4c5a4f	23	Fix the PyPy tests job timing out on a single test (#3501)
+PyCQA/astroid	581cd425567b0e7fb3a31ce7515ce02f6f890fd4	126	Reduce the memory and time used to infer numpy-heavy code (#3499)
+PyCQA/astroid	b2f2a05e62be0f8d553d5baa6910a3c0d494d5ee	294	Add inference for t-strings (#3120)
+PyCQA/bandit	8f2f9284fca830ca017b2e2cc3ddc2a7b74b7040	15	Fix B615 false positive when revision is set via variable (#1358)
+PyCQA/bandit	5c303504631286becbf8c223cc923b885689d5e3	181	Support of Python 3.14 (#1323)
+PyCQA/bandit	c4372a095f2ccdb6665bc8f3d555957473aeb8b1	271	Better hashlib check for Python 3.9 (#805)
+PyCQA/flake8	fe7311d78073c079468b03193c7cbfac5174776c	45	Merge pull request #2057 from PyCQA/fix-pyflakes-4
+PyCQA/flake8	8fdc755d6bdd8824c331f43a32cc53b33c9c5bd5	82	Merge pull request #1990 from mxr/patch-1
+PyCQA/flake8	b89d81a919da660c1b324c307321fd18eec8fcae	399	Merge pull request #1723 from PyCQA/mp-other-plats
+PyCQA/isort	5b4633e874f42e1c35e96eedab4147b9f996d7d7	48	fix: preserve Git boundaries through symlink aliases
+PyCQA/isort	3be3472371cbe8534ed8f173b4275045030b4383	94	fix: keep symlink discovery within Git project boundaries
+PyCQA/isort	91476cf10dff4c963c3efb2c92af4910fa9fd48b	578	Remove `Any` from `wrap_mode`
+PyCQA/mccabe	1a754b920afa7bc6f1dcf982dd63b50e26681cf0	9	Merge pull request #47 from asottile/generic_visit_statements
+PyCQA/mccabe	835a5400881b7460998be51d871fd36f836db3c9	66	Prepare for v0.7.0
+PyCQA/mccabe	b74352c279435bae7ecdab8cafcbf32cb4fd294b	372	initial commit
+PyCQA/pycodestyle	a631c5178aee766fabb0c909c8b142a4d2deb3ac	19	Merge pull request #1300 from PyCQA/310-plus
+PyCQA/pycodestyle	09bd5bd5e1482ab102bc481390562bda49799621	65	Merge pull request #1293 from abebus/speedups/python_3000_invalid_escape_sequence
+PyCQA/pycodestyle	f4f6e556faea76809b70413fea9f496288d56713	368	Merge pull request #674 from brianv0/docstring_support
+PyCQA/pyflakes	32947c54918fdb1f8d068a3f7a37d47090331f46	17	Literal and Annotated are not eager (#912)
+PyCQA/pyflakes	23082bce15a0b3448d07b7b30169bde2c0c6c326	113	fix handling of cast / NamedTuple / TypeVar / TypedDict (#868)
+PyCQA/pyflakes	2246217295dc8cb30ef4a7b9d8dc449ce32e603a	331	burn the bridges with python 2.x (#707)
+Pylons/colander	b2f0ce327359b1c3acc702bdd208c12a753c0bd3	15	Merge pull request #354 from Pylons/localizations
+Pylons/colander	14de18e61062985e09612c3adf02b5c8c12bb960	67	Merge branch 'update-url-regex'
+Pylons/colander	ad56e619137030440fa31901f6fe2ea1824faab1	231	Merge pull request #353 from Pylons/drop-py2
+Pylons/pyramid	32bde7dfe55ac982c3f557c1878f0595e16fa5ed	31	Merge pull request #3851 from Pylons/normalize-route-patterns
+Pylons/pyramid	6e3e35309e29b7b09b7dd498bbbf73406b8aee1a	78	Merge pull request #3853 from Pylons/normalize-route-prefix
+Pylons/pyramid	4f5708909879cfb399e6d586df68acadc9990ed8	247	Merge pull request #3571 from slav0nic/py3features
+Pylons/waitress	178be4069934fb4de1da3d299c35be9d2111b841	14	Revert "Ignore Host header in favor of absolute-form request-target authority"
+Pylons/waitress	016eea527dd4a3eb4a18d6dca4d0bfe32039e470	158	Merge pull request #498 from Pylons/bugfix/rfc9112-request-target-and-host
+Pylons/waitress	31d7498c84cf0041f37beb503fd0ddf78d9d41e2	296	Merge pull request #310 from perfact/notify-client-close
+Python-Markdown/markdown	3d2c99c929823dd87b2862f5320a7ac129e8fc9b	16	Fix cubic processing time in the legacy_attrs extension
+Python-Markdown/markdown	6f69248cc23651727b168b62bf0f12fd0bf2b8a0	157	Fix dropped text in emphasis handling
+Python-Markdown/markdown	6f825aa753d672ec2d8ec5bc7b70d14b919d2fe1	734	Rewrite emphasis handling
+Suor/funcy	790f90bcc9d80fe24a02e457d7eee8368ce6d026	52	Add pyrefly to type checkers
+Suor/funcy	6d3fbc19aa6f7127e5c18869af8f62485892fe1c	84	More type tests, fix R: comment to match properly, cover funcmakers, etc
+Suor/funcy	9c4ef107d50759c3211e083e99daa7369b58c0ce	650	Add pyih machinery
+Supervisor/supervisor	f3ec56dfe3a6d25ccfc594e12c2825ea0f48e2ba	12	Merge pull request #1705 from SuperSandro2000/show-error
+Supervisor/supervisor	5732a41c3393b15c06b665c5aea30920a42b324b	149	Remove obsolete scripts/ directory
+Textualize/rich	4a9a4637c91640fded310bc657af57f4ffd86bdc	25	Merge pull request #4251 from Textualize/py315
+Textualize/rich	7f40063da781f4990d21423f23f7ccb3165ce0bd	128	Merge pull request #4070 from KRRT7/upstream/lazy-traceback-logging
+Textualize/rich	f4a7ed38ebd6aecfe1077ad75f334b74beea4cc2	367	Merge pull request #3289 from Textualize/update-wcwidth
+Textualize/textual	da5b7aa98717289207270ed6c9fcd68c78e54c17	24	Merge pull request #6598 from Textualize/screen-padding
+Textualize/textual	8ce58dc0287e6247f25096c3a1a7349a411cc485	90	Merge pull request #6592 from Textualize/kitty-codepoints
+Textualize/textual	2f7b768aeeb3ed1ac338bc2bbc733d8417e4e3cc	675	Merge pull request #6523 from Textualize/select-state
+TheAlgorithms/Python	6e03a48579ca212a08b36be00378f887dc41a003	12	test: cover palindrome edge cases with doctests (#15609)
+TheAlgorithms/Python	6b70b83feb31dc89625eb0ecc8cfeab3028f12b3	184	maths: add Keith number algorithm (#15536)
+TheAlgorithms/Python	1f061ff403ad30b18628d2bb8c974038d985dee5	245	Add scripts/find_and_fix_pep798.py to find and fix PEP 798 opportunities (#15570)
+agronholm/anyio	5a4ee361199c75319305ff01f9c87bcffddc738b	34	Fixed pytest plugin failing one test when KeyboardInterrupt is raised in a task group (#1523)
+agronholm/anyio	02ff4f85650413b1c4d12aeafa0a4f9290766393	152	Added `BlockingPortal.call_async()` (#1343)
+agronholm/anyio	49cb0203fa9f8f6961543d8fbb6a93a934fe06db	377	Dropped Python 3.10 support
+aio-libs/yarl	c929a9f71562a34d91197aa6fb3a8fa587b88811	25	Order URLs with an empty path the way they compare equal (#2035)
+aio-libs/yarl	83cc6f7778c1d410f86b4a86f707b4e8d5a58e69	158	Keep quotes, backticks and braces in WHATWG special hosts (#2008)
+aio-libs/yarl	ab55e1e0dbc7afe25973b3e8168a7944e3566a08	260	Keep a backslash as written outside special paths in WHATWG mode (#2011)
+alecthomas/voluptuous	f5143526608dff2d60984b53d5ee0d5cf01f0ccd	22	Emit missing-required-key errors in schema-declaration order (#484) (#545)
+alecthomas/voluptuous	05c5e79e4eec87c9930673a8f3dd943c628c4dfb	152	chore: move doc string to top of module
+alecthomas/voluptuous	92c6bafbfe1dbad2ad0f95a104e2c680bc440252	348	Add runtime i18n hooks for validation messages (#547)
+amoffat/sh	0aaebbb41d642e8c71f4ddb1bf6cab184368dafc	18	call syntax
+amoffat/sh	d505f431e5b3537f0e0c100f8c9722b36c5f6d7c	118	boolean baked args override
+amoffat/sh	ff8ed372c79efd06789c1c30e4350db7f1bb2d0e	361	Merge pull request #611 from amoffat/develop
+andialbrecht/sqlparse	91149dffdf691945dc5e20d9c9623390d9b96ffb	8	Merge branch 'pr-937'
+andialbrecht/sqlparse	519e41698a172add8aa7b54ab4e94daad0af213e	165	Pair comment/dollar-quote delimiters at the lexer position
+andialbrecht/sqlparse	fd2c8e3d42a74f43c1f473628ec033431b27a534	242	Merge branch 'jdufresne-py2'
+arrow-py/arrow	2224255c4acc594d734cef0bbc83360452a67983	20	Revert "Fix humanize reporting "a month" for 16-day differences (#1240) (#1242)" (#1264)
+arrow-py/arrow	b84ac0b36bcf9171cdbe79f7e0498796e2a2da1e	169	Adding docstrings to parser.py (#988) (#1010)
+arrow-py/arrow	699198c4d2f7dee82f92803a87f6312710dcc387	224	Implement dehumanize method (#956)
+asottile/pyupgrade	43d6f8a5cd2b89aa02430549cb68f792982feeb3	17	Merge pull request #1099 from asottile/slight-parse-call-args-improvement
+asottile/pyupgrade	b30a4772905b633374a740b2467e90112153cb54	94	Merge pull request #1093 from asottile/py315-itertools-chain
+asottile/pyupgrade	3d05d602053fa577e3f3f0b28c56121129c4fc86	430	Merge pull request #1089 from asottile/skipif
+astanin/python-tabulate	268615a5c27dc40e5c22454c07b44d5c50410da0	8	Merge pull request #422 from DimitriPapadopoulos/B
+astanin/python-tabulate	3b66d2d0c1518c63abc917a1ff03e60457962ffe	77	Merge pull request #341 from dn813/master
+astanin/python-tabulate	52dc17b0a5d8b6e0313031953c0ef26599de3b2a	354	Merge pull request #419 from dev/jsonl
+beetbox/beets	52a113f91ab531bf545eec38251acaa2fc3cda28	25	lastgenre: honor the shared lastfm.api_key setting (#7176)
+beetbox/beets	dd681dd797ca903397991737bd8df78cf8c69e3d	88	autobpm: Librosa start_bpm CLI override (#7137)
+beetbox/beets	7d197214e4385a3a203b7197c125dae2067bf62d	353	Add `-l`/`--limit` option to all commands that accept QUERY (#7003)
+benoitc/gunicorn	89cf093c3048789817433ac55cb50148920733e7	37	Merge pull request #3822 from benoitc/fix/gthread-keepalive-on-stop
+benoitc/gunicorn	710d1b2f2698510823f8bcf5e81a316ad4db9275	167	Merge pull request #3820 from benoitc/fix/asgi-keepalive-after-response
+benoitc/gunicorn	e2dac12291caf86ff7e24a8f038bb75b8992b0e1	361	Merge pull request #3809 from benoitc/perf/asgi-lazy-headers
+bottlepy/bottle	4bf4816ab20852a333c72a535b8b8579b4043522	52	fix: Avoid certain charsets when decoding untrusted input
+bottlepy/bottle	c6e543ad7a422e6679ce8823c0eb27fb2c0faac5	68	perf: Reduce thread-local usage change: Limit response status reason to printable ASCII
+bottlepy/bottle	b26e507fc55b2ee463db2946057f63f0559786a7	341	Merge branch 'patch-remove-py2'
+chardet/chardet	c99989db23447f10daf575e86645cc7cbf161813	9	Bound the domain label scan in _is_email_subaddress (#454)
+chardet/chardet	10c391469b2f43f816e76b92663e672100ee54fc	117	Train a share of cp866 documents on period stand-in spellings
+chardet/chardet	fe1a2c1a004e79f3f0953f173ebe14f121be06ea	452	Let the markup stage own the charset-declaration decision (#408)
+coleifer/huey	995fdf07d32dfcb942f0090082dcc680def2ec2a	23	Fix possible hang if worker proc killed while holding mp.Event
+coleifer/huey	7c711785c76819e1ac370e9e96a21ba3b6b9db0b	173	Simplify shared admin code, shim.
+coleifer/huey	5a970095998a543a1051a971235d1f8abc9c89ec	227	Don't use Django's db after all for stat recording.
+coleifer/peewee	cdec52d78fef61ab53e31032e68b2535cfd0d268	21	Fix for int8/bit vectors
+coleifer/peewee	af90843d0cbf1076320b5092dcc12e1b8d0a2d35	183	pgvector initial impl
+coleifer/peewee	9629e0eb552a1946de3693066dfa82d2321cba24	604	Add minimal migration runner.
+cookiecutter/cookiecutter	b63db3af7fbb1bff934c9f5358ea1f6155be4b57	9	Merge pull request #2189 from cookiecutter/add-python-3.14-support
+cookiecutter/cookiecutter	ff0c104b2131539e3794818c1c426f58f6db6d18	93	Close ZipFile with context manager in unzip (#2147)
+copier-org/copier	ce8910f6006e9daf01411527a1f6b0b2fde6b9b7	23	chore: migrate dev environment setup from Devbox to mise
+copier-org/copier	1b54bbeb149c06b12f26f6b79e06c0a395b70273	88	fix: use NUL-delimited Git path listings
+dateutil/dateutil	2283058cc0a0743efc2b5b835f4486c6ebcfc0f5	31	Fix dst() for zones that end in permanent DST
+dateutil/dateutil	1614e8fe665466d94c325ded5e0359472aac1116	96	Remove the remaining six features and dependency
+dateutil/dateutil	0313a9e27c94b38c2a65b1f9908d61b67a5ebf49	255	Add support for tzdata
+django/asgiref	0c85f40e62bd5677256f8d7e521a6d0a49b7cca8	11	Block assigning `_data` onto `Local`. (#576)
+django/asgiref	8c185a0c59cf00f0e7a8cf3289183ad0edef7063	72	Allow nesting ThreadSensitiveContext. (#596)
+django/asgiref	d920c3c44f59ef037be3a09a41a5640014cfb1e2	314	Allow nesting sync_to_async via asyncio.wait_for (#367)
+encode/httpx	ce7e14da27abba6574be9b3ea7cd5990556a9343	8	Error on verify as str. (#3418)
+encode/httpx	7b19cd5f4b749064c6452892a5e58a3758da1d1b	75	Move utility functions from _utils.py to _client.py (#3389)
+encode/httpx	1805ee0d22f96e2b29f0500dd3076e10020004bf	333	Graceful upgrade path for 0.28. (#3394)
+encode/starlette	9b403a0c33f0e2eebba099e9e6aa1c1e9535daec	8	Add `URL.append_query_params()` (#3544)
+encode/starlette	b973efd6156af397253815ecfdd11f37f2b5d1fd	62	Build URL-encoded form fields in parser callbacks (#3724)
+encode/uvicorn	1796bd9940d9e4e44e6ac622c77a91e898abbee6	50	Keep HTTP/2 connections open until queued response bytes are sent (#3269)
+encode/uvicorn	528a3ac5031bf777ccd966d74db3034fe99fd69c	112	Drop support for Python 3.10 (#3152)
+encode/uvicorn	cf775d62a8455a6cb99146056e66fe5965708349	646	Add experimental HTTP/2 support via zttp (#2982)
+executablebooks/markdown-it-py	9aa1aae4765cddd5890a53acf0b5b523a12a72eb	34	👌 Fix quadratic-time rendering on PyPy and other interpreters (#458)
+executablebooks/markdown-it-py	f5af61fc11ca1c8f8601f2cc8df3cb2955a45f6d	112	🐛 FIX: Preserve code spans after unclosed link and image labels (#439)
+executablebooks/markdown-it-py	693bb24063b6c658d60c7c14203ac6470387e3c6	273	✨ Add `gfm-like2` preset with task lists, alerts, and single-tilde strikethrough (#388)
+fabric/fabric	7fa309db9dd5dac69079c1fb83b6f579555f7d53	47	Update some classes to handle Invoke 3.x changes
+fabric/fabric	05433a246f529faabec8dc5195058ecdc87ce9eb	113	Add Connection.shell()
+fabric/fabric	e1aa5802c193aa6348ec241684851da645a99e3c	279	Begin implementing an OpenSSHAuthStrategy building on Paramiko 3.2 alphas
+faif/python-patterns	400fc4840b4a1e93c5008ee4d6f239e9faa84876	9	Merge branch 'master' of github.com:faif/python-patterns
+faif/python-patterns	11132fc9c4eb337ba746a0868c41a6fbea7f153d	83	Translate several doctest tests to pytest (#414)
+faif/python-patterns	cdefb80b163277d157b5bbd017577b38c5a9a6c4	291	Merge pull request #343 from rednafi/master
+falconry/falcon	eb27592b159fea6678b3c70b16f195b0f990faa9	32	feat(routing): add support for regex converter (#2715)
+falconry/falcon	2a47a7f3b01a301a6cad76cf24afdd9e7cb8e496	200	feat(request): add arg `allow_multiple` to `get_param` & friends (#2731)
+falconry/falcon	e578d21c2a1f61d6021b53484b8c4fb8cf185954	481	feat(app): add functionality to report all exceptions (#2738)
+getsentry/responses	75064088c636c3d55cd1951b1904809d5b054bcd	11	chore: Update supported Python range: 3.11–3.15 (#849)
+getsentry/responses	6791922b31e40c4180fe1d5031eb4812dee0a27a	71	fix(matchers): Don't sort failed matches when printing error message (#711)
+getsentry/responses	ebf681148bc80efee52a8c90ada06697f7f742bc	320	Inline types for responses top level API (#537)
+google/python-fire	716bbc23d7eca949fdb682172283c8d18f742cb6	15	Add Python 3.13 and 3.14 checking in build workflow (#623)
+google/python-fire	84496196045c96ade6ef7c42ebd374f9b6bddee0	79	Use ty in place of pytype (#617)
+google/python-fire	3d74ae8e486054d391c23650da201371b89de90c	222	Show both call syntax and members for callable objects in help and usage screens.
+google/yapf	7e218233d634829795987465d6cd6ba9779c6514	37	ylib2to3/pgen2/grammar: Fix Grammar.dump for parallel use with Grammar.load (#1243)
+google/yapf	dd89b238750941f7e42b4cfb92c86717243b302a	105	Migrate to pyproject.toml (#1131)
+google/yapf	4677c5d6e7cdf9a9e8ff0a7f21e86c9698a6adaf	250	Merge pull request #1074 from hartwork/drop-pre-python-3-7-leftovers
+grantjenks/python-diskcache	d7ae0990b240e8ea22c1a4060f58900edd339a18	12	i blue it
+grantjenks/python-diskcache	35dbeabd283b242e9afd33713a5cea5cd260f51d	101	Add maxlen parameter to diskcache.Deque (#191)
+grantjenks/python-diskcache	2ed7787817d1a7587dba077e972faea16fb6f5d8	606	I blue it
+hhatto/autopep8	815b10246cc63ce5c0e475cb127c08be0b45a338	28	Merge pull request #776 from hhatto/fix/e721-with-indent
+hhatto/autopep8	7c7c95eec89f58b6aa8b3ce49114c983ee59b081	199	Merge pull request #739 from hhatto/avoid-lib2to3
+html5lib/html5lib-python	82047b0e8506886255c5cca5954c870f84e3adda	30	Sort void elements alphabetically, document ones that don't match current standard (#563)
+html5lib/html5lib-python	f0bb2a639d768c5bd6640c020aef86621a63b02b	69	Test more on GitHub Actions (#564)
+html5lib/html5lib-python	b075e514f0534d2b830fb7ad134402a60c871e41	736	Only initialise the method dispatcher once
+hukkin/tomli	1e6e869aa9dbbddc492608944e82d9ad5397280f	10	Set smaller MAX_INLINE_NESTING to avoid python:3.13-alpine worker thread crash
+hukkin/tomli	ecc36aa75143cd09eed0368d540857492179b667	96	Improve/add license headers (#176)
+hukkin/tomli	1852743c1662806e24e79fdd007e542d9d237d1e	526	Move `src` and `pos` out of `State` for ~10% performance boost (#46)
+hynek/structlog	19c4f21059e853114efa7a93b6e675d93bf7934e	54	Make imports lazy on Python 3.15 (#849)
+hynek/structlog	af571c8aecb3a3a31d3052a388d8c95e44b9fd96	142	dev: add repr_native_str property
+jaraco/inflect	d71ac1349e12de7745c4d1fafbe3a530e731861d	30	Merge pull request #284 from FatmaMahmoudR/number-to-currency
+jaraco/inflect	99596854bd296af1557db2015cfa98c8104ec155	63	Merge pull request #280 from ShamikOfficial/fix-number-to-words-comma-176
+jaraco/inflect	532444a0dd9db7ee7c40ebe384f8412b28b835fd	389	Restore Words class from 504a0954dc5
+jawah/charset_normalizer	d5309e6b1e992c5d6cdbeb13b0049e7dbb932d13	10	Fix --normalize output name for files without an extension (#838)
+jawah/charset_normalizer	1fce116fc0f71249d3b149abf8cf858edf94d455	78	Merge pull request #592 from jawah/maintainance-and-py314
+jawah/charset_normalizer	c390e1f231473f2766dd860dc70a1ee1ae5609e6	348	Merge pull request #581 from jawah/refresh-part-2
+jazzband/pip-tools	cad927b913bf54e4d0a50a3b8f6fd0fb9d1bf53a	20	Merge pull request #2520 from sirosen/fix-json-api-urls
+jazzband/pip-tools	5e34b8167c568b6efb3d5d36db7ab69df1144657	107	Merge pull request #2505 from sirosen/update-pip-lower-bound
+jazzband/pip-tools	06eba03d88d3a20b3995f5be066bf2b8a6e04293	301	Merge pull request #2286 from sirosen/initialize-pipapi
+jazzband/prettytable	069405f00ea1075e28dc738b8c52fd3bff173520	9	Speed up import time (#471)
+jazzband/prettytable	714b053125c66d44a4ad52558c5c0e78f37b930e	89	Validate column-specific options when dict attrs are modified (#429)
+jazzband/prettytable	ff2501ddc56f985ff1d35833fd8f5f3781b51c80	259	Merge pull request #104 from guysz/master
+jazzband/tablib	27dffd521869b10bbabcb56b219ccf1c5cb8fa21	49	Convert XLS cell values when importing a Databook
+jazzband/tablib	64f0201ef1570719a21ec5af00ae1b8902182b17	73	Use lazy imports on Python 3.15 to improve startup speed (#645)
+jazzband/tablib	38486231cc4dc46d1ff055a38fe7c236cbe5c8aa	305	reStructuredText (#336)
+jd/tenacity	b6201eceedfc719e996dcbc3f6c17f21011fb236	31	fix: only treat None and 0 as "no wait" (#741)
+jd/tenacity	21137e79ea6d59907b3b8d236c275c5190a612fe	175	Add async strategies (#451)
+jd/tenacity	4baff6e26be044d8132262d89a78e969d0a52cea	616	Merge pull request #126 from immerrr/make-before-and-after-accept-retry-state
+jmcnamara/XlsxWriter	e31ec56d1532fe7c0fb476dd39f369041ca8efeb	26	pivot table: raise PivotTableError for invalid option types
+jmcnamara/XlsxWriter	26b7e7ee6981e2c7635376f91ba154dd700f4d4d	163	worksheet: improve autofit() performance for sparse data
+jmcnamara/XlsxWriter	cd9f1ae0061e939bb76a0db918aaa6f6ef6c74ed	392	worksheet: speed up future function handling in formulas
+joke2k/faker	5dbc4c72aea2602af4951449587963cc77f17696	38	Add current mobile prefixes to zh_CN phone numbers (#2513)
+joke2k/faker	a31ec702c5b2bd85015c0d80a71d305da3a0dd48	100	Add es_VE ssn provider with cedula and RIF (closes #2495) (#2514)
+joke2k/faker	4ca9116ec2f9c86bc311aadd0110d3f976bb49a8	519	Add `si_LK` (Sinhala, Sri Lanka) person provider (#2430)
+jpadilla/pyjwt	7bf32526738fe837387bdedd4849a4a525c33a79	21	Accept canonical Base64URL padding in JWT segments (#1216)
+jpadilla/pyjwt	384c945065ad1f1d7e5a0331c7377c7f278532f5	63	fix: return a parsed PyJWKSet from the JWK Set cache (#1208)
+jpadilla/pyjwt	56b3d5633160e79e1f4c5c09023d68759cbf84a6	299	Add complete types to take all allowed keys into account (#873)
+jupyter/nbformat	89495c35aa9579d30b4e19a0fd4a9362cd04ac01	49	Speed up deepcopy and stop draining validation errors eagerly
+jupyter/nbformat	c854c02a80464b4b50a3c0a6c820e29e47a4ba67	133	Extract the store-free signing logic into module-level helpers
+jupyter/nbformat	1b5c8393c28284d792bfe34c4068e0817bb18cc1	436	Merge pull request #282 from Carreau/nbv2
+keleshev/schema	310a1239b62f500284ce3bd91b7dabf70467f23e	24	Merge pull request #348 from sarathfrancis90/fix-wrong-key-custom-error
+keleshev/schema	22cc53df189d85817722b55875b7246e5a00343d	129	fix: JSON Schema: Allow using $ref when schema is not a dict (#244)
+keleshev/schema	c25f41e8fda940c529e026d520e005551eb3742d	380	Merge pull request #306 from qequ/feature-type-hint
+keon/algorithms	bd1d152f9ec7331c69be662831610b003b10fc7a	20	Merge pull request #2774 from Miladkhoshdel/fix/strip-url-params2-key-comparison
+keon/algorithms	153bbd075a4193bf1f3bf7b931004dda67ebe8c9	151	Merge pull request #2768 from keon/codex/fix-repo-audit-findings
+keon/algorithms	8115abd23fbae0c79053342eaf0e07989f2f5eb5	272	Merge pull request #2722 from mitchricker/veb_tree
+kevin1024/vcrpy	d3bb531fb756de6d442ef25786cfe821a3a3ad70	44	Merge pull request #1090 from kevin1024/filter-multipart
+kevin1024/vcrpy	15fa53a8e5a668e2d93e15b43747a84fdc6b8ba9	160	Merge pull request #1080 from kevin1024/filter-sensitive-data
+kevin1024/vcrpy	621fcdd3e05d36feed2a05853af6589145da7820	314	Merge pull request #1076 from kevin1024/better-error-messages
+kurtmckee/feedparser	df81760909e453aa3830c16de60eee60a9c89efe	14	Parse boolean itunes:explicit values (true/false/no) (#567)
+kurtmckee/feedparser	d8202f772e4594cdf60bb208e6de34140f16792d	71	Merge v6.0.13 back to `main` (#583)
+kurtmckee/feedparser	8d1013c76e6896c9ae38017aa25adcb1e8c874e4	363	Merge pull request #354 from kurtmckee/rm-custom-http-client-code
+lark-parser/lark	b974caecc8fcffa014afa22ee15b1fdb4a24e489	9	Fix InteractiveParser.copy() sharing the lexer thread with the original (#1641)
+lark-parser/lark	eb015d1b5c236b22bf3215fd4a76c891262e1bf8	76	Merge pull request #1591 from lark-parser/issue1186
+lark-parser/lark	802dee0ddefd4e4c5b6dc34d701051c7f62b650f	231	Merge pull request #1592 from lark-parser/scan_parse
+lepture/mistune	bc7bb78b6c7b59f984cb5ab5f4a614a0dbe94bea	11	Merge pull request #484 from jackwalkerlabs/fix/codespan-edge-spaces
+lepture/mistune	1cc26a3e14b2da5e910bd2ba3f55eae8bc0dfb9a	93	fix: make inline rule start hints explicit
+lepture/mistune	24547c8339101f08b756b11c0562357fc38f31f4	242	Add markdown renderer
+mahmoud/boltons	d31d821d56c8f7756af9c30a864077f2e5855321	17	Merge pull request #610 from mahmoud/pr-sweep-oct26-followup
+mahmoud/boltons	19bd337cad0760945dfe0245434d8253156ee390	67	timeutils: support DST folds in USTimeZone (#441)
+mahmoud/boltons	fe1ce8bcc4df6f76cba8fbcd1559fa774c34b334	769	Merge pull request #609 from mahmoud/pr-sweep-oct26
+mahmoud/glom	6fd41340f30519ddc64a546ad2703dfe53f12356	10	fix Path.__getitem__ off-by-one (GH-299), add test extra to setup.py
+mahmoud/glom	94b63752c686a42bf71baeec15e250257aee167d	151	Merge pull request #196 from mahmoud/arg-mode
+mahmoud/glom	bc653da9afec59bbb9c57230ffa2a12374f0346c	245	Add Python 3.12 (#285)
+marshmallow-code/marshmallow	88efe3ea5e4ebdac59ea7500892e671f454b5a88	24	Support Python 3.11-3.15 (#3102)
+marshmallow-code/marshmallow	256f0aabbc18232219e33854999372cfe1643f52	68	Add pre/post_load parameters to Field (#2799)
+marshmallow-code/marshmallow	8b1d061825bbf2b7125a5b178155497e2cac4c91	268	Merge branch '3.x-line' into dev
+marshmallow-code/webargs	2103140a74cb39d3e9872a8065a0b004fdef3f1c	43	Merge pull request #1033 from sirosen/remove-asyncparser
+marshmallow-code/webargs	0917b88a60385cb12a9fa543ca5b7f6a0d6bb336	145	Dev chores (#916)
+marshmallow-code/webargs	8bd9c3320bf895a4bb32d536f3c3b2f49561646d	436	Merge pull request #701 from sirosen/merged-async
+miguelgrinberg/python-socketio	f12552a405a39f7f47e930830655f05d5e702cbb	30	Fix enter/leave room in connect handler (Fixes #10008)
+miguelgrinberg/python-socketio	0f5f4faafd941878b7ba815d3369d01777ddd121	76	Reject events over HTTP before the connection completes
+miguelgrinberg/python-socketio	55d6310eb3e194b1e67e40942a953bc4413b98b7	430	Simplified client (#1237)
+miyuchina/mistletoe	b2f332c1d4608f81020c5ca600552eff02cde3cd	43	feat: modernize packaging
+miyuchina/mistletoe	2d404e2c9e3ba41cc2f0409842201f9365960381	62	fix(core): avoid quadratic bracket parsing
+miyuchina/mistletoe	8937994661dfa556ecdca7e62c6d9569b3aaeb2d	544	Added Markdown renderer class with unit tests and documentation (#162).
+mkdocs/mkdocs	9204eb690f593d2fbe0f99f53df81a13eaa0dbea	12	Merge pull request #3809 from pawamoy/warnings-control
+mkdocs/mkdocs	4ad084eb6e804f817af77cf9d2445608521c6e22	120	Merge pull request #3578 from mkdocs/toc2
+mkdocs/mkdocs	5dc51b7b2188fdaca846398670179dd14d782e90	410	Merge pull request #3451 from mkdocs/genfile
+more-itertools/more-itertools	69dbc3392928afe1cc892a387bf0e721522f21c2	16	Merge pull request #1322 from feiiiiii5/fix/peekable-slice-negative-step
+more-itertools/more-itertools	18c57c720fc5a7672439ea45a5393a8c1ff40d1e	179	Issue #1134: Add running_statistics (#1135)
+mozilla/bleach	7c4867c32344d1c961107fae62240a6f0dc680dc	11	fix: xss bypass in allowed protocol test using unicode invisible characters
+mozilla/bleach	b2a0d5746c52b2a36a8c9ec798bd93ac8fb208cc	101	Merge pull request #693 from willkg/649-tags-fix
+mozilla/bleach	b7e8da35b179c4a0d4a7574edcb5eaeb722933b9	294	Merge pull request #694 from willkg/minor-fixes
+nedbat/coveragepy	dbb7446450898dd97e24e4e042a2657cc67a18d9	13	fix: html report needs to notice when only contexts change #2372 (#2373)
+nedbat/coveragepy	1ade056516527a13e76bfff5a56e310006fcabd8	89	fix: protect against sqlite shenanigans
+nedbat/coveragepy	182b010b63a2661c86df1ca3b3f84ce8511ee435	283	perf: resolve sysmon branch events lazily, one pair at a time (#2221)
+pallets/click	fdb65f4809719580436acb067410cec64433e5de	16	Add `context_settings` parameter to `CliRunner.invoke` (#3896)
+pallets/click	e38188e9e205005d5af5f9e59df51904c984586a	79	Drop support for Python 3.10 (#3920)
+pallets/click	b551fe85714c906565303fae98136d7c72b252ea	389	Streamline option flag management (#3641)
+pallets/flask	f2ef7a553e800989f5e7c4ed4487dfd011c6dd40	19	werkzeug 3.2 compat
+pallets/flask	329c32b916938d33fec41f40eb7ed854bf0b3e2b	65	fix dev
+pallets/flask	70d04b5a2620705011e65f79ccfd52caa86f5d6a	223	pass context through dispatch methods (#5818)
+pallets/itsdangerous	2f69e841d2a979c616a55b226e444694f5d9c962	12	support FIPS builds without SHA-1 (#378)
+pallets/itsdangerous	135eb234ed4a07520779ffb679407b7d27c8ffe6	117	Generic serializer (#377)
+pallets/itsdangerous	3703fbdedd13b2630dd9be75a3638408c193765d	247	Merge pull request #149 from pallets/drop-python2
+pallets/jinja	10304827e46780c7a1bd08f2fa6b304dbe47d6b8	11	update identifier pattern for Python 3.10 (#2099)
+pallets/jinja	b002d9c6c3acf5c88167894a4963757d5d56b278	95	Merge branch '3.1.x'
+pallets/jinja	05f5d74849f8b65d28e1f36e349c2da10061d413	523	Updated dependency management to uv (#2093)
+pallets/markupsafe	bc4f311db3d0bf6374dbb8e33903109cf44304e9	48	Merge branch 'stable'
+pallets/markupsafe	0a9df38daebbe0773256497bd33c8105278ffb06	147	simplify speedups implementation (#437)
+pallets/markupsafe	0d5fa7e644a70be8447dff42c1ecc0025e3391d5	274	Merge pull request #117 from pallets/html-unescape
+pallets/quart	47dcc0119287c5ef912472a8744b09363d1599d8	8	Improve the reloader
+pallets/quart	a6dc470bf1ac22d7ee31b987894563576905a5e7	78	Ensure all teardown functions are called
+pallets/quart	40ccef9deec40ea469b1ee44f821ea0a4c1b3e63	826	Follow Flask and merge contexts
+pallets/werkzeug	16ba8750921c8464a92b91b3d29f420e89320e36	23	`FileStorage.save` uses `open` as a context manager (#3348)
+pallets/werkzeug	6c2eee2c23fefa270fab76e0a1dcd169571c5e85	93	test client writes multipart data to `BytesIO` (#3345)
+pallets/werkzeug	ef9c58f4ec28d43505da989fb6867af675930b41	402	modify headers and body in place (#3335)
+paramiko/paramiko	ea93c5951ce1e1442be18c718c2dcc4fd8da7519	38	Fix up Ed25519Key so it has non-erroring repr() during fatal errors
+paramiko/paramiko	a4489456b6f65281e172380cc4826cee5e851dbb	86	Remove SHA1 support from RSA key handling
+paramiko/paramiko	e8548621de9c2791494c7ac7d1740d16f451a494	229	Add ML-KEM hybrid post-quantum key exchange support
+pexpect/pexpect	eb9c306b8cc1653f97c60bc31df19265f759933d	8	Merge pull request #712 from kbriggs/zsh-login-prompt
+pexpect/pexpect	dd3cc5c8ea71e1400f0e21fbcc3749c49af5362b	151	Merge pull request #745 from tapple/socket_spawn
+pexpect/pexpect	5c59b0bc6e1ccc3082f114f2a8615198b86064c9	360	Merge pull request #732 from karrukola/modern_async
+platformdirs/platformdirs	c7d18cddaea9aeae7991830895d6728994f1e3f1	10	🐛 fix(android): recognize device-protected storage paths (#753)
+platformdirs/platformdirs	67cffcc2791cd6c0ce5e06ccdbc6c8bea6ee3749	107	🐛 fix(unix): validate media configuration (#740)
+platformdirs/platformdirs	47c34b7ee42f5892472d3f9cac5e7344f3861179	630	🐛 fix: correct directory creation, lookup and test isolation (#745)
+praw-dev/praw	c59188ba61e7ba80c03cb54250ee74f76211637c	55	Merge pull request #2247 from dexhunter/perf/objector-key-set-once
+praw-dev/praw	a8bf2ead3122beb0ddefeb837f085ed5b40268be	90	Merge pull request #2156 from praw-dev/add-all-exports
+praw-dev/praw	27221cbe0f0f4ae502433e8d6994293cf6b9c625	280	Merge pull request #2142 from praw-dev/announcements
+prompt-toolkit/python-prompt-toolkit	6c7fbc1080dd331a031a2be1f96d4ebc0421f7ea	12	Escape all parser-significant characters in HTML and ANSI interpolation (#2148)
+prompt-toolkit/python-prompt-toolkit	02b32fa5ef8b8f08d17915a8b59318fbdb04d35f	153	Use virtual terminal input on Windows when available. (#1958)
+prompt-toolkit/python-prompt-toolkit	2c1cbda70ef00bfb2dda012ca78c41bf9fb8a25f	405	Fix GitHub Actions and Python upgrade to >=3.10
+psf/requests	6f66281a1d6326b1b9c4ac09ca30de0fc4e6ef43	16	Add hasattr checks for remaining protocol isinstance checks (#7505)
+psf/requests	cb2c800518423e0042789ab09f8f6e719428a444	104	Migrate build system to PEP 517 (#7012)
+pyeve/cerberus	81e2dfd6f79847e68133ce42b78dc3bb55870268	41	Uses importlib.metadata in favor of pkg_resources
+pyeve/cerberus	478f4b45c46be2b87ee0833e7be3d6ed735158ce	62	Employs pyproject.toml instead of setup.py
+pyeve/cerberus	3510b3cf631f580e91be7699c60ad93678a078ab	235	Merge branch 'refatcor_types_validation_to_a_descriptive_paradigm_335'
+pygments/pygments	19c581704c466cde59fd1a49e04c3424449110f3	38	Remove superfluous parentheses from PostgresExplainLexer (#3232)
+pygments/pygments	d3441d00a33467255b8b3ae9862f454e3aa58e3d	71	Merge pull request #3225 from jvoisin/caddy
+pygments/pygments	7de59ba70ca493b4fe376eeaa205a43d982f28c3	231	Use words() for large keyword lists in a few lexers (#3189)
+pyinfra-dev/pyinfra	f9617a2647f138eacd112cf93893618ae0055763	12	fix(connectors): don't truncate the local file when get_file fails (#2123)
+pyinfra-dev/pyinfra	f6541ac006f14f1e9a258462f9d831e5e02d5848	65	fix(operations.files): let a custom Jinja2 loader search by template name (#2068)
+pyinfra-dev/pyinfra	0b797bc0f006f5eecfdcd224bd404ffc244700c2	550	feat: add supervisorctl operations and facts (#1822)
+pyinvoke/invoke	afb4a719fa7746e69f0a5ca7fc8fbfaa97c0f49c	8	Rub an f-string on a bit
+pyinvoke/invoke	7aa7deb77adab290944358005e31050a508ee68b	86	Runner.run now returns Result even if disown=True
+pyinvoke/invoke	f24e2909f434dd523756daff16f738440b9375cd	804	test: add sams suggestions
+pypa/build	3596ade60c65576cdb102306f7b8f4cb516a7e59	11	fix: report permissions were incorrect (#1294)
+pypa/build	63f160b7db40770dcb32273854461a5189c319e7	88	Fix `PYTHONPATH` interfering with outer pip installs (#1306)
+pypa/build	f4ebd495cc0c2c74155bd4fe48b76399fb7927ac	225	✨ feat(cli): accept sdist tarball as srcdir argument (#1057)
+pypa/packaging	98f4f0222baf952260dbf99bc2c7a0bba06caa1a	16	perf(ranges): skip canonicalization for non-dev singletons (#1556)
+pypa/packaging	2a23b52ea95a064fb0183523d542486dfc2f86a7	155	test: check 26.2 and 26.3 pickles, including pylock and direct_url (#1550)
+pypa/packaging	3f00091c08f0aa830e33ed7db00f16f11c8ac97f	295	tests: add a pickle check (#1174)
+pypa/pipx	2b4d7182069ac0fea5bcc2e01fd86ff3ea7cc46e	27	🐛 fix(run): run the entry point of a plain local project path (#2502)
+pypa/pipx	075a4eb42744505a186aefbf5b025c73f09f0414	151	🐛 fix(pin): update pin state from metadata (#2479)
+pypa/pipx	f50c71ba90a997b4a431db007455d86ee33cf527	233	🐛 fix(interpreter): continue after isolated failures (#2481)
+pypa/twine	4f20c0dc374bbd54fe7cddc341e3c5ba7479917b	12	Remove monkeypatch allowing Metadata 2.0 (#1317)
+pypa/twine	e72703b10f5e97b0b87c436500527ba8369cfa52	114	Remove `twine register` (#1350)
+pypa/twine	0605ef02a6a5ffa8bddab6816f7ff3e0db9a442f	460	Switch to packaging for parsing metadata and support metadata 2.4 (#1180)
+pypa/virtualenv	e876cb0b443498df37c92893300e6b27aa7bb8cb	10	🐛 fix(create): keep .venv redirects that point outside the project folder (#3783)
+pypa/virtualenv	22200b3cb204ee4153d39372295804120e20557c	75	🐛 fix(seed): make seed images read-only (#3757)
+pypa/virtualenv	aaa1d780ca8435e277433336ac2d581046e42959	457	🐛 fix(app-data): protect cache and config migration (#3742)
+pypa/wheel	0585f8553fa7276994436ececa7be20803660996	14	Dropped Python 3.9 and 3.10 support
+pypa/wheel	0ce509e02dc3cd1b7b0bdf868482de062b3c21c3	140	Added the wheel info subcommand (#669)
+pypa/wheel	beef5cd43222efc3d2f7791d1098a3650f78b194	651	Restored the bdist_wheel command
+pyparsing/pyparsing	850e787a59e6fe6b23ce541e5e163fbff674f64f	9	Keep a single optional repetition as Opt (#682)
+pyparsing/pyparsing	540aef8dc7ce9356b98d1b539f0c33b2d91af621	65	optimization in results.py, convert _ParseResultsWithOffset to NamedTuple
+pyparsing/pyparsing	e403f2c9d00de35f68b946da6eb55cb99ef41a37	348	Merge branch 'master' of https://github.com/pyparsing/pyparsing
+pytest-dev/pluggy	baa68a21ffe26127eefd4a30b45c42c3707c4a53	25	Merge pull request #844 from arieleven/fix/staticmethod-self-cls-param
+pytest-dev/pluggy	bc9bcac68b9f3c670481661ddc50e5a0217e71d1	120	Merge pull request #701 from RonnyPfannschmidt/getattr-static-hook-discovery
+pytest-dev/pluggy	7a700d09072b621dc151324b1eb54b40c9680c01	307	Merge pull request #672 from RonnyPfannschmidt/downstream-driver
+pytest-dev/pytest-mock	5ab41c143c57842456caad0029082e919fa6a95d	8	Do not chain the original mock error to wrapped assertion failures (#641)
+pytest-dev/pytest-mock	34b87aeeef1d2a85be5ce4fadb0c6bc4a033c40a	99	Drop introspection from assert_has_calls and assert_has_awaits (#643)
+pytest-dev/pytest-xdist	841a3cc865f1901010f9152d7f8fa01e314fe06d	19	Preserve worker usage-error diagnostics and exit status (#1408)
+pytest-dev/pytest-xdist	60b95d8dffb9c79020a37fe0fb9b60a04d5824c8	85	Merge pull request #1330 from Harshal96/feat/worker-ramp-option
+pytest-dev/pytest-xdist	d1dfad3e927e225c967f16928b39eee43a3d6457	434	Implement work-stealing scheduler (#862)
+python-attrs/attrs	c9efbf15a44d364989286658100390849db5aa72	8	Remove nonexistent symbols from __all__ (#1671)
+python-attrs/attrs	4b5b295bb815bf845fa3570bf63781a88212db40	89	Make on_setattr hooks accept generators (#1592)
+python-attrs/attrs	112dd1d49848da7a956c78415e0f571e0dc70d90	440	Expose effective class construction properties (#1454)
+python-attrs/cattrs	354a1419f116c8e001bb01d4823eba71b3732855	12	Fix typed deque serialization in the msgspec converter
+python-attrs/cattrs	bde101a5a67997c61a3ee0e971386a82fe141d4e	129	Initial support for PEP 661 sentinels
+python-attrs/cattrs	0ad5cae3f4d746b9e456ca0ac94b61d31f68c5e4	316	Support typed namedtuples (#491)
+python-babel/babel	01a8afa2bdf31e8678670a786397ef224a2d70b5	8	Remove more pytz compat code (#1514)
+python-babel/babel	394f91a41e5e9582e4a61502be8269fe6bebb676	79	Remove (some) pytz compat code (#1472)
+python-babel/babel	b089b747ae9636b2622d295e0da0b5bbd3e72f03	353	Support CLDR 49 (#1427)
+python-humanize/humanize	874eeb7ae265dc92192e42520940378d3869817c	41	Fix untranslated `filesize` units and compile catalogs in tox (#514)
+python-humanize/humanize	bada0f88b4d115b96d94db1fe73b20579e84fc14	64	Fix translation loss during catalog updates (#391)
+python-humanize/humanize	5df1fc13c28ec31acfd0a74581f488ee24288a35	293	Merge pull request #147 from hugovk/update-docs
+python-hyper/h11	114803a29ce50116dc47951c690ad4892b1a36ed	23	Merge commit from fork
+python-hyper/h11	4746b0a0fff341b70aaa4032b7fa49f613a1b586	105	Drop support for Python 2
+python-hyper/h11	5d958b53354e97b8c42754902eee2d05545ea423	236	Switch event classes to dataclasses
+python-hyper/h2	a837277995ed2a1b0f58ae52114762509a29cac8	31	Validate and reject empty header names on the outbound path (#1326)
+python-hyper/h2	9e4bbed6138c825cd43d519674d00bd267650f30	80	merge surrounding whitespace and uppercase validators into illegal character validation
+python-hyper/h2	c6ed27c2272a178fc3a8f443b52f970a19c15404	388	Merge pull request #1296 from mhils/ctors
+python-jsonschema/jsonschema	7b8177923f24c2bfe4cb419343678b22dd7add9a	57	Drop support for 3.10 and 3.11, add it for pypy3.12.
+python-jsonschema/jsonschema	96233ef5f9d54324fed3b6a50ee3ce5d7a40c709	78	Use uv-native environments in CI and get rid of requirements files.
+python-openxml/python-docx	a809d6cc8aec18648850d8b94d554f05621e433a	10	comments: add Comment.text
+python-openxml/python-docx	af3b973dd2c938f6851537978fe76f4f5e91dcc9	63	comments: add Document.add_comment()
+python-openxml/python-docx	9c9106f88abdf32daac2b93ccf7ef4b5622e4713	275	section: Section.iter_inner_content()
+python-poetry/poetry-core	d213296b0c3278d1042b0cdbff474ee11eaa9203	10	Fix empty static project classifiers (#986)
+python-poetry/poetry-core	ca620c1e466d9985f0f82115d1f3cb22e02ceb29	93	Canonicalize <V exclusive max at the parser (#939)
+python-poetry/poetry-core	942a0ff7b544b542ad6109ce4a1161cb663ef15f	495	chore: update vendored dependencies (#907)
+python-semver/python-semver	0f18aa0b1e0cabba65ee1b506e637faabcdf5d05	13	Add optional native parser backend (minimal adapter) (#476)
+python-semver/python-semver	fbf1e8f21c050256579de9199e53b6807e49014a	72	Merge commit from fork
+python-semver/python-semver	5e02f127eac92188811481472865a3d0dcc5b6a9	504	Merge pull request #290 from tomschr/feature/3.0.0-alpha0
+python-telegram-bot/python-telegram-bot	e73ee254a52fefc7a1f11b28fb9eba53068df1b1	10	Hashing of objects without comparison attributes are now consistent with their equality (#5429)
+python-telegram-bot/python-telegram-bot	98d990893711bc35339deddae929a9e7c2e3f663	77	Fix a Bug in Initialization Logic of `Bot` (#5030)
+python-telegram-bot/python-telegram-bot	d761b6d65874041badd6713609d3c368611b44c9	301	Use lazy modules to reduce import time on 3.15+ (#5377)
+python-trio/trio	7e0dc2d192f81a5033b740bba165de2fb243ab19	21	Stop accepting nan as much. (#3590)
+python-trio/trio	5bfba27b23f9a1f1bac86880b341bcfab54e43f2	75	Improve REPL KI (#3030)
+python-trio/trio	19196a83424dcce23f85bb7fc5dad73a4d943002	261	Drop 3.9 support (#3345)
+python-websockets/websockets	d3c1ce15a6d2312f3bb42ae29fa6449426cd7268	55	Prevent memory exhaustion through unlimited empty fragments.
+python-websockets/websockets	98ed2713bc2f0c12895fe355ef23e4b5cc8e9806	183	Chain causes to ConnectionClosed consistently.
+python-websockets/websockets	2543503f5e6633e79afb20992511b12ef2b7d663	283	Support reconnecting in the threading implementation.
+pytoolz/toolz	5eee30eb6c35aedffe33ff685b44b9d704cf278a	18	Use yield from. (#550)
+pytoolz/toolz	d8c0d50be6d4f200b7897428faae79931ad713a8	96	Merge pull request #353 from eriknw/explicit_curried
+pytoolz/toolz	ea3ba0d60a33b256c8b2a7be43aff926992ffcdb	588	Merge pull request #458 from groutr/python3
+regebro/tzlocal	148d36d33375bbbcfbcb1f87adb4555aa0177055	41	Update mappings
+regebro/tzlocal	790cb58577d2ca6d8494786a8fb873532e9afbf5	66	Merge pull request #92 from agronholm/zoneinfo
+regebro/tzlocal	1f7dd47b1fd576c39675e7c004a7b84707d11306	224	Add functions for primarily returning a string (#116)
+requests/toolbelt	46f38f8d993673c67e2a2461d5127bd69bf24d6a	12	Merge pull request #376 from Inokinoki/recover-base-url-from-pickled-session
+requests/toolbelt	675fab790b0e9fefd6beb0f38d9a5da4b056c59c	188	Add X509 Adapter that can handle PKCS12
+requests/toolbelt	6c7fe9da588198143b51fec48ccba55d89989af7	227	Merge pull request #355 from pquentin/remove-appengine-support
+rq/rq	47136f26daf939b7c483f42dbbaa2f01caf6dfae	20	Don't keep every Redis client used for unique jobs alive (#2604)
+rq/rq	825704faa68b03f2e16bc5d22fe50386c0b0af36	94	Move group clean under lock (#2537)
+rq/rq	eacec8ff910994bd472e7cc0279ca041803b86e9	577	Rate limit (#2386)
+sanic-org/sanic	7c9b8461c0b4d300c15fe66b6f9b5d031aee59eb	12	Respect LOG_EXTRA in all cases (#3120)
+sanic-org/sanic	5ffc7b3710838eaf016d2f9612a86a08626915e5	119	v25 LTS security patch (#3164) (#3166)
+sanic-org/sanic	71cd53b64ec2d39a66feb8e256eeeea4ae332deb	534	Standardize init of exceptions (#2545)
+scanny/python-pptx	af6a8f7b83c9c33b5fedfa0987d54f817f3b3cba	25	fix: #929 raises on JPEG with image/jpg MIME-type
+scanny/python-pptx	278b47b1dedd5b46ee84c286e77cdfb0bf4594be	64	fix(enum): replace read-only enum values
+scanny/python-pptx	a9eb5e5f84f2ebe7687555cc09b55f84ff0a9859	407	rfctr: ditch sparts and srels
+scrapinghub/dateparser	8b4c28be9e9c8ac77f481f7e6f5f0b14f5288f7d	29	Parse UTC offsets followed by trailing text, e.g. Twitter dates (#1599)
+scrapinghub/dateparser	a7933b7c40c6e4a63df0e123d0ee225bdcf36e9c	96	Expose the parsed relativedelta of relative dates as DateData.relative_delta (#1447)
+scrapinghub/dateparser	b6767ae52e9c44bdd1409168af33f3e0b7c5b0c0	281	Parse relative dates without the numeral 1, like "před týden" (#351) (#1540)
+scrapy/parsel	f88185d022e220e4c1e6107bd0ff2912d190e1dc	33	Merge pull request #351 from ltsyk/feat/warn-absolute-xpath-on-nested
+scrapy/parsel	51177385f0ec2f89912d460b055d156e710b95b0	122	Merge pull request #357 from AdrianAtZyte/jsonpath
+scrapy/parsel	bcfd94ede3e10bf383741bab309724e680f0e9b0	334	Merge pull request #181 from EchoShoot/master
+scrapy/w3lib	c40e964f5d5454a8c085906f8a8195e3878fafb7	8	Merge pull request #432 from uchiha-bug-hunter/special-url-empty-host
+scrapy/w3lib	487ec6de3c8dbefa3d0b41594b6e3a11022ddf63	67	Merge pull request #387 from uchiha-bug-hunter/remove-tags-unclosed-scan
+scrapy/w3lib	4f0bb159464e133c602bd7cfee1630c2633e5002	453	Frostwork integration, PyPy drop (#392)
+sdispater/tomlkit	3cdcbde4f35afd83010fcd0a29e5f3665d674628	13	Speed up parsing of comments by scanning the comment text in bulk (#723)
+sdispater/tomlkit	543fcef39c6aceb4f5ebca15ec0def00d5568386	98	Sort parsed documents recursively with sort_keys (#617)
+sdispater/tomlkit	7f237d8f5d07d23422571e9daaf411f4a2356855	260	feat(spec): update to toml spec v1.1 (#456)
+simplejson/simplejson	9950b7e5f4443fff8defb51e80e41ab40d0a36b9	12	Honor explicit item sort callbacks independently of truth value (#396)
+simplejson/simplejson	16f362cacd53abee3e60b14d18536cf32e4219f0	93	Merge pull request #283 from simplejson/github-actions
+simplejson/simplejson	342cf5d027e194b6686a375104df3435ed7e3099	375	Detect circular references through fresh iterable iterators (#391)
+spotify/luigi	b61d78e7787a9c4bd707dd0a8b05c873a47b7c67	59	fix: correct re-run command for bool and optional params (#3489)
+spotify/luigi	ef0824faa93c75f82440000a871aee2c33811c01	66	fix: do not hang Worker.add(multiprocess=True) when a pool process dies (#3488)
+spotify/luigi	829fc0c36ecb4d0ae4f0680dec6d538577b249a2	500	Merge pull request #3315 from hiro-o918/master
+spulec/freezegun	0f2bd7ed8b420da73372f4cbb0207b777caa66e9	12	Merge pull request #582 from spulec/fixture-called-func
+spulec/freezegun	1a3f75f8eb0b59682fe4ab166e6de7ff1ab82d6c	70	Merge pull request #408 from jdufresne/py2
+sqlalchemy/alembic	1bcba93ea0473c69b48e704f842ca96e9e5348f5	35	Retain expressions for indexes created within batch mode
+sqlalchemy/alembic	66ba1a0d2b1547ecc676f6314996cf7a6b576406	68	Merge "Strip PostgreSQL type cast specifiers when comparing computed defaults" into main
+sqlalchemy/alembic	0302d42863a2f3c192ba9895c3827236b857b883	294	Merge "Add autogenerate support for CHECK constraint detection" into main
+sqlfluff/sqlfluff	5deb43d354998e0a44c5c744870727b8df819efe	51	RF06: keep a space between an unquoted name and a word next to it (#9356)
+sqlfluff/sqlfluff	9568a25e1529b07c13b4889065065823838caeac	125	T-SQL: parse EXTERNAL MODEL statements and AI_GENERATE_EMBEDDINGS (#9366)
+sqlfluff/sqlfluff	9d3a1145e651e5682e86185a411959afe2401de0	336	Databricks: support Delta table maintenance statements (#8934)
+tartley/colorama	406153f134db6b5c5391f223be46f9e8a902e6b6	32	Merge pull request #409 from hugovk/rm-eol
+tartley/colorama	60e1f541cada2d3c90c3b237adae7d542030bac0	72	Merge pull request #352 from njsmith/just-fix-windows-console
+tartley/colorama	8494bf9537d0ec337eb1c69d002ef5a87eb1e1e5	234	Merge pull request #5 from wiggin15/master
+theskumar/python-dotenv	4fbc6ff07215367ece731006855e732d1405992c	14	dotenv run: Use PATH on Windows to find the command to run (#742)
+theskumar/python-dotenv	790c5c02991100aa1bf41ee5330aca75edc51311	86	Merge commit from fork
+theskumar/python-dotenv	9f1ffc3df184938c13ac884db537402f32093e38	240	Allow `load_dotenv` and `dotenv_values` to work with StringIO objects (#98)
+tiangolo/fastapi	a1a05b75d3e60f6ced5f3bb067232ebc6b47e201	38	🐛 Fix OpenAPI for response model with nested computed field (#14490)
+tiangolo/fastapi	fc07dde8803e36431be12224c12940ee9fb489b3	126	✨ Add dependency concurrency limits with `Depends(max_concurrency=...)` (#16746)
+tiangolo/fastapi	b0a616d9fa301a50bf5809c64f97e5f2d6ae941d	317	✨ Add configurable form parsing limits (#16784)
+tiangolo/sqlmodel	0940561b86fc4e89ce872164a58b77fd7af7e954	51	📝 Add AI development guidance and coding agent notices (#2127)
+tiangolo/sqlmodel	92af0749e4a83e1efe47bbb30d4c0b815db501fb	110	💥 Drop support for Python 3.10 (#2139)
+tiangolo/typer	9d9e0b33726d45fdaa914aa596595aa077ac468b	46	💥 Drop support for Python 3.10 (#2021)
+tiangolo/typer	b41523ecb233bbe89de87594a2260e6b3d2900cd	128	🔥 Remove obsolete documentation snippet generators (#2012)
+tiangolo/typer	2ce37a72cd0b64ad927a60e79c92024ab2ff78c3	709	♻️ Unify the testing functionality (#1792)
+tkem/cachetools	ec33a65abac52f1e04a3946274b3ccbfcd819f0b	33	Fix #489: Do not let TTLCache items expire before items set earlier.
+tkem/cachetools	548a2dbbef46ebcc1e745c2f0b74ef6ba8bd4108	85	Minor code comment improvements.
+tkem/cachetools	bb72c21aab48bdd720fbe173ff1938bd5d923e43	227	Fix #357: Add cache_info() support for @cachedmethod.
+tobymao/sqlglot	a7124cf8e695a28cdac946837111949d55ed20d2	46	fix(duckdb): handle dynamic time zones in BigQuery TIMESTAMP (#9448)
+tobymao/sqlglot	13dad3369591ae8ca79fc65c36cd4fd98785f0e0	67	feat(presto): parse SHOW statements (#9460)
+tobymao/sqlglot	c08ee7092b4f66bf81e5d028d088731224d3ce7a	256	feat(teradata): parse integer postfix casts [CODEX] (#9198)
+tornadoweb/tornado	14e5cac9cf94dd21b0b44d8bd20d02ffb369d4bf	11	Merge pull request #3951 from bdarnell/claude/project-thread-qifevp
+tornadoweb/tornado	4dfd6a50920c14fe78864b84265f6f22a42f41be	168	Merge pull request #3935 from bdarnell/claude/project-thread-qd0906
+tornadoweb/tornado	25ffc01842d8ef77dc3603aa97d6c430b83bd758	231	Merge pull request #3853 from ansh-rohilla/validate-headers-reason-phrase
+tox-dev/filelock	23a4eb2c770bfdcbeb9e4723f98feeb1a2dc34c0	47	🐛 fix(unix): remove the flock probe after close on EIO (#1134)
+tox-dev/filelock	c51e460d2943ea5fb5a6cad06a2726da5c800c98	92	🐛 fix(unix): close probes and protect fallback (#1115)
+tox-dev/filelock	80485f8e43c13bc7f84bbdbd4b58d4b227ddb7de	230	🐛 fix(async): settle pending reader/writer acquires on close (#1073)
+tox-dev/tox	363b22dc2ae8ca6bb3767528de30ee8bb2aea41f	12	🐛 fix(legacy): show all envs only with -a (#4540)
+tox-dev/tox	72a3455d8db05963a9bca2161d394eb3b9ab8f06	73	🐛 fix(package): strip unsafe sdist modes and owners on Python ≤3.11.3 (#4487)
+tox-dev/tox	f1980d54c4588c64e3f42d5ec9aa4355caedffac	873	⚡ perf(import): defer tox modules (#4450)
+tqdm/tqdm	5bf58c2d61410e5a17da3440df921fe34c6c38bf	21	Merge pull request #1708 from CodRjt/fix-parallel
+tqdm/tqdm	96f2e60e4584cdab57a23602e27043d0465254ad	121	Merge pull request #1777 from shermansiu/feat/interpreter-pool
+tqdm/tqdm	e697193740cbc2789eeb6b485e4199cd3177d932	238	Merge pull request #1108 from tqdm/devel
+tweepy/tweepy	16a3f81009cc61803faa1a4f44b00e722143b814	56	Merge pull request #2228 from tweepy/fix-rate-limit-reset-time-2227
+tweepy/tweepy	454e46c319ef6a29b449d6c40a13515b58da1350	68	Merge pull request #2212 from ddelange/patch-1
+tweepy/tweepy	c8a02eb61b36ac710010b67ff0ed7b8374ef9375	519	Remove Stream and AsyncStream
+uiri/toml	30267db1522e3371c5ebc5d131ef6a8a09e50d8c	54	Fix #239: Handle arrays of multiline strings (#264)
+uiri/toml	deb0365887be610664fe48ef69c214f6119e576a	72	Merge work on preserve comments
+uiri/toml	c4693eedcef324c32e0c5ead6053b60a797278f7	614	Create TomlDecoder to encapsulate _dict
+un33k/python-slugify	c9e9698c70c8fe1ffe6e13158bb19a6251471b8b	15	Preserve modern word-boundary replacement delimiters (#204)
+un33k/python-slugify	fe2d4b56dfe5a7e2b50e4c2762ff2a88f77257da	68	Merge pull request #15 from euangoddard/master
+un33k/python-slugify	3f9e9b79b10e3c6853314e3e40609191f4531e74	352	Freeze legacy into _legacy.py, reorganize tests, ship 9.1.0 (#198)
+urllib3/urllib3	d9f9b0ad5b99247e06aa9a50b7a5747aa5c2e35d	11	Reject decoding mode switches before consuming response data (#5344)
+urllib3/urllib3	01cd60b539f808a65e9c5aa93db1c48292432176	67	Fix redirect origin checks and Host header handling (#5126)
+urllib3/urllib3	c19571de34c47de3a766541b041637ba5f716ed7	295	Merge commit from fork
+websocket-client/websocket-client	4c29d69b7abb781611aa706366fc6b3fcb7406bc	11	Add redirect_limit to run_forever(), matching connect(), so apps can refuse redirects
+websocket-client/websocket-client	cafe3a05e0a100c1bbad216cb7979964d10a02f2	64	Honor Max-Age and Expires in the cookie jar, with Max-Age=0 deleting the stored cookie
+websocket-client/websocket-client	75a361a80374dd624ef711410317c51489c7b256	427	Closing open issues (#1037)
+wntrblm/nox	4ce0551da8ba488564d5ef183c06e05e996cdbad	8	fix(tox-to-nox): read the install mode from tox's package setting (#1231)
+wntrblm/nox	fe279740b775a632f1b567b45c7d131c00a4f174	73	fix: fall back to ASCII for the parallel banner and status header (#1180)
+wntrblm/nox	d598b03a49198ca62659d760bb34f038a948083c	296	feat: py-rattler support (#1179)
+wtforms/wtforms	47932736de80f226374b0d1524d4563bf9d8bab8	10	fix: copy render_kw for each form instance
+wtforms/wtforms	61a7614e9f0abd1ed1a1110ec9fcdbf8a9784452	122	Merge pull request #939 from azmeuk/lazy-choices
+wtforms/wtforms	d6a4b1ecbe044d87372b745278204f738528f754	572	Merge pull request #923 from azmeuk/922-selectfield
+yaml/pyyaml	34a9bf82357f4952d8f194a5a31f1c39743652d0	15	Dos in merge key (#937)
+yaml/pyyaml	a2d19c0234866dc9d4d55abf3009699c258bb72f	165	Conditional support for Cython3.x, CI updates (#808)
+yaml/pyyaml	857dff153d2c9f238d3a68821262b7764aeb44ea	275	Apply FullLoader/UnsafeLoader changes to lib3
+zalando/connexion	f22a7a7fc6882242aa3473ee3c1d4239de052642	9	Fix spec clone method and usage of raw vs resolved spec (#2089)
+zalando/connexion	e6ceb1fc0a13fbe504163592c15e8cac4b52fc6f	95	Generate examples with jsf (#1891)
+zalando/connexion	b9ba13cde5e60c4d3fbb6b1b1af0652adb3cb17e	244	Centralize error handling in ExceptionMiddleware (#1754)

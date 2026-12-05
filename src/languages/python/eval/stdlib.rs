@@ -1,0 +1,2775 @@
+//! Pure standard-library functions computed by the evaluator:
+//! `functools.reduce`, `itertools`, `copy`, `json` and the `dataclasses`
+//! helpers. Iterators from `itertools` are generators over the items
+//! (consumed once, as in Python); inputs are materialized when the call is
+//! made, and an input that raises after its items raises when the result
+//! reaches that point.
+
+use super::*;
+use crate::languages::python::value::{ComboKind, DictKind, GenEnd, Lazy, ListKind, ObjectKind};
+use crate::languages::python::watch::Tracked;
+
+/// Pure stdlib functions (full names) the evaluator computes.
+pub const PURE_STDLIB_CALLS: &[&str] = &[
+    "os.path.join",
+    "os.path.basename",
+    "os.path.dirname",
+    "os.path.split",
+    "os.path.splitext",
+    "os.path.normpath",
+    "os.path.expanduser",
+    "posixpath.expanduser",
+    "os.path.isabs",
+    "os.path.abspath",
+    "posixpath.abspath",
+    "os.fspath",
+    "inspect.isclass",
+    "inspect.signature",
+    "inspect.getfullargspec",
+    "inspect.isfunction",
+    "inspect.ismethod",
+    "inspect.isroutine",
+    "functools.update_wrapper",
+    "inspect.iscoroutinefunction",
+    "inspect.isgeneratorfunction",
+    "inspect.isasyncgenfunction",
+    "re.escape",
+    "posixpath.join",
+    "posixpath.basename",
+    "posixpath.dirname",
+    "posixpath.split",
+    "posixpath.splitext",
+    "posixpath.normpath",
+    "posixpath.isabs",
+    "functools.reduce",
+    "itertools.chain",
+    "itertools.chain.from_iterable",
+    "itertools.islice",
+    "itertools.product",
+    "itertools.permutations",
+    "itertools.combinations",
+    "itertools.combinations_with_replacement",
+    "itertools.accumulate",
+    "itertools.groupby",
+    "itertools.zip_longest",
+    "itertools.repeat",
+    "itertools.count",
+    "itertools.cycle",
+    "itertools.pairwise",
+    "itertools.starmap",
+    "itertools.takewhile",
+    "itertools.dropwhile",
+    "itertools.filterfalse",
+    "itertools.compress",
+    "copy.copy",
+    "copy.deepcopy",
+    "json.dumps",
+    "json.loads",
+    "dataclasses.replace",
+    "dataclasses.asdict",
+    "dataclasses.astuple",
+    "dataclasses.is_dataclass",
+];
+
+/// Combinatoric results larger than this are unknown.
+const MAX_COMBINATIONS: usize = 10_000;
+
+fn type_error(msg: impl Into<String>) -> Abort {
+    Abort::Raise {
+        exc: "TypeError".into(),
+        msg: msg.into(),
+    }
+}
+
+fn value_error(msg: impl Into<String>) -> Abort {
+    Abort::Raise {
+        exc: "ValueError".into(),
+        msg: msg.into(),
+    }
+}
+
+/// How a generator ends after a pull that returned no item.
+fn flow_end(flow: Flow) -> GenEnd {
+    match flow {
+        Flow::Raise { exc, msg } => GenEnd::Raise(exc, msg),
+        Flow::Unknown(r) => GenEnd::Unknown(r),
+        Flow::Value(_) => GenEnd::Done,
+    }
+}
+
+fn int_arg(v: &Value, what: &str) -> R<i64> {
+    match v {
+        Value::Int(i) => Ok(*i),
+        Value::Bool(b) => Ok(*b as i64),
+        other => Err(type_error(format!(
+            "{what} must be an integer, not {}",
+            other.type_name()
+        ))),
+    }
+}
+
+impl Interp<'_> {
+    /// Items of an iterable and how it ends: a generator that raises (or is
+    /// unknown) after its items reports that instead of raising now.
+    fn items_and_end(&mut self, v: &Value) -> R<Option<(Vec<Value>, GenEnd)>> {
+        if let Value::Gen(g) = v {
+            let mut g = g.borrow_mut();
+            let items = g.take_rest();
+            return Ok(Some((items, g.end.clone())));
+        }
+        match self.iterate(v) {
+            Ok(items) => Ok(Some((items, GenEnd::Done))),
+            Err(flow) => {
+                self.flow(flow)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// All items of an iterable, raising what it raises.
+    fn all_items(&mut self, v: &Value) -> R<Option<Vec<Value>>> {
+        match self.items_and_end(v)? {
+            None => Ok(None),
+            Some((items, GenEnd::Done)) => Ok(Some(items)),
+            Some((_, GenEnd::Raise(exc, msg))) => Err(Abort::Raise { exc, msg }),
+            Some((_, GenEnd::Unknown(r))) => Ok(self.unknown(r).map(|_| Vec::new())),
+        }
+    }
+
+    fn call1(&mut self, f: &Value, args: Vec<Value>, depth: usize) -> R<Val> {
+        self.call_value(f, args.into_iter().map(Some).collect(), Vec::new(), depth)
+    }
+
+    pub(super) fn pure_stdlib_call(
+        &mut self,
+        name: &str,
+        args: Vec<Value>,
+        kwargs: Vec<(String, Value)>,
+        depth: usize,
+    ) -> R<Val> {
+        if (name.starts_with("json.") || name.starts_with("dataclasses."))
+            && args
+                .iter()
+                .chain(kwargs.iter().map(|(_, v)| v))
+                .any(value::holds_unknown_attr)
+        {
+            return Ok(self.unknown(format!("{name}() of an object with an unknown attribute")));
+        }
+        let kw = |k: &str| kwargs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        let allowed: &[&str] = match name {
+            "itertools.product" => &["repeat"],
+            "itertools.accumulate" => &["initial", "func"],
+            "itertools.groupby" => &["key"],
+            "itertools.zip_longest" => &["fillvalue"],
+            "itertools.permutations" | "itertools.combinations" => &["r"],
+            "itertools.repeat" => &["times"],
+            "itertools.count" => &["start", "step"],
+            "json.dumps" => &[
+                "indent",
+                "sort_keys",
+                "separators",
+                "ensure_ascii",
+                "allow_nan",
+            ],
+            "dataclasses.replace" => &["*"],
+            "copy.deepcopy" => &[],
+            _ => &[],
+        };
+        if !allowed.contains(&"*")
+            && let Some((k, _)) = kwargs.iter().find(|(k, _)| !allowed.contains(&k.as_str()))
+        {
+            return Ok(self.unknown(format!(
+                "{name}() with keyword argument {k} is outside the simulation subset"
+            )));
+        }
+        let gen_of = |items: Vec<Value>, end: GenEnd| -> R<Val> {
+            Ok(Some(Value::generator(
+                name.rsplit('.').next().unwrap_or(name),
+                items,
+                end,
+            )))
+        };
+        // Without a leading `~` the path comes back as it is; with one it
+        // reads the home directory.
+        if matches!(name, "os.path.expanduser" | "posixpath.expanduser") {
+            return Ok(match args.as_slice() {
+                [Value::Str(p)] if !p.starts_with('~') => Some(Value::Str(p.clone())),
+                [Value::Str(_)] => self.unknown(
+                    "os.path.expanduser of a path starting with ~ reads the home directory",
+                ),
+                _ => self.unknown(format!(
+                    "{name}() with these arguments is outside the simulation subset"
+                )),
+            });
+        }
+        if let Some(func) = name
+            .strip_prefix("os.path.")
+            .or_else(|| name.strip_prefix("posixpath."))
+            .or_else(|| (name == "os.fspath").then_some("fspath"))
+        {
+            return posix_path(func, &args).map(Some);
+        }
+        // `re.escape`: CPython 3.7+ escapes these characters only.
+        if name == "re.escape" {
+            return match args.as_slice() {
+                [Value::Str(s)] => {
+                    let mut out = String::with_capacity(s.len());
+                    for c in s.chars() {
+                        if "()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c".contains(c) {
+                            out.push('\\');
+                        }
+                        out.push(c);
+                    }
+                    Ok(Some(Value::str(&out)))
+                }
+                _ => {
+                    Ok(self
+                        .unknown("re.escape() of a non-str value is outside the simulation subset"))
+                }
+            };
+        }
+        if matches!(name, "inspect.signature" | "inspect.getfullargspec") {
+            return Ok(self.signature_call(name, &args, &kwargs));
+        }
+        if let Some(pred) = name.strip_prefix("inspect.") {
+            let [v] = args.as_slice() else {
+                return Ok(self.unknown(format!(
+                    "{name}() with these arguments is outside the simulation subset"
+                )));
+            };
+            if let Value::Object(o) = v
+                && value::is_synthesized(&o.class)
+            {
+                return Ok(self.unknown(format!("{name}() of an object whose class is not known")));
+            }
+            let plain_func = |f: &value::FuncVal| {
+                !f.symbol.starts_with("<builtin>.")
+                    && f.partial.is_empty()
+                    && f.partial_kwargs.is_empty()
+            };
+            // What kind of def a function value runs (`async def`, with
+            // `yield`); `None` when it is not a def of the snapshot.
+            let def_kind = |f: &value::FuncVal| -> Option<(bool, bool)> {
+                if f.lambda.is_some() {
+                    return Some((false, false));
+                }
+                let (def, _, _) = self.snap.function(&f.symbol)?;
+                Some((def.is_async, super::is_generator(&def.body)))
+            };
+            let code_flag = |want: (bool, bool)| -> Option<bool> {
+                match v {
+                    Value::Func(f) if f.symbol.starts_with("<builtin>.") => Some(false),
+                    Value::Func(f) if !f.partial.is_empty() || !f.partial_kwargs.is_empty() => None,
+                    Value::Func(f) => def_kind(f).map(|k| k == want),
+                    Value::Coro(_) | Value::Gen(_) => Some(false),
+                    _ => Some(false),
+                }
+            };
+            let flag = match pred {
+                "iscoroutinefunction" => Some(code_flag((true, false))),
+                "isgeneratorfunction" => Some(code_flag((false, true))),
+                "isasyncgenfunction" => Some(code_flag((true, true))),
+                _ => None,
+            };
+            if let Some(flag) = flag {
+                return Ok(match flag {
+                    Some(b) => Some(Value::Bool(b)),
+                    None => self.unknown(format!(
+                        "{name}() of this value is outside the simulation subset"
+                    )),
+                });
+            }
+            let r = match (pred, v) {
+                // `functools.partial` objects are not routines.
+                ("isroutine", Value::Func(f)) => {
+                    f.partial.is_empty() && f.partial_kwargs.is_empty()
+                }
+                ("isclass", v) => matches!(v, Value::Class(_)),
+                ("isfunction", Value::Func(f)) => f.bound.is_none() && plain_func(f),
+                ("ismethod", Value::Func(f)) => f.bound.is_some() && plain_func(f),
+                _ => false,
+            };
+            return Ok(Some(Value::Bool(r)));
+        }
+        match name {
+            "functools.update_wrapper" => {
+                let ([wrapper, wrapped], true) = (args.as_slice(), kwargs.is_empty()) else {
+                    return Ok(self.unknown(
+                        "functools.update_wrapper() with these arguments is outside the simulation subset",
+                    ));
+                };
+                if !matches!(wrapper, Value::Func(_)) {
+                    return Ok(self.unknown(format!(
+                        "functools.update_wrapper() of a {} is outside the simulation subset",
+                        wrapper.type_name()
+                    )));
+                }
+                super::update_wrapper(wrapper, wrapped);
+                Ok(Some(wrapper.clone()))
+            }
+            "functools.reduce" => {
+                let (f, it, init) = match args.as_slice() {
+                    [f, it] => (f, it, None),
+                    [f, it, init] => (f, it, Some(init.clone())),
+                    _ => {
+                        return Err(type_error(format!(
+                            "reduce expected 2 or 3 arguments, got {}",
+                            args.len()
+                        )));
+                    }
+                };
+                let Some(items) = self.all_items(it)? else {
+                    return Ok(None);
+                };
+                let mut items = items.into_iter();
+                let mut acc = match init.or_else(|| items.next()) {
+                    Some(v) => v,
+                    None => {
+                        return Err(type_error(
+                            "reduce() of empty iterable with no initial value",
+                        ));
+                    }
+                };
+                for x in items {
+                    self.step()?;
+                    let Some(v) = self.call1(f, vec![acc, x], depth)? else {
+                        return Ok(None);
+                    };
+                    acc = v;
+                }
+                Ok(Some(acc))
+            }
+            "itertools.chain" | "itertools.chain.from_iterable" => {
+                let sources = if name == "itertools.chain" {
+                    args.clone()
+                } else {
+                    let [one] = args.as_slice() else {
+                        return Err(type_error("from_iterable() takes exactly one argument"));
+                    };
+                    let Some(s) = self.all_items(one)? else {
+                        return Ok(None);
+                    };
+                    s
+                };
+                let mut out = Vec::new();
+                for s in &sources {
+                    let Some((items, end)) = self.items_and_end(s)? else {
+                        return Ok(None);
+                    };
+                    out.extend(items);
+                    if out.len() > value::MAX_ITEMS {
+                        return Ok(self.unknown("too many items for the simulation subset"));
+                    }
+                    if end != GenEnd::Done {
+                        return gen_of(out, end);
+                    }
+                }
+                gen_of(out, GenEnd::Done)
+            }
+            "itertools.islice" => {
+                let (it, rest) = args
+                    .split_first()
+                    .ok_or_else(|| type_error("islice expected at least 1 argument"))?;
+                let opt = |v: &Value, what: &str| -> R<Option<i64>> {
+                    match v {
+                        Value::None => Ok(None),
+                        Value::Int(i) if *i >= 0 => Ok(Some(*i)),
+                        Value::Bool(b) => Ok(Some(*b as i64)),
+                        _ => Err(value_error(format!(
+                            "{what} argument for islice() must be None or an integer: 0 <= x <= sys.maxsize."
+                        ))),
+                    }
+                };
+                let (start, stop, step) = match rest {
+                    [stop] => (0, opt(stop, "Stop")?, 1),
+                    [a, b] => (opt(a, "Indices")?.unwrap_or(0), opt(b, "Stop")?, 1),
+                    [a, b, c] => {
+                        let step = opt(c, "Step")?.unwrap_or(1);
+                        if step == 0 {
+                            return Err(value_error(
+                                "Step for islice() must be a positive integer or None.",
+                            ));
+                        }
+                        (opt(a, "Indices")?.unwrap_or(0), opt(b, "Stop")?, step)
+                    }
+                    _ => return Err(type_error("islice expected 2 to 4 arguments")),
+                };
+                // A generator is read item by item, as CPython's islice
+                // does: it stays where islice stopped reading.
+                if let Value::Gen(g) = it {
+                    if stop.is_none() && g.borrow().lazy.is_some() {
+                        return Ok(self.unknown(
+                            "islice() of an infinite iterator without a stop is outside the simulation subset",
+                        ));
+                    }
+                    let (mut cnt, mut next, mut out) = (0i64, start, Vec::new());
+                    let end = 'read: loop {
+                        while cnt < next {
+                            self.step()?;
+                            match g.borrow_mut().pull() {
+                                Ok(Some(_)) => cnt += 1,
+                                Ok(None) => break 'read GenEnd::Done,
+                                Err(flow) => break 'read flow_end(flow),
+                            }
+                        }
+                        if stop.is_some_and(|s| cnt >= s) {
+                            break GenEnd::Done;
+                        }
+                        self.step()?;
+                        match g.borrow_mut().pull() {
+                            Ok(Some(v)) => out.push(v),
+                            Ok(None) => break GenEnd::Done,
+                            Err(flow) => break flow_end(flow),
+                        }
+                        cnt += 1;
+                        if out.len() > value::MAX_ITEMS {
+                            return Ok(self.unknown("too many items for the simulation subset"));
+                        }
+                        next = next.saturating_add(step);
+                        if let Some(s) = stop
+                            && next > s
+                        {
+                            next = s;
+                        }
+                    };
+                    return gen_of(out, end);
+                }
+                let Some((items, end)) = self.items_and_end(it)? else {
+                    return Ok(None);
+                };
+                let n = items.len() as i64;
+                let stop_at = stop.unwrap_or(i64::MAX);
+                let out: Vec<Value> = (start..stop_at.min(n))
+                    .step_by(step as usize)
+                    .map(|i| items[i as usize].clone())
+                    .collect();
+                // The input's end is reached only when islice reads past
+                // its items.
+                let end = if stop_at > n { end } else { GenEnd::Done };
+                gen_of(out, end)
+            }
+            "itertools.product" => {
+                let repeat = match kw("repeat") {
+                    Some(v) => int_arg(&v, "repeat")?.max(0) as usize,
+                    None => 1,
+                };
+                let mut pools = Vec::new();
+                for a in &args {
+                    let Some(items) = self.all_items(a)? else {
+                        return Ok(None);
+                    };
+                    pools.push(items);
+                }
+                let pools: Vec<Vec<Value>> = (0..repeat).flat_map(|_| pools.clone()).collect();
+                let total = pools
+                    .iter()
+                    .try_fold(1usize, |acc, p| acc.checked_mul(p.len()));
+                // Larger results are made one tuple at a time.
+                if total.is_none_or(|t| t > MAX_COMBINATIONS) {
+                    let idx = Some(vec![0; pools.len()]);
+                    return Ok(Some(Value::lazy_generator(
+                        "product",
+                        Lazy::Combo {
+                            kind: ComboKind::Product,
+                            pools,
+                            idx,
+                        },
+                    )));
+                }
+                let mut out: Vec<Vec<Value>> = vec![Vec::new()];
+                for pool in &pools {
+                    out = out
+                        .into_iter()
+                        .flat_map(|prefix| {
+                            pool.iter().map(move |x| {
+                                let mut t = prefix.clone();
+                                t.push(x.clone());
+                                t
+                            })
+                        })
+                        .collect();
+                }
+                gen_of(out.into_iter().map(Value::tuple).collect(), GenEnd::Done)
+            }
+            "itertools.permutations"
+            | "itertools.combinations"
+            | "itertools.combinations_with_replacement" => {
+                let (it, r) = match (args.as_slice(), kw("r")) {
+                    ([it], Some(r)) => (it, Some(r)),
+                    ([it, r], None) => (it, Some(r.clone())),
+                    ([it], None) => (it, None),
+                    _ => return Err(type_error(format!("{name}() takes 1 or 2 arguments"))),
+                };
+                let Some(pool) = self.all_items(it)? else {
+                    return Ok(None);
+                };
+                let n = pool.len();
+                let r = match r {
+                    None | Some(Value::None) if name == "itertools.permutations" => n as i64,
+                    None | Some(Value::None) => {
+                        return Err(type_error(format!(
+                            "{}() missing required argument 'r' (pos 2)",
+                            &name[10..]
+                        )));
+                    }
+                    Some(v) => int_arg(&v, "r")?,
+                };
+                if r < 0 {
+                    return Err(value_error("r must be non-negative"));
+                }
+                let r = r as usize;
+                let mut out: Vec<Vec<usize>> = Vec::new();
+                let mut idx: Vec<usize> = Vec::new();
+                // Index tuples in Python's (lexicographic) order.
+                fn walk(
+                    name: &str,
+                    n: usize,
+                    r: usize,
+                    idx: &mut Vec<usize>,
+                    out: &mut Vec<Vec<usize>>,
+                ) -> bool {
+                    if out.len() > MAX_COMBINATIONS {
+                        return false;
+                    }
+                    if idx.len() == r {
+                        out.push(idx.clone());
+                        return true;
+                    }
+                    let from = match (name, idx.last()) {
+                        ("itertools.combinations", Some(&l)) => l + 1,
+                        ("itertools.combinations_with_replacement", Some(&l)) => l,
+                        _ => 0,
+                    };
+                    for i in from..n {
+                        if name == "itertools.permutations" && idx.contains(&i) {
+                            continue;
+                        }
+                        idx.push(i);
+                        let ok = walk(name, n, r, idx, out);
+                        idx.pop();
+                        if !ok {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                if (r > n && name != "itertools.combinations_with_replacement") || (n == 0 && r > 0)
+                {
+                    return gen_of(Vec::new(), GenEnd::Done);
+                }
+                if !walk(name, n, r, &mut idx, &mut out) {
+                    let (kind, first) = match name {
+                        "itertools.permutations" => (ComboKind::Permutations, (0..r).collect()),
+                        "itertools.combinations" => (ComboKind::Combinations, (0..r).collect()),
+                        _ => (ComboKind::WithReplacement, vec![0; r]),
+                    };
+                    return Ok(Some(Value::lazy_generator(
+                        &name[10..],
+                        Lazy::Combo {
+                            kind,
+                            pools: vec![pool],
+                            idx: Some(first),
+                        },
+                    )));
+                }
+                let items = out
+                    .into_iter()
+                    .map(|ix| Value::tuple(ix.into_iter().map(|i| pool[i].clone()).collect()))
+                    .collect();
+                gen_of(items, GenEnd::Done)
+            }
+            "itertools.accumulate" => {
+                let (it, func) = match (args.as_slice(), kw("func")) {
+                    ([it], f) => (it, f),
+                    ([it, f], None) => (it, Some(f.clone())),
+                    _ => return Err(type_error("accumulate() takes at most 2 arguments")),
+                };
+                let func = func.filter(|f| !matches!(f, Value::None));
+                let Some((items, end)) = self.items_and_end(it)? else {
+                    return Ok(None);
+                };
+                let mut out = Vec::new();
+                let mut acc = kw("initial").filter(|v| !matches!(v, Value::None));
+                if let Some(a) = &acc {
+                    out.push(a.clone());
+                }
+                for x in items {
+                    self.step()?;
+                    let next = match acc.take() {
+                        None => x,
+                        Some(a) => {
+                            let r = match &func {
+                                Some(f) => self.call1(f, vec![a, x], depth)?,
+                                None => self.binop(ast::Operator::Add, Some(a), Some(x))?,
+                            };
+                            let Some(r) = r else { return Ok(None) };
+                            r
+                        }
+                    };
+                    out.push(next.clone());
+                    acc = Some(next);
+                }
+                gen_of(out, end)
+            }
+            "itertools.groupby" => {
+                let (it, key) = match (args.as_slice(), kw("key")) {
+                    ([it], k) => (it, k),
+                    ([it, k], None) => (it, Some(k.clone())),
+                    _ => return Err(type_error("groupby() takes at most 2 arguments")),
+                };
+                let key = key.filter(|k| !matches!(k, Value::None));
+                let Some((items, end)) = self.items_and_end(it)? else {
+                    return Ok(None);
+                };
+                let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
+                for x in items {
+                    self.step()?;
+                    let k = match &key {
+                        Some(f) => match self.call1(f, vec![x.clone()], depth)? {
+                            Some(k) => k,
+                            None => return Ok(None),
+                        },
+                        None => x.clone(),
+                    };
+                    let same = match groups.last() {
+                        Some((last, _)) => {
+                            match self.flow(value::compare(value::CmpOp::Eq, last, &k))? {
+                                Some(v) => v.truthy(),
+                                None => return Ok(None),
+                            }
+                        }
+                        None => false,
+                    };
+                    if same {
+                        groups.last_mut().expect("a group").1.push(x);
+                    } else {
+                        groups.push((k, vec![x]));
+                    }
+                }
+                let n = groups.len();
+                let Some(Value::Gen(outer)) = gen_of(Vec::new(), end)? else {
+                    unreachable!()
+                };
+                let items = groups
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (k, g))| {
+                        let group = Value::generator("_grouper", g, GenEnd::Done);
+                        if let Value::Gen(s) = &group {
+                            s.borrow_mut().owner =
+                                Some(value::GroupOwner(std::rc::Rc::downgrade(&outer), i));
+                        }
+                        Value::tuple(vec![k, group])
+                    })
+                    .collect::<Vec<_>>();
+                debug_assert_eq!(items.len(), n);
+                outer.borrow_mut().items = items;
+                Ok(Some(Value::Gen(outer)))
+            }
+            "itertools.zip_longest" => {
+                let fill = kw("fillvalue").unwrap_or(Value::None);
+                let mut cols = Vec::new();
+                for a in &args {
+                    let Some(items) = self.all_items(a)? else {
+                        return Ok(None);
+                    };
+                    cols.push(items);
+                }
+                let n = cols.iter().map(Vec::len).max().unwrap_or(0);
+                let out = (0..n)
+                    .map(|i| {
+                        Value::tuple(
+                            cols.iter()
+                                .map(|c| c.get(i).cloned().unwrap_or_else(|| fill.clone()))
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                gen_of(out, GenEnd::Done)
+            }
+            "itertools.repeat" => {
+                let times = match (args.as_slice(), kw("times")) {
+                    ([_, t], None) => int_arg(t, "times")?.max(0) as usize,
+                    ([_], Some(t)) => int_arg(&t, "times")?.max(0) as usize,
+                    ([x], None) => {
+                        return Ok(Some(Value::lazy_generator(
+                            "repeat",
+                            Lazy::Repeat(x.clone()),
+                        )));
+                    }
+                    _ => return Err(type_error("repeat() takes 1 or 2 arguments")),
+                };
+                if times > value::MAX_ITEMS {
+                    return Ok(self.unknown("too many items for the simulation subset"));
+                }
+                gen_of(vec![args[0].clone(); times], GenEnd::Done)
+            }
+            "itertools.count" => {
+                let mut start = args.first().cloned().or_else(|| kw("start"));
+                let mut step = args.get(1).cloned().or_else(|| kw("step"));
+                if args.len() > 2 {
+                    return Err(type_error(format!(
+                        "count expected at most 2 arguments, got {}",
+                        args.len()
+                    )));
+                }
+                let start = start.take().unwrap_or(Value::Int(0));
+                let step = step.take().unwrap_or(Value::Int(1));
+                let numeric =
+                    |v: &Value| matches!(v, Value::Int(_) | Value::Float(_) | Value::BigInt(_));
+                if !numeric(&start) || !numeric(&step) {
+                    return match (&start, &step) {
+                        (
+                            Value::Str(_)
+                            | Value::None
+                            | Value::List(_)
+                            | Value::Tuple(_)
+                            | Value::Dict(_),
+                            _,
+                        )
+                        | (
+                            _,
+                            Value::Str(_)
+                            | Value::None
+                            | Value::List(_)
+                            | Value::Tuple(_)
+                            | Value::Dict(_),
+                        ) => Err(type_error("a number is required")),
+                        _ => Ok(self
+                            .unknown("count() of these values is outside the simulation subset")),
+                    };
+                }
+                Ok(Some(Value::lazy_generator(
+                    "count",
+                    Lazy::Count { next: start, step },
+                )))
+            }
+            "itertools.cycle" => {
+                let [it] = args.as_slice() else {
+                    return Err(type_error(format!(
+                        "cycle expected 1 argument, got {}",
+                        args.len()
+                    )));
+                };
+                let Some(saved) = self.all_items(it)? else {
+                    return Ok(None);
+                };
+                if saved.is_empty() {
+                    return gen_of(Vec::new(), GenEnd::Done);
+                }
+                if saved.len() > value::MAX_ITEMS {
+                    return Ok(self.unknown("too many items for the simulation subset"));
+                }
+                Ok(Some(Value::lazy_generator(
+                    "cycle",
+                    Lazy::Cycle { saved, idx: 0 },
+                )))
+            }
+            "itertools.pairwise" => {
+                let [it] = args.as_slice() else {
+                    return Err(type_error("pairwise() takes exactly one argument"));
+                };
+                let Some((items, end)) = self.items_and_end(it)? else {
+                    return Ok(None);
+                };
+                let out = items.windows(2).map(|w| Value::tuple(w.to_vec())).collect();
+                gen_of(out, end)
+            }
+            "itertools.starmap" => {
+                let [f, it] = args.as_slice() else {
+                    return Err(type_error("starmap() takes exactly 2 arguments"));
+                };
+                let Some((items, end)) = self.items_and_end(it)? else {
+                    return Ok(None);
+                };
+                let mut out = Vec::new();
+                for x in items {
+                    let Some(a) = self.all_items(&x)? else {
+                        return Ok(None);
+                    };
+                    let Some(v) = self.call1(f, a, depth)? else {
+                        return Ok(None);
+                    };
+                    out.push(v);
+                }
+                gen_of(out, end)
+            }
+            "itertools.takewhile" | "itertools.dropwhile" | "itertools.filterfalse" => {
+                let [f, it] = args.as_slice() else {
+                    return Err(type_error(format!(
+                        "{}() takes exactly 2 arguments",
+                        &name[10..]
+                    )));
+                };
+                // takewhile reads a generator only up to the first item
+                // that fails (that item is consumed).
+                if name == "itertools.takewhile"
+                    && let Value::Gen(g) = it
+                {
+                    let mut out = Vec::new();
+                    let end = loop {
+                        self.step()?;
+                        let pulled = g.borrow_mut().pull();
+                        let x = match pulled {
+                            Ok(Some(x)) => x,
+                            Ok(None) => break GenEnd::Done,
+                            Err(flow) => break flow_end(flow),
+                        };
+                        let t = self.call1(f, vec![x.clone()], depth)?;
+                        let Some(t) = self.truth_value(t)? else {
+                            return Ok(None);
+                        };
+                        if !t.truthy() {
+                            break GenEnd::Done;
+                        }
+                        out.push(x);
+                        if out.len() > value::MAX_ITEMS {
+                            return Ok(self.unknown("too many items for the simulation subset"));
+                        }
+                    };
+                    return gen_of(out, end);
+                }
+                let Some((items, end)) = self.items_and_end(it)? else {
+                    return Ok(None);
+                };
+                let mut out = Vec::new();
+                let mut dropping = true;
+                for x in items {
+                    self.step()?;
+                    let t = if name == "itertools.filterfalse" && matches!(f, Value::None) {
+                        Some(x.clone())
+                    } else {
+                        self.call1(f, vec![x.clone()], depth)?
+                    };
+                    let Some(t) = self.truth_value(t)? else {
+                        return Ok(None);
+                    };
+                    let t = t.truthy();
+                    match name {
+                        "itertools.takewhile" => {
+                            if !t {
+                                return gen_of(out, GenEnd::Done);
+                            }
+                            out.push(x);
+                        }
+                        "itertools.dropwhile" => {
+                            if dropping && t {
+                                continue;
+                            }
+                            dropping = false;
+                            out.push(x);
+                        }
+                        _ => {
+                            if !t {
+                                out.push(x);
+                            }
+                        }
+                    }
+                }
+                gen_of(out, end)
+            }
+            "itertools.compress" => {
+                let [data, sel] = args.as_slice() else {
+                    return Err(type_error("compress() takes exactly 2 arguments"));
+                };
+                // Generators are read in step: a datum, then its selector.
+                if matches!(data, Value::Gen(_)) || matches!(sel, Value::Gen(_)) {
+                    let mut srcs = Vec::new();
+                    for v in [data, sel] {
+                        srcs.push(match v {
+                            Value::Gen(g) => (Some(g.clone()), Vec::new()),
+                            other => match self.all_items(other)? {
+                                Some(items) => (None, items),
+                                None => return Ok(None),
+                            },
+                        });
+                    }
+                    let mut i = 0;
+                    let mut out = Vec::new();
+                    let end = 'read: loop {
+                        self.step()?;
+                        let mut pair = Vec::new();
+                        for (g, items) in &srcs {
+                            let next = match g {
+                                Some(g) => {
+                                    let pulled = g.borrow_mut().pull();
+                                    match pulled {
+                                        Ok(v) => v,
+                                        Err(flow) => break 'read flow_end(flow),
+                                    }
+                                }
+                                None => items.get(i).cloned(),
+                            };
+                            match next {
+                                Some(v) => pair.push(v),
+                                None => break 'read GenEnd::Done,
+                            }
+                        }
+                        i += 1;
+                        let Some(t) = self.truth_value(Some(pair[1].clone()))? else {
+                            return Ok(None);
+                        };
+                        if t.truthy() {
+                            out.push(pair[0].clone());
+                        }
+                        if out.len() > value::MAX_ITEMS {
+                            return Ok(self.unknown("too many items for the simulation subset"));
+                        }
+                    };
+                    return gen_of(out, end);
+                }
+                let Some(data) = self.all_items(data)? else {
+                    return Ok(None);
+                };
+                let Some(sel) = self.all_items(sel)? else {
+                    return Ok(None);
+                };
+                let mut out = Vec::new();
+                for (d, s) in data.into_iter().zip(sel) {
+                    let Some(t) = self.truth_value(Some(s))? else {
+                        return Ok(None);
+                    };
+                    if t.truthy() {
+                        out.push(d);
+                    }
+                }
+                gen_of(out, GenEnd::Done)
+            }
+            "copy.copy" | "copy.deepcopy" => {
+                let [v] = args.as_slice() else {
+                    return Err(type_error(format!("{}() takes 1 argument", &name[5..])));
+                };
+                self.copy_value(v, name == "copy.deepcopy")
+            }
+            "json.dumps" => {
+                let [v] = args.as_slice() else {
+                    return Ok(self.unknown(
+                        "json.dumps() with positional options is outside the simulation subset",
+                    ));
+                };
+                let indent = match kw("indent") {
+                    None | Some(Value::None) => None,
+                    Some(Value::Int(n)) => Some(" ".repeat(n.max(0) as usize)),
+                    Some(Value::Str(s)) => Some(s.to_string()),
+                    Some(_) => {
+                        return Ok(self.unknown(
+                            "json.dumps() with this indent is outside the simulation subset",
+                        ));
+                    }
+                };
+                let (item_sep, key_sep) =
+                    match kw("separators") {
+                        None | Some(Value::None) => (
+                            if indent.is_some() { "," } else { ", " }.to_owned(),
+                            ": ".to_owned(),
+                        ),
+                        Some(Value::Tuple(t)) if t.len() == 2 => match (&t[0], &t[1]) {
+                            (Value::Str(a), Value::Str(b)) => (a.to_string(), b.to_string()),
+                            _ => return Ok(self.unknown("json.dumps() separators must be strs")),
+                        },
+                        Some(_) => return Ok(self.unknown(
+                            "json.dumps() with these separators is outside the simulation subset",
+                        )),
+                    };
+                let opts = JsonOpts {
+                    indent,
+                    item_sep,
+                    key_sep,
+                    sort_keys: kw("sort_keys").is_some_and(|v| v.truthy()),
+                    ensure_ascii: kw("ensure_ascii").is_none_or(|v| v.truthy()),
+                    allow_nan: kw("allow_nan").is_none_or(|v| v.truthy()),
+                };
+                let mut out = String::new();
+                match json_encode(v, &opts, 0, &mut out) {
+                    Ok(()) => Ok(Some(Value::str(&out))),
+                    Err(JsonErr::Raise(exc, msg)) => Err(Abort::Raise { exc, msg }),
+                    Err(JsonErr::Unknown(r)) => Ok(self.unknown(r)),
+                }
+            }
+            "json.loads" => {
+                let [Value::Str(s)] = args.as_slice() else {
+                    return Ok(
+                        self.unknown("json.loads() of a non-str is outside the simulation subset")
+                    );
+                };
+                match JsonParser::new(s).document() {
+                    Ok(v) => Ok(Some(v)),
+                    Err(msg) if msg.starts_with("a lone surrogate") => Ok(self.unknown(msg)),
+                    Err(msg) => Err(Abort::Raise {
+                        exc: "JSONDecodeError".into(),
+                        msg,
+                    }),
+                }
+            }
+            "dataclasses.is_dataclass" => {
+                let [v] = args.as_slice() else {
+                    return Err(type_error("is_dataclass() takes 1 argument"));
+                };
+                let class = match v {
+                    Value::Object(o) => Some(o.class.as_str()),
+                    Value::Class(c) => Some(&**c),
+                    _ => None,
+                };
+                Ok(Some(Value::Bool(class.is_some_and(|c| {
+                    self.snap.enums().record_def(c).is_some_and(|d| {
+                        d.kind == super::super::enums::RecordKind::Dataclass && !d.attrs
+                    })
+                }))))
+            }
+            "dataclasses.asdict" | "dataclasses.astuple" => {
+                let [v] = args.as_slice() else {
+                    return Err(type_error(format!("{}() takes 1 argument", &name[12..])));
+                };
+                if self.dataclass_fields(v).is_none() {
+                    return Err(type_error(format!(
+                        "{}() should be called on dataclass instances",
+                        &name[12..]
+                    )));
+                }
+                self.as_plain(v, name == "dataclasses.asdict", 0)
+            }
+            "dataclasses.replace" => {
+                let [obj] = args.as_slice() else {
+                    return Err(type_error("replace() takes 1 positional argument"));
+                };
+                let Value::Object(o) = obj else {
+                    return Err(type_error(
+                        "replace() should be called on dataclass instances",
+                    ));
+                };
+                let Some(def) = self.snap.enums().record_def(&o.class).cloned() else {
+                    return Ok(self.unknown(format!("class {} is not defined", o.class)));
+                };
+                if def.kind == super::super::enums::RecordKind::Plain {
+                    return Err(type_error(
+                        "replace() should be called on dataclass instances",
+                    ));
+                }
+                if def
+                    .fields
+                    .iter()
+                    .any(|f| matches!(f.default, super::super::enums::FieldDefault::Opaque))
+                {
+                    return Ok(self.unknown("replace() on a dataclass with field() options is outside the simulation subset"));
+                }
+                let mut new_kwargs: Vec<(String, Val)> = Vec::new();
+                for field in &def.fields {
+                    let v = match kwargs.iter().find(|(k, _)| *k == field.name) {
+                        Some((_, v)) => v.clone(),
+                        None => match o.attrs.borrow().iter().find(|(k, _)| *k == field.name) {
+                            Some((_, v)) => v.clone(),
+                            None => {
+                                return Ok(self.unknown(format!("field {} is not set", field.name)));
+                            }
+                        },
+                    };
+                    new_kwargs.push((field.name.clone(), Some(v)));
+                }
+                if let Some((k, _)) = kwargs
+                    .iter()
+                    .find(|(k, _)| !def.fields.iter().any(|f| f.name == *k))
+                {
+                    return Err(type_error(format!(
+                        "{}.__init__() got an unexpected keyword argument '{k}'",
+                        o.class.rsplit('.').next().unwrap_or(&o.class)
+                    )));
+                }
+                if def.kind == super::super::enums::RecordKind::NamedTuple {
+                    return Ok(self.unknown(
+                        "dataclasses.replace() of a NamedTuple is outside the simulation subset",
+                    ));
+                }
+                self.construct(&o.class, Vec::new(), new_kwargs, depth)
+            }
+            _ => Ok(self.unknown(format!("{name}() is outside the simulation subset"))),
+        }
+    }
+
+    /// Field names of a dataclass instance.
+    fn dataclass_fields(&self, v: &Value) -> Option<Vec<String>> {
+        let Value::Object(o) = v else { return None };
+        if o.kind != ObjectKind::Dataclass {
+            return None;
+        }
+        let def = self.snap.enums().record_def(&o.class)?;
+        if def.attrs {
+            return None;
+        }
+        Some(def.fields.iter().map(|f| f.name.clone()).collect())
+    }
+
+    /// `asdict`/`astuple`: dataclasses become dicts (tuples), recursively
+    /// through lists, tuples and dicts; other values are deep-copied.
+    fn as_plain(&mut self, v: &Value, dict: bool, level: usize) -> R<Val> {
+        if level > 50 {
+            return Ok(self.unknown("nesting too deep for the simulation subset"));
+        }
+        if let Some(fields) = self.dataclass_fields(v) {
+            let Value::Object(o) = v else { unreachable!() };
+            let mut items = Vec::new();
+            for f in fields {
+                let Some(x) = o
+                    .attrs
+                    .borrow()
+                    .iter()
+                    .find(|(k, _)| *k == f)
+                    .map(|(_, x)| x.clone())
+                else {
+                    return Ok(self.unknown(format!("field {f} is not set")));
+                };
+                let Some(x) = self.as_plain(&x, dict, level + 1)? else {
+                    return Ok(None);
+                };
+                items.push((Value::str(&f), x));
+            }
+            return Ok(Some(if dict {
+                Value::dict(items)
+            } else {
+                Value::tuple(items.into_iter().map(|(_, x)| x).collect())
+            }));
+        }
+        match v {
+            Value::List(l) => {
+                let items = l.borrow().clone();
+                let mut out = Vec::new();
+                for x in &items {
+                    let Some(x) = self.as_plain(x, dict, level + 1)? else {
+                        return Ok(None);
+                    };
+                    out.push(x);
+                }
+                Ok(Some(Value::list(out)))
+            }
+            Value::Tuple(items) => {
+                let mut out = Vec::new();
+                for x in items.iter() {
+                    let Some(x) = self.as_plain(x, dict, level + 1)? else {
+                        return Ok(None);
+                    };
+                    out.push(x);
+                }
+                Ok(Some(Value::tuple(out)))
+            }
+            Value::Object(o) if o.kind == ObjectKind::NamedTuple => {
+                Ok(self.unknown("asdict() of a NamedTuple field is outside the simulation subset"))
+            }
+            Value::Dict(d) => {
+                let pairs = d.borrow().clone();
+                let mut out = Vec::new();
+                for (k, x) in &pairs {
+                    let Some(k) = self.as_plain(k, dict, level + 1)? else {
+                        return Ok(None);
+                    };
+                    let Some(x) = self.as_plain(x, dict, level + 1)? else {
+                        return Ok(None);
+                    };
+                    out.push((k, x));
+                }
+                Ok(Some(Value::dict(out)))
+            }
+            other => self.copy_value(other, true),
+        }
+    }
+
+    /// `copy.copy` / `copy.deepcopy` of values without copy hooks.
+    fn copy_value(&mut self, v: &Value, deep: bool) -> R<Val> {
+        if let Value::Object(o) = v {
+            let hooks = [
+                "__copy__",
+                "__deepcopy__",
+                "__reduce__",
+                "__reduce_ex__",
+                "__getstate__",
+                "__setstate__",
+            ];
+            if hooks.iter().any(|h| has_method(self.snap, v, h)) || o.unresolved {
+                return Ok(self.unknown(format!(
+                    "copying {} (custom copy hooks) is outside the simulation subset",
+                    o.class
+                )));
+            }
+        }
+        if matches!(v, Value::Gen(_) | Value::Coro(_)) {
+            return Err(type_error(format!(
+                "cannot pickle '{}' object",
+                v.type_name()
+            )));
+        }
+        if deep {
+            return Ok(Some(v.deep_copy()));
+        }
+        Ok(Some(match v {
+            Value::List(l) => Value::list_of(l.kind, l.borrow().clone()),
+            Value::Dict(d) => Value::dict_of(d.kind.clone(), d.borrow().clone()),
+            Value::Set(s, false) => Value::Set(
+                std::rc::Rc::new(crate::languages::python::watch::Tracked::new(
+                    s.borrow().clone(),
+                )),
+                false,
+            ),
+            Value::Object(o) => Value::Object(std::rc::Rc::new(value::Object {
+                class: o.class.clone(),
+                kind: o.kind,
+                frozen: o.frozen,
+                eq: o.eq,
+                order: o.order,
+                fields: o.fields.clone(),
+                attrs: Tracked::new(o.attrs.borrow().clone()),
+                unresolved: o.unresolved,
+                unknown: std::cell::RefCell::new(o.unknown_list()),
+                custom: o.custom,
+            })),
+            other => other.clone(),
+        }))
+    }
+}
+
+struct JsonOpts {
+    indent: Option<String>,
+    item_sep: String,
+    key_sep: String,
+    sort_keys: bool,
+    ensure_ascii: bool,
+    allow_nan: bool,
+}
+
+enum JsonErr {
+    Raise(String, String),
+    Unknown(String),
+}
+
+fn json_str(s: &str, ascii: bool, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || (ascii && (c as u32) == 0x7f) => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
+            c if ascii && !c.is_ascii() => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn json_float(f: f64, opts: &JsonOpts) -> Result<String, JsonErr> {
+    if f.is_finite() {
+        return Ok(Value::Float(f).to_string());
+    }
+    if !opts.allow_nan {
+        return Err(JsonErr::Raise(
+            "ValueError".into(),
+            format!(
+                "Out of range float values are not JSON compliant: {}",
+                Value::Float(f)
+            ),
+        ));
+    }
+    Ok(if f.is_nan() {
+        "NaN"
+    } else if f > 0.0 {
+        "Infinity"
+    } else {
+        "-Infinity"
+    }
+    .into())
+}
+
+fn json_encode(v: &Value, opts: &JsonOpts, level: usize, out: &mut String) -> Result<(), JsonErr> {
+    if level > 100 {
+        return Err(JsonErr::Unknown(
+            "nesting too deep for the simulation subset".into(),
+        ));
+    }
+    let newline = |out: &mut String, level: usize| {
+        if let Some(ind) = &opts.indent {
+            out.push('\n');
+            for _ in 0..level {
+                out.push_str(ind);
+            }
+        }
+    };
+    match v {
+        Value::None => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Int(_) | Value::BigInt(_) => out.push_str(&v.to_string()),
+        Value::Float(f) => out.push_str(&json_float(*f, opts)?),
+        Value::Str(s) => json_str(s, opts.ensure_ascii, out),
+        Value::List(l) if l.kind != ListKind::Plain => {
+            return Err(JsonErr::Raise(
+                "TypeError".into(),
+                "Object of type deque is not JSON serializable".into(),
+            ));
+        }
+        Value::List(_) | Value::Tuple(_) => {
+            let items =
+                value::iterate(v).map_err(|_| JsonErr::Unknown("unreadable list".into()))?;
+            if items.is_empty() {
+                out.push_str("[]");
+                return Ok(());
+            }
+            out.push('[');
+            for (i, x) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(&opts.item_sep);
+                }
+                newline(out, level + 1);
+                json_encode(x, opts, level + 1, out)?;
+            }
+            newline(out, level);
+            out.push(']');
+        }
+        Value::Dict(d) => {
+            let mut entries: Vec<(Value, Value)> = d.borrow().clone();
+            if opts.sort_keys && entries.len() > 1 {
+                // CPython sorts the original keys (`sorted(d.items())`)
+                // before converting them. Strs and numbers sort; other
+                // mixes raise a TypeError whose wording depends on the
+                // order the sort compares in, so they stay unknown.
+                let numeric = |k: &Value| {
+                    matches!(
+                        k,
+                        Value::Bool(_) | Value::Int(_) | Value::BigInt(_) | Value::Float(_)
+                    )
+                };
+                let all_str = entries.iter().all(|(k, _)| matches!(k, Value::Str(_)));
+                if !all_str && !entries.iter().all(|(k, _)| numeric(k)) {
+                    return Err(JsonErr::Unknown(
+                        "sort_keys with keys of different kinds is outside the simulation subset"
+                            .into(),
+                    ));
+                }
+                if entries
+                    .iter()
+                    .any(|(k, _)| matches!(k, Value::Float(f) if f.is_nan()))
+                {
+                    return Err(JsonErr::Unknown(
+                        "sort_keys with a NaN key is outside the simulation subset".into(),
+                    ));
+                }
+                // Keys are distinct, so a stable insertion sort gives
+                // CPython's order.
+                for i in 1..entries.len() {
+                    let mut j = i;
+                    while j > 0 {
+                        let lt = match value::compare(
+                            value::CmpOp::Lt,
+                            &entries[j].0,
+                            &entries[j - 1].0,
+                        ) {
+                            value::Flow::Value(v) => v.truthy(),
+                            _ => return Err(JsonErr::Unknown("unorderable dict keys".into())),
+                        };
+                        if !lt {
+                            break;
+                        }
+                        entries.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
+            }
+            let mut pairs: Vec<(String, Value)> = Vec::new();
+            for (k, x) in &entries {
+                let key = match k {
+                    Value::Str(s) => s.to_string(),
+                    Value::None => "null".into(),
+                    Value::Bool(b) => (if *b { "true" } else { "false" }).into(),
+                    Value::Int(_) | Value::BigInt(_) => k.to_string(),
+                    Value::Float(f) => json_float(*f, opts)?,
+                    other => {
+                        return Err(JsonErr::Raise(
+                            "TypeError".into(),
+                            format!(
+                                "keys must be str, int, float, bool or None, not {}",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                };
+                pairs.push((key, x.clone()));
+            }
+            if pairs.is_empty() {
+                out.push_str("{}");
+                return Ok(());
+            }
+            out.push('{');
+            for (i, (k, x)) in pairs.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(&opts.item_sep);
+                }
+                newline(out, level + 1);
+                json_str(k, opts.ensure_ascii, out);
+                out.push_str(&opts.key_sep);
+                json_encode(x, opts, level + 1, out)?;
+            }
+            newline(out, level);
+            out.push('}');
+        }
+        Value::Object(o) if o.kind == ObjectKind::NamedTuple => {
+            let items =
+                value::iterate(v).map_err(|_| JsonErr::Unknown("unreadable tuple".into()))?;
+            json_encode(&Value::tuple(items), opts, level, out)?;
+        }
+        Value::Object(_) | Value::Enum(_) => {
+            return Err(JsonErr::Unknown(format!(
+                "json.dumps() of {} objects is outside the simulation subset",
+                v.type_name()
+            )));
+        }
+        other => {
+            return Err(JsonErr::Raise(
+                "TypeError".into(),
+                format!(
+                    "Object of type {} is not JSON serializable",
+                    other.type_name()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A JSON parser with `json.loads` results (errors carry a message like
+/// CPython's, without its position details guaranteed).
+struct JsonParser<'a> {
+    s: &'a str,
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(s: &'a str) -> Self {
+        JsonParser { s, pos: 0 }
+    }
+
+    fn err(&self, what: &str) -> String {
+        let before = &self.s[..self.pos];
+        let line = before.matches('\n').count() + 1;
+        let col = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        format!(
+            "{what}: line {line} column {col} (char {})",
+            before.chars().count()
+        )
+    }
+
+    fn ws(&mut self) {
+        while let Some(c) = self.s[self.pos..].chars().next() {
+            if matches!(c, ' ' | '\t' | '\n' | '\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn document(mut self) -> Result<Value, String> {
+        self.ws();
+        let v = self.value(0)?;
+        self.ws();
+        if self.pos < self.s.len() {
+            return Err(self.err("Extra data"));
+        }
+        Ok(v)
+    }
+
+    fn eat(&mut self, lit: &str) -> bool {
+        if self.s[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Value, String> {
+        if depth > 200 {
+            return Err(self.err("Nesting too deep"));
+        }
+        let Some(c) = self.s[self.pos..].chars().next() else {
+            return Err(self.err("Expecting value"));
+        };
+        match c {
+            '{' => {
+                self.pos += 1;
+                let mut pairs: Vec<(Value, Value)> = Vec::new();
+                self.ws();
+                if self.eat("}") {
+                    return Ok(Value::dict(pairs));
+                }
+                loop {
+                    self.ws();
+                    if !self.s[self.pos..].starts_with('"') {
+                        return Err(self.err("Expecting property name enclosed in double quotes"));
+                    }
+                    let k = Value::str(&self.string()?);
+                    self.ws();
+                    if !self.eat(":") {
+                        return Err(self.err("Expecting ':' delimiter"));
+                    }
+                    self.ws();
+                    let v = self.value(depth + 1)?;
+                    match pairs.iter_mut().find(|(x, _)| x.same(&k)) {
+                        Some(slot) => slot.1 = v,
+                        None => pairs.push((k, v)),
+                    }
+                    self.ws();
+                    if self.eat("}") {
+                        return Ok(Value::dict(pairs));
+                    }
+                    if !self.eat(",") {
+                        return Err(self.err("Expecting ',' delimiter"));
+                    }
+                }
+            }
+            '[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                self.ws();
+                if self.eat("]") {
+                    return Ok(Value::list(items));
+                }
+                loop {
+                    self.ws();
+                    items.push(self.value(depth + 1)?);
+                    self.ws();
+                    if self.eat("]") {
+                        return Ok(Value::list(items));
+                    }
+                    if !self.eat(",") {
+                        return Err(self.err("Expecting ',' delimiter"));
+                    }
+                }
+            }
+            '"' => Ok(Value::str(&self.string()?)),
+            _ if self.eat("true") => Ok(Value::Bool(true)),
+            _ if self.eat("false") => Ok(Value::Bool(false)),
+            _ if self.eat("null") => Ok(Value::None),
+            _ if self.eat("NaN") => Ok(Value::Float(f64::NAN)),
+            _ if self.eat("Infinity") => Ok(Value::Float(f64::INFINITY)),
+            _ if self.eat("-Infinity") => Ok(Value::Float(f64::NEG_INFINITY)),
+            '-' | '0'..='9' => self.number(),
+            _ => Err(self.err("Expecting value")),
+        }
+    }
+
+    fn number(&mut self) -> Result<Value, String> {
+        let start = self.pos;
+        let b = self.s.as_bytes();
+        let mut i = self.pos;
+        if b.get(i) == Some(&b'-') {
+            i += 1;
+        }
+        match b.get(i) {
+            Some(b'0') => i += 1,
+            Some(b'1'..=b'9') => {
+                while b.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+            _ => return Err(self.err("Expecting value")),
+        }
+        let mut float = false;
+        if b.get(i) == Some(&b'.') && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            float = true;
+            i += 1;
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        if matches!(b.get(i), Some(b'e' | b'E')) {
+            let mut j = i + 1;
+            if matches!(b.get(j), Some(b'+' | b'-')) {
+                j += 1;
+            }
+            if b.get(j).is_some_and(u8::is_ascii_digit) {
+                float = true;
+                i = j;
+                while b.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+        }
+        self.pos = i;
+        let text = &self.s[start..i];
+        if float {
+            text.parse::<f64>()
+                .map(Value::Float)
+                .map_err(|_| self.err("Expecting value"))
+        } else {
+            match text.parse::<i64>() {
+                Ok(n) => Ok(Value::Int(n)),
+                Err(_) => text
+                    .parse::<num_bigint::BigInt>()
+                    .map(value::int_value)
+                    .map_err(|_| self.err("Expecting value")),
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, String> {
+        let h = self
+            .s
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| self.err("Invalid \\uXXXX escape"))?;
+        let n = u32::from_str_radix(h, 16).map_err(|_| self.err("Invalid \\uXXXX escape"))?;
+        if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(self.err("Invalid \\uXXXX escape"));
+        }
+        self.pos += 4;
+        Ok(n)
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        let open = self.pos;
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let Some(c) = self.s[self.pos..].chars().next() else {
+                self.pos = open;
+                return Err(self.err("Unterminated string starting at"));
+            };
+            match c {
+                '"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                '\\' => {
+                    self.pos += 1;
+                    let Some(e) = self.s[self.pos..].chars().next() else {
+                        self.pos = open;
+                        return Err(self.err("Unterminated string starting at"));
+                    };
+                    self.pos += e.len_utf8();
+                    match e {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{8}'),
+                        'f' => out.push('\u{c}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let n = self.hex4()?;
+                            let code = if (0xD800..0xDC00).contains(&n)
+                                && self.s[self.pos..].starts_with("\\u")
+                            {
+                                let save = self.pos;
+                                self.pos += 2;
+                                let m = self.hex4()?;
+                                if (0xDC00..0xE000).contains(&m) {
+                                    0x10000 + ((n - 0xD800) << 10) + (m - 0xDC00)
+                                } else {
+                                    self.pos = save;
+                                    n
+                                }
+                            } else {
+                                n
+                            };
+                            match char::from_u32(code) {
+                                Some(c) => out.push(c),
+                                // A lone surrogate: CPython keeps it, a Rust
+                                // string cannot.
+                                None => {
+                                    return Err(
+                                        "a lone surrogate is outside the simulation subset".into(),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            self.pos -= e.len_utf8() + 1;
+                            return Err(self.err("Invalid \\escape"));
+                        }
+                    }
+                }
+                c if (c as u32) < 0x20 => return Err(self.err("Invalid control character at")),
+                c => {
+                    out.push(c);
+                    self.pos += c.len_utf8();
+                }
+            }
+        }
+    }
+}
+
+/// `collections` classes the evaluator models.
+pub const COLLECTION_CALLS: &[&str] = &[
+    "collections.defaultdict",
+    "collections.Counter",
+    "collections.OrderedDict",
+    "collections.deque",
+];
+
+pub(super) fn op_symbol(op: ast::Operator) -> &'static str {
+    match op {
+        ast::Operator::Add => "+",
+        ast::Operator::Sub => "-",
+        ast::Operator::Mult => "*",
+        ast::Operator::MatMult => "@",
+        ast::Operator::Div => "/",
+        ast::Operator::Mod => "%",
+        ast::Operator::Pow => "** or pow()",
+        ast::Operator::LShift => "<<",
+        ast::Operator::RShift => ">>",
+        ast::Operator::BitOr => "|",
+        ast::Operator::BitXor => "^",
+        ast::Operator::BitAnd => "&",
+        ast::Operator::FloorDiv => "//",
+    }
+}
+
+/// The type name CPython prints in operator errors (C types of
+/// `collections` are qualified).
+fn op_type_name(v: &Value) -> String {
+    match v {
+        Value::Dict(d) if matches!(d.kind, DictKind::Ordered | DictKind::Default(_)) => {
+            format!("collections.{}", v.type_name())
+        }
+        Value::List(l) if l.kind != ListKind::Plain => "collections.deque".into(),
+        other => other.type_name().to_owned(),
+    }
+}
+
+fn dict_kind(v: &Value) -> Option<&DictKind> {
+    match v {
+        Value::Dict(d) => Some(&d.kind),
+        _ => None,
+    }
+}
+
+fn deque_maxlen(v: &Value) -> Option<Option<usize>> {
+    match v {
+        Value::List(l) => match l.kind {
+            ListKind::Deque(m) => Some(m),
+            ListKind::Plain => None,
+        },
+        _ => None,
+    }
+}
+
+impl Interp<'_> {
+    /// Pairs of a mapping or an iterable of pairs (`dict(x)` rules).
+    fn pairs_of(&mut self, v: &Value, what: &str) -> R<Option<Vec<(Value, Value)>>> {
+        if let Value::Dict(d) = v {
+            return Ok(Some(d.borrow().clone()));
+        }
+        let Some(items) = self.all_items(v)? else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        for (i, item) in items.into_iter().enumerate() {
+            match item.seq_items().as_deref() {
+                Some([k, x]) => out.push((k.clone(), x.clone())),
+                Some(other) => {
+                    return Err(value_error(format!(
+                        "dictionary update sequence element #{i} has length {}; 2 is required",
+                        other.len()
+                    )));
+                }
+                None => {
+                    return Err(type_error(format!(
+                        "cannot convert dictionary update sequence element #{i} to a sequence"
+                    )));
+                }
+            }
+        }
+        let _ = what;
+        Ok(Some(out))
+    }
+
+    /// Adds (or subtracts) counts into a Counter: `update`/`subtract`.
+    fn count_into(
+        &mut self,
+        d: &std::rc::Rc<value::DictObj>,
+        source: Option<&Value>,
+        kwargs: &[(String, Value)],
+        sign: ast::Operator,
+    ) -> R<Val> {
+        let mut pairs: Vec<(Value, Value)> = Vec::new();
+        match source {
+            None | Some(Value::None) => {}
+            Some(Value::Dict(m)) => pairs.extend(m.borrow().iter().cloned()),
+            Some(it) => {
+                let Some(items) = self.all_items(it)? else {
+                    return Ok(None);
+                };
+                pairs.extend(items.into_iter().map(|x| (x, Value::Int(1))));
+            }
+        }
+        pairs.extend(kwargs.iter().map(|(k, v)| (Value::str(k), v.clone())));
+        for (k, n) in pairs {
+            self.step()?;
+            let old = match self.flow(value::index(&Value::Dict(d.clone()), &k)) {
+                Ok(v) => v,
+                Err(Abort::Raise { exc, .. }) if exc == "KeyError" => Some(Value::Int(0)),
+                Err(e) => return Err(e),
+            };
+            let Some(old) = old else { return Ok(None) };
+            let Some(new) = self.binop(sign, Some(old), Some(n))? else {
+                return Ok(None);
+            };
+            self.flow(value::dict_set(d, k, new))?;
+        }
+        Ok(Some(Value::None))
+    }
+
+    pub(super) fn collection_construct(
+        &mut self,
+        name: &str,
+        args: Vec<Value>,
+        kwargs: Vec<(String, Value)>,
+        _depth: usize,
+    ) -> R<Val> {
+        let kw_pairs = |kwargs: &[(String, Value)]| -> Vec<(Value, Value)> {
+            kwargs
+                .iter()
+                .map(|(k, v)| (Value::str(k), v.clone()))
+                .collect()
+        };
+        match name {
+            "collections.deque" => {
+                let mut it = args.first().cloned();
+                let mut maxlen = args.get(1).cloned();
+                for (k, v) in &kwargs {
+                    match k.as_str() {
+                        "iterable" => it = Some(v.clone()),
+                        "maxlen" => maxlen = Some(v.clone()),
+                        _ => {
+                            return Err(type_error(format!(
+                                "deque() got an unexpected keyword argument '{k}'"
+                            )));
+                        }
+                    }
+                }
+                let maxlen = match maxlen {
+                    None | Some(Value::None) => None,
+                    Some(Value::Int(n)) if n >= 0 => Some(n as usize),
+                    Some(Value::Int(_)) => return Err(value_error("maxlen must be non-negative")),
+                    Some(other) => {
+                        return Err(type_error(format!(
+                            "an integer is required, got {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                let mut items = match &it {
+                    None => Vec::new(),
+                    Some(v) => match self.all_items(v)? {
+                        Some(items) => items,
+                        None => return Ok(None),
+                    },
+                };
+                if let Some(m) = maxlen
+                    && items.len() > m
+                {
+                    items.drain(..items.len() - m);
+                }
+                Ok(Some(Value::list_of(ListKind::Deque(maxlen), items)))
+            }
+            "collections.OrderedDict" => {
+                let mut pairs = match args.as_slice() {
+                    [] => Vec::new(),
+                    [one] => match self.pairs_of(one, "OrderedDict")? {
+                        Some(p) => p,
+                        None => return Ok(None),
+                    },
+                    _ => {
+                        return Err(type_error(format!(
+                            "expected at most 1 arguments, got {}",
+                            args.len()
+                        )));
+                    }
+                };
+                pairs.extend(kw_pairs(&kwargs));
+                let d = Value::dict_of(DictKind::Ordered, Vec::new());
+                if let Value::Dict(cell) = &d {
+                    for (k, v) in pairs {
+                        self.flow(value::dict_set(cell, k, v))?;
+                    }
+                }
+                Ok(Some(d))
+            }
+            "collections.defaultdict" => {
+                let (factory, rest) = match args.split_first() {
+                    Some((f, rest)) => (f.clone(), rest),
+                    None => (Value::None, &[][..]),
+                };
+                if !matches!(factory, Value::None | Value::Func(_) | Value::Class(_)) {
+                    return Err(type_error("first argument must be callable or None"));
+                }
+                let mut pairs = match rest {
+                    [] => Vec::new(),
+                    [one] => match self.pairs_of(one, "defaultdict")? {
+                        Some(p) => p,
+                        None => return Ok(None),
+                    },
+                    _ => {
+                        return Err(type_error(format!(
+                            "dict expected at most 1 argument, got {}",
+                            rest.len()
+                        )));
+                    }
+                };
+                pairs.extend(kw_pairs(&kwargs));
+                let d = Value::dict_of(DictKind::Default(factory), Vec::new());
+                if let Value::Dict(cell) = &d {
+                    for (k, v) in pairs {
+                        self.flow(value::dict_set(cell, k, v))?;
+                    }
+                }
+                Ok(Some(d))
+            }
+            "collections.Counter" => {
+                if args.len() > 1 {
+                    return Err(type_error(format!(
+                        "expected at most 1 argument, got {}",
+                        args.len()
+                    )));
+                }
+                let d = Value::dict_of(DictKind::Counter, Vec::new());
+                let Value::Dict(cell) = &d else {
+                    unreachable!()
+                };
+                // A mapping argument is copied as it is; an iterable counts.
+                if let Some(Value::Dict(m)) = args.first()
+                    && m.kind != DictKind::Counter
+                {
+                    for (k, v) in m.borrow().iter() {
+                        self.flow(value::dict_set(cell, k.clone(), v.clone()))?;
+                    }
+                    let Some(_) = self.count_into(cell, None, &kwargs, ast::Operator::Add)? else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(d));
+                }
+                let Some(_) = self.count_into(cell, args.first(), &kwargs, ast::Operator::Add)?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(d))
+            }
+            _ => Ok(self.unknown(format!("{name}() is outside the simulation subset"))),
+        }
+    }
+
+    /// `d[k]` on a defaultdict or Counter whose key is missing, and
+    /// integer indexes of a deque (other cases: `None`).
+    pub(super) fn collection_index(
+        &mut self,
+        obj: &Value,
+        key: &Value,
+        depth: usize,
+    ) -> Option<R<Val>> {
+        if let Some(maxlen) = deque_maxlen(obj) {
+            let _ = maxlen;
+            let Value::List(l) = obj else { return None };
+            let i = match key {
+                Value::Int(i) => *i,
+                Value::Bool(b) => *b as i64,
+                other => {
+                    return Some(Err(type_error(format!(
+                        "sequence index must be integer, not '{}'",
+                        other.type_name()
+                    ))));
+                }
+            };
+            let len = l.borrow().len() as i64;
+            let j = if i < 0 { i + len } else { i };
+            return Some(if (0..len).contains(&j) {
+                Ok(Some(l.borrow()[j as usize].clone()))
+            } else {
+                Err(Abort::Raise {
+                    exc: "IndexError".into(),
+                    msg: "deque index out of range".into(),
+                })
+            });
+        }
+        let Value::Dict(d) = obj else { return None };
+        if !matches!(d.kind, DictKind::Default(_) | DictKind::Counter) {
+            return None;
+        }
+        match value::dict_find(&d.borrow(), key) {
+            Ok(Some(_)) => return None,
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        Some(match &d.kind {
+            DictKind::Counter => Ok(Some(Value::Int(0))),
+            DictKind::Default(Value::None) => Err(Abort::Raise {
+                exc: "KeyError".into(),
+                msg: key.to_string(),
+            }),
+            DictKind::Default(f) => {
+                let f = f.clone();
+                (|| {
+                    let v = match &f {
+                        Value::Class(c)
+                            if matches!(
+                                &**c,
+                                "int"
+                                    | "float"
+                                    | "str"
+                                    | "bool"
+                                    | "list"
+                                    | "dict"
+                                    | "set"
+                                    | "tuple"
+                            ) =>
+                        {
+                            Some(match &**c {
+                                "int" => Value::Int(0),
+                                "float" => Value::Float(0.0),
+                                "str" => Value::str(""),
+                                "bool" => Value::Bool(false),
+                                "list" => Value::list(Vec::new()),
+                                "dict" => Value::dict(Vec::new()),
+                                "set" => Value::Set(Default::default(), false),
+                                _ => Value::tuple(Vec::new()),
+                            })
+                        }
+                        Value::Class(c) if self.snap.enums().record_def(c).is_some() => {
+                            self.construct(c, Vec::new(), Vec::new(), depth)?
+                        }
+                        Value::Class(c) => self.builtin_known(c, Vec::new(), depth)?,
+                        other => self.call_value(other, Vec::new(), Vec::new(), depth)?,
+                    };
+                    let Some(v) = v else { return Ok(None) };
+                    self.flow(value::dict_set(d, key.clone(), v.clone()))?;
+                    Ok(Some(v))
+                })()
+            }
+            _ => unreachable!(),
+        })
+    }
+
+    /// Methods of deques, Counters, OrderedDicts and defaultdicts that
+    /// differ from list and dict methods (other cases: `None`).
+    pub(super) fn collection_method(
+        &mut self,
+        obj: &Value,
+        method: &str,
+        args: &[Val],
+        kwargs: &[(String, Val)],
+        depth: usize,
+    ) -> Option<R<Val>> {
+        let plain = match obj {
+            Value::List(l) => l.kind == ListKind::Plain,
+            Value::Dict(d) => d.kind == DictKind::Plain,
+            _ => true,
+        };
+        // dict.update() of a non-Counter is the dict method.
+        if plain
+            || (method == "update" && !matches!(obj, Value::Dict(d) if d.kind == DictKind::Counter))
+        {
+            return None;
+        }
+        if args.iter().any(Option::is_none) || kwargs.iter().any(|(_, v)| v.is_none()) {
+            return Some(Ok(None));
+        }
+        let args: Vec<Value> = args.iter().flatten().cloned().collect();
+        let kwargs: Vec<(String, Value)> = kwargs
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone().unwrap_or(Value::None)))
+            .collect();
+        Some(self.collection_method_known(obj, method, args, kwargs, depth))
+    }
+
+    fn collection_method_known(
+        &mut self,
+        obj: &Value,
+        method: &str,
+        args: Vec<Value>,
+        kwargs: Vec<(String, Value)>,
+        _depth: usize,
+    ) -> R<Val> {
+        let no_attr = |obj: &Value| {
+            Err(Abort::Raise {
+                exc: "AttributeError".into(),
+                msg: format!("'{}' object has no attribute '{method}'", obj.type_name()),
+            })
+        };
+        if let Value::List(l) = obj {
+            let ListKind::Deque(maxlen) = l.kind else {
+                unreachable!()
+            };
+            // Trims from the other end to keep at most `maxlen` items.
+            let trim = |items: &mut Vec<Value>, left: bool| {
+                if let Some(m) = maxlen {
+                    while items.len() > m {
+                        if left {
+                            items.pop();
+                        } else {
+                            items.remove(0);
+                        }
+                    }
+                }
+            };
+            if !kwargs.is_empty() {
+                return Ok(self.unknown(format!(
+                    "deque.{method}() with keyword arguments is outside the simulation subset"
+                )));
+            }
+            return match (method, args.as_slice()) {
+                ("append", [x]) => {
+                    let mut items = l.borrow_mut();
+                    items.push(x.clone());
+                    trim(&mut items, false);
+                    Ok(Some(Value::None))
+                }
+                ("appendleft", [x]) => {
+                    let mut items = l.borrow_mut();
+                    items.insert(0, x.clone());
+                    trim(&mut items, true);
+                    Ok(Some(Value::None))
+                }
+                ("extend" | "extendleft", [x]) => {
+                    let Some(more) = self.all_items(x)? else {
+                        return Ok(None);
+                    };
+                    let mut items = l.borrow_mut();
+                    for v in more {
+                        if method == "extend" {
+                            items.push(v);
+                            trim(&mut items, false);
+                        } else {
+                            items.insert(0, v);
+                            trim(&mut items, true);
+                        }
+                    }
+                    Ok(Some(Value::None))
+                }
+                ("pop" | "popleft", []) => {
+                    let mut items = l.borrow_mut();
+                    if items.is_empty() {
+                        return Err(Abort::Raise {
+                            exc: "IndexError".into(),
+                            msg: "pop from an empty deque".into(),
+                        });
+                    }
+                    Ok(Some(if method == "pop" {
+                        items.pop().expect("an item")
+                    } else {
+                        items.remove(0)
+                    }))
+                }
+                ("pop", _) => Err(type_error(format!(
+                    "deque.pop() takes no arguments ({} given)",
+                    args.len()
+                ))),
+                ("rotate", []) | ("rotate", [_]) => {
+                    let n = match args.first() {
+                        Some(v) => int_arg(v, "rotate")?,
+                        None => 1,
+                    };
+                    let mut items = l.borrow_mut();
+                    let len = items.len() as i64;
+                    if len > 0 {
+                        let k = n.rem_euclid(len) as usize;
+                        items.rotate_right(k);
+                    }
+                    Ok(Some(Value::None))
+                }
+                ("insert", [i, x]) => {
+                    if maxlen.is_some_and(|m| l.borrow().len() >= m) {
+                        return Err(Abort::Raise {
+                            exc: "IndexError".into(),
+                            msg: "deque already at its maximum size".into(),
+                        });
+                    }
+                    let i = int_arg(i, "index")?;
+                    let mut items = l.borrow_mut();
+                    let len = items.len() as i64;
+                    let j = if i < 0 { (i + len).max(0) } else { i.min(len) };
+                    items.insert(j as usize, x.clone());
+                    Ok(Some(Value::None))
+                }
+                ("copy", []) => Ok(Some(Value::list_of(l.kind, l.borrow().clone()))),
+                ("sort", _) => no_attr(obj),
+                ("index" | "count" | "remove" | "reverse" | "clear", _) => {
+                    match self.container_method(obj, method, &args) {
+                        Some(r) => r,
+                        None => Ok(self
+                            .unknown(format!("deque.{method}() is outside the simulation subset"))),
+                    }
+                }
+                _ => Ok(self.unknown(format!("deque.{method}() is outside the simulation subset"))),
+            };
+        }
+        let Value::Dict(d) = obj else { unreachable!() };
+        match (&d.kind, method) {
+            (DictKind::Counter, "update" | "subtract") => {
+                if args.len() > 1 {
+                    return Err(type_error(format!(
+                        "expected at most 1 argument, got {}",
+                        args.len()
+                    )));
+                }
+                let op = if method == "update" {
+                    ast::Operator::Add
+                } else {
+                    ast::Operator::Sub
+                };
+                self.count_into(d, args.first(), &kwargs, op)
+            }
+            (DictKind::Counter, "most_common") => {
+                let n = match (args.as_slice(), kwargs.as_slice()) {
+                    ([], []) | ([Value::None], []) => None,
+                    ([n], []) => Some(int_arg(n, "n")?),
+                    ([], [(k, n)]) if k == "n" => Some(int_arg(n, "n")?),
+                    _ => return Err(type_error("most_common() takes at most 1 argument")),
+                };
+                let items = d.borrow().clone();
+                let numeric = items.iter().all(|(_, v)| {
+                    matches!(
+                        v,
+                        Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::BigInt(_)
+                    )
+                });
+                if !numeric {
+                    return Ok(self.unknown(
+                        "most_common() of non-numeric counts is outside the simulation subset",
+                    ));
+                }
+                let mut out = value::counts_order(&items);
+                if let Some(n) = n {
+                    out.truncate(n.max(0) as usize);
+                }
+                Ok(Some(Value::list(
+                    out.into_iter()
+                        .map(|(k, v)| Value::tuple(vec![k, v]))
+                        .collect(),
+                )))
+            }
+            (DictKind::Counter, "elements") => {
+                let mut out = Vec::new();
+                for (k, v) in d.borrow().iter() {
+                    let n = match v {
+                        Value::Int(n) => *n,
+                        Value::Bool(b) => *b as i64,
+                        _ => {
+                            return Err(type_error(format!(
+                                "'{}' object cannot be interpreted as an integer",
+                                v.type_name()
+                            )));
+                        }
+                    };
+                    for _ in 0..n.max(0) {
+                        out.push(k.clone());
+                        if out.len() > value::MAX_ITEMS {
+                            return Ok(self.unknown("too many items for the simulation subset"));
+                        }
+                    }
+                }
+                Ok(Some(Value::generator("chain", out, GenEnd::Done)))
+            }
+            (DictKind::Counter, "total") => {
+                let mut acc = Some(Value::Int(0));
+                for (_, v) in d.borrow().clone() {
+                    acc = self.binop(ast::Operator::Add, acc, Some(v))?;
+                }
+                Ok(acc)
+            }
+            (DictKind::Counter, "fromkeys") => Err(Abort::Raise {
+                exc: "NotImplementedError".into(),
+                msg: "Counter.fromkeys() is undefined.  Use Counter(iterable) instead.".into(),
+            }),
+            (DictKind::Ordered, "move_to_end") => {
+                let (key, last) = match (args.as_slice(), kwargs.as_slice()) {
+                    ([k], []) => (k, true),
+                    ([k, l], []) => (k, l.truthy()),
+                    ([k], [(n, l)]) if n == "last" => (k, l.truthy()),
+                    _ => return Err(type_error("move_to_end() takes 1 or 2 arguments")),
+                };
+                let found = match value::dict_find(&d.borrow(), key) {
+                    Ok(f) => f,
+                    Err(e) => return self.flow(e),
+                };
+                let Some(i) = found else {
+                    return Err(Abort::Raise {
+                        exc: "KeyError".into(),
+                        msg: key.to_string(),
+                    });
+                };
+                let mut items = d.borrow_mut();
+                let pair = items.remove(i);
+                if last {
+                    items.push(pair);
+                } else {
+                    items.insert(0, pair);
+                }
+                Ok(Some(Value::None))
+            }
+            (DictKind::Ordered, "popitem") => {
+                let last = match (args.as_slice(), kwargs.as_slice()) {
+                    ([], []) => true,
+                    ([l], []) => l.truthy(),
+                    ([], [(n, l)]) if n == "last" => l.truthy(),
+                    _ => return Err(type_error("popitem() takes at most 1 argument")),
+                };
+                let mut items = d.borrow_mut();
+                if items.is_empty() {
+                    return Err(Abort::Raise {
+                        exc: "KeyError".into(),
+                        msg: "'dictionary is empty'".into(),
+                    });
+                }
+                let (k, v) = if last {
+                    items.pop().expect("an item")
+                } else {
+                    items.remove(0)
+                };
+                Ok(Some(Value::tuple(vec![k, v])))
+            }
+            (_, "copy") if args.is_empty() && kwargs.is_empty() => {
+                Ok(Some(Value::dict_of(d.kind.clone(), d.borrow().clone())))
+            }
+            (DictKind::Default(f), "__missing__") => {
+                let _ = f;
+                Ok(self.unknown("__missing__() is outside the simulation subset"))
+            }
+            (DictKind::Default(f), "default_factory") => Ok(Some(f.clone())),
+            _ => {
+                // The rest behave as dict methods.
+                if !kwargs.is_empty() {
+                    return Ok(self.unknown(format!(
+                        "{}.{method}() with keyword arguments is outside the simulation subset",
+                        obj.type_name()
+                    )));
+                }
+                match self.container_method(obj, method, &args) {
+                    Some(r) => r,
+                    None => Ok(self.unknown(format!(
+                        "{}.{method}() is outside the simulation subset",
+                        obj.type_name()
+                    ))),
+                }
+            }
+        }
+    }
+
+    /// `+`, `-`, `|`, `&` of two Counters and `+` of two deques; other
+    /// operators on collections are unknown unless they act as on plain
+    /// lists and dicts (`None`: the generic rules apply).
+    /// Augmented assignment that changes a dict in place: `Counter`'s
+    /// `__iadd__`, `__isub__`, `__ior__` and `__iand__` take any mapping,
+    /// and `d |= x` updates any dict like `d.update(x)`. `None` leaves the
+    /// operation to the ordinary rules.
+    pub(super) fn collection_inplace(
+        &mut self,
+        op: ast::Operator,
+        target: &Value,
+        r: &Value,
+    ) -> Option<R<Val>> {
+        let Value::Dict(d) = target else { return None };
+        if d.kind != DictKind::Counter {
+            if !matches!(op, ast::Operator::BitOr) {
+                return None;
+            }
+            let pairs: Vec<(Value, Value)> = match r {
+                Value::Dict(o) => o.borrow().clone(),
+                Value::List(_) | Value::Tuple(_) => {
+                    let mut pairs = Vec::new();
+                    for item in value::iterate(r).ok()? {
+                        match item {
+                            Value::Tuple(t) if t.len() == 2 => {
+                                pairs.push((t[0].clone(), t[1].clone()))
+                            }
+                            _ => return None,
+                        }
+                    }
+                    pairs
+                }
+                _ => return None,
+            };
+            for (k, v) in pairs {
+                if let Err(e) = self.flow(value::dict_set(d, k, v)) {
+                    return Some(Err(e));
+                }
+            }
+            return Some(Ok(Some(target.clone())));
+        }
+        if !matches!(
+            op,
+            ast::Operator::Add | ast::Operator::Sub | ast::Operator::BitOr | ast::Operator::BitAnd
+        ) {
+            return None;
+        }
+        let other = match r {
+            Value::Dict(o) => o,
+            // `other.items()` on a value without it.
+            Value::List(_)
+            | Value::Tuple(_)
+            | Value::Str(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::None
+            | Value::Set(..)
+                if !matches!(op, ast::Operator::BitAnd) =>
+            {
+                return Some(Err(Abort::Raise {
+                    exc: "AttributeError".into(),
+                    msg: format!("'{}' object has no attribute 'items'", r.type_name()),
+                }));
+            }
+            _ => return None,
+        };
+        let count = |v: &Value| match v {
+            Value::Int(n) => Some(*n),
+            Value::Bool(b) => Some(*b as i64),
+            _ => None,
+        };
+        let mine = d.borrow().clone();
+        let theirs = other.borrow().clone();
+        if mine.iter().chain(&theirs).any(|(_, v)| count(v).is_none()) {
+            return Some(Ok(self.unknown(
+                "Counter arithmetic on non-int counts is outside the simulation subset",
+            )));
+        }
+        let get = |m: &[(Value, Value)], k: &Value| -> Option<i64> {
+            match value::dict_find(m, k) {
+                Ok(Some(i)) => count(&m[i].1),
+                _ => None,
+            }
+        };
+        let set = |this: &mut Self, k: Value, n: i64| -> Result<(), Abort> {
+            this.flow(value::dict_set(d, k, Value::Int(n))).map(|_| ())
+        };
+        match op {
+            ast::Operator::BitAnd => {
+                // `other[elem]`: a plain dict raises KeyError for a missing
+                // key, a defaultdict would insert one.
+                let missing_zero = other.kind == DictKind::Counter;
+                if matches!(other.kind, DictKind::Default(_)) {
+                    return Some(Ok(
+                        self.unknown("Counter &= defaultdict is outside the simulation subset")
+                    ));
+                }
+                for (k, v) in &mine {
+                    let n = count(v).unwrap_or(0);
+                    let o = match get(&theirs, k) {
+                        Some(o) => o,
+                        None if missing_zero => 0,
+                        None => {
+                            return Some(Err(Abort::Raise {
+                                exc: "KeyError".into(),
+                                msg: k.to_string(),
+                            }));
+                        }
+                    };
+                    if o < n
+                        && let Err(e) = set(self, k.clone(), o)
+                    {
+                        return Some(Err(e));
+                    }
+                }
+            }
+            _ => {
+                for (k, v) in &theirs {
+                    let o = count(v).unwrap_or(0);
+                    let n = get(&d.borrow(), k).unwrap_or(0);
+                    let new = match op {
+                        ast::Operator::Add => n.checked_add(o),
+                        ast::Operator::Sub => n.checked_sub(o),
+                        _ if o > n => Some(o),
+                        _ => continue,
+                    };
+                    let Some(new) = new else {
+                        return Some(Ok(self.unknown("Counter count overflow")));
+                    };
+                    if let Err(e) = set(self, k.clone(), new) {
+                        return Some(Err(e));
+                    }
+                }
+            }
+        }
+        // `_keep_positive`: drop counts that are not above zero.
+        d.borrow_mut()
+            .retain(|(_, v)| count(v).is_some_and(|n| n > 0));
+        Some(Ok(Some(target.clone())))
+    }
+
+    pub(super) fn collection_binop(
+        &mut self,
+        op: ast::Operator,
+        l: &Value,
+        r: &Value,
+    ) -> Option<R<Val>> {
+        let (lk, rk) = (dict_kind(l), dict_kind(r));
+        if let (Some(DictKind::Counter), Some(DictKind::Counter)) = (lk, rk) {
+            let (Value::Dict(a), Value::Dict(b)) = (l, r) else {
+                unreachable!()
+            };
+            let (a, b) = (a.borrow().clone(), b.borrow().clone());
+            let numeric = a
+                .iter()
+                .chain(&b)
+                .all(|(_, v)| matches!(v, Value::Int(_) | Value::Bool(_)));
+            if !numeric {
+                return Some(Ok(self.unknown(
+                    "Counter arithmetic on non-int counts is outside the simulation subset",
+                )));
+            }
+            let get = |m: &[(Value, Value)], k: &Value| -> i64 {
+                match value::dict_find(m, k) {
+                    Ok(Some(i)) => match &m[i].1 {
+                        Value::Int(n) => *n,
+                        Value::Bool(x) => *x as i64,
+                        _ => 0,
+                    },
+                    _ => 0,
+                }
+            };
+            let num = |v: &Value| match v {
+                Value::Int(n) => *n,
+                Value::Bool(x) => *x as i64,
+                _ => 0,
+            };
+            let f: fn(i64, i64) -> i64 = match op {
+                ast::Operator::Add => |x, y| x.saturating_add(y),
+                ast::Operator::Sub => |x, y| x.saturating_sub(y),
+                ast::Operator::BitOr => |x, y| x.max(y),
+                ast::Operator::BitAnd => |x, y| x.min(y),
+                _ => return None,
+            };
+            let mut out = Vec::new();
+            for (k, v) in &a {
+                let n = f(num(v), get(&b, k));
+                if n > 0 {
+                    out.push((k.clone(), Value::Int(n)));
+                }
+            }
+            if !matches!(op, ast::Operator::BitAnd) {
+                for (k, v) in &b {
+                    if matches!(value::dict_find(&a, k), Ok(Some(_))) {
+                        continue;
+                    }
+                    let n = f(0, num(v));
+                    if n > 0 {
+                        out.push((k.clone(), Value::Int(n)));
+                    }
+                }
+            }
+            return Some(Ok(Some(Value::dict_of(DictKind::Counter, out))));
+        }
+        let special = |k: Option<&DictKind>| k.is_some_and(|k| *k != DictKind::Plain);
+        let unsupported = |op: ast::Operator, l: &Value, r: &Value| {
+            Err(type_error(format!(
+                "unsupported operand type(s) for {}: '{}' and '{}'",
+                op_symbol(op),
+                op_type_name(l),
+                op_type_name(r)
+            )))
+        };
+        // `|` of dicts: the left items updated with the right ones, of the
+        // class whose `__or__`/`__ror__` answers (OrderedDict and
+        // defaultdict have both, Counter only `__or__` with a Counter).
+        if special(lk) || special(rk) {
+            return match (lk, rk) {
+                (Some(a), Some(b)) if matches!(op, ast::Operator::BitOr) => {
+                    let (Value::Dict(x), Value::Dict(y)) = (l, r) else {
+                        unreachable!()
+                    };
+                    let own = |k: &DictKind| matches!(k, DictKind::Ordered | DictKind::Default(_));
+                    let kind = if own(b) && matches!(a, DictKind::Plain | DictKind::Counter) {
+                        b.clone()
+                    } else if own(a) {
+                        a.clone()
+                    } else {
+                        DictKind::Plain
+                    };
+                    let out = Value::dict_of(kind, x.borrow().clone());
+                    let Value::Dict(cell) = &out else {
+                        unreachable!()
+                    };
+                    for (k, v) in y.borrow().clone() {
+                        if let Err(e) = self.flow(value::dict_set(cell, k, v)) {
+                            return Some(Err(e));
+                        }
+                    }
+                    Some(Ok(Some(out)))
+                }
+                (Some(_), _) => Some(unsupported(op, l, r)),
+                (None, Some(_)) => None,
+                (None, None) => None,
+            };
+        }
+        let (ld, rd) = (deque_maxlen(l), deque_maxlen(r));
+        if ld.is_some() || rd.is_some() {
+            return Some(match (op, ld, rd) {
+                (ast::Operator::Add, Some(m), Some(_)) => {
+                    let (Value::List(a), Value::List(b)) = (l, r) else {
+                        unreachable!()
+                    };
+                    let mut items = a.borrow().clone();
+                    items.extend(b.borrow().iter().cloned());
+                    if let Some(m) = m
+                        && items.len() > m
+                    {
+                        items.drain(..items.len() - m);
+                    }
+                    Ok(Some(Value::list_of(ListKind::Deque(m), items)))
+                }
+                (ast::Operator::Mult, Some(m), None) | (ast::Operator::Mult, None, Some(m))
+                    if matches!(if ld.is_some() { r } else { l }, Value::Int(_)) =>
+                {
+                    let (Value::List(a), Value::Int(n)) =
+                        (if ld.is_some() { (l, r) } else { (r, l) })
+                    else {
+                        unreachable!()
+                    };
+                    let base = a.borrow().clone();
+                    let n = (*n).max(0) as usize;
+                    if base.len().saturating_mul(n) > value::MAX_ITEMS {
+                        return Some(Ok(self.unknown("too many items for the simulation subset")));
+                    }
+                    let mut items: Vec<Value> = (0..n).flat_map(|_| base.iter().cloned()).collect();
+                    if let Some(m) = m
+                        && items.len() > m
+                    {
+                        items.drain(..items.len() - m);
+                    }
+                    Ok(Some(Value::list_of(ListKind::Deque(m), items)))
+                }
+                (ast::Operator::Add, Some(_), None) => Err(type_error(format!(
+                    "can only concatenate deque (not \"{}\") to deque",
+                    op_type_name(r)
+                ))),
+                (ast::Operator::Add, None, Some(_)) if matches!(l, Value::List(_)) => Err(
+                    type_error("can only concatenate list (not \"collections.deque\") to list"),
+                ),
+                // `"%s" % dq` formats the deque.
+                (ast::Operator::Mod, None, Some(_)) if matches!(l, Value::Str(_)) => return None,
+                _ => unsupported(op, l, r),
+            });
+        }
+        None
+    }
+}
+
+/// `os.path` functions with POSIX semantics (`posixpath`), for str paths.
+pub(super) fn posix_path(func: &str, args: &[Value]) -> R<Value> {
+    let check = |v: &Value| -> R<std::rc::Rc<str>> {
+        match v {
+            Value::Str(s) => Ok(s.clone()),
+            other => Err(type_error(format!(
+                "{}() argument must be str, bytes, or os.PathLike object, not '{}'",
+                if func == "fspath" {
+                    "expected str, bytes or os.PathLike object, not"
+                } else {
+                    func
+                },
+                other.type_name()
+            ))),
+        }
+    };
+    let one = || -> R<std::rc::Rc<str>> {
+        match args {
+            [a] => check(a),
+            _ => Err(type_error(format!(
+                "{func}() takes exactly one argument ({} given)",
+                args.len()
+            ))),
+        }
+    };
+    // head and tail as `posixpath.split`.
+    fn split(p: &str) -> (String, String) {
+        let i = p.rfind('/').map_or(0, |i| i + 1);
+        let (mut head, tail) = (p[..i].to_owned(), p[i..].to_owned());
+        if !head.is_empty() && head.chars().any(|c| c != '/') {
+            head = head.trim_end_matches('/').to_owned();
+        }
+        (head, tail)
+    }
+    Ok(match func {
+        "join" => {
+            let Some((first, rest)) = args.split_first() else {
+                return Err(type_error(
+                    "join() missing 1 required positional argument: 'a'",
+                ));
+            };
+            let mut path = check(first)?.to_string();
+            for b in rest {
+                let b = check(b)?;
+                if b.starts_with('/') {
+                    path = b.to_string();
+                } else if path.is_empty() || path.ends_with('/') {
+                    path.push_str(&b);
+                } else {
+                    path.push('/');
+                    path.push_str(&b);
+                }
+            }
+            Value::str(&path)
+        }
+        "split" => {
+            let (h, t) = split(&one()?);
+            Value::tuple(vec![Value::str(&h), Value::str(&t)])
+        }
+        "basename" => Value::str(&split(&one()?).1),
+        "dirname" => Value::str(&split(&one()?).0),
+        "isabs" => Value::Bool(one()?.starts_with('/')),
+        "fspath" => match args {
+            [Value::Str(s)] => Value::Str(s.clone()),
+            [other] => {
+                return Err(type_error(format!(
+                    "expected str, bytes or os.PathLike object, not {}",
+                    other.type_name()
+                )));
+            }
+            _ => return Err(type_error("fspath() takes exactly one argument")),
+        },
+        "splitext" => {
+            let p = one()?;
+            let sep = p.rfind('/').map_or(-1, |i| i as i64);
+            if let Some(dot) = p.rfind('.')
+                && dot as i64 > sep
+            {
+                let start = (sep + 1) as usize;
+                if p[start..dot].chars().any(|c| c != '.') {
+                    return Ok(Value::tuple(vec![
+                        Value::str(&p[..dot]),
+                        Value::str(&p[dot..]),
+                    ]));
+                }
+            }
+            Value::tuple(vec![Value::Str(p.clone()), Value::str("")])
+        }
+        "normpath" => {
+            let p = one()?;
+            if p.is_empty() {
+                return Ok(Value::str("."));
+            }
+            let mut initial = usize::from(p.starts_with('/'));
+            if p.starts_with("//") && !p.starts_with("///") {
+                initial = 2;
+            }
+            let mut comps: Vec<&str> = Vec::new();
+            for c in p.split('/') {
+                if c.is_empty() || c == "." {
+                    continue;
+                }
+                if c != ".." || (initial == 0 && comps.is_empty()) || comps.last() == Some(&"..") {
+                    comps.push(c);
+                } else if !comps.is_empty() {
+                    comps.pop();
+                }
+            }
+            let out = format!("{}{}", "/".repeat(initial), comps.join("/"));
+            Value::str(if out.is_empty() { "." } else { &out })
+        }
+        _ => unreachable!("posix_path: {func}"),
+    })
+}

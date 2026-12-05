@@ -14,7 +14,9 @@
 //!   SAME / DIFFERENT / NOT_COMPARABLE, with status changes first-class.
 
 pub mod explore;
+mod funcs;
 
+use crate::languages::python::watch::Tracked;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -47,7 +49,10 @@ const DEFAULT_MAX_DEPTH: usize = 64;
 const HARD_MAX_DEPTH: usize = 200;
 const FILL_ME: &str = "FILL_ME";
 /// One-key objects with these names are markers, not dicts.
-const RESERVED_KEYS: [&str; 7] = [
+const RESERVED_KEYS: [&str; 12] = [
+    "bytes",
+    "set",
+    "frozenset",
     "enum",
     "tuple",
     "dict",
@@ -55,6 +60,8 @@ const RESERVED_KEYS: [&str; 7] = [
     "date",
     "datetime",
     "timedelta",
+    "int",
+    "new",
 ];
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -162,10 +169,32 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
                 eq: false,
                 order: false,
                 fields: Vec::new(),
-                attrs: std::cell::RefCell::new(attrs),
+                attrs: Tracked::new(attrs),
                 unresolved: true,
+                unknown: Default::default(),
                 custom: false,
             })))
+        }
+        serde_json::Value::Object(o)
+            if o.len() == 1
+                && let Some((tag @ ("set" | "frozenset"), serde_json::Value::Array(items))) =
+                    o.iter().next().map(|(k, v)| (k.as_str(), v)) =>
+        {
+            let items = items
+                .iter()
+                .map(|x| json_value(x, what))
+                .collect::<Result<Vec<_>>>()?;
+            match crate::languages::python::value::make_set(items, tag == "frozenset") {
+                crate::languages::python::value::Flow::Value(v) => Ok(v),
+                _ => Err(InputError(format!("{what}: set items must be hashable")).into()),
+            }
+        }
+        serde_json::Value::Object(o) if o.len() == 1 && o.get("bytes").is_some_and(|x| x.is_string()) => {
+            let text = o["bytes"].as_str().unwrap_or_default();
+            match text.chars().map(|c| u8::try_from(c as u32)).collect::<std::result::Result<Vec<u8>, _>>() {
+                Ok(b) => Ok(Value::Bytes(Rc::from(b))),
+                Err(_) => Err(InputError(format!("{what}: bytes are written one character per byte, U+0000..U+00FF")).into()),
+            }
         }
         serde_json::Value::Object(o) if o.len() == 1 && o.get("decimal").is_some_and(|x| x.is_string()) => {
             match crate::languages::python::decimal::Dec::parse(o["decimal"].as_str().unwrap_or_default()) {
@@ -236,6 +265,49 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
 }
 
 /// A simulation value as scenario JSON (the inverse of [`value_of`]).
+/// The value has a finite JSON form: no cycles and nesting of at most 32.
+pub fn representable(v: &Value) -> bool {
+    fn walk(v: &Value, depth: usize, path: &mut Vec<usize>) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        let (key, children): (Option<usize>, Vec<Value>) = match v {
+            Value::List(l) => (
+                Some(Rc::as_ptr(l) as *const u8 as usize),
+                l.borrow().clone(),
+            ),
+            Value::Tuple(items) => (None, items.to_vec()),
+            Value::Dict(d) => (
+                Some(Rc::as_ptr(d) as *const u8 as usize),
+                d.borrow()
+                    .iter()
+                    .flat_map(|(k, x)| [k.clone(), x.clone()])
+                    .collect(),
+            ),
+            // An attribute the run does not know has no JSON form.
+            Value::Object(o) if o.has_unknown() => return false,
+            Value::Object(o) => (
+                Some(Rc::as_ptr(o) as *const u8 as usize),
+                o.attrs.borrow().iter().map(|(_, x)| x.clone()).collect(),
+            ),
+            Value::New(n) => (None, n.args.iter().map(|(_, x)| x.clone()).collect()),
+            _ => return true,
+        };
+        if let Some(k) = key {
+            if path.contains(&k) {
+                return false;
+            }
+            path.push(k);
+        }
+        let ok = children.iter().all(|c| walk(c, depth + 1, path));
+        if key.is_some() {
+            path.pop();
+        }
+        ok
+    }
+    walk(v, 0, &mut Vec::new())
+}
+
 pub fn to_json(v: &Value) -> serde_json::Value {
     match v {
         Value::None => serde_json::Value::Null,
@@ -248,6 +320,19 @@ pub fn to_json(v: &Value) -> serde_json::Value {
         Value::List(l) => serde_json::Value::Array(l.borrow().iter().map(to_json).collect()),
         Value::Tuple(items) => {
             serde_json::json!({ "tuple": items.iter().map(to_json).collect::<Vec<_>>() })
+        }
+        Value::Gen(_) | Value::Coro(_) | Value::Module(_) | Value::Pattern(_) | Value::Match(_) => {
+            serde_json::Value::String(v.to_string())
+        }
+        Value::Bytes(b) => {
+            serde_json::json!({ "bytes": b.iter().map(|&c| c as char).collect::<String>() })
+        }
+        // Items in a canonical order: CPython's iteration order is not modeled.
+        Value::Set(items, frozen) => {
+            let mut items: Vec<serde_json::Value> = items.borrow().iter().map(to_json).collect();
+            items.sort_by_key(|x| x.to_string());
+            let tag = if *frozen { "frozenset" } else { "set" };
+            serde_json::json!({ tag: items })
         }
         Value::Dict(d) => {
             let d = d.borrow();
@@ -342,6 +427,21 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
                 },
             )))
         }
+        // A synthesized input keeps its attributes in every version.
+        Value::Object(o)
+            if o.unresolved && crate::languages::python::value::is_synthesized(&o.class) =>
+        {
+            let attrs: Vec<(String, Value)> = o
+                .attrs
+                .borrow()
+                .iter()
+                .map(|(k, x)| Ok((k.clone(), resolve(env, x)?)))
+                .collect::<Result<_, String>>()?;
+            Ok(crate::languages::python::value::synthesized_object(
+                crate::languages::python::value::synthesized_label(&o.class),
+                attrs,
+            ))
+        }
         Value::Object(o) if o.unresolved => {
             let Some(def) = env.enums().record_def(&o.class) else {
                 return Err(format!("class {} is not defined in this version", o.class));
@@ -399,8 +499,9 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
                 } else {
                     fields
                 },
-                attrs: std::cell::RefCell::new(attrs),
+                attrs: Tracked::new(attrs),
                 unresolved: false,
+                unknown: Default::default(),
                 custom: env.enums().is_custom(&o.class),
             })))
         }
@@ -536,6 +637,18 @@ fn run_side(
     let p = &def.parameters;
     let mut params = Vec::new();
     let mut bindings = Vec::new();
+    // A classmethod's `cls` is bound to its class by the evaluator.
+    let cls_param = spec
+        .entry
+        .rsplit_once('.')
+        .filter(|(owner, name)| {
+            snap.enums()
+                .record_def(owner)
+                .and_then(|r| r.methods.get(*name))
+                .is_some_and(|k| k == "classmethod")
+        })
+        .and_then(|_| p.posonlyargs.iter().chain(p.args.iter()).next())
+        .map(|pd| pd.parameter.name.id.to_string());
     for pd in p
         .posonlyargs
         .iter()
@@ -543,6 +656,9 @@ fn run_side(
         .chain(p.kwonlyargs.iter())
     {
         let name = pd.parameter.name.id.to_string();
+        if cls_param.as_deref() == Some(name.as_str()) && !inputs.contains_key(&name) {
+            continue;
+        }
         let (v, prov, reason) = match inputs.get(&name) {
             Some(v) => match resolve(snap, v) {
                 Ok(v) => (Some(v), eval::Provenance::Input, None),
@@ -579,12 +695,35 @@ fn run_side(
         params.push((name, v, prov, reason));
     }
     // *args and **kwargs take an input of the same name (a list or tuple,
-    // a dict); without one they are empty.
+    // a dict). Without one, *args is empty and **kwargs collects the inputs
+    // no other parameter takes, as a call by keyword would (a version that
+    // replaced named parameters with `**interface`).
+    let named: BTreeSet<String> = params
+        .iter()
+        .map(|p| p.0.clone())
+        .chain(p.vararg.iter().map(|a| a.name.id.to_string()))
+        .collect();
     for (name, tuple) in [(p.vararg.as_ref(), true), (p.kwarg.as_ref(), false)]
         .into_iter()
         .filter_map(|(n, t)| n.map(|n| (n.name.id.to_string(), t)))
     {
-        let Some(v) = inputs.get(&name) else { continue };
+        let rest;
+        let v = match inputs.get(&name) {
+            Some(v) => v,
+            None if !tuple => {
+                let extra: Vec<(Value, Value)> = inputs
+                    .iter()
+                    .filter(|(k, _)| !named.contains(*k))
+                    .map(|(k, v)| (Value::str(k), v.clone()))
+                    .collect();
+                if extra.is_empty() {
+                    continue;
+                }
+                rest = Value::dict(extra);
+                &rest
+            }
+            None => continue,
+        };
         let v = match (tuple, v) {
             (true, Value::List(l)) => Value::tuple(l.borrow().clone()),
             (true, Value::Tuple(_)) | (false, Value::Dict(_)) => v.clone(),
@@ -605,7 +744,10 @@ fn run_side(
         params.push((name, v, eval::Provenance::Input, None));
     }
     let names: BTreeSet<&String> = params.iter().map(|p| &p.0).collect();
-    for k in inputs.keys().filter(|k| !names.contains(k)) {
+    for k in inputs
+        .keys()
+        .filter(|k| !names.contains(k) && p.kwarg.is_none())
+    {
         diagnostics.push(format!(
             "input {k:?} does not match a parameter of {} in this version",
             spec.entry
@@ -626,8 +768,28 @@ fn run_side(
     };
     let out = Interp::new(snap, &stubs, limits).run(&spec.entry, params);
     diagnostics.extend(out.notes.iter().cloned());
+    // A returned generator that stops at an unknown value: the result is
+    // unknown for that reason (its items so far are not the whole result).
+    let gen_unknown = match &out.result {
+        Ok(Some(Value::Gen(g))) => match &g.borrow().end {
+            crate::languages::python::value::GenEnd::Unknown(r) => {
+                Some(format!("the generator it returns stops: {r}"))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
     let (status, result, reason, raw_result) = match &out.result {
-        Ok(Some(v)) => (RunStatus::Value, Some(typed(v)), None, Ok(Some(v.clone()))),
+        Ok(Some(_)) if gen_unknown.is_some() => {
+            (RunStatus::Unknown, None, gen_unknown.clone(), Ok(None))
+        }
+        Ok(Some(v)) => {
+            let mut t = typed(v);
+            if let Some(r) = &out.result_repr {
+                t.repr = r.clone();
+            }
+            (RunStatus::Value, Some(t), None, Ok(Some(v.clone())))
+        }
         Ok(None) => (
             RunStatus::Unknown,
             None,
@@ -663,7 +825,7 @@ fn run_side(
         .collect();
     // Nodes of entered functions that produced no value.
     let seen: BTreeSet<&str> = out.cells.iter().map(|c| c.id.as_str()).collect();
-    for (id, n) in &snap.flow().nodes {
+    for (id, n) in out.entered.keys().flat_map(|f| snap.flow().nodes_of(f)) {
         let Some(blocked) = out.entered.get(&n.function) else {
             continue;
         };
@@ -741,6 +903,62 @@ fn state_of(
     }
 }
 
+/// Whether a value holds a function (bound methods included) or a
+/// generator that is not fully known. Functions compare by identity in
+/// Python, so the two versions' are never equal: such values are not
+/// compared.
+pub(crate) fn holds_function(v: &Value) -> bool {
+    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        let mut key = |p: usize| {
+            if seen.contains(&p) {
+                false
+            } else {
+                seen.push(p);
+                true
+            }
+        };
+        match v {
+            Value::Func(_) | Value::Coro(_) | Value::Module(_) => true,
+            Value::Gen(g) => {
+                let g = g.borrow();
+                // A group of `itertools.groupby` shares its iterator.
+                g.lazy.is_some()
+                    || g.owner.is_some()
+                    || matches!(g.end, crate::languages::python::value::GenEnd::Unknown(_))
+                    || g.items[g.pos.min(g.items.len())..]
+                        .iter()
+                        .any(|x| walk(x, depth + 1, seen))
+            }
+            Value::List(l) => {
+                key(Rc::as_ptr(l) as *const u8 as usize)
+                    && l.borrow().iter().any(|x| walk(x, depth + 1, seen))
+            }
+            Value::Tuple(items) | Value::View(_, items) => {
+                items.iter().any(|x| walk(x, depth + 1, seen))
+            }
+            Value::Set(items, _) => items.borrow().iter().any(|x| walk(x, depth + 1, seen)),
+            Value::Dict(d) => {
+                key(Rc::as_ptr(d) as *const u8 as usize)
+                    && d.borrow()
+                        .iter()
+                        .any(|(k, x)| walk(k, depth + 1, seen) || walk(x, depth + 1, seen))
+            }
+            Value::Object(o) => {
+                key(Rc::as_ptr(o) as *const u8 as usize)
+                    && o.attrs
+                        .borrow()
+                        .iter()
+                        .any(|(_, x)| walk(x, depth + 1, seen))
+            }
+            _ => false,
+        }
+    }
+    walk(v, 0, &mut Vec::new())
+}
+
 fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Comparison3, bool) {
     match (b, a) {
         // Function objects compare by identity in Python: two versions'
@@ -751,7 +969,13 @@ fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Compa
             (Comparison3::NotComparable, false)
         }
         (Some((CellStatus::Value, Some(x))), Some((CellStatus::Value, Some(y)))) => (
-            if x.same(&y) {
+            if holds_function(&x)
+                || holds_function(&y)
+                || crate::languages::python::value::holds_unknown_attr(&x)
+                || crate::languages::python::value::holds_unknown_attr(&y)
+            {
+                Comparison3::NotComparable
+            } else if x.same(&y) {
                 Comparison3::Same
             } else {
                 Comparison3::Different
@@ -798,7 +1022,7 @@ pub fn run(spec: &ScenarioSpec, before: &dyn SimEnv, after: &dyn SimEnv) -> Resu
             } else {
                 (after.flow(), false)
             };
-            for (id, n) in g.nodes.iter().filter(|(_, n)| &n.function == f) {
+            for (id, n) in g.nodes_of(f) {
                 let (bi, ai) = if is_b {
                     (Some(id.clone()), None)
                 } else {
@@ -882,7 +1106,19 @@ pub fn run(spec: &ScenarioSpec, before: &dyn SimEnv, after: &dyn SimEnv) -> Resu
             Some(Err(_)) => Some((CellStatus::Error, None)),
         }
     };
-    let (rc, rs) = compare(result_state(&b.result), result_state(&a.result));
+    let (mut rc, rs) = compare(result_state(&b.result), result_state(&a.result));
+    // Results holding functions: the same when the code they run is
+    // unchanged and what they captured is equal.
+    if rc == Comparison3::NotComparable
+        && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
+        && (holds_function(x) || holds_function(y))
+    {
+        match funcs::same_behavior(x, y, before, after) {
+            Some(true) => rc = Comparison3::Same,
+            Some(false) => rc = Comparison3::Different,
+            None => {}
+        }
+    }
 
     let mut assumptions = Vec::new();
     let used = |s: &SideOutcome| -> BTreeMap<String, Vec<String>> {

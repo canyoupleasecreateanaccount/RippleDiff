@@ -10,9 +10,10 @@ compensates int terms in a float sum), results match 3.13.
 
 ## Values
 
-`int` (arbitrary precision), `float`, `bool`, `None`, `str`, `list`,
-`tuple`, `dict`, `range`, Enum members, `decimal.Decimal`,
-`datetime.date`, `datetime.datetime`, `datetime.timedelta`, functions
+`int` (arbitrary precision), `float`, `bool`, `None`, `str`, `bytes`, `list`,
+`tuple`, `dict`, `set`, `frozenset`, `range`, Enum members, `decimal.Decimal`,
+`datetime.date`, `datetime.datetime`, `datetime.timedelta`, compiled
+`re` patterns and matches, functions
 (closures, lambdas, bound methods, `functools.partial`) and instances of
 classes from the analyzed code.
 
@@ -32,8 +33,11 @@ classes from the analyzed code.
   `str.join`.
 - Indexing and slicing; f-strings, `%`-formatting, `str.format` and
   `format()` with the format spec mini-language for int, float and str.
-- Caught builtin exceptions raised by the analyzed code are objects:
-  `str(e)`, `repr(e)`, `type(e).__name__`, `raise e`.
+- Caught exceptions are objects (`str(e)`, `repr(e)`, `e.args`,
+  `type(e).__name__`, `isinstance(e, ...)`, `raise e`) when they were
+  raised by the analyzed code or by the evaluator with CPython's exact
+  wording. Otherwise a builtin exception's type is known (`type(e)`,
+  `isinstance`, `raise ... from e`) and its text and `args` are unknown.
 
 ## Builtins and methods
 
@@ -42,8 +46,11 @@ classes from the analyzed code.
 `all`, `round` (half to even, any `ndigits`), `divmod`, `int` (also with a
 base), `float`, `str`, `bool`, `repr`, `list`, `tuple`, `dict`, `range`,
 `enumerate`, `zip`, `reversed`, `map`, `filter`, `isinstance`, `type`,
-`getattr`, `hasattr`, `callable`, `slice`, `format`, `typing.cast`,
-`operator.index` and the `math` module.
+`getattr`, `hasattr`, `callable`, `slice`, `format`, `pow`, `hex`, `oct`,
+`bin`, `chr`, `ord`, `typing.cast`, the `operator` module (also
+`itemgetter`, `attrgetter` and its functions as values) and most of the
+`math` module. Builtins can be passed as values (`key=len`,
+`map(str.strip, xs)`).
 
 str methods: case conversion, `strip` family, `split`/`rsplit`,
 `partition`, `replace`, `find`/`index`/`count`, `startswith`/`endswith`
@@ -54,16 +61,166 @@ str methods: case conversion, `strip` family, `split`/`rsplit`,
 `popitem`, `setdefault`, `update`, `copy`, `clear`. tuple: `count`,
 `index`. Containers alias as in Python.
 
+bytes: literals, `repr`/`str` (CPython's quoting and escapes), indexing
+(ints), slicing, iteration, `in`, `+`, `*`, comparisons, hashing, `len`,
+`bytes()` (from an int, ints, bytes or a str with an encoding),
+`bytes.fromhex`, `isinstance(x, bytes)`, and the methods `decode`, `hex`,
+`split`/`rsplit`, `strip` family, `startswith`/`endswith`, `find`/`rfind`/
+`index`/`rindex`/`count`, `replace`, `partition`/`rpartition`, `join`,
+`removeprefix`/`removesuffix`, `lower`/`upper`/`swapcase` and the ASCII
+`is*` checks. `str.encode` and `bytes.decode` support UTF-8, ASCII and
+Latin-1 (and their aliases) with the `strict`, `ignore`, `replace`,
+`backslashreplace` and, for encoding, `xmlcharrefreplace` handlers;
+`UnicodeEncodeError`/`UnicodeDecodeError` carry CPython's message and five
+arguments. Other codecs and handlers, `bytearray`, `memoryview` and `%`
+on bytes are unknown.
+
+`re`: `compile`, `match`, `search`, `fullmatch`, `findall`, `finditer`,
+`sub`/`subn`, `split`, `escape`, the flags and inline flags, and the
+methods and attributes of `re.Pattern` and `re.Match`, run by a
+backtracking matcher with CPython's semantics. Unicode rules of `\w`,
+`\d`, `\s`, `\b` and case-insensitive matching on non-ASCII text,
+conditional and atomic groups, possessive quantifiers, repeated
+sub-patterns that can match the empty string and runs over the step budget
+are unknown.
+
+Non-ASCII text: whitespace (`strip`, `split`, `splitlines`, `isspace`)
+follows Python's Unicode rules; case conversion (`lower`, `upper`,
+`swapcase`, `title`, `capitalize`) and `islower`/`isupper`/`istitle` use
+Unicode case data checked against CPython 3.13 (Unicode 15.1). Characters
+whose case data differ between Unicode versions, and capital sigma for
+the context-dependent operations, give UNKNOWN; so do `casefold`, the
+other `is*` checks and `int()`/`float()` of non-ASCII digits. `repr()`
+escapes the characters CPython escapes.
+
+Pure standard-library functions (also as values: `map(json.dumps, xs)`,
+`key=json.dumps`):
+
+- `functools.reduce`.
+- `itertools`: `chain` (and `chain.from_iterable`), `islice`, `product`,
+  `permutations`, `combinations`, `combinations_with_replacement`,
+  `accumulate`, `groupby`, `zip_longest`, `repeat`, `count`, `cycle`,
+  `pairwise`, `starmap`, `takewhile`, `dropwhile`, `filterfalse`,
+  `compress`. Results are one-pass iterators; an input generator that
+  raises after its items raises when the result reaches that point, and
+  the groups of `groupby` share its iterator (a group is empty once the
+  groupby moved past it). Infinite iterators (`count`, `cycle`, `repeat`
+  without a count) and combinatoric results over 10,000 items are lazy:
+  `next()`, `islice`, `zip`, `takewhile`, `compress` and a `for` loop
+  that breaks take items one at a time; reading one to the end (`list()`,
+  `sum()`) is unknown.
+- `copy.copy` and `copy.deepcopy` (unknown for classes with copy hooks
+  such as `__copy__` or `__reduce__`).
+- `json.dumps` (`indent`, `separators`, `sort_keys` for str or number
+  keys, sorted before conversion as in CPython,
+  `ensure_ascii`, `allow_nan`; CPython's key conversion and errors) and
+  `json.loads` (errors are `JSONDecodeError`, a `ValueError`).
+- `dataclasses.replace`, `asdict`, `astuple`, `is_dataclass`.
+- `os.path` (`join`, `split`, `basename`, `dirname`, `splitext`,
+  `normpath`, `isabs`), `os.fspath` and `os.sep`, `os.pathsep`,
+  `os.linesep` and similar constants, with POSIX semantics: runs assume a
+  POSIX system, the same for both snapshots.
+- An attribute of an object assigned a value the run does not know is
+  unknown only where something reads it (also through `getattr`, a call
+  of it, or the object's repr, field equality or the run's result);
+  `hasattr` finds it. The run goes on past the assignment.
+- The platform: `os.name` is `"posix"`, `sys.platform` is `"linux"`, the
+  interpreter is CPython (module-level `if PYPY:`/`if WINDOWS:` blocks
+  built from `hasattr(sys, "pypy_version_info")`, `sys.platform`,
+  `os.name`, `platform.system()` and such checks define nothing),
+  `sys.maxsize` is 2**63-1, and the environment starts empty:
+  `os.environ` is a dict without keys (what the run stores in it is kept
+  for the rest of the run) and `os.getenv(key, default)` reads it.
+  `string` constants (`ascii_letters`, `digits`, `punctuation`, ...).
+- `inspect.isclass`, `isfunction`, `ismethod`, `isroutine`,
+  `iscoroutinefunction`, `isgeneratorfunction`, `isasyncgenfunction`;
+  `functools.wraps`/`update_wrapper` copy `__name__`, `__qualname__` and
+  attributes and set `__wrapped__`; `hasattr`/`getattr` on
+  builtin values answer from CPython 3.13's attributes of the type.
+- Classes derived from `abc.ABC`, with `metaclass=ABCMeta` or from a
+  `collections.abc` class raise CPython's `TypeError` when instantiated
+  while abstract methods are left. An Explore input that cannot be built
+  in one version (an abstract class, a constructor argument the version
+  does not have) makes the case unknown: the entry never runs there.
+- Inherited methods, fields and abstract methods follow Python's method
+  resolution order (C3) over the classes of the analyzed code. Explore
+  builds `self` for a method of an abstract class from the nearest
+  concrete subclass that inherits the method.
+- No effect on values: loggers and their methods, `logging` module
+  functions, `warnings.warn`/`simplefilter`/`filterwarnings`,
+  `threading.Lock`/`RLock` (`with`, `acquire`, `release`),
+  `warnings.catch_warnings()` and `contextlib.nullcontext(x)` in `with`.
+- `inspect.signature`/`getfullargspec` of functions, methods and classes
+  of the analyzed code: names, kinds and literal or constant defaults;
+  annotations are not evaluated (unknown). `sys.exc_info()` inside an
+  `except` block of the running function, and `(None, None, None)` at the
+  entry. `__name__` is the module's name and `__file__` its path under
+  `/checkout`, the same in both versions; `__doc__` is the module's
+  docstring.
+- The `six` package as on Python 3: `ensure_binary`, `ensure_str`,
+  `ensure_text`, `b`, `u`, `iteritems`/`iterkeys`/`itervalues` and the
+  `PY2`/`PY3`/type constants.
+- In-memory streams: `io.StringIO` and `io.BytesIO` (`write`,
+  `writelines`, `getvalue`, `read`, `readline`, `readlines`, `seek`,
+  `tell`, `truncate`, `close`, `with`), with CPython's errors.
+- asyncio primitives of a single task: `asyncio.Lock`, `Semaphore`,
+  `BoundedSemaphore` (`async with`, `await acquire()`, `release`,
+  `locked`) and `Event` (`set`, `clear`, `is_set`, `await wait()` once
+  set). Waiting for another task (a held lock, an unset event) is
+  unknown. `async with` on other managers is outside the subset.
+- `match` statements: literal, singleton, capture, wildcard and `|`
+  patterns, sequence patterns with `*rest` (lists, tuples, NamedTuples;
+  str and bytes are no sequences), mapping patterns with `**rest`, class
+  patterns for builtin types and for dataclasses, NamedTuples and classes
+  with a literal `__match_args__`, keyword sub-patterns on instance
+  attributes, and guards. An attribute that comes from the class (a
+  property, a method) is unknown.
+- `X | Y` on types is a `types.UnionType` (`isinstance(x, int | None)`,
+  `str(int | str)`); keyword arguments of `str.split`/`rsplit`,
+  `splitlines`, `expandtabs` and `replace`.
+- `@contextmanager` functions explored on their own run as
+  `with entry(...) as value: pass` and give `value`. A value Explore makes
+  up for an external call used in `with` is an unknown manager: its `as`
+  target is unknown and exceptions pass through.
+- `os.path.abspath` of an absolute path is normalized; of a relative path
+  it reads the working directory, which Explore varies with `os.getcwd`.
+- `collections`: `defaultdict` (missing keys call the factory),
+  `Counter` (missing keys count 0; `most_common`, `elements`, `total`,
+  `update`/`subtract`, `+ - | &` of Counters, `+= -= |= &=` with any
+  mapping, in place, Counter equality),
+  `OrderedDict` (`move_to_end`, `popitem(last=...)`, order-sensitive
+  equality between OrderedDicts) and `deque` (`appendleft`, `popleft`,
+  `extendleft`, `rotate`, `maxlen`, no slicing), with CPython's reprs,
+  `type()` and `isinstance`. `|` and `|=` with other dicts follow the
+  class that answers (`OrderedDict | dict` is an OrderedDict, `Counter |
+  dict` a dict); other operators raise CPython's `TypeError`.
+
+`repr()` and `str()` of functions, generators and coroutines (also inside
+containers) are unknown: CPython prints their address.
+
+A `for` loop over a list follows the list as the body changes it (items
+appended are visited, removed ones are skipped); a dict or set whose size
+changes during its loop raises `RuntimeError` as in Python.
+
 ## Calls and classes
 
 Functions of the snapshot with positional, keyword, `*args`, `**kwargs`,
 keyword-only and default arguments (defaults of nested functions are
 evaluated when the `def` runs); call-site unpacking; decorators defined in
 the analyzed code and identity decorators (`functools.wraps`,
-`lru_cache`, ...).
+`lru_cache`, ...). An entry's `**kwargs` takes the scenario input of its
+name, or else the inputs no named parameter takes; Explore keeps a
+parameter with a default that only one version has at its default.
 
-Classes: `@dataclass` (generated `__init__`, `__eq__`, `__repr__`,
-`frozen`, `order`, defaults, `__post_init__`), `NamedTuple`, plain
+Classes: `super()` in classes with single inheritance, explicit
+`Base.method(self, ...)`, `metaclass=ABCMeta`, exception classes (`class
+ParseError(ValueError)`, matched by `except` through their bases), `@dataclass` (generated `__init__`, `__eq__`, `__repr__`,
+`frozen`, `order`, defaults, `__post_init__`), `attrs` classes
+(`@define`, `@frozen`, `@mutable`, `@attr.s` with `attr.ib()` or
+`auto_attribs`: defaults, `factory=`/`Factory(...)`, `__attrs_post_init__`,
+`__init__` parameters without the leading underscore, slots; validators,
+converters, `kw_only`, `init=False` and a hand-written `__init__`,
+`__repr__` or comparison keep instances unknown), `NamedTuple`, plain
 classes whose `__init__` runs in the evaluator, properties and setters,
 static and class methods, class constants, single inheritance,
 `isinstance`, and custom `__eq__`, `__lt__`, `__str__`, `__repr__`,
@@ -71,13 +228,148 @@ static and class methods, class constants, single inheritance,
 (with reflection and `NotImplemented`), `total_ordering`.
 
 Module constants (a top-level name assigned once to literals or
-expressions of earlier constants) are read directly or through imports.
+expressions of earlier constants) are read directly or through imports,
+including `from module import *` (the module's `__all__` or public
+names). Builtin types and exceptions are values (`kinds = (bytes,
+bytearray)`), as are module-level aliases such as `text_type = str`.
+`print()` returns None; its output is not compared.
+
+Each run starts from a freshly imported module: a name that functions
+rebind with `global` starts at its module-level value and keeps what the
+run assigns to it; a module-level object built by a constructor call with
+constant arguments (`MISSING = object()`, `RAISE = Sentinel("RAISE")`) is
+built once per run, so `x is MISSING` and defaults such as
+`default=MISSING` keep its identity.
+Any other module name assigned once and never changed in place
+(`TABLE = build_table()`, `FLAGS = {True: ON, False: OFF}`, `DEBUG =
+os.getenv(...) == "1"`) is computed from its expression the first time a
+run reads it, as the import would have, and kept for the rest of the run.
+Changes made while functions run are kept for the rest of the run
+(`_cache[k] = v`, `_registry.add(x)`). Class attributes assigned once
+from an expression that reads no name of the class body (`_parse =
+re.compile(...)`) and mutable literals (`registry = []`) are computed and
+kept the same way, one object shared through the class, its subclasses and
+instances. A name whose object may change at
+import time, in any module (`REGISTRY` filled by `@register`, a store or
+method call at module level or in a class body, or in a function or
+class used at import time, such as `setup()` called at module level), is
+not computed or built and stays unknown, as is one whose expression is
+unknown, with the reason (`module-level X: ...`). The report bundle
+carries the modules those expressions need.
+
+Modules of the analyzed code are values (`token_module = block_token`,
+`token_module.add_token(t)`, `mod.__name__`); assigning a module
+attribute (`token._root_node = self`) sets that module's global for the
+rest of the run. A module's repr includes its file path in CPython and is
+not compared.
+
+## Inputs Explore builds
+
+For a parameter used through its attributes (`config.verbose`,
+`getattr(config, "limit")`) without a modeled type, Explore builds objects
+with exactly those attributes (also the ones read by helpers the parameter
+is passed to), each attribute varied like a parameter; `=None` parameters
+also get None. Reading any other attribute, calling a method or
+`isinstance()` on such an object gives UNKNOWN, never an invented answer.
+`isinstance()` of a builtin value against a standard-library class outside
+its hierarchy (`io.TextIOBase`, `pathlib.Path`) is False, and against the
+`numbers` ABCs it follows the numeric tower; such classes are values, so
+type tuples kept in module constants work.
 Enum classes (`Enum`, `IntEnum`, `StrEnum`, mixins) are read without
 running them.
 
+Values the repository itself passes come first: literal arguments of calls
+to the explored function anywhere in the after snapshot (tests and scripts
+included, through imports and re-exports) and the rows of
+`@pytest.mark.parametrize` tests that pass their parameters on to it, up to
+six per parameter. These files are parsed, never run; instance methods are
+not mined, since a call site does not say the receiver's class. A
+parameter used as a dict (`p["age"]`, `p.get("name")`, `"k" in p`) gets
+dict shapes with exactly the keys read: all keys present with two value
+sets (a literal the code compares a key with, and its neighbour, come
+first), an empty dict, and dicts each missing one key. The report carries
+the mined values, so exploring in the browser gives the same cases.
+
 `Decimal` follows the default context (28 digits, `ROUND_HALF_EVEN`).
 Dates are naive. The clock (`date.today()`, `datetime.now()`) is never
-read: it is a stub.
+read: it is a stub. So are calls that query the machine: Explore tries
+values for `os.path.exists`/`isfile`/`isdir`/`islink`/`lexists`,
+`os.access`, `os.isatty` (False, True), `os.getcwd`, `os.getpid`,
+`os.getuid`, `os.cpu_count` and `time.time`/`monotonic`/`perf_counter`/
+`process_time` (and their `_ns` forms); one value stands for every call of
+that name in a case. `sys.argv` is a stub too (`["prog"]`, `["prog", "input.txt"]`),
+one list for the run. Plain int and bytes constants of `os`, `io`,
+`subprocess`, `select` and `codecs` have their Linux values;
+`contextlib.suppress` swallows the exceptions it lists, and
+`threading.local()` is an attribute bag.
+
+## Closures and generators
+
+Nested functions and lambdas share the variables they read with the
+enclosing call (closure cells): they see later assignments, `nonlocal`
+rebinds them, and lambdas made in a loop see the loop variable's last
+value, as in Python. A generator function runs when it is called and its
+generator replays what it yielded (`for`, `list`, `next`, `yield from`,
+an exception raised after the items). Python runs it lazily, interleaving
+its steps with the consumer's code, so until the generator is exhausted
+the run checks that the two orders agree: containers and objects carry a
+serial number, and the state that existed before the generator started
+is logged as it reads and changes it. A change by other code to state it
+read makes its remaining items unknown; attributes of earlier objects it
+assigned (`self.pos += 1` in a tokenizer) read as unknown until it is
+exhausted, and stay unknown if it never is; changing an earlier list,
+dict or set, changing an item after yielding it, or rebinding a global
+makes the generator unknown. A generator sharing closure cells with other
+code runs this way only when it changes neither its arguments nor module
+state. Its call read whole right away (`list(gen())`, `tuple`, `set`,
+`sorted`, `sum`, `min`, `max`, `dict`, `"sep".join(gen())`) needs no
+check, since no other code runs in between. A generator that
+does not finish within a step allowance is unknown. Generator expressions
+held as values are evaluated the same way; `iter()` and `next()` work on
+them and on containers.
+
+A one-item `with` on a call of a generator function decorated with
+`contextlib.contextmanager` (a function or a method) runs the generator up
+to its `yield`, binds the yielded value, runs the body there, and goes on
+with the generator: an exception from the body is raised at the `yield`,
+so the generator's `try`/`except`/`finally` handle it, a generator that
+finishes after it suppresses it, `return` in the body runs the code after
+the `yield` first, and a generator that does not yield raises
+`RuntimeError`.
+
+Python compares functions by identity, so a result holding a function (a
+decorator's wrapper, a closure, a bound method, `functools.partial`) is
+never equal across versions. Such results compare as the same when the
+functions behave the same: the same function (or lambda) with the same
+source in both versions, everything it can call and every module name it
+reads unchanged (functions and their callees, records and classes with
+their methods, Enums, sentinels, loggers, type aliases, builtin aliases,
+and values computed once at import time from unchanged names and never
+changed in place), and equal captured values for the names it reads
+(arguments of a `partial`, its bound object and attributes included). A
+closure cell counts only when the enclosing function binds the name once
+and nothing declares it `nonlocal`. Anything else, including a function
+that reads `locals()` or `eval`, keeps the result unknown; plain data that
+differs next to such functions is a change.
+
+## Async functions and callable objects
+
+Calling an `async def` function makes a coroutine; `await` runs it (a
+second `await` raises `RuntimeError`, as in Python), so a forgotten
+`await` shows as a different value. An `async def` entry runs as an event
+loop would run it. `await asyncio.sleep(...)` gives None at once (noted).
+Objects whose class defines `__call__` can be called, also when they are
+held in attributes (`self.step(x)`), and `callable()` reports them.
+
+## Sets
+
+CPython iterates a set in the order of its items' hashes, and string
+hashes change between processes. The evaluator keeps a set's items but
+not that order: operations whose result does not depend on it are exact
+(`in`, `len`, `|`, `&`, `-`, `^`, subset comparisons, the set methods,
+`sorted`, `min`, `max`, `any`, `all`, `sum` of ints, `set(...)`, set
+comprehensions); iterating a set where order matters (`for`, `list(s)`,
+`s.pop()`) is unknown. A set in a result is shown with its items sorted.
 
 ## When state becomes unknown
 
@@ -87,11 +379,43 @@ with an unknown result, and a function that stops early after receiving a
 mutable object make the function's or the run's result unknown: state
 that may be stale is never read as a known value.
 
+A callee that stops early is checked first: a conservative analysis of
+its code (and of the code it calls) says which parameters it may change
+in place (attribute or item assignment, in-place operators, methods not
+known to be read-only, passing the object to code that may change it) and
+whether it may change a module constant. When it can change neither what
+it received nor module state, the caller goes on with its objects known
+and only the call's result unknown. Only the code from the point where
+the callee stopped on is checked: changes made before the stop already
+happened in the simulated run. A stop inside a loop, `try` or `with`
+checks the whole statement, since its body may run again.
+
+When the only changes it may make to an argument are stores to that
+parameter's own attributes (`state.token = value`, `self.count += 1`, directly or in a method or
+function that receives the parameter and only does such stores) and
+the argument is a plain object of the analyzed code, those attributes
+become unknown and the caller goes on: reading one of them is unknown,
+the object's other attributes stay known, and a later assignment makes
+the attribute known again. Changes through another name, a nested
+attribute (`state.items[0] = 1`), a method or a call still stop the
+caller.
+
+A run that computed an unknown value its result does not depend on (an
+assignment to a variable read nowhere after) still ends with a value or
+an exception; the run's diagnostics then say that an exception Python
+might raise at that point is not modeled.
+
+Names follow Python's scoping: reading a local before it is assigned
+raises `UnboundLocalError` (also the name of an `except ... as e` after
+its handler), and a name that neither the function, its module nor the
+builtins define raises `NameError`, in modules that bind no names
+dynamically (`import *`, `globals()`, `exec`).
+
 ## Outside the subset
 
-Sets, generators and `yield`, `async`, `@contextmanager`, `global`,
-`match`, metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
-aware datetimes, I/O, network and the standard library beyond what is
+`async for`, `asyncio` beyond `sleep`, `@contextmanager` outside a one-item `with` (except as an Explore entry), `@asynccontextmanager`, generators that change earlier containers,
+metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
+aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration
 stubs calls into project code whose result is unknown.
 
@@ -104,6 +428,8 @@ an instance `{"object": "pkg.models.Order", "fields": {...}}` (attributes
 set directly) or `{"new": "pkg.models.Order", "args": {...}}` (built by
 its constructor), `{"decimal": "1.10"}`, `{"date": "2024-01-31"}`,
 `{"datetime": "2024-01-31T10:00:00"}`, `{"timedelta": {"days": 1}}`,
+`{"set": [...]}`, `{"frozenset": [...]}`, `{"bytes": "GIF89a\u00ff"}` (one
+character per byte, U+0000..U+00FF),
 `{"int": "123456789012345678901234567890"}`. Integers bind as `int`,
 numbers with a decimal point as `float`. See
 [`schema/scenario.schema.json`](schema/scenario.schema.json).

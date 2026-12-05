@@ -6,8 +6,6 @@ why it matters; nothing here is promised. Pilots that found an item are in
 
 ## Release
 
-- Publish 0.5.0 to PyPI (docs/RELEASING.md): trusted publisher on pypi.org,
-  `pypi` environment on GitHub, then the release workflow.
 - Smoke-test wheels on macOS and Windows (built by the release workflow,
   tested so far on Linux x86_64 only).
 - Keep the coverage badge in the README current (it is static), or publish
@@ -30,34 +28,76 @@ why it matters; nothing here is promised. Pilots that found an item are in
 
 ## Simulation (each item turns UNKNOWN into values)
 
-- Sets and frozensets (`{...}`, `set()`, `in`, `add`, set operations).
-- Generators and `yield`, `@contextmanager`.
+The fourth pilot (153 repositories, 446 pull requests), rerun after the
+module-state, mutation-analysis, set, closure, generator and async work
+(unknown cases 63.7% -> 53.5%), ranks the first reason a run became
+unknown; the top ones, by explored cases:
+
+- Module-level names that are not constants (93k cases, 119 repositories):
+  mostly imported stdlib modules used for environment state (`os`, `sys`,
+  `re`) and module objects built by code that is not a constructor call
+  with constant arguments. Next: stub dimensions for `sys.platform`,
+  `os.name`, `os.environ` in Explore.
+- A callee that stops early and may change a mutable object it received
+  (82k, 98): the mutation analysis is conservative about objects passed to
+  calls it cannot resolve. Only the code after the stop is checked now.
+- Generators that may change state (28k, 56): the same analysis decides;
+  finer tracking of what a generator changes would let more of them run.
+- Methods that need an object receiver (25k, 80) and boundary calls
+  without stubs (26k, 84).
+- Iterating a set where order matters: CPython's hash order (and string
+  hash randomization) would have to be modeled; order-independent set
+  operations are simulated.
+
+- Generator `send()`/`throw()`; `@contextmanager` in a `with` of several
+  items or through `ExitStack` (a one-item `with`, an Explore entry and
+  lazily run stateful generators are simulated).
 - Methods built by factories at class level (`visit_Add = binop("+")` in
   jinja).
-- `global` and module-level caches.
-- Exception objects for errors the evaluator raises itself (today only
-  exceptions raised by the analyzed code are objects, because the evaluator's
-  messages may differ from CPython's), and attributes of custom exception
-  classes.
+- Module-level caches filled at import by code that is not a constructor
+  call with constant arguments.
+- Exception objects for the remaining errors the evaluator raises itself
+  (those whose wording is not yet checked against CPython), and attributes
+  set by custom exception constructors beyond `args`.
+- `await`, `yield` and decorators with arguments defined outside the
+  analyzed code (each 6-8k cases in the fourth pilot).
 - Aware datetimes and `tzinfo` subclasses (dateutil).
 - `getattr` on str and other builtin values, `hasattr` beyond objects.
-- More of the standard library: `re`, `collections` (`defaultdict`,
-  `Counter`, `OrderedDict`), `itertools`, `json`, `os.path` (pure parts).
-- `async` functions (run as plain coroutines without an event loop).
+- More of the standard library: `ChainMap`, `fractions.Fraction`,
+  `urllib.parse`, `pathlib.Path`, `array`; `sort_keys` with keys of mixed
+  kinds (CPython's error text depends on its sort's comparison order).
+  (`re`, the pure parts of `os.path`, `namedtuple()`, `map()` over several
+  iterables, `io.StringIO`/`BytesIO` and `inspect.signature` are done.)
+- `asyncio` beyond `sleep` and the primitives of one task (`gather`,
+  tasks), `async for`, `@asynccontextmanager`.
+- Subclasses of builtin types (`class S(str)`), `__mro__`, classes defined
+  inside functions, `setattr` on classes, `__getattr__`.
+- Explore builds a str for parameters used as `pathlib.Path` or as a
+  dict through an attribute (`self.cfg.get(...)` on a stub result):
+  `str.get()/exists()/resolve() with these arguments` in the sixth pilot.
+- `id()`, `dir()`, `vars()`, `open()` and `input()` stay unknown (the
+  sixth pilot: about 5,000 cases).
 
 ## Explore
 
 - Parameters typed with classes whose constructors take other complex
   objects (click's and flask's `Context`, httpx's `Client`): build them
-  recursively, or from fields like a dataclass.
+  recursively. Explore can already generate bounded field-based inputs for
+  some plain method receivers with unchanged initialization.
 - Unannotated parameters used as objects (`p.attr`, `with p:`): avoid
   generating numbers for them.
 - Functions added or removed by the change: show sample outputs of the one
   version instead of skipping them.
-- Smarter sampling for large grids (pairwise coverage) and a per-run time
-  budget in the browser.
-- Explore more than 40 functions per run, prioritized by distance from the
-  change.
+- Add a per-run time budget in the browser. Large grids now sample pairs
+  within the existing case budget.
+- PyCG's call graph dominates the time on large repositories (18 of 446
+  runs hit the 4-minute limit in the fourth pilot): cache it per commit or
+  build it only for the modules a change reaches.
+- Extend caller replay to receiver fields, local aliases, more argument
+  expressions, and recursive call groups.
+- Mined inputs: also mine instance-method calls whose receiver class is
+  known (`Thing(...).method(1)`), fixture return values, and non-literal
+  arguments built from constructors with literal arguments.
 
 ## Analysis
 
@@ -67,7 +107,8 @@ why it matters; nothing here is promised. Pilots that found an item are in
 
 ## Quality
 
-- Raise line coverage of the evaluator and exploration (about 70% at v0.5)
-  with more CPython differential cases.
+- Raise line coverage of the evaluator and exploration with more CPython
+  differential cases: add modules to `tests/batteries/` (each lists
+  `CASES`; the test compares every case with CPython).
 - Run the pilots (docs/PILOT.md) as a regression suite: same findings, no
   new false differences, timings.

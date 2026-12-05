@@ -6,7 +6,7 @@
 [![Downloads](https://static.pepy.tech/badge/ripplediff)](https://pepy.tech/project/ripplediff)
 [![Downloads/month](https://img.shields.io/pypi/dm/ripplediff)](https://pypistats.org/packages/ripplediff)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/LICENSE)
-[![Coverage](https://img.shields.io/badge/coverage-77%25-yellowgreen)](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/TEST_PLAN.md)
+[![Coverage](https://img.shields.io/badge/coverage-80%25-yellowgreen)](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/TEST_PLAN.md)
 [![No LLM](https://img.shields.io/badge/runtime-no%20LLM-lightgrey)](#how-this-project-is-built)
 
 **Interactive behavioral diff for Python pull requests.** RippleDiff compares two Git commits and shows what the change does, not only which lines moved: who calls the changed code, where its values flow, and which inputs now produce a different result, branch or exception. It never runs the analyzed code, needs no LLM and writes one offline HTML report.
@@ -40,7 +40,22 @@ Open `ripplediff-report/report.html` in a browser. The directory also holds `ana
 - **Before/after values.** A scenario runs an entry function in both versions with your inputs and records every intermediate value and branch. The report recomputes it in the browser as you edit inputs.
 - **Explore.** `--explore` (or the report's *Explore all functions* button) generates inputs for the changed functions, their callers and callees: boundary numbers from the code and their neighbours, strings the code compares against, Enum members, dataclass fields, dates, containers, and return values for calls it cannot simulate. It runs each case on both versions and lists the inputs whose output, branch or exception differs.
 
-Explore on humanize [#173](https://github.com/python-humanize/humanize/pull/173) found the regression the PR introduced, without a single scenario: `naturaldelta(timedelta(days=-1, seconds=86399))` returns `'a day'` before and `'a second'` after. Pilots on 14 open-source projects are in [docs/PILOT.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/PILOT.md).
+Explore on humanize [#173](https://github.com/python-humanize/humanize/pull/173) found the regression the PR introduced, without a single scenario: `naturaldelta(timedelta(days=-1, seconds=86399))` returns `'a day'` before and `'a second'` after.
+
+## Tested on real code
+
+RippleDiff has been run on about 2,660 merged pull requests from about 1,270 open-source Python projects, without executing any of their code ([docs/PILOT.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/PILOT.md)):
+
+| Pilot | Projects | Pull requests | Explored cases | UNKNOWN |
+|---|---|---|---|---|
+| humanize, semver, dateutil, requests, ten projects of different kinds | 14 | 35 | | |
+| Regression suite (rerun after every change) | 153 | 446 | 484,953 | 52.7% → 43.6% |
+| 110 other libraries | 110 | 330 | 387,142 | 44.1% |
+| 1,000 repositories from GitHub search | 948 | 1,852 | 1,204,883 | 48.0%* |
+
+UNKNOWN is the share of explored cases that the evaluator could not finish on one of the versions. It never turns into a guess: the case is reported as unknown with its reason. \*Measured before the fixes that pilot led to; 200 of its repositories rerun afterwards went from 50.4% to 48.6%. The output and error changes that each rerun adds are checked against the code, and the false ones found so far were fixed ([`scripts/pilot/check.py`](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/scripts/pilot/check.py)).
+
+The evaluator is checked against CPython: 1,717 cases in 55 battery files (about 1,600 Python functions and classes, from arithmetic to generators, objects and `match`) run in both and must give the same value and exception type, and a differential fuzzer generates random functions and compares them the same way. The Rust test suite has 27 unit, 91 CLI and 2 report tests plus a browser end-to-end test of the offline report; line coverage is 80.5% (89% of functions; [docs/TEST_PLAN.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/TEST_PLAN.md)).
 
 ## How it works
 
@@ -70,7 +85,7 @@ Exit codes: `0` report written (the analysis may be partial, see `completeness`)
 
 ## Options
 
-`--base <ref>` (required), `--head <ref>` (default `HEAD`), `--comparison merge-base|direct`, `--repo <dir>`, `--source-root <dir>`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files), `--symbol <name>`, `--scenario <file>`, `--explore`, `--explore-cases <n>` (default 64), `--graph scope|full`, `--max-nodes <n>`, `--no-html`, `--artifact-url <https URL>`, `--strict`. `ripplediff analyze --help` describes each.
+`--base <ref>` (required), `--head <ref>` (default `HEAD`), `--comparison merge-base|direct`, `--repo <dir>`, `--source-root <dir>`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files), `--symbol <name>`, `--scenario <file>`, `--explore`, `--explore-cases <n>` (default 64), `--explore-functions <n>` (default 100), `--graph scope|full`, `--max-nodes <n>`, `--no-html`, `--artifact-url <https URL>`, `--strict`. `ripplediff analyze --help` describes each.
 
 ## Limitations
 

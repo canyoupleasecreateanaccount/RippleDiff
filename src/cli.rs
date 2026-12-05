@@ -122,10 +122,17 @@ pub struct AnalyzeArgs {
     /// Most generated cases per function with --explore.
     #[arg(long, default_value_t = simulation::explore::DEFAULT_MAX_CASES)]
     pub explore_cases: usize,
+    /// Most functions explored with --explore (changed functions first,
+    /// then the nearest callers and callees). Functions skipped for an
+    /// unsupported parameter or class do not count.
+    #[arg(long, default_value_t = DEFAULT_EXPLORED_FUNCTIONS)]
+    pub explore_functions: usize,
 }
 
 /// Most functions explored with --explore.
-const MAX_EXPLORED_FUNCTIONS: usize = 40;
+const DEFAULT_EXPLORED_FUNCTIONS: usize = 100;
+/// Evaluation steps all explorations of one run may spend together.
+const MAX_RUN_EXPLORE_STEPS: u64 = 150_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum GraphArg {
@@ -579,6 +586,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let change_sets =
         analysis::change_sets::group(&changed, &impacts, &value_impacts, &scenario_runs);
     let mut explorations = Vec::new();
+    let mut explore_samples = simulation::explore::samples::Samples::new();
     if args.explore {
         // Stub values from saved scenarios are kept fixed.
         let mut fixed = std::collections::BTreeMap::new();
@@ -589,82 +597,160 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 }
             }
         }
-        // Changed functions first, then the callees and callers they reach.
-        let mut entries: BTreeMap<String, u8> = BTreeMap::new();
+        // Give the budget first to changed functions, then to their nearest
+        // callers. Callees that receive changed values use any remaining slots.
+        let mut relevant = BTreeMap::new();
+        let mut include = |symbol: &str, priority: (u8, u32)| {
+            let current = relevant.entry(symbol.to_owned()).or_insert(priority);
+            *current = (*current).min(priority);
+        };
+        let changed_functions: BTreeSet<&str> = changed
+            .iter()
+            .filter(|c| c.kind == model::NodeKind::Function)
+            .map(|c| c.symbol.as_str())
+            .collect();
+        for &symbol in &changed_functions {
+            include(symbol, (0, 0));
+        }
         for set in &change_sets {
-            // The changed functions, their callers and the callees that
-            // receive a changed value: not everything else in scope.
-            let mut relevant: BTreeMap<&String, u8> =
-                set.changed_symbols.iter().map(|s| (s, 0)).collect();
             for i in impacts
                 .iter()
                 .filter(|i| set.changed_symbols.contains(&i.changed_symbol))
             {
                 for c in &i.callees {
-                    relevant.entry(&c.symbol).or_insert(1);
+                    if set.scope_functions.contains(&c.symbol) {
+                        include(&c.symbol, (2, 0));
+                    }
                 }
                 for c in &i.callers {
-                    relevant.entry(&c.symbol).or_insert(2);
-                }
-            }
-            for f in set
-                .scope_functions
-                .iter()
-                .filter(|f| relevant.contains_key(f))
-            {
-                // Tests, examples and benchmarks exercise the code; they are
-                // not behavior to compare.
-                if simulation::explore::is_test_or_example(f) {
-                    continue;
-                }
-                let has_flow =
-                    before.flow.functions.contains(f) || after.flow.functions.contains(f);
-                let callable = (!before.is_method(f) && !after.is_method(f))
-                    || simulation::explore::method_kind(&after, f).is_some()
-                    || simulation::explore::method_kind(&before, f).is_some();
-                if has_flow && callable {
-                    let p = relevant[f];
-                    let e = entries.entry(f.clone()).or_insert(p);
-                    *e = (*e).min(p);
+                    if set.scope_functions.contains(&c.symbol) {
+                        include(&c.symbol, (1, c.distance));
+                    }
                 }
             }
         }
-        if entries.len() > MAX_EXPLORED_FUNCTIONS {
-            diagnostics.push(Diagnostic {
-                code: "RD501",
-                severity: Severity::Info,
-                message: format!(
-                    "explored the first {MAX_EXPLORED_FUNCTIONS} of {} functions",
-                    entries.len()
-                ),
-                snapshot: None,
-                path: None,
-            });
-        }
-        let mut entries: Vec<(String, u8)> = entries.into_iter().collect();
-        entries.sort_by_key(|(_, p)| *p);
-        let mut entries: Vec<String> = entries
-            .into_iter()
-            .map(|(f, _)| f)
-            .take(MAX_EXPLORED_FUNCTIONS)
+        // A nested function runs only inside its enclosing call: explore the
+        // outermost enclosing function instead (same priority).
+        let nested_owner = |symbol: &str| -> Option<String> {
+            let mut owner = None;
+            let mut cur = symbol;
+            while let Some((parent, _)) = cur.rsplit_once('.') {
+                if before.function(parent).is_some() || after.function(parent).is_some() {
+                    owner = Some(parent.to_owned());
+                    cur = parent;
+                } else {
+                    break;
+                }
+            }
+            owner
+        };
+        let nested: Vec<(String, (u8, u32), String)> = relevant
+            .iter()
+            .filter_map(|(s, p)| nested_owner(s).map(|o| (s.clone(), *p, o)))
             .collect();
-        entries.sort();
-        for entry in entries {
-            explorations.push(simulation::explore::explore(
+        for (symbol, priority, owner) in nested {
+            relevant.remove(&symbol);
+            explorations.push(model::Exploration::skipped(
+                &symbol,
+                format!("a nested function: explored through {owner}"),
+            ));
+            let current = relevant.entry(owner).or_insert(priority);
+            *current = (*current).min(priority);
+        }
+        let mut entries = Vec::new();
+        for (entry, priority) in relevant {
+            let is_changed = changed_functions.contains(entry.as_str());
+            let has_flow =
+                before.flow.functions.contains(&entry) || after.flow.functions.contains(&entry);
+            if !has_flow && !is_changed {
+                continue;
+            }
+            let non_product = simulation::explore::is_test_or_example(&entry);
+            if non_product && !is_changed {
+                continue;
+            }
+            let skipped = if non_product {
+                Some(
+                    "tests, examples, docs and benchmarks are outside the exploration scope".into(),
+                )
+            } else if !has_flow {
+                Some("the function has no modeled body".into())
+            } else if (before.is_method(&entry) || after.is_method(&entry))
+                && simulation::explore::method_kind(&after, &entry).is_none()
+                && simulation::explore::method_kind(&before, &entry).is_none()
+            {
+                Some(simulation::explore::method_skip_reason(
+                    &before, &after, &entry,
+                ))
+            } else {
+                None
+            };
+            if let Some(reason) = skipped {
+                explorations.push(model::Exploration::skipped(&entry, reason));
+            } else {
+                entries.push((entry, priority));
+            }
+        }
+        entries.sort_by(|(left, p), (right, q)| p.cmp(q).then_with(|| left.cmp(right)));
+        let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
+        let mut replay = simulation::explore::Replay::new(&before, &after, &entries);
+        // Inputs the repository itself passes (tests, call sites).
+        explore_samples = simulation::explore::samples::mine(
+            after_snap.dir.path(),
+            &after_snap.files,
+            &entries,
+            &after,
+        );
+        let samples = &explore_samples;
+        let max_functions = args.explore_functions.max(1);
+        let (mut explored, mut steps, mut omitted) = (0usize, 0u64, 0usize);
+        for entry in replay.order(&entries) {
+            if explored >= max_functions || steps >= MAX_RUN_EXPLORE_STEPS {
+                omitted += 1;
+                explorations.push(model::Exploration::skipped(
+                    &entry,
+                    if explored >= max_functions {
+                        format!("the {max_functions}-function exploration budget was exhausted (--explore-functions)")
+                    } else {
+                        "the run's exploration step budget was exhausted".into()
+                    },
+                ));
+                continue;
+            }
+            let exploration = simulation::explore::explore_with_inputs(
                 &before,
                 &after,
                 &entry,
                 &fixed,
                 args.explore_cases.min(simulation::explore::HARD_MAX_CASES),
-            )?);
+                replay.inputs_for(&entry),
+                samples.get(&entry),
+            )?;
+            steps += simulation::explore::spent_steps();
+            if exploration.skipped.is_none() {
+                explored += 1;
+            }
+            replay.observe(&exploration);
+            explorations.push(exploration);
         }
+        if omitted > 0 {
+            diagnostics.push(Diagnostic {
+                code: "RD501",
+                severity: Severity::Info,
+                message: format!("explored {explored} functions; {omitted} more were left out by the exploration budget"),
+                snapshot: None,
+                path: None,
+            });
+        }
+        explorations.sort_by(|a, b| a.entry.cmp(&b.entry));
         diagnostics.sort();
         diagnostics.dedup();
     }
     let changed_symbols: BTreeSet<String> = changed.iter().map(|c| c.symbol.clone()).collect();
     let keep_before: BTreeSet<String> = scope_before.union(&changed_symbols).cloned().collect();
     let keep_after: BTreeSet<String> = scope_after.union(&changed_symbols).cloned().collect();
-    let bundles = (before.bundle(&keep_before), after.bundle(&keep_after));
+    let mut bundles = (before.bundle(&keep_before), after.bundle(&keep_after));
+    bundles.1.samples = simulation::explore::samples::to_source(&explore_samples);
     let mut before_graph = before.graph;
     before_graph.sha = base_sha.clone();
     add_flow(
@@ -984,6 +1070,67 @@ mod tests {
                 .all(|m| m.name != "shop.other" && m.name != "shop.audit"),
             "{:?}",
             data.modules.iter().map(|m| &m.name).collect::<Vec<_>>()
+        );
+    }
+
+    /// Module names computed from their expressions (a factory call, an
+    /// instance of a class) in another module: the bundle carries that
+    /// module and simulates as the snapshot does.
+    #[test]
+    fn bundle_carries_module_expressions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let pkg = repo.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("__init__.py"), "").unwrap();
+        std::fs::write(
+            pkg.join("tables.py"),
+            "class Flag:\n    def __init__(self, v):\n        self.v = v\n\n\ndef build(n):\n    return {i: i * i for i in range(n)}\n\n\nTABLE = build(5)\nON = Flag(True)\nFLAGS = {True: ON, False: Flag(False)}\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let api = |op: &str| {
+            format!(
+                "from pkg import tables\nfrom pkg.tables import TABLE, FLAGS\n\n\ndef lookup(n, b):\n    mod = tables\n    return TABLE.get(n) {op} 1, FLAGS[b].v, mod.build(3)[2], mod.__name__\n"
+            )
+        };
+        std::fs::write(pkg.join("api.py"), api("+")).unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        std::fs::write(pkg.join("api.py"), api("-")).unwrap();
+        git(&["commit", "-qam", "head"]);
+        let l = load(&repo, "HEAD~1", "HEAD", ModeArg::Direct, ".").unwrap();
+        let entry: BTreeSet<String> = ["pkg.api.lookup".to_owned()].into();
+        let roundtrip = |b: BundleData| {
+            SimBundle::from_data(serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap())
+                .unwrap()
+        };
+        let bb = roundtrip(l.before.bundle(&entry));
+        let ba = roundtrip(l.after.bundle(&entry));
+        let spec = simulation::parse(
+            r#"{"scenario_version": "0.1", "id": "t", "entry": "pkg.api.lookup", "inputs": {"n": 3, "b": false}}"#,
+            "test",
+        )
+        .unwrap();
+        let native =
+            serde_json::to_value(simulation::run(&spec, &l.before, &l.after).unwrap()).unwrap();
+        let bundled = serde_json::to_value(simulation::run(&spec, &bb, &ba).unwrap()).unwrap();
+        assert_eq!(native, bundled);
+        let text = native.to_string();
+        assert!(
+            text.contains("(10, False, 4, 'pkg.tables')")
+                && text.contains("(8, False, 4, 'pkg.tables')"),
+            "{text}"
         );
     }
 }

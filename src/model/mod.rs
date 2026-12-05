@@ -1,4 +1,4 @@
-//! Public report model (`analysis.json`), schema version 0.5.
+//! Public report model (`analysis.json`), schema version 0.6.
 //!
 //! Language-neutral and serialized independently of internal indexes
 //! (SDD §8). All collections are sorted before serialization so identical
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: &str = "0.5";
+pub const SCHEMA_VERSION: &str = "0.6";
 
 #[derive(Serialize, Debug)]
 pub struct AnalysisReport {
@@ -366,7 +366,10 @@ impl TypedValue {
         use crate::languages::python::value::Value;
         TypedValue {
             ty: v.type_tag(),
-            repr: v.to_string(),
+            repr: match v {
+                Value::Gen(g) => gen_repr(v, &g.borrow()),
+                _ => v.to_string(),
+            },
             text: match v {
                 Value::Str(s) => Some(s.to_string()),
                 Value::Decimal(_) | Value::Date(_) | Value::DateTime(_) | Value::TimeDelta(_) => {
@@ -389,7 +392,9 @@ impl TypedValue {
                 | Value::Decimal(_)
                 | Value::Date(_)
                 | Value::DateTime(_)
-                | Value::TimeDelta(_) => Some(crate::simulation::to_json(v).to_string()),
+                | Value::Bytes(_)
+                | Value::TimeDelta(_) => crate::simulation::representable(v)
+                    .then(|| crate::simulation::to_json(v).to_string()),
                 _ => None,
             },
         }
@@ -576,17 +581,22 @@ pub struct ExploreCase {
     pub stubs: BTreeMap<String, TypedValue>,
     pub before: CaseResult,
     pub after: CaseResult,
+    /// Both versions returned values and those values differ.
     pub output_changed: bool,
     pub branch_changed: bool,
     /// An exception in only one version, or different exceptions.
     pub error_changed: bool,
-    /// Either version could not be evaluated (unknown or absent).
+    /// Both versions raised the same exception type.
+    pub same_error: bool,
+    /// One side is missing, evaluation stopped, or the returned values cannot be compared.
     pub unknown: bool,
 }
 
 #[derive(Serialize, Debug, Clone, Default)]
 pub struct ExploreCounts {
+    /// Cases with equal returned values and no change in branch.
     pub same: u32,
+    pub same_error: u32,
     pub output_changed: u32,
     pub branch_changed: u32,
     pub error_changed: u32,
@@ -604,4 +614,52 @@ pub struct Exploration {
     pub combinations: u64,
     pub counts: ExploreCounts,
     pub cases: Vec<ExploreCase>,
+}
+
+impl Exploration {
+    pub(crate) fn skipped(entry: &str, reason: String) -> Self {
+        Self {
+            entry: entry.to_owned(),
+            skipped: Some(reason),
+            dimensions: Vec::new(),
+            combinations: 0,
+            counts: ExploreCounts::default(),
+            cases: Vec::new(),
+        }
+    }
+}
+
+/// A generator's repr with what is left of it (items and end), so two
+/// results that differ only there do not read the same in the report.
+fn gen_repr(
+    v: &crate::languages::python::value::Value,
+    g: &crate::languages::python::value::GenState,
+) -> String {
+    use crate::languages::python::value::GenEnd;
+    let head = v.to_string();
+    if g.lazy.is_some() {
+        return head;
+    }
+    let rest = &g.items[g.pos.min(g.items.len())..];
+    let mut out = head;
+    if !rest.is_empty() {
+        let shown: Vec<String> = rest.iter().take(5).map(|x| x.to_string()).collect();
+        out.push_str(&format!(
+            " yielding {}{}",
+            shown.join(", "),
+            if rest.len() > 5 {
+                format!(" (+{} more)", rest.len() - 5)
+            } else {
+                String::new()
+            }
+        ));
+    }
+    let then = if rest.is_empty() { " " } else { ", then " };
+    match &g.end {
+        GenEnd::Done => {}
+        GenEnd::Raise(ty, msg) if msg.is_empty() => out.push_str(&format!("{then}raising {ty}")),
+        GenEnd::Raise(ty, msg) => out.push_str(&format!("{then}raising {ty}: {msg}")),
+        GenEnd::Unknown(_) => out.push_str(&format!("{then}unknown")),
+    }
+    out
 }

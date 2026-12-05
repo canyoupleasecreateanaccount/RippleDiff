@@ -6510,6 +6510,274 @@ fn keys_with_their_own_hash_do_not_vanish() {
     assert_eq!(direct["result"]["repr"], "True", "{direct}");
 }
 
+const OVERLOADS: &str = r#"
+import typing
+from typing import overload
+
+
+class Loader:
+    @overload
+    @classmethod
+    def open(cls, name: str, paths=..., *, transformer: int, **options) -> int: ...
+
+    @overload
+    @classmethod
+    def open(cls, name: str, paths=..., **options) -> str: ...
+
+    @classmethod
+    def open(cls, name, paths="", **options):
+        if not name:
+            raise IOError("Cannot find grammar in given paths")
+        return (name, len(paths), sorted(options))
+
+
+@typing.overload
+def pick(value: int) -> int: ...
+
+
+@typing.overload
+def pick(value: int, flag: bool) -> str: ...
+
+
+def pick(value, flag=False):
+    if flag:
+        return str(value)
+    return value + 1
+
+
+def use(n):
+    return (pick(n), Loader.open("g", n=n))
+"#;
+
+/// `@typing.overload` stubs are declarations for type checkers: the
+/// definition after them is the function. Adding the stubs does not
+/// change what the function does, and the function is one definition,
+/// not several possible ones.
+#[test]
+fn overload_stubs_are_not_definitions() {
+    let stubs = regex_lite_strip_overloads(OVERLOADS);
+    assert!(!stubs.contains("@overload") && !stubs.contains("@typing.overload"));
+    let after = OVERLOADS.replace("value + 1", "value + 2");
+    let repo = scenario_repo(&stubs, &after);
+    let out = tempfile::tempdir().unwrap();
+    let specs = [
+        ("m.pick", serde_json::json!({"value": 2})),
+        ("m.Loader.open", serde_json::json!({"name": "g"})),
+        ("m.Loader.open", serde_json::json!({"name": ""})),
+        ("m.use", serde_json::json!({"n": 2})),
+    ];
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (i, (entry, inputs)) in specs.iter().enumerate() {
+        let spec = serde_json::json!({
+            "scenario_version": "0.1",
+            "id": format!("s{i}"),
+            "entry": entry,
+            "inputs": inputs,
+        });
+        files.push(write_scenario(out.path(), &format!("s{i}.json"), &spec));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let runs = &r["scenario_runs"];
+    assert_eq!(runs[0]["before"]["result"]["repr"], "3", "{}", runs[0]);
+    assert_eq!(runs[0]["after"]["result"]["repr"], "4", "{}", runs[0]);
+    for side in ["before", "after"] {
+        assert_eq!(
+            runs[1][side]["result"]["repr"], "('g', 0, [])",
+            "{}",
+            runs[1]
+        );
+        assert!(
+            runs[2][side]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Cannot find grammar"),
+            "{}",
+            runs[2]
+        );
+    }
+    assert_eq!(
+        runs[3]["after"]["result"]["repr"], "(4, ('g', 0, ['n']))",
+        "{}",
+        runs[3]
+    );
+    assert!(
+        !r["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "RD201"),
+        "{}",
+        r["diagnostics"]
+    );
+}
+
+/// The module without its `@overload` stubs (a stub is a decorated `def`
+/// whose body is `...` on the same line).
+fn regex_lite_strip_overloads(source: &str) -> String {
+    let mut out = Vec::new();
+    let mut skip = false;
+    for line in source.lines() {
+        let t = line.trim_start();
+        if t == "@overload" || t == "@typing.overload" {
+            skip = true;
+            continue;
+        }
+        if skip {
+            if t.starts_with("def ") {
+                skip = false;
+            }
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n") + "\n"
+}
+
+const REGISTERING: &str = r#"
+_modes = {}
+
+
+def wrap_mode(function):
+    _modes[function.__name__.upper()] = function
+    return function
+
+
+def named(name, kind=None):
+    def deco(f):
+        _modes[name] = (f, kind)
+        return f
+    return deco
+
+
+def sometimes(f):
+    if _modes:
+        return None
+    return f
+
+
+def rebinds(f):
+    _modes["x"] = f
+    f = len
+    return f
+
+
+@wrap_mode
+def grid(n):
+    return n + 1
+
+
+@named("vertical", kind=dict)
+def vertical(n):
+    return n + 1
+
+
+@sometimes
+def maybe(n):
+    return n + 1
+
+
+@rebinds
+def other(n):
+    return n + 1
+
+
+def passes(f):
+    def inner(*args, **kwargs):
+        return f(*args, **kwargs)
+    return inner
+
+
+@wrap_mode
+def keyed(n, **options):
+    return (n + 1, options["k"])
+
+
+@passes
+def passed(n, **options):
+    return (n + 1, options["k"])
+
+
+def name_of(n):
+    return (grid.__name__, n + 1)
+
+
+def has_flag(n):
+    return (hasattr(vertical, "flag"), n + 1)
+"#;
+
+/// A decorator of the analyzed code that gives back the function it is
+/// given on every path (`return f`), or a call that returns such a
+/// decorator, does not stop a run when the rest of its body cannot be
+/// followed: the function is the same one. Its attributes are then not
+/// known, and a decorator that may return something else still stops
+/// the run.
+#[test]
+fn decorators_that_give_back_the_function_do_not_stop_a_run() {
+    let after = REGISTERING.replace("n + 1", "n + 2");
+    let repo = scenario_repo(REGISTERING, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = [
+        ("grid", Ok("4")),
+        ("vertical", Ok("4")),
+        ("maybe", Err("decorator @sometimes could not be applied")),
+        ("other", Err("decorator @rebinds could not be applied")),
+        ("name_of", Err("the attributes of a function are not known")),
+        (
+            "has_flag",
+            Err("the attributes of a function are not known"),
+        ),
+    ];
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (i, (entry, _)) in entries.iter().enumerate() {
+        let spec = serde_json::json!({
+            "scenario_version": "0.1",
+            "id": format!("s{i}"),
+            "entry": format!("m.{entry}"),
+            "inputs": {"n": 2},
+        });
+        files.push(write_scenario(out.path(), &format!("s{i}.json"), &spec));
+    }
+    // The items of `**options` are keyword arguments of their own, also
+    // when the function is called through what its decorators made.
+    for entry in ["keyed", "passed"] {
+        let spec = serde_json::json!({
+            "scenario_version": "0.1",
+            "id": entry,
+            "entry": format!("m.{entry}"),
+            "inputs": {"n": 2, "options": {"k": 5}},
+        });
+        files.push(write_scenario(out.path(), &format!("{entry}.json"), &spec));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    for i in [entries.len(), entries.len() + 1] {
+        let side = &r["scenario_runs"][i]["after"];
+        assert_eq!(side["result"]["repr"], "(4, 5)", "{side}");
+    }
+    for (i, (entry, expected)) in entries.iter().enumerate() {
+        let side = &r["scenario_runs"][i]["after"];
+        match expected {
+            Ok(repr) => {
+                assert_eq!(side["result"]["repr"], *repr, "{entry}: {side}");
+                // The run says what it did not follow.
+                assert!(
+                    side["diagnostics"].as_array().unwrap().iter().any(|d| d
+                        .as_str()
+                        .unwrap()
+                        .contains("gives back the function it is given")),
+                    "{entry}: {side}"
+                );
+            }
+            Err(part) => {
+                assert_eq!(side["status"], "UNKNOWN", "{entry}: {side}");
+                assert!(
+                    side["reason"].as_str().unwrap().contains(part),
+                    "{entry}: {side}"
+                );
+            }
+        }
+    }
+}
+
 /// A class of the analyzed code with a base class outside it: the base's
 /// constructor does not stop the run, and what the object inherits is a
 /// value from outside, never an `AttributeError` the evaluator made up.

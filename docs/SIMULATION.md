@@ -212,6 +212,17 @@ the analyzed code and identity decorators (`functools.wraps`,
 name, or else the inputs no named parameter takes; Explore keeps a
 parameter with a default that only one version has at its default.
 
+A decorator of the analyzed code that gives back the function it is given
+whatever else it does (its last statement and every other `return` is
+`return f`, and nothing binds `f` again), or a call that returns such a
+function (`@register("name")`), does not stop a run when the rest of its
+body cannot be followed (a registry at module level, an outside call):
+the decorated name is that same function. The attributes of the function
+(`f.__name__`, `hasattr(f, "flag")`) are then UNKNOWN, since the part
+that was not followed may have set them, and the run notes what it did
+not follow. A decorator that may return something else stops the run as
+before.
+
 Classes: `super()` in classes with single inheritance, explicit
 `Base.method(self, ...)`, `metaclass=ABCMeta`, exception classes (`class
 ParseError(ValueError)`, matched by `except` through their bases), `@dataclass` (generated `__init__`, `__eq__`, `__repr__`,

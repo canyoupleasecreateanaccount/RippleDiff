@@ -1929,14 +1929,17 @@ impl<'s> Interp<'s> {
         r
     }
 
-    /// `install.is_idempotent`: an attribute the decorators of a
-    /// module-level function set on what they return.
-    fn decorator_attr(
-        &mut self,
-        fv: &value::FuncVal,
-        name: &str,
-        depth: usize,
-    ) -> R<Option<Value>> {
+    /// `install.is_idempotent`: an attribute code set on a function, on
+    /// the value itself or on what the decorators of a module-level
+    /// function return. `None` when no code set it, `Some(None)` when
+    /// that is not known.
+    fn func_attr(&mut self, fv: &value::FuncVal, name: &str, depth: usize) -> R<Option<Val>> {
+        if fv.attrs_unknown() {
+            return Ok(Some(self.unknown(FUNC_ATTRS_WHY)));
+        }
+        if let Some(v) = fv.attr(name) {
+            return Ok(Some(Some(v)));
+        }
         let decorated = !fv.raw
             && fv.bound.is_none()
             && fv.captured.is_empty()
@@ -1951,7 +1954,8 @@ impl<'s> Interp<'s> {
             return Ok(None);
         }
         Ok(match self.decorated(&fv.symbol, depth)? {
-            Ok(Value::Func(d)) => d.attr(name),
+            Ok(Value::Func(d)) if d.attrs_unknown() => Some(self.unknown(FUNC_ATTRS_WHY)),
+            Ok(Value::Func(d)) => d.attr(name).map(Some),
             _ => None,
         })
     }
@@ -1981,8 +1985,31 @@ impl<'s> Interp<'s> {
             if is_method_kind_decorator(&d.expression) {
                 continue;
             }
-            match self.decorate_static(&module_name, &d.expression, value, depth)? {
+            let first = self.first_cause.clone();
+            let (calls, logged) = (self.unknown_calls.len(), self.external_log.len());
+            match self.decorate_static(&module_name, &d.expression, value.clone(), depth)? {
                 Some(v) => value = v,
+                // A decorator that registers the function and gives it
+                // back: the function is the same one, whatever else the
+                // decorator did.
+                None if self.hands_back(&module_name, &d.expression)
+                    && matches!(value, Value::Func(_)) =>
+                {
+                    if let Value::Func(fv) = &value {
+                        fv.set_attr(value::FUNC_ATTRS_UNKNOWN, Value::None);
+                    }
+                    let why = self.reason.take();
+                    // What the decorator did happened at import time and
+                    // is no part of this run.
+                    self.first_cause = first;
+                    self.unknown_calls.truncate(calls);
+                    self.external_log.truncate(logged);
+                    self.notes.insert(format!(
+                        "decorator @{} gives back the function it is given; what else it does was not followed{}",
+                        &module.text[d.expression.range()],
+                        why.map(|w| format!(" ({w})")).unwrap_or_default()
+                    ));
+                }
                 // `self.reason` holds why the decorator gave no value.
                 None => return Ok(Err(module.text[d.expression.range()].to_owned())),
             }
@@ -2004,6 +2031,30 @@ impl<'s> Interp<'s> {
                 .insert(symbol.to_owned(), value.clone());
         }
         Ok(Ok(value))
+    }
+
+    /// Whether the decorator `expr` is a function of the analyzed code
+    /// that always gives back the function it is given (`@register`), or
+    /// a call of one that returns such a function (`@register("name")`).
+    fn hands_back(&self, module: &str, expr: &Expr) -> bool {
+        let (head, call) = match expr {
+            Expr::Call(c) => (c.func.as_ref(), true),
+            other => (other, false),
+        };
+        let Some(full) = dotted(head).and_then(|p| self.snap.enums().resolve(module, &p)) else {
+            return false;
+        };
+        if self.snap.is_method(&full) {
+            return false;
+        }
+        let Some((def, _, _)) = self.snap.function(&full) else {
+            return false;
+        };
+        if call {
+            returns_identity_decorator(def)
+        } else {
+            returns_first_parameter(def)
+        }
     }
 
     /// `__qualname__` of the function `symbol`: its path inside its
@@ -2035,6 +2086,7 @@ impl<'s> Interp<'s> {
     /// `__qualname__` of a function or class value, when it is known.
     pub(super) fn qualname_of(&self, v: &Value) -> Option<Value> {
         match v {
+            Value::Func(fv) if fv.attrs_unknown() => None,
             Value::Func(fv) => fv.attr("__qualname__").or_else(|| {
                 (fv.partial.is_empty() && fv.partial_kwargs.is_empty())
                     .then(|| self.qualname(&fv.symbol))
@@ -2057,6 +2109,9 @@ impl<'s> Interp<'s> {
         let Value::Func(fv) = v else {
             return None;
         };
+        if fv.attrs_unknown() {
+            return None;
+        }
         if let Some(d) = fv.attr("__doc__") {
             return Some(d);
         }
@@ -2202,12 +2257,30 @@ impl<'s> Interp<'s> {
                     return Ok(self.unknown(why));
                 }
             };
+            // The decorators gave back the function itself: it runs with
+            // the binding as it is.
+            let itself = matches!(&value, Value::Func(fv)
+                if fv.raw
+                    && fv.symbol == symbol
+                    && fv.bound.is_none()
+                    && fv.captured.is_empty()
+                    && fv.lambda.is_none()
+                    && fv.partial.is_empty()
+                    && fv.partial_kwargs.is_empty());
+            if itself {
+                self.raw_next = true;
+                return self.invoke_body(symbol, binding, depth);
+            }
             let (mut args, mut kwargs) = match binding {
                 Binding::Call { args, kwargs } => (args, kwargs),
-                Binding::Named(values) => (
-                    Vec::new(),
-                    values.into_iter().map(|(k, v, _, _)| (k, v)).collect(),
-                ),
+                Binding::Named(values) => match named_call(def, values) {
+                    Some(call) => call,
+                    None => {
+                        return Ok(self.unknown(format!(
+                            "the inputs of {symbol} cannot be passed through its decorators (a *args or **kwargs value that is not known)"
+                        )));
+                    }
+                },
             };
             // The decorators made an object of a method (`@lazy def
             // name(self)`): Python reads it through the descriptor
@@ -4533,11 +4606,8 @@ impl<'s> Interp<'s> {
                     )));
                 }
                 if let Value::Func(fv) = &obj {
-                    if let Some(v) = fv.attr(a.attr.id.as_str()) {
-                        return Ok(Some(v));
-                    }
-                    if let Some(v) = self.decorator_attr(fv, a.attr.id.as_str(), depth)? {
-                        return Ok(Some(v));
+                    if let Some(v) = self.func_attr(fv, a.attr.id.as_str(), depth)? {
+                        return Ok(v);
                     }
                     return match a.attr.id.as_str() {
                         "__name__" => Ok(Some(Value::str(
@@ -7179,24 +7249,28 @@ impl<'s> Interp<'s> {
                     "attribute .{name} of class {c} is outside the simulation subset"
                 ))))
             }
-            Value::Func(fv) if fv.attr(name).is_some() => Ok(Some(fv.attr(name))),
-            Value::Func(fv) if !name.starts_with("__") => {
-                match self.decorator_attr(fv, name, depth)? {
-                    Some(v) => Ok(Some(Some(v))),
-                    None => Ok(Some(self.unknown(format!(
-                        "attribute .{name} of a function is outside the simulation subset"
-                    )))),
-                }
+            Value::Func(fv) if fv.attrs_unknown() || fv.attr(name).is_some() => {
+                Ok(Some(self.func_attr(fv, name, depth)?.flatten()))
             }
-            Value::Func(fv) if name == "__name__" => Ok(Some(Some(Value::str(
-                fv.symbol.rsplit('.').next().unwrap_or(&fv.symbol),
-            )))),
-            Value::Func(_) if name == "__qualname__" => Ok(Some(match self.qualname_of(obj) {
-                Some(q) => Some(q),
-                None => {
-                    self.unknown("__qualname__ of this function is outside the simulation subset")
-                }
-            })),
+            Value::Func(fv)
+                if !name.starts_with("__") || matches!(name, "__name__" | "__qualname__") =>
+            {
+                Ok(Some(match (self.func_attr(fv, name, depth)?, name) {
+                    (Some(v), _) => v,
+                    (None, "__name__") => Some(Value::str(
+                        fv.symbol.rsplit('.').next().unwrap_or(&fv.symbol),
+                    )),
+                    (None, "__qualname__") => match self.qualname_of(obj) {
+                        Some(q) => Some(q),
+                        None => self.unknown(
+                            "__qualname__ of this function is outside the simulation subset",
+                        ),
+                    },
+                    (None, _) => self.unknown(format!(
+                        "attribute .{name} of a function is outside the simulation subset"
+                    )),
+                }))
+            }
             Value::Enum(m) if name == "name" => Ok(Some(Some(Value::str(&m.name)))),
             Value::Enum(m) if name == "value" => Ok(Some(m.value.clone())),
             // A builtin value without that attribute: absent. One it has
@@ -9983,10 +10057,13 @@ impl<'s> Interp<'s> {
         }
         if let Some((Some(cv @ (Value::Class(_) | Value::Func(_))), method)) = &receiver {
             // `cls.create(...)`, `Version.parse(...)`, `func.attr(...)`.
-            if let Value::Func(fv) = cv
-                && let Some(callee) = fv.attr(method)
-            {
-                return self.call_value(&callee, args, kwargs, depth);
+            if let Value::Func(fv) = cv {
+                if fv.attrs_unknown() {
+                    return Ok(self.unknown(FUNC_ATTRS_WHY));
+                }
+                if let Some(callee) = fv.attr(method) {
+                    return self.call_value(&callee, args, kwargs, depth);
+                }
             }
             if let Value::Class(c) = cv {
                 let found = self
@@ -10988,6 +11065,59 @@ impl<'s> Interp<'s> {
     }
 }
 
+/// The inputs of an entry, named by parameter, as the call Python makes
+/// of them: the items of `*args` follow the positional parameters and
+/// the items of `**kwargs` are keyword arguments of their own.
+#[allow(clippy::type_complexity)]
+fn named_call(
+    def: &ast::StmtFunctionDef,
+    values: Vec<(String, Val, Provenance, Option<String>)>,
+) -> Option<(Vec<Val>, Vec<(String, Val)>)> {
+    let p = &def.parameters;
+    let star = p.vararg.as_ref().map(|a| a.name.id.as_str());
+    let double_star = p.kwarg.as_ref().map(|a| a.name.id.as_str());
+    let mut extra: Vec<Val> = Vec::new();
+    let mut spread: Vec<(String, Val)> = Vec::new();
+    let mut named: Vec<(String, Val)> = Vec::new();
+    for (k, v, _, _) in values {
+        if Some(k.as_str()) == star {
+            let Some(Value::Tuple(items)) = v else {
+                return None;
+            };
+            extra = items.iter().cloned().map(Some).collect();
+        } else if Some(k.as_str()) == double_star {
+            let Some(Value::Dict(d)) = v else {
+                return None;
+            };
+            for (key, item) in d.borrow().iter() {
+                let Value::Str(key) = key else {
+                    return None;
+                };
+                spread.push((key.to_string(), Some(item.clone())));
+            }
+        } else {
+            named.push((k, v));
+        }
+    }
+    let mut args = Vec::new();
+    if !extra.is_empty() || !p.posonlyargs.is_empty() {
+        for pd in p.posonlyargs.iter().chain(p.args.iter()) {
+            match named
+                .iter()
+                .position(|(k, _)| k == pd.parameter.name.id.as_str())
+            {
+                Some(i) => args.push(named.remove(i).1),
+                // A default before `*args` items cannot be left out.
+                None if !extra.is_empty() => return None,
+                None => break,
+            }
+        }
+        args.extend(extra);
+    }
+    named.extend(spread);
+    Some((args, named))
+}
+
 enum Binding {
     Named(Vec<(String, Val, Provenance, Option<String>)>),
     Call {
@@ -11012,6 +11142,159 @@ fn member_of(x: &Value, items: &[Val]) -> Flow {
         }
     }
     Flow::Value(Value::Bool(false))
+}
+
+/// Why a read of a function attribute is unknown after a decorator that
+/// could not be followed.
+const FUNC_ATTRS_WHY: &str = "the attributes of a function are not known after a decorator that gives back the function it is given and could not be followed";
+
+/// Whether the function gives back its first parameter whatever else it
+/// does: its last statement is `return p`, every other `return` of its
+/// own is `return p`, it is no generator and nothing binds `p` again.
+fn returns_first_parameter(def: &ast::StmtFunctionDef) -> bool {
+    let p = &def.parameters;
+    let Some(first) = p.posonlyargs.iter().chain(p.args.iter()).next() else {
+        return false;
+    };
+    !def.is_async
+        && def.decorator_list.is_empty()
+        && returns_only(def, first.parameter.name.id.as_str(), 0)
+}
+
+/// `@register("name")`: the function ends with `return inner` for its one
+/// nested `def inner`, which gives back its first parameter.
+fn returns_identity_decorator(def: &ast::StmtFunctionDef) -> bool {
+    if def.is_async || !def.decorator_list.is_empty() {
+        return false;
+    }
+    let Some(Stmt::Return(r)) = def.body.last() else {
+        return false;
+    };
+    let Some(Expr::Name(n)) = r.value.as_deref() else {
+        return false;
+    };
+    let inner = def.body.iter().find_map(|s| match s {
+        Stmt::FunctionDef(f) if f.name.id == n.id => Some(f),
+        _ => None,
+    });
+    inner.is_some_and(returns_first_parameter) && returns_only(def, n.id.as_str(), 1)
+}
+
+/// Whether every `return` of the function's own body is `return name`,
+/// the body ends with one, the function is no generator, and `name` is
+/// bound by exactly `defs` nested `def`s and nothing else in the body.
+fn returns_only(def: &ast::StmtFunctionDef, name: &str, defs: usize) -> bool {
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    struct V<'n> {
+        name: &'n str,
+        ok: bool,
+        defs: usize,
+        nested: usize,
+    }
+    impl<'a> Visitor<'a> for V<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::FunctionDef(f) => {
+                    if self.nested == 0 && f.name.id.as_str() == self.name {
+                        self.defs += 1;
+                    }
+                    self.nested += 1;
+                    walk_stmt(self, stmt);
+                    self.nested -= 1;
+                }
+                Stmt::ClassDef(c) => {
+                    if self.nested == 0 && c.name.id.as_str() == self.name {
+                        self.ok = false;
+                    }
+                    self.nested += 1;
+                    walk_stmt(self, stmt);
+                    self.nested -= 1;
+                }
+                Stmt::Return(r) if self.nested == 0 => {
+                    if !matches!(r.value.as_deref(), Some(Expr::Name(n)) if n.id.as_str() == self.name)
+                    {
+                        self.ok = false;
+                    }
+                }
+                Stmt::Global(g) => {
+                    if g.names.iter().any(|n| n.id.as_str() == self.name) {
+                        self.ok = false;
+                    }
+                }
+                Stmt::Nonlocal(g) => {
+                    if g.names.iter().any(|n| n.id.as_str() == self.name) {
+                        self.ok = false;
+                    }
+                }
+                Stmt::Import(i) if self.nested == 0 => {
+                    if i.names.iter().any(|a| {
+                        a.asname.as_ref().map_or_else(
+                            || a.name.id.split('.').next() == Some(self.name),
+                            |n| n.id.as_str() == self.name,
+                        )
+                    }) {
+                        self.ok = false;
+                    }
+                }
+                Stmt::ImportFrom(i) if self.nested == 0 => {
+                    if i.names.iter().any(|a| {
+                        a.asname.as_ref().unwrap_or(&a.name).id.as_str() == self.name
+                            || a.name.id.as_str() == "*"
+                    }) {
+                        self.ok = false;
+                    }
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_pattern(&mut self, p: &'a ast::Pattern) {
+            match p {
+                ast::Pattern::MatchAs(ast::PatternMatchAs { name: Some(n), .. })
+                | ast::Pattern::MatchStar(ast::PatternMatchStar { name: Some(n), .. })
+                | ast::Pattern::MatchMapping(ast::PatternMatchMapping { rest: Some(n), .. })
+                    if n.id.as_str() == self.name =>
+                {
+                    self.ok = false;
+                }
+                _ => {}
+            }
+            ruff_python_ast::visitor::walk_pattern(self, p);
+        }
+        fn visit_except_handler(&mut self, h: &'a ast::ExceptHandler) {
+            let ast::ExceptHandler::ExceptHandler(e) = h;
+            if e.name.as_ref().is_some_and(|n| n.id.as_str() == self.name) {
+                self.ok = false;
+            }
+            ruff_python_ast::visitor::walk_except_handler(self, h);
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Name(n) if n.id.as_str() == self.name && n.ctx != ast::ExprContext::Load => {
+                    self.ok = false;
+                }
+                Expr::Yield(_) | Expr::YieldFrom(_) if self.nested == 0 => self.ok = false,
+                Expr::Lambda(_) => {
+                    self.nested += 1;
+                    walk_expr(self, expr);
+                    self.nested -= 1;
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    if !matches!(def.body.last(), Some(Stmt::Return(r))
+        if matches!(r.value.as_deref(), Some(Expr::Name(n)) if n.id.as_str() == name))
+    {
+        return false;
+    }
+    let mut v = V {
+        name,
+        ok: true,
+        defs: 0,
+        nested: 0,
+    };
+    v.visit_body(&def.body);
+    v.ok && v.defs == defs
 }
 
 /// Parameters and names stored anywhere in a function body (not in nested

@@ -184,6 +184,9 @@ fn index_defs(
     for (i, stmt) in body.iter().enumerate() {
         path.push(i);
         match stmt {
+            // A declaration for type checkers: the implementation after
+            // it is the function.
+            Stmt::FunctionDef(f) if is_overload_stub(f, &module.ast.body) => {}
             Stmt::FunctionDef(f) => {
                 let base = format!("{scope}.{}", f.name.id);
                 let symbol = unique(&base, seen);
@@ -764,6 +767,58 @@ pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u
         }
         _ => None,
     }
+}
+
+/// Whether `def` is a `typing.overload` stub: `@overload` or
+/// `@typing.overload` where the module imports that name from `typing` or
+/// `typing_extensions`. Python replaces such a declaration by the
+/// definition that follows it, and calling one that has no implementation
+/// raises `NotImplementedError`.
+fn is_overload_stub(def: &ruff_python_ast::StmtFunctionDef, module_body: &[Stmt]) -> bool {
+    use ruff_python_ast::Expr;
+    fn imported(body: &[Stmt], found: &dyn Fn(&Stmt) -> bool) -> bool {
+        body.iter().any(|s| match s {
+            Stmt::Import(_) | Stmt::ImportFrom(_) => found(s),
+            Stmt::If(i) => {
+                imported(&i.body, found)
+                    || i.elif_else_clauses.iter().any(|c| imported(&c.body, found))
+            }
+            Stmt::Try(t) => {
+                imported(&t.body, found)
+                    || imported(&t.orelse, found)
+                    || imported(&t.finalbody, found)
+                    || t.handlers.iter().any(|h| {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
+                        imported(&h.body, found)
+                    })
+            }
+            _ => false,
+        })
+    }
+    let typing = |m: &str| matches!(m, "typing" | "typing_extensions");
+    def.decorator_list.iter().any(|d| match &d.expression {
+        Expr::Name(n) if n.id.as_str() == "overload" => imported(module_body, &|s| {
+            matches!(s, Stmt::ImportFrom(i)
+            if i.level == 0
+                && i.module.as_ref().is_some_and(|m| typing(m.id.as_str()))
+                && i.names.iter().any(|a| {
+                    a.name.id.as_str() == "overload"
+                        && a.asname.as_ref().is_none_or(|n| n.id.as_str() == "overload")
+                }))
+        }),
+        Expr::Attribute(a) if a.attr.id.as_str() == "overload" => match a.value.as_ref() {
+            Expr::Name(m) => imported(module_body, &|s| {
+                matches!(s, Stmt::Import(i)
+                if i.names.iter().any(|a| {
+                    typing(a.name.id.as_str())
+                        && a.asname.as_ref().map_or(a.name.id.as_str(), |n| n.id.as_str())
+                            == m.id.as_str()
+                }))
+            }),
+            _ => false,
+        },
+        _ => false,
+    })
 }
 
 fn unique(base: &str, seen: &mut HashMap<String, u32>) -> String {

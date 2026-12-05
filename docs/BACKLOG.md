@@ -75,6 +75,10 @@ goal is 30%. The sixth pilot ranks the first reason a run became unknown
   that change behavior (`lru_cache` is harmless, `retry` or `validator`
   is not): this needs a decision on which decorators count as
   transparent.
+  Decorators of the analyzed code that give back the function they are
+  given no longer stop a run; a method that does (`@app.command()` on a
+  module-level object) and a decorator with a branch that returns
+  something else still do.
 - Methods that need an object Explore cannot build (29k, 201).
   `super().__init__` into a base class outside the analyzed code (20k,
   108) no longer stops a run since the release after 0.6.0.

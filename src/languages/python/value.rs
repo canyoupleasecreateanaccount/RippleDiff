@@ -526,7 +526,21 @@ pub struct FuncVal {
     pub attrs: Tracked<Vec<(String, Value)>>,
 }
 
+/// Hidden attribute of a function whose attributes are not known: a
+/// decorator that gives back the function it is given could not be
+/// followed, and it may have set any of them.
+pub const FUNC_ATTRS_UNKNOWN: &str = "(attributes)";
+
 impl FuncVal {
+    /// Whether code the simulation could not follow may have set
+    /// attributes on the function.
+    pub fn attrs_unknown(&self) -> bool {
+        self.attrs
+            .borrow()
+            .iter()
+            .any(|(k, _)| k == FUNC_ATTRS_UNKNOWN)
+    }
+
     pub fn attr(&self, name: &str) -> Option<Value> {
         self.attrs
             .borrow()

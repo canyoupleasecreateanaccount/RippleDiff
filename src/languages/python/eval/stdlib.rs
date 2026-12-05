@@ -308,6 +308,9 @@ impl Interp<'_> {
                         wrapper.type_name()
                     )));
                 }
+                if plain_object && matches!(wrapped, Value::Func(f) if f.attrs_unknown()) {
+                    return Ok(self.unknown(super::FUNC_ATTRS_WHY));
+                }
                 let (qualname, doc) = (self.qualname_of(wrapped), self.doc_of(wrapped));
                 super::update_wrapper(wrapper, wrapped, qualname, doc);
                 Ok(Some(wrapper.clone()))

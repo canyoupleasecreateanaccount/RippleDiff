@@ -1298,6 +1298,31 @@ impl<'s> Interp<'s> {
         None
     }
 
+    /// Every base class of `class` that is outside the analyzed code.
+    fn outside_bases(&self, class: &str) -> Vec<String> {
+        let enums = self.snap.enums();
+        let mut found = Vec::new();
+        let mut todo = vec![class];
+        let mut seen = 0;
+        while let Some(c) = todo.pop() {
+            seen += 1;
+            if seen > 64 {
+                break;
+            }
+            let Some(def) = enums.record_def(c) else {
+                continue;
+            };
+            for b in &def.bases {
+                if enums.record_def(b).is_none() {
+                    found.push(b.clone());
+                } else {
+                    todo.push(b);
+                }
+            }
+        }
+        found
+    }
+
     /// What `o` inherits under `attr` from its base class outside the
     /// analyzed code: an external value, the same one on every read. It
     /// keeps the object as where it came from, so two versions' values are
@@ -1470,7 +1495,11 @@ impl<'s> Interp<'s> {
     /// operation while its class has a base class outside the analyzed
     /// code, which may provide it.
     fn about_outside_base(&mut self, exc: &str, msg: &str) -> bool {
-        if !matches!(exc, "AttributeError" | "TypeError") || !msg.contains('\'') {
+        // An abstract class that cannot be instantiated is the
+        // evaluator's own, checked answer.
+        if !matches!(exc, "AttributeError" | "TypeError")
+            || msg.starts_with("Can't instantiate abstract class")
+        {
             return false;
         }
         if self.outside_based.is_none() {
@@ -1486,10 +1515,8 @@ impl<'s> Interp<'s> {
         let names = self.outside_based.as_ref().expect("built above");
         !names.is_empty()
             && msg
-                .split('\'')
-                .skip(1)
-                .step_by(2)
-                .any(|q| names.contains(q))
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|word| names.contains(word))
     }
 
     /// See [`Interp::about_outside_base`]: the outcome is unknown.
@@ -1827,7 +1854,7 @@ impl<'s> Interp<'s> {
                             match v {
                                 Value::Object(o)
                                     if o.kind == value::ObjectKind::Plain
-                                        && !o.custom
+                                        && !self.snap.enums().is_custom(&o.class)
                                         && attrs.iter().all(|a| {
                                             self.snap.enums().property_setter(&o.class, a).is_none()
                                         }) =>
@@ -1844,7 +1871,7 @@ impl<'s> Interp<'s> {
                     if let Some((name, o)) = &init_self
                         && !changed.whole.contains(name)
                         && o.kind == value::ObjectKind::Plain
-                        && !o.custom
+                        && !self.snap.enums().is_custom(&o.class)
                     {
                         let attrs = changed.attrs.get(name);
                         if attrs.is_none_or(|attrs| {
@@ -3998,6 +4025,20 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// The outcome of a change to a container. When it is not known (a
+    /// key that is an object with its own `__hash__`), the container is
+    /// not what Python has from here on, so the run ends UNKNOWN.
+    pub(super) fn must(&mut self, flow: Flow) -> R<Value> {
+        match flow {
+            Flow::Value(v) => Ok(v),
+            Flow::Raise { exc, msg } => Err(Abort::Raise { exc, msg }),
+            Flow::Unknown(reason) => {
+                self.unknown(reason.clone());
+                Err(Abort::Budget(reason))
+            }
+        }
+    }
+
     fn eval(&mut self, f: &mut Frame<'s>, expr: &Expr, depth: usize) -> R<Val> {
         match self.eval_inner(f, expr, depth) {
             Err(Abort::Raise { msg, .. }) if msg.contains(value::EXTERNAL_TYPE) => {
@@ -4359,7 +4400,9 @@ impl<'s> Interp<'s> {
                             && let (Some(l), Some(r)) = (&left, &right)
                             && [l, r].iter().any(|v| {
                                 matches!(v, Value::Object(o)
-                                    if !o.custom && self.outside_base(&o.class).is_some())
+                                    if !value::is_placeholder(&o.class)
+                                        && self.snap.enums().find_method(&o.class, "__eq__").is_none()
+                                        && self.outside_base(&o.class).is_some())
                             })
                             && !matches!(value::identical(l, r), Flow::Value(Value::Bool(true)))
                         {
@@ -4850,7 +4893,7 @@ impl<'s> Interp<'s> {
                         };
                         let pairs = src.borrow().clone();
                         for (k, v) in pairs {
-                            self.flow(value::dict_set(cell, k, v))?;
+                            self.must(value::dict_set(cell, k, v))?;
                         }
                         continue;
                     };
@@ -4860,7 +4903,7 @@ impl<'s> Interp<'s> {
                     let Some(v) = self.eval(f, &item.value, depth)? else {
                         return Ok(None);
                     };
-                    self.flow(value::dict_set(cell, k, v))?;
+                    self.must(value::dict_set(cell, k, v))?;
                 }
                 Ok(Some(out))
             }
@@ -5033,7 +5076,7 @@ impl<'s> Interp<'s> {
                             unreachable!()
                         };
                         for (k, v) in acc {
-                            self.flow(value::dict_set(cell, k, v))?;
+                            self.must(value::dict_set(cell, k, v))?;
                         }
                         Ok(Some(out))
                     }
@@ -5578,7 +5621,7 @@ impl<'s> Interp<'s> {
                     // is unknown from here on, the run goes on.
                     (Some(Value::Object(o)), None)
                         if o.kind == value::ObjectKind::Plain
-                            && !o.custom
+                            && !self.snap.enums().is_custom(&o.class)
                             && self
                                 .snap
                                 .enums()
@@ -7410,7 +7453,9 @@ impl<'s> Interp<'s> {
             attrs: Tracked::new(Vec::new()),
             unresolved: false,
             unknown: Default::default(),
-            custom: self.snap.enums().is_custom(class),
+            // What a base class outside the analyzed code defines is not
+            // known either: no value-level rule applies.
+            custom: self.snap.enums().is_custom(class) || self.outside_base(class).is_some(),
         });
         if def.kind == RecordKind::Plain {
             let init = self
@@ -7905,6 +7950,16 @@ impl<'s> Interp<'s> {
         // A known value against a class from outside the analyzed code:
         // one answer for every value of that type.
         if !outside.is_empty() {
+            // An object is an instance of the outside classes its own
+            // class is built from.
+            if let Value::Object(o) = &v
+                && self
+                    .outside_bases(&o.class)
+                    .iter()
+                    .any(|b| outside.contains(b))
+            {
+                return Ok(Some(Some(Value::Bool(true))));
+            }
             if !names.is_empty() {
                 return Ok(Some(self.unknown(
                     "isinstance() with classes of the analyzed code and outside it together",
@@ -7977,7 +8032,21 @@ impl<'s> Interp<'s> {
         // ABCs of `collections.abc`: decided for builtin values; objects
         // may register or implement the protocol, so they stay unknown.
         let mut any = false;
+        // An object whose class has a base class outside the analyzed
+        // code may be an instance of any class outside it.
+        let outside_based = matches!(&v, Value::Object(o)
+            if !value::is_placeholder(&o.class) && self.outside_base(&o.class).is_some());
         for n in &names {
+            if outside_based && n != "object" && !self.snap.enums().records.contains_key(n.as_str())
+            {
+                if is(n) {
+                    any = true;
+                    break;
+                }
+                return Ok(Some(self.unknown(format!(
+                    "isinstance() of an object whose class has a base class outside the analyzed code against {n} is not known"
+                ))));
+            }
             let special = match n.as_str() {
                 // A builtin value is no instance of a standard-library class
                 // outside its own hierarchy (`io.TextIOBase`, `pathlib.Path`).
@@ -8042,7 +8111,7 @@ impl<'s> Interp<'s> {
     fn store_item(&mut self, obj: &Value, key: Value, v: Value) -> R<Option<Ctl>> {
         match obj {
             Value::Dict(d) => {
-                self.flow(value::dict_set(d, key, v))?;
+                self.must(value::dict_set(d, key, v))?;
                 Ok(None)
             }
             Value::List(l) => {
@@ -8443,7 +8512,7 @@ impl<'s> Interp<'s> {
                         Some(i) => Ok(Some(d.borrow()[i].1.clone())),
                         None => {
                             let v = args.get(1).cloned().unwrap_or(Value::None);
-                            if let Err(e) = self.flow(value::dict_set(d, k.clone(), v.clone())) {
+                            if let Err(e) = self.must(value::dict_set(d, k.clone(), v.clone())) {
                                 return Some(Err(e));
                             }
                             Ok(Some(v))
@@ -8453,7 +8522,7 @@ impl<'s> Interp<'s> {
                 ("update", [Value::Dict(other)]) => {
                     let pairs = other.borrow().clone();
                     for (k, v) in pairs {
-                        if let Err(e) = self.flow(value::dict_set(d, k, v)) {
+                        if let Err(e) = self.must(value::dict_set(d, k, v)) {
                             return Some(Err(e));
                         }
                     }
@@ -9969,7 +10038,7 @@ impl<'s> Interp<'s> {
                     unreachable!()
                 };
                 for k in keys {
-                    self.flow(value::dict_set(cell, k, fill.clone()))?;
+                    self.must(value::dict_set(cell, k, fill.clone()))?;
                 }
                 return Ok(Some(out));
             }
@@ -10499,11 +10568,11 @@ impl<'s> Interp<'s> {
                         },
                     };
                     for (k, v) in pairs {
-                        self.flow(value::dict_set(d, k, v))?;
+                        self.must(value::dict_set(d, k, v))?;
                     }
                 }
                 for (k, v) in kwargs {
-                    self.flow(value::dict_set(d, Value::str(&k), v.unwrap_or(Value::None)))?;
+                    self.must(value::dict_set(d, Value::str(&k), v.unwrap_or(Value::None)))?;
                 }
                 return Ok(Some(Value::None));
             }
@@ -10709,11 +10778,11 @@ impl<'s> Interp<'s> {
                     },
                 };
                 for (k, v) in pairs {
-                    self.flow(value::dict_set(cell, k, v))?;
+                    self.must(value::dict_set(cell, k, v))?;
                 }
             }
             for (k, v) in kwargs {
-                self.flow(value::dict_set(
+                self.must(value::dict_set(
                     cell,
                     Value::str(&k),
                     v.unwrap_or(Value::None),

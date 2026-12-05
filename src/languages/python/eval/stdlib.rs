@@ -1879,7 +1879,7 @@ impl Interp<'_> {
             let Some(new) = self.binop(sign, Some(old), Some(n))? else {
                 return Ok(None);
             };
-            self.flow(value::dict_set(d, k, new))?;
+            self.must(value::dict_set(d, k, new))?;
         }
         Ok(Some(Value::None))
     }
@@ -1955,7 +1955,7 @@ impl Interp<'_> {
                 let d = Value::dict_of(DictKind::Ordered, Vec::new());
                 if let Value::Dict(cell) = &d {
                     for (k, v) in pairs {
-                        self.flow(value::dict_set(cell, k, v))?;
+                        self.must(value::dict_set(cell, k, v))?;
                     }
                 }
                 Ok(Some(d))
@@ -1985,7 +1985,7 @@ impl Interp<'_> {
                 let d = Value::dict_of(DictKind::Default(factory), Vec::new());
                 if let Value::Dict(cell) = &d {
                     for (k, v) in pairs {
-                        self.flow(value::dict_set(cell, k, v))?;
+                        self.must(value::dict_set(cell, k, v))?;
                     }
                 }
                 Ok(Some(d))
@@ -2006,7 +2006,7 @@ impl Interp<'_> {
                     && m.kind != DictKind::Counter
                 {
                     for (k, v) in m.borrow().iter() {
-                        self.flow(value::dict_set(cell, k.clone(), v.clone()))?;
+                        self.must(value::dict_set(cell, k.clone(), v.clone()))?;
                     }
                     let Some(_) = self.count_into(cell, None, &kwargs, ast::Operator::Add)? else {
                         return Ok(None);
@@ -2105,7 +2105,7 @@ impl Interp<'_> {
                         other => self.call_value(other, Vec::new(), Vec::new(), depth)?,
                     };
                     let Some(v) = v else { return Ok(None) };
-                    self.flow(value::dict_set(d, key.clone(), v.clone()))?;
+                    self.must(value::dict_set(d, key.clone(), v.clone()))?;
                     Ok(Some(v))
                 })()
             }
@@ -2453,7 +2453,7 @@ impl Interp<'_> {
                 _ => return None,
             };
             for (k, v) in pairs {
-                if let Err(e) = self.flow(value::dict_set(d, k, v)) {
+                if let Err(e) = self.must(value::dict_set(d, k, v)) {
                     return Some(Err(e));
                 }
             }
@@ -2504,7 +2504,7 @@ impl Interp<'_> {
             }
         };
         let set = |this: &mut Self, k: Value, n: i64| -> Result<(), Abort> {
-            this.flow(value::dict_set(d, k, Value::Int(n))).map(|_| ())
+            this.must(value::dict_set(d, k, Value::Int(n))).map(|_| ())
         };
         match op {
             ast::Operator::BitAnd => {
@@ -2663,7 +2663,7 @@ impl Interp<'_> {
                         unreachable!()
                     };
                     for (k, v) in y.borrow().clone() {
-                        if let Err(e) = self.flow(value::dict_set(cell, k, v)) {
+                        if let Err(e) = self.must(value::dict_set(cell, k, v)) {
                             return Some(Err(e));
                         }
                     }

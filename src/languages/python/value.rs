@@ -717,7 +717,9 @@ pub struct Object {
     /// Set by a scenario before the class is looked up in a version.
     pub unresolved: bool,
     /// The class defines comparison, hashing, truthiness or length
-    /// methods, which the evaluator calls; value-level rules do not apply.
+    /// methods, which the evaluator calls, or has a base class outside the
+    /// analyzed code, which may define them; value-level rules do not
+    /// apply.
     pub custom: bool,
     /// Attributes assigned a value the run does not know, with the reason:
     /// reading one is unknown, and so is anything that depends on all of

@@ -463,7 +463,9 @@ back into methods the class overrides). An operation the analyzed
 classes do not define (`len(panel)`, `panel + 1`) may come from the base
 too: it is UNKNOWN, not a `TypeError`. For the same reason `hasattr()` of
 a name the analyzed classes do not define, `getattr()` with a default,
-`callable()` and `==` with another object are UNKNOWN, and the truth of
+`callable()`, `==` with another object, hashing (a dict key, a set item)
+and `isinstance()` against a class outside the analyzed code other than
+the base itself are UNKNOWN, and the truth of
 such an object (`if panel:`) is a question unless the analyzed classes
 define `__bool__` or `__len__`. Assigning an attribute of such an object
 is assumed to store the value: a `__setattr__` or a descriptor of the

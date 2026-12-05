@@ -6406,6 +6406,110 @@ fn descriptors_are_read_through_their_protocol() {
     );
 }
 
+const OWN_HASH: &str = r#"
+from extlib import Base
+
+
+class Eq:
+    def __init__(self, n):
+        self.n = n
+
+    def __eq__(self, other):
+        return self.n == other.n
+
+    def __hash__(self):
+        return hash(self.n)
+
+
+class Thing(Base):
+    def __init__(self, n):
+        super().__init__(n)
+        self.n = n
+
+
+def display(n):
+    d = {Eq(n): 1, Eq(n): 2}
+    return [len(d), n + 1]
+
+
+def store(n):
+    d = {}
+    d[Eq(n)] = 1
+    return [len(d), n + 1]
+
+
+def outside_key(n):
+    d = {}
+    d[Thing(n)] = 1
+    return [len(d), n + 1]
+
+
+def outside_member(n):
+    return Thing(n) in [Thing(n), 3]
+
+
+def outside_instance(n):
+    return isinstance(Thing(n), str)
+
+
+def outside_base_instance(n):
+    return isinstance(Thing(n), Base)
+
+
+def outside_index(n):
+    return [1, 2, 3][Thing(n)]
+"#;
+
+/// A dict key with its own `__hash__` is not hashed by the evaluator: the
+/// store must not be skipped (it left the dict empty and the result
+/// "known"). An object whose class has a base class outside the analyzed
+/// code is such a key too, and what else that base may define (`__eq__`,
+/// `__index__`, other base classes) is not known either.
+#[test]
+fn keys_with_their_own_hash_do_not_vanish() {
+    let after = OWN_HASH.replace("n + 1", "n + 2");
+    let repo = scenario_repo(OWN_HASH, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = [
+        ("display", "hashing an object"),
+        ("store", "hashing an object"),
+        ("outside_key", "hashing an object"),
+        ("outside_member", "comparing objects"),
+        (
+            "outside_instance",
+            "isinstance() of an object whose class has a base class outside",
+        ),
+        ("outside_index", "list indices must be integers"),
+    ];
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (i, entry) in entries
+        .iter()
+        .map(|(e, _)| *e)
+        .chain(["outside_base_instance"])
+        .enumerate()
+    {
+        let spec = serde_json::json!({
+            "scenario_version": "0.1",
+            "id": format!("s{i}"),
+            "entry": format!("m.{entry}"),
+            "inputs": {"n": 2},
+        });
+        files.push(write_scenario(out.path(), &format!("s{i}.json"), &spec));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    for (i, (entry, part)) in entries.iter().enumerate() {
+        let side = &r["scenario_runs"][i]["after"];
+        assert_eq!(side["status"], "UNKNOWN", "{entry}: {side}");
+        assert!(
+            side["reason"].as_str().unwrap().contains(part),
+            "{entry}: {side}"
+        );
+    }
+    // The base class the object is built from is known.
+    let direct = &r["scenario_runs"][entries.len()]["after"];
+    assert_eq!(direct["result"]["repr"], "True", "{direct}");
+}
+
 /// A class of the analyzed code with a base class outside it: the base's
 /// constructor does not stop the run, and what the object inherits is a
 /// value from outside, never an `AttributeError` the evaluator made up.

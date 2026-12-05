@@ -50,3 +50,5 @@ jsonschema = { version = "0.63", default-features = false }
 lto = true
 codegen-units = 1
 strip = true
+# Integer overflow in the evaluator is a bug: stop the run, do not wrap.
+overflow-checks = true

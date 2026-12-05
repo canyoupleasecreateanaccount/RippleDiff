@@ -1463,6 +1463,31 @@ pub mod nesting {
     }
 }
 
+/// `text` without the directory `dir` in front of the paths it names.
+///
+/// `/` and `\` count as the same separator: on Windows a path can be
+/// written with either, also with both.
+#[cfg(feature = "cli")]
+fn without_dir(text: &str, dir: &str) -> String {
+    // Both separators are one byte, so offsets are the same in `text`.
+    let flat = |s: &str| s.replace('\\', "/");
+    let dir = flat(dir);
+    let dir = dir.trim_end_matches('/');
+    if dir.is_empty() {
+        return text.to_owned();
+    }
+    let prefix = format!("{dir}/");
+    let flat_text = flat(text);
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    while let Some(at) = flat_text[from..].find(&prefix) {
+        out.push_str(&text[from..from + at]);
+        from += at + prefix.len();
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
 /// The repository-relative prefix of the files under `source_root`.
 #[cfg(feature = "cli")]
 fn root_prefix(source_root: &str) -> String {
@@ -1645,9 +1670,9 @@ pub fn analyze(
         })?
         .map_err(|e| anyhow!("call graph analysis failed ({}): {e}", side.name()))?;
         // Paths relative to the snapshot, not its temporary checkout.
-        let prefix = format!("{}/", dir.display());
+        let checkout = dir.display().to_string();
         for w in warnings {
-            let w = w.replace(&prefix, "");
+            let w = without_dir(&w, &checkout);
             diagnostics.push(diag(
                 "RD301",
                 Severity::Warning,
@@ -2181,6 +2206,42 @@ fn build_flow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn the_checkout_directory_is_removed_with_either_separator() {
+        let windows = r"C:\Users\ci\AppData\Local\Temp\ripplediff-Ab12";
+        for (text, expected) in [
+            (
+                r"cannot read C:\Users\ci\AppData\Local\Temp\ripplediff-Ab12\pkg\m.py",
+                r"cannot read pkg\m.py",
+            ),
+            (
+                "C:/Users/ci/AppData/Local/Temp/ripplediff-Ab12/pkg/m.py: skipped",
+                "pkg/m.py: skipped",
+            ),
+            (
+                r"C:\Users\ci\AppData\Local\Temp\ripplediff-Ab12/pkg/m.py",
+                "pkg/m.py",
+            ),
+            // Another directory that starts the same way.
+            (
+                r"C:\Users\ci\AppData\Local\Temp\ripplediff-Ab12x\m.py",
+                r"C:\Users\ci\AppData\Local\Temp\ripplediff-Ab12x\m.py",
+            ),
+        ] {
+            assert_eq!(without_dir(text, windows), expected);
+        }
+        assert_eq!(
+            without_dir(
+                "/tmp/ripplediff-Ab12/a.py imports /tmp/ripplediff-Ab12/b/é.py",
+                "/tmp/ripplediff-Ab12/"
+            ),
+            "a.py imports b/é.py"
+        );
+        assert_eq!(without_dir("é: /tmp/d", "/tmp/d"), "é: /tmp/d");
+        assert_eq!(without_dir("a/b", ""), "a/b");
+    }
 
     #[test]
     fn module_names() {

@@ -292,3 +292,86 @@ fn a_deep_module_is_kept_from_the_call_graph_engine() {
     assert_eq!(report["completeness"]["before"]["parse_failures"], 1);
     assert_eq!(report["completeness"]["after"]["parse_failures"], 1);
 }
+
+/// Whether `object` is in the local store of `repo`, without fetching it.
+#[cfg(unix)]
+fn has_object(repo: &Path, object: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", "-e", object])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .output()
+        .expect("git")
+        .status
+        .success()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_partial_clone_is_not_completed_from_its_remote() {
+    let origin = two_commits(&module("x + 1"));
+    origin.git(&["config", "uploadpack.allowFilter", "true"]);
+    let dir = tempfile::tempdir().unwrap();
+    let clone = dir.path().join("clone");
+    // Commits and trees only: file contents are fetched when first read.
+    git_in(
+        dir.path(),
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            "--no-checkout",
+            &format!("file://{}", origin.path().display()),
+            "clone",
+        ],
+    );
+    let blob = git_in(&clone, &["rev-parse", "HEAD:m.py"]);
+    assert!(!has_object(&clone, &blob), "the clone is not partial");
+
+    let out = dir.path().join("out");
+    let res = analyze_in(&clone, &out, &[]);
+    assert_eq!(res.status.code(), Some(2), "{}", text(&res.stdout));
+    let stderr = text(&res.stderr);
+    assert!(
+        stderr.contains("is not complete in this repository"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("never fetches"), "{stderr}");
+    assert!(
+        stderr.contains("git fetch --refetch --no-filter origin"),
+        "{stderr}"
+    );
+    assert!(!has_object(&clone, &blob), "the analysis fetched the file");
+    assert!(!out.join("analysis.json").exists());
+
+    // The fetch that the message names completes the clone.
+    git_in(
+        &clone,
+        &["fetch", "-q", "--refetch", "--no-filter", "origin"],
+    );
+    let res = analyze_in(&clone, &out, &[]);
+    assert_eq!(res.status.code(), Some(0), "{}", text(&res.stderr));
+    assert_eq!(report(&out)["changed_symbols"][0]["symbol"], "m.f");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_missing_from_the_object_store_is_an_input_error() {
+    let repo = two_commits(&module("x + 1"));
+    let blob = repo.git(&["rev-parse", "HEAD:m.py"]);
+    let (fan_out, name) = blob.split_at(2);
+    std::fs::remove_file(repo.path().join(".git/objects").join(fan_out).join(name))
+        .expect("a new commit is stored as loose objects");
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let res = analyze_in(repo.path(), &out, &[]);
+    assert_eq!(res.status.code(), Some(2), "{}", text(&res.stdout));
+    let stderr = text(&res.stderr);
+    assert!(
+        stderr.contains(&format!("the content of m.py (object {blob}) is missing")),
+        "{stderr}"
+    );
+    assert!(stderr.contains("never fetches"), "{stderr}");
+    assert!(!out.join("analysis.json").exists());
+}

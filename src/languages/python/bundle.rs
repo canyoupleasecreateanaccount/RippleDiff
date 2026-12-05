@@ -443,6 +443,11 @@ impl SimBundle {
         let mut modules = BTreeMap::new();
         for m in data.modules {
             // A module that no longer parses is skipped: its functions report "no source".
+            // The command line bundles no module beyond the nesting limit; one
+            // from elsewhere must not reach the parser, which recurses.
+            if !super::nesting::within_limit(&m.text) {
+                continue;
+            }
             let Ok(parsed) = ruff_python_parser::parse_module(&m.text) else {
                 continue;
             };

@@ -1020,8 +1020,478 @@ fn diag(
     }
 }
 
+/// A nesting limit checked on source text before it is parsed.
+///
+/// The parser recurses per nested bracket and prefix operator, and every
+/// pass after it (cloning statements for fingerprints, the flow, enum and
+/// mutation visitors, the evaluator, dropping the tree) recurses per level
+/// of the syntax tree. A file under the size limit can nest hundreds of
+/// thousands of levels (`((((x))))`, `x + x + ...`, `x.a.a.a`, `----x`),
+/// which overflowed the stack and aborted the whole run. The check reads the
+/// token stream in a loop, so it needs no stack itself and also covers text
+/// that the parser would reject while recursing.
+pub mod nesting {
+    use ruff_python_ast::token::TokenKind;
+    use ruff_python_parser::{Mode, lexer};
+
+    /// Deepest nesting accepted, counted as described at [`within_limit`].
+    ///
+    /// CPython itself refuses more than 200 nested brackets ("too many
+    /// nested parentheses") and more than 100 indentation levels, so no
+    /// program that runs is refused for its brackets or blocks. Operator
+    /// chains count against the same limit; CPython accepts a few thousand
+    /// there, so a source with more than 200 chained operators in one
+    /// expression is skipped although Python would run it.
+    ///
+    /// The number is bounded by the evaluator, which needs about 4 KB of
+    /// stack per level and repeats that for every active simulated call (up
+    /// to 200 with a scenario's `max_depth`): measured, 199 nested calls of
+    /// a function that recurses 200 deep need 155 MB, a third of the
+    /// analysis thread's stack. The parser and the static passes need under
+    /// 2 KB per level.
+    pub const MAX_NESTING: u32 = 200;
+
+    /// One bracket pair, or the statement outside all brackets.
+    #[derive(Default)]
+    struct Group {
+        /// Nesting tokens in the current comma-separated element.
+        ops: u32,
+        /// Nesting tokens whose operand runs past commas (`yield a, b`).
+        kept: u32,
+        /// Deepest content of a bracket closed in the current element.
+        inner: u32,
+        /// Deepest element finished so far.
+        deepest: u32,
+        /// `lambda` parameter lists still open. Until its `:` a lambda is
+        /// not over at a comma, and the parser goes on to its body even
+        /// past a `;` or the end of the line when the `:` is missing.
+        lambda_params: u32,
+    }
+
+    impl Group {
+        /// Ends the current element; returns what it added to the path.
+        fn end_element(&mut self) -> u32 {
+            self.deepest = self.deepest.max(self.kept + self.ops + self.inner);
+            self.inner = 0;
+            std::mem::take(&mut self.ops)
+        }
+    }
+
+    /// Whether `source` nests at most [`MAX_NESTING`] levels.
+    ///
+    /// The count is an upper bound of the depth of the syntax tree, up to a
+    /// small constant factor: one level per enclosing block, per enclosing
+    /// bracket, and per operator or prefix keyword in the same
+    /// comma-separated element of each enclosing bracket (a chain such as
+    /// `a + b + c` or `a.b.c` nests once per operator). Elements of a list,
+    /// call or tuple are siblings, so the count restarts at each comma.
+    /// `and`, `or` and comparisons are not counted: their chains are flat in
+    /// the tree and the parser reads them in a loop.
+    pub fn within_limit(source: &str) -> bool {
+        !exceeds(source, MAX_NESTING)
+    }
+
+    fn exceeds(source: &str, max: u32) -> bool {
+        let mut lexer = lexer::lex(source, Mode::Module);
+        let mut groups = vec![Group::default()];
+        let mut indent = 0u32;
+        // Indentation plus the nesting tokens of every open element.
+        let mut path = 0u32;
+        // Tokens are at least one byte, except a dedent or the newline the
+        // lexer adds at the end, which are fewer than the bytes. The bound
+        // only guards against a lexer that stops making progress.
+        for _ in 0..source.len().saturating_mul(2).saturating_add(16) {
+            let kind = lexer.next_token();
+            let open = groups.len() - 1;
+            let statement_lambda_params = groups[0].lambda_params;
+            let top = &mut groups[open];
+            match kind {
+                TokenKind::EndOfFile => return false,
+                TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => {
+                    // A bracket nests its content one level below the
+                    // element it is in (a call, a subscript, a display).
+                    top.ops += 1;
+                    path += 1;
+                    groups.push(Group::default());
+                }
+                TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace if open > 0 => {
+                    path -= top.end_element() + top.kept;
+                    let deepest = top.deepest;
+                    groups.pop();
+                    let outer = &mut groups[open - 1];
+                    outer.inner = outer.inner.max(deepest);
+                }
+                TokenKind::Comma if top.lambda_params == 0 => path -= top.end_element(),
+                // A statement ends: nothing but blocks spans it. (The lexer
+                // gives a newline inside brackets another kind.)
+                TokenKind::Newline if statement_lambda_params == 0 => {
+                    groups.truncate(1);
+                    groups[0] = Group::default();
+                    path = indent;
+                }
+                TokenKind::Semi if open == 0 && top.lambda_params == 0 => {
+                    *top = Group::default();
+                    path = indent;
+                }
+                TokenKind::Indent => {
+                    indent += 1;
+                    path += 1;
+                }
+                TokenKind::Dedent if indent > 0 => {
+                    indent -= 1;
+                    path = path.saturating_sub(1);
+                }
+                TokenKind::Colon => top.lambda_params = top.lambda_params.saturating_sub(1),
+                TokenKind::Lambda => {
+                    top.lambda_params += 1;
+                    top.ops += 1;
+                    path += 1;
+                }
+                TokenKind::Yield => {
+                    top.kept += 1;
+                    path += 1;
+                }
+                // Operators and keywords that nest their operand: binary and
+                // unary operators, attribute access, and the prefixes the
+                // parser follows by recursion (also in text it rejects, such
+                // as `async async async`).
+                TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::DoubleSlash
+                | TokenKind::Percent
+                | TokenKind::At
+                | TokenKind::DoubleStar
+                | TokenKind::LeftShift
+                | TokenKind::RightShift
+                | TokenKind::Amper
+                | TokenKind::Vbar
+                | TokenKind::CircumFlex
+                | TokenKind::Tilde
+                | TokenKind::Dot
+                | TokenKind::ColonEqual
+                | TokenKind::Not
+                | TokenKind::Await
+                | TokenKind::Async
+                | TokenKind::If => {
+                    top.ops += 1;
+                    path += 1;
+                }
+                _ => {}
+            }
+            if path + groups[groups.len() - 1].inner > max {
+                return true;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The count for a source: the smallest limit it passes.
+        fn nesting(source: &str) -> u32 {
+            let (mut refused, mut passed) = (0, 100_000);
+            assert!(!exceeds(source, passed));
+            if !exceeds(source, 0) {
+                return 0;
+            }
+            while passed - refused > 1 {
+                let middle = refused + (passed - refused) / 2;
+                if exceeds(source, middle) {
+                    refused = middle;
+                } else {
+                    passed = middle;
+                }
+            }
+            passed
+        }
+
+        #[test]
+        fn ordinary_code_is_shallow() {
+            assert_eq!(nesting("x = 1\n"), 0);
+            assert_eq!(nesting("x = a + b\n"), 1);
+            assert_eq!(nesting("x = f(a, b)\n"), 1);
+            assert_eq!(nesting("x = f(a.b, c.d, e.f.g)\n"), 3);
+            // A block, a call and an operator in an argument.
+            assert_eq!(nesting("def f(x):\n    return g(x + 1, 2)\n"), 3);
+            // Two blocks and a call; the count starts again after them.
+            let nested = "def f():\n    if x:\n        return g(1)\n";
+            assert_eq!(nesting(nested), 3);
+            assert_eq!(nesting(&format!("{nested}y = [0]\n{nested}")), 3);
+        }
+
+        #[test]
+        fn siblings_do_not_add_up() {
+            let list = format!("x = [{}]\n", "a.b, ".repeat(5_000));
+            assert_eq!(nesting(&list), 2);
+            let lines = "x = a.b + c\n".repeat(5_000);
+            assert_eq!(nesting(&lines), 2);
+            let statements = format!("x = a.b + c{}\n", "; x = a.b + c".repeat(5_000));
+            assert_eq!(nesting(&statements), 2);
+            let calls = format!("x = [{}]\n", "f(a)(b)[c], ".repeat(5_000));
+            assert_eq!(nesting(&calls), 4);
+            // Flat in the tree, and read by the parser in a loop.
+            assert_eq!(nesting(&format!("x = {}a\n", "a or ".repeat(5_000))), 0);
+            assert_eq!(nesting(&format!("x = {}a\n", "a < ".repeat(5_000))), 0);
+            assert_eq!(nesting(&format!("x = ({}'a')\n", "'a' ".repeat(5_000))), 1);
+            let elifs = format!("if a:\n    pass\n{}", "elif a:\n    pass\n".repeat(5_000));
+            assert_eq!(nesting(&elifs), 1);
+        }
+
+        #[test]
+        fn every_deep_shape_is_counted() {
+            let n = 1_000;
+            let shapes = [
+                format!("x = {}a{}\n", "(".repeat(n), ")".repeat(n)),
+                format!("x = {}a{}\n", "[".repeat(n), "]".repeat(n)),
+                format!("x = {}a{}\n", "{".repeat(n), "}".repeat(n)),
+                format!("x = {}a{}\n", "f(".repeat(n), ")".repeat(n)),
+                format!("x = a{}\n", "[0]".repeat(n)),
+                format!("x = a{}\n", "()".repeat(n)),
+                format!("x = a{}\n", ".b".repeat(n)),
+                format!("x = {}1\n", "a + ".repeat(n)),
+                format!("x = {}1\n", "a ** ".repeat(n)),
+                format!("x = {}a\n", "-".repeat(n)),
+                format!("x = {}a\n", "not ".repeat(n)),
+                format!("x = {}a\n", "await ".repeat(n)),
+                format!("x = {}a\n", "lambda: ".repeat(n)),
+                format!("x = {}a\n", "lambda b, c: ".repeat(n)),
+                format!("x = {}a\n", "lambda b=1, *c: ".repeat(n)),
+                format!("x = {}1\n", "a if b else ".repeat(n)),
+                format!("x = [{}a{}]\n", "*[".repeat(n), "]".repeat(n)),
+                format!("x = {}a{}\n", "f\"{".repeat(n), "}\"".repeat(n)),
+                format!("x = {}0{}\n", "(0, ".repeat(n), ")".repeat(n)),
+                format!("{}def f(): pass\n", "async ".repeat(n)),
+                // Text the parser rejects still makes it recurse.
+                format!("x = {}a\n", "(".repeat(n)),
+                format!("x = {}\n", "[-".repeat(n)),
+            ];
+            for source in &shapes {
+                let head: String = source.chars().take(24).collect();
+                assert!(nesting(source) >= n as u32, "{head}");
+                assert!(!within_limit(source), "{head}");
+            }
+            let mut blocks = String::new();
+            for depth in 0..n {
+                blocks.push_str(&format!("{}if a:\n", " ".repeat(depth)));
+            }
+            blocks.push_str(&format!("{}pass\n", " ".repeat(n)));
+            assert_eq!(nesting(&blocks), n as u32);
+        }
+
+        #[test]
+        fn depth_adds_across_brackets() {
+            // 100 brackets, each holding a chain of 4 operators before the
+            // next bracket: the inner brackets are below those operators.
+            let source = format!(
+                "x = {}a{}\n",
+                "(a + a + a + a + ".repeat(100),
+                ")".repeat(100)
+            );
+            assert_eq!(nesting(&source), 500);
+            // The same operators after each bracket closes: still above it.
+            let source = format!(
+                "x = {}a{}\n",
+                "(".repeat(100),
+                " + a + a + a + a)".repeat(100)
+            );
+            assert_eq!(nesting(&source), 500);
+        }
+
+        #[test]
+        fn the_limit_is_inclusive() {
+            let parens = |n: usize| format!("x = {}a{}\n", "(".repeat(n), ")".repeat(n));
+            assert!(within_limit(&parens(MAX_NESTING as usize)));
+            assert!(!within_limit(&parens(MAX_NESTING as usize + 1)));
+        }
+
+        #[test]
+        fn broken_text_is_checked_without_a_panic() {
+            for source in [
+                "",
+                ")))]]]}}}",
+                "x = (\n",
+                "x = '''unterminated",
+                "x = f'{a",
+                "\tif x:\n  y\n z\n",
+                "lambda lambda lambda , , , : : :",
+                "\u{0}\u{feff}$?`",
+            ] {
+                assert!(within_limit(source), "{source:?}");
+            }
+        }
+
+        /// Depth of the tree the parser builds, counted in nodes.
+        fn tree_depth(source: &str) -> usize {
+            use ruff_python_ast::AnyNodeRef;
+            use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
+            #[derive(Default)]
+            struct Depth {
+                now: usize,
+                deepest: usize,
+            }
+            impl<'a> SourceOrderVisitor<'a> for Depth {
+                fn enter_node(&mut self, _: AnyNodeRef<'a>) -> TraversalSignal {
+                    self.now += 1;
+                    self.deepest = self.deepest.max(self.now);
+                    TraversalSignal::Traverse
+                }
+                fn leave_node(&mut self, _: AnyNodeRef<'a>) {
+                    self.now -= 1;
+                }
+            }
+            let parsed = ruff_python_parser::parse_unchecked(
+                source,
+                ruff_python_parser::ParseOptions::from(Mode::Module),
+            );
+            let mut depth = Depth::default();
+            AnyNodeRef::from(parsed.syntax()).visit_source_order(&mut depth);
+            depth.deepest
+        }
+
+        /// The count is taken from tokens, the stack is used per tree node,
+        /// and the parser also builds trees from text it rejects (a lambda
+        /// without `:` takes the following lines as its parameters). So
+        /// repeat every single token and every pair of tokens 1500 times in
+        /// several places: whatever the limit accepts must give a shallow
+        /// tree. This fails when a token that nests is not counted, or when
+        /// the count restarts at a separator that the parser reads past.
+        #[test]
+        fn accepted_token_chains_give_shallow_trees() {
+            const WORDS: &[&str] = &[
+                "x",
+                "1",
+                ",",
+                ";",
+                ":",
+                "=",
+                ".",
+                "\n",
+                "\n    ",
+                "\\\n",
+                "+",
+                "-",
+                "*",
+                "**",
+                "@",
+                "|",
+                "<",
+                "->",
+                ":=",
+                "and",
+                "or",
+                "not",
+                "in",
+                "is",
+                "if",
+                "else",
+                "elif",
+                "for",
+                "lambda",
+                "yield",
+                "yield from",
+                "await",
+                "async",
+                "with",
+                "as",
+                "import",
+                "from",
+                "def",
+                "class",
+                "del",
+                "return",
+                "match",
+                "case",
+                "type",
+                "f'{x",
+                "x,",
+                "x:",
+                "x =",
+            ];
+            let contexts = |chain: &str| {
+                [
+                    format!("{chain}\n"),
+                    format!("x = {chain} x\n"),
+                    format!("x = [{chain} x]\n"),
+                    format!("def f(x):\n    return {chain} x\n"),
+                    format!("x = lambda {chain} x: 0\n"),
+                    format!("match x:\n    case {chain} x:\n        pass\n"),
+                ]
+            };
+            let check = move || {
+                let mut chains: Vec<String> = Vec::new();
+                for first in WORDS {
+                    chains.push(format!("{first} ").repeat(1_500));
+                    for second in WORDS {
+                        chains.push(format!("{first} {second} ").repeat(1_500));
+                    }
+                }
+                let mut accepted = 0;
+                for chain in &chains {
+                    // A newline followed by a space would start a block.
+                    let chain = chain.replace("\n ", "\n");
+                    for source in contexts(&chain) {
+                        if !within_limit(&source) {
+                            continue;
+                        }
+                        accepted += 1;
+                        let depth = tree_depth(&source);
+                        let head: String = chain.chars().take(40).collect();
+                        // A level of the count is at most a few nodes (a
+                        // call is `Call`, `Arguments`, `Keyword`).
+                        assert!(
+                            depth <= 4 * MAX_NESTING as usize,
+                            "tree depth {depth} for {head:?}"
+                        );
+                    }
+                }
+                // Most chains are flat (`x, x, x`) or short enough to pass.
+                assert!(accepted > 1_000, "{accepted}");
+            };
+            // The parser recurses on what the limit wrongly accepts; give
+            // it room so that the assertion fails, not the stack.
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn(check)
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+}
+
+/// The repository-relative prefix of the files under `source_root`.
+#[cfg(feature = "cli")]
+fn root_prefix(source_root: &str) -> String {
+    match source_root.trim_matches('/') {
+        "" | "." => String::new(),
+        r => format!("{r}/"),
+    }
+}
+
+/// The snapshot files that a later pass may parse itself: under
+/// `source_root` those that [`analyze`] kept (it removes a file it refuses
+/// for its nesting), elsewhere those within the nesting limit.
+#[cfg(feature = "cli")]
+pub fn parseable_files(dir: &Path, files: &[String], source_root: &str) -> Vec<String> {
+    let root_prefix = root_prefix(source_root);
+    files
+        .iter()
+        .filter(|rel| {
+            rel.starts_with(&root_prefix)
+                || std::fs::read_to_string(dir.join(rel))
+                    .is_ok_and(|text| nesting::within_limit(&text))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Analyze one exported snapshot. `files` are repository-relative `.py`
-/// paths; only those under `source_root` are analyzed.
+/// paths; only those under `source_root` are analyzed. A file refused for
+/// its nesting is removed from `dir`, the snapshot's private copy.
 #[cfg(feature = "cli")]
 pub fn analyze(
     dir: &Path,
@@ -1029,10 +1499,7 @@ pub fn analyze(
     source_root: &str,
     side: Side,
 ) -> Result<PythonSnapshot> {
-    let root_prefix = match source_root.trim_matches('/') {
-        "" | "." => String::new(),
-        r => format!("{r}/"),
-    };
+    let root_prefix = root_prefix(source_root);
     let mut diagnostics = Vec::new();
     let mut counts = Counts::default();
     let mut modules: BTreeMap<String, ParsedModule> = BTreeMap::new();
@@ -1057,6 +1524,23 @@ pub fn analyze(
                 continue;
             }
         };
+        if !nesting::within_limit(&text) {
+            counts.parse_failures += 1;
+            diagnostics.push(diag(
+                "RD103",
+                Severity::Warning,
+                format!(
+                    "expressions or blocks nested deeper than {} levels; file skipped",
+                    nesting::MAX_NESTING
+                ),
+                side,
+                Some(rel.clone()),
+            ));
+            // PyCG and the sample mining read the snapshot themselves and
+            // follow imports: without the file they cannot parse it either.
+            let _ = std::fs::remove_file(dir.join(rel));
+            continue;
+        }
         match ruff_python_parser::parse_module(&text) {
             Ok(parsed) => {
                 entry_points.push(OsString::from(inside));

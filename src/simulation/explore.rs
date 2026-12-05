@@ -2979,6 +2979,54 @@ fn explore_round(
         );
         let (used_before, used_after) = (callees(&run.before), callees(&run.after));
         let unpaired_stubs = used_before != used_after;
+        // Explore answers each question about an outside value on its own,
+        // so the answers to two questions about one value may not fit
+        // together (`x == ''` and `bool(x)` both true). Where the versions
+        // ask different questions about the same value (or a value read
+        // from it), a difference between them may come from such a pair;
+        // where they ask the same ones, both runs share the same
+        // assumptions.
+        let asked = |r: &crate::model::SideRun| -> BTreeMap<String, BTreeSet<String>> {
+            let mut by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (key, about) in &r.questions {
+                if fixed_stubs.contains_key(key) {
+                    continue;
+                }
+                for a in about {
+                    by.entry(a.clone()).or_default().insert(key.clone());
+                }
+            }
+            by
+        };
+        let (asked_before, asked_after) = (asked(&run.before), asked(&run.after));
+        // Each version relying on answers the other never asks for: one
+        // outside dependency took the place of another (`search` before,
+        // `finditer` after), and how their answers relate is not known.
+        // A question only one version asks (a new check) still counts.
+        let keys = |by: &BTreeMap<String, BTreeSet<String>>| -> BTreeSet<String> {
+            by.values().flatten().cloned().collect()
+        };
+        let (keys_before, keys_after) = (keys(&asked_before), keys(&asked_after));
+        let replaced = !keys_before.is_subset(&keys_after) && !keys_after.is_subset(&keys_before);
+        // The same question about values of another origin in each version
+        // (`d.get()#1` is `d.get("pid")` before and `d.get("url")` after):
+        // its one answer stands for two different values.
+        let origins = |r: &crate::model::SideRun| -> BTreeMap<String, BTreeSet<String>> {
+            let mut by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (key, about) in &r.questions {
+                by.entry(key.clone())
+                    .or_default()
+                    .extend(about.iter().cloned());
+            }
+            by
+        };
+        let (origins_before, origins_after) = (origins(&run.before), origins(&run.after));
+        let renamed = origins_before.iter().any(|(key, about)| {
+            !fixed_stubs.contains_key(key)
+                && origins_after.get(key).is_some_and(|other| other != about)
+        });
+        let unpaired_questions =
+            replaced || renamed || questions_differ(&asked_before, &asked_after);
         // A side that finished past an unknown value it did not use, where
         // the other side raises: that value may have raised too.
         let assumed = |r: &crate::model::SideRun| {
@@ -2993,6 +3041,7 @@ fn explore_round(
                 .any(|r| r.status != RunStatus::Error && assumed(r));
         let incomplete = !same_build_error
             && (unpaired_stubs
+                || unpaired_questions
                 || unsure_error
                 || matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
                 || matches!(run.after.status, RunStatus::Unknown | RunStatus::Absent));
@@ -3207,6 +3256,38 @@ fn concrete_receiver(class: &str, entry: &str, snaps: &[&dyn SimEnv]) -> Option<
         })
         .min()
         .map(|(_, n)| n)
+}
+
+/// Whether two outside values are one value or one is read from the other
+/// (`r` and `r.headers['a']`): answers about them may contradict each
+/// other. Other attributes of the same object (`r.ok`, `r.status_code`)
+/// are separate values.
+fn related_values(a: &str, b: &str) -> bool {
+    let within = |outer: &str, inner: &str| {
+        inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+    };
+    within(a, b) || within(b, a)
+}
+
+/// Whether the two versions asked different questions about one outside
+/// value or values read from it (see [`related_values`]), where both
+/// asked about it.
+fn questions_differ(
+    before: &BTreeMap<String, BTreeSet<String>>,
+    after: &BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    let about = |side: &BTreeMap<String, BTreeSet<String>>, value: &str| -> BTreeSet<String> {
+        side.iter()
+            .filter(|(v, _)| related_values(v, value))
+            .flat_map(|(_, keys)| keys.iter().cloned())
+            .collect()
+    };
+    before.keys().chain(after.keys()).any(|value| {
+        let (b, a) = (about(before, value), about(after, value));
+        !b.is_empty() && !a.is_empty() && b != a
+    })
 }
 
 #[cfg(test)]

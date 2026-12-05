@@ -6991,6 +6991,163 @@ fn external_values_keep_calls_outside_the_code_apart() {
     );
 }
 
+const REWORDED_QUESTION: &str = r#"
+import re
+from urllib.parse import urlparse
+
+import requests
+
+
+def is_url(string):
+    result = urlparse(string)
+    return result.scheme != "" and result.netloc != ""
+
+
+def checked(url):
+    import requests
+    r = requests.get(url)
+    if r.ok:
+        return 1
+    return 2
+
+
+def enabled(url):
+    r = requests.get(url)
+    value = r.headers.get("x")
+    return "true" in value
+
+
+def status(url):
+    r = requests.get(url)
+    if r.ok:
+        return 1
+    return 5
+
+
+def alive(url):
+    meta = requests.get(url).headers
+    if meta.get("pid"):
+        return 1
+    return 0
+
+
+_PEMS = {b"CERTIFICATE", b"PRIVATE KEY"}
+_PEM_RE = re.compile(b"----[- ]BEGIN (" + b"|".join(_PEMS) + b")[- ]----")
+_MARK_RE = re.compile(b"(?=(----[- ](BEGIN|END) (" + b"|".join(_PEMS) + b")[- ]----))")
+
+
+def is_pem(key):
+    return bool(_PEM_RE.search(key))
+"#;
+
+/// Explore answers each question about an outside value on its own, so
+/// two questions about one value can get answers that do not fit together
+/// (`x != ""` false and `bool(x)` true). When the versions ask different
+/// questions about the same value, a difference between them is not
+/// evidence: such cases are UNKNOWN. The same question in both versions
+/// keeps its cases.
+#[test]
+fn reworded_questions_about_one_value_are_not_a_change() {
+    let after = REWORDED_QUESTION
+        .replace(
+            r#"return result.scheme != "" and result.netloc != """#,
+            "return bool(result.scheme and result.netloc)",
+        )
+        .replace("return 2", "return 3")
+        .replace(
+            r#"return "true" in value"#,
+            r#"return value.strip().lower() == "true""#,
+        )
+        .replace(
+            "    if r.ok:\n        return 1\n    return 5\n\n\ndef alive",
+            "    if r.ok:\n        if r.status_code == 200:\n            return 1\n        return 4\n    return 5\n\n\ndef alive",
+        )
+        .replace(
+            r#"    if meta.get("pid"):"#,
+            r#"    if meta.get("url") and meta.get("pid"):"#,
+        )
+        .replace(
+            "    return bool(_PEM_RE.search(key))",
+            "    for marker in _MARK_RE.finditer(key):\n        return True\n    return False",
+        );
+    assert!(after.contains("return 4") && after.contains("finditer"));
+    let repo = scenario_repo(REWORDED_QUESTION, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored"))
+            .clone()
+    };
+    let is_url = entry("m.is_url");
+    assert_eq!(is_url["counts"]["output_changed"], 0, "{is_url}");
+    assert_eq!(
+        is_url["counts"]["unknown"].as_u64().unwrap() as usize,
+        is_url["cases"].as_array().unwrap().len(),
+        "{is_url}"
+    );
+    // A question about a value read from the outside value is about it
+    // too: `"true" in v` and `v.strip().lower() == "true"`.
+    let enabled = entry("m.enabled");
+    assert!(
+        !enabled["cases"].as_array().unwrap().is_empty(),
+        "{enabled}"
+    );
+    assert_eq!(enabled["counts"]["output_changed"], 0, "{enabled}");
+    assert_eq!(
+        enabled["counts"]["unknown"].as_u64().unwrap() as usize,
+        enabled["cases"].as_array().unwrap().len(),
+        "{enabled}"
+    );
+    // One outside dependency in place of another (`search` before,
+    // `finditer` after): how their answers relate is not known.
+    let is_pem = entry("m.is_pem");
+    assert!(!is_pem["cases"].as_array().unwrap().is_empty(), "{is_pem}");
+    assert_eq!(is_pem["counts"]["output_changed"], 0, "{is_pem}");
+    assert_eq!(
+        is_pem["counts"]["unknown"].as_u64().unwrap() as usize,
+        is_pem["cases"].as_array().unwrap().len(),
+        "{is_pem}"
+    );
+    // One question names another call in each version: `bool(get()#1)`
+    // is about `get("pid")` before and about `get("url")` after.
+    let alive = entry("m.alive");
+    assert!(!alive["cases"].as_array().unwrap().is_empty(), "{alive}");
+    assert_eq!(alive["counts"]["output_changed"], 0, "{alive}");
+    assert_eq!(
+        alive["counts"]["unknown"].as_u64().unwrap() as usize,
+        alive["cases"].as_array().unwrap().len(),
+        "{alive}"
+    );
+    // A check only the new version makes is a change.
+    let status = entry("m.status");
+    assert_eq!(status["counts"]["unknown"], 0, "{status}");
+    assert!(
+        status["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{status}"
+    );
+    let checked = entry("m.checked");
+    assert_eq!(checked["counts"]["unknown"], 0, "{checked}");
+    assert!(
+        checked["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{checked}"
+    );
+}
+
 /// Explore answers the questions about external values both ways, marks
 /// the cases that rely on outside code, and makes up no value for an
 /// outside result the code uses as an object or a collection.

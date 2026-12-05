@@ -221,6 +221,9 @@ pub struct RunResult {
     /// Functions whose call produced an unknown result: a stub for one of
     /// them lets the run go on.
     pub unknown_calls: Vec<String>,
+    /// Questions answered from the stubs (`?bool(resp.ok)`), each with the
+    /// values from outside it is about.
+    pub questions: Vec<(String, Vec<String>)>,
     /// The values from outside the analyzed code in the order the run got
     /// them (results of outside calls, attributes and items read from
     /// them); `None` when there were more than the run keeps.
@@ -380,6 +383,8 @@ pub struct Interp<'s> {
     external_log_full: bool,
     /// Questions about external values no stub answered (`?bool(x.ok)`).
     questions: Vec<String>,
+    /// See [`RunResult::questions`].
+    answered: Vec<(String, Vec<String>)>,
     /// The function that just returned stopped at an unknown construct.
     frame_blocked: bool,
     /// One entry per call being evaluated: whether its result is consumed
@@ -862,7 +867,8 @@ impl<'s> Interp<'s> {
             Value::Class(c) if self.enum_class(v) => Ok(self.snap.enums().members(c)),
             Value::Object(o) if value::is_external(&o.class) => {
                 let label = value::question_label(o);
-                match self.decide(&format!("{label} has items")) {
+                let about = [value::placeholder_label(&o.class).to_owned()];
+                match self.decide(&about, &format!("{label} has items")) {
                     Some(false) => Ok(Vec::new()),
                     Some(true) => match self.external_item(o, "*") {
                         Some(item) => Ok(vec![item]),
@@ -903,6 +909,7 @@ impl<'s> Interp<'s> {
             outside_based: None,
             external_log_full: false,
             questions: Vec::new(),
+            answered: Vec::new(),
             frame_blocked: false,
             consume_stack: Vec::new(),
             consumed_whole: None,
@@ -1070,6 +1077,7 @@ impl<'s> Interp<'s> {
             entered: self.entered,
             notes: self.notes,
             unknown_calls: self.unknown_calls,
+            questions: self.answered,
             external_log: (!self.external_log_full).then_some(self.external_log),
             steps: self.steps + walked / 32,
         }
@@ -1532,16 +1540,28 @@ impl<'s> Interp<'s> {
     /// (`bool(resp.ok)`, `cfg.log is None`). A scenario or exploration
     /// answers it with a stub named `?question`; unanswered, it is listed
     /// so that exploration can try both answers.
-    fn decide(&mut self, question: &str) -> Option<bool> {
+    fn decide(&mut self, about: &[String], question: &str) -> Option<bool> {
         let key = format!("?{question}");
         match self.stubs.get(&key) {
-            Some(v) => Some(v.truthy()),
+            Some(v) => {
+                let answer = v.truthy();
+                self.answered_about(about, key);
+                Some(answer)
+            }
             None => {
                 if !self.questions.contains(&key) {
                     self.questions.push(key);
                 }
                 None
             }
+        }
+    }
+
+    /// Note that the run relied on the answer to `key`, a question about
+    /// the values `about`.
+    fn answered_about(&mut self, about: &[String], key: String) {
+        if !self.answered.iter().any(|(k, _)| *k == key) {
+            self.answered.push((key, about.to_vec()));
         }
     }
 
@@ -1603,6 +1623,14 @@ impl<'s> Interp<'s> {
             ast::CmpOp::Gt => (">", false),
             ast::CmpOp::GtE => (">=", false),
         };
+        // The values a question is about, with the arguments of their calls.
+        let origin = |v: &Value| match v {
+            Value::Object(o) if value::is_external(&o.class) => {
+                Some(value::placeholder_label(&o.class).to_owned())
+            }
+            _ => None,
+        };
+        let about: Vec<String> = [origin(l), origin(r)].into_iter().flatten().collect();
         // Known to be None: equal to nothing else.
         if let (Some(x), None) | (None, Some(x)) = (label(l), label(r))
             && self
@@ -1611,11 +1639,12 @@ impl<'s> Interp<'s> {
                 .is_some_and(Value::truthy)
             && matches!(word, "==" | "is")
         {
+            self.answered_about(&about, format!("?{x} is None"));
             let other = if label(l).is_some() { r } else { l };
             return Flow::Value(Value::Bool(matches!(other, Value::None) != negate));
         }
         let question = format!("{a} {word} {b}");
-        match self.decide(&question) {
+        match self.decide(&about, &question) {
             Some(answer) => Flow::Value(Value::Bool(answer != negate)),
             None => Flow::Unknown(unanswered(&question)),
         }
@@ -5805,14 +5834,16 @@ impl<'s> Interp<'s> {
             && value::is_external(&o.class)
         {
             let label = value::question_label(o);
+            let about = [value::placeholder_label(&o.class).to_owned()];
             if self
                 .stubs
                 .get(&format!("?{label} is None"))
                 .is_some_and(Value::truthy)
             {
+                self.answered_about(&about, format!("?{label} is None"));
                 return Ok(Some(Value::Bool(false)));
             }
-            return Ok(match self.decide(&format!("bool({label})")) {
+            return Ok(match self.decide(&about, &format!("bool({label})")) {
                 Some(answer) => Some(Value::Bool(answer)),
                 None => self.unknown(unanswered(&format!("bool({label})"))),
             });
@@ -5833,10 +5864,12 @@ impl<'s> Interp<'s> {
             && self.outside_base(&o.class).is_some()
         {
             let question = format!("bool({} object)", o.class);
-            return Ok(match self.decide(&question) {
-                Some(answer) => Some(Value::Bool(answer)),
-                None => self.unknown(unanswered(&question)),
-            });
+            return Ok(
+                match self.decide(&[format!("{} object", o.class)], &question) {
+                    Some(answer) => Some(Value::Bool(answer)),
+                    None => self.unknown(unanswered(&question)),
+                },
+            );
         }
         Ok(Some(v))
     }
@@ -8006,7 +8039,8 @@ impl<'s> Interp<'s> {
                 value::question_label(o),
                 classes.join(" | ")
             );
-            if let Some(answer) = self.decide(&question) {
+            let about = [value::placeholder_label(&o.class).to_owned()];
+            if let Some(answer) = self.decide(&about, &question) {
                 return Ok(Some(Some(Value::Bool(answer))));
             }
             return Ok(Some(self.unknown(if value::is_external(&o.class) {
@@ -8044,10 +8078,12 @@ impl<'s> Interp<'s> {
                 v.type_name(),
                 outside.join(" | ")
             );
-            return Ok(Some(match self.decide(&question) {
-                Some(answer) => Some(Value::Bool(answer)),
-                None => self.unknown(unanswered(&question)),
-            }));
+            return Ok(Some(
+                match self.decide(&[format!("{} value", v.type_name())], &question) {
+                    Some(answer) => Some(Value::Bool(answer)),
+                    None => self.unknown(unanswered(&question)),
+                },
+            ));
         }
         let is = |name: &str| -> bool {
             match (name, &v) {

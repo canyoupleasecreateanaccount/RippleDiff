@@ -477,6 +477,11 @@ pub struct SideRun {
     /// Evaluation steps (for exploration budgets).
     #[serde(skip)]
     pub steps: u64,
+    /// Questions about values from outside the analyzed code that the run
+    /// answered from its stubs, each with the origins (calls with their
+    /// arguments) of the values it is about.
+    #[serde(skip)]
+    pub questions: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]

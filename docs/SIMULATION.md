@@ -439,6 +439,24 @@ question both ways (a stub dimension with two values), for up to six
 rounds, since an answer often leads to the next question. A loop over an
 external value runs with no item or with one.
 
+Explore answers each question on its own, so two questions about one
+value can get answers that do not fit together (`x == ""` and `bool(x)`
+both true). When the two versions ask different questions about the same
+value, or about a value read from it (`v` and `v.strip().lower()`), the
+case is UNKNOWN: a difference there may come from such a pair. So is a
+case where each version relies on an answer the other never asks for: one
+outside dependency took the place of another (`pattern.search(key)`
+before, `other.finditer(key)` after), and how their answers relate is not
+known. Other attributes of the same object (`r.ok` and `r.status_code`)
+count as separate values, and a question only one version asks (a check
+it adds or drops) still counts, so such a change shows. A question names
+outside calls without their arguments (`headers.get()#1`, numbered in the
+order of the calls), so one question can stand for different calls in
+the two versions (`get("pid")` before; `get("url")` after, which now comes
+first): its one answer would then be about two values, and such a case
+is UNKNOWN too. Answers given in a scenario are deliberate assumptions and
+are not compared this way.
+
 What this assumes, and each run's diagnostics say so when it applies:
 
 - a call outside the analyzed code does not raise;

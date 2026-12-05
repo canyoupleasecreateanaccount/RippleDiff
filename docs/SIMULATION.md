@@ -431,6 +431,27 @@ What this assumes, and each run's diagnostics say so when it applies:
   into the analyzed code, the run stops instead: that method could have
   changed.
 
+A class of the analyzed code can have a base class outside it
+(`class Panel(flask_admin.BaseView)`). Its objects are built and their
+own methods and attributes are simulated as usual. The base's
+constructor (`super().__init__(name)`, or the whole construction when the
+analyzed classes define no `__init__`) is a call outside: it does not
+stop the run, and its arguments are kept on the object, so
+`Panel("a")` and `Panel("b")` are different objects. An attribute or
+method that the analyzed classes do not define is inherited from the
+base: it is an external value (`<external m.Panel object.endpoint>`), the
+same one on every read, and it is the same in both versions only when
+the object's class is unchanged and its data is equal (the base may call
+back into methods the class overrides). An operation the analyzed
+classes do not define (`len(panel)`, `panel + 1`) may come from the base
+too: it is UNKNOWN, not a `TypeError`. For the same reason `hasattr()` of
+a name the analyzed classes do not define, `getattr()` with a default,
+`callable()` and `==` with another object are UNKNOWN, and the truth of
+such an object (`if panel:`) is a question unless the analyzed classes
+define `__bool__` or `__len__`. Assigning an attribute of such an object
+is assumed to store the value: a `__setattr__` or a descriptor of the
+base is not modeled.
+
 An object outside the analyzed code has state the run cannot see: what
 `q.get()` gives depends on the `q.put(...)` calls before it. So a result
 that holds an external value is the same in both versions only when both

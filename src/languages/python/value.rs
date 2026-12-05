@@ -2414,6 +2414,26 @@ pub fn assigned_attrs(o: &Object) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// The hidden attribute of an object of the analyzed code that holds the
+/// arguments given to a constructor outside the analyzed code (a base
+/// class from another package): what the object inherits depends on them.
+const OUTSIDE_INIT: &str = "(init)";
+
+/// Notes that `base.__init__`, which is outside the analyzed code, was
+/// called on `o` with `args`.
+pub fn note_outside_init(o: &Object, base: &str, args: Vec<Value>) {
+    let mut call = vec![Value::str(base)];
+    call.extend(args);
+    let mut kept: Vec<Value> = match o.get(OUTSIDE_INIT) {
+        Some(Value::Tuple(t)) => t.to_vec(),
+        _ => Vec::new(),
+    };
+    kept.push(Value::tuple(call));
+    let mut attrs = o.attrs.quiet_mut();
+    attrs.retain(|(k, _)| k != OUTSIDE_INIT);
+    attrs.push((OUTSIDE_INIT.to_owned(), Value::tuple(kept)));
+}
+
 /// How a placeholder is named in a question about it.
 pub fn question_label(o: &Object) -> String {
     match o.get(QUESTION_NAME) {

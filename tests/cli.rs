@@ -6199,6 +6199,175 @@ fn external_values_depend_on_the_outside_calls_before_them() {
     );
 }
 
+const OUTSIDE_BASE: &str = r#"import webkit
+
+
+class Panel(webkit.BaseView):
+    def __init__(self, name, n):
+        super().__init__(name)
+        self.n = n
+
+    def total(self):
+        return self.n + 1
+
+
+class Plain(webkit.BaseView):
+    def size(self, n):
+        return n + 1
+
+
+class Other(webkit.BaseView):
+    def __init__(self, n):
+        self.n = n
+
+
+def built_through_super(n):
+    return Panel("p", n).total()
+
+
+def built_by_the_base(n):
+    return Plain("p").size(n)
+
+
+def inherited_attribute(n):
+    return [n + 1, Other(n).endpoint]
+
+
+def inherited_method(n):
+    return [n + 1, Other(n).render("x.html")]
+
+
+def inherited_protocol(n):
+    return [n + 1, len(Other(n))]
+
+
+def base_arguments(n):
+    return Panel("p", 1)
+
+
+def same_object(n):
+    v = Other(n)
+    return [n + 1, v == v]
+
+
+def other_object(n):
+    return Other(n) == Other(n)
+
+
+def has_inherited(n):
+    return hasattr(Other(n), "endpoint")
+
+
+def truth(n):
+    if Other(n):
+        return n + 1
+    return 0
+"#;
+
+/// A class of the analyzed code with a base class outside it: the base's
+/// constructor does not stop the run, and what the object inherits is a
+/// value from outside, never an `AttributeError` the evaluator made up.
+#[test]
+fn objects_inherit_from_a_base_class_outside_the_code() {
+    let after = OUTSIDE_BASE
+        .replace("n + 1", "n + 2")
+        .replace("return Panel(\"p\", 1)", "return Panel(\"q\", 1)");
+    assert_ne!(after, OUTSIDE_BASE);
+    let repo = scenario_repo(OUTSIDE_BASE, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = [
+        "built_through_super",
+        "built_by_the_base",
+        "inherited_attribute",
+        "inherited_method",
+        "inherited_protocol",
+        "base_arguments",
+        "same_object",
+        "other_object",
+        "has_inherited",
+        "truth",
+    ];
+    let files: Vec<PathBuf> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let spec = serde_json::json!({
+                "scenario_version": "0.1",
+                "id": format!("s{i}"),
+                "entry": format!("m.{entry}"),
+                "inputs": {"n": 2},
+            });
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    let repr = |i: usize, side: &str| run(i)[side]["result"]["repr"].as_str().unwrap().to_owned();
+
+    // The constructor of the base class is outside: the object is built.
+    assert_eq!(
+        (repr(0, "before"), repr(0, "after")),
+        ("3".into(), "4".into())
+    );
+    assert_eq!(
+        (repr(1, "before"), repr(1, "after")),
+        ("3".into(), "4".into())
+    );
+    assert!(
+        run(0)["after"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d
+                .as_str()
+                .unwrap()
+                .starts_with("a call outside the analyzed code")),
+        "{}",
+        run(0)["after"]
+    );
+
+    // Inherited from the base: a value from outside. The known part of
+    // the result differs, so the results differ.
+    assert_eq!(repr(2, "before"), "[3, <external m.Other object.endpoint>]");
+    assert_eq!(run(2)["result"]["comparison"], "DIFFERENT");
+    assert_eq!(
+        repr(3, "after"),
+        "[4, <external m.Other object.render('x.html')#1>]"
+    );
+
+    // An operation the analyzed class does not define may come from the
+    // base: unknown, not a TypeError.
+    assert_eq!(run(4)["after"]["status"], "UNKNOWN");
+    assert!(
+        run(4)["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("a base class outside the analyzed code"),
+        "{}",
+        run(4)["after"]
+    );
+
+    // The arguments of the base's constructor are part of the object.
+    assert_eq!(repr(5, "before"), repr(5, "after"));
+    assert_eq!(run(5)["result"]["comparison"], "DIFFERENT");
+
+    // The base may define `__eq__`, attributes and `__bool__`: only the
+    // object compared with itself is known.
+    assert_eq!(repr(6, "before"), "[3, True]");
+    for (i, part) in [
+        (7, "may define __eq__"),
+        (8, "whether the object has an attribute 'endpoint'"),
+        (9, "a stub named '?bool(m.Other object)'"),
+    ] {
+        assert_eq!(run(i)["after"]["status"], "UNKNOWN", "{}", run(i)["after"]);
+        assert!(
+            run(i)["after"]["reason"].as_str().unwrap().contains(part),
+            "{}",
+            run(i)["after"]
+        );
+    }
+}
+
 /// A call into a package outside the repository gives a placeholder with
 /// an identity: the run goes on, known parts are compared, and the same
 /// call with other arguments is another value.

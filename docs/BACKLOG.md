@@ -75,9 +75,9 @@ goal is 30%. The sixth pilot ranks the first reason a run became unknown
   that change behavior (`lru_cache` is harmless, `retry` or `validator`
   is not): this needs a decision on which decorators count as
   transparent.
-- Methods that need an object Explore cannot build (29k, 201) and
+- Methods that need an object Explore cannot build (29k, 201).
   `super().__init__` into a base class outside the analyzed code (20k,
-  108).
+  108) no longer stops a run since the release after 0.6.0.
 - Unresolved (26k, 260) and several possible (15k, 109) call targets.
 - Unknown comparisons (17k, 203) and module-level values that may change
   at import time (15k, 128).

@@ -366,6 +366,13 @@ pub struct Interp<'s> {
     external_names: HashMap<String, Value>,
     /// See [`RunResult::external_log`].
     external_log: Vec<Value>,
+    /// What objects of the analyzed code inherit from a base class outside
+    /// it, by object and attribute: every read gives the same value. The
+    /// object is kept so that its address stays its own.
+    inherited: HashMap<(usize, String), (std::rc::Rc<value::Object>, Value)>,
+    /// Short names of the classes with a base class outside the analyzed
+    /// code (built on first use).
+    outside_based: Option<std::collections::HashSet<String>>,
     external_log_full: bool,
     /// Questions about external values no stub answered (`?bool(x.ok)`).
     questions: Vec<String>,
@@ -874,6 +881,8 @@ impl<'s> Interp<'s> {
             external_origins: Vec::new(),
             external_names: HashMap::new(),
             external_log: Vec::new(),
+            inherited: HashMap::new(),
+            outside_based: None,
             external_log_full: false,
             questions: Vec::new(),
             frame_blocked: false,
@@ -1245,6 +1254,113 @@ impl<'s> Interp<'s> {
         } else {
             self.external_log_full = true;
         }
+    }
+
+    /// The nearest base class of `class` that is outside the analyzed code
+    /// (`class Panel(flask_admin.BaseView)`).
+    fn outside_base(&self, class: &str) -> Option<String> {
+        let enums = self.snap.enums();
+        let mut todo = vec![class];
+        let mut seen = 0;
+        while let Some(c) = todo.pop() {
+            seen += 1;
+            if seen > 64 {
+                return None;
+            }
+            let Some(def) = enums.record_def(c) else {
+                continue;
+            };
+            for b in &def.bases {
+                if enums.record_def(b).is_none() {
+                    return Some(b.clone());
+                }
+                todo.push(b);
+            }
+        }
+        None
+    }
+
+    /// What `o` inherits under `attr` from its base class outside the
+    /// analyzed code: an external value, the same one on every read. It
+    /// keeps the object as where it came from, so two versions' values are
+    /// the same only when the object's class and data are.
+    fn inherited_outside(&mut self, o: &std::rc::Rc<value::Object>, attr: &str) -> Option<Value> {
+        let base = self.outside_base(&o.class)?;
+        let key = (std::rc::Rc::as_ptr(o) as usize, attr.to_owned());
+        if let Some((_, v)) = self.inherited.get(&key) {
+            let v = v.clone();
+            self.external_seen(&v);
+            return Some(v);
+        }
+        let v = self.external(&format!("{} object.{attr}", o.class))?;
+        value::set_opaque_args(&v, vec![Value::Object(o.clone())]);
+        self.notes.insert(format!(
+            "an attribute or method inherited from {base}, a base class outside the analyzed code, was used"
+        ));
+        self.inherited.insert(key, (o.clone(), v.clone()));
+        self.external_seen(&v);
+        Some(v)
+    }
+
+    /// A call of `base.__init__`, which is outside the analyzed code, on
+    /// `o`: nothing of it is known but its arguments, which the object
+    /// keeps.
+    fn outside_init(
+        &mut self,
+        o: &value::Object,
+        base: &str,
+        args: Vec<Val>,
+        kwargs: Vec<(String, Val)>,
+    ) -> Val {
+        let mut known = Vec::new();
+        for a in args {
+            known.push(a?);
+        }
+        for (k, v) in kwargs {
+            known.push(Value::tuple(vec![Value::str(&k), v?]));
+        }
+        value::note_outside_init(o, base, known);
+        self.external_note();
+        self.notes.insert(
+            "calls outside the analyzed code are assumed not to change the objects passed to them"
+                .into(),
+        );
+        Some(Value::None)
+    }
+
+    /// Whether an exception says that an object lacks an attribute or an
+    /// operation while its class has a base class outside the analyzed
+    /// code, which may provide it.
+    fn about_outside_base(&mut self, exc: &str, msg: &str) -> bool {
+        if !matches!(exc, "AttributeError" | "TypeError") || !msg.contains('\'') {
+            return false;
+        }
+        if self.outside_based.is_none() {
+            let enums = self.snap.enums();
+            let names = enums
+                .records
+                .keys()
+                .filter(|c| self.outside_base(c).is_some())
+                .map(|c| c.rsplit('.').next().unwrap_or(c).to_owned())
+                .collect();
+            self.outside_based = Some(names);
+        }
+        let names = self.outside_based.as_ref().expect("built above");
+        !names.is_empty()
+            && msg
+                .split('\'')
+                .skip(1)
+                .step_by(2)
+                .any(|q| names.contains(q))
+    }
+
+    /// See [`Interp::about_outside_base`]: the outcome is unknown.
+    fn outside_base_misuse(&mut self, msg: &str) -> String {
+        let reason = format!(
+            "this use of an object whose class has a base class outside the analyzed code is not known ({msg})"
+        );
+        self.unknown(reason.clone());
+        reason
     }
 
     /// A yes/no question about a value from outside the analyzed code
@@ -2440,6 +2556,9 @@ impl<'s> Interp<'s> {
             Err(Abort::Raise { msg, .. }) if msg.contains(value::EXTERNAL_TYPE) => {
                 Ok(Ctl::Blocked(self.external_misuse(&msg)))
             }
+            Err(Abort::Raise { exc, msg }) if self.about_outside_base(&exc, &msg) => {
+                Ok(Ctl::Blocked(self.outside_base_misuse(&msg)))
+            }
             other => other,
         }
     }
@@ -3509,6 +3628,10 @@ impl<'s> Interp<'s> {
                 self.external_misuse(&msg);
                 Ok(None)
             }
+            Err(Abort::Raise { exc, msg }) if self.about_outside_base(&exc, &msg) => {
+                self.outside_base_misuse(&msg);
+                Ok(None)
+            }
             other => other,
         }
     }
@@ -3835,6 +3958,21 @@ impl<'s> Interp<'s> {
                         (None, found)
                     } else {
                         let right = self.eval(f, right_expr, depth)?;
+                        // `==` of an object whose base class is outside the
+                        // analyzed code, which may define `__eq__`: known
+                        // only for the object itself.
+                        if matches!(op, ast::CmpOp::Eq | ast::CmpOp::NotEq)
+                            && let (Some(l), Some(r)) = (&left, &right)
+                            && [l, r].iter().any(|v| {
+                                matches!(v, Value::Object(o)
+                                    if !o.custom && self.outside_base(&o.class).is_some())
+                            })
+                            && !matches!(value::identical(l, r), Flow::Value(Value::Bool(true)))
+                        {
+                            return Ok(self.unknown(
+                                "comparing an object whose base class is outside the analyzed code: that class may define __eq__",
+                            ));
+                        }
                         let custom = match (&left, &right) {
                             (Some(l), Some(r))
                                 if (is_custom_object(l) || is_custom_object(r))
@@ -4127,6 +4265,11 @@ impl<'s> Interp<'s> {
                             "attribute .{attr} of a {} is outside the simulation subset",
                             o.class
                         )));
+                    }
+                    // Not in the analyzed code: a base class outside it
+                    // may provide the attribute.
+                    if self.outside_base(&o.class).is_some() {
+                        return Ok(self.inherited_outside(o, attr));
                     }
                     return Err(Abort::Raise {
                         exc: "AttributeError".into(),
@@ -5049,6 +5192,17 @@ impl<'s> Interp<'s> {
                 .call_dunder(&v, "__len__", Vec::new())?
                 .map(|n| Value::Bool(n.truthy())));
         }
+        // A base class outside the analyzed code may define `__bool__` or
+        // `__len__`: a question, as for a value from outside.
+        if let Value::Object(o) = &v
+            && self.outside_base(&o.class).is_some()
+        {
+            let question = format!("bool({} object)", o.class);
+            return Ok(match self.decide(&question) {
+                Some(answer) => Some(Value::Bool(answer)),
+                None => self.unknown(unanswered(&question)),
+            });
+        }
         Ok(Some(v))
     }
 
@@ -5873,9 +6027,26 @@ impl<'s> Interp<'s> {
         }
         for base in &record.bases {
             let Some(base_def) = self.snap.enums().record_def(base) else {
-                return Ok(self.unknown(format!(
-                    "super().{method} reaches {base}, a base class outside the analyzed code"
-                )));
+                // A base class outside the analyzed code: its constructor
+                // leaves the object as the analyzed code made it, another
+                // method gives a value from outside.
+                let Some(Value::Object(o)) = &me else {
+                    return Ok(self.unknown(format!(
+                        "super().{method} reaches {base}, a base class outside the analyzed code"
+                    )));
+                };
+                if method == "__init__" {
+                    return Ok(match self.outside_init(o, base, args, kwargs) {
+                        Some(v) => Some(v),
+                        None => self.unknown(format!(
+                            "super().__init__ reaches {base}, a base class outside the analyzed code, with an argument that is not known"
+                        )),
+                    });
+                }
+                return Ok(match self.inherited_outside(o, method) {
+                    Some(Value::Object(m)) => self.external_on(&m, "", &args, &kwargs),
+                    _ => None,
+                });
             };
             if let Some(kind) = base_def.methods.get(method).cloned() {
                 let symbol = format!("{base}.{method}");
@@ -6664,14 +6835,13 @@ impl<'s> Interp<'s> {
                     );
                 }
                 // The constructor comes from a base outside the analyzed code.
-                None if def
-                    .bases
-                    .iter()
-                    .any(|b| self.snap.enums().record_def(b).is_none()) =>
-                {
-                    return Ok(self.unknown(format!(
-                        "{short}() is constructed by a base class outside the analyzed code"
-                    )));
+                None if self.outside_base(class).is_some() => {
+                    let base = self.outside_base(class).unwrap_or_default();
+                    if self.outside_init(&obj, &base, args, kwargs).is_none() {
+                        return Ok(self.unknown(format!(
+                            "{short}() is constructed by a base class outside the analyzed code, with an argument that is not known"
+                        )));
+                    }
                 }
                 None if args.is_empty() && kwargs.is_empty() => {}
                 None => {
@@ -7870,6 +8040,14 @@ impl<'s> Interp<'s> {
                 ("callable", [Value::Object(o)]) if value::is_placeholder(&o.class) => {
                     Ok(self.unknown("callable() of an object whose class is not known"))
                 }
+                ("callable", [Value::Object(o)])
+                    if self.snap.enums().find_method(&o.class, "__call__").is_none()
+                        && self.outside_base(&o.class).is_some() =>
+                {
+                    Ok(self.unknown(
+                        "callable() of an object whose base class is outside the analyzed code",
+                    ))
+                }
                 ("callable", [Value::Object(o)]) => Ok(Some(Value::Bool(
                     self.snap.enums().find_method(&o.class, "__call__").is_some(),
                 ))),
@@ -7885,6 +8063,20 @@ impl<'s> Interp<'s> {
                 }
                 ("getattr" | "hasattr", [obj, Value::Str(name)]) | ("getattr", [obj, Value::Str(name), _]) => {
                     let found = self.get_attribute(obj, name, depth)?;
+                    // Not in the analyzed code: the base class outside it
+                    // may have the attribute.
+                    if found.is_none()
+                        && let Value::Object(o) = obj
+                        && let Some(base) = self.outside_base(&o.class)
+                    {
+                        return Ok(if builtin == "getattr" && known.len() == 2 {
+                            self.inherited_outside(o, name)
+                        } else {
+                            self.unknown(format!(
+                                "whether the object has an attribute '{name}' depends on {base}, a base class outside the analyzed code"
+                            ))
+                        });
+                    }
                     match (builtin, found) {
                         ("hasattr", Some(Some(_))) => Ok(Some(Value::Bool(true))),
                         ("hasattr", Some(None)) => Ok(None),
@@ -9492,6 +9684,18 @@ impl<'s> Interp<'s> {
                             unknown: std::cell::RefCell::new(o.unknown_list()),
                             custom: o.custom,
                         }))))
+                    }
+                    // A method of a base class outside the analyzed code.
+                    None if self.outside_base(&o.class).is_some() => {
+                        match self.inherited_outside(o, method) {
+                            Some(Value::Object(m)) => {
+                                self.notes.insert(
+                                    "calls outside the analyzed code are assumed not to change the objects passed to them".into(),
+                                );
+                                Ok(self.external_on(&m, "", &args, &kwargs))
+                            }
+                            _ => Ok(None),
+                        }
                     }
                     None => Err(Abort::Raise {
                         exc: "AttributeError".into(),

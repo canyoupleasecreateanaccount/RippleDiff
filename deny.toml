@@ -29,3 +29,7 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # PyCG 2.0 is pinned to an exact commit (ADR 0001).
 allow-git = ["https://github.com/vitsalis/PyCG"]
+
+# `cargo deny check advisories` runs in the Audit workflow, not in CI.
+[advisories]
+yanked = "deny"

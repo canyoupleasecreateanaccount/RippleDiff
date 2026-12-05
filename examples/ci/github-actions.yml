@@ -5,8 +5,8 @@
 # - Triggered by `pull_request` only, never `pull_request_target`: fork PRs
 #   run with a read-only token and no secrets.
 # - RippleDiff never runs the analyzed code; it reads Git objects. The tool
-#   itself is built from a pinned commit (or, after a release, a pinned
-#   PyPI version), not from the pull request.
+#   itself is a pinned PyPI version (or built from a pinned commit), never
+#   taken from the pull request.
 # - Pull request values are passed through environment variables, not
 #   interpolated into the script.
 # - The report contains source code and values: the artifact is visible to
@@ -31,10 +31,11 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Install RippleDiff (pinned)
-        # Before the first release, build from a reviewed commit:
-        run: cargo install --locked --git https://github.com/canyoupleasecreateanaccount/RippleDiff --rev REPLACE_WITH_REVIEWED_COMMIT ripplediff
-        # After a release, prefer a pinned wheel:
-        # run: pip install ripplediff==X.Y.Z
+        # A pinned release from PyPI: the wheel holds the executable and
+        # needs neither Rust nor Node. Update the version on purpose.
+        run: pip install ripplediff==0.6.0
+        # Or build an unreleased commit you reviewed:
+        # run: cargo install --locked --git https://github.com/canyoupleasecreateanaccount/RippleDiff --rev REVIEWED_COMMIT ripplediff
 
       - name: Analyze
         env:

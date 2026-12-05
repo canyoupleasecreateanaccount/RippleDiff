@@ -15,6 +15,7 @@
 
 pub mod explore;
 mod funcs;
+mod guard;
 
 use crate::languages::python::watch::Tracked;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -291,6 +292,11 @@ pub fn representable(v: &Value) -> bool {
                 o.attrs.borrow().iter().map(|(_, x)| x.clone()).collect(),
             ),
             Value::New(n) => (None, n.args.iter().map(|(_, x)| x.clone()).collect()),
+            // A set can hold an object that holds the set.
+            Value::Set(items, _) => (
+                Some(Rc::as_ptr(items) as *const u8 as usize),
+                items.borrow().clone(),
+            ),
             _ => return true,
         };
         if let Some(k) = key {
@@ -309,6 +315,14 @@ pub fn representable(v: &Value) -> bool {
 }
 
 pub fn to_json(v: &Value) -> serde_json::Value {
+    // `{tag: body}`, built in place: `json!` would serialize (copy) the
+    // body again at every level of nesting.
+    fn tagged(tag: &str, body: serde_json::Value) -> serde_json::Value {
+        let mut m = serde_json::Map::new();
+        m.insert(tag.to_owned(), body);
+        serde_json::Value::Object(m)
+    }
+    let array = serde_json::Value::Array;
     match v {
         Value::None => serde_json::Value::Null,
         Value::Bool(b) => serde_json::Value::Bool(*b),
@@ -318,9 +332,7 @@ pub fn to_json(v: &Value) -> serde_json::Value {
         Value::Str(s) => serde_json::Value::String(s.to_string()),
         Value::Enum(m) => serde_json::json!({ "enum": m.symbol() }),
         Value::List(l) => serde_json::Value::Array(l.borrow().iter().map(to_json).collect()),
-        Value::Tuple(items) => {
-            serde_json::json!({ "tuple": items.iter().map(to_json).collect::<Vec<_>>() })
-        }
+        Value::Tuple(items) => tagged("tuple", array(items.iter().map(to_json).collect())),
         Value::Gen(_) | Value::Coro(_) | Value::Module(_) | Value::Pattern(_) | Value::Match(_) => {
             serde_json::Value::String(v.to_string())
         }
@@ -331,8 +343,7 @@ pub fn to_json(v: &Value) -> serde_json::Value {
         Value::Set(items, frozen) => {
             let mut items: Vec<serde_json::Value> = items.borrow().iter().map(to_json).collect();
             items.sort_by_key(|x| x.to_string());
-            let tag = if *frozen { "frozenset" } else { "set" };
-            serde_json::json!({ tag: items })
+            tagged(if *frozen { "frozenset" } else { "set" }, array(items))
         }
         Value::Dict(d) => {
             let d = d.borrow();
@@ -354,18 +365,33 @@ pub fn to_json(v: &Value) -> serde_json::Value {
                         .map(|(k, (_, v))| ((*k).to_owned(), to_json(v)))
                         .collect(),
                 ),
-                _ => serde_json::json!({
-                    "dict": d.iter().map(|(k, v)| serde_json::json!([to_json(k), to_json(v)])).collect::<Vec<_>>()
-                }),
+                _ => tagged(
+                    "dict",
+                    array(
+                        d.iter()
+                            .map(|(k, v)| array(vec![to_json(k), to_json(v)]))
+                            .collect(),
+                    ),
+                ),
             }
         }
         Value::Range(..) | Value::View(..) | Value::Class(_) | Value::Func(_) | Value::Slice(_) => {
             serde_json::Value::String(v.to_string())
         }
-        Value::New(n) => serde_json::json!({
-            "new": n.class,
-            "args": serde_json::Value::Object(n.args.iter().map(|(k, v)| (k.clone(), to_json(v))).collect()),
-        }),
+        Value::New(n) => {
+            let mut m = serde_json::Map::new();
+            m.insert("new".to_owned(), n.class.as_str().into());
+            m.insert(
+                "args".to_owned(),
+                serde_json::Value::Object(
+                    n.args
+                        .iter()
+                        .map(|(k, v)| (k.clone(), to_json(v)))
+                        .collect(),
+                ),
+            );
+            serde_json::Value::Object(m)
+        }
         Value::Decimal(d) => serde_json::json!({ "decimal": d.to_sci_string() }),
         Value::BigInt(b) => serde_json::json!({ "int": b.to_string() }),
         Value::Date(d) => serde_json::json!({ "date": d.to_string() }),
@@ -375,12 +401,21 @@ pub fn to_json(v: &Value) -> serde_json::Value {
         Value::TimeDelta(d) => serde_json::json!({
             "timedelta": { "days": d.days, "seconds": d.seconds, "microseconds": d.micro }
         }),
-        Value::Object(o) => serde_json::json!({
-            "object": o.class,
-            "fields": serde_json::Value::Object(
-                o.attrs.borrow().iter().map(|(k, v)| (k.clone(), to_json(v))).collect()
-            ),
-        }),
+        Value::Object(o) => {
+            let mut m = serde_json::Map::new();
+            m.insert("object".to_owned(), o.class.as_str().into());
+            m.insert(
+                "fields".to_owned(),
+                serde_json::Value::Object(
+                    o.attrs
+                        .borrow()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), to_json(v)))
+                        .collect(),
+                ),
+            );
+            serde_json::Value::Object(m)
+        }
     }
 }
 
@@ -588,18 +623,83 @@ fn fnv1a(text: &str) -> String {
     format!("{h:016x}")
 }
 
+/// How much of a run is turned into its report form.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    /// Everything a scenario run shows.
+    Full,
+    /// No trace: Explore reads statuses, results and comparisons, and
+    /// runs many cases, so the values of the cells are not rendered.
+    Summary,
+}
+
 struct SideOutcome {
     run: SideRun,
     raw: Vec<eval::Cell>,
     entered: BTreeMap<String, bool>,
     result: Option<Result<Val, String>>,
+    /// See [`eval::RunResult::external_log`].
+    external_log: Option<Vec<Value>>,
 }
 
+impl SideOutcome {
+    /// The outcome of a side whose run (or the comparison of its values)
+    /// could not be finished: unknown, with nothing recorded.
+    fn unknown(reason: String) -> Self {
+        Self {
+            run: SideRun {
+                status: RunStatus::Unknown,
+                result: None,
+                reason: Some(reason),
+                bindings: Vec::new(),
+                cells: Vec::new(),
+                stub_calls: Vec::new(),
+                diagnostics: Vec::new(),
+                unknown_calls: Vec::new(),
+                questions: Vec::new(),
+                steps: 0,
+            },
+            raw: Vec::new(),
+            entered: BTreeMap::new(),
+            result: Some(Ok(None)),
+            external_log: None,
+        }
+    }
+}
+
+/// One version's run. A panic inside the evaluator costs this side only:
+/// everything the run built is dropped by the unwinding, and the next run
+/// starts from fresh state (`Interp::run` resets the per-thread counters).
 fn run_side(
     spec: &ScenarioSpec,
     snap: &dyn SimEnv,
     side_inputs: &BTreeMap<String, serde_json::Value>,
     side_stubs: &BTreeMap<String, serde_json::Value>,
+    detail: Detail,
+) -> Result<SideOutcome> {
+    // Turning the run's values into the report walks them again; they
+    // were measured when recorded, and the count is a second line of
+    // defense (a recorded generator or function still shares its items
+    // with the run).
+    let guarded = guard::guarded(|| {
+        let outcome = run_side_unguarded(spec, snap, side_inputs, side_stubs, detail);
+        let (_, stop) = crate::languages::python::value::end_run();
+        (outcome, stop)
+    });
+    match guarded {
+        Ok((outcome, None)) => outcome,
+        Ok((Err(e), _)) => Err(e),
+        Ok((Ok(_), Some(stop))) => Ok(SideOutcome::unknown(stop.reason())),
+        Err(message) => Ok(SideOutcome::unknown(guard::internal_error(&message))),
+    }
+}
+
+fn run_side_unguarded(
+    spec: &ScenarioSpec,
+    snap: &dyn SimEnv,
+    side_inputs: &BTreeMap<String, serde_json::Value>,
+    side_stubs: &BTreeMap<String, serde_json::Value>,
+    detail: Detail,
 ) -> Result<SideOutcome> {
     let mut inputs = values(&spec.inputs, "input")?;
     inputs.extend(values(side_inputs, "input")?);
@@ -627,11 +727,13 @@ fn run_side(
                 stub_calls: Vec::new(),
                 diagnostics,
                 unknown_calls: Vec::new(),
+                questions: Vec::new(),
                 steps: 0,
             },
             raw: Vec::new(),
             entered: BTreeMap::new(),
             result: None,
+            external_log: None,
         });
     };
     let p = &def.parameters;
@@ -766,7 +868,13 @@ fn run_side(
             .unwrap_or(DEFAULT_MAX_DEPTH)
             .min(HARD_MAX_DEPTH),
     };
-    let out = Interp::new(snap, &stubs, limits).run(&spec.entry, params);
+    let interp = Interp::new(snap, &stubs, limits);
+    let interp = match detail {
+        Detail::Full => interp,
+        Detail::Summary => interp.statuses_only(),
+    };
+    let out = interp.run(&spec.entry, params);
+    crate::languages::python::value::begin_run();
     diagnostics.extend(out.notes.iter().cloned());
     // A returned generator that stops at an unknown value: the result is
     // unknown for that reason (its items so far are not the whole result).
@@ -804,8 +912,11 @@ fn run_side(
         ),
         Err(Abort::Budget(r)) => (RunStatus::Unknown, None, Some(r.clone()), Ok(None)),
     };
-    let mut cells: Vec<Cell> = out
-        .cells
+    let shown: &[eval::Cell] = match detail {
+        Detail::Full => &out.cells,
+        Detail::Summary => &[],
+    };
+    let mut cells: Vec<Cell> = shown
         .iter()
         .map(|c| Cell {
             id: c.id.clone(),
@@ -826,6 +937,9 @@ fn run_side(
     // Nodes of entered functions that produced no value.
     let seen: BTreeSet<&str> = out.cells.iter().map(|c| c.id.as_str()).collect();
     for (id, n) in out.entered.keys().flat_map(|f| snap.flow().nodes_of(f)) {
+        if detail == Detail::Summary {
+            break;
+        }
         let Some(blocked) = out.entered.get(&n.function) else {
             continue;
         };
@@ -858,7 +972,20 @@ fn run_side(
         .map(|s| StubCallRecord {
             callsite: s.callsite.clone(),
             callee: s.callee.clone(),
-            args: s.args.iter().map(|a| a.as_ref().map(typed)).collect(),
+            // The arguments are the run's own objects as it left them:
+            // one too large to show is shown as unknown.
+            args: s
+                .args
+                .iter()
+                .map(|a| {
+                    a.as_ref()
+                        .filter(|v| {
+                            crate::languages::python::value::measure(v, eval::TRACE_VALUE_ITEMS)
+                                .is_ok()
+                        })
+                        .map(typed)
+                })
+                .collect(),
         })
         .collect();
     Ok(SideOutcome {
@@ -871,11 +998,13 @@ fn run_side(
             stub_calls,
             diagnostics,
             unknown_calls: out.unknown_calls.clone(),
+            questions: out.questions.clone(),
             steps: out.steps,
         },
         raw: out.cells,
         entered: out.entered,
         result: Some(raw_result),
+        external_log: out.external_log,
     })
 }
 
@@ -909,7 +1038,9 @@ fn state_of(
 /// compared.
 pub(crate) fn holds_function(v: &Value) -> bool {
     fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> bool {
-        if depth > 32 {
+        if depth > crate::languages::python::value::MAX_DEPTH
+            || !crate::languages::python::value::visit(1)
+        {
             return true;
         }
         let mut key = |p: usize| {
@@ -946,6 +1077,9 @@ pub(crate) fn holds_function(v: &Value) -> bool {
                         .iter()
                         .any(|(k, x)| walk(k, depth + 1, seen) || walk(x, depth + 1, seen))
             }
+            // An external value that came from a call with code or objects
+            // of the analyzed code is compared like a function.
+            Value::Object(o) if crate::languages::python::value::has_opaque_args(o) => true,
             Value::Object(o) => {
                 key(Rc::as_ptr(o) as *const u8 as usize)
                     && o.attrs
@@ -975,10 +1109,15 @@ fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Compa
                 || crate::languages::python::value::holds_unknown_attr(&y)
             {
                 Comparison3::NotComparable
-            } else if x.same(&y) {
-                Comparison3::Same
             } else {
-                Comparison3::Different
+                // Values from outside the analyzed code are the same when
+                // they came from the same place; two different ones may or
+                // may not be equal.
+                match crate::languages::python::value::same_known_parts(&x, &y) {
+                    Some(true) => Comparison3::Same,
+                    Some(false) => Comparison3::Different,
+                    None => Comparison3::NotComparable,
+                }
             },
             false,
         ),
@@ -992,9 +1131,67 @@ fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Compa
 }
 
 pub fn run(spec: &ScenarioSpec, before: &dyn SimEnv, after: &dyn SimEnv) -> Result<ScenarioRun> {
-    let b = run_side(spec, before, &spec.inputs_before, &spec.stubs_before)?;
-    let a = run_side(spec, after, &spec.inputs_after, &spec.stubs_after)?;
+    run_with(spec, before, after, Detail::Full)
+}
 
+/// [`run`] without the trace (`cells` is empty and the compared cells
+/// carry no values): what Explore needs of each case.
+pub(crate) fn run_summary(
+    spec: &ScenarioSpec,
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+) -> Result<ScenarioRun> {
+    run_with(spec, before, after, Detail::Summary)
+}
+
+fn run_with(
+    spec: &ScenarioSpec,
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    detail: Detail,
+) -> Result<ScenarioRun> {
+    let b = run_side(
+        spec,
+        before,
+        &spec.inputs_before,
+        &spec.stubs_before,
+        detail,
+    )?;
+    let a = run_side(spec, after, &spec.inputs_after, &spec.stubs_after, detail)?;
+    // Comparing the two sides walks their values too: a panic there
+    // leaves both sides unknown.
+    let guarded = guard::guarded(|| {
+        crate::languages::python::value::begin_run();
+        let run = paired(spec, before, after, b, a, detail);
+        let (_, stop) = crate::languages::python::value::end_run();
+        (run, stop)
+    });
+    let reason = match guarded {
+        Ok((run, None)) => return run,
+        Ok((Err(e), _)) => return Err(e),
+        Ok((Ok(_), Some(stop))) => stop.reason(),
+        Err(message) => guard::internal_error(&message),
+    };
+    paired(
+        spec,
+        before,
+        after,
+        SideOutcome::unknown(reason.clone()),
+        SideOutcome::unknown(reason),
+        detail,
+    )
+}
+
+/// The scenario run from its two sides: cells paired by node and compared.
+fn paired(
+    spec: &ScenarioSpec,
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    b: SideOutcome,
+    a: SideOutcome,
+    detail: Detail,
+) -> Result<ScenarioRun> {
+    let shown = |v: &Value| (detail == Detail::Full).then(|| typed(v));
     // Pair nodes of every function entered on either side.
     let functions: BTreeSet<&String> = b.entered.keys().chain(a.entered.keys()).collect();
     let mut pairs: Vec<NodePair> = Vec::new();
@@ -1074,11 +1271,11 @@ pub fn run(spec: &ScenarioSpec, before: &dyn SimEnv, after: &dyn SimEnv) -> Resu
                 occurrence,
                 before: sb.map(|(s, v)| CellState {
                     status: s,
-                    value: v.as_ref().map(typed),
+                    value: v.as_ref().and_then(shown),
                 }),
                 after: sa.map(|(s, v)| CellState {
                     status: s,
-                    value: v.as_ref().map(typed),
+                    value: v.as_ref().and_then(shown),
                 }),
                 comparison,
                 status_changed,
@@ -1118,6 +1315,23 @@ pub fn run(spec: &ScenarioSpec, before: &dyn SimEnv, after: &dyn SimEnv) -> Resu
             Some(false) => rc = Comparison3::Different,
             None => {}
         }
+    }
+    // A result that holds a value from outside the analyzed code depends
+    // on what the run did outside before: the two versions' values are
+    // the same only when both made the same outside calls and reads in
+    // the same order.
+    if rc == Comparison3::Same
+        && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
+        && (crate::languages::python::value::holds_external(x)
+            || crate::languages::python::value::holds_external(y))
+        && !funcs::same_outside_accesses(
+            b.external_log.as_deref(),
+            a.external_log.as_deref(),
+            before,
+            after,
+        )
+    {
+        rc = Comparison3::NotComparable;
     }
 
     let mut assumptions = Vec::new();
@@ -1355,4 +1569,82 @@ pub fn template(
     }
     out.insert("stubs".into(), serde_json::to_value(stubs)?);
     Ok(serde_json::Value::Object(out))
+}
+
+#[cfg(all(test, panic = "unwind"))]
+mod tests {
+    use super::*;
+    use crate::analysis::value::FlowGraph;
+    use crate::languages::python::ParsedModule;
+    use crate::languages::python::enums::EnumIndex;
+    use ruff_python_ast::{AnyNodeRef, StmtFunctionDef};
+
+    /// A snapshot whose every lookup panics, as a bug in the evaluator
+    /// would.
+    struct Broken;
+
+    impl SimEnv for Broken {
+        fn prefix(&self) -> &'static str {
+            "b"
+        }
+        fn function(
+            &self,
+            symbol: &str,
+        ) -> Option<(&StmtFunctionDef, AnyNodeRef<'_>, &ParsedModule)> {
+            panic!("no function {symbol}\nsecond line")
+        }
+        fn is_method(&self, _: &str) -> bool {
+            panic!("is_method")
+        }
+        fn call_targets(&self, _: &str) -> Option<&Vec<String>> {
+            panic!("call_targets")
+        }
+        fn flow(&self) -> &FlowGraph {
+            panic!("flow")
+        }
+        fn enums(&self) -> &EnumIndex {
+            panic!("enums")
+        }
+        fn module_of(&self, _: &str) -> Option<&str> {
+            panic!("module_of")
+        }
+        fn parsed_module(&self, _: &str) -> Option<&ParsedModule> {
+            panic!("parsed_module")
+        }
+    }
+
+    #[test]
+    fn a_panic_in_a_run_makes_its_result_unknown() {
+        let spec = parse(
+            r#"{"scenario_version": "0.1", "id": "s", "entry": "m.f", "inputs": {"x": 1}}"#,
+            "test",
+        )
+        .unwrap();
+        // Twice: the first panic leaves nothing behind for the next run.
+        for _ in 0..2 {
+            let run = run(&spec, &Broken, &Broken).unwrap();
+            for side in [&run.before, &run.after] {
+                assert_eq!(side.status, RunStatus::Unknown);
+                let reason = side.reason.as_deref().unwrap();
+                assert!(
+                    reason.starts_with("the evaluator hit an internal error: no function m.f ("),
+                    "{reason}"
+                );
+                assert!(reason.ends_with(')') && !reason.contains('\n'), "{reason}");
+                assert!(side.cells.is_empty());
+            }
+            assert_eq!(run.result.comparison, Comparison3::NotComparable);
+        }
+    }
+
+    #[test]
+    fn a_panic_while_exploring_skips_that_function() {
+        let explored = explore::explore(&Broken, &Broken, "m.f", &BTreeMap::new(), 8).unwrap();
+        let reason = explored.skipped.as_deref().unwrap();
+        assert!(
+            reason.starts_with("the evaluator hit an internal error: "),
+            "{reason}"
+        );
+        assert!(explored.cases.is_empty());
+    }
 }

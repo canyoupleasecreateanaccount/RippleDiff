@@ -24,10 +24,15 @@ fn code(text: &str) -> String {
 }
 
 /// Mermaid label: letters, digits and a few punctuation marks only.
+///
+/// Mermaid reads a label as HTML, so angle brackets are left out (`<lambda>`
+/// reads as `lambda`), as are `&` and `#`, which start its character
+/// references.
 fn label(text: &str) -> String {
     text.chars()
+        .filter(|c| !matches!(c, '<' | '>'))
         .map(|c| {
-            if c.is_alphanumeric() || " ._-:<>+?*=".contains(c) {
+            if c.is_alphanumeric() || " ._-:+?*=".contains(c) {
                 c
             } else {
                 '_'
@@ -269,7 +274,7 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                 let c = &e.counts;
                 let _ = writeln!(
                     out,
-                    "  - {}: output changed in {}, branch changed in {}, errors changed in {}, same exception type in {}, unchanged in {}, unknown {} of {}",
+                    "  - {}: output changed in {}, branch changed in {}, errors changed in {}, same exception type in {}, unchanged in {}, unknown {} of {}{}",
                     code(&e.entry),
                     c.output_changed,
                     c.branch_changed,
@@ -277,7 +282,15 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                     c.same_error,
                     c.same,
                     c.unknown,
-                    e.cases.len()
+                    e.cases.len(),
+                    if c.external > 0 {
+                        format!(
+                            "; {} of the known cases rely on code outside the repository",
+                            c.external
+                        )
+                    } else {
+                        String::new()
+                    }
                 );
             }
         }
@@ -335,6 +348,59 @@ mod tests {
             "a___ click n0 _javascript:alert_1__"
         );
         assert_eq!(code("x`y\n"), "`xy`");
+    }
+
+    #[test]
+    fn labels_hold_no_markup() {
+        assert_eq!(label("m.<lambda> *changed*"), "m.lambda *changed*");
+        assert_eq!(
+            label("<img src=x onerror=alert(1)>.f"),
+            "img src=x onerror=alert_1_.f"
+        );
+        // Character references, in HTML's and in Mermaid's own form.
+        assert_eq!(label("&lt;b&gt; #60;b#62;"), "_lt_b_gt_ _60_b_62_");
+        // The cut to 60 characters counts what is kept.
+        assert_eq!(label(&"<a>".repeat(100)), "a".repeat(60));
+    }
+
+    #[test]
+    fn a_diagram_holds_no_angle_brackets_from_names() {
+        use crate::model::{Caller, Impact, Resolution};
+        // A module name is a file name, which can hold any character.
+        let changed = "pkg.<img src=x onerror=alert(1)>.f".to_owned();
+        let (mut report, _, _) = crate::report::html::tests::sample("plain");
+        report.impacts = vec![Impact {
+            changed_symbol: changed.clone(),
+            callers: vec![Caller {
+                symbol: "pkg.<b>.g".to_owned(),
+                kind: ImpactKind::Direct,
+                distance: 1,
+                resolution: Resolution::Resolved,
+                snapshots: vec!["after"],
+                path: Vec::new(),
+                value_flow: ValueFlow::Proven,
+            }],
+            callees: Vec::new(),
+            truncated: false,
+        }];
+        let set = ChangeSet {
+            id: changed.clone(),
+            title: changed.clone(),
+            changed_symbols: vec![changed],
+            scope_functions: Vec::new(),
+            direct_callers: 1,
+            transitive_callers: 2,
+            proven: 1,
+            none: 0,
+            unknown: 0,
+            conditions: 0,
+            scenarios: Vec::new(),
+        };
+        let text = diagram(&report, &set);
+        assert!(text.contains("  n0 --> n1\n"), "{text}");
+        assert!(text.contains("onerror=alert_1_.f *changed*"), "{text}");
+        // The arrow is the only angle bracket left.
+        assert_eq!(text.matches(['<', '>']).count(), 1, "{text}");
     }
 
     #[test]

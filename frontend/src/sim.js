@@ -6,7 +6,8 @@
 // revision; replies for an older revision are dropped by the caller, so
 // stale values are never shown as current. A request that takes too long
 // terminates the worker (wasm has no clock), and the next request starts a
-// fresh one.
+// fresh one. So does a request that ends in a trap (a panic or a stack
+// overflow in the simulator): the wasm instance is not usable after it.
 
 const WORKER_SOURCE = `
 let exportsRef = null;
@@ -35,7 +36,22 @@ self.onmessage = async (msg) => {
       self.postMessage({ type: 'result', rev: m.rev, ms: performance.now() - t, run: r.code === 0 ? r.json : null, error: r.code === 0 ? null : r.json.error });
     }
   } catch (e) {
-    self.postMessage({ type: m.type === 'init' ? 'init-error' : 'result', rev: m.rev, error: String(e && e.message || e) });
+    let why = String(e && e.message || e);
+    if (m.type === 'init') {
+      self.postMessage({ type: 'init-error', error: why });
+      return;
+    }
+    // A trap: the simulator's panic hook may have left its message as the
+    // output. The instance keeps whatever state the trap interrupted, so
+    // the page is told to replace this worker.
+    try {
+      const out = new Uint8Array(exportsRef.memory.buffer, exportsRef.output_ptr(), exportsRef.output_len());
+      const left = JSON.parse(new TextDecoder().decode(out));
+      if (left && left.panic) why = left.error;
+    } catch (_) {
+      // No message: the error of the trap itself is shown.
+    }
+    self.postMessage({ type: 'result', rev: m.rev, error: 'simulation stopped: ' + why, fatal: true });
   }
 };
 `;
@@ -73,6 +89,8 @@ export class Simulator {
             clearTimeout(p.timer);
             p.resolve(m);
           }
+          // The worker's instance trapped: the next request gets a new one.
+          if (m.fatal) this.restart('simulation stopped: the simulator was restarted');
         }
       };
       this.worker.onerror = (e) => reject(new Error(e.message || 'worker error'));
@@ -81,11 +99,11 @@ export class Simulator {
     return this.ready;
   }
 
-  restart() {
+  restart(why = 'simulation stopped: time limit exceeded') {
     if (this.worker) this.worker.terminate();
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
-      p.resolve({ rev: p.rev, error: 'simulation stopped: time limit exceeded' });
+      p.resolve({ rev: p.rev, error: why });
     }
     this.pending.clear();
     this.worker = null;

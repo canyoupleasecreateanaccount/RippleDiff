@@ -12,7 +12,7 @@ use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::languages::python::eval::SimEnv;
-use crate::languages::python::value::{FuncVal, Value};
+use crate::languages::python::value::{self, FuncVal, Value};
 use crate::model::NodeKind;
 
 /// Whether `x` (a before result) and `y` (an after result) behave the same:
@@ -32,6 +32,26 @@ pub fn same_behavior(
     cx.same(x, y, 0)
 }
 
+/// Whether two runs got the same values from outside the analyzed code in
+/// the same order (`None`: a run got more than it keeps).
+pub fn same_outside_accesses(
+    b: Option<&[Value]>,
+    a: Option<&[Value]>,
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+) -> bool {
+    let (Some(b), Some(a)) = (b, a) else {
+        return false;
+    };
+    let mut cx = Cx {
+        before,
+        after,
+        checked: BTreeSet::new(),
+        classes: BTreeSet::new(),
+    };
+    b.len() == a.len() && b.iter().zip(a).all(|(x, y)| cx.same(x, y, 0) == Some(true))
+}
+
 struct Cx<'a> {
     before: &'a dyn SimEnv,
     after: &'a dyn SimEnv,
@@ -45,7 +65,7 @@ const MAX_DEPTH: usize = 24;
 
 impl Cx<'_> {
     fn same(&mut self, x: &Value, y: &Value, depth: usize) -> Option<bool> {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || !crate::languages::python::value::visit(1) {
             return None;
         }
         match (x, y) {
@@ -71,6 +91,31 @@ impl Cx<'_> {
                     out &= self.same(v1, v2, depth + 1)?;
                 }
                 Some(out)
+            }
+            // External values: the same origin (which names the plain
+            // arguments), and kept arguments that behave the same. Other
+            // arguments may or may not give another value.
+            (Value::Object(o), Value::Object(p))
+                if value::is_external(&o.class) || value::is_external(&p.class) =>
+            {
+                if o.class != p.class
+                    || o.class.contains(value::UNKNOWN_ARGUMENT)
+                    || o.has_unknown()
+                    || p.has_unknown()
+                {
+                    return None;
+                }
+                let (a, b) = (value::assigned_attrs(o), value::assigned_attrs(p));
+                if a.len() != b.len() {
+                    return None;
+                }
+                for (name, v1) in &a {
+                    let (_, v2) = b.iter().find(|(k, _)| k == name)?;
+                    if !self.same(v1, v2, depth + 1)? {
+                        return None;
+                    }
+                }
+                Some(true)
             }
             (Value::Object(o), Value::Object(p)) => {
                 if o.class != p.class
@@ -233,7 +278,7 @@ impl Cx<'_> {
     /// module names its body reads are unchanged. Names the container binds
     /// are captured values, compared as values.
     fn lambda_unchanged(&mut self, container: &str, text: &str) -> bool {
-        let Ok(parsed) = ruff_python_parser::parse_expression(text) else {
+        let Some(parsed) = crate::languages::python::nesting::parse_expression(text) else {
             return false;
         };
         let mut names = Names::default();
@@ -444,7 +489,7 @@ impl Cx<'_> {
             && !b.module_changed.contains(full)
             && !a.module_changed.contains(full)
             && self.classes.insert(format!("expr {full}"))
-            && let Ok(parsed) = ruff_python_parser::parse_expression(&tb)
+            && let Some(parsed) = crate::languages::python::nesting::parse_expression(&tb)
             && let Some((module, _)) = full.rsplit_once('.')
         {
             let mut names = Names::default();
@@ -711,7 +756,7 @@ fn function_reads(env: &dyn SimEnv, f: &FuncVal) -> Option<BTreeSet<String>> {
     match &f.lambda {
         Some((c, s, e)) => {
             let text = lambda_text(env, c, *s, *e)?;
-            let parsed = ruff_python_parser::parse_expression(&text).ok()?;
+            let parsed = crate::languages::python::nesting::parse_expression(&text)?;
             names.visit_expr(parsed.expr());
         }
         None => {
@@ -863,7 +908,7 @@ fn module_expr_text(env: &dyn SimEnv, full: &str) -> Option<String> {
 /// An expression whose value nothing can change: a call of `type`,
 /// `object`, `frozenset` or `re.compile`, or a tuple of literals.
 fn immutable_expr(text: &str) -> bool {
-    let Ok(parsed) = ruff_python_parser::parse_expression(text) else {
+    let Some(parsed) = crate::languages::python::nesting::parse_expression(text) else {
         return false;
     };
     fn literal(e: &Expr) -> bool {

@@ -169,11 +169,38 @@ fn prune(graph: &mut model::SnapshotGraph, symbols: &BTreeSet<String>) {
     graph.unresolved_calls.retain(|u| keep.contains(&u.caller));
 }
 
+/// Stack of the thread the analysis runs on.
+///
+/// The parser, the syntax-tree passes and the evaluator recurse; the main
+/// thread's stack (8 MB on Linux and macOS, 1 MB on Windows) is small for
+/// them. `languages::python::nesting` bounds how deep source text can nest;
+/// the evaluator then needs about 4 KB per nesting level for each active
+/// simulated call: 155 MB measured for 199 levels in a function that
+/// recurses 200 deep, the most a scenario can ask for. The stack is address
+/// space only: memory is committed as it is used.
+const ANALYSIS_STACK_BYTES: usize = 512 << 20;
+
 /// Run the CLI and return the process exit code.
 pub fn run(cli: Cli) -> i32 {
-    let outcome = match cli.command {
-        Command::Analyze(args) => analyze(&args),
-        Command::ScenarioTemplate(args) => scenario_template(&args),
+    let spawned = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("analysis".into())
+            .stack_size(ANALYSIS_STACK_BYTES)
+            .spawn_scoped(scope, || run_on_this_thread(&cli))
+            .map(|thread| thread.join())
+    });
+    match spawned {
+        Ok(Ok(code)) => code,
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        // No address space for the stack (for example under `ulimit -v`).
+        Err(_) => run_on_this_thread(&cli),
+    }
+}
+
+fn run_on_this_thread(cli: &Cli) -> i32 {
+    let outcome = match &cli.command {
+        Command::Analyze(args) => analyze(args),
+        Command::ScenarioTemplate(args) => scenario_template(args),
     };
     {
         match outcome {
@@ -268,7 +295,13 @@ fn scenario_template(args: &TemplateArgs) -> Result<i32> {
     let text = serde_json::to_string_pretty(&spec)? + "\n";
     match &args.out {
         Some(path) => {
-            std::fs::write(path, text)
+            // Create the file: the check above passes for a symbolic link
+            // to a missing file, which a plain write would follow.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
                 .map_err(|e| ReportError(format!("cannot write {}: {e}", path.display())))?;
             eprintln!(
                 "wrote {}; replace every FILL_ME before running it with --scenario",
@@ -694,10 +727,12 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         entries.sort_by(|(left, p), (right, q)| p.cmp(q).then_with(|| left.cmp(right)));
         let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
         let mut replay = simulation::explore::Replay::new(&before, &after, &entries);
-        // Inputs the repository itself passes (tests, call sites).
+        // Inputs the repository itself passes (tests, call sites). The mining
+        // parses files itself, also outside the source root: give it only
+        // files within the nesting limit.
         explore_samples = simulation::explore::samples::mine(
             after_snap.dir.path(),
-            &after_snap.files,
+            &python::parseable_files(after_snap.dir.path(), &after_snap.files, &args.source_root),
             &entries,
             &after,
         );

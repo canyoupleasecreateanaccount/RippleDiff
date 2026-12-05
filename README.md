@@ -55,13 +55,13 @@ RippleDiff has been run on about 2,660 merged pull requests from about 1,270 ope
 
 UNKNOWN is the share of explored cases that the evaluator could not finish on one of the versions. It never turns into a guess: the case is reported as unknown with its reason. \*Measured before the fixes that pilot led to; 200 of its repositories rerun afterwards went from 50.4% to 48.6%. The output and error changes that each rerun adds are checked against the code, and the false ones found so far were fixed ([`scripts/pilot/check.py`](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/scripts/pilot/check.py)).
 
-The evaluator is checked against CPython: 1,717 cases in 55 battery files (about 1,600 Python functions and classes, from arithmetic to generators, objects and `match`) run in both and must give the same value and exception type, and a differential fuzzer generates random functions and compares them the same way. The Rust test suite has 27 unit, 91 CLI and 2 report tests plus a browser end-to-end test of the offline report; line coverage is 80.5% (89% of functions; [docs/TEST_PLAN.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/TEST_PLAN.md)).
+The evaluator is checked against CPython: 1,717 cases in 55 battery files (about 1,600 Python functions and classes, from arithmetic to generators, objects and `match`) run in both and must give the same value and exception type, and a differential fuzzer generates random functions and compares them the same way. The Rust test suite has 52 unit, 94 CLI, 11 hardening, 10 resource-limit and 2 report tests plus a browser end-to-end test of the offline report; line coverage is 80.5% (89% of functions; [docs/TEST_PLAN.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/TEST_PLAN.md)).
 
 ## How it works
 
-RippleDiff reads both commits as immutable snapshots (no checkout, hooks or filters), parses them with Ruff's parser and builds a call graph and value flow per function. Simulation walks the syntax tree with a bounded evaluator for a large Python subset, checked against CPython: numbers, strings, containers, Enums, dataclasses and classes, Decimal and dates, closures and decorators, exceptions and formatting. Anything outside it (network, files, sets, generators, async) gives `UNKNOWN` with a reason, never a guessed value. Details: [docs/SIMULATION.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/SIMULATION.md).
+RippleDiff reads both commits as immutable snapshots (no checkout, hooks, filters or fetching), parses them with Ruff's parser and builds a call graph and value flow per function. Simulation walks the syntax tree with a bounded evaluator for a large Python subset, checked against CPython: numbers, strings, containers, Enums, dataclasses and classes, Decimal and dates, closures and decorators, exceptions and formatting. A call into code outside the repository (`requests.get(url)`) gives a placeholder that says where the value came from, and the run goes on; whatever needs the real value (network, files, an unmodeled library) is `UNKNOWN` with a reason, never a guessed value. Details: [docs/SIMULATION.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/SIMULATION.md).
 
-The report is a single file that opens from disk with no server and no network access (its Content-Security-Policy blocks it). It contains source code and values from the repository: share it like the code itself.
+The report is a single file that opens from disk with no server and no network access (its Content-Security-Policy blocks it and allows only the page's own script, by hash). It contains source code and values from the repository: share it like the code itself.
 
 ## Scenarios
 
@@ -85,13 +85,15 @@ Exit codes: `0` report written (the analysis may be partial, see `completeness`)
 
 ## Options
 
-`--base <ref>` (required), `--head <ref>` (default `HEAD`), `--comparison merge-base|direct`, `--repo <dir>`, `--source-root <dir>`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files), `--symbol <name>`, `--scenario <file>`, `--explore`, `--explore-cases <n>` (default 64), `--explore-functions <n>` (default 100), `--graph scope|full`, `--max-nodes <n>`, `--no-html`, `--artifact-url <https URL>`, `--strict`. `ripplediff analyze --help` describes each.
+`--base <ref>` (required), `--head <ref>` (default `HEAD`), `--comparison merge-base|direct`, `--repo <dir>` (the top-level directory of the repository; it may belong to another user, as a checkout mounted into a container does), `--source-root <dir>`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files, and links or directories under a report name), `--symbol <name>`, `--scenario <file>`, `--explore`, `--explore-cases <n>` (default 64), `--explore-functions <n>` (default 100), `--graph scope|full`, `--max-nodes <n>`, `--no-html`, `--artifact-url <https URL>`, `--strict`. `ripplediff analyze --help` describes each.
 
 ## Limitations
 
 - Python only; other languages are planned through adapters.
 - Dynamic dispatch, `getattr` with computed names, dynamic imports and calls outside the snapshot are unresolved or external, never guessed.
 - Explore cannot build objects whose constructors take other complex objects (for example a framework's request context) and skips functions that need them.
+- A file nested deeper than 200 levels (brackets, blocks or one chain of operators) is skipped with diagnostic `RD103`; Python itself stops at 200 brackets.
+- In a partial clone the files of both commits must be in the local store: RippleDiff never fetches and names the fetch to run.
 - Reports grow with the scope: a helper with hundreds of callers in a large package gives a report of tens of MB (it still opens in about a second; the graph shows the nearest nodes first).
 
 ## How this project is built

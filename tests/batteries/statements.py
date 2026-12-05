@@ -266,6 +266,20 @@ def formatting(x):
             str(1.0), str(0.1 + 0.2), repr(1e-7), str(2 ** 64), str(-0.0), str(1e16), str(123456.789e3), f"{x:{'>'}{6}}"]
 
 
+KINDS = (int, str)
+
+
+def starred_membership(x):
+    small = [1, 2]
+    return [
+        x in (*small, 5),
+        x not in [0, *small],
+        x in {*small, *range(7, 9)},
+        type(x) in (*KINDS, type(None)),
+        x in (*small,) in (True,),
+    ]
+
+
 CASES = [
     ("comprehensions", [6]),
     ("comprehensions", [0]),
@@ -282,4 +296,9 @@ CASES = [
     ("math_fns", [-7]),
     ("formatting", [42]),
     ("formatting", [-3]),
+    ("starred_membership", [2]),
+    ("starred_membership", [5]),
+    ("starred_membership", [8]),
+    ("starred_membership", [None]),
+    ("starred_membership", ["a"]),
 ]

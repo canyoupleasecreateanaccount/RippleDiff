@@ -79,10 +79,64 @@ def fa_missing(x):
     return inner.extra
 
 
+class Holder:
+    def method(self):
+        return 1
+
+
+def fa_outer():
+    def inner():
+        return 1
+
+    return inner
+
+
+def fa_wrapped(func):
+    @functools.wraps(func)
+    def wrapper(*args):
+        return func(*args)
+
+    return wrapper
+
+
+def fa_documented(x):
+    """One line."""
+    return x
+
+
+def fa_docs(x):
+    plain = lambda: x
+    wrapped = fa_wrapped(fa_documented)
+    return [
+        fa_documented.__doc__,
+        fa_outer.__doc__,
+        plain.__doc__,
+        wrapped.__doc__,
+        wrapped.__wrapped__(x),
+        fa_wrapped(fa_outer).__doc__,
+    ]
+
+
+def fa_qualnames(x):
+    return [
+        Holder.method.__qualname__,
+        Holder().method.__qualname__,
+        fa_outer().__qualname__,
+        fa_outer.__qualname__,
+        getattr(Holder.method, "__qualname__"),
+        fa_wrapped(Holder.method).__qualname__,
+        fa_wrapped(Holder.method).__name__,
+        fa_wrapped(fa_outer()).__qualname__,
+        (lambda: x).__name__,
+    ]
+
+
 CASES = [
     ("fa_flags", ["nginx"]),
     ("fa_flags_false", ["db"]),
     ("fa_tag", ["hey"]),
     ("fa_wrapper", [[1, 2, 3]]),
     ("fa_local", [4]),
+    ("fa_qualnames", [1]),
+    ("fa_docs", [1]),
 ]

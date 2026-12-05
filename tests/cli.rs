@@ -1197,7 +1197,12 @@ fn a06_missing_stub_keeps_independent_values() {
         val("6"),
         "independent value stays valid"
     );
-    assert_eq!(cell(run, "after", "h:expr:m.f@body[1].value").0, "UNKNOWN");
+    // The call's result is a value from outside the analyzed code: it has
+    // an identity, but adding to it needs the real value.
+    assert_eq!(
+        cell(run, "after", "h:expr:m.f@body[1].value"),
+        val("<external requests.get(2)#1>")
+    );
     assert_eq!(run["after"]["status"], "UNKNOWN");
     assert!(
         run["after"]["reason"]
@@ -3814,7 +3819,7 @@ def collect(items, k):
 /// stops early, is not read afterwards as if it were complete.
 #[test]
 fn stale_containers_make_the_result_unknown() {
-    let module = "def fill(out, v):\n    out.append(1)\n    if v.missing:\n        out.append(2)\n\n\ndef via_call(k):\n    out = []\n    fill(out, k)\n    return out\n\n\ndef via_append(k):\n    out = []\n    out.append(unknown_source(k))\n    return out\n\n\ndef unaffected(k):\n    total = k + 1\n    return total\n";
+    let module = "def fill(out, v):\n    out.append(1)\n    if v.missing:\n        out.append(2)\n\n\ndef via_call(k):\n    out = []\n    fill(out, k)\n    return out\n\n\ndef via_append(k):\n    out = []\n    out.append(int(unknown_source(k)))\n    return out\n\n\ndef unaffected(k):\n    total = k + 1\n    return total\n";
     let repo = scenario_repo(module, &format!("{module}\n# head\n"));
     let out = tempfile::tempdir().unwrap();
     let mut files = Vec::new();
@@ -4514,7 +4519,9 @@ fn explore_does_not_stub_over_a_new_project_function() {
     let cases = entry["cases"].as_array().unwrap();
     assert!(
         cases.iter().any(|case| {
-            case["after"]["result"]["text"] == "local" && case["before"]["status"] == "UNKNOWN"
+            case["after"]["result"]["text"] == "local"
+                && case["before"]["result"]["symbol"] == "<external>.inspect.cleandoc('hello')#1"
+                && case["unknown"] == true
         }),
         "{entry}"
     );
@@ -5951,4 +5958,1365 @@ fn exploration_keeps_new_parameters_at_their_default() {
         .find(|e| e["entry"] == "m.parse")
         .unwrap();
     assert_eq!(ex["counts"]["error_changed"], 0, "{ex:#}");
+}
+
+const OUTSIDE_MODULE: &str = r#"import bisect
+import peewee
+import requests
+
+
+def f(url, n):
+    resp = requests.get(url)
+    data = resp.json()
+    return {"n": n * 2, "code": resp.status_code, "first": data["items"][0]}
+
+
+def g(url):
+    return requests.get(url)
+
+
+def h(url):
+    return requests.get(url, timeout=5)
+
+
+def ok(url, n):
+    resp = requests.get(url)
+    if resp.ok:
+        return n + 1
+    return 0
+
+
+def total(url):
+    try:
+        return len(requests.get(url)) + 1
+    except TypeError:
+        return -1
+
+
+def push(x):
+    out = []
+    bisect.insort_right(out, x)
+    return out
+
+
+def count(url):
+    items = requests.get(url).json()
+    seen = 0
+    for item in items:
+        seen += 1
+    return seen
+
+
+def resolve(db, limit):
+    if isinstance(db, peewee.Proxy):
+        db = db.obj
+    if db is None:
+        return 0
+    return limit + 1
+
+
+def plain(n):
+    return n + 1
+"#;
+
+fn outside_repo() -> Repo {
+    let after = OUTSIDE_MODULE
+        .replace("n * 2", "n * 3")
+        .replace(
+            "    return requests.get(url)\n",
+            "    return requests.get(url + \"/v2\")\n",
+        )
+        .replace("n + 1", "n + 2")
+        .replace("seen += 1", "seen += 2")
+        .replace("limit + 1", "limit + 2");
+    scenario_repo(OUTSIDE_MODULE, &after)
+}
+
+const OUTSIDE_CODE_ARGS: &str = r#"import pool
+
+
+class Job:
+    def __init__(self, n):
+        self.n = n
+
+    def cost(self):
+        return self.n + 1
+
+
+def changed(x):
+    return x + 1
+
+
+def kept(x):
+    return x * 3
+
+
+def by_changed(n):
+    return [n, pool.submit(changed, n).value]
+
+
+def by_kept(n):
+    return [n, pool.submit(kept, n).value]
+
+
+def by_lambda(n):
+    return [n, pool.submit(lambda x: x + 1, n).value]
+
+
+def by_object(n):
+    return [n, pool.add(Job(n)).value]
+"#;
+
+/// A function or an object of the analyzed code passed to a call outside
+/// it: the text of the argument is the same in both versions, the code
+/// behind it may not be. The results are the same only when it is.
+#[test]
+fn external_values_follow_the_code_passed_to_outside_calls() {
+    let after = OUTSIDE_CODE_ARGS
+        .replace("return x + 1", "return x + 2")
+        .replace("lambda x: x + 1", "lambda x: x + 2")
+        .replace("return self.n + 1", "return self.n + 2");
+    let repo = scenario_repo(OUTSIDE_CODE_ARGS, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = ["by_changed", "by_kept", "by_lambda", "by_object"];
+    let files: Vec<PathBuf> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let spec = serde_json::json!({
+                "scenario_version": "0.1",
+                "id": format!("s{i}"),
+                "entry": format!("m.{entry}"),
+                "inputs": {"n": 2},
+            });
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    for side in ["before", "after"] {
+        assert_eq!(
+            run(0)[side]["result"]["repr"],
+            "[2, <external pool.submit(<function m.changed>, 2)#1.value>]",
+            "{}",
+            run(0)
+        );
+    }
+    let comparisons: Vec<&str> = (0..entries.len())
+        .map(|i| run(i)["result"]["comparison"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        comparisons,
+        ["NOT_COMPARABLE", "SAME", "NOT_COMPARABLE", "NOT_COMPARABLE"],
+        "{}",
+        r["scenario_runs"]
+    );
+}
+
+const OUTSIDE_STATE: &str = r#"import queuelib
+
+
+def put_then_return(n):
+    q = queuelib.Queue()
+    q.put(1)
+    return [n, q]
+
+
+def read_order(n):
+    s = queuelib.Session()
+    s.incr()
+    c = s.count
+    return [n, c]
+
+
+def same_calls(n):
+    q = queuelib.Queue()
+    q.put(n)
+    return [n + 1 - 1, q.get().value]
+
+
+def known_result(n):
+    q = queuelib.Queue()
+    q.put(1)
+    return n + 1 - 1
+"#;
+
+/// An object outside the analyzed code has state: what it gives depends
+/// on the calls made on it before. Results that hold external values are
+/// the same only when both versions made the same outside calls and reads
+/// in the same order.
+#[test]
+fn external_values_depend_on_the_outside_calls_before_them() {
+    let after = OUTSIDE_STATE
+        .replace("q.put(1)\n    return [n, q]", "q.put(2)\n    return [n, q]")
+        .replace(
+            "    s.incr()\n    c = s.count\n",
+            "    c = s.count\n    s.incr()\n",
+        )
+        .replace("n + 1 - 1", "n + 0")
+        .replace("q.put(1)\n    return n", "q.put(2)\n    return n");
+    assert_ne!(after, OUTSIDE_STATE);
+    let repo = scenario_repo(OUTSIDE_STATE, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = [
+        "put_then_return",
+        "read_order",
+        "same_calls",
+        "known_result",
+    ];
+    let files: Vec<PathBuf> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let spec = serde_json::json!({
+                "scenario_version": "0.1",
+                "id": format!("s{i}"),
+                "entry": format!("m.{entry}"),
+                "inputs": {"n": 2},
+            });
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    // The same text on both sides, after different calls on the queue.
+    for side in ["before", "after"] {
+        assert_eq!(
+            run(0)[side]["result"]["repr"],
+            "[2, <external queuelib.Queue()#1>]",
+            "{}",
+            run(0)
+        );
+    }
+    let comparisons: Vec<&str> = (0..entries.len())
+        .map(|i| run(i)["result"]["comparison"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        comparisons,
+        ["NOT_COMPARABLE", "NOT_COMPARABLE", "SAME", "SAME"],
+        "{}",
+        r["scenario_runs"]
+    );
+}
+
+const OUTSIDE_BASE: &str = r#"import webkit
+
+
+class Panel(webkit.BaseView):
+    def __init__(self, name, n):
+        super().__init__(name)
+        self.n = n
+
+    def total(self):
+        return self.n + 1
+
+
+class Plain(webkit.BaseView):
+    def size(self, n):
+        return n + 1
+
+
+class Other(webkit.BaseView):
+    def __init__(self, n):
+        self.n = n
+
+
+def built_through_super(n):
+    return Panel("p", n).total()
+
+
+def built_by_the_base(n):
+    return Plain("p").size(n)
+
+
+def inherited_attribute(n):
+    return [n + 1, Other(n).endpoint]
+
+
+def inherited_method(n):
+    return [n + 1, Other(n).render("x.html")]
+
+
+def inherited_protocol(n):
+    return [n + 1, len(Other(n))]
+
+
+def base_arguments(n):
+    return Panel("p", 1)
+
+
+def same_object(n):
+    v = Other(n)
+    return [n + 1, v == v]
+
+
+def other_object(n):
+    return Other(n) == Other(n)
+
+
+def has_inherited(n):
+    return hasattr(Other(n), "endpoint")
+
+
+def truth(n):
+    if Other(n):
+        return n + 1
+    return 0
+"#;
+
+const DESCRIPTORS: &str = r#"
+import functools
+
+from extlib import Column
+
+
+class lazy:
+    def __init__(self, func):
+        self.func = func
+
+    def __get__(self, obj, cls):
+        if obj is None:
+            return self
+        value = obj.__dict__[self.func.__name__] = self.func(obj)
+        return value
+
+
+class binder:
+    def __init__(self, func):
+        self.func = func
+
+    def __get__(self, obj, cls):
+        return functools.partial(self.func, obj)
+
+
+class Upload:
+    def __init__(self, raw):
+        self.raw = raw
+
+    @lazy
+    def filename(self):
+        return self.raw + 1
+
+    @binder
+    def run(self):
+        return self.raw
+
+
+class Row:
+    ident = Column(int)
+
+    def __init__(self, raw):
+        self.raw = raw
+
+
+def row_same(n):
+    return Row(n).ident
+
+
+def row_state(n):
+    return Row(n + 1).ident
+
+
+def row_store(n):
+    r = Row(n)
+    r.ident = n
+    return r.ident
+"#;
+
+/// A method that a class of the analyzed code decorates is read through
+/// `__get__`, also as the entry of a run; a class attribute that holds a
+/// value from outside may be a descriptor, so what an object reads there
+/// depends on the object.
+#[test]
+fn descriptors_are_read_through_their_protocol() {
+    let after = DESCRIPTORS
+        .replace("self.raw + 1", "self.raw + 2")
+        .replace("Row(n + 1)", "Row(n + 3)");
+    assert_ne!(after, DESCRIPTORS);
+    let repo = scenario_repo(DESCRIPTORS, &after);
+    let out = tempfile::tempdir().unwrap();
+    let object = serde_json::json!({"new": "m.Upload", "args": {"raw": 2}});
+    let specs = [
+        ("Upload.filename", serde_json::json!({"self": object})),
+        ("Upload.run", serde_json::json!({"self": object})),
+        ("row_same", serde_json::json!({"n": 2})),
+        ("row_state", serde_json::json!({"n": 2})),
+        ("row_store", serde_json::json!({"n": 2})),
+    ];
+    let files: Vec<PathBuf> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, (entry, inputs))| {
+            let spec = serde_json::json!({
+                "scenario_version": "0.1",
+                "id": format!("s{i}"),
+                "entry": format!("m.{entry}"),
+                "inputs": inputs,
+            });
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    let repr = |i: usize, side: &str| run(i)[side]["result"]["repr"].as_str().unwrap().to_owned();
+
+    // The entry is the decorated method: its value, not a `TypeError`
+    // about an object that is not callable.
+    assert_eq!(
+        (repr(0, "before"), repr(0, "after")),
+        ("3".into(), "4".into()),
+        "{}",
+        run(0)
+    );
+    // Reading it gives a callable: a call is not certain.
+    assert_eq!(run(1)["after"]["status"], "UNKNOWN", "{}", run(1));
+    assert!(
+        run(1)["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("whether it is then called is not known"),
+        "{}",
+        run(1)
+    );
+
+    // An outside value held by the class: read on an object, it is a value
+    // that depends on that object.
+    assert_eq!(repr(2, "after"), "<external m.Row object.ident>");
+    assert_eq!(run(2)["result"]["comparison"], "SAME", "{}", run(2));
+    assert_eq!(repr(3, "after"), "<external m.Row object.ident>");
+    assert_eq!(
+        run(3)["result"]["comparison"],
+        "NOT_COMPARABLE",
+        "{}",
+        run(3)
+    );
+    // Assigning it is assumed to store the value, and the run says so.
+    assert_eq!(repr(4, "after"), "2");
+    assert!(
+        run(4)["after"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d
+                .as_str()
+                .unwrap()
+                .contains("is assumed to store the value")),
+        "{}",
+        run(4)["after"]
+    );
+}
+
+const OWN_HASH: &str = r#"
+from extlib import Base
+
+
+class Eq:
+    def __init__(self, n):
+        self.n = n
+
+    def __eq__(self, other):
+        return self.n == other.n
+
+    def __hash__(self):
+        return hash(self.n)
+
+
+class Thing(Base):
+    def __init__(self, n):
+        super().__init__(n)
+        self.n = n
+
+
+def display(n):
+    d = {Eq(n): 1, Eq(n): 2}
+    return [len(d), n + 1]
+
+
+def store(n):
+    d = {}
+    d[Eq(n)] = 1
+    return [len(d), n + 1]
+
+
+def outside_key(n):
+    d = {}
+    d[Thing(n)] = 1
+    return [len(d), n + 1]
+
+
+def outside_member(n):
+    return Thing(n) in [Thing(n), 3]
+
+
+def outside_instance(n):
+    return isinstance(Thing(n), str)
+
+
+def outside_base_instance(n):
+    return isinstance(Thing(n), Base)
+
+
+def outside_index(n):
+    return [1, 2, 3][Thing(n)]
+"#;
+
+/// A dict key with its own `__hash__` is not hashed by the evaluator: the
+/// store must not be skipped (it left the dict empty and the result
+/// "known"). An object whose class has a base class outside the analyzed
+/// code is such a key too, and what else that base may define (`__eq__`,
+/// `__index__`, other base classes) is not known either.
+#[test]
+fn keys_with_their_own_hash_do_not_vanish() {
+    let after = OWN_HASH.replace("n + 1", "n + 2");
+    let repo = scenario_repo(OWN_HASH, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = [
+        ("display", "hashing an object"),
+        ("store", "hashing an object"),
+        ("outside_key", "hashing an object"),
+        ("outside_member", "comparing objects"),
+        (
+            "outside_instance",
+            "isinstance() of an object whose class has a base class outside",
+        ),
+        ("outside_index", "list indices must be integers"),
+    ];
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (i, entry) in entries
+        .iter()
+        .map(|(e, _)| *e)
+        .chain(["outside_base_instance"])
+        .enumerate()
+    {
+        let spec = serde_json::json!({
+            "scenario_version": "0.1",
+            "id": format!("s{i}"),
+            "entry": format!("m.{entry}"),
+            "inputs": {"n": 2},
+        });
+        files.push(write_scenario(out.path(), &format!("s{i}.json"), &spec));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    for (i, (entry, part)) in entries.iter().enumerate() {
+        let side = &r["scenario_runs"][i]["after"];
+        assert_eq!(side["status"], "UNKNOWN", "{entry}: {side}");
+        assert!(
+            side["reason"].as_str().unwrap().contains(part),
+            "{entry}: {side}"
+        );
+    }
+    // The base class the object is built from is known.
+    let direct = &r["scenario_runs"][entries.len()]["after"];
+    assert_eq!(direct["result"]["repr"], "True", "{direct}");
+}
+
+const OVERLOADS: &str = r#"
+import typing
+from typing import overload
+
+
+class Loader:
+    @overload
+    @classmethod
+    def open(cls, name: str, paths=..., *, transformer: int, **options) -> int: ...
+
+    @overload
+    @classmethod
+    def open(cls, name: str, paths=..., **options) -> str: ...
+
+    @classmethod
+    def open(cls, name, paths="", **options):
+        if not name:
+            raise IOError("Cannot find grammar in given paths")
+        return (name, len(paths), sorted(options))
+
+
+@typing.overload
+def pick(value: int) -> int: ...
+
+
+@typing.overload
+def pick(value: int, flag: bool) -> str: ...
+
+
+def pick(value, flag=False):
+    if flag:
+        return str(value)
+    return value + 1
+
+
+def use(n):
+    return (pick(n), Loader.open("g", n=n))
+"#;
+
+/// `@typing.overload` stubs are declarations for type checkers: the
+/// definition after them is the function. Adding the stubs does not
+/// change what the function does, and the function is one definition,
+/// not several possible ones.
+#[test]
+fn overload_stubs_are_not_definitions() {
+    let stubs = regex_lite_strip_overloads(OVERLOADS);
+    assert!(!stubs.contains("@overload") && !stubs.contains("@typing.overload"));
+    let after = OVERLOADS.replace("value + 1", "value + 2");
+    let repo = scenario_repo(&stubs, &after);
+    let out = tempfile::tempdir().unwrap();
+    let specs = [
+        ("m.pick", serde_json::json!({"value": 2})),
+        ("m.Loader.open", serde_json::json!({"name": "g"})),
+        ("m.Loader.open", serde_json::json!({"name": ""})),
+        ("m.use", serde_json::json!({"n": 2})),
+    ];
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (i, (entry, inputs)) in specs.iter().enumerate() {
+        let spec = serde_json::json!({
+            "scenario_version": "0.1",
+            "id": format!("s{i}"),
+            "entry": entry,
+            "inputs": inputs,
+        });
+        files.push(write_scenario(out.path(), &format!("s{i}.json"), &spec));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let runs = &r["scenario_runs"];
+    assert_eq!(runs[0]["before"]["result"]["repr"], "3", "{}", runs[0]);
+    assert_eq!(runs[0]["after"]["result"]["repr"], "4", "{}", runs[0]);
+    for side in ["before", "after"] {
+        assert_eq!(
+            runs[1][side]["result"]["repr"], "('g', 0, [])",
+            "{}",
+            runs[1]
+        );
+        assert!(
+            runs[2][side]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Cannot find grammar"),
+            "{}",
+            runs[2]
+        );
+    }
+    assert_eq!(
+        runs[3]["after"]["result"]["repr"], "(4, ('g', 0, ['n']))",
+        "{}",
+        runs[3]
+    );
+    assert!(
+        !r["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "RD201"),
+        "{}",
+        r["diagnostics"]
+    );
+}
+
+/// The module without its `@overload` stubs (a stub is a decorated `def`
+/// whose body is `...` on the same line).
+fn regex_lite_strip_overloads(source: &str) -> String {
+    let mut out = Vec::new();
+    let mut skip = false;
+    for line in source.lines() {
+        let t = line.trim_start();
+        if t == "@overload" || t == "@typing.overload" {
+            skip = true;
+            continue;
+        }
+        if skip {
+            if t.starts_with("def ") {
+                skip = false;
+            }
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n") + "\n"
+}
+
+const REGISTERING: &str = r#"
+_modes = {}
+
+
+def wrap_mode(function):
+    _modes[function.__name__.upper()] = function
+    return function
+
+
+def named(name, kind=None):
+    def deco(f):
+        _modes[name] = (f, kind)
+        return f
+    return deco
+
+
+def sometimes(f):
+    if _modes:
+        return None
+    return f
+
+
+def rebinds(f):
+    _modes["x"] = f
+    f = len
+    return f
+
+
+@wrap_mode
+def grid(n):
+    return n + 1
+
+
+@named("vertical", kind=dict)
+def vertical(n):
+    return n + 1
+
+
+@sometimes
+def maybe(n):
+    return n + 1
+
+
+@rebinds
+def other(n):
+    return n + 1
+
+
+def passes(f):
+    def inner(*args, **kwargs):
+        return f(*args, **kwargs)
+    return inner
+
+
+@wrap_mode
+def keyed(n, **options):
+    return (n + 1, options["k"])
+
+
+@passes
+def passed(n, **options):
+    return (n + 1, options["k"])
+
+
+def name_of(n):
+    return (grid.__name__, n + 1)
+
+
+def has_flag(n):
+    return (hasattr(vertical, "flag"), n + 1)
+"#;
+
+/// A decorator of the analyzed code that gives back the function it is
+/// given on every path (`return f`), or a call that returns such a
+/// decorator, does not stop a run when the rest of its body cannot be
+/// followed: the function is the same one. Its attributes are then not
+/// known, and a decorator that may return something else still stops
+/// the run.
+#[test]
+fn decorators_that_give_back_the_function_do_not_stop_a_run() {
+    let after = REGISTERING.replace("n + 1", "n + 2");
+    let repo = scenario_repo(REGISTERING, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = [
+        ("grid", Ok("4")),
+        ("vertical", Ok("4")),
+        ("maybe", Err("decorator @sometimes could not be applied")),
+        ("other", Err("decorator @rebinds could not be applied")),
+        ("name_of", Err("the attributes of a function are not known")),
+        (
+            "has_flag",
+            Err("the attributes of a function are not known"),
+        ),
+    ];
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (i, (entry, _)) in entries.iter().enumerate() {
+        let spec = serde_json::json!({
+            "scenario_version": "0.1",
+            "id": format!("s{i}"),
+            "entry": format!("m.{entry}"),
+            "inputs": {"n": 2},
+        });
+        files.push(write_scenario(out.path(), &format!("s{i}.json"), &spec));
+    }
+    // The items of `**options` are keyword arguments of their own, also
+    // when the function is called through what its decorators made.
+    for entry in ["keyed", "passed"] {
+        let spec = serde_json::json!({
+            "scenario_version": "0.1",
+            "id": entry,
+            "entry": format!("m.{entry}"),
+            "inputs": {"n": 2, "options": {"k": 5}},
+        });
+        files.push(write_scenario(out.path(), &format!("{entry}.json"), &spec));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    for i in [entries.len(), entries.len() + 1] {
+        let side = &r["scenario_runs"][i]["after"];
+        assert_eq!(side["result"]["repr"], "(4, 5)", "{side}");
+    }
+    for (i, (entry, expected)) in entries.iter().enumerate() {
+        let side = &r["scenario_runs"][i]["after"];
+        match expected {
+            Ok(repr) => {
+                assert_eq!(side["result"]["repr"], *repr, "{entry}: {side}");
+                // The run says what it did not follow.
+                assert!(
+                    side["diagnostics"].as_array().unwrap().iter().any(|d| d
+                        .as_str()
+                        .unwrap()
+                        .contains("gives back the function it is given")),
+                    "{entry}: {side}"
+                );
+            }
+            Err(part) => {
+                assert_eq!(side["status"], "UNKNOWN", "{entry}: {side}");
+                assert!(
+                    side["reason"].as_str().unwrap().contains(part),
+                    "{entry}: {side}"
+                );
+            }
+        }
+    }
+}
+
+/// A class of the analyzed code with a base class outside it: the base's
+/// constructor does not stop the run, and what the object inherits is a
+/// value from outside, never an `AttributeError` the evaluator made up.
+#[test]
+fn objects_inherit_from_a_base_class_outside_the_code() {
+    let after = OUTSIDE_BASE
+        .replace("n + 1", "n + 2")
+        .replace("return Panel(\"p\", 1)", "return Panel(\"q\", 1)");
+    assert_ne!(after, OUTSIDE_BASE);
+    let repo = scenario_repo(OUTSIDE_BASE, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = [
+        "built_through_super",
+        "built_by_the_base",
+        "inherited_attribute",
+        "inherited_method",
+        "inherited_protocol",
+        "base_arguments",
+        "same_object",
+        "other_object",
+        "has_inherited",
+        "truth",
+    ];
+    let files: Vec<PathBuf> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let spec = serde_json::json!({
+                "scenario_version": "0.1",
+                "id": format!("s{i}"),
+                "entry": format!("m.{entry}"),
+                "inputs": {"n": 2},
+            });
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    let repr = |i: usize, side: &str| run(i)[side]["result"]["repr"].as_str().unwrap().to_owned();
+
+    // The constructor of the base class is outside: the object is built.
+    assert_eq!(
+        (repr(0, "before"), repr(0, "after")),
+        ("3".into(), "4".into())
+    );
+    assert_eq!(
+        (repr(1, "before"), repr(1, "after")),
+        ("3".into(), "4".into())
+    );
+    assert!(
+        run(0)["after"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d
+                .as_str()
+                .unwrap()
+                .starts_with("a call outside the analyzed code")),
+        "{}",
+        run(0)["after"]
+    );
+
+    // Inherited from the base: a value from outside. The known part of
+    // the result differs, so the results differ.
+    assert_eq!(repr(2, "before"), "[3, <external m.Other object.endpoint>]");
+    assert_eq!(run(2)["result"]["comparison"], "DIFFERENT");
+    assert_eq!(
+        repr(3, "after"),
+        "[4, <external m.Other object.render('x.html')#1>]"
+    );
+
+    // An operation the analyzed class does not define may come from the
+    // base: unknown, not a TypeError.
+    assert_eq!(run(4)["after"]["status"], "UNKNOWN");
+    assert!(
+        run(4)["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("a base class outside the analyzed code"),
+        "{}",
+        run(4)["after"]
+    );
+
+    // The arguments of the base's constructor are part of the object.
+    assert_eq!(repr(5, "before"), repr(5, "after"));
+    assert_eq!(run(5)["result"]["comparison"], "DIFFERENT");
+
+    // The base may define `__eq__`, attributes and `__bool__`: only the
+    // object compared with itself is known.
+    assert_eq!(repr(6, "before"), "[3, True]");
+    for (i, part) in [
+        (7, "may define __eq__"),
+        (8, "whether the object has an attribute 'endpoint'"),
+        (9, "a stub named '?bool(m.Other object)'"),
+    ] {
+        assert_eq!(run(i)["after"]["status"], "UNKNOWN", "{}", run(i)["after"]);
+        assert!(
+            run(i)["after"]["reason"].as_str().unwrap().contains(part),
+            "{}",
+            run(i)["after"]
+        );
+    }
+}
+
+/// A call into a package outside the repository gives a placeholder with
+/// an identity: the run goes on, known parts are compared, and the same
+/// call with other arguments is another value.
+#[test]
+fn external_values_keep_calls_outside_the_code_apart() {
+    let repo = outside_repo();
+    let out = tempfile::tempdir().unwrap();
+    let specs = [
+        serde_json::json!({"entry": "m.f", "inputs": {"url": "u", "n": 2}}),
+        serde_json::json!({"entry": "m.g", "inputs": {"url": "u"}}),
+        serde_json::json!({"entry": "m.h", "inputs": {"url": "u"}}),
+        serde_json::json!({"entry": "m.ok", "inputs": {"url": "u", "n": 2}}),
+        serde_json::json!({"entry": "m.ok", "inputs": {"url": "u", "n": 2},
+            "stubs": {"?bool(requests.get()#1.ok)": true}}),
+        serde_json::json!({"entry": "m.ok", "inputs": {"url": "u", "n": 2},
+            "stubs": {"?bool(requests.get()#1.ok)": false}}),
+        serde_json::json!({"entry": "m.total", "inputs": {"url": "u"}}),
+        serde_json::json!({"entry": "m.push", "inputs": {"x": 1}}),
+    ];
+    let files: Vec<PathBuf> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            let mut spec = spec.clone();
+            spec["scenario_version"] = "0.1".into();
+            spec["id"] = format!("s{i}").into();
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    let repr = |i: usize, side: &str| run(i)[side]["result"]["repr"].as_str().unwrap().to_owned();
+
+    // Known parts next to external ones: the known part decides.
+    assert_eq!(
+        repr(0, "before"),
+        "{'n': 4, 'code': <external requests.get('u')#1.status_code>, 'first': <external requests.get('u')#1.json()#1['items'][0]>}"
+    );
+    assert!(
+        repr(0, "after").starts_with("{'n': 6, "),
+        "{}",
+        run(0)["after"]
+    );
+    assert_eq!(run(0)["result"]["comparison"], "DIFFERENT");
+    assert!(
+        run(0)["after"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d
+                .as_str()
+                .unwrap()
+                .starts_with("a call outside the analyzed code")),
+        "{}",
+        run(0)["after"]
+    );
+
+    // Other arguments: another value, so the results cannot be compared.
+    assert_eq!(repr(1, "before"), "<external requests.get('u')#1>");
+    assert_eq!(repr(1, "after"), "<external requests.get('u/v2')#1>");
+    assert_eq!(run(1)["result"]["comparison"], "NOT_COMPARABLE");
+
+    // The same call in both versions: the same value.
+    assert_eq!(
+        repr(2, "after"),
+        "<external requests.get('u', timeout=5)#1>"
+    );
+    assert_eq!(run(2)["result"]["comparison"], "SAME");
+
+    // A decision about an external value is a question a stub answers.
+    assert_eq!(run(3)["after"]["status"], "UNKNOWN");
+    assert!(
+        run(3)["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("a stub named '?bool(requests.get()#1.ok)'"),
+        "{}",
+        run(3)["after"]
+    );
+    assert_eq!(repr(4, "before"), "3");
+    assert_eq!(repr(4, "after"), "4");
+    assert_eq!(repr(5, "before"), "0");
+    assert_eq!(run(5)["result"]["comparison"], "SAME");
+
+    // A use that needs the real value is unknown; the TypeError the
+    // evaluator would raise about the placeholder is never caught.
+    assert_eq!(run(6)["after"]["status"], "UNKNOWN");
+    assert!(
+        run(6)["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("value from outside the analyzed code"),
+        "{}",
+        run(6)["after"]
+    );
+
+    // A standard-library call without a model that receives a list may
+    // change it: no placeholder, the run stops.
+    assert_eq!(run(7)["after"]["status"], "UNKNOWN");
+    assert!(
+        run(7)["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("boundary call to bisect.insort_right has no stub"),
+        "{}",
+        run(7)["after"]
+    );
+}
+
+const REWORDED_QUESTION: &str = r#"
+import re
+from urllib.parse import urlparse
+
+import requests
+
+
+def is_url(string):
+    result = urlparse(string)
+    return result.scheme != "" and result.netloc != ""
+
+
+def checked(url):
+    import requests
+    r = requests.get(url)
+    if r.ok:
+        return 1
+    return 2
+
+
+def enabled(url):
+    r = requests.get(url)
+    value = r.headers.get("x")
+    return "true" in value
+
+
+def status(url):
+    r = requests.get(url)
+    if r.ok:
+        return 1
+    return 5
+
+
+def alive(url):
+    meta = requests.get(url).headers
+    if meta.get("pid"):
+        return 1
+    return 0
+
+
+_PEMS = {b"CERTIFICATE", b"PRIVATE KEY"}
+_PEM_RE = re.compile(b"----[- ]BEGIN (" + b"|".join(_PEMS) + b")[- ]----")
+_MARK_RE = re.compile(b"(?=(----[- ](BEGIN|END) (" + b"|".join(_PEMS) + b")[- ]----))")
+
+
+def is_pem(key):
+    return bool(_PEM_RE.search(key))
+"#;
+
+/// Explore answers each question about an outside value on its own, so
+/// two questions about one value can get answers that do not fit together
+/// (`x != ""` false and `bool(x)` true). When the versions ask different
+/// questions about the same value, a difference between them is not
+/// evidence: such cases are UNKNOWN. The same question in both versions
+/// keeps its cases.
+#[test]
+fn reworded_questions_about_one_value_are_not_a_change() {
+    let after = REWORDED_QUESTION
+        .replace(
+            r#"return result.scheme != "" and result.netloc != """#,
+            "return bool(result.scheme and result.netloc)",
+        )
+        .replace("return 2", "return 3")
+        .replace(
+            r#"return "true" in value"#,
+            r#"return value.strip().lower() == "true""#,
+        )
+        .replace(
+            "    if r.ok:\n        return 1\n    return 5\n\n\ndef alive",
+            "    if r.ok:\n        if r.status_code == 200:\n            return 1\n        return 4\n    return 5\n\n\ndef alive",
+        )
+        .replace(
+            r#"    if meta.get("pid"):"#,
+            r#"    if meta.get("url") and meta.get("pid"):"#,
+        )
+        .replace(
+            "    return bool(_PEM_RE.search(key))",
+            "    for marker in _MARK_RE.finditer(key):\n        return True\n    return False",
+        );
+    assert!(after.contains("return 4") && after.contains("finditer"));
+    let repo = scenario_repo(REWORDED_QUESTION, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored"))
+            .clone()
+    };
+    let is_url = entry("m.is_url");
+    assert_eq!(is_url["counts"]["output_changed"], 0, "{is_url}");
+    assert_eq!(
+        is_url["counts"]["unknown"].as_u64().unwrap() as usize,
+        is_url["cases"].as_array().unwrap().len(),
+        "{is_url}"
+    );
+    // A question about a value read from the outside value is about it
+    // too: `"true" in v` and `v.strip().lower() == "true"`.
+    let enabled = entry("m.enabled");
+    assert!(
+        !enabled["cases"].as_array().unwrap().is_empty(),
+        "{enabled}"
+    );
+    assert_eq!(enabled["counts"]["output_changed"], 0, "{enabled}");
+    assert_eq!(
+        enabled["counts"]["unknown"].as_u64().unwrap() as usize,
+        enabled["cases"].as_array().unwrap().len(),
+        "{enabled}"
+    );
+    // One outside dependency in place of another (`search` before,
+    // `finditer` after): how their answers relate is not known.
+    let is_pem = entry("m.is_pem");
+    assert!(!is_pem["cases"].as_array().unwrap().is_empty(), "{is_pem}");
+    assert_eq!(is_pem["counts"]["output_changed"], 0, "{is_pem}");
+    assert_eq!(
+        is_pem["counts"]["unknown"].as_u64().unwrap() as usize,
+        is_pem["cases"].as_array().unwrap().len(),
+        "{is_pem}"
+    );
+    // One question names another call in each version: `bool(get()#1)`
+    // is about `get("pid")` before and about `get("url")` after.
+    let alive = entry("m.alive");
+    assert!(!alive["cases"].as_array().unwrap().is_empty(), "{alive}");
+    assert_eq!(alive["counts"]["output_changed"], 0, "{alive}");
+    assert_eq!(
+        alive["counts"]["unknown"].as_u64().unwrap() as usize,
+        alive["cases"].as_array().unwrap().len(),
+        "{alive}"
+    );
+    // A check only the new version makes is a change.
+    let status = entry("m.status");
+    assert_eq!(status["counts"]["unknown"], 0, "{status}");
+    assert!(
+        status["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{status}"
+    );
+    let checked = entry("m.checked");
+    assert_eq!(checked["counts"]["unknown"], 0, "{checked}");
+    assert!(
+        checked["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{checked}"
+    );
+}
+
+/// Explore answers the questions about external values both ways, marks
+/// the cases that rely on outside code, and makes up no value for an
+/// outside result the code uses as an object or a collection.
+#[test]
+fn explore_follows_external_values_with_questions() {
+    let repo = outside_repo();
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored"))
+            .clone()
+    };
+    let dims = |e: &Value| -> Vec<String> {
+        e["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let ok = entry("m.ok");
+    assert!(
+        dims(&ok).contains(&"?bool(requests.get()#1.ok)".to_owned()),
+        "{ok}"
+    );
+    assert_eq!(ok["counts"]["unknown"], 0, "{ok}");
+    assert!(ok["counts"]["output_changed"].as_u64().unwrap() > 0, "{ok}");
+    assert!(ok["counts"]["same"].as_u64().unwrap() > 0, "{ok}");
+    // Every case went past the outside call.
+    assert_eq!(
+        ok["counts"]["external"].as_u64().unwrap() as usize,
+        ok["cases"].as_array().unwrap().len(),
+        "{ok}"
+    );
+    assert!(
+        ok["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["external"] == true)
+    );
+
+    // A loop over an outside result: no item or one item, no made-up number.
+    let count = entry("m.count");
+    assert_eq!(
+        dims(&count),
+        ["url", "?requests.get()#1.json()#1 has items"],
+        "{count}"
+    );
+    assert_eq!(count["counts"]["same_error"], 0, "{count}");
+    assert_eq!(count["counts"]["unknown"], 0, "{count}");
+    assert!(
+        count["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{count}"
+    );
+
+    // A class from a third-party package in isinstance(): a question.
+    let resolve = entry("m.resolve");
+    assert!(
+        dims(&resolve)
+            .iter()
+            .any(|d| d.starts_with("?isinstance(") && d.ends_with("peewee.Proxy)")),
+        "{resolve}"
+    );
+    assert_eq!(resolve["counts"]["unknown"], 0, "{resolve}");
+    assert!(
+        resolve["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{resolve}"
+    );
+
+    // Without an outside call nothing is marked.
+    let plain = entry("m.plain");
+    assert_eq!(plain["counts"]["external"], 0, "{plain}");
+    assert!(
+        plain["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["external"] == false)
+    );
+
+    let summary = std::fs::read_to_string(out.path().join("summary.md")).unwrap();
+    assert!(
+        summary.contains("of the known cases rely on code outside the repository"),
+        "{summary}"
+    );
+}
+
+/// `object()` in a function body is a local sentinel with its own identity.
+#[test]
+fn object_call_gives_a_local_sentinel() {
+    let src = "def pick(d, key, n):\n    missing = object()\n    v = d.get(key, missing)\n    if v is missing:\n        return n + 1\n    return v\n";
+    let repo = scenario_repo(src, &src.replace("n + 1", "n + 2"));
+    let out = tempfile::tempdir().unwrap();
+    let files = [
+        write_scenario(
+            out.path(),
+            "absent.json",
+            &serde_json::json!({"scenario_version": "0.1", "id": "absent", "entry": "m.pick",
+                "inputs": {"d": {"a": 5}, "key": "b", "n": 1}}),
+        ),
+        write_scenario(
+            out.path(),
+            "present.json",
+            &serde_json::json!({"scenario_version": "0.1", "id": "present", "entry": "m.pick",
+                "inputs": {"d": {"a": 5}, "key": "a", "n": 1}}),
+        ),
+    ];
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    assert_eq!(
+        run(0)["before"]["result"]["repr"],
+        "2",
+        "{}",
+        run(0)["before"]
+    );
+    assert_eq!(run(0)["after"]["result"]["repr"], "3");
+    assert_eq!(run(1)["after"]["result"]["repr"], "5");
+    assert_eq!(run(1)["result"]["comparison"], "SAME");
+}
+
+/// A module constant longer than the evaluator's string limit (an embedded
+/// template) is no Explore sample: it once ended the whole analysis with
+/// "strings longer than 10000 bytes are not supported".
+#[test]
+fn long_constants_are_not_explore_samples() {
+    let before = format!(
+        "BODY = \"{}\"\n\n\ndef same(body):\n    if body == BODY:\n        return 1\n    return 2\n",
+        "a".repeat(10_050)
+    );
+    let after = before.replace("return 2", "return 3");
+    let repo = scenario_repo(&before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.same")
+        .expect("m.same is explored")
+        .clone();
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
 }

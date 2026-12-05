@@ -212,6 +212,17 @@ the analyzed code and identity decorators (`functools.wraps`,
 name, or else the inputs no named parameter takes; Explore keeps a
 parameter with a default that only one version has at its default.
 
+A decorator of the analyzed code that gives back the function it is given
+whatever else it does (its last statement and every other `return` is
+`return f`, and nothing binds `f` again), or a call that returns such a
+function (`@register("name")`), does not stop a run when the rest of its
+body cannot be followed (a registry at module level, an outside call):
+the decorated name is that same function. The attributes of the function
+(`f.__name__`, `hasattr(f, "flag")`) are then UNKNOWN, since the part
+that was not followed may have set them, and the run notes what it did
+not follow. A decorator that may return something else stops the run as
+before.
+
 Classes: `super()` in classes with single inheritance, explicit
 `Base.method(self, ...)`, `metaclass=ABCMeta`, exception classes (`class
 ParseError(ValueError)`, matched by `except` through their bases), `@dataclass` (generated `__init__`, `__eq__`, `__repr__`,
@@ -227,6 +238,23 @@ static and class methods, class constants, single inheritance,
 `__bool__`, `__len__`, `__getitem__`, `__contains__`, arithmetic dunders
 (with reflection and `NotImplemented`), `total_ordering`.
 
+Descriptors of the analyzed code follow Python's protocol. A class
+attribute that holds an object whose class defines `__get__`
+(`size = Header("size")`) is read through it, on an object and on the
+class; `__set__` takes an assignment and is then read before the
+object's own attributes; `__set_name__` runs when the attribute is
+first used. A method that a class decorates (`@lazy def filename(self)`)
+is such an attribute: reading it calls `__get__`, the decorating object
+keeps its state for the whole run, and a run whose entry is that method
+gives what the read gives (when the read gives a callable, whether it
+is then called is not known, and the run is UNKNOWN).
+`obj.__dict__[name]`, `obj.__dict__.get(name)` and `name in
+obj.__dict__` read the object's own attribute past the descriptors, and
+`obj.__dict__[name] = value` stores it; other uses of `__dict__` are
+UNKNOWN. `functools.update_wrapper(self, func)` gives such an object the
+function's `__name__`, `__qualname__`, `__doc__` and `__wrapped__`. `__delete__` is
+not modeled.
+
 Module constants (a top-level name assigned once to literals or
 expressions of earlier constants) are read directly or through imports,
 including `from module import *` (the module's `__all__` or public
@@ -239,7 +267,8 @@ rebind with `global` starts at its module-level value and keeps what the
 run assigns to it; a module-level object built by a constructor call with
 constant arguments (`MISSING = object()`, `RAISE = Sentinel("RAISE")`) is
 built once per run, so `x is MISSING` and defaults such as
-`default=MISSING` keep its identity.
+`default=MISSING` keep its identity. `object()` inside a function is a
+fresh object too (`missing = object()`; `d.get(key, missing) is missing`).
 Any other module name assigned once and never changed in place
 (`TABLE = build_table()`, `FLAGS = {True: ON, False: OFF}`, `DEBUG =
 os.getenv(...) == "1"`) is computed from its expression the first time a
@@ -269,8 +298,11 @@ For a parameter used through its attributes (`config.verbose`,
 `getattr(config, "limit")`) without a modeled type, Explore builds objects
 with exactly those attributes (also the ones read by helpers the parameter
 is passed to), each attribute varied like a parameter; `=None` parameters
-also get None. Reading any other attribute, calling a method or
-`isinstance()` on such an object gives UNKNOWN, never an invented answer.
+also get None. Any other attribute of such an object, and the result of
+calling it or one of its methods, is an external value (see below), and
+`isinstance()` on it is a question; no answer is invented. A parameter
+without a type that the code calls, or whose attributes no builtin type
+has, gets such an object even when no attribute can be given a value.
 `isinstance()` of a builtin value against a standard-library class outside
 its hierarchy (`io.TextIOBase`, `pathlib.Path`) is False, and against the
 `numbers` ABCs it follows the numeric tower; such classes are values, so
@@ -371,6 +403,132 @@ not that order: operations whose result does not depend on it are exact
 comprehensions); iterating a set where order matters (`for`, `list(s)`,
 `s.pop()`) is unknown. A set in a result is shown with its items sorted.
 
+## Values from outside the analyzed code
+
+A call into a package the repository does not contain
+(`requests.get(url)`), a name imported from one (`peewee`, `redis.Redis`),
+a standard-library name or call without a model (`sys.stdout`) and a call
+of a name nothing defines give an *external value*: a placeholder that
+says where the value came from, never a made-up result. It is shown as
+`<external requests.get('https://example.org')#1>`: the call, its
+arguments (a digest when they are long) and how many times that name was
+called in the run so far.
+
+A run can carry an external value (assign it, pass it, store it, return
+it) and can
+
+- read an attribute, an item under a literal key or a plain slice
+  (`resp.status`, `info["role"]`, `argv[1:]`): another external value named
+  after its parent, the same one each time until the code assigns it;
+- call it or one of its methods, `await` it, or enter it in `with`:
+  another external value.
+
+Everything that needs the real value is UNKNOWN: arithmetic, `len()`,
+`str()` and formatting, unpacking, an item under a computed key. An
+exception the evaluator itself would raise about the placeholder's type
+(`'...' object is not iterable`) is not raised and never reaches an
+`except`: that use is UNKNOWN.
+
+A decision about an external value is a *question*: its truth
+(`if resp.ok`), `is None`, `==`, `<` or `in` against a literal,
+`isinstance()`, and whether a loop over it has items. In a scenario a stub
+named after the question answers it (`"?bool(requests.get()#1.ok)": true`;
+the question names the value without its arguments); unanswered, the
+branch is UNKNOWN and the reason names the question. Explore answers each
+question both ways (a stub dimension with two values), for up to six
+rounds, since an answer often leads to the next question. A loop over an
+external value runs with no item or with one.
+
+Explore answers each question on its own, so two questions about one
+value can get answers that do not fit together (`x == ""` and `bool(x)`
+both true). When the two versions ask different questions about the same
+value, or about a value read from it (`v` and `v.strip().lower()`), the
+case is UNKNOWN: a difference there may come from such a pair. So is a
+case where each version relies on an answer the other never asks for: one
+outside dependency took the place of another (`pattern.search(key)`
+before, `other.finditer(key)` after), and how their answers relate is not
+known. Other attributes of the same object (`r.ok` and `r.status_code`)
+count as separate values, and a question only one version asks (a check
+it adds or drops) still counts, so such a change shows. A question names
+outside calls without their arguments (`headers.get()#1`, numbered in the
+order of the calls), so one question can stand for different calls in
+the two versions (`get("pid")` before; `get("url")` after, which now comes
+first): its one answer would then be about two values, and such a case
+is UNKNOWN too. Answers given in a scenario are deliberate assumptions and
+are not compared this way.
+
+What this assumes, and each run's diagnostics say so when it applies:
+
+- a call outside the analyzed code does not raise;
+- a third-party call does not change the objects passed to it (a
+  standard-library call without a model that receives a list, dict, set
+  or object stays UNKNOWN: such calls often do);
+- the same call with the same arguments, made the same number of times,
+  stands for the same value in both versions. A call with other arguments,
+  or with an argument the run does not know, is another value. An argument
+  that is a function, a bound method or an object of the analyzed code
+  (`pool.submit(job, n)`, `session.add(User(n))`) is the same only when
+  its code is unchanged in the way results holding functions are compared
+  (same source, unchanged callees, equal captured values and fields);
+  otherwise the results are not comparable;
+- a method called on an object whose class the run does not know (an
+  external value, or an input Explore built for an untyped parameter) is
+  outside the analyzed code. Where the call graph resolves such a call
+  into the analyzed code, the run stops instead: that method could have
+  changed.
+
+A class of the analyzed code can have a base class outside it
+(`class Panel(flask_admin.BaseView)`). Its objects are built and their
+own methods and attributes are simulated as usual. The base's
+constructor (`super().__init__(name)`, or the whole construction when the
+analyzed classes define no `__init__`) is a call outside: it does not
+stop the run, and its arguments are kept on the object, so
+`Panel("a")` and `Panel("b")` are different objects. An attribute or
+method that the analyzed classes do not define is inherited from the
+base: it is an external value (`<external m.Panel object.endpoint>`), the
+same one on every read, and it is the same in both versions only when
+the object's class is unchanged and its data is equal (the base may call
+back into methods the class overrides). An operation the analyzed
+classes do not define (`len(panel)`, `panel + 1`) may come from the base
+too: it is UNKNOWN, not a `TypeError`. For the same reason `hasattr()` of
+a name the analyzed classes do not define, `getattr()` with a default,
+`callable()`, `==` with another object, hashing (a dict key, a set item)
+and `isinstance()` against a class outside the analyzed code other than
+the base itself are UNKNOWN, and the truth of
+such an object (`if panel:`) is a question unless the analyzed classes
+define `__bool__` or `__len__`. Assigning an attribute of such an object
+is assumed to store the value: a `__setattr__` or a descriptor of the
+base is not modeled.
+
+A class attribute can hold a value from outside the analyzed code
+(`ident = Column(int)`), and that value may be a descriptor: what an
+object reads there depends on the object. So `row.ident` is an external
+value of its own (`<external m.Row object.ident>`) that carries the
+object, like an inherited attribute. Read on the class (`Row.ident`), it
+is the outside value itself. Assigning it (`row.ident = 5`) is assumed
+to store the value, and the run says so in its notes.
+
+An object outside the analyzed code has state the run cannot see: what
+`q.get()` gives depends on the `q.put(...)` calls before it. So a result
+that holds an external value is the same in both versions only when both
+runs got the same external values in the same order: the same outside
+calls with the same arguments, and the same reads of attributes and
+items. A known result (`return n + 1` after `q.put(x)`) is compared as
+usual; that the versions called outside code differently is not a
+difference of the result.
+
+Two results that hold external values are the same when their known parts
+are equal and their external parts came from the same calls with the same
+arguments; they differ when a known part differs; when only the external
+parts differ they are not comparable (UNKNOWN), since the two values
+cannot be told apart or alike.
+
+Every Explore case whose outcome relies on this carries `external: true`
+(a call outside the code was made, a question was answered, or the result
+holds an external value), and `counts.external` counts such cases among
+the known ones. They are known only under the assumptions above: count
+them with the known or with the unknown cases as your use requires.
+
 ## When state becomes unknown
 
 A value that depends on an unknown value is unknown. A container changed
@@ -411,13 +569,58 @@ its handler), and a name that neither the function, its module nor the
 builtins define raises `NameError`, in modules that bind no names
 dynamically (`import *`, `globals()`, `exec`).
 
+## Limits
+
+A run is bounded in time and memory whatever the code does. Going over a
+limit ends the run as `UNKNOWN` with the limit as its reason; it never
+changes a result that fits.
+
+- Steps: 100,000 per run by default (`max_steps` in a scenario, at most
+  1,000,000).
+- Sizes: a str or bytes value holds at most 10,000 bytes, a container
+  10,000 items, an int 20,000 digits. Sizes that follow from an argument
+  (a `%` width or precision, `ljust`, `expandtabs`, `replace`, `join`, a
+  `json.dumps` indent, a seek before a write) are checked before anything
+  is built.
+- Nesting: comparing, hashing, copying, printing or returning a value
+  nested more than 64 containers deep is unknown. Building and passing
+  such a value around is not.
+- Shared structure: `a = [a, a]` in a loop builds a small value that is
+  huge when written out. Copying, comparing and printing count the items
+  they visit (a comparison counts one for every 8 items it compares), and
+  a run that visits more than 2,000,000 stops. A result with more than
+  100,000 nested items is unknown.
+- Source: a file whose expressions or blocks nest deeper than 200 levels
+  is not analyzed at all (diagnostic `RD103`, counted with the files that
+  do not parse); CPython itself refuses 200 nested brackets and 100
+  indentation levels. An operator chain counts one level per operator, so
+  a single expression with more than 200 chained `+` is skipped although
+  Python would run it. A string that is read as an expression (a string
+  annotation) is ignored past the same limit.
+- Trace: a scenario records a copy of each assigned value. A value with
+  more than 20,000 nested items, or one that would take the run's trace
+  past 100,000, is shown as not recorded; the run itself goes on and its
+  result is not affected. Explore records only which cells ran and their
+  scalar values.
+
+A value that holds itself (`a.append(a)`) is fine: `repr` shows `[...]`
+like Python, `copy.deepcopy` keeps the cycle, and `json.dumps` raises
+`ValueError: Circular reference detected`.
+
+A fault in the evaluator itself (a panic) also ends only that run: its
+result is `UNKNOWN` with "the evaluator hit an internal error" and the
+first line of the message.
+
 ## Outside the subset
 
 `async for`, `asyncio` beyond `sleep`, `@contextmanager` outside a one-item `with` (except as an Explore entry), `@asynccontextmanager`, generators that change earlier containers,
 metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
 aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration
-stubs calls into project code whose result is unknown.
+stubs calls into project code whose result is unknown. For a call into a
+third-party package Explore tries numbers and strings only where the code
+uses the result as a plain value; where it reads attributes of the result,
+calls it, loops over it or indexes it, the result stays an external value.
 
 ## Scenario values
 

@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ruff_python_ast::{Expr, Operator};
-use ruff_python_parser::parse_expression;
 
 use crate::languages::python::eval::{SimEnv, literal_default};
 use crate::languages::python::value::Value;
@@ -91,7 +90,8 @@ impl Replay {
                 let Some(text) = module.source_at(span) else {
                     continue;
                 };
-                let Ok(expr) = parse_expression(text.trim()) else {
+                let Some(expr) = crate::languages::python::nesting::parse_expression(text.trim())
+                else {
                     continue;
                 };
                 let Some((name, offset)) = affine(expr.expr()) else {

@@ -21,5 +21,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+# Integer overflow in the evaluator is a bug: stop the run, do not wrap.
+overflow-checks = true
 
 [workspace]

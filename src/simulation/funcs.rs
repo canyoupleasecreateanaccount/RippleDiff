@@ -45,7 +45,7 @@ const MAX_DEPTH: usize = 24;
 
 impl Cx<'_> {
     fn same(&mut self, x: &Value, y: &Value, depth: usize) -> Option<bool> {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || !crate::languages::python::value::visit(1) {
             return None;
         }
         match (x, y) {

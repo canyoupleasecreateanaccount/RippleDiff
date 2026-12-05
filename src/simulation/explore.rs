@@ -2036,6 +2036,39 @@ pub(crate) fn explore_with_inputs(
     preferred: &[Inputs],
     samples: Option<&BTreeMap<String, Vec<Value>>>,
 ) -> Result<Exploration> {
+    // Each case's runs are guarded on their own; this catches a panic in
+    // choosing the inputs, so one entry point cannot end the analysis.
+    ALIAS_DEPTH.with(|d| d.set(0));
+    RECORD_DEPTH.with(|d| d.set(0));
+    let explored = super::guard::guarded(|| {
+        explore_unguarded(
+            before,
+            after,
+            entry,
+            fixed_stubs,
+            max_cases,
+            preferred,
+            samples,
+        )
+    });
+    match explored {
+        Ok(exploration) => exploration,
+        Err(message) => Ok(Exploration::skipped(
+            entry,
+            super::guard::internal_error(&message),
+        )),
+    }
+}
+
+fn explore_unguarded(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    entry: &str,
+    fixed_stubs: &BTreeMap<String, Value>,
+    max_cases: usize,
+    preferred: &[Inputs],
+    samples: Option<&BTreeMap<String, Vec<Value>>>,
+) -> Result<Exploration> {
     let options = ExploreOptions {
         fixed_stubs,
         max_cases,
@@ -2901,7 +2934,7 @@ fn explore_round(
         if SPENT.with(|s| s.get()) > MAX_EXPLORE_STEPS {
             break;
         }
-        let run = super::run(&spec, before, after)?;
+        let run = super::run_summary(&spec, before, after)?;
         SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
         for s in run
             .before

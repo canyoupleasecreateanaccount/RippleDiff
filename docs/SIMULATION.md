@@ -478,6 +478,41 @@ its handler), and a name that neither the function, its module nor the
 builtins define raises `NameError`, in modules that bind no names
 dynamically (`import *`, `globals()`, `exec`).
 
+## Limits
+
+A run is bounded in time and memory whatever the code does. Going over a
+limit ends the run as `UNKNOWN` with the limit as its reason; it never
+changes a result that fits.
+
+- Steps: 100,000 per run by default (`max_steps` in a scenario, at most
+  1,000,000).
+- Sizes: a str or bytes value holds at most 10,000 bytes, a container
+  10,000 items, an int 20,000 digits. Sizes that follow from an argument
+  (a `%` width or precision, `ljust`, `expandtabs`, `replace`, `join`, a
+  `json.dumps` indent, a seek before a write) are checked before anything
+  is built.
+- Nesting: comparing, hashing, copying, printing or returning a value
+  nested more than 64 containers deep is unknown. Building and passing
+  such a value around is not.
+- Shared structure: `a = [a, a]` in a loop builds a small value that is
+  huge when written out. Copying, comparing and printing count the items
+  they visit (a comparison counts one for every 8 items it compares), and
+  a run that visits more than 2,000,000 stops. A result with more than
+  100,000 nested items is unknown.
+- Trace: a scenario records a copy of each assigned value. A value with
+  more than 20,000 nested items, or one that would take the run's trace
+  past 100,000, is shown as not recorded; the run itself goes on and its
+  result is not affected. Explore records only which cells ran and their
+  scalar values.
+
+A value that holds itself (`a.append(a)`) is fine: `repr` shows `[...]`
+like Python, `copy.deepcopy` keeps the cycle, and `json.dumps` raises
+`ValueError: Circular reference detected`.
+
+A fault in the evaluator itself (a panic) also ends only that run: its
+result is `UNKNOWN` with "the evaluator hit an internal error" and the
+first line of the message.
+
 ## Outside the subset
 
 `async for`, `asyncio` beyond `sleep`, `@contextmanager` outside a one-item `with` (except as an Explore entry), `@asynccontextmanager`, generators that change earlier containers,

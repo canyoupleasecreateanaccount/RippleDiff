@@ -300,11 +300,43 @@ struct CmHook<'s> {
     yielded: Option<Val>,
 }
 
+/// Nested items (see [`value::measure`]) the trace of one run records;
+/// numbers, short strings and other scalars are not counted.
+pub const TRACE_ITEMS: usize = 100_000;
+/// Most nested items of one recorded value.
+pub const TRACE_VALUE_ITEMS: usize = 20_000;
+/// Most nested items of a result.
+pub const RESULT_ITEMS: usize = 100_000;
+
+/// Values the trace records without counting them.
+fn trace_free(v: &Value) -> bool {
+    match v {
+        Value::None
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::Enum(_)
+        | Value::Range(..)
+        | Value::Class(_)
+        | Value::Module(_)
+        | Value::Decimal(_)
+        | Value::Date(_)
+        | Value::DateTime(_)
+        | Value::TimeDelta(_) => true,
+        Value::Str(s) => s.len() <= 64,
+        _ => false,
+    }
+}
+
 pub struct Interp<'s> {
     snap: &'s dyn SimEnv,
     stubs: &'s HashMap<String, Value>,
     limits: Limits,
     steps: u64,
+    /// What is left of [`TRACE_ITEMS`].
+    trace_left: usize,
+    /// Keep a copy of every recorded value (see [`Interp::statuses_only`]).
+    trace_values: bool,
     cells: Vec<Cell>,
     stub_calls: Vec<StubCall>,
     entered: BTreeMap<String, bool>,
@@ -818,6 +850,8 @@ impl<'s> Interp<'s> {
             stubs,
             limits,
             steps: 0,
+            trace_left: TRACE_ITEMS,
+            trace_values: true,
             cells: Vec::new(),
             stub_calls: Vec::new(),
             entered: BTreeMap::new(),
@@ -855,6 +889,14 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// Record which cells got a value, but keep only scalars (conditions
+    /// among them): enough to tell which path a run took, without a copy
+    /// of every container at every step.
+    pub fn statuses_only(mut self) -> Self {
+        self.trace_values = false;
+        self
+    }
+
     /// Run `entry` with already-bound parameter values (name -> value, provenance).
     pub fn run(
         mut self,
@@ -862,6 +904,7 @@ impl<'s> Interp<'s> {
         params: Vec<(String, Val, Provenance, Option<String>)>,
     ) -> RunResult {
         watch::reset();
+        value::begin_run();
         // `{"new": ...}` inputs: build the object with its constructor.
         let mut ready = Vec::new();
         let mut failed = None;
@@ -923,6 +966,23 @@ impl<'s> Interp<'s> {
             }
             other => other,
         };
+        // The walks over values stopped: what the run computed after that
+        // is not its result.
+        let result = match value::stopped() {
+            Some(stop) => Err(Abort::Budget(stop.reason())),
+            None => result,
+        };
+        // A result too large or too deeply nested to show and compare.
+        let result = match result {
+            Ok(Some(v)) => match value::measure(&v, RESULT_ITEMS) {
+                Ok(_) => Ok(Some(v)),
+                Err(value::Stop::Depth) => Err(Abort::Budget(value::TOO_DEEP.to_owned())),
+                Err(value::Stop::Items) => Err(Abort::Budget(format!(
+                    "results with more than {RESULT_ITEMS} nested items are outside the subset"
+                ))),
+            },
+            other => other,
+        };
         // A reason such as "unknown predicate" only says where the run
         // stopped; name the first value in the run that was not known.
         let result_reason = match &result {
@@ -959,6 +1019,12 @@ impl<'s> Interp<'s> {
         let mut asked = std::mem::take(&mut self.questions);
         asked.append(&mut self.unknown_calls);
         self.unknown_calls = asked;
+        // Walking values is work too: Explore's budget counts it as steps.
+        let (walked, stop) = value::end_run();
+        let (result, result_repr) = match stop {
+            Some(stop) => (Err(Abort::Budget(stop.reason())), None),
+            None => (result, result_repr),
+        };
         RunResult {
             result,
             result_repr,
@@ -968,7 +1034,42 @@ impl<'s> Interp<'s> {
             entered: self.entered,
             notes: self.notes,
             unknown_calls: self.unknown_calls,
-            steps: self.steps,
+            steps: self.steps + walked / 32,
+        }
+    }
+
+    /// A copy of `x` for the trace, or why it is not recorded. The trace
+    /// keeps every value of every step: without a bound, a loop over a
+    /// growing value makes it quadratic, and a value that shares
+    /// structure cannot be shown at all.
+    fn traced(&mut self, x: &Value) -> Result<Option<Value>, String> {
+        if trace_free(x) {
+            return Ok(Some(x.clone()));
+        }
+        if !self.trace_values {
+            return Ok(None);
+        }
+        let cap = TRACE_VALUE_ITEMS.min(self.trace_left);
+        match value::measure(x, cap) {
+            Ok(n) => {
+                self.trace_left -= n;
+                Ok(Some(value::unmetered(|| x.deep_copy())))
+            }
+            Err(value::Stop::Depth) => Err(format!("not recorded: {}", value::TOO_DEEP)),
+            Err(value::Stop::Items) if cap < TRACE_VALUE_ITEMS => {
+                self.trace_left = 0;
+                Err(format!(
+                    "not recorded: the trace of this run already holds {TRACE_ITEMS} nested items"
+                ))
+            }
+            Err(value::Stop::Items) => {
+                // Measuring is work too: values this large fill the trace
+                // even though they are not kept.
+                self.trace_left -= cap / 16;
+                Err(format!(
+                    "not recorded: more than {TRACE_VALUE_ITEMS} nested items"
+                ))
+            }
         }
     }
 
@@ -1210,6 +1311,10 @@ impl<'s> Interp<'s> {
                 self.limits.max_steps
             )));
         }
+        // A walk over a value gave up: its result is not used.
+        if let Some(stop) = value::stopped() {
+            return Err(Abort::Budget(stop.reason()));
+        }
         Ok(())
     }
 
@@ -1264,7 +1369,10 @@ impl<'s> Interp<'s> {
         *n += 1;
         let occurrence = *n;
         let (status, value, reason) = match v {
-            Ok(Some(x)) => (CellStatus::Value, Some(x.deep_copy()), None),
+            Ok(Some(x)) => match self.traced(x) {
+                Ok(copy) => (CellStatus::Value, copy, None),
+                Err(why) => (CellStatus::Unknown, None, Some(why)),
+            },
             Ok(None) => (CellStatus::Unknown, None, self.reason.clone()),
             Err(Abort::Raise { exc, msg }) => {
                 (CellStatus::Error, None, Some(format!("{exc}: {msg}")))
@@ -5200,30 +5308,52 @@ impl<'s> Interp<'s> {
 
     /// The value holds an object whose repr only the evaluator knows.
     fn needs_deep_repr(&self, v: &Value, depth: usize) -> bool {
-        if depth > 32 {
+        self.needs_deep_repr_at(v, depth, &mut Vec::new())
+    }
+
+    /// `path`: the containers around `v`. One that holds itself is not
+    /// searched again (it would be, once per level, down to the depth
+    /// limit).
+    fn needs_deep_repr_at(&self, v: &Value, depth: usize, path: &mut Vec<usize>) -> bool {
+        if depth > 32 || !value::visit(1) {
             return false;
         }
-        match v {
+        let key = match v {
+            Value::Object(o) => value::address(o),
+            Value::List(l) => value::address(l),
+            Value::Dict(d) => value::address(d),
+            Value::Tuple(items) => value::address(items),
+            Value::Class(_) => return self.enum_class(v),
+            _ => return false,
+        };
+        if path.contains(&key) {
+            return false;
+        }
+        path.push(key);
+        let found = match v {
             Value::Object(o) if o.class.starts_with(value::EXCEPTION_PREFIX) => false,
-            Value::Class(_) => self.enum_class(v),
             Value::Object(o) => {
                 has_method(self.snap, v, "__repr__")
                     || self.exception_view(v).is_some()
-                    || o.attrs
-                        .borrow()
-                        .iter()
-                        .any(|(_, x)| !o.fields.is_empty() && self.needs_deep_repr(x, depth + 1))
+                    || o.attrs.borrow().iter().any(|(_, x)| {
+                        !o.fields.is_empty() && self.needs_deep_repr_at(x, depth + 1, path)
+                    })
             }
             Value::List(l) => l
                 .borrow()
                 .iter()
-                .any(|x| self.needs_deep_repr(x, depth + 1)),
-            Value::Tuple(items) => items.iter().any(|x| self.needs_deep_repr(x, depth + 1)),
+                .any(|x| self.needs_deep_repr_at(x, depth + 1, path)),
+            Value::Tuple(items) => items
+                .iter()
+                .any(|x| self.needs_deep_repr_at(x, depth + 1, path)),
             Value::Dict(d) => d.borrow().iter().any(|(k, x)| {
-                self.needs_deep_repr(k, depth + 1) || self.needs_deep_repr(x, depth + 1)
+                self.needs_deep_repr_at(k, depth + 1, path)
+                    || self.needs_deep_repr_at(x, depth + 1, path)
             }),
             _ => false,
-        }
+        };
+        path.pop();
+        found
     }
 
     /// `repr()` of a container whose items need the evaluator.
@@ -7569,7 +7699,15 @@ impl<'s> Interp<'s> {
                     match self.iterate(it) {
                         Ok(items) => Ok(Some(Value::View(
                             value::ViewKind::Enumerate,
-                            items.into_iter().enumerate().map(|(i, v)| Value::tuple(vec![Value::Int(start + i as i64), v])).collect(),
+                            items
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, v)| {
+                                    // The count goes on past the 64-bit ints.
+                                    let n = value::int_value(num_bigint::BigInt::from(start) + num_bigint::BigInt::from(i));
+                                    Value::tuple(vec![n, v])
+                                })
+                                .collect(),
                         ))),
                         Err(e) => self.flow(e),
                     }

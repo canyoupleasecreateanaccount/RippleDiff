@@ -460,6 +460,13 @@ impl Interp<'_> {
                     };
                     pools.push(items);
                 }
+                // The pools are copied `repeat` times before anything else.
+                if repeat.saturating_mul(pools.len().max(1)) > value::MAX_ITEMS {
+                    return Ok(self.unknown(format!(
+                        "containers with more than {} items are outside the subset",
+                        value::MAX_ITEMS
+                    )));
+                }
                 let pools: Vec<Vec<Value>> = (0..repeat).flat_map(|_| pools.clone()).collect();
                 let total = pools
                     .iter()
@@ -518,6 +525,17 @@ impl Interp<'_> {
                     return Err(value_error("r must be non-negative"));
                 }
                 let r = r as usize;
+                // Each result is a tuple of `r` items (and the search below
+                // recurses once per item).
+                if r > MAX_COMBINATIONS
+                    && n > 0
+                    && name == "itertools.combinations_with_replacement"
+                {
+                    return Ok(self.unknown(format!(
+                        "containers with more than {} items are outside the subset",
+                        value::MAX_ITEMS
+                    )));
+                }
                 let mut out: Vec<Vec<usize>> = Vec::new();
                 let mut idx: Vec<usize> = Vec::new();
                 // Index tuples in Python's (lexicographic) order.
@@ -949,6 +967,9 @@ impl Interp<'_> {
                 };
                 let indent = match kw("indent") {
                     None | Some(Value::None) => None,
+                    Some(Value::Int(n)) if n > value::MAX_STR_LEN as i64 => {
+                        return self.flow(value::str_too_long());
+                    }
                     Some(Value::Int(n)) => Some(" ".repeat(n.max(0) as usize)),
                     Some(Value::Str(s)) => Some(s.to_string()),
                     Some(_) => {
@@ -1102,7 +1123,10 @@ impl Interp<'_> {
     /// through lists, tuples and dicts; other values are deep-copied.
     fn as_plain(&mut self, v: &Value, dict: bool, level: usize) -> R<Val> {
         if level > 50 {
-            return Ok(self.unknown("nesting too deep for the simulation subset"));
+            return Ok(self.unknown(value::TOO_DEEP));
+        }
+        if !value::visit(1) {
+            return Ok(self.unknown(value::Stop::Items.reason()));
         }
         if let Some(fields) = self.dataclass_fields(v) {
             let Value::Object(o) = v else { unreachable!() };
@@ -1288,10 +1312,32 @@ fn json_float(f: f64, opts: &JsonOpts) -> Result<String, JsonErr> {
 }
 
 fn json_encode(v: &Value, opts: &JsonOpts, level: usize, out: &mut String) -> Result<(), JsonErr> {
+    json_encode_at(v, opts, level, out, &mut Vec::new())
+}
+
+/// `path`: the lists and dicts around `v` (CPython's `markers`).
+fn json_encode_at(
+    v: &Value,
+    opts: &JsonOpts,
+    level: usize,
+    out: &mut String,
+    path: &mut Vec<usize>,
+) -> Result<(), JsonErr> {
+    let mut enter = |key: usize| {
+        if path.contains(&key) {
+            return Err(JsonErr::Raise(
+                "ValueError".into(),
+                "Circular reference detected".into(),
+            ));
+        }
+        path.push(key);
+        Ok(())
+    };
     if level > 100 {
-        return Err(JsonErr::Unknown(
-            "nesting too deep for the simulation subset".into(),
-        ));
+        return Err(JsonErr::Unknown(value::TOO_DEEP.into()));
+    }
+    if !value::visit(1) {
+        return Err(JsonErr::Unknown(value::Stop::Items.reason()));
     }
     let newline = |out: &mut String, level: usize| {
         if let Some(ind) = &opts.indent {
@@ -1320,14 +1366,20 @@ fn json_encode(v: &Value, opts: &JsonOpts, level: usize, out: &mut String) -> Re
                 out.push_str("[]");
                 return Ok(());
             }
+            match v {
+                Value::List(l) => enter(value::address(l))?,
+                Value::Tuple(t) => enter(value::address(t))?,
+                _ => {}
+            }
             out.push('[');
             for (i, x) in items.iter().enumerate() {
                 if i > 0 {
                     out.push_str(&opts.item_sep);
                 }
                 newline(out, level + 1);
-                json_encode(x, opts, level + 1, out)?;
+                json_encode_at(x, opts, level + 1, out, path)?;
             }
+            path.pop();
             newline(out, level);
             out.push(']');
         }
@@ -1404,6 +1456,7 @@ fn json_encode(v: &Value, opts: &JsonOpts, level: usize, out: &mut String) -> Re
                 out.push_str("{}");
                 return Ok(());
             }
+            enter(value::address(d))?;
             out.push('{');
             for (i, (k, x)) in pairs.iter().enumerate() {
                 if i > 0 {
@@ -1412,15 +1465,16 @@ fn json_encode(v: &Value, opts: &JsonOpts, level: usize, out: &mut String) -> Re
                 newline(out, level + 1);
                 json_str(k, opts.ensure_ascii, out);
                 out.push_str(&opts.key_sep);
-                json_encode(x, opts, level + 1, out)?;
+                json_encode_at(x, opts, level + 1, out, path)?;
             }
+            path.pop();
             newline(out, level);
             out.push('}');
         }
         Value::Object(o) if o.kind == ObjectKind::NamedTuple => {
             let items =
                 value::iterate(v).map_err(|_| JsonErr::Unknown("unreadable tuple".into()))?;
-            json_encode(&Value::tuple(items), opts, level, out)?;
+            json_encode_at(&Value::tuple(items), opts, level, out, path)?;
         }
         Value::Object(_) | Value::Enum(_) => {
             return Err(JsonErr::Unknown(format!(
@@ -2537,13 +2591,22 @@ impl Interp<'_> {
                 Value::Bool(x) => *x as i64,
                 _ => 0,
             };
-            let f: fn(i64, i64) -> i64 = match op {
-                ast::Operator::Add => |x, y| x.saturating_add(y),
-                ast::Operator::Sub => |x, y| x.saturating_sub(y),
-                ast::Operator::BitOr => |x, y| x.max(y),
-                ast::Operator::BitAnd => |x, y| x.min(y),
+            let f: fn(i64, i64) -> Option<i64> = match op {
+                ast::Operator::Add => i64::checked_add,
+                ast::Operator::Sub => i64::checked_sub,
+                ast::Operator::BitOr => |x, y| Some(x.max(y)),
+                ast::Operator::BitAnd => |x, y| Some(x.min(y)),
                 _ => return None,
             };
+            // A count past the 64-bit ints is a big int in Python.
+            let fits = a.iter().all(|(k, v)| f(num(v), get(&b, k)).is_some())
+                && b.iter().all(|(_, v)| f(0, num(v)).is_some());
+            if !fits {
+                return Some(Ok(self.unknown(
+                    "integer overflow beyond i64 (CPython has arbitrary precision)",
+                )));
+            }
+            let f = |x, y| f(x, y).unwrap_or(0);
             let mut out = Vec::new();
             for (k, v) in &a {
                 let n = f(num(v), get(&b, k));

@@ -87,6 +87,28 @@ fn raise(exc: &str, msg: impl Into<String>) -> Abort {
     }
 }
 
+/// A write that would grow the buffer past the string limit (a seek far
+/// past the end pads with NULs): the run stops as unknown.
+fn too_long(pos: usize, data: &Value) -> Option<Abort> {
+    let len = match data {
+        Value::Str(s) => s.len(),
+        Value::Bytes(b) => b.len(),
+        _ => 0,
+    };
+    (pos.saturating_add(len) > value::MAX_STR_LEN).then(|| {
+        Abort::Budget(match data {
+            Value::Bytes(_) => format!(
+                "bytes longer than {} are outside the subset",
+                value::MAX_STR_LEN
+            ),
+            _ => format!(
+                "strings longer than {} bytes are outside the subset",
+                value::MAX_STR_LEN
+            ),
+        })
+    })
+}
+
 /// A size argument: `None` or a negative int mean "to the end".
 fn size(a: Option<&Val>) -> Option<Option<usize>> {
     match a {
@@ -150,6 +172,7 @@ pub(super) fn call(
         ("flush", []) => ok(Value::None),
         ("getvalue", []) => ok(buf.value()),
         ("tell", []) => ok(Value::Int(pos as i64)),
+        ("write", [Some(d)]) if too_long(pos, d).is_some() => too_long(pos, d).map(Err),
         ("write", [Some(d)]) => match buf.write(pos, d) {
             Some(n) => {
                 store(o, &buf, pos + n);
@@ -168,6 +191,9 @@ pub(super) fn call(
             let items = items.borrow().clone();
             let mut p = pos;
             for d in &items {
+                if let Some(stop) = too_long(p, d) {
+                    return Some(Err(stop));
+                }
                 match buf.write(p, d) {
                     Some(n) => p += n,
                     None => return Some(Ok(None)),

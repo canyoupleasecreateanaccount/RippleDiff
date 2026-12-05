@@ -756,6 +756,9 @@ pub fn method(b: &[u8], name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                             done += 1;
                         }
                         out.push(c);
+                        if out.len() > MAX_STR_LEN {
+                            return Ok(too_long());
+                        }
                     }
                     if done < limit {
                         out.extend_from_slice(new);

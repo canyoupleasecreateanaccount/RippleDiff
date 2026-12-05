@@ -227,6 +227,23 @@ static and class methods, class constants, single inheritance,
 `__bool__`, `__len__`, `__getitem__`, `__contains__`, arithmetic dunders
 (with reflection and `NotImplemented`), `total_ordering`.
 
+Descriptors of the analyzed code follow Python's protocol. A class
+attribute that holds an object whose class defines `__get__`
+(`size = Header("size")`) is read through it, on an object and on the
+class; `__set__` takes an assignment and is then read before the
+object's own attributes; `__set_name__` runs when the attribute is
+first used. A method that a class decorates (`@lazy def filename(self)`)
+is such an attribute: reading it calls `__get__`, the decorating object
+keeps its state for the whole run, and a run whose entry is that method
+gives what the read gives (when the read gives a callable, whether it
+is then called is not known, and the run is UNKNOWN).
+`obj.__dict__[name]`, `obj.__dict__.get(name)` and `name in
+obj.__dict__` read the object's own attribute past the descriptors, and
+`obj.__dict__[name] = value` stores it; other uses of `__dict__` are
+UNKNOWN. `functools.update_wrapper(self, func)` gives such an object the
+function's `__name__`, `__qualname__`, `__doc__` and `__wrapped__`. `__delete__` is
+not modeled.
+
 Module constants (a top-level name assigned once to literals or
 expressions of earlier constants) are read directly or through imports,
 including `from module import *` (the module's `__all__` or public
@@ -451,6 +468,14 @@ such an object (`if panel:`) is a question unless the analyzed classes
 define `__bool__` or `__len__`. Assigning an attribute of such an object
 is assumed to store the value: a `__setattr__` or a descriptor of the
 base is not modeled.
+
+A class attribute can hold a value from outside the analyzed code
+(`ident = Column(int)`), and that value may be a descriptor: what an
+object reads there depends on the object. So `row.ident` is an external
+value of its own (`<external m.Row object.ident>`) that carries the
+object, like an inherited attribute. Read on the class (`Row.ident`), it
+is the outside value itself. Assigning it (`row.ident = 5`) is assumed
+to store the value, and the run says so in its notes.
 
 An object outside the analyzed code has state the run cannot see: what
 `q.get()` gives depends on the `q.put(...)` calls before it. So a result

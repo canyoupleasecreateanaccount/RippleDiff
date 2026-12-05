@@ -6264,6 +6264,148 @@ def truth(n):
     return 0
 "#;
 
+const DESCRIPTORS: &str = r#"
+import functools
+
+from extlib import Column
+
+
+class lazy:
+    def __init__(self, func):
+        self.func = func
+
+    def __get__(self, obj, cls):
+        if obj is None:
+            return self
+        value = obj.__dict__[self.func.__name__] = self.func(obj)
+        return value
+
+
+class binder:
+    def __init__(self, func):
+        self.func = func
+
+    def __get__(self, obj, cls):
+        return functools.partial(self.func, obj)
+
+
+class Upload:
+    def __init__(self, raw):
+        self.raw = raw
+
+    @lazy
+    def filename(self):
+        return self.raw + 1
+
+    @binder
+    def run(self):
+        return self.raw
+
+
+class Row:
+    ident = Column(int)
+
+    def __init__(self, raw):
+        self.raw = raw
+
+
+def row_same(n):
+    return Row(n).ident
+
+
+def row_state(n):
+    return Row(n + 1).ident
+
+
+def row_store(n):
+    r = Row(n)
+    r.ident = n
+    return r.ident
+"#;
+
+/// A method that a class of the analyzed code decorates is read through
+/// `__get__`, also as the entry of a run; a class attribute that holds a
+/// value from outside may be a descriptor, so what an object reads there
+/// depends on the object.
+#[test]
+fn descriptors_are_read_through_their_protocol() {
+    let after = DESCRIPTORS
+        .replace("self.raw + 1", "self.raw + 2")
+        .replace("Row(n + 1)", "Row(n + 3)");
+    assert_ne!(after, DESCRIPTORS);
+    let repo = scenario_repo(DESCRIPTORS, &after);
+    let out = tempfile::tempdir().unwrap();
+    let object = serde_json::json!({"new": "m.Upload", "args": {"raw": 2}});
+    let specs = [
+        ("Upload.filename", serde_json::json!({"self": object})),
+        ("Upload.run", serde_json::json!({"self": object})),
+        ("row_same", serde_json::json!({"n": 2})),
+        ("row_state", serde_json::json!({"n": 2})),
+        ("row_store", serde_json::json!({"n": 2})),
+    ];
+    let files: Vec<PathBuf> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, (entry, inputs))| {
+            let spec = serde_json::json!({
+                "scenario_version": "0.1",
+                "id": format!("s{i}"),
+                "entry": format!("m.{entry}"),
+                "inputs": inputs,
+            });
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    let repr = |i: usize, side: &str| run(i)[side]["result"]["repr"].as_str().unwrap().to_owned();
+
+    // The entry is the decorated method: its value, not a `TypeError`
+    // about an object that is not callable.
+    assert_eq!(
+        (repr(0, "before"), repr(0, "after")),
+        ("3".into(), "4".into()),
+        "{}",
+        run(0)
+    );
+    // Reading it gives a callable: a call is not certain.
+    assert_eq!(run(1)["after"]["status"], "UNKNOWN", "{}", run(1));
+    assert!(
+        run(1)["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("whether it is then called is not known"),
+        "{}",
+        run(1)
+    );
+
+    // An outside value held by the class: read on an object, it is a value
+    // that depends on that object.
+    assert_eq!(repr(2, "after"), "<external m.Row object.ident>");
+    assert_eq!(run(2)["result"]["comparison"], "SAME", "{}", run(2));
+    assert_eq!(repr(3, "after"), "<external m.Row object.ident>");
+    assert_eq!(
+        run(3)["result"]["comparison"],
+        "NOT_COMPARABLE",
+        "{}",
+        run(3)
+    );
+    // Assigning it is assumed to store the value, and the run says so.
+    assert_eq!(repr(4, "after"), "2");
+    assert!(
+        run(4)["after"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d
+                .as_str()
+                .unwrap()
+                .contains("is assumed to store the value")),
+        "{}",
+        run(4)["after"]
+    );
+}
+
 /// A class of the analyzed code with a base class outside it: the base's
 /// constructor does not stop the run, and what the object inherits is a
 /// value from outside, never an `AttributeError` the evaluator made up.

@@ -370,6 +370,10 @@ pub struct Interp<'s> {
     /// it, by object and attribute: every read gives the same value. The
     /// object is kept so that its address stays its own.
     inherited: HashMap<(usize, String), (std::rc::Rc<value::Object>, Value)>,
+    /// The objects that decorators made of functions (`@lazy def name`,
+    /// where `lazy` is a class), by function: Python decorates once, so
+    /// the object keeps its state for the whole run.
+    decorated_objects: HashMap<String, Value>,
     /// Short names of the classes with a base class outside the analyzed
     /// code (built on first use).
     outside_based: Option<std::collections::HashSet<String>>,
@@ -748,6 +752,19 @@ impl<'s> Interp<'s> {
                 return Ok(None);
             };
             match self.import_time_value(&key, &rec.module, name, module, expr, depth)? {
+                Some(Some(held @ Value::Object(_))) => {
+                    if self.set_name(&held, &owner, name, depth)? {
+                        Some(held)
+                    } else {
+                        let why = format!(
+                            "class attribute {name}: __set_name__ did not finish ({})",
+                            self.reason.clone().unwrap_or_default()
+                        );
+                        self.module_reasons.insert(key.clone(), why.clone());
+                        self.module_state.insert(key, None);
+                        self.unknown(why)
+                    }
+                }
                 Some(v) => v,
                 None => return Ok(None),
             }
@@ -882,6 +899,7 @@ impl<'s> Interp<'s> {
             external_names: HashMap::new(),
             external_log: Vec::new(),
             inherited: HashMap::new(),
+            decorated_objects: HashMap::new(),
             outside_based: None,
             external_log_full: false,
             questions: Vec::new(),
@@ -1286,6 +1304,25 @@ impl<'s> Interp<'s> {
     /// the same only when the object's class and data are.
     fn inherited_outside(&mut self, o: &std::rc::Rc<value::Object>, attr: &str) -> Option<Value> {
         let base = self.outside_base(&o.class)?;
+        self.external_of_object(
+            o,
+            attr,
+            format!(
+                "an attribute or method inherited from {base}, a base class outside the analyzed code, was used"
+            ),
+        )
+    }
+
+    /// The external value that reading `attr` on `o` gives when code
+    /// outside the analyzed code decides it (an inherited attribute, a
+    /// class attribute that holds an outside value, which may be a
+    /// descriptor): the same one on every read, and it carries the object.
+    fn external_of_object(
+        &mut self,
+        o: &std::rc::Rc<value::Object>,
+        attr: &str,
+        note: String,
+    ) -> Option<Value> {
         let key = (std::rc::Rc::as_ptr(o) as usize, attr.to_owned());
         if let Some((_, v)) = self.inherited.get(&key) {
             let v = v.clone();
@@ -1294,12 +1331,113 @@ impl<'s> Interp<'s> {
         }
         let v = self.external(&format!("{} object.{attr}", o.class))?;
         value::set_opaque_args(&v, vec![Value::Object(o.clone())]);
-        self.notes.insert(format!(
-            "an attribute or method inherited from {base}, a base class outside the analyzed code, was used"
-        ));
+        self.notes.insert(note);
         self.inherited.insert(key, (o.clone(), v.clone()));
         self.external_seen(&v);
         Some(v)
+    }
+
+    /// What reading a class attribute that holds `held` gives: Python's
+    /// descriptor protocol (`__get__`) for objects of the analyzed code.
+    /// `obj` is the object the attribute is read on, `None` for a read on
+    /// the class itself. `Ok(None)`: `held` is not a descriptor, and the
+    /// read gives it as it is.
+    fn descriptor_get(
+        &mut self,
+        held: &Value,
+        obj: Option<&Value>,
+        class: &str,
+        attr: &str,
+        depth: usize,
+    ) -> R<Option<Val>> {
+        let Value::Object(d) = held else {
+            return Ok(None);
+        };
+        if value::is_placeholder(&d.class) {
+            // A value from outside the analyzed code may be a descriptor:
+            // what it gives for an object depends on that object.
+            return Ok(match obj {
+                Some(Value::Object(o)) if !value::is_placeholder(&o.class) => {
+                    Some(self.external_of_object(
+                        o,
+                        attr,
+                        "a class attribute that holds a value from outside the analyzed code was read on an object: it may be a descriptor".into(),
+                    ))
+                }
+                _ => None,
+            });
+        }
+        let get = self
+            .snap
+            .enums()
+            .find_method(&d.class, "__get__")
+            .map(|(s, _)| s);
+        let Some(get) = get else {
+            if self.outside_base(&d.class).is_some() {
+                return Ok(Some(self.unknown(format!(
+                    "class attribute .{attr} holds an object whose base class is outside the analyzed code: it may be a descriptor"
+                ))));
+            }
+            return Ok(None);
+        };
+        let args = vec![
+            Some(held.clone()),
+            Some(obj.cloned().unwrap_or(Value::None)),
+            Some(Value::Class(class.into())),
+        ];
+        let kwargs = Vec::new();
+        self.invoke(&get, Binding::Call { args, kwargs }, depth + 1)
+            .map(Some)
+    }
+
+    /// A method whose decorators made an object of it (`@lazy def
+    /// name(self)`, where `lazy` is a class): what reading it gives.
+    /// `Ok(None)` when the decorators give a function or cannot be applied.
+    fn decorated_descriptor(
+        &mut self,
+        symbol: &str,
+        obj: Option<&Value>,
+        class: &str,
+        attr: &str,
+        depth: usize,
+    ) -> R<Option<Val>> {
+        let saved = self.reason.clone();
+        let Ok(held @ Value::Object(_)) = self.decorated(symbol, depth)? else {
+            self.reason = saved;
+            return Ok(None);
+        };
+        Ok(Some(
+            match self.descriptor_get(&held, obj, class, attr, depth)? {
+                Some(v) => v,
+                None => Some(held),
+            },
+        ))
+    }
+
+    /// The class attribute `name` of `class` when it is written as a call
+    /// (`size = Header("size")`): such a value may be a descriptor.
+    fn class_call_attr(&mut self, class: &str, name: &str, depth: usize) -> R<Option<Value>> {
+        let snap = self.snap;
+        let Some((owner, [start, end])) = snap.enums().class_expr(class, name) else {
+            return Ok(None);
+        };
+        let is_call = snap
+            .enums()
+            .records
+            .get(&owner)
+            .and_then(|rec| snap.parsed_module(&rec.module))
+            .and_then(|module| {
+                let range = TextRange::new(start.into(), end.into());
+                assigned_value(super::effective_body(&module.ast.body), range)
+            })
+            .is_some_and(|expr| matches!(expr, Expr::Call(_)));
+        if !is_call {
+            return Ok(None);
+        }
+        let saved = self.reason.clone();
+        let v = self.class_expr_value(class, name, false, depth)?;
+        self.reason = saved;
+        Ok(v.flatten())
     }
 
     /// A call of `base.__init__`, which is outside the analyzed code, on
@@ -1794,6 +1932,9 @@ impl<'s> Interp<'s> {
     /// What the decorators of a module-level `def` made of it, or the text
     /// of the first decorator the simulation cannot apply.
     fn decorated(&mut self, symbol: &str, depth: usize) -> R<Result<Value, String>> {
+        if let Some(v) = self.decorated_objects.get(symbol) {
+            return Ok(Ok(v.clone()));
+        }
         let Some((def, _, module)) = self.snap.function(symbol) else {
             return Ok(Err(symbol.to_owned()));
         };
@@ -1822,7 +1963,174 @@ impl<'s> Interp<'s> {
         if self.reason.is_none() {
             self.reason = saved;
         }
+        if let Value::Object(d) = &value
+            && !value::is_placeholder(&d.class)
+        {
+            // A class attribute is told its name when the class is made.
+            if self.snap.is_method(symbol)
+                && let Some((owner, name)) = symbol.rsplit_once('.')
+                && !self.set_name(&value, owner, name, depth)?
+            {
+                return Ok(Err(module.text[def.name.range()].to_owned()));
+            }
+            self.decorated_objects
+                .insert(symbol.to_owned(), value.clone());
+        }
         Ok(Ok(value))
+    }
+
+    /// `__qualname__` of the function `symbol`: its path inside its
+    /// module, with `<locals>` after each enclosing function.
+    pub(super) fn qualname(&self, symbol: &str) -> Option<String> {
+        let module = self.snap.module_of(symbol)?;
+        let rest = symbol.strip_prefix(module)?.strip_prefix('.')?;
+        let parts: Vec<&str> = rest.split('.').collect();
+        let mut prefix = module.to_owned();
+        let mut out = String::new();
+        for (i, part) in parts.iter().enumerate() {
+            prefix.push('.');
+            prefix.push_str(part);
+            if !out.is_empty() {
+                out.push('.');
+            }
+            out.push_str(part);
+            if i + 1 < parts.len() {
+                if self.snap.function(&prefix).is_some() {
+                    out.push_str(".<locals>");
+                } else if self.snap.enums().record_def(&prefix).is_none() {
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// `__qualname__` of a function or class value, when it is known.
+    pub(super) fn qualname_of(&self, v: &Value) -> Option<Value> {
+        match v {
+            Value::Func(fv) => fv.attr("__qualname__").or_else(|| {
+                (fv.partial.is_empty() && fv.partial_kwargs.is_empty())
+                    .then(|| self.qualname(&fv.symbol))
+                    .flatten()
+                    .map(|q| Value::str(&q))
+            }),
+            Value::Class(c) => {
+                let def = self.snap.enums().record_def(c)?;
+                let rest = c.strip_prefix(def.module.as_str())?.strip_prefix('.')?;
+                (!rest.contains('.')).then(|| Value::str(rest))
+            }
+            _ => None,
+        }
+    }
+
+    /// `__doc__` of a function value, when it is known: a docstring of one
+    /// line or `None`. Python 3.13 strips the indentation of the other
+    /// lines, so a longer one depends on the version.
+    pub(super) fn doc_of(&self, v: &Value) -> Option<Value> {
+        let Value::Func(fv) = v else {
+            return None;
+        };
+        if let Some(d) = fv.attr("__doc__") {
+            return Some(d);
+        }
+        if fv.attr("__wrapped__").is_some()
+            || !fv.partial.is_empty()
+            || !fv.partial_kwargs.is_empty()
+        {
+            return None;
+        }
+        if fv.lambda.is_some() {
+            return Some(Value::None);
+        }
+        let (def, _, _) = self.snap.function(&fv.symbol)?;
+        match def.body.first() {
+            Some(Stmt::Expr(e)) => match &*e.value {
+                Expr::StringLiteral(s) => {
+                    let text = s.value.to_str();
+                    (!text.contains('\n')).then(|| Value::str(text))
+                }
+                _ => Some(Value::None),
+            },
+            _ => Some(Value::None),
+        }
+    }
+
+    /// `obj.__dict__` looked up by `key`: `Some(Some(v))` is the object's
+    /// own attribute, `Some(None)` says it has none, `None` that this is
+    /// not known (the reason is set).
+    fn own_attr(&mut self, owner: &Value, key: &Value) -> Option<Option<Value>> {
+        match (owner, key) {
+            (Value::Object(o), Value::Str(name))
+                if o.kind == value::ObjectKind::Plain
+                    && !value::is_placeholder(&o.class)
+                    && !o.unresolved
+                    && !self
+                        .snap
+                        .enums()
+                        .record_def(&o.class)
+                        .is_some_and(|d| d.slots) =>
+            {
+                if let Some(v) = o.get(name) {
+                    return Some(Some(v));
+                }
+                if let Some(why) = o.unknown_reason(name) {
+                    self.unknown(format!("attribute .{name} is unknown ({why})"));
+                    return None;
+                }
+                if self.outside_base(&o.class).is_some() {
+                    self.unknown(format!(
+                        "whether the object has an attribute '{name}' depends on a base class outside the analyzed code"
+                    ));
+                    return None;
+                }
+                Some(None)
+            }
+            _ => {
+                self.unknown(format!(
+                    "attribute .__dict__ of a {} is outside the simulation subset",
+                    owner.type_name()
+                ));
+                None
+            }
+        }
+    }
+
+    /// `__set_name__(owner, name)` of an object a class body binds, as
+    /// Python calls it when it makes the class. `false`: the call did not
+    /// finish, and `self.reason` says why.
+    fn set_name(&mut self, held: &Value, owner: &str, name: &str, depth: usize) -> R<bool> {
+        let Value::Object(d) = held else {
+            return Ok(true);
+        };
+        let Some((symbol, _)) = self.snap.enums().find_method(&d.class, "__set_name__") else {
+            return Ok(true);
+        };
+        let args = vec![
+            Some(held.clone()),
+            Some(Value::Class(owner.into())),
+            Some(Value::str(name)),
+        ];
+        let kwargs = Vec::new();
+        Ok(self
+            .invoke(&symbol, Binding::Call { args, kwargs }, depth + 1)?
+            .is_some())
+    }
+
+    /// The class attribute `name` when it holds a data descriptor of the
+    /// analyzed code (its class defines `__set__`): it is read before the
+    /// object's own attributes.
+    fn data_descriptor(&mut self, class: &str, name: &str, depth: usize) -> R<Option<Value>> {
+        if self.snap.enums().class_expr(class, name).is_none() {
+            return Ok(None);
+        }
+        let held = self.class_call_attr(class, name, depth)?;
+        Ok(held.filter(|h| match h {
+            Value::Object(d) => {
+                !value::is_placeholder(&d.class)
+                    && self.snap.enums().find_method(&d.class, "__set__").is_some()
+            }
+            _ => false,
+        }))
     }
 
     fn invoke_body(&mut self, symbol: &str, binding: Binding, depth: usize) -> R<Val> {
@@ -1867,13 +2175,81 @@ impl<'s> Interp<'s> {
                     return Ok(self.unknown(why));
                 }
             };
-            let (args, kwargs) = match binding {
+            let (mut args, mut kwargs) = match binding {
                 Binding::Call { args, kwargs } => (args, kwargs),
                 Binding::Named(values) => (
                     Vec::new(),
                     values.into_iter().map(|(k, v, _, _)| (k, v)).collect(),
                 ),
             };
+            // The decorators made an object of a method (`@lazy def
+            // name(self)`): Python reads it through the descriptor
+            // protocol, and calls what the read gives.
+            if matches!(value, Value::Object(_))
+                && self.snap.is_method(symbol)
+                && !def
+                    .decorator_list
+                    .iter()
+                    .any(|d| is_method_kind_decorator(&d.expression))
+            {
+                let first = def
+                    .parameters
+                    .posonlyargs
+                    .iter()
+                    .chain(def.parameters.args.iter())
+                    .next()
+                    .map(|p| p.parameter.name.id.as_str());
+                let receiver = if !args.is_empty() {
+                    Some(args.remove(0))
+                } else {
+                    first
+                        .and_then(|name| kwargs.iter().position(|(k, _)| k == name))
+                        .map(|i| kwargs.remove(i).1)
+                };
+                if let Some(receiver) = receiver {
+                    let Some(receiver) = receiver else {
+                        return Ok(
+                            self.unknown("the object a decorated method is read on is not known")
+                        );
+                    };
+                    let (owner, attr) = symbol.rsplit_once('.').unwrap_or(("", symbol));
+                    let class = match &receiver {
+                        Value::Object(o) => o.class.to_string(),
+                        _ => owner.to_owned(),
+                    };
+                    let got =
+                        match self.descriptor_get(&value, Some(&receiver), &class, attr, depth)? {
+                            Some(v) => v,
+                            None => Some(value.clone()),
+                        };
+                    let Some(got) = got else {
+                        return Ok(None);
+                    };
+                    if depth == 0 && args.is_empty() && kwargs.is_empty() {
+                        // The entry of a run: reading the attribute is all
+                        // that is certain.
+                        let callable = match &got {
+                            Value::Func(_) | Value::Class(_) => true,
+                            Value::Object(o) => {
+                                value::is_placeholder(&o.class)
+                                    || self
+                                        .snap
+                                        .enums()
+                                        .find_method(&o.class, "__call__")
+                                        .is_some()
+                            }
+                            _ => false,
+                        };
+                        if callable {
+                            return Ok(self.unknown(format!(
+                                "the decorators of {symbol} make an object that gives a callable when read: whether it is then called is not known"
+                            )));
+                        }
+                        return Ok(Some(got));
+                    }
+                    return self.call_value(&got, args, kwargs, depth);
+                }
+            }
             return self.call_value(&value, args, kwargs, depth);
         }
         // Calling an `async def` makes a coroutine; its body runs when it
@@ -3928,6 +4304,24 @@ impl<'s> Interp<'s> {
             {
                 Ok(Some(Value::Bool(b)))
             }
+            // `name in obj.__dict__`: whether the object has its own
+            // attribute of that name.
+            Expr::Compare(c)
+                if matches!(&c.ops[..], [ast::CmpOp::In | ast::CmpOp::NotIn])
+                    && matches!(&c.operands[1], Expr::Attribute(d) if d.attr.id.as_str() == "__dict__") =>
+            {
+                let Expr::Attribute(d) = &c.operands[1] else {
+                    unreachable!()
+                };
+                let key = self.eval(f, &c.operands[0], depth)?;
+                let owner = self.eval(f, &d.value, depth)?;
+                let (Some(key), Some(owner)) = (key, owner) else {
+                    return Ok(None);
+                };
+                Ok(self.own_attr(&owner, &key).map(|found| {
+                    Value::Bool(found.is_some() == matches!(c.ops[0], ast::CmpOp::In))
+                }))
+            }
             Expr::Compare(c) => {
                 let mut left = self.eval(f, &c.operands[0], depth)?;
                 let mut result = Some(Value::Bool(true));
@@ -4103,9 +4497,21 @@ impl<'s> Interp<'s> {
                         return Ok(Some(v));
                     }
                     return match a.attr.id.as_str() {
-                        "__name__" | "__qualname__" => Ok(Some(Value::str(
+                        "__name__" => Ok(Some(Value::str(
                             fv.symbol.rsplit('.').next().unwrap_or(&fv.symbol),
                         ))),
+                        "__qualname__" => Ok(match self.qualname_of(&obj) {
+                            Some(q) => Some(q),
+                            None => self.unknown(
+                                "__qualname__ of this function is outside the simulation subset",
+                            ),
+                        }),
+                        "__doc__" => Ok(match self.doc_of(&obj) {
+                            Some(d) => Some(d),
+                            None => self.unknown(
+                                "__doc__ of this function is outside the simulation subset",
+                            ),
+                        }),
                         other => Ok(self.unknown(format!(
                             "attribute .{other} of a function is outside the simulation subset"
                         ))),
@@ -4126,6 +4532,11 @@ impl<'s> Interp<'s> {
                         return Ok(Some(v));
                     }
                     if let Some(v) = self.class_expr_value(c, attr, false, depth)? {
+                        if let Some(held) = &v
+                            && let Some(got) = self.descriptor_get(held, None, c, attr, depth)?
+                        {
+                            return Ok(got);
+                        }
                         return Ok(v);
                     }
                     if let Some((symbol, kind)) = self
@@ -4134,6 +4545,12 @@ impl<'s> Interp<'s> {
                         .find_method(c, attr)
                         .map(|(s, k)| (s, k.to_owned()))
                     {
+                        if kind == "decorated"
+                            && let Some(v) =
+                                self.decorated_descriptor(&symbol, None, c, attr, depth)?
+                        {
+                            return Ok(v);
+                        }
                         return Ok(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
                             symbol,
                             captured: Vec::new(),
@@ -4159,6 +4576,11 @@ impl<'s> Interp<'s> {
                     if let Some(v) = o.get(attr) {
                         if value::is_placeholder(&o.class) {
                             self.external_seen(&v);
+                        } else if let Some(held) = self.data_descriptor(&o.class, attr, depth)?
+                            && let Some(got) =
+                                self.descriptor_get(&held, Some(&obj), &o.class, attr, depth)?
+                        {
+                            return Ok(got);
                         }
                         return Ok(Some(v));
                     }
@@ -4184,6 +4606,17 @@ impl<'s> Interp<'s> {
                         if kind == "cached_property" {
                             return self.cached_property(o, attr, &symbol, &obj, depth);
                         }
+                        if kind == "decorated"
+                            && let Some(v) = self.decorated_descriptor(
+                                &symbol,
+                                Some(&obj),
+                                &o.class,
+                                attr,
+                                depth,
+                            )?
+                        {
+                            return Ok(v);
+                        }
                         let bound = if kind == "classmethod" {
                             Value::Class(o.class.as_str().into())
                         } else {
@@ -4204,6 +4637,12 @@ impl<'s> Interp<'s> {
                         return Ok(Some(v));
                     }
                     if let Some(v) = self.class_expr_value(&o.class, attr, true, depth)? {
+                        if let Some(held) = &v
+                            && let Some(got) =
+                                self.descriptor_get(held, Some(&obj), &o.class, attr, depth)?
+                        {
+                            return Ok(got);
+                        }
                         return Ok(v);
                     }
                     // An object synthesized by exploration has only the
@@ -4341,6 +4780,41 @@ impl<'s> Interp<'s> {
                     }
                 }
             }
+            // `obj.__dict__.get(name[, default])`: the object's own
+            // attribute, past any descriptor of its class.
+            Expr::Call(call)
+                if call.arguments.keywords.is_empty()
+                    && matches!(call.arguments.args.len(), 1 | 2)
+                    && !call
+                        .arguments
+                        .args
+                        .iter()
+                        .any(|a| matches!(a, Expr::Starred(_)))
+                    && matches!(&*call.func, Expr::Attribute(m)
+                        if m.attr.id.as_str() == "get"
+                            && matches!(&*m.value, Expr::Attribute(d) if d.attr.id.as_str() == "__dict__")) =>
+            {
+                let Expr::Attribute(m) = &*call.func else {
+                    unreachable!()
+                };
+                let Expr::Attribute(d) = &*m.value else {
+                    unreachable!()
+                };
+                let owner = self.eval(f, &d.value, depth)?;
+                let key = self.eval(f, &call.arguments.args[0], depth)?;
+                let default = match call.arguments.args.get(1) {
+                    Some(e) => self.eval(f, e, depth)?,
+                    None => Some(Value::None),
+                };
+                let (Some(owner), Some(key)) = (owner, key) else {
+                    return Ok(None);
+                };
+                Ok(match self.own_attr(&owner, &key) {
+                    Some(Some(v)) => Some(v),
+                    Some(None) => default,
+                    None => None,
+                })
+            }
             Expr::Call(call) => self.call(f, expr, call, depth),
             Expr::List(l) => {
                 let Some(items) = self.display_items(f, &l.elts, depth)? else {
@@ -4407,6 +4881,26 @@ impl<'s> Interp<'s> {
                             exc: "KeyError".into(),
                             msg: key.to_string(),
                         }),
+                    };
+                }
+                // `obj.__dict__[name]`: the object's own attribute, past
+                // any descriptor of its class.
+                if let Expr::Attribute(a) = &*s.value
+                    && a.attr.id.as_str() == "__dict__"
+                {
+                    let Some(owner) = self.eval(f, &a.value, depth)? else {
+                        return Ok(None);
+                    };
+                    let Some(key) = self.eval(f, &s.slice, depth)? else {
+                        return Ok(None);
+                    };
+                    return match self.own_attr(&owner, &key) {
+                        Some(Some(v)) => Ok(Some(v)),
+                        Some(None) => Err(Abort::Raise {
+                            exc: "KeyError".into(),
+                            msg: key.to_string(),
+                        }),
+                        None => Ok(None),
                     };
                 }
                 let Some(obj) = self.eval(f, &s.value, depth)? else {
@@ -4989,6 +5483,34 @@ impl<'s> Interp<'s> {
                 let b = b.max(a);
                 l.borrow_mut().splice(a as usize..b as usize, items);
                 Ok(None)
+            }
+            // `obj.__dict__[name] = value` stores the attribute past any
+            // descriptor or `__setattr__` (a lazily computed attribute).
+            Expr::Subscript(s) if matches!(&*s.value, Expr::Attribute(a) if a.attr.id.as_str() == "__dict__") =>
+            {
+                let Expr::Attribute(a) = &*s.value else {
+                    unreachable!()
+                };
+                let obj = self.eval(f, &a.value, depth)?;
+                let key = self.eval(f, &s.slice, depth)?;
+                match (obj, key, v) {
+                    (Some(Value::Object(o)), Some(Value::Str(name)), Some(v))
+                        if o.kind == value::ObjectKind::Plain
+                            && !value::is_placeholder(&o.class)
+                            && !o.unresolved =>
+                    {
+                        o.set(&name, v);
+                        Ok(None)
+                    }
+                    (Some(_), Some(_), Some(_)) => {
+                        let why = "item assignment to .__dict__ of this value is outside the simulation subset";
+                        self.unknown(why);
+                        Ok(Some(Ctl::Blocked(why.into())))
+                    }
+                    _ => Ok(Some(Ctl::Blocked(
+                        "item assignment with an unknown container, key or value".into(),
+                    ))),
+                }
             }
             Expr::Subscript(s) => {
                 let obj = self.eval(f, &s.value, depth)?;
@@ -6485,7 +7007,8 @@ impl<'s> Interp<'s> {
             && c.arguments.keywords.is_empty()
             && let Some(wrapped) = self.eval(f, target, depth)?
         {
-            update_wrapper(&func, &wrapped);
+            let (qualname, doc) = (self.qualname_of(&wrapped), self.doc_of(&wrapped));
+            update_wrapper(&func, &wrapped, qualname, doc);
             return Ok(Some(func));
         }
         if full.as_deref().is_some_and(is_identity_decorator) {
@@ -6502,6 +7025,13 @@ impl<'s> Interp<'s> {
         match obj {
             Value::Object(o) => {
                 if let Some(v) = o.get(name) {
+                    if !value::is_placeholder(&o.class)
+                        && let Some(held) = self.data_descriptor(&o.class, name, depth)?
+                        && let Some(got) =
+                            self.descriptor_get(&held, Some(obj), &o.class, name, depth)?
+                    {
+                        return Ok(Some(got));
+                    }
                     return Ok(Some(Some(v)));
                 }
                 if let Some(why) = o.unknown_reason(name) {
@@ -6528,6 +7058,12 @@ impl<'s> Interp<'s> {
                     if kind == "cached_property" {
                         return Ok(Some(self.cached_property(o, name, &symbol, obj, depth)?));
                     }
+                    if kind == "decorated"
+                        && let Some(v) =
+                            self.decorated_descriptor(&symbol, Some(obj), &o.class, name, depth)?
+                    {
+                        return Ok(Some(v));
+                    }
                     return Ok(Some(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
                         symbol,
                         captured: Vec::new(),
@@ -6543,6 +7079,12 @@ impl<'s> Interp<'s> {
                     return Ok(Some(Some(v)));
                 }
                 if let Some(v) = self.class_expr_value(&o.class, name, true, depth)? {
+                    if let Some(held) = &v
+                        && let Some(got) =
+                            self.descriptor_get(held, Some(obj), &o.class, name, depth)?
+                    {
+                        return Ok(Some(got));
+                    }
                     return Ok(Some(v));
                 }
                 if name == "__class__" && !value::is_placeholder(&o.class) {
@@ -6603,9 +7145,15 @@ impl<'s> Interp<'s> {
                     )))),
                 }
             }
-            Value::Func(fv) if matches!(name, "__name__" | "__qualname__") => Ok(Some(Some(
-                Value::str(fv.symbol.rsplit('.').next().unwrap_or(&fv.symbol)),
-            ))),
+            Value::Func(fv) if name == "__name__" => Ok(Some(Some(Value::str(
+                fv.symbol.rsplit('.').next().unwrap_or(&fv.symbol),
+            )))),
+            Value::Func(_) if name == "__qualname__" => Ok(Some(match self.qualname_of(obj) {
+                Some(q) => Some(q),
+                None => {
+                    self.unknown("__qualname__ of this function is outside the simulation subset")
+                }
+            })),
             Value::Enum(m) if name == "name" => Ok(Some(Some(Value::str(&m.name)))),
             Value::Enum(m) if name == "value" => Ok(Some(m.value.clone())),
             // A builtin value without that attribute: absent. One it has
@@ -6717,6 +7265,64 @@ impl<'s> Interp<'s> {
                 depth + 1,
             )?;
             return Ok(r.is_some());
+        }
+        // A class attribute that holds a descriptor with `__set__`
+        // (`size = Header("size")`) takes the assignment.
+        if o.kind != value::ObjectKind::NamedTuple
+            && !value::is_placeholder(&o.class)
+            && let Some(held @ Value::Object(_)) = self.class_call_attr(&o.class, name, depth)?
+            && let Value::Object(d) = &held
+        {
+            if value::is_placeholder(&d.class) {
+                self.external_note();
+                self.notes.insert(
+                    "assigning an attribute whose class holds a value from outside the analyzed code is assumed to store the value (a descriptor there is not modeled)"
+                        .into(),
+                );
+            } else if let Some((set, _)) = self.snap.enums().find_method(&d.class, "__set__") {
+                let args = vec![Some(held.clone()), Some(Value::Object(o.clone())), Some(v)];
+                let kwargs = Vec::new();
+                let r = self.invoke(&set, Binding::Call { args, kwargs }, depth + 1)?;
+                return Ok(r.is_some());
+            } else if self.outside_base(&d.class).is_some() {
+                self.unknown(format!(
+                    "class attribute .{name} holds an object whose base class is outside the analyzed code: it may be a descriptor that takes the assignment"
+                ));
+                return Ok(false);
+            }
+        }
+        // So does a method whose decorators made such a descriptor of it.
+        let decorated = self
+            .snap
+            .enums()
+            .find_method(&o.class, name)
+            .filter(|(_, kind)| *kind == "decorated")
+            .map(|(symbol, _)| symbol);
+        if !value::is_placeholder(&o.class)
+            && let Some(symbol) = decorated
+        {
+            let saved = self.reason.clone();
+            match self.decorated(&symbol, depth)? {
+                Ok(held @ Value::Object(_)) => {
+                    let Value::Object(d) = &held else {
+                        unreachable!()
+                    };
+                    if let Some((set, _)) = self.snap.enums().find_method(&d.class, "__set__") {
+                        let args =
+                            vec![Some(held.clone()), Some(Value::Object(o.clone())), Some(v)];
+                        let kwargs = Vec::new();
+                        let r = self.invoke(&set, Binding::Call { args, kwargs }, depth + 1)?;
+                        return Ok(r.is_some());
+                    }
+                    if self.outside_base(&d.class).is_some() {
+                        self.unknown(format!(
+                            "class attribute .{name} holds an object whose base class is outside the analyzed code: it may be a descriptor that takes the assignment"
+                        ));
+                        return Ok(false);
+                    }
+                }
+                _ => self.reason = saved,
+            }
         }
         match o.kind {
             value::ObjectKind::NamedTuple => Err(Abort::Raise {
@@ -12268,8 +12874,12 @@ fn has_call(e: &Expr) -> bool {
 /// `functools.update_wrapper(wrapper, wrapped)` on function values: the
 /// name and attributes of `wrapped` move to `wrapper`, which keeps it as
 /// `__wrapped__`.
-pub(super) fn update_wrapper(wrapper: &Value, wrapped: &Value) {
-    let Value::Func(w) = wrapper else { return };
+pub(super) fn update_wrapper(
+    wrapper: &Value,
+    wrapped: &Value,
+    qualname: Option<Value>,
+    doc: Option<Value>,
+) {
     let name = match wrapped {
         Value::Func(fv) => Some(
             fv.attr("__name__")
@@ -12278,19 +12888,41 @@ pub(super) fn update_wrapper(wrapper: &Value, wrapped: &Value) {
         Value::Class(c) => Some(Value::str(c.rsplit('.').next().unwrap_or(c))),
         _ => None,
     };
-    if let Value::Func(fv) = wrapped {
-        let attrs = fv.attrs.borrow().clone();
-        for (k, v) in attrs {
-            if k != "__wrapped__" {
+    let mut attrs = match wrapped {
+        Value::Func(fv) => fv.attrs.borrow().clone(),
+        _ => Vec::new(),
+    };
+    attrs.retain(|(k, _)| {
+        !matches!(
+            k.as_str(),
+            "__wrapped__" | "__qualname__" | "__name__" | "__doc__"
+        )
+    });
+    if let Some(doc) = doc {
+        attrs.push(("__doc__".to_owned(), doc));
+    }
+    if let Some(name) = name {
+        attrs.push(("__name__".to_owned(), name));
+    }
+    if let Some(q) = qualname {
+        attrs.push(("__qualname__".to_owned(), q));
+    }
+    attrs.push(("__wrapped__".to_owned(), wrapped.clone()));
+    match wrapper {
+        Value::Func(w) => {
+            for (k, v) in attrs {
                 w.set_attr(&k, v);
             }
         }
+        // An object that stands for the function (`update_wrapper(self,
+        // func)` in a decorator class).
+        Value::Object(o) => {
+            for (k, v) in attrs {
+                o.set(&k, v);
+            }
+        }
+        _ => {}
     }
-    if let Some(name) = name {
-        w.set_attr("__qualname__", name.clone());
-        w.set_attr("__name__", name);
-    }
-    w.set_attr("__wrapped__", wrapped.clone());
 }
 
 fn is_identity_decorator(full: &str) -> bool {

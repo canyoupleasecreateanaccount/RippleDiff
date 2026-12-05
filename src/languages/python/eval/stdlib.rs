@@ -298,13 +298,18 @@ impl Interp<'_> {
                         "functools.update_wrapper() with these arguments is outside the simulation subset",
                     ));
                 };
-                if !matches!(wrapper, Value::Func(_)) {
+                let plain_object = matches!(wrapper, Value::Object(o)
+                    if o.kind == value::ObjectKind::Plain
+                        && !value::is_placeholder(&o.class)
+                        && !o.unresolved);
+                if !matches!(wrapper, Value::Func(_)) && !plain_object {
                     return Ok(self.unknown(format!(
                         "functools.update_wrapper() of a {} is outside the simulation subset",
                         wrapper.type_name()
                     )));
                 }
-                super::update_wrapper(wrapper, wrapped);
+                let (qualname, doc) = (self.qualname_of(wrapped), self.doc_of(wrapped));
+                super::update_wrapper(wrapper, wrapped, qualname, doc);
                 Ok(Some(wrapper.clone()))
             }
             "functools.reduce" => {

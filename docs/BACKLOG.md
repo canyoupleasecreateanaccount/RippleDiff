@@ -107,6 +107,10 @@ goal is 30%. The sixth pilot ranks the first reason a run became unknown
   tasks), `async for`, `@asynccontextmanager`.
 - Subclasses of builtin types (`class S(str)`), `__mro__`, classes defined
   inside functions, `setattr` on classes, `__getattr__`.
+- Descriptors: `__delete__`, `property(fget)` assigned in a class body
+  (read as an outside value), `obj.__dict__` beyond lookups by name,
+  and a class attribute whose call gives an unknown value (an assignment
+  to it is stored as if it were no descriptor).
 - Explore builds a str for parameters used as `pathlib.Path` or as a
   dict through an attribute (`self.cfg.get(...)` on a stub result):
   `str.get()/exists()/resolve() with these arguments` in the sixth pilot.

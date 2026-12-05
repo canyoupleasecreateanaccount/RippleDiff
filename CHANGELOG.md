@@ -9,6 +9,7 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 - Results that hold external values are compared by their known parts and by where the external parts came from: the same call with the same arguments is the same value, a call with other arguments (or with an argument the run does not know) is not comparable.
 - Explore cases carry `external` (the outcome relies on code outside the repository), `counts.external` counts them among the known cases, `summary.md` reports the number and the report has a filter for them. They are known only under the stated assumptions, so they can be counted either way.
 - Explore: an untyped parameter that the code calls, or whose attributes no builtin type has, gets an object placeholder instead of numbers and strings, and a third-party call whose result the code uses as an object or a collection gets no made-up stub value. Both removed many false "same exception type" cases such as `'int' object is not callable`.
+- `object()` inside a function is a fresh object known by its identity (`missing = object()` and `d.get(key, missing) is missing`); it was `builtin object() is outside the simulation subset`.
 - Fixed: a placeholder input no longer raises errors about its made-up type (`'name' object is not iterable`); that use is UNKNOWN.
 
 ## 0.6.0

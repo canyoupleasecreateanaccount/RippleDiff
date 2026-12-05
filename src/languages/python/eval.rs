@@ -9663,6 +9663,11 @@ impl<'s> Interp<'s> {
             });
             return Ok(Some(v.deep_copy()));
         }
+        // `object()`: a fresh object known only by its identity (a local
+        // sentinel, a lock token).
+        if callee == "<builtin>.object" && args.is_empty() && kwargs.is_empty() {
+            return Ok(Some(value::plain_object("object")));
+        }
         if callee == "<builtin>.print" {
             // Output is not part of the compared behavior; print returns None.
             self.notes

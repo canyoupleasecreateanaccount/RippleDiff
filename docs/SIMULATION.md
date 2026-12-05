@@ -239,7 +239,8 @@ rebind with `global` starts at its module-level value and keeps what the
 run assigns to it; a module-level object built by a constructor call with
 constant arguments (`MISSING = object()`, `RAISE = Sentinel("RAISE")`) is
 built once per run, so `x is MISSING` and defaults such as
-`default=MISSING` keep its identity.
+`default=MISSING` keep its identity. `object()` inside a function is a
+fresh object too (`missing = object()`; `d.get(key, missing) is missing`).
 Any other module name assigned once and never changed in place
 (`TABLE = build_table()`, `FLAGS = {True: ON, False: OFF}`, `DEBUG =
 os.getenv(...) == "1"`) is computed from its expression the first time a

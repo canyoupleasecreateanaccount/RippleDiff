@@ -6244,3 +6244,36 @@ fn explore_follows_external_values_with_questions() {
         "{summary}"
     );
 }
+
+/// `object()` in a function body is a local sentinel with its own identity.
+#[test]
+fn object_call_gives_a_local_sentinel() {
+    let src = "def pick(d, key, n):\n    missing = object()\n    v = d.get(key, missing)\n    if v is missing:\n        return n + 1\n    return v\n";
+    let repo = scenario_repo(src, &src.replace("n + 1", "n + 2"));
+    let out = tempfile::tempdir().unwrap();
+    let files = [
+        write_scenario(
+            out.path(),
+            "absent.json",
+            &serde_json::json!({"scenario_version": "0.1", "id": "absent", "entry": "m.pick",
+                "inputs": {"d": {"a": 5}, "key": "b", "n": 1}}),
+        ),
+        write_scenario(
+            out.path(),
+            "present.json",
+            &serde_json::json!({"scenario_version": "0.1", "id": "present", "entry": "m.pick",
+                "inputs": {"d": {"a": 5}, "key": "a", "n": 1}}),
+        ),
+    ];
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    assert_eq!(
+        run(0)["before"]["result"]["repr"],
+        "2",
+        "{}",
+        run(0)["before"]
+    );
+    assert_eq!(run(0)["after"]["result"]["repr"], "3");
+    assert_eq!(run(1)["after"]["result"]["repr"], "5");
+    assert_eq!(run(1)["result"]["comparison"], "SAME");
+}

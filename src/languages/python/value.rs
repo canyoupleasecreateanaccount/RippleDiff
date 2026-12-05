@@ -4470,7 +4470,12 @@ fn container_binop(op: BinOp, a: &Value, b: &Value) -> Option<Flow> {
         return None;
     }
     let repeat = |items: Vec<Value>, n: i64, tuple: bool| -> Flow {
-        let n = n.max(0) as usize;
+        // Nothing times anything is nothing: no loop over a huge count.
+        let n = if items.is_empty() {
+            0
+        } else {
+            n.max(0) as usize
+        };
         match items.len().checked_mul(n) {
             Some(len) if len <= MAX_ITEMS => {
                 let mut out = Vec::with_capacity(len);

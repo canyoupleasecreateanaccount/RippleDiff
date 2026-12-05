@@ -33,7 +33,7 @@ jobs:
 
       - name: Playwright for the browser test
         run: |
-          npm install -g playwright@1
+          npm install -g playwright@1.65.2
           npx playwright install --with-deps chromium
           echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
 
@@ -57,6 +57,43 @@ jobs:
           scripts/build-report-assets.sh
           git diff --exit-code -- assets/report
 
+  # The whole suite needs CPython 3.13 and Chromium and runs on Linux. The
+  # wheels are also built for macOS and Windows: build there and analyze a
+  # small repository end to end, so path and Git handling is exercised.
+  platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # PyCG (a git dependency) has test fixtures with very long paths, which
+      # exceed Windows' 260-character limit inside Cargo's git checkout.
+      - name: Allow long paths on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          git config --global core.longpaths true
+          echo "CARGO_HOME=C:\\ch" >> "$GITHUB_ENV"
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+
+      - name: Rust toolchain (from rust-toolchain.toml)
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Build
+        shell: bash
+        run: cargo build --locked
+
+      - name: Analyze a small repository
+        shell: bash
+        run: scripts/smoke.sh target/debug/ripplediff
+
   coverage:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -78,7 +115,9 @@ jobs:
           cargo install cargo-llvm-cov --version 0.9.2 --locked
       - name: Line coverage
         run: |
-          cargo llvm-cov --locked --summary-only | tee coverage.txt
+          # The floor is below the current figure (about 80%): it catches a
+          # large untested addition, not every small move.
+          cargo llvm-cov --locked --summary-only --fail-under-lines 75 | tee coverage.txt
           {
             echo '### Line coverage'
             echo '```'

@@ -3,7 +3,8 @@
 # publishing (OIDC, no stored token) and creates the GitHub release. The tag
 # must match the version in Cargo.toml. The `pypi` environment can require a
 # maintainer's approval before upload (docs/RELEASING.md). Started by hand,
-# the workflow only builds, unless `publish` is checked.
+# the workflow only builds, unless `publish` is checked; publishing by hand
+# works only when the run is started on the version tag.
 name: Release
 
 on:
@@ -27,13 +28,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: The tag matches Cargo.toml
-        if: startsWith(github.ref, 'refs/tags/')
+          fetch-depth: 0 # the check below needs the history of main
+      # Everything that publishes goes through these checks, also a run
+      # started by hand with `publish`: it must be started on the tag.
+      - name: The tag matches Cargo.toml and is on main
+        if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.publish }}
         run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) ;;
+            *) echo "Publishing needs a version tag: start the workflow on the tag vX.Y.Z, not on $GITHUB_REF"; exit 1 ;;
+          esac
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           tag="${GITHUB_REF_NAME#v}"
           echo "Cargo.toml: $version, tag: $tag"
           test "$version" = "$tag"
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "The tagged commit is not on main: only commits of main are released"
+            exit 1
+          fi
 
   wheels:
     needs: check-version
@@ -133,6 +145,7 @@ jobs:
     permissions:
       id-token: write
       actions: read
+      attestations: write
     steps:
       - name: Download this run's distributions
         env:
@@ -142,6 +155,13 @@ jobs:
           mkdir dist
           find artifacts -type f \( -name '*.whl' -o -name '*.tar.gz' \) -exec mv {} dist/ \;
           ls -l dist
+      # Signed statement that these files were built by this workflow run
+      # from this commit; check one with `gh attestation verify FILE --repo
+      # OWNER/REPO` (docs/RELEASING.md).
+      - name: Build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"

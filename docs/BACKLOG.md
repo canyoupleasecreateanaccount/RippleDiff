@@ -1,15 +1,30 @@
 # Backlog
 
-Ideas and known gaps for after v0.5, roughly by priority. Each item says
-why it matters; nothing here is promised. Pilots that found an item are in
+Ideas and known gaps after v0.6, roughly by priority. Each item says why
+it matters; nothing here is promised. Pilots that found an item are in
 [PILOT.md](PILOT.md).
 
-## Release
+## Robustness and security
 
-- Smoke-test wheels on macOS and Windows (built by the release workflow,
-  tested so far on Linux x86_64 only).
-- Keep the coverage badge in the README current (it is static), or publish
-  coverage from CI to a badge endpoint.
+Found by the audit after 0.6.0; what it fixed is in the changelog.
+
+- No wall-clock limit in the command line: a file with 30,000 `elif`
+  branches or 20,000 chained functions keeps one run busy for minutes (the
+  browser stops a run after 3 s, Explore after 20 s). Add `--timeout` with
+  a partial report.
+- The report's Content-Security-Policy allows inline scripts
+  (`'unsafe-inline'`), because the page is one file; a hash of the one
+  script would let the browser refuse anything else.
+- Bidirectional and invisible Unicode characters in source and values are
+  shown as they are; mark them, as code review tools do.
+- The macOS arm64 wheel is cross-compiled and checked, not run (GitHub's
+  arm64 runners are often unavailable); the others run `--version` in the
+  release workflow, and CI analyzes a small repository on macOS and
+  Windows.
+- The coverage badge in the README is static; publish the figure from CI
+  to a badge endpoint. CI fails below 75% line coverage.
+- `src/languages/python/eval.rs` (about 12,000 lines) and `tests/cli.rs`
+  (about 6,000) are hard to review; split them by topic.
 
 ## Report and UI
 
@@ -28,23 +43,32 @@ why it matters; nothing here is promised. Pilots that found an item are in
 
 ## Simulation (each item turns UNKNOWN into values)
 
-The fourth pilot (153 repositories, 446 pull requests), rerun after the
-module-state, mutation-analysis, set, closure, generator and async work
-(unknown cases 63.7% -> 53.5%), ranks the first reason a run became
-unknown; the top ones, by explored cases:
+Unknown cases are 43.6% on the regression suite (153 repositories, 446
+pull requests; it was 63.7% at the start), 44.1% on the 110 libraries of
+the fifth pilot and 48.0% on the 1,000 repositories of the sixth; the
+goal is 30%. The sixth pilot ranks the first reason a run became unknown
+(explored cases, repositories):
 
-- Module-level names that are not constants (93k cases, 119 repositories):
-  mostly imported stdlib modules used for environment state (`os`, `sys`,
-  `re`) and module objects built by code that is not a constructor call
-  with constant arguments. Next: stub dimensions for `sys.platform`,
-  `os.name`, `os.environ` in Explore.
-- A callee that stops early and may change a mutable object it received
-  (82k, 98): the mutation analysis is conservative about objects passed to
-  calls it cannot resolve. Only the code after the stop is checked now.
-- Generators that may change state (28k, 56): the same analysis decides;
-  finer tracking of what a generator changes would let more of them run.
-- Methods that need an object receiver (25k, 80) and boundary calls
-  without stubs (26k, 84).
+- Boundary calls without a stub (64k, 352): `requests`, `torch`,
+  `subprocess` and other code outside the analysis for which Explore
+  makes up no value.
+- Names that are neither locals nor module constants (63k, 409): mostly
+  `import torch` or `import numpy as np` inside a function or under a
+  condition. Treat them like the same import at module level.
+- Decorators `@X(args)` from outside the analyzed code (39k, 142).
+  Running the function as if undecorated would be wrong for decorators
+  that change behavior (`lru_cache` is harmless, `retry` or `validator`
+  is not): this needs a decision on which decorators count as
+  transparent.
+- Methods that need an object Explore cannot build (29k, 201) and
+  `super().__init__` into a base class outside the analyzed code (20k,
+  108).
+- Unresolved (26k, 260) and several possible (15k, 109) call targets.
+- Unknown comparisons (17k, 203) and module-level values that may change
+  at import time (15k, 128).
+- A callee that stops early and may change a mutable object it received:
+  the mutation analysis is conservative about objects passed to calls it
+  cannot resolve.
 - Iterating a set where order matters: CPython's hash order (and string
   hash randomization) would have to be modeled; order-independent set
   operations are simulated.
@@ -59,15 +83,11 @@ unknown; the top ones, by explored cases:
 - Exception objects for the remaining errors the evaluator raises itself
   (those whose wording is not yet checked against CPython), and attributes
   set by custom exception constructors beyond `args`.
-- `await`, `yield` and decorators with arguments defined outside the
-  analyzed code (each 6-8k cases in the fourth pilot).
 - Aware datetimes and `tzinfo` subclasses (dateutil).
 - `getattr` on str and other builtin values, `hasattr` beyond objects.
 - More of the standard library: `ChainMap`, `fractions.Fraction`,
   `urllib.parse`, `pathlib.Path`, `array`; `sort_keys` with keys of mixed
   kinds (CPython's error text depends on its sort's comparison order).
-  (`re`, the pure parts of `os.path`, `namedtuple()`, `map()` over several
-  iterables, `io.StringIO`/`BytesIO` and `inspect.signature` are done.)
 - `asyncio` beyond `sleep` and the primitives of one task (`gather`,
   tasks), `async for`, `@asynccontextmanager`.
 - Subclasses of builtin types (`class S(str)`), `__mro__`, classes defined
@@ -90,9 +110,10 @@ unknown; the top ones, by explored cases:
   version instead of skipping them.
 - Add a per-run time budget in the browser. Large grids now sample pairs
   within the existing case budget.
-- PyCG's call graph dominates the time on large repositories (18 of 446
-  runs hit the 4-minute limit in the fourth pilot): cache it per commit or
-  build it only for the modules a change reaches.
+- PyCG's call graph dominates the time on large repositories (3 of 446
+  runs of the regression suite and 49 of 1,852 runs of the sixth pilot hit
+  the time limit): cache it per commit or build it only for the modules a
+  change reaches.
 - Extend caller replay to receiver fields, local aliases, more argument
   expressions, and recursive call groups.
 - Mined inputs: also mine instance-method calls whose receiver class is
@@ -110,5 +131,7 @@ unknown; the top ones, by explored cases:
 - Raise line coverage of the evaluator and exploration with more CPython
   differential cases: add modules to `tests/batteries/` (each lists
   `CASES`; the test compares every case with CPython).
-- Run the pilots (docs/PILOT.md) as a regression suite: same findings, no
-  new false differences, timings.
+- The pilots run as a regression suite by hand (`scripts/pilot/`,
+  docs/PILOT.md); run a small fixed part of it in CI.
+- Resource-limit tests feed the analyzer hostile files by hand-written
+  shapes; fuzz the parser and evaluator entry points (`cargo fuzz`).

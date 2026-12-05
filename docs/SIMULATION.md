@@ -419,12 +419,26 @@ What this assumes, and each run's diagnostics say so when it applies:
   or object stays UNKNOWN: such calls often do);
 - the same call with the same arguments, made the same number of times,
   stands for the same value in both versions. A call with other arguments,
-  or with an argument the run does not know, is another value;
+  or with an argument the run does not know, is another value. An argument
+  that is a function, a bound method or an object of the analyzed code
+  (`pool.submit(job, n)`, `session.add(User(n))`) is the same only when
+  its code is unchanged in the way results holding functions are compared
+  (same source, unchanged callees, equal captured values and fields);
+  otherwise the results are not comparable;
 - a method called on an object whose class the run does not know (an
   external value, or an input Explore built for an untyped parameter) is
   outside the analyzed code. Where the call graph resolves such a call
   into the analyzed code, the run stops instead: that method could have
   changed.
+
+An object outside the analyzed code has state the run cannot see: what
+`q.get()` gives depends on the `q.put(...)` calls before it. So a result
+that holds an external value is the same in both versions only when both
+runs got the same external values in the same order: the same outside
+calls with the same arguments, and the same reads of attributes and
+items. A known result (`return n + 1` after `q.put(x)`) is compared as
+usual; that the versions called outside code differently is not a
+difference of the result.
 
 Two results that hold external values are the same when their known parts
 are equal and their external parts came from the same calls with the same

@@ -6032,6 +6032,173 @@ fn outside_repo() -> Repo {
     scenario_repo(OUTSIDE_MODULE, &after)
 }
 
+const OUTSIDE_CODE_ARGS: &str = r#"import pool
+
+
+class Job:
+    def __init__(self, n):
+        self.n = n
+
+    def cost(self):
+        return self.n + 1
+
+
+def changed(x):
+    return x + 1
+
+
+def kept(x):
+    return x * 3
+
+
+def by_changed(n):
+    return [n, pool.submit(changed, n).value]
+
+
+def by_kept(n):
+    return [n, pool.submit(kept, n).value]
+
+
+def by_lambda(n):
+    return [n, pool.submit(lambda x: x + 1, n).value]
+
+
+def by_object(n):
+    return [n, pool.add(Job(n)).value]
+"#;
+
+/// A function or an object of the analyzed code passed to a call outside
+/// it: the text of the argument is the same in both versions, the code
+/// behind it may not be. The results are the same only when it is.
+#[test]
+fn external_values_follow_the_code_passed_to_outside_calls() {
+    let after = OUTSIDE_CODE_ARGS
+        .replace("return x + 1", "return x + 2")
+        .replace("lambda x: x + 1", "lambda x: x + 2")
+        .replace("return self.n + 1", "return self.n + 2");
+    let repo = scenario_repo(OUTSIDE_CODE_ARGS, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = ["by_changed", "by_kept", "by_lambda", "by_object"];
+    let files: Vec<PathBuf> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let spec = serde_json::json!({
+                "scenario_version": "0.1",
+                "id": format!("s{i}"),
+                "entry": format!("m.{entry}"),
+                "inputs": {"n": 2},
+            });
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    for side in ["before", "after"] {
+        assert_eq!(
+            run(0)[side]["result"]["repr"],
+            "[2, <external pool.submit(<function m.changed>, 2)#1.value>]",
+            "{}",
+            run(0)
+        );
+    }
+    let comparisons: Vec<&str> = (0..entries.len())
+        .map(|i| run(i)["result"]["comparison"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        comparisons,
+        ["NOT_COMPARABLE", "SAME", "NOT_COMPARABLE", "NOT_COMPARABLE"],
+        "{}",
+        r["scenario_runs"]
+    );
+}
+
+const OUTSIDE_STATE: &str = r#"import queuelib
+
+
+def put_then_return(n):
+    q = queuelib.Queue()
+    q.put(1)
+    return [n, q]
+
+
+def read_order(n):
+    s = queuelib.Session()
+    s.incr()
+    c = s.count
+    return [n, c]
+
+
+def same_calls(n):
+    q = queuelib.Queue()
+    q.put(n)
+    return [n + 1 - 1, q.get().value]
+
+
+def known_result(n):
+    q = queuelib.Queue()
+    q.put(1)
+    return n + 1 - 1
+"#;
+
+/// An object outside the analyzed code has state: what it gives depends
+/// on the calls made on it before. Results that hold external values are
+/// the same only when both versions made the same outside calls and reads
+/// in the same order.
+#[test]
+fn external_values_depend_on_the_outside_calls_before_them() {
+    let after = OUTSIDE_STATE
+        .replace("q.put(1)\n    return [n, q]", "q.put(2)\n    return [n, q]")
+        .replace(
+            "    s.incr()\n    c = s.count\n",
+            "    c = s.count\n    s.incr()\n",
+        )
+        .replace("n + 1 - 1", "n + 0")
+        .replace("q.put(1)\n    return n", "q.put(2)\n    return n");
+    assert_ne!(after, OUTSIDE_STATE);
+    let repo = scenario_repo(OUTSIDE_STATE, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = [
+        "put_then_return",
+        "read_order",
+        "same_calls",
+        "known_result",
+    ];
+    let files: Vec<PathBuf> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let spec = serde_json::json!({
+                "scenario_version": "0.1",
+                "id": format!("s{i}"),
+                "entry": format!("m.{entry}"),
+                "inputs": {"n": 2},
+            });
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    // The same text on both sides, after different calls on the queue.
+    for side in ["before", "after"] {
+        assert_eq!(
+            run(0)[side]["result"]["repr"],
+            "[2, <external queuelib.Queue()#1>]",
+            "{}",
+            run(0)
+        );
+    }
+    let comparisons: Vec<&str> = (0..entries.len())
+        .map(|i| run(i)["result"]["comparison"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        comparisons,
+        ["NOT_COMPARABLE", "NOT_COMPARABLE", "SAME", "SAME"],
+        "{}",
+        r["scenario_runs"]
+    );
+}
+
 /// A call into a package outside the repository gives a placeholder with
 /// an identity: the run goes on, known parts are compared, and the same
 /// call with other arguments is another value.

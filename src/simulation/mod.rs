@@ -638,6 +638,8 @@ struct SideOutcome {
     raw: Vec<eval::Cell>,
     entered: BTreeMap<String, bool>,
     result: Option<Result<Val, String>>,
+    /// See [`eval::RunResult::external_log`].
+    external_log: Option<Vec<Value>>,
 }
 
 impl SideOutcome {
@@ -659,6 +661,7 @@ impl SideOutcome {
             raw: Vec::new(),
             entered: BTreeMap::new(),
             result: Some(Ok(None)),
+            external_log: None,
         }
     }
 }
@@ -728,6 +731,7 @@ fn run_side_unguarded(
             raw: Vec::new(),
             entered: BTreeMap::new(),
             result: None,
+            external_log: None,
         });
     };
     let p = &def.parameters;
@@ -997,6 +1001,7 @@ fn run_side_unguarded(
         raw: out.cells,
         entered: out.entered,
         result: Some(raw_result),
+        external_log: out.external_log,
     })
 }
 
@@ -1069,6 +1074,9 @@ pub(crate) fn holds_function(v: &Value) -> bool {
                         .iter()
                         .any(|(k, x)| walk(k, depth + 1, seen) || walk(x, depth + 1, seen))
             }
+            // An external value that came from a call with code or objects
+            // of the analyzed code is compared like a function.
+            Value::Object(o) if crate::languages::python::value::has_opaque_args(o) => true,
             Value::Object(o) => {
                 key(Rc::as_ptr(o) as *const u8 as usize)
                     && o.attrs
@@ -1304,6 +1312,23 @@ fn paired(
             Some(false) => rc = Comparison3::Different,
             None => {}
         }
+    }
+    // A result that holds a value from outside the analyzed code depends
+    // on what the run did outside before: the two versions' values are
+    // the same only when both made the same outside calls and reads in
+    // the same order.
+    if rc == Comparison3::Same
+        && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
+        && (crate::languages::python::value::holds_external(x)
+            || crate::languages::python::value::holds_external(y))
+        && !funcs::same_outside_accesses(
+            b.external_log.as_deref(),
+            a.external_log.as_deref(),
+            before,
+            after,
+        )
+    {
+        rc = Comparison3::NotComparable;
     }
 
     let mut assumptions = Vec::new();

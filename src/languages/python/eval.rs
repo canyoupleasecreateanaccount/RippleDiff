@@ -221,6 +221,10 @@ pub struct RunResult {
     /// Functions whose call produced an unknown result: a stub for one of
     /// them lets the run go on.
     pub unknown_calls: Vec<String>,
+    /// The values from outside the analyzed code in the order the run got
+    /// them (results of outside calls, attributes and items read from
+    /// them); `None` when there were more than the run keeps.
+    pub external_log: Option<Vec<Value>>,
     /// Evaluation steps the run took.
     pub steps: u64,
     /// `repr()` of the result when it holds objects whose repr the
@@ -360,6 +364,9 @@ pub struct Interp<'s> {
     external_origins: Vec<String>,
     /// Names from outside the analyzed code read in this run: one value per name.
     external_names: HashMap<String, Value>,
+    /// See [`RunResult::external_log`].
+    external_log: Vec<Value>,
+    external_log_full: bool,
     /// Questions about external values no stub answered (`?bool(x.ok)`).
     questions: Vec<String>,
     /// The function that just returned stopped at an unknown construct.
@@ -866,6 +873,8 @@ impl<'s> Interp<'s> {
             external_calls: HashMap::new(),
             external_origins: Vec::new(),
             external_names: HashMap::new(),
+            external_log: Vec::new(),
+            external_log_full: false,
             questions: Vec::new(),
             frame_blocked: false,
             consume_stack: Vec::new(),
@@ -1034,6 +1043,7 @@ impl<'s> Interp<'s> {
             entered: self.entered,
             notes: self.notes,
             unknown_calls: self.unknown_calls,
+            external_log: (!self.external_log_full).then_some(self.external_log),
             steps: self.steps + walked / 32,
         }
     }
@@ -1122,7 +1132,7 @@ impl<'s> Interp<'s> {
     /// an external value numbered by how often `origin` was called in this
     /// run, so two calls give two values and both versions number alike.
     fn external_call(&mut self, origin: &str, args: &[Val], kwargs: &[(String, Val)]) -> Val {
-        self.external_call_as(origin, origin, args, kwargs)
+        self.external_call_as(origin, origin, None, args, kwargs)
     }
 
     /// A call of an external value or of one of its methods (`suffix` is
@@ -1136,16 +1146,18 @@ impl<'s> Interp<'s> {
     ) -> Val {
         let shown = format!("{}{suffix}", value::placeholder_label(&o.class));
         let name = format!("{}{suffix}", value::question_label(o));
-        self.external_call_as(&shown, &name, args, kwargs)
+        self.external_call_as(&shown, &name, value::opaque_args(o), args, kwargs)
     }
 
     /// `shown` is the origin with the arguments of earlier calls, `name`
     /// the same without them: calls are counted and questions are asked
-    /// under `name`.
+    /// under `name`. `inherited` are the kept arguments of the value that
+    /// is called.
     fn external_call_as(
         &mut self,
         shown: &str,
         name: &str,
+        inherited: Option<Value>,
         args: &[Val],
         kwargs: &[(String, Val)],
     ) -> Val {
@@ -1187,7 +1199,18 @@ impl<'s> Interp<'s> {
         }
         let origin = format!("{shown}({text})#{n}");
         self.external(&origin)?;
-        Some(value::external_named(&origin, &format!("{name}()#{n}")))
+        let result = value::external_named(&origin, &format!("{name}()#{n}"));
+        // The text of a function or of an object of the analyzed code does
+        // not say what it does: such arguments are kept, and two versions'
+        // results are the same only when the arguments behave the same.
+        let known = || args.iter().chain(kwargs.iter().map(|(_, v)| v)).flatten();
+        if inherited.is_some() || known().any(|v| !value::described_by_text(v)) {
+            let mut kept: Vec<Value> = inherited.into_iter().collect();
+            kept.extend(known().cloned());
+            value::set_opaque_args(&result, kept);
+        }
+        self.external_seen(&result);
+        Some(result)
     }
 
     /// `value[key]` of an external value: an external value of its own,
@@ -1195,11 +1218,32 @@ impl<'s> Interp<'s> {
     fn external_item(&mut self, o: &value::Object, key: &str) -> Val {
         let name = format!("[{key}]");
         if let Some(v) = o.get(&name) {
+            self.external_seen(&v);
             return Some(v);
         }
         match o.grow_item(key) {
-            Some(v) => Some(v),
+            Some(v) => {
+                self.external_seen(&v);
+                Some(v)
+            }
             None => self.unknown("a long chain of values from outside the analyzed code"),
+        }
+    }
+
+    /// Notes that the run got `v` from outside the analyzed code at this
+    /// point. What an outside object gives depends on what was done to it
+    /// before (`q.put(x)` and then `q.get()`), so two versions' external
+    /// values stand for the same thing only when both got the same ones in
+    /// the same order.
+    fn external_seen(&mut self, v: &Value) {
+        const KEPT: usize = 2_000;
+        if !matches!(v, Value::Object(o) if value::is_external(&o.class)) {
+            return;
+        }
+        if self.external_log.len() < KEPT {
+            self.external_log.push(v.clone());
+        } else {
+            self.external_log_full = true;
         }
     }
 
@@ -3767,20 +3811,18 @@ impl<'s> Interp<'s> {
                 for (i, (op, right_expr)) in c.ops.iter().zip(c.operands[1..].iter()).enumerate() {
                     let last = i + 2 >= c.operands.len();
                     let membership = matches!(op, ast::CmpOp::In | ast::CmpOp::NotIn);
+                    // A display with a starred item (`x in (*kinds, None)`)
+                    // is built like any other container.
                     let elements = match right_expr {
                         Expr::Tuple(x) if membership => Some(&x.elts),
                         Expr::List(x) if membership => Some(&x.elts),
                         Expr::Set(x) if membership => Some(&x.elts),
                         _ => None,
-                    };
+                    }
+                    .filter(|elts| !elts.iter().any(|e| matches!(e, Expr::Starred(_))));
                     let (right, outcome) = if let Some(elts) = elements {
                         let mut items = Vec::new();
                         for e in elts.iter() {
-                            if matches!(e, Expr::Starred(_)) {
-                                return Ok(
-                                    self.unknown("starred items are outside the simulation subset")
-                                );
-                            }
                             items.push(self.eval(f, e, depth)?);
                         }
                         if !last {
@@ -3977,6 +4019,9 @@ impl<'s> Interp<'s> {
                 {
                     let attr = a.attr.id.as_str();
                     if let Some(v) = o.get(attr) {
+                        if value::is_placeholder(&o.class) {
+                            self.external_seen(&v);
+                        }
                         return Ok(Some(v));
                     }
                     if let Some(why) = o.unknown_reason(attr) {
@@ -4035,7 +4080,10 @@ impl<'s> Interp<'s> {
                             )));
                         }
                         return Ok(match o.grow(attr) {
-                            Some(v) => Some(v),
+                            Some(v) => {
+                                self.external_seen(&v);
+                                Some(v)
+                            }
                             None => self.unknown(format!(
                                 "attribute .{attr} of {} is not known",
                                 value::placeholder_label(&o.class)

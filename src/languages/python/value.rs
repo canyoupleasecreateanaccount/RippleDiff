@@ -788,6 +788,10 @@ impl Object {
             return None;
         }
         let child = external_named(&origin, &format!("{}{suffix}", question_label(self)));
+        // What this value was computed from, its parts were computed from.
+        if let (Some(args), Value::Object(c)) = (self.get(OPAQUE_ARGS), &child) {
+            c.attrs.quiet_mut().push((OPAQUE_ARGS.to_owned(), args));
+        }
         self.attrs
             .quiet_mut()
             .push((name.to_owned(), child.clone()));
@@ -1449,6 +1453,12 @@ impl Value {
                     // A call with an argument the run did not know: two
                     // runs cannot tell whether they made the same call.
                     if a.class.contains(UNKNOWN_ARGUMENT) && !Rc::ptr_eq(a, b) {
+                        return false;
+                    }
+                    // A call that was passed code or objects of the
+                    // analyzed code: their text does not say what they do,
+                    // so two runs' results are compared by `same_behavior`.
+                    if (has_opaque_args(a) || has_opaque_args(b)) && !Rc::ptr_eq(a, b) {
                         return false;
                     }
                     let assigned = |o: &Object| -> Vec<(String, Value)> {
@@ -2322,6 +2332,86 @@ pub fn external_named(origin: &str, name: &str) -> Value {
             .push((QUESTION_NAME.to_owned(), Value::str(name)));
     }
     v
+}
+
+/// The hidden attribute that holds the arguments of the calls an external
+/// value came from, when their text does not say everything about them (a
+/// function, a bound method, an object of the analyzed code).
+const OPAQUE_ARGS: &str = "(args)";
+
+/// Whether an external value came from a call whose arguments are kept
+/// for comparison (see [`set_opaque_args`]).
+pub fn has_opaque_args(o: &Object) -> bool {
+    is_external(&o.class) && o.get(OPAQUE_ARGS).is_some()
+}
+
+/// The arguments kept by [`set_opaque_args`].
+pub fn opaque_args(o: &Object) -> Option<Value> {
+    o.get(OPAQUE_ARGS)
+}
+
+/// Keeps the arguments of the call that gave the external value `v`.
+pub fn set_opaque_args(v: &Value, args: Vec<Value>) {
+    if let Value::Object(o) = v {
+        o.attrs
+            .quiet_mut()
+            .push((OPAQUE_ARGS.to_owned(), Value::Tuple(args.into())));
+    }
+}
+
+/// Whether the text of `v` in the origin of an external value says
+/// everything about it: plain data, and external values that came from
+/// such data. A function, a class or an object of the analyzed code does
+/// not: the same text can stand for code that changed.
+pub fn described_by_text(v: &Value) -> bool {
+    fn walk(v: &Value, depth: usize) -> bool {
+        if depth > 8 || !visit(1) {
+            return false;
+        }
+        match v {
+            Value::None
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Str(_)
+            | Value::Enum(_)
+            | Value::Range(..)
+            | Value::Decimal(_)
+            | Value::Date(_)
+            | Value::DateTime(_)
+            | Value::TimeDelta(_)
+            | Value::BigInt(_)
+            | Value::Bytes(_) => true,
+            Value::List(l) => l.borrow().iter().all(|x| walk(x, depth + 1)),
+            Value::Tuple(items) => items.iter().all(|x| walk(x, depth + 1)),
+            Value::Set(items, _) => items.borrow().iter().all(|x| walk(x, depth + 1)),
+            Value::Dict(d) => d
+                .borrow()
+                .iter()
+                .all(|(k, x)| walk(k, depth + 1) && walk(x, depth + 1)),
+            Value::Slice(parts) => parts.iter().all(|x| walk(x, depth + 1)),
+            // An external value is named by its origin, unless the code
+            // assigned attributes to it or it came from opaque arguments.
+            Value::Object(o) if is_external(&o.class) => o
+                .attrs
+                .borrow()
+                .iter()
+                .all(|(k, x)| k == QUESTION_NAME || is_grown_child(o, k, x)),
+            _ => false,
+        }
+    }
+    walk(v, 0)
+}
+
+/// The attributes of an external value that the code assigned or that
+/// were kept for comparison, without the values it gave for reads.
+pub fn assigned_attrs(o: &Object) -> Vec<(String, Value)> {
+    o.attrs
+        .borrow()
+        .iter()
+        .filter(|(k, v)| !is_grown_child(o, k, v))
+        .cloned()
+        .collect()
 }
 
 /// How a placeholder is named in a question about it.

@@ -12,7 +12,7 @@ use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::languages::python::eval::SimEnv;
-use crate::languages::python::value::{FuncVal, Value};
+use crate::languages::python::value::{self, FuncVal, Value};
 use crate::model::NodeKind;
 
 /// Whether `x` (a before result) and `y` (an after result) behave the same:
@@ -30,6 +30,26 @@ pub fn same_behavior(
         classes: BTreeSet::new(),
     };
     cx.same(x, y, 0)
+}
+
+/// Whether two runs got the same values from outside the analyzed code in
+/// the same order (`None`: a run got more than it keeps).
+pub fn same_outside_accesses(
+    b: Option<&[Value]>,
+    a: Option<&[Value]>,
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+) -> bool {
+    let (Some(b), Some(a)) = (b, a) else {
+        return false;
+    };
+    let mut cx = Cx {
+        before,
+        after,
+        checked: BTreeSet::new(),
+        classes: BTreeSet::new(),
+    };
+    b.len() == a.len() && b.iter().zip(a).all(|(x, y)| cx.same(x, y, 0) == Some(true))
 }
 
 struct Cx<'a> {
@@ -71,6 +91,31 @@ impl Cx<'_> {
                     out &= self.same(v1, v2, depth + 1)?;
                 }
                 Some(out)
+            }
+            // External values: the same origin (which names the plain
+            // arguments), and kept arguments that behave the same. Other
+            // arguments may or may not give another value.
+            (Value::Object(o), Value::Object(p))
+                if value::is_external(&o.class) || value::is_external(&p.class) =>
+            {
+                if o.class != p.class
+                    || o.class.contains(value::UNKNOWN_ARGUMENT)
+                    || o.has_unknown()
+                    || p.has_unknown()
+                {
+                    return None;
+                }
+                let (a, b) = (value::assigned_attrs(o), value::assigned_attrs(p));
+                if a.len() != b.len() {
+                    return None;
+                }
+                for (name, v1) in &a {
+                    let (_, v2) = b.iter().find(|(k, _)| k == name)?;
+                    if !self.same(v1, v2, depth + 1)? {
+                        return None;
+                    }
+                }
+                Some(true)
             }
             (Value::Object(o), Value::Object(p)) => {
                 if o.class != p.class

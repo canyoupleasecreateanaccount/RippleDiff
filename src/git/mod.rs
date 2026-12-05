@@ -9,7 +9,18 @@
 //! Never fetches: objects are read from the local store only, so a partial
 //! clone cannot make a read reach the network or start a remote helper. An
 //! object that is not there is an input error that says what to fetch.
+//!
+//! Git refuses a repository that another user owns, because its
+//! `.git/config` could name programs to run. RippleDiff reads such a
+//! repository when `--repo` names its top-level directory (the usual case
+//! for a checkout mounted into a container): the four commands used here
+//! (`rev-parse`, `merge-base`, `ls-tree`, `cat-file --batch`) start no
+//! program named by the repository configuration once hooks, the file
+//! system monitor, the pager and every transport are switched off, which
+//! `git_command` does. A repository found in a parent directory of `--repo`
+//! is still refused.
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +39,25 @@ const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 const FETCH_ADVICE: &str = "RippleDiff reads objects from the local repository and never fetches. \
 If this is a partial clone (`--filter`), fetch the objects of both commits first, for example \
 `git fetch --refetch --no-filter origin`, or clone without `--filter`.";
+
+/// `safe.directory=<dir>` for the directory the user named.
+///
+/// Git compares the value with the top-level directory it finds (the Git
+/// directory of a bare repository) as a real path, so only that directory
+/// is trusted: not a repository found above it.
+fn safe_directory(repo: &Path) -> Option<OsString> {
+    let dir = std::fs::canonicalize(repo).ok()?;
+    let mut setting = OsString::from("safe.directory=");
+    if cfg!(windows) {
+        // Git writes `C:/dir`, not the verbatim `\\?\C:\dir`.
+        let dir = dir.to_str()?;
+        let dir = dir.strip_prefix(r"\\?\").unwrap_or(dir);
+        setting.push(dir.replace('\\', "/"));
+    } else {
+        setting.push(dir);
+    }
+    Some(setting)
+}
 
 fn git_command(repo: &Path) -> Command {
     let mut cmd = Command::new("git");
@@ -48,6 +78,9 @@ fn git_command(repo: &Path) -> Command {
         .arg("-c")
         .arg(format!("core.hooksPath={NULL_DEVICE}"))
         .args(["-c", "core.fsmonitor=false"]);
+    if let Some(setting) = safe_directory(repo) {
+        cmd.arg("-c").arg(setting);
+    }
     cmd
 }
 
@@ -81,7 +114,23 @@ fn missing_objects(sha: &str, detail: &str) -> anyhow::Error {
 pub fn check_repository(repo: &Path) -> Result<()> {
     git(repo, &["rev-parse", "--git-dir"])
         .map(|_| ())
-        .map_err(|e| InputError(format!("{} is not a Git repository: {e}", repo.display())).into())
+        .map_err(|e| {
+            let message = e.to_string();
+            // Git's advice (`git config --global --add safe.directory ...`)
+            // has no effect here: the global configuration is not read.
+            let message = if message.contains("dubious ownership") {
+                format!(
+                    "{} is inside a Git repository that another user owns. RippleDiff reads \
+                     such a repository only when --repo names its top-level directory; Git's \
+                     `safe.directory` setting has no effect, because RippleDiff does not read \
+                     the global Git configuration.",
+                    repo.display()
+                )
+            } else {
+                format!("{} is not a Git repository: {message}", repo.display())
+            };
+            InputError(message).into()
+        })
 }
 
 /// Resolve a user-supplied ref to a full commit SHA.
@@ -300,6 +349,35 @@ mod tests {
         cmd.get_envs()
             .find(|(k, _)| *k == name)
             .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn only_the_named_directory_is_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(real.join("repo")).unwrap();
+        // Named through `..`: Git compares real paths.
+        let named = real.join("repo").join("..").join("repo");
+        let args = args(&git_command(&named));
+        let trusted: Vec<&String> = args
+            .iter()
+            .filter(|a| a.starts_with("safe.directory="))
+            .collect();
+        if cfg!(windows) {
+            assert_eq!(trusted.len(), 1);
+            assert!(trusted[0].ends_with("/repo") && !trusted[0].contains('\\'));
+            assert!(!trusted[0].contains('?'));
+        } else {
+            let expected = format!("safe.directory={}", real.join("repo").display());
+            assert_eq!(trusted, [&expected]);
+        }
+        // The setting follows its own `-c`, before any subcommand.
+        let at = args.iter().position(|a| a == trusted[0]).unwrap();
+        assert_eq!(args[at - 1], "-c");
+        assert!(!args.iter().any(|a| a.contains("safe.directory=*")));
+        // A directory that does not exist is not trusted by name.
+        let args = self::args(&git_command(&real.join("missing")));
+        assert!(!args.iter().any(|a| a.starts_with("safe.directory")));
     }
 
     #[test]

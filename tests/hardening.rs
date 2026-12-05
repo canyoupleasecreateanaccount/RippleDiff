@@ -375,3 +375,50 @@ fn a_file_missing_from_the_object_store_is_an_input_error() {
     assert!(stderr.contains("never fetches"), "{stderr}");
     assert!(!out.join("analysis.json").exists());
 }
+
+/// `analyze` while Git treats every repository as owned by another user, as
+/// it does for a checkout mounted into a container.
+#[cfg(unix)]
+fn analyze_as_other_owner(repo: &Path, out: &Path) -> Output {
+    Command::new(BIN)
+        .args(["analyze", "--base", "HEAD~1", "--repo"])
+        .arg(repo)
+        .arg("--out")
+        .arg(out)
+        .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        .output()
+        .expect("run ripplediff")
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repository_of_another_owner_is_read_when_it_is_named() {
+    let repo = Repo::new();
+    repo.write("pkg/m.py", BEFORE);
+    repo.commit("before");
+    repo.write("pkg/m.py", &module("x + 1"));
+    repo.commit("after");
+    let dir = tempfile::tempdir().unwrap();
+
+    let out = dir.path().join("named");
+    let res = analyze_as_other_owner(repo.path(), &out);
+    assert_eq!(res.status.code(), Some(0), "{}", text(&res.stderr));
+    assert_eq!(report(&out)["changed_symbols"][0]["symbol"], "pkg.m.f");
+
+    // Through a symbolic link: Git compares real paths.
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(repo.path(), &link).unwrap();
+    let res = analyze_as_other_owner(&link, &dir.path().join("linked"));
+    assert_eq!(res.status.code(), Some(0), "{}", text(&res.stderr));
+
+    // A directory inside it: the repository above was not named.
+    let out = dir.path().join("inside");
+    let res = analyze_as_other_owner(&repo.path().join("pkg"), &out);
+    assert_eq!(res.status.code(), Some(2));
+    let stderr = text(&res.stderr);
+    assert!(stderr.contains("another user owns"), "{stderr}");
+    assert!(stderr.contains("top-level directory"), "{stderr}");
+    // Git's own advice does not apply: the global configuration is not read.
+    assert!(!stderr.contains("git config --global"), "{stderr}");
+    assert!(!out.join("analysis.json").exists());
+}

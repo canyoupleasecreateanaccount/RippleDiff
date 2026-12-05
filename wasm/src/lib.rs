@@ -26,6 +26,33 @@ fn error(msg: impl std::fmt::Display) -> i32 {
     1
 }
 
+/// This build cannot unwind: a panic in the evaluator ends in a trap, and
+/// the page replaces the worker. The hook runs first and leaves the
+/// message as the output (marked `"panic": true`), so the page can show
+/// why the simulation stopped.
+fn report_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let text = info.payload_as_str().unwrap_or("panic");
+            let line = text.lines().next().unwrap_or(text);
+            let message = match info.location() {
+                Some(l) => format!("{line} ({}:{})", l.file(), l.line()),
+                None => line.to_owned(),
+            };
+            let json = serde_json::json!({
+                "error": format!("the evaluator hit an internal error: {message}"),
+                "panic": true,
+            });
+            OUTPUT.with(|o| {
+                if let Ok(mut o) = o.try_borrow_mut() {
+                    *o = json.to_string().into_bytes();
+                }
+            });
+        }));
+    });
+}
+
 fn take_input(ptr: *mut u8, len: usize) -> Result<String, String> {
     // SAFETY: `ptr` comes from `alloc(len)` and the caller wrote `len` bytes.
     let bytes = unsafe { Vec::from_raw_parts(ptr, len, len) };
@@ -58,6 +85,7 @@ pub extern "C" fn output_len() -> usize {
 /// Input: `{"before": <bundle>, "after": <bundle>}`. Returns 0 on success.
 #[unsafe(no_mangle)]
 pub extern "C" fn load(ptr: *mut u8, len: usize) -> i32 {
+    report_panics();
     let text = match take_input(ptr, len) {
         Ok(t) => t,
         Err(e) => return error(e),

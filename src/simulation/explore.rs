@@ -210,7 +210,9 @@ impl Literals {
                     self.special.push(v.clone());
                 }
             }
-            Value::Str(s) if !self.strs.iter().any(|x| **x == **s) => {
+            // Long texts (a template, an embedded document) are no useful
+            // sample and may be over the evaluator's string limit.
+            Value::Str(s) if s.len() <= 200 && !self.strs.iter().any(|x| **x == **s) => {
                 // Constants are usually compared against: put them first.
                 self.strs.insert(self.compared, s.to_string());
                 self.compared += 1;

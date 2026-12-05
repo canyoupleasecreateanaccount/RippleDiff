@@ -7284,3 +7284,39 @@ fn object_call_gives_a_local_sentinel() {
     assert_eq!(run(1)["after"]["result"]["repr"], "5");
     assert_eq!(run(1)["result"]["comparison"], "SAME");
 }
+
+/// A module constant longer than the evaluator's string limit (an embedded
+/// template) is no Explore sample: it once ended the whole analysis with
+/// "strings longer than 10000 bytes are not supported".
+#[test]
+fn long_constants_are_not_explore_samples() {
+    let before = format!(
+        "BODY = \"{}\"\n\n\ndef same(body):\n    if body == BODY:\n        return 1\n    return 2\n",
+        "a".repeat(10_050)
+    );
+    let after = before.replace("return 2", "return 3");
+    let repo = scenario_repo(&before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.same")
+        .expect("m.same is explored")
+        .clone();
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}

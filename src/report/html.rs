@@ -155,7 +155,7 @@ pub fn write(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -171,7 +171,8 @@ mod tests {
     /// section if it were embedded as it is.
     const HOSTILE: &str = "<!-- note --></script><script>alert(1)</script> </SCRIPT ]]> a&amp;b \u{2028}\u{2029} \\<\\!--";
 
-    fn sample(text: &str) -> (AnalysisReport, BundleData, BundleData) {
+    /// A small report and its bundles with `text` in every free-text place.
+    pub(in crate::report) fn sample(text: &str) -> (AnalysisReport, BundleData, BundleData) {
         use crate::model::{
             Comparison, ComparisonMode, Completeness, Counts, Diagnostic, Severity, SnapshotGraph,
             Snapshots, StaticStatus, Tool,

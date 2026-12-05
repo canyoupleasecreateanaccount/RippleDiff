@@ -5228,8 +5228,7 @@ impl<'s> Interp<'s> {
                     .then(|| value::exception_object(short, msg))
             }),
             // KeyError's message is the key's repr.
-            _ if short == "KeyError" => ruff_python_parser::parse_expression(msg)
-                .ok()
+            _ if short == "KeyError" => super::nesting::parse_expression(msg)
                 .and_then(|e| literal_default(e.expr()))
                 .map(|key| value::exception_with_args(short, vec![key])),
             _ if matches!(short, "UnicodeEncodeError" | "UnicodeDecodeError") => {
@@ -5886,8 +5885,7 @@ impl<'s> Interp<'s> {
     }
 
     fn handler_matches(&self, f: &Frame<'s>, raised: &str, handler: &str) -> Option<bool> {
-        let handler_full = ruff_python_parser::parse_expression(handler)
-            .ok()
+        let handler_full = super::nesting::parse_expression(handler)
             .and_then(|e| {
                 dotted(e.expr()).map(|p| p.iter().map(|s| s.to_string()).collect::<Vec<_>>())
             })

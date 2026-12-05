@@ -366,8 +366,7 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
                 let text = env.enums().type_aliases[&full].clone();
                 let alias_module = full.rsplit_once('.').map_or(module, |x| x.0).to_owned();
                 ALIAS_DEPTH.with(|d| d.set(d.get() + 1));
-                let tag = ruff_python_parser::parse_expression(&text)
-                    .ok()
+                let tag = crate::languages::python::nesting::parse_expression(&text)
                     .and_then(|parsed| annotation_type(env, &alias_module, Some(parsed.expr())));
                 ALIAS_DEPTH.with(|d| d.set(d.get() - 1));
                 tag.unwrap_or_else(|| "?".into())
@@ -382,8 +381,7 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
                 };
                 let alias_module = full.rsplit_once('.').map_or(module, |x| x.0).to_owned();
                 ALIAS_DEPTH.with(|d| d.set(d.get() + 1));
-                let tag = ruff_python_parser::parse_expression(text)
-                    .ok()
+                let tag = crate::languages::python::nesting::parse_expression(text)
                     .and_then(|parsed| annotation_type(env, &alias_module, Some(parsed.expr())));
                 ALIAS_DEPTH.with(|d| d.set(d.get() - 1));
                 tag.unwrap_or_else(|| "?".into())
@@ -410,12 +408,14 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
             None => "?".into(),
         },
         // A string annotation (`"float | str"`, `"Order"`) is parsed.
-        Expr::StringLiteral(s) => match ruff_python_parser::parse_expression(s.value.to_str()) {
-            Ok(parsed) if !matches!(parsed.expr(), Expr::StringLiteral(_)) => {
-                annotation_type(env, module, Some(parsed.expr()))?
+        Expr::StringLiteral(s) => {
+            match crate::languages::python::nesting::parse_expression(s.value.to_str()) {
+                Some(parsed) if !matches!(parsed.expr(), Expr::StringLiteral(_)) => {
+                    annotation_type(env, module, Some(parsed.expr()))?
+                }
+                _ => "?".into(),
             }
-            _ => "?".into(),
-        },
+        }
         Expr::NoneLiteral(_) => "None".into(),
         Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Literal")) => {
             // `Literal["a", "b"]`: exactly these values (as scenario JSON).
@@ -941,7 +941,7 @@ fn record_fields(
         .iter()
         .map(|f| {
             let tag = f.annotation.as_deref().and_then(|a| {
-                let parsed = ruff_python_parser::parse_expression(a).ok()?;
+                let parsed = crate::languages::python::nesting::parse_expression(a)?;
                 annotation_type(env, &def.module, Some(parsed.expr()))
             });
             let mut values = candidates(tag.as_deref(), lits, 4, envs)?;

@@ -1091,6 +1091,21 @@ pub mod nesting {
         !exceeds(source, MAX_NESTING)
     }
 
+    /// Parses `text` as one expression; `None` when it is not one or nests
+    /// more than [`MAX_NESTING`] levels.
+    ///
+    /// Text that the repository controls (a string annotation, the text of a
+    /// default value, a decorator argument) is parsed this way, so a deeply
+    /// nested string is skipped like a deeply nested file.
+    pub fn parse_expression(
+        text: &str,
+    ) -> Option<ruff_python_parser::Parsed<ruff_python_ast::ModExpression>> {
+        if !within_limit(text) {
+            return None;
+        }
+        ruff_python_parser::parse_expression(text).ok()
+    }
+
     fn exceeds(source: &str, max: u32) -> bool {
         let mut lexer = lexer::lex(source, Mode::Module);
         let mut groups = vec![Group::default()];

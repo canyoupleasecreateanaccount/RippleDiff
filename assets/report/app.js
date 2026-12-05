@@ -41,7 +41,22 @@ self.onmessage = async (msg) => {
       self.postMessage({ type: 'result', rev: m.rev, ms: performance.now() - t, run: r.code === 0 ? r.json : null, error: r.code === 0 ? null : r.json.error });
     }
   } catch (e) {
-    self.postMessage({ type: m.type === 'init' ? 'init-error' : 'result', rev: m.rev, error: String(e && e.message || e) });
+    let why = String(e && e.message || e);
+    if (m.type === 'init') {
+      self.postMessage({ type: 'init-error', error: why });
+      return;
+    }
+    // A trap: the simulator's panic hook may have left its message as the
+    // output. The instance keeps whatever state the trap interrupted, so
+    // the page is told to replace this worker.
+    try {
+      const out = new Uint8Array(exportsRef.memory.buffer, exportsRef.output_ptr(), exportsRef.output_len());
+      const left = JSON.parse(new TextDecoder().decode(out));
+      if (left && left.panic) why = left.error;
+    } catch (_) {
+      // No message: the error of the trap itself is shown.
+    }
+    self.postMessage({ type: 'result', rev: m.rev, error: 'simulation stopped: ' + why, fatal: true });
   }
 };
-`,x0=3e3,S0=2e4,C0=class{constructor(e,t){this.wasm=e,this.bundlesJson=JSON.stringify(t),this.url=URL.createObjectURL(new Blob([b0],{type:`text/javascript`})),this.worker=null,this.ready=null,this.pending=new Map}available(){return!!this.wasm}start(){return this.ready||(this.worker=new Worker(this.url),this.ready=new Promise((e,t)=>{this.worker.onmessage=n=>{let r=n.data;if(r.type===`ready`)e();else if(r.type===`init-error`)t(Error(r.error));else if(r.type===`result`){let e=this.pending.get(r.rev);e&&(this.pending.delete(r.rev),clearTimeout(e.timer),e.resolve(r))}},this.worker.onerror=e=>t(Error(e.message||`worker error`))}),this.worker.postMessage({type:`init`,wasm:this.wasm,bundles:this.bundlesJson,abi:1})),this.ready}restart(){this.worker&&this.worker.terminate();for(let e of this.pending.values())clearTimeout(e.timer),e.resolve({rev:e.rev,error:`simulation stopped: time limit exceeded`});this.pending.clear(),this.worker=null,this.ready=null}async run(e,t,n=`simulate`){return await this.start(),new Promise(r=>{let i=setTimeout(()=>this.restart(),n===`explore`?S0:x0);this.pending.set(t,{rev:t,resolve:r,timer:i}),this.worker.postMessage({type:`run`,rev:t,specText:e,fn:n})})}explore(e,t){return this.run(e,t,`explore`)}},w0=v(),T0=new C0(y(),w0.bundles);window.__RIPPLEDIFF__={sim:T0},(0,g.createRoot)(document.getElementById(`root`)).render((0,Q.jsx)(y0,{data:w0,sim:T0}))})();
+`,x0=3e3,S0=2e4,C0=class{constructor(e,t){this.wasm=e,this.bundlesJson=JSON.stringify(t),this.url=URL.createObjectURL(new Blob([b0],{type:`text/javascript`})),this.worker=null,this.ready=null,this.pending=new Map}available(){return!!this.wasm}start(){return this.ready||(this.worker=new Worker(this.url),this.ready=new Promise((e,t)=>{this.worker.onmessage=n=>{let r=n.data;if(r.type===`ready`)e();else if(r.type===`init-error`)t(Error(r.error));else if(r.type===`result`){let e=this.pending.get(r.rev);e&&(this.pending.delete(r.rev),clearTimeout(e.timer),e.resolve(r)),r.fatal&&this.restart(`simulation stopped: the simulator was restarted`)}},this.worker.onerror=e=>t(Error(e.message||`worker error`))}),this.worker.postMessage({type:`init`,wasm:this.wasm,bundles:this.bundlesJson,abi:1})),this.ready}restart(e=`simulation stopped: time limit exceeded`){this.worker&&this.worker.terminate();for(let t of this.pending.values())clearTimeout(t.timer),t.resolve({rev:t.rev,error:e});this.pending.clear(),this.worker=null,this.ready=null}async run(e,t,n=`simulate`){return await this.start(),new Promise(r=>{let i=setTimeout(()=>this.restart(),n===`explore`?S0:x0);this.pending.set(t,{rev:t,resolve:r,timer:i}),this.worker.postMessage({type:`run`,rev:t,specText:e,fn:n})})}explore(e,t){return this.run(e,t,`explore`)}},w0=v(),T0=new C0(y(),w0.bundles);window.__RIPPLEDIFF__={sim:T0},(0,g.createRoot)(document.getElementById(`root`)).render((0,Q.jsx)(y0,{data:w0,sim:T0}))})();

@@ -12,9 +12,23 @@ Found by the audit after 0.6.0; what it fixed is in the changelog.
   branches or 20,000 chained functions keeps one run busy for minutes (the
   browser stops a run after 3 s, Explore after 20 s). Add `--timeout` with
   a partial report.
-- The report's Content-Security-Policy allows inline scripts
-  (`'unsafe-inline'`), because the page is one file; a hash of the one
-  script would let the browser refuse anything else.
+- Code that is slow without being large: some dict shapes take time
+  quadratic in their size within the step limit. Count such work as
+  steps.
+- A chain of about 330,000 nested values (`a = [a]` in a loop) overflows
+  the stack when the evaluator frees it on an 8 MB stack; the command line
+  runs on a 512 MB thread, the browser simulator restarts its worker after
+  the trap. Free such values in a loop.
+- The 200-level limit on source nesting also skips a valid file with one
+  expression of more than 200 chained operators (generated tables); count
+  operator chains by what the parser really needs.
+- An int beyond 64 bits where the evaluator needs a machine int (an index,
+  a `range` argument, `date(2**63, 1, 1)`) is unknown or raises a
+  `TypeError` with a wording CPython does not use; `-Counter()` is not
+  modeled.
+- The hash-based Content-Security-Policy is checked in Chromium only, and
+  the paths of the output-directory checks are not tested on Windows
+  beyond the end-to-end run.
 - Bidirectional and invisible Unicode characters in source and values are
   shown as they are; mark them, as code review tools do.
 - The macOS arm64 wheel is cross-compiled and checked, not run (GitHub's
@@ -49,12 +63,13 @@ the fifth pilot and 48.0% on the 1,000 repositories of the sixth; the
 goal is 30%. The sixth pilot ranks the first reason a run became unknown
 (explored cases, repositories):
 
-- Boundary calls without a stub (64k, 352): `requests`, `torch`,
-  `subprocess` and other code outside the analysis for which Explore
-  makes up no value.
-- Names that are neither locals nor module constants (63k, 409): mostly
-  `import torch` or `import numpy as np` inside a function or under a
-  condition. Treat them like the same import at module level.
+- Boundary calls without a stub (64k, 352) and names that are neither
+  locals nor module constants (63k, 409; mostly `import torch` inside a
+  function): since the external values of the release after 0.6.0 these
+  no longer stop a run. What is left is every use that needs the real
+  value. Next steps: compare the sequence of outside calls between the
+  versions (an "effects changed" result), and the same treatment for
+  objects of classes the simulation cannot build.
 - Decorators `@X(args)` from outside the analyzed code (39k, 142).
   Running the function as if undecorated would be wrong for decorators
   that change behavior (`lru_cache` is harmless, `retry` or `validator`
@@ -104,8 +119,6 @@ goal is 30%. The sixth pilot ranks the first reason a run became unknown
   objects (click's and flask's `Context`, httpx's `Client`): build them
   recursively. Explore can already generate bounded field-based inputs for
   some plain method receivers with unchanged initialization.
-- Unannotated parameters used as objects (`p.attr`, `with p:`): avoid
-  generating numbers for them.
 - Functions added or removed by the change: show sample outputs of the one
   version instead of skipping them.
 - Add a per-run time budget in the browser. Large grids now sample pairs

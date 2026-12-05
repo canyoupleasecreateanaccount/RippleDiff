@@ -499,6 +499,13 @@ changes a result that fits.
   they visit (a comparison counts one for every 8 items it compares), and
   a run that visits more than 2,000,000 stops. A result with more than
   100,000 nested items is unknown.
+- Source: a file whose expressions or blocks nest deeper than 200 levels
+  is not analyzed at all (diagnostic `RD103`, counted with the files that
+  do not parse); CPython itself refuses 200 nested brackets and 100
+  indentation levels. An operator chain counts one level per operator, so
+  a single expression with more than 200 chained `+` is skipped although
+  Python would run it. A string that is read as an expression (a string
+  annotation) is ignored past the same limit.
 - Trace: a scenario records a copy of each assigned value. A value with
   more than 20,000 nested items, or one that would take the run's trace
   past 100,000, is shown as not recorded; the run itself goes on and its

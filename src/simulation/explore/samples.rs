@@ -151,7 +151,7 @@ pub fn from_source(src: &BTreeMap<String, BTreeMap<String, Vec<String>>>) -> Sam
 }
 
 fn parse_literal(src: &str) -> Option<Value> {
-    let parsed = ruff_python_parser::parse_expression(src).ok()?;
+    let parsed = crate::languages::python::nesting::parse_expression(src)?;
     literal_default(parsed.expr())
 }
 

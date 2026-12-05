@@ -185,6 +185,32 @@ fn deeply_nested_source_is_skipped_as_unparsed() {
 }
 
 #[test]
+fn a_deeply_nested_string_annotation_is_not_parsed() {
+    // The file itself is flat: the nesting is inside one string token, which
+    // Explore would parse to learn the type of `x`.
+    let n = 400_000;
+    let after = format!(
+        "def f(x: \"{}int{}\"):\n    return x + 2\n\n\ndef g(y):\n    return f(y) + 1\n",
+        "(".repeat(n),
+        ")".repeat(n)
+    );
+    let repo = two_commits(&after);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let res = analyze_in(repo.path(), &out, &["--explore"]);
+    assert_eq!(res.status.code(), Some(0), "{}", text(&res.stderr));
+    let report = report(&out);
+    assert_eq!(report["completeness"]["after"]["parse_failures"], 0);
+    let changed: Vec<&str> = report["changed_symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["symbol"].as_str())
+        .collect();
+    assert_eq!(changed, ["m.f"]);
+}
+
+#[test]
 fn nesting_that_python_accepts_is_analyzed() {
     // 100 nested parentheses: CPython's own limit is 200.
     let expr = format!("{}x + 1{}", "(".repeat(100), ")".repeat(100));

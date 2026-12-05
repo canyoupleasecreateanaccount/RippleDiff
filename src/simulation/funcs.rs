@@ -233,7 +233,7 @@ impl Cx<'_> {
     /// module names its body reads are unchanged. Names the container binds
     /// are captured values, compared as values.
     fn lambda_unchanged(&mut self, container: &str, text: &str) -> bool {
-        let Ok(parsed) = ruff_python_parser::parse_expression(text) else {
+        let Some(parsed) = crate::languages::python::nesting::parse_expression(text) else {
             return false;
         };
         let mut names = Names::default();
@@ -444,7 +444,7 @@ impl Cx<'_> {
             && !b.module_changed.contains(full)
             && !a.module_changed.contains(full)
             && self.classes.insert(format!("expr {full}"))
-            && let Ok(parsed) = ruff_python_parser::parse_expression(&tb)
+            && let Some(parsed) = crate::languages::python::nesting::parse_expression(&tb)
             && let Some((module, _)) = full.rsplit_once('.')
         {
             let mut names = Names::default();
@@ -711,7 +711,7 @@ fn function_reads(env: &dyn SimEnv, f: &FuncVal) -> Option<BTreeSet<String>> {
     match &f.lambda {
         Some((c, s, e)) => {
             let text = lambda_text(env, c, *s, *e)?;
-            let parsed = ruff_python_parser::parse_expression(&text).ok()?;
+            let parsed = crate::languages::python::nesting::parse_expression(&text)?;
             names.visit_expr(parsed.expr());
         }
         None => {
@@ -863,7 +863,7 @@ fn module_expr_text(env: &dyn SimEnv, full: &str) -> Option<String> {
 /// An expression whose value nothing can change: a call of `type`,
 /// `object`, `frozenset` or `re.compile`, or a tuple of literals.
 fn immutable_expr(text: &str) -> bool {
-    let Ok(parsed) = ruff_python_parser::parse_expression(text) else {
+    let Some(parsed) = crate::languages::python::nesting::parse_expression(text) else {
         return false;
     };
     fn literal(e: &Expr) -> bool {

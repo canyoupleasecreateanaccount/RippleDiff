@@ -260,6 +260,10 @@ pub struct RecordDef {
     /// inherited.
     #[serde(default)]
     pub exception_base: Option<String>,
+    /// Class decorators the index does not understand, by name, each with
+    /// whether it is called (`@register("x")`): they may replace methods.
+    #[serde(default)]
+    pub class_decorators: Vec<(String, bool)>,
     /// Class-body aliases of methods (`__radd__ = __add__`).
     #[serde(default)]
     pub method_aliases: BTreeMap<String, String>,
@@ -1836,6 +1840,7 @@ impl EnumIndex {
             method_aliases: BTreeMap::new(),
             property_setters: BTreeMap::new(),
             exception_base: None,
+            class_decorators: Vec::new(),
             abc: false,
             abstract_methods: Default::default(),
             body_names: Default::default(),
@@ -1863,6 +1868,7 @@ impl EnumIndex {
             method_aliases: BTreeMap::new(),
             property_setters: BTreeMap::new(),
             exception_base: None,
+            class_decorators: Vec::new(),
             abc: false,
             abstract_methods: Default::default(),
             body_names: Default::default(),
@@ -1953,6 +1959,8 @@ impl EnumIndex {
                         .unwrap_or_else(|| "?".into())
                 });
                 def.opaque = Some(format!("class decorator @{name}"));
+                def.class_decorators
+                    .push((name, matches!(d.expression, Expr::Call(_))));
             }
         }
         for base in c.bases() {

@@ -2065,6 +2065,34 @@ impl<'s> Interp<'s> {
     /// Whether the decorator `expr` is a function of the analyzed code
     /// that always gives back the function it is given (`@register`), or
     /// a call of one that returns such a function (`@register("name")`).
+    /// Why the method `symbol` may not be the one its class holds: a class
+    /// decorator may replace methods (`for k, v in vars(cls).items():
+    /// setattr(cls, k, wrap(v))`). A decorator of the analyzed code that
+    /// only gives the class back (registering it, reading its name) leaves
+    /// them alone.
+    fn replaced_method(&self, symbol: &str) -> Option<String> {
+        if !self.snap.is_method(symbol) {
+            return None;
+        }
+        let (class, _) = symbol.rsplit_once('.')?;
+        let def = self.snap.enums().record_def(class)?;
+        def.class_decorators.iter().find_map(|(name, called)| {
+            let alone = name == "enum.unique"
+                || self.snap.function(name).is_some_and(|(d, _, _)| {
+                    if *called {
+                        returns_class_keeper(d)
+                    } else {
+                        keeps_class(d)
+                    }
+                });
+            (!alone).then(|| {
+                format!(
+                    "class decorator @{name} of {class} may replace its methods, which is not followed"
+                )
+            })
+        })
+    }
+
     fn hands_back(&self, module: &str, expr: &Expr) -> bool {
         let (head, call) = match expr {
             Expr::Call(c) => (c.func.as_ref(), true),
@@ -2250,6 +2278,9 @@ impl<'s> Interp<'s> {
                 exc: "RecursionError".into(),
                 msg: "maximum recursion depth exceeded".into(),
             });
+        }
+        if let Some(why) = self.replaced_method(symbol) {
+            return Ok(self.unknown(why));
         }
         let raw = std::mem::take(&mut self.raw_next);
         let captured = self.pending_capture.take();
@@ -3968,6 +3999,35 @@ impl<'s> Interp<'s> {
                 Stmt::Raise(r) => {
                     let mut msg_known = true;
                     let mut obj = None;
+                    // A class held in a variable (`raise error_type(...)`,
+                    // `raise cls`) is named by that class, not the variable.
+                    // (`raise e` with a caught exception object is below.)
+                    let holder = match r.exc.as_deref() {
+                        Some(Expr::Call(c)) => Some((c.func.as_ref(), true)),
+                        Some(e @ Expr::Name(_)) => Some((e, false)),
+                        _ => None,
+                    };
+                    let held = match holder {
+                        Some((h @ Expr::Name(n), called))
+                            if shadowed(f, n.id.as_str())
+                                && (called
+                                    || !matches!(
+                                        f.env.get(n.id.as_str()),
+                                        Some(Some(Value::Object(_)))
+                                    )) =>
+                        {
+                            match self.eval(f, h, depth)? {
+                                Some(Value::Class(c)) => Some(c.to_string()),
+                                _ => {
+                                    return Ok(Ctl::Blocked(format!(
+                                        "the exception class held in '{}' is not known",
+                                        n.id
+                                    )));
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
                     let raised = match r.exc.as_deref() {
                         Some(Expr::Call(c)) => self.raised_object(f, c, depth)?,
                         _ => None,
@@ -3986,11 +4046,13 @@ impl<'s> Interp<'s> {
                             // A class of the analyzed code is named by its symbol,
                             // so handlers in other modules can match it.
                             let text = f.module.text[c.func.range()].to_owned();
-                            let name = dotted(&c.func)
-                                .filter(|p| !shadowed(f, p[0]))
-                                .and_then(|p| self.resolve_in(f, &p))
-                                .filter(|full| self.snap.enums().records.contains_key(full))
-                                .unwrap_or(text);
+                            let name = held.clone().unwrap_or_else(|| {
+                                dotted(&c.func)
+                                    .filter(|p| !shadowed(f, p[0]))
+                                    .and_then(|p| self.resolve_in(f, &p))
+                                    .filter(|full| self.snap.enums().records.contains_key(full))
+                                    .unwrap_or(text)
+                            });
                             let msg = match c.arguments.args.first() {
                                 Some(Expr::StringLiteral(s)) => s.value.to_str().to_owned(),
                                 // The message only shows in reasons and str(e).
@@ -4045,7 +4107,10 @@ impl<'s> Interp<'s> {
                                 msg,
                             )
                         }
-                        Some(e) => (f.module.text[e.range()].to_owned(), String::new()),
+                        Some(e) => (
+                            held.unwrap_or_else(|| f.module.text[e.range()].to_owned()),
+                            String::new(),
+                        ),
                         None => (
                             "RuntimeError".into(),
                             "re-raise outside an exception handler".into(),
@@ -5048,6 +5113,15 @@ impl<'s> Interp<'s> {
                 let Some(obj) = self.eval(f, &s.value, depth)? else {
                     return Ok(None);
                 };
+                // `Box[int]`, `list[str]`: a generic alias (`Generic[T]` and
+                // builtin collections define `__class_getitem__`), which the
+                // evaluator does not model.
+                if let Value::Class(c) = &obj {
+                    let short = c.rsplit('.').next().unwrap_or(c);
+                    return Ok(self.unknown(format!(
+                        "the generic alias {short}[...] is outside the simulation subset"
+                    )));
+                }
                 if let Expr::Slice(sl) = s.slice.as_ref() {
                     let mut bound = |e: &Option<Box<Expr>>| -> R<Val> {
                         match e {
@@ -10593,6 +10667,24 @@ impl<'s> Interp<'s> {
         {
             return self.flow(r);
         }
+        // A method these types do not have (`1 .split(".")`, `None.get(k)`):
+        // Python raises before looking at the arguments.
+        if let Some((Some(obj), method)) = &receiver
+            && let Some(type_name) = match obj {
+                Value::Int(_) | Value::BigInt(_) => Some("int"),
+                Value::Bool(_) => Some("bool"),
+                Value::Float(_) => Some("float"),
+                Value::None => Some("NoneType"),
+                _ => None,
+            }
+            && !method.starts_with("__")
+            && !(type_name != "NoneType" && NUMBER_ATTRS.contains(&method.as_str()))
+        {
+            return Err(Abort::Raise {
+                exc: "AttributeError".into(),
+                msg: format!("'{type_name}' object has no attribute '{method}'"),
+            });
+        }
         if let Some((Some(obj), method)) = &receiver
             && (matches!(obj, Value::Bytes(_))
                 || (method == "encode" && matches!(obj, Value::Str(_))))
@@ -11195,6 +11287,106 @@ fn returns_first_parameter(def: &ast::StmtFunctionDef) -> bool {
     !def.is_async
         && def.decorator_list.is_empty()
         && returns_only(def, first.parameter.name.id.as_str(), 0)
+}
+
+/// Whether a class decorator gives back the class it is given and does
+/// nothing to it: besides `return cls` the class is only read for an
+/// attribute (`cls.__name__`), stored (`REGISTRY[k] = cls`) or appended
+/// (`CLASSES.append(cls)`, `.add(cls)`).
+fn keeps_class(def: &ast::StmtFunctionDef) -> bool {
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    if !returns_first_parameter(def) {
+        return false;
+    }
+    let p = &def.parameters;
+    let Some(first) = p.posonlyargs.iter().chain(p.args.iter()).next() else {
+        return false;
+    };
+    let name = first.parameter.name.id.as_str();
+    let is_p = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == name);
+    struct V<'n, F: Fn(&Expr) -> bool> {
+        is_p: &'n F,
+        all: usize,
+        allowed: usize,
+    }
+    impl<'a, F: Fn(&Expr) -> bool> Visitor<'a> for V<'_, F> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Return(r) if r.value.as_deref().is_some_and(self.is_p) => {
+                    self.allowed += 1;
+                }
+                Stmt::Assign(a)
+                    if (self.is_p)(&a.value)
+                        && a.targets
+                            .iter()
+                            .all(|t| matches!(t, Expr::Subscript(_) | Expr::Attribute(_))) =>
+                {
+                    self.allowed += 1;
+                }
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Name(_) if (self.is_p)(expr) => self.all += 1,
+                Expr::Call(c) => {
+                    if let Expr::Attribute(a) = c.func.as_ref() {
+                        if (self.is_p)(&a.value) {
+                            // `cls.method(...)` may change the class.
+                            for arg in c.arguments.args.iter() {
+                                self.visit_expr(arg);
+                            }
+                            for k in c.arguments.keywords.iter() {
+                                self.visit_expr(&k.value);
+                            }
+                            self.all += 1;
+                            return;
+                        }
+                        if matches!(a.attr.as_str(), "append" | "add")
+                            && c.arguments.keywords.is_empty()
+                            && matches!(&*c.arguments.args, [x] if (self.is_p)(x))
+                        {
+                            self.allowed += 1;
+                        }
+                    }
+                }
+                Expr::Attribute(a) if (self.is_p)(&a.value) && a.ctx.is_load() => {
+                    self.allowed += 1;
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut v = V {
+        is_p: &is_p,
+        all: 0,
+        allowed: 0,
+    };
+    for s in &def.body {
+        v.visit_stmt(s);
+    }
+    v.all == v.allowed
+}
+
+/// `@register("name")` on a class: the function ends with `return inner`
+/// for its one nested `def inner`, which keeps the class it is given.
+fn returns_class_keeper(def: &ast::StmtFunctionDef) -> bool {
+    if def.is_async || !def.decorator_list.is_empty() {
+        return false;
+    }
+    let Some(Stmt::Return(r)) = def.body.last() else {
+        return false;
+    };
+    let Some(Expr::Name(n)) = r.value.as_deref() else {
+        return false;
+    };
+    let inner = def.body.iter().find_map(|s| match s {
+        Stmt::FunctionDef(f) if f.name.id == n.id => Some(f),
+        _ => None,
+    });
+    inner.is_some_and(keeps_class) && returns_only(def, n.id.as_str(), 1)
 }
 
 /// `@register("name")`: the function ends with `return inner` for its one
@@ -12183,6 +12375,25 @@ fn builtin_func(name: &str) -> Value {
 }
 
 /// Methods of int and float without arguments.
+/// Public attributes of `int`, `bool` and `float` in any Python 3 version
+/// the analyzed code may run on; any other name raises `AttributeError`.
+const NUMBER_ATTRS: &[&str] = &[
+    "as_integer_ratio",
+    "bit_count",
+    "bit_length",
+    "conjugate",
+    "denominator",
+    "from_bytes",
+    "from_number",
+    "fromhex",
+    "hex",
+    "imag",
+    "is_integer",
+    "numerator",
+    "real",
+    "to_bytes",
+];
+
 fn number_method(v: &Value, method: &str) -> Option<Flow> {
     use num_bigint::BigInt;
     use num_traits::Signed;

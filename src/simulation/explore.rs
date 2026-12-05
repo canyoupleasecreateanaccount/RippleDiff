@@ -2329,6 +2329,10 @@ fn explore_round(
     }
     // Parameters: union of both versions, annotation from the newer one.
     let mut params: Vec<Parameter> = Vec::new();
+    // Parameters with no default that only one version takes (a renamed
+    // parameter, a table the old version built itself and the new one is
+    // given): no input reaches both versions the same way.
+    let mut one_sided: Vec<String> = Vec::new();
     for env in [after, before] {
         let module = env.module_of(entry).unwrap_or_default().to_owned();
         if let Some((def, _, _)) = env.function(entry) {
@@ -2351,11 +2355,13 @@ fn explore_round(
                 }
                 // A parameter with a default that one version does not take
                 // stays at its default: the other version cannot receive it.
-                if pd.default.is_some()
-                    && [after, before]
-                        .iter()
-                        .any(|e| !function_accepts(*e, entry, &name))
+                if [after, before]
+                    .iter()
+                    .any(|e| !function_accepts(*e, entry, &name))
                 {
+                    if pd.default.is_none() && !one_sided.contains(&name) {
+                        one_sided.push(name.clone());
+                    }
                     continue;
                 }
                 if !params.iter().any(|x| x.0 == name) {
@@ -2381,6 +2387,14 @@ fn explore_round(
     }
     if before.function(entry).is_none() && after.function(entry).is_none() {
         return Ok(skipped("not a function in either version".into()));
+    }
+    if !one_sided.is_empty() {
+        let names: Vec<String> = one_sided.iter().map(|n| format!("'{n}'")).collect();
+        return Ok(skipped(format!(
+            "the parameters changed: {} with no default {} taken by one version only, so no input reaches both versions alike; its callers are explored",
+            names.join(", "),
+            if names.len() == 1 { "is" } else { "are" }
+        )));
     }
     let mut lits = Literals {
         ints: BTreeSet::new(),
@@ -3170,8 +3184,9 @@ fn function_accepts(env: &dyn SimEnv, entry: &str, name: &str) -> bool {
     };
     let p = &def.parameters;
     p.kwarg.is_some()
-        || p.args
+        || p.posonlyargs
             .iter()
+            .chain(p.args.iter())
             .chain(p.kwonlyargs.iter())
             .any(|param| param.parameter.name.id.as_str() == name)
 }

@@ -7320,3 +7320,235 @@ fn long_constants_are_not_explore_samples() {
         "{entry}"
     );
 }
+
+const CLASS_DECORATORS: &str = r#"
+REGISTRY = {}
+
+
+def guard(f):
+    def wrapper(*args):
+        return None
+    return wrapper
+
+
+def wrap_all(decorator):
+    def apply(cls):
+        for k, v in list(cls.__dict__.items()):
+            if callable(v):
+                setattr(cls, k, decorator(v))
+        return cls
+    return apply
+
+
+def register(cls):
+    REGISTRY[cls.__name__] = cls
+    return cls
+
+
+@wrap_all(guard)
+class Wrapped:
+    @staticmethod
+    def get(x):
+        return x + 1
+
+
+@register
+class Registered:
+    @staticmethod
+    def get(x):
+        return x + 1
+
+
+def wrapped(x: int):
+    return Wrapped.get(x)
+
+
+def registered(x: int):
+    return Registered.get(x)
+"#;
+
+/// A class decorator may replace the methods of its class (`setattr(cls,
+/// k, wrap(v))` for each of them): a method of such a class is UNKNOWN,
+/// not its undecorated body. A decorator that only registers the class
+/// leaves its methods alone.
+#[test]
+fn class_decorators_that_may_replace_methods_are_unknown() {
+    let after = CLASS_DECORATORS.replace("return x + 1", "return x + 2");
+    let repo = scenario_repo(CLASS_DECORATORS, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored"))
+            .clone()
+    };
+    let wrapped = entry("m.wrapped");
+    assert!(
+        !wrapped["cases"].as_array().unwrap().is_empty(),
+        "{wrapped}"
+    );
+    assert_eq!(wrapped["counts"]["output_changed"], 0, "{wrapped}");
+    assert_eq!(
+        wrapped["counts"]["unknown"].as_u64().unwrap() as usize,
+        wrapped["cases"].as_array().unwrap().len(),
+        "{wrapped}"
+    );
+    assert!(
+        wrapped.to_string().contains("class decorator @m.wrap_all"),
+        "{wrapped}"
+    );
+    let registered = entry("m.registered");
+    assert_eq!(registered["counts"]["unknown"], 0, "{registered}");
+    assert!(
+        registered["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{registered}"
+    );
+}
+
+const PILOT_FALSE_CHANGES: &str = r#"
+from typing import Generic, TypeVar
+
+T = TypeVar("T")
+
+
+class InputError(Exception):
+    pass
+
+
+class Box(Generic[T]):
+    def __init__(self, v):
+        self.v = v
+
+
+class Point:
+    pass
+
+
+def renamed(uid: str, n: int):
+    return uid + str(n)
+
+
+def table(i: int):
+    t = {}
+    return t[i]
+
+
+def raising(d: int):
+    if d > 0:
+        raise InputError("t")
+    return 1
+
+
+def boxed(x: int):
+    return Box(x).v
+
+
+def _key(d):
+    return d.split(".")
+
+
+def unused(d: int):
+    k = _key(d)
+    return 1
+
+
+def point(x: int):
+    p = Point()
+    p.a = x
+    p.b = 1
+    return p
+"#;
+
+/// False changes the pilot on 500 new repositories found: parameters
+/// renamed or given in place of a table the old version built; the class
+/// held in `error_type` named as the exception; `Box[int]` of a
+/// `Generic[T]` class raising; a str method called on an int going on;
+/// attributes set in another order counting as another object.
+#[test]
+fn pilot_false_changes_are_gone() {
+    let after = PILOT_FALSE_CHANGES
+        .replace(
+            "def renamed(uid: str, n: int):\n    return uid + str(n)",
+            "def renamed(output_file: str, n: int):\n    return output_file + str(n)",
+        )
+        .replace(
+            "def table(i: int):\n    t = {}\n    return t[i]",
+            "def table(i: int, t: dict):\n    return t[i]",
+        )
+        .replace(
+            "def raising(d: int):\n    if d > 0:\n        raise InputError(\"t\")",
+            "def raising(d: int, *, error_type=InputError):\n    if d > 0:\n        raise error_type(\"t\")",
+        )
+        .replace("return Box(x).v", "return Box[int](x).v")
+        .replace("    k = _key(d)\n    return 1", "    k = _key(d)\n    return 2")
+        .replace(
+            "    p.a = x\n    p.b = 1",
+            "    p.b = 1\n    p.a = x",
+        );
+    assert!(after.contains("output_file") && after.contains("p.b = 1\n    p.a = x"));
+    let repo = scenario_repo(PILOT_FALSE_CHANGES, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored"))
+            .clone()
+    };
+    for name in ["m.renamed", "m.table"] {
+        let e = entry(name);
+        assert!(
+            e["skipped"]
+                .as_str()
+                .is_some_and(|s| s.contains("taken by one version only")),
+            "{e}"
+        );
+    }
+    for name in ["m.raising", "m.boxed", "m.point"] {
+        let e = entry(name);
+        assert_eq!(e["counts"]["output_changed"], 0, "{e}");
+        assert_eq!(e["counts"]["error_changed"], 0, "{e}");
+    }
+    // `1 .split(".")` raises in both versions.
+    let unused = entry("m.unused");
+    assert_eq!(unused["counts"]["output_changed"], 0, "{unused}");
+    assert!(
+        unused["counts"]["same_error"].as_u64().unwrap() > 0,
+        "{unused}"
+    );
+    assert!(
+        unused
+            .to_string()
+            .contains("AttributeError: 'int' object has no attribute 'split'"),
+        "{unused}"
+    );
+    let point = entry("m.point");
+    assert!(point["counts"]["same"].as_u64().unwrap() > 0, "{point}");
+}

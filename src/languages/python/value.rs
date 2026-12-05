@@ -1492,12 +1492,16 @@ impl Value {
                                 .any(|(kb, vb)| k == kb && va.same_at(vb, depth + 1, seen))
                         });
                 }
+                // Attributes by name: the order they were set in is no
+                // state of the object (`==` of `vars()` ignores it too).
                 let (x, y) = (a.attrs.borrow(), b.attrs.borrow());
                 a.class == b.class
                     && x.len() == y.len()
-                    && x.iter()
-                        .zip(y.iter())
-                        .all(|((ka, va), (kb, vb))| ka == kb && va.same_at(vb, depth + 1, seen))
+                    && x.iter().all(|(ka, va)| {
+                        y.iter()
+                            .find(|(kb, _)| kb == ka)
+                            .is_some_and(|(_, vb)| va.same_at(vb, depth + 1, seen))
+                    })
             }
             (Value::Dict(a), Value::Dict(b)) => {
                 if Rc::ptr_eq(a, b)
@@ -2565,12 +2569,15 @@ pub fn same_known_parts(a: &Value, b: &Value) -> Option<bool> {
                     out.0 = true;
                     return;
                 }
-                for ((ka, va), (kb, vb)) in x.iter().zip(y.iter()) {
-                    if ka != kb {
-                        out.0 = true;
-                        return;
+                // By name: the order attributes were set in does not matter.
+                for (ka, va) in x.iter() {
+                    match y.iter().find(|(kb, _)| kb == ka) {
+                        Some((_, vb)) => walk(va, vb, depth + 1, out),
+                        None => {
+                            out.0 = true;
+                            return;
+                        }
                     }
-                    walk(va, vb, depth + 1, out);
                 }
             }
             // Other holders of external values (sets, views, generators).

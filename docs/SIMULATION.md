@@ -210,7 +210,12 @@ evaluated when the `def` runs); call-site unpacking; decorators defined in
 the analyzed code and identity decorators (`functools.wraps`,
 `lru_cache`, ...). An entry's `**kwargs` takes the scenario input of its
 name, or else the inputs no named parameter takes; Explore keeps a
-parameter with a default that only one version has at its default.
+parameter with a default that only one version has at its default. When
+a parameter with no default is taken by one version only (a renamed
+parameter, or a table the old version built itself and the new one is
+given), no input reaches both versions alike: Explore skips the function
+and explores its callers instead, as for a function the change adds or
+removes.
 
 A decorator of the analyzed code that gives back the function it is given
 whatever else it does (its last statement and every other `return` is
@@ -222,6 +227,14 @@ the decorated name is that same function. The attributes of the function
 that was not followed may have set them, and the run notes what it did
 not follow. A decorator that may return something else stops the run as
 before.
+
+A class decorator other than those listed below may replace the methods
+of its class (`for k, v in vars(cls).items(): setattr(cls, k, wrap(v))`),
+so a method of such a class is UNKNOWN rather than run undecorated. A
+class decorator of the analyzed code that only gives the class back
+(reading its attributes, storing it in a registry or appending it to a
+list), or a call that returns such a decorator, leaves the methods
+alone.
 
 Classes: `super()` in classes with single inheritance, explicit
 `Base.method(self, ...)`, `metaclass=ABCMeta`, exception classes (`class

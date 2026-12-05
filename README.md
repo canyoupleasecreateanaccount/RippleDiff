@@ -11,7 +11,7 @@
 
 **Interactive behavioral diff for Python pull requests.** RippleDiff compares two Git commits and shows what the change does, not only which lines moved: who calls the changed code, where its values flow, and which inputs now produce a different result, branch or exception. It never runs the analyzed code, needs no LLM and writes one offline HTML report.
 
-**Status:** pre-release (v0.5). Rust core, local-first, Apache-2.0.
+**Status:** pre-release (v0.6). Rust core, local-first, Apache-2.0.
 
 ## Install
 

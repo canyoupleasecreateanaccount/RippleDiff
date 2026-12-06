@@ -1,0 +1,12 @@
+{
+  "name": "ripplediff",
+  "description": "Skills for RippleDiff, the behavioral diff for Python pull requests",
+  "owner": { "name": "Yurii Abramenko" },
+  "plugins": [
+    {
+      "name": "ripplediff",
+      "source": "./plugins/ripplediff",
+      "description": "Run RippleDiff on a Python change, check every reported difference against the code and write a short report"
+    }
+  ]
+}

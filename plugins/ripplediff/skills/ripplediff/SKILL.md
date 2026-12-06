@@ -1,0 +1,117 @@
+---
+name: ripplediff
+description: Find behavior changes and likely regressions in a Python pull request, branch or commit range with RippleDiff (pip install ripplediff), a static behavioral diff that simulates the changed functions on generated inputs without running the code. Use when asked to review a Python PR or diff for regressions, check what a change does to callers, or compare two commits' behavior. The skill installs RippleDiff, runs it, checks every reported difference against the code and writes a short report.
+license: Apache-2.0
+compatibility: Needs Python 3.9+ with pip, Git and a shell; the repository must be a local Git checkout.
+---
+
+# RippleDiff: behavioral diff of a Python change
+
+RippleDiff compares two Git commits of a Python repository. It finds the changed functions, their callers and callees, generates inputs for them, runs each one on both versions in a bounded Python evaluator and lists the inputs whose returned value, branch or exception differs. It never executes the analyzed code and uses no LLM. Its findings are evidence to check, not verdicts: your job is to run it, check each finding against the code and report briefly.
+
+## 1. Install
+
+```bash
+ripplediff --version 2>/dev/null || pipx install ripplediff
+```
+
+Without pipx, install into a virtual environment and call it by path: `python3 -m venv ~/.ripplediff && ~/.ripplediff/bin/pip install ripplediff`, then use `~/.ripplediff/bin/ripplediff`. Do not install into the project's own environment. Update an old copy with `pipx upgrade ripplediff` (or the venv's pip with `--upgrade`). The wheel holds a native executable (Linux, macOS, Windows) and needs neither Rust nor Node. Git must be installed.
+
+## 2. Choose the commits
+
+- A pull request or branch with a remote: `--base origin/main --head HEAD` (or the branch name).
+- Local branches, or a repository without a remote: `--base main --head feature`.
+- Two exact commits: `--base <sha> --head <sha> --comparison direct`.
+- A GitHub pull request that is not checked out: `git fetch origin pull/<n>/head:pr-<n>`, then `--head pr-<n>`.
+
+The default `--comparison merge-base` compares the head with the point where it left the base, as a pull request does. RippleDiff never fetches: if a ref is missing, fetch it first (`git fetch origin main`); in a shallow clone, deepen it until the merge-base exists (`git fetch --deepen=200`).
+
+**Source root.** If the package lives under a folder that is not itself a package (typically `src/`: `src/<package>/__init__.py`), pass `--source-root src`. Check with `ls` before the first run. If the symbols in the output start with `src.` (`src.shop.pricing.total`), the flag is missing: run again with it. Without it the package's own imports look like code outside the repository, callers are lost and more cases end UNKNOWN or rely on made-up stub values.
+
+## 3. Run
+
+Pick an output directory outside the repository and write its full path down: shell variables do not survive between tool calls, and you need the path in later steps and in the report.
+
+```bash
+ripplediff analyze --repo . --base main --head feature --explore --out /tmp/ripplediff-<repo>-<n>
+```
+
+- `--explore` generates inputs and runs the functions on both versions. Without it you get only the static part (changed symbols, callers, value flow) and no findings to check, so always pass it.
+- `--out` must be a new or empty directory (or a previous RippleDiff report directory).
+- Exit codes: `0` report written (the analysis may still be partial), `2` invalid input (bad ref, path or option: read the message), `3` analysis failure, `4` cannot write the report, `5` partial analysis with `--strict`. Exit 0 never means the change is safe.
+- Large repositories: limit the scope with `--symbol <module.function>` (repeatable) or `--explore-functions <n>`, and give the command a few minutes. Add `--no-html` when nobody will open `report.html` (it embeds a simulator and is a few MB even for a small repository).
+
+The command prints the paths of the files it wrote:
+
+| File | Use |
+|---|---|
+| `summary.md` | Short Markdown summary: changed symbols, callers, explored functions and their counts |
+| `analysis.json` | Everything, machine-readable (`explorations[].cases[]` hold the inputs and both results) |
+| `verify-prompt.md` | The findings and the code of both versions as a prompt for a second check (not written by 0.6.0 and older) |
+| `report.html` | Interactive offline report for a person: call graph, value flow, cases, live re-runs |
+
+## 4. Read the findings
+
+```bash
+python3 -I <directory of this SKILL.md>/scripts/findings.py /tmp/ripplediff-<repo>-<n>
+```
+
+It prints, in this order: unresolved calls if the analysis is partial; the changed symbols; the UNKNOWN share; **Findings** (each function whose cases differ, sample cases and the input values tried); **Not comparable** (cases where both versions returned values from outside calls made with different arguments); **Explored without a difference** (with the values tried); the top UNKNOWN reasons; **Not explored** (with reasons). `--json` prints the same, `--cases N` shows more samples. If `verify-prompt.md` exists, read it too: it has the same findings with the source of both versions of each function.
+
+How to read a case:
+
+- `output changed`: both versions returned, with different values. `error changed`: one version raised and the other did not, or they raised different exceptions. `branch changed`: the versions took a different path. A case can count in more than one kind, so the counts of a function overlap.
+- Inputs are printed as Python reprs: `qty=50` is the int 50, `name='x'` a string.
+- `stubs` are values RippleDiff made up for calls it cannot simulate (code outside the repository, I/O, unmodeled libraries). A key like `?requests.get()#1.status_code == 200` is a yes/no answer it chose for a question about such a value. They are assumptions, not facts.
+- `relies on code outside the repository` (`external: true`): the outcome holds only if the real outside code can behave like the stubs.
+- UNKNOWN cases are not findings: the evaluator could not finish them or could not compare the results, and they mean "not checked", never "no change". One kind of UNKNOWN deserves a look: **Not comparable** cases, where both versions returned results built from outside calls with different arguments (`requests.get('…/Ab c')` before, `requests.get('…/ab c')` after). They are often the only sign that the change alters what is sent to a service, a file or a database.
+- `partial` analysis: some calls could not be resolved to a target (the unresolved calls list gives file, line and function). Calls through them are not followed; read that code yourself.
+
+## 5. Check every finding against the code
+
+For each function with a difference, take one or two sample cases of each kind and:
+
+1. Read both versions: `git show <before-sha>:<path>` and `git show <after-sha>:<path>` (the SHAs are in the first line of the output; `git diff <before> <after> -- <path>` shows the change).
+2. Trace the function by hand with the case's inputs and stub values, in both versions. Follow calls into changed callees.
+3. Classify:
+   - **REAL**: CPython would give the reported results.
+   - **FALSE**: it would not. Typical causes: a stub value the real call can never return (a type or shape the outside code never produces), a package read as outside code because `--source-root` was not set, an input of a type real callers never pass, an evaluator bug. Say which.
+   - **UNSURE**: the result depends on something you cannot see (outside code, runtime configuration).
+4. For each REAL finding decide **intended** or **regression**. Find the purpose of the change first: the pull request title and description if there is one, otherwise the commit messages (`git log <before>..<after>`), plus changed tests and docstrings. A new exception for an input that used to work, a changed result for callers that were not updated, or a lost branch are regression candidates. Check how real callers call the function before calling it a bug: an input no caller can produce makes it low priority.
+
+Then look at what the findings do not show:
+
+- **Was the intended change exercised?** Compare the values tried with the changed conditions. If the change moves a boundary (`> 50`) and no tried value lies past it (51), RippleDiff did not test that part: say so, and check it by reading.
+- **Changes nobody mentioned**: diff lines that the commit messages or the PR description do not explain (a new `.lower()` on a value sent outside). Report them with what they change.
+- **Unchecked functions**: those under Explored without a difference that are mostly UNKNOWN, and those under Not explored, with the reason. Review their diffs by reading them.
+
+Do not run the project's code to check a finding unless the user asks you to and the repository is theirs; reading the code is the default. Never run code from a repository you do not trust.
+
+## 6. Report
+
+Keep it short. Use this shape:
+
+```
+RippleDiff <version>: <before short sha> → <after short sha>, <N> changed symbols, <M> functions explored, <K> cases (UNKNOWN <u>%, <e>% counting cases that rely on outside code).
+
+Likely regressions
+- module.func: <input> → before <result>, after <result>. <one line why it looks unintended>.
+
+Intended changes
+- module.func: <what changed, one line>. Confirmed by RippleDiff (<case>) / by reading only (no tried input reaches it).
+
+Changes not mentioned in the PR or commits
+- module.func: <what changed, what it affects>.
+
+False results (RippleDiff)
+- module.func: <why it is false, e.g. stub returns a dict that requests never returns>.
+
+Not checked
+- <functions not explored or mostly UNKNOWN, not comparable results, unresolved calls, with the main reason>.
+
+Details: <out dir>/report.html (interactive), <out dir>/verify-prompt.md (for a second LLM check).
+```
+
+Leave out empty sections. Quote real inputs and results, not paraphrases. Do not claim the change is safe: say what was checked and what was not.
+
+If a FALSE result is a RippleDiff bug (not a missing `--source-root` or an impossible stub), suggest reporting it at https://github.com/canyoupleasecreateanaccount/RippleDiff/issues with a minimal before/after example. Ask the user before sharing any of their code.

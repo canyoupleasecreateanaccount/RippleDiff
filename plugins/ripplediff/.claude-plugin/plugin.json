@@ -1,0 +1,10 @@
+{
+  "name": "ripplediff",
+  "version": "0.1.0",
+  "description": "Run RippleDiff on a Python change, check every reported difference against the code and write a short report",
+  "author": {
+    "name": "Yurii Abramenko"
+  },
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/canyoupleasecreateanaccount/RippleDiff"
+}

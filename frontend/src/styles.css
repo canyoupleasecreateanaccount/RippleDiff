@@ -74,6 +74,10 @@ input[aria-invalid="true"] { border-color: var(--removed); }
 .rd-header { display: flex; justify-content: space-between; gap: 16px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel); flex-wrap: wrap; }
 .rd-header-right { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .rd-warn { max-width: 520px; font-size: 12.5px; }
+.rd-prompt { padding: 8px 16px 12px; border-bottom: 1px solid var(--border); background: var(--panel); }
+.rd-prompt-bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
+.rd-prompt-bar .rd-muted { font-size: 12.5px; flex: 1 1 320px; }
+.rd-prompt textarea { width: 100%; box-sizing: border-box; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: inherit; background: var(--bg, transparent); border: 1px solid var(--border); border-radius: 6px; padding: 8px; resize: vertical; }
 .rd-sidebar { grid-area: side; overflow: auto; padding: 4px 12px 12px; border-right: 1px solid var(--border); background: var(--panel); }
 .rd-main { grid-area: main; display: flex; flex-direction: column; min-width: 0; }
 .rd-inspector { grid-area: insp; overflow: auto; padding: 4px 14px 14px; border-left: 1px solid var(--border); background: var(--panel); }

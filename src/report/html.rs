@@ -111,6 +111,8 @@ struct Bundles<'a> {
 struct Embedded<'a> {
     report: &'a AnalysisReport,
     bundles: Bundles<'a>,
+    /// The text of `verify-prompt.md`, for the report's copy button.
+    verify_prompt: &'a str,
 }
 
 /// Serialized JSON made safe inside a `<script>` element.
@@ -182,7 +184,12 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-pub fn render(report: &AnalysisReport, before: &BundleData, after: &BundleData) -> Result<String> {
+pub fn render(
+    report: &AnalysisReport,
+    before: &BundleData,
+    after: &BundleData,
+    verify_prompt: &str,
+) -> Result<String> {
     anyhow::ensure!(
         script_is_embeddable(APP_JS) && style_is_embeddable(APP_CSS),
         "the built report assets contain text that would end their HTML element; rebuild them"
@@ -190,6 +197,7 @@ pub fn render(report: &AnalysisReport, before: &BundleData, after: &BundleData) 
     let data = serde_json::to_string(&Embedded {
         report,
         bundles: Bundles { before, after },
+        verify_prompt,
     })
     .context("cannot serialize report data")?;
     let title = format!(
@@ -221,8 +229,9 @@ pub fn write(
     report: &AnalysisReport,
     before: &BundleData,
     after: &BundleData,
+    verify_prompt: &str,
 ) -> Result<PathBuf> {
-    let html = render(report, before, after)?;
+    let html = render(report, before, after, verify_prompt)?;
     super::write_atomic(dir, HTML_FILE, html.as_bytes())
 }
 
@@ -274,7 +283,7 @@ pub(super) mod tests {
     #[test]
     fn the_page_names_the_hash_of_its_script_element() {
         let (report, before, after) = sample("plain");
-        let html = render(&report, &before, &after).unwrap();
+        let html = render(&report, &before, &after, "").unwrap();
         // The only script element without attributes; it ends the body.
         let start = html.find("\n<script>").unwrap() + "\n<script>".len();
         let end = html.rfind("</script>").unwrap();
@@ -373,7 +382,7 @@ pub(super) mod tests {
     #[test]
     fn hostile_text_round_trips_through_the_data_element() {
         let (report, before, after) = sample(HOSTILE);
-        let html = render(&report, &before, &after).unwrap();
+        let html = render(&report, &before, &after, HOSTILE).unwrap();
         let block = data_block(&html);
         for c in ['<', '>', '&', '\u{2028}', '\u{2029}'] {
             assert!(!block.contains(c), "{c:?} is not escaped");
@@ -386,6 +395,7 @@ pub(super) mod tests {
                 "before": serde_json::to_value(&before).unwrap(),
                 "after": serde_json::to_value(&after).unwrap(),
             },
+            "verify_prompt": HOSTILE,
         });
         assert_eq!(parsed, expected);
         assert_eq!(
@@ -403,9 +413,9 @@ pub(super) mod tests {
     #[test]
     fn hostile_text_adds_no_element_boundaries() {
         let (report, before, after) = sample(HOSTILE);
-        let hostile = render(&report, &before, &after).unwrap();
+        let hostile = render(&report, &before, &after, HOSTILE).unwrap();
         let (report, before, after) = sample("plain");
-        let plain = render(&report, &before, &after).unwrap();
+        let plain = render(&report, &before, &after, "").unwrap();
         let count = |html: &str, needle: &str| html.to_ascii_lowercase().matches(needle).count();
         for html in [&hostile, &plain] {
             // The three script elements we write (data, wasm, app) and the style.

@@ -27,3 +27,7 @@ Screenshots of the checkout fixture report (one change set, four scenarios) and 
 - **A. Navigation**: always leads back to this overview.
 - **B. Columns**: changed symbols, callers, value flow, conditions reached, scenarios.
 - **C. One row per independent change set**: click it to open its page.
+
+## Check with an LLM
+
+The **Check with an LLM** button in the header (not in the screenshots above) opens the text of `verify-prompt.md`, with a **Copy** button. Paste it into an LLM for a second check: it lists the changed symbols, the explored functions whose output, branch or exception differs with sample cases (inputs, stub values, both results), the functions explored without a difference, and the code of the functions involved in both versions, and asks which findings are real (CPython would give the same results), which look like regressions, and which bugs the findings miss. It holds the CLI's results only, not cases explored in the page, and it contains source code from the repository: share it like the code itself. Where the browser does not allow the clipboard for a file opened from disk, the text is selected for Ctrl+C.

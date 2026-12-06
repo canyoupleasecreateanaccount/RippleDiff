@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Print the findings of a RippleDiff run compactly, for an agent to check.
+
+Usage: python3 -I findings.py <report dir or analysis.json> [--cases N] [--json]
+
+Reads only analysis.json (standard library, Python 3.9+). It lists the
+changed symbols, every explored function whose output, branch or exception
+differs between the versions with up to N sample cases (inputs, stub values,
+both results) and the values tried, the cases whose results could not be
+compared, how many cases are UNKNOWN and why, and the functions that were
+not explored. With --json it prints the same as one JSON object.
+"""
+
+import argparse
+import collections
+import json
+import os
+import sys
+
+
+def load(path):
+    if os.path.isdir(path):
+        path = os.path.join(path, "analysis.json")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def args(values):
+    return ", ".join("%s=%s" % (k, v["repr"]) for k, v in values.items()) or "none"
+
+
+def incomparable(case):
+    """Unknown, but both versions returned: values from outside calls made
+    with different arguments, so a change in what is sent outside."""
+    b, a = case["before"], case["after"]
+    return (case["unknown"] and b["status"] == "VALUE" and a["status"] == "VALUE"
+            and (b.get("result") or {}).get("repr") != (a.get("result") or {}).get("repr"))
+
+
+def tried(entry, limit=12):
+    out = {}
+    for d in entry.get("dimensions", []):
+        vals = [v["repr"] for v in d["values"]]
+        more = len(vals) - limit
+        out[d["name"]] = ", ".join(vals[:limit]) + (" … (%d more)" % more if more > 0 else "")
+    return out
+
+
+def sample(c):
+    return {
+        "kind": kind(c) if differs(c) else "not comparable",
+        "inputs": args(c["inputs"]),
+        "stubs": args(c["stubs"]) if c["stubs"] else "",
+        "before": result(c["before"]),
+        "after": result(c["after"]),
+        "relies_on_outside_code": c["external"],
+    }
+
+
+def differs(case):
+    return case["output_changed"] or case["branch_changed"] or case["error_changed"]
+
+
+def kind(case):
+    if case["error_changed"]:
+        return "error changed"
+    if case["output_changed"]:
+        return "output changed"
+    return "branch changed"
+
+
+def result(side):
+    status = side["status"]
+    if status == "VALUE":
+        value = side.get("result") or {}
+        return "returns " + value.get("repr", "?")
+    if status == "ERROR":
+        return "raises " + (side.get("reason") or "?")
+    if status == "ABSENT":
+        return "absent in this version"
+    return "UNKNOWN (" + (side.get("reason") or "?") + ")"
+
+
+def reason_key(reason):
+    """Group unknown reasons: drop the quoted names that vary per case."""
+    out, quoted = [], False
+    for ch in reason or "?":
+        if ch == "'":
+            quoted = not quoted
+            out.append("'…'" if quoted else "")
+        elif not quoted:
+            out.append(ch)
+    return "".join(out)[:160]
+
+
+def summarize(report, max_cases):
+    comp = report["comparison"]
+    explored = [e for e in report["explorations"] if not e.get("skipped")]
+    skipped = [e for e in report["explorations"] if e.get("skipped")]
+    cases = [c for e in explored for c in e["cases"]]
+    unknown = sum(1 for c in cases if c["unknown"])
+    external = sum(1 for c in cases if c["external"] and not c["unknown"])
+    reasons = collections.Counter()
+    for c in cases:
+        if c["unknown"]:
+            for side in (c["before"], c["after"]):
+                if side["status"] == "UNKNOWN":
+                    reasons[reason_key(side.get("reason"))] += 1
+                    break
+    findings = []
+    for e in explored:
+        hits = [c for c in e["cases"] if differs(c)]
+        if not hits:
+            continue
+        picked, seen = [], set()
+        for c in hits:  # one of each kind first, then the rest in order
+            if kind(c) not in seen:
+                seen.add(kind(c))
+                picked.append(c)
+        picked += [c for c in hits if c not in picked]
+        findings.append({
+            "entry": e["entry"],
+            "counts": {k: v for k, v in e["counts"].items() if v},
+            "cases_total": len(e["cases"]),
+            "differing": len(hits),
+            "samples": [sample(c) for c in picked[:max_cases]],
+            "tried": tried(e),
+        })
+    findings.sort(key=lambda f: -f["differing"])
+    opaque = []
+    for e in explored:
+        hits = [c for c in e["cases"] if incomparable(c)]
+        if hits:
+            opaque.append({
+                "entry": e["entry"],
+                "count": len(hits),
+                "cases_total": len(e["cases"]),
+                "samples": [sample(c) for c in hits[:max_cases]],
+            })
+    changed = {s["symbol"] for s in report["changed_symbols"]}
+    unresolved = []
+    for snap in ("before", "after"):
+        for u in report["snapshots"][snap].get("unresolved_calls", []):
+            src = (u.get("callsite") or {}).get("source") or {}
+            unresolved.append("%s: %s line %s in %s (%s)" % (
+                snap, src.get("path", "?"), src.get("start_line", "?"),
+                u["caller"].split(":", 2)[-1], u.get("cause", "?")))
+    return {
+        "before": comp["base_sha"],
+        "after": comp["head_sha"],
+        "mode": comp["mode"],
+        "analysis": report["completeness"]["static_status"],
+        "partial_reasons": report["completeness"]["reasons"],
+        "changed": [
+            "%s (%s, %s)" % (s["symbol"], s["kind"].lower(), s["status"].lower())
+            for s in report["changed_symbols"]
+        ],
+        "explored_functions": len(explored),
+        "cases": len(cases),
+        "unknown": unknown,
+        "unknown_share": round(unknown / len(cases), 3) if cases else None,
+        "unknown_or_external_share": round((unknown + external) / len(cases), 3) if cases else None,
+        "top_unknown_reasons": reasons.most_common(8),
+        "unresolved_calls": unresolved,
+        "findings": findings,
+        "not_comparable": opaque,
+        "explored_without_difference": [
+            {"entry": e["entry"], "unknown": e["counts"]["unknown"], "cases": len(e["cases"]),
+             "tried": tried(e)}
+            for e in explored
+            if not any(differs(c) or incomparable(c) for c in e["cases"])
+        ],
+        "changed_inputs_tried": {
+            e["entry"]: tried(e) for e in explored if e["entry"] in changed
+        },
+        "not_explored": ["%s: %s" % (e["entry"], e["skipped"]) for e in skipped],
+    }
+
+
+def show_sample(c):
+    print("  - %s: %s%s" % (c["kind"], c["inputs"], "; stubs " + c["stubs"] if c["stubs"] else ""))
+    print("      before: " + c["before"])
+    print("      after:  " + c["after"])
+    if c["relies_on_outside_code"]:
+        print("      (relies on code outside the repository: stub values are assumptions)")
+
+
+def show(s):
+    print("RippleDiff: before %s -> after %s (%s), analysis %s"
+          % (s["before"][:12], s["after"][:12], s["mode"], s["analysis"]))
+    for r in s["partial_reasons"]:
+        print("  partial: " + r)
+    for u in s["unresolved_calls"]:
+        print("  unresolved call: " + u)
+    print("\nChanged symbols (%d):" % len(s["changed"]))
+    for c in s["changed"]:
+        print("  " + c)
+    if s["cases"]:
+        print("\nExplored %d function(s), %d case(s); UNKNOWN %d (%.1f%%; %.1f%% counting cases that rely on code outside the repository)"
+              % (s["explored_functions"], s["cases"], s["unknown"],
+                 100 * s["unknown_share"], 100 * s["unknown_or_external_share"]))
+    else:
+        print("\nNothing explored (run with --explore).")
+    print("\nFindings (%d function(s) with a difference; a case can count in more than one kind):" % len(s["findings"]))
+    for f in s["findings"]:
+        print("\n* %s: %d of %d cases differ %s" % (f["entry"], f["differing"], f["cases_total"], f["counts"]))
+        for c in f["samples"]:
+            show_sample(c)
+        for name, vals in f["tried"].items():
+            print("    tried %s: %s" % (name, vals))
+    if s["not_comparable"]:
+        print("\nNot comparable (both versions returned values from outside calls with different arguments; check what is sent outside):")
+        for f in s["not_comparable"]:
+            print("\n* %s: %d of %d cases" % (f["entry"], f["count"], f["cases_total"]))
+            for c in f["samples"]:
+                show_sample(c)
+    if s["explored_without_difference"]:
+        print("\nExplored without a difference:")
+        for q in s["explored_without_difference"]:
+            print("  %s: %d of %d unknown" % (q["entry"], q["unknown"], q["cases"]))
+            for name, vals in q["tried"].items():
+                print("    tried %s: %s" % (name, vals))
+    if s["top_unknown_reasons"]:
+        print("\nTop UNKNOWN reasons:")
+        for reason, n in s["top_unknown_reasons"]:
+            print("  %5d  %s" % (n, reason))
+    if s["not_explored"]:
+        print("\nNot explored (%d):" % len(s["not_explored"]))
+        for k in s["not_explored"]:
+            print("  " + k)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("path", help="report directory or analysis.json")
+    ap.add_argument("--cases", type=int, default=4, help="sample cases per function (default 4)")
+    ap.add_argument("--json", action="store_true", help="print JSON")
+    args = ap.parse_args()
+    try:
+        s = summarize(load(args.path), args.cases)
+    except (OSError, ValueError, KeyError) as e:
+        print("cannot read the report: %s" % e, file=sys.stderr)
+        return 2
+    if args.json:
+        json.dump(s, sys.stdout, indent=2, ensure_ascii=False)
+        print()
+    else:
+        show(s)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

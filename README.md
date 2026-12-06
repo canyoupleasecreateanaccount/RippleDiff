@@ -31,7 +31,7 @@ ripplediff analyze --repo . --base origin/main --explore
 ripplediff analyze --repo . --base a1b2c3 --head d4e5f6 --comparison direct --source-root src --explore
 ```
 
-Open `ripplediff-report/report.html` in a browser. The directory also holds `analysis.json` (machine-readable, [schema](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/schema/analysis.schema.json)) and `summary.md` (for a pull request comment or a CI job summary).
+Open `ripplediff-report/report.html` in a browser. The directory also holds `analysis.json` (machine-readable, [schema](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/schema/analysis.schema.json)) `summary.md` (for a pull request comment or a CI job summary) and `verify-prompt.md` (the findings and the code of both versions, to paste into an LLM for a second check; the report's *Check with an LLM* button copies it).
 
 ## What it shows
 
@@ -62,6 +62,17 @@ The evaluator is checked against CPython: 1,717 cases in 55 battery files (about
 RippleDiff reads both commits as immutable snapshots (no checkout, hooks, filters or fetching), parses them with Ruff's parser and builds a call graph and value flow per function. Simulation walks the syntax tree with a bounded evaluator for a large Python subset, checked against CPython: numbers, strings, containers, Enums, dataclasses and classes, Decimal and dates, closures and decorators, exceptions and formatting. A call into code outside the repository (`requests.get(url)`) gives a placeholder that says where the value came from, and the run goes on; whatever needs the real value (network, files, an unmodeled library) is `UNKNOWN` with a reason, never a guessed value. Details: [docs/SIMULATION.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/SIMULATION.md).
 
 The report is a single file that opens from disk with no server and no network access (its Content-Security-Policy blocks it and allows only the page's own script, by hash). It contains source code and values from the repository: share it like the code itself.
+
+## With an AI agent
+
+An agent skill runs RippleDiff for you: it installs it with pip, runs it on the change, checks every reported difference against the code of both versions and writes a short report (likely regressions, confirmed intended changes, false results, what was not checked). In Claude Code:
+
+```text
+/plugin marketplace add canyoupleasecreateanaccount/RippleDiff
+/plugin install ripplediff@ripplediff
+```
+
+Then ask, for example, "check this branch against main with RippleDiff". For other agents, copy [`plugins/ripplediff/skills/ripplediff`](https://github.com/canyoupleasecreateanaccount/RippleDiff/tree/HEAD/plugins/ripplediff/skills/ripplediff) (a plain `SKILL.md` and a helper script) into the agent's skills directory, for example `~/.claude/skills/ripplediff`. The skill only guides the agent; RippleDiff itself still uses no LLM.
 
 ## Scenarios
 

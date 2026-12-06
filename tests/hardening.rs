@@ -462,6 +462,7 @@ fn links_planted_in_the_output_directory_are_not_written_through() {
         ("analysis.json", "victim"),
         ("report.html", "victim"),
         ("summary.md", "victim"),
+        ("verify-prompt.md", "victim"),
         (".ripplediff-tmp-1", "victim"),
         ("analysis.json", "created"),
     ]
@@ -494,7 +495,15 @@ fn links_planted_in_the_output_directory_are_not_written_through() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, ["analysis.json", "report.html", "summary.md"]);
+    assert_eq!(
+        names,
+        [
+            "analysis.json",
+            "report.html",
+            "summary.md",
+            "verify-prompt.md"
+        ]
+    );
 }
 
 #[cfg(unix)]

@@ -922,16 +922,19 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
     report::prepare_output(&args.out)?;
     let Built { report, bundles } = build_report(args)?;
     let path = report::write_json(&args.out, &report).map_err(|e| ReportError(format!("{e:#}")))?;
+    let prompt_text = report::prompt::render(&report, &bundles.0, &bundles.1);
     let html = if args.no_html {
         None
     } else {
         Some(
-            report::html::write(&args.out, &report, &bundles.0, &bundles.1)
+            report::html::write(&args.out, &report, &bundles.0, &bundles.1, &prompt_text)
                 .map_err(|e| ReportError(format!("{e:#}")))?,
         )
     };
     let summary = report::write_summary(&args.out, &report, args.artifact_url.as_deref())
         .map_err(|e| ReportError(format!("{e:#}")))?;
+    let prompt =
+        report::write_prompt(&args.out, &prompt_text).map_err(|e| ReportError(format!("{e:#}")))?;
 
     let c = &report.comparison;
     println!(
@@ -1054,6 +1057,10 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
         println!("Interactive report: {}", h.display());
     }
     println!("Summary: {}", summary.display());
+    println!(
+        "Prompt to check the findings with an LLM: {}",
+        prompt.display()
+    );
     println!("Static impact is not a verification of runtime behavior.");
     if args.strict && report.completeness.static_status == StaticStatus::Partial {
         eprintln!("strict: the analysis is partial; exiting with code {EXIT_PARTIAL}");

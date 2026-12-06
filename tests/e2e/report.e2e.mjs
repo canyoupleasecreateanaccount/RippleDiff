@@ -142,6 +142,14 @@ async function waitDone(page) {
   assert.match(exported, /"price": 100\.0/);
   assert.match(exported, /"shop\.external\.get_fee": 3\b/);
 
+  // The LLM prompt is the text of verify-prompt.md and copies from file://.
+  await page.click('[data-testid="open-prompt"]');
+  const prompt = await page.inputValue('[data-testid="verify-prompt"] textarea');
+  assert.equal(prompt, readFileSync(join(dirname(checkoutHtml), 'verify-prompt.md'), 'utf8'));
+  assert.match(prompt, /shop\.pricing\.calculate_discount/);
+  await page.click('[data-testid="copy-prompt"]');
+  await page.waitForFunction(() => /Copied|Ctrl\+C/.test(document.querySelector('[data-testid="verify-prompt"] [role="status"]').textContent));
+
   assert.deepEqual(blocked, [], 'no network requests');
   assert.deepEqual(errors, [], 'no page errors');
   await ctx.close();

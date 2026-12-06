@@ -7595,3 +7595,49 @@ fn attribute_errors_on_stub_values_are_unknown() {
     assert!(!on_stub.is_empty(), "{ex:#}");
     assert!(on_stub.iter().all(|c| c["unknown"] == true), "{ex:#}");
 }
+
+#[test]
+fn the_verify_prompt_lists_findings_and_code_of_both_versions() {
+    let before = "import requests\n\n\ndef ratio(a, b):\n    if b == 0:\n        return 0\n    return a / b\n\n\ndef label(s):\n    return s.strip()\n\n\ndef rate(country):\n    resp = requests.get('https://rates.example/' + country)\n    if resp.status_code != 200:\n        return 15.0\n    return resp.json()['rate']\n";
+    let after = "import requests\n\n\ndef ratio(a, b):\n    return a / b\n\n\ndef label(s):\n    return s.strip() + ' ```'\n\n\ndef rate(country):\n    resp = requests.get('https://rates.example/' + country.lower())\n    if resp.status_code != 200:\n        return 15.0\n    return resp.json()['rate']\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("verify-prompt.md"));
+    let prompt = std::fs::read_to_string(out.path().join("verify-prompt.md")).unwrap();
+    for part in [
+        "## Your task",
+        "- `m.ratio` (function, modified)",
+        "### 1. `m.ratio`: errors changed in",
+        "inputs: a=`0`, b=`0`",
+        "   - before: returns `0`",
+        "   - after: raises `ZeroDivisionError: division by zero`",
+        "### `m.ratio` — before (`m.py`, line 4)",
+        "    if b == 0:",
+        "### `m.ratio` — after (`m.py`, line 4)",
+        // Outside calls with different arguments: unknown, but listed.
+        "## Results RippleDiff could not compare",
+        "### `m.rate`:",
+        "not comparable — inputs: country=",
+        // A backtick fence in the code gets a longer fence around it.
+        "````python\ndef label(s):\n    return s.strip() + ' ```'\n````",
+    ] {
+        assert!(prompt.contains(part), "missing {part:?} in\n{prompt}");
+    }
+    // The output directory can be reused: the prompt is one of its files.
+    let again = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(again.status.success());
+}

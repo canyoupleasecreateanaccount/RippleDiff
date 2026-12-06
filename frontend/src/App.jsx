@@ -232,7 +232,39 @@ function useRoute() {
 
 const href = (set) => `#/change/${encodeURIComponent(set.id)}`;
 
-function Header({ report, sets, current }) {
+/** The text of verify-prompt.md, ready to paste into an LLM. The page
+ * opens from disk, where the clipboard API may be missing: then the text
+ * is selected for Ctrl+C. */
+function VerifyPrompt({ text, onClose }) {
+  const area = useRef(null);
+  const [copied, setCopied] = useState('');
+  const select = () => { area.current?.focus(); area.current?.select(); };
+  const copy = async () => {
+    select();
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied('Copied.');
+    } catch {
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch { ok = false; }
+      setCopied(ok ? 'Copied.' : 'Selected: press Ctrl+C (Cmd+C) to copy.');
+    }
+  };
+  return (
+    <section className="rd-prompt" aria-label="Prompt to check the findings with an LLM" data-testid="verify-prompt">
+      <div className="rd-prompt-bar">
+        <strong>Check the findings with an LLM</strong>
+        <span className="rd-muted">Paste this into an LLM: it lists the changed functions, the inputs whose results differ and the code of both versions, and asks which findings are real and whether the change has bugs. Same text as <code>verify-prompt.md</code>; it does not include cases explored in this page. It contains source code from the repository.</span>
+        <button type="button" onClick={copy} data-testid="copy-prompt">Copy</button>
+        <button type="button" onClick={onClose} aria-label="Close the prompt">Close</button>
+        <span role="status" className="rd-muted">{copied}</span>
+      </div>
+      <textarea ref={area} readOnly value={text} rows={16} spellCheck={false} onFocus={(e) => e.target.select()} />
+    </section>
+  );
+}
+
+function Header({ report, sets, current, prompt, onPrompt }) {
   const comp = report.comparison;
   const i = current ? sets.findIndex((s) => s.id === current.id) : -1;
   return (
@@ -258,6 +290,7 @@ function Header({ report, sets, current }) {
         </nav>
       </div>
       <div className="rd-header-right">
+        {prompt && <button type="button" onClick={onPrompt} data-testid="open-prompt">Check with an LLM</button>}
         <span className={`rd-badge ${report.completeness.static_status === 'complete' ? 'b-same' : 'b-unknown'}`} title={report.completeness.reasons.join('\n')}>
           analysis {report.completeness.static_status}
         </span>
@@ -338,9 +371,11 @@ export function App({ data, sim }) {
   // With a single change set there is nothing to choose: open it directly.
   if (route.page === 'default' && sets.length === 1) current = sets[0];
   const unknownId = route.page === 'change' && !current;
+  const [showPrompt, setShowPrompt] = useState(false);
   return (
     <div className="rd-shell">
-      <Header report={report} sets={sets} current={current} />
+      <Header report={report} sets={sets} current={current} prompt={data.verify_prompt} onPrompt={() => setShowPrompt((v) => !v)} />
+      {showPrompt && data.verify_prompt && <VerifyPrompt text={data.verify_prompt} onClose={() => setShowPrompt(false)} />}
       {unknownId && <p className="rd-error" role="alert">No change set {route.id} in this report.</p>}
       {current ? <ChangeSetPage key={current.id} data={data} index={index} sim={sim} set={current} /> : <Overview report={report} sets={sets} />}
     </div>

@@ -1,7 +1,9 @@
-//! Writing reports: `analysis.json`, the offline `report.html` and `summary.md`.
+//! Writing reports: `analysis.json`, the offline `report.html`, `summary.md`
+//! and `verify-prompt.md`.
 
 pub mod html;
 pub mod markdown;
+pub mod prompt;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,9 +15,10 @@ use crate::model::AnalysisReport;
 
 pub const ANALYSIS_FILE: &str = "analysis.json";
 pub const SUMMARY_FILE: &str = "summary.md";
+pub const PROMPT_FILE: &str = "verify-prompt.md";
 
 /// Files RippleDiff may replace in an existing output directory.
-const OWNED: &[&str] = &[ANALYSIS_FILE, html::HTML_FILE, SUMMARY_FILE];
+const OWNED: &[&str] = &[ANALYSIS_FILE, html::HTML_FILE, SUMMARY_FILE, PROMPT_FILE];
 
 /// Prefix of the temporary files that become the files above. One can be
 /// left behind when a run is killed.
@@ -107,6 +110,12 @@ pub fn write_summary(
         SUMMARY_FILE,
         markdown::render(report, artifact_url).as_bytes(),
     )
+}
+
+/// Write the prompt that asks an LLM to check the findings
+/// ([`prompt::render`]).
+pub fn write_prompt(dir: &Path, text: &str) -> Result<PathBuf> {
+    write_atomic(dir, PROMPT_FILE, text.as_bytes())
 }
 
 #[cfg(test)]

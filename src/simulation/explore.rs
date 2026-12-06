@@ -3055,9 +3055,28 @@ fn explore_round(
             && [&run.before, &run.after]
                 .iter()
                 .any(|r| r.status != RunStatus::Error && assumed(r));
+        // A made-up stub value of the wrong kind: a method looked up on a
+        // number or None that a stubbed call returned (`QgsPointXY(...)`
+        // stubbed with 0, then `.x()`). The error says nothing about the code.
+        let wrong_stub = |r: &crate::model::SideRun, used: &BTreeSet<String>| {
+            r.status == RunStatus::Error
+                && !used.is_empty()
+                && r.reason.as_deref().is_some_and(|reason| {
+                    ["'int'", "'float'", "'bool'", "'NoneType'"]
+                        .iter()
+                        .any(|t| {
+                            reason.starts_with(&format!(
+                                "AttributeError: {t} object has no attribute"
+                            ))
+                        })
+                })
+        };
+        let stub_guess =
+            wrong_stub(&run.before, &used_before) || wrong_stub(&run.after, &used_after);
         let incomplete = !same_build_error
             && (unpaired_stubs
                 || unpaired_questions
+                || stub_guess
                 || unsure_error
                 || matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
                 || matches!(run.after.status, RunStatus::Unknown | RunStatus::Absent));

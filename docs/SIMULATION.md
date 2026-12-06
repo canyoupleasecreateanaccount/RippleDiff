@@ -470,6 +470,12 @@ first): its one answer would then be about two values, and such a case
 is UNKNOWN too. Answers given in a scenario are deliberate assumptions and
 are not compared this way.
 
+A stub value Explore makes up may be of the wrong kind for the call (a
+number where the code goes on to call a method of the result). A run that
+then raises `AttributeError` for a method a number or `None` does not
+have makes its case UNKNOWN: the error comes from the made-up value, not
+from the code.
+
 What this assumes, and each run's diagnostics say so when it applies:
 
 - a call outside the analyzed code does not raise;

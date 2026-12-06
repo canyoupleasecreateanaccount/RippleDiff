@@ -7552,3 +7552,46 @@ fn pilot_false_changes_are_gone() {
     let point = entry("m.point");
     assert!(point["counts"]["same"].as_u64().unwrap() > 0, "{point}");
 }
+
+/// A made-up stub value of the wrong kind (a number for a call whose
+/// result the code uses as an object) makes a method lookup raise
+/// `AttributeError`; that error says nothing about the code, so the case
+/// is UNKNOWN rather than an error change or a shared error.
+#[test]
+fn attribute_errors_on_stub_values_are_unknown() {
+    let before = "class Client:\n    def __init__(self):\n        self.sock = open_socket()\n\n    def get(self, path):\n        return self.sock.recv(path)\n\n\ndef fetch(path):\n    with Client() as c:\n        return c.get(path)\n\n\ndef label(path):\n    code = fetch(path)\n    if code is None:\n        return None[0]\n    return code.upper()\n";
+    let after = before.replace("return None[0]", "return \"none\"");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let ex = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.label")
+        .expect("m.label is explored")
+        .clone();
+    let cases = ex["cases"].as_array().unwrap();
+    let on_stub: Vec<&serde_json::Value> = cases
+        .iter()
+        .filter(|c| {
+            ["before", "after"].iter().any(|s| {
+                c[s]["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.starts_with("AttributeError: 'int' object"))
+            })
+        })
+        .collect();
+    assert!(!on_stub.is_empty(), "{ex:#}");
+    assert!(on_stub.iter().all(|c| c["unknown"] == true), "{ex:#}");
+}

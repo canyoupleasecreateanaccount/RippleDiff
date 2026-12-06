@@ -224,6 +224,9 @@ pub struct RunResult {
     /// Questions answered from the stubs (`?bool(resp.ok)`), each with the
     /// values from outside it is about.
     pub questions: Vec<(String, Vec<String>)>,
+    /// What those questions mean, where it is plain (see
+    /// [`crate::model::QuestionFact`]).
+    pub facts: Vec<crate::model::QuestionFact>,
     /// The values from outside the analyzed code in the order the run got
     /// them (results of outside calls, attributes and items read from
     /// them); `None` when there were more than the run keeps.
@@ -385,6 +388,12 @@ pub struct Interp<'s> {
     questions: Vec<String>,
     /// See [`RunResult::questions`].
     answered: Vec<(String, Vec<String>)>,
+    /// See [`RunResult::facts`].
+    facts: Vec<crate::model::QuestionFact>,
+    /// Values from outside that an answer made equal to a plain value
+    /// (`x == 200` answered yes), by question label: later questions about
+    /// them follow from it, so one run never holds answers that cannot fit.
+    known_equal: HashMap<String, crate::model::Lit>,
     /// The function that just returned stopped at an unknown construct.
     frame_blocked: bool,
     /// One entry per call being evaluated: whether its result is consumed
@@ -910,6 +919,8 @@ impl<'s> Interp<'s> {
             external_log_full: false,
             questions: Vec::new(),
             answered: Vec::new(),
+            facts: Vec::new(),
+            known_equal: HashMap::new(),
             frame_blocked: false,
             consume_stack: Vec::new(),
             consumed_whole: None,
@@ -1078,6 +1089,7 @@ impl<'s> Interp<'s> {
             notes: self.notes,
             unknown_calls: self.unknown_calls,
             questions: self.answered,
+            facts: self.facts,
             external_log: (!self.external_log_full).then_some(self.external_log),
             steps: self.steps + walked / 32,
         }
@@ -1565,6 +1577,67 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// Record what an answered question meant (see [`RunResult::facts`]).
+    fn note_fact(&mut self, key: String, about: &[String], fact: crate::model::Fact, answer: bool) {
+        let [about] = about else { return };
+        if self.facts.iter().any(|f| f.key == key && f.about == *about) {
+            return;
+        }
+        self.facts.push(crate::model::QuestionFact {
+            key,
+            about: about.clone(),
+            fact,
+            answer,
+        });
+    }
+
+    /// The answer a run uses for a plain question about `about`: the
+    /// stub's, unless it cannot fit the answers the run already used about
+    /// the same value (`bool(x)` false, then `x == 'dev'`), where the
+    /// other answer follows from them.
+    fn fitting_answer(&self, about: &[String], fact: &crate::model::Fact, answer: bool) -> bool {
+        let [about] = about else { return answer };
+        let earlier: Vec<&crate::model::QuestionFact> =
+            self.facts.iter().filter(|f| f.about == *about).collect();
+        if earlier.is_empty() {
+            return answer;
+        }
+        let with = |a: bool| {
+            let new = crate::model::QuestionFact {
+                key: String::new(),
+                about: about.clone(),
+                fact: fact.clone(),
+                answer: a,
+            };
+            let mut all = earlier.clone();
+            all.push(&new);
+            crate::model::facts_fit(&all)
+        };
+        if with(answer) == Some(false) && with(!answer) == Some(true) {
+            !answer
+        } else {
+            answer
+        }
+    }
+
+    /// `x in (a, b)` with `x` from outside: `x == a`, then `x == b`, as
+    /// Python compares, so the questions are the ones `x == a` asks.
+    fn external_member(&mut self, x: &Value, items: &[Value]) -> Flow {
+        for item in items {
+            if let (Value::Object(a), Value::Object(b)) = (x, item)
+                && std::rc::Rc::ptr_eq(a, b)
+            {
+                return Flow::Value(Value::Bool(true));
+            }
+            match self.external_compare(ast::CmpOp::Eq, x, item) {
+                Flow::Value(v) if v.truthy() => return Flow::Value(Value::Bool(true)),
+                Flow::Value(_) => {}
+                other => return other,
+            }
+        }
+        Flow::Value(Value::Bool(false))
+    }
+
     /// A comparison with a value from outside the analyzed code: the same
     /// object is itself; otherwise a question, when the other side is a
     /// plain value that can be written down.
@@ -1639,13 +1712,50 @@ impl<'s> Interp<'s> {
                 .is_some_and(Value::truthy)
             && matches!(word, "==" | "is")
         {
-            self.answered_about(&about, format!("?{x} is None"));
+            let key = format!("?{x} is None");
+            self.answered_about(&about, key.clone());
+            self.note_fact(
+                key,
+                &about,
+                crate::model::Fact::Eq(crate::model::Lit::None),
+                true,
+            );
+            self.known_equal.insert(x, crate::model::Lit::None);
             let other = if label(l).is_some() { r } else { l };
             return Flow::Value(Value::Bool(matches!(other, Value::None) != negate));
         }
         let question = format!("{a} {word} {b}");
+        // `x == lit` and `x is None`: what the answer means.
+        let plain = match (label(l), label(r)) {
+            (Some(x), None) => lit_of(r).map(|v| (x, v)),
+            (None, Some(x)) => lit_of(l).map(|v| (x, v)),
+            _ => None,
+        }
+        .filter(|(_, v)| word == "==" || (word == "is" && *v == crate::model::Lit::None));
+        if let Some((x, v)) = &plain {
+            // Equal to a plain value already: the answer follows.
+            if let Some(known) = self.known_equal.get(x)
+                && let Some(answer) = known.equals(v)
+            {
+                let key = format!("?{question}");
+                self.answered_about(&about, key.clone());
+                self.note_fact(key, &about, crate::model::Fact::Eq(v.clone()), answer);
+                return Flow::Value(Value::Bool(answer != negate));
+            }
+        }
         match self.decide(&about, &question) {
-            Some(answer) => Flow::Value(Value::Bool(answer != negate)),
+            Some(answer) => {
+                let mut answer = answer;
+                if let Some((x, v)) = plain {
+                    let fact = crate::model::Fact::Eq(v.clone());
+                    answer = self.fitting_answer(&about, &fact, answer);
+                    self.note_fact(format!("?{question}"), &about, fact, answer);
+                    if answer {
+                        self.known_equal.insert(x, v);
+                    }
+                }
+                Flow::Value(Value::Bool(answer != negate))
+            }
             None => Flow::Unknown(unanswered(&question)),
         }
     }
@@ -4554,6 +4664,13 @@ impl<'s> Interp<'s> {
                             return Ok(self.unknown("a container in a comparison chain is outside the simulation subset"));
                         }
                         let found = match &left {
+                            Some(l)
+                                if matches!(l, Value::Object(o) if value::is_external(&o.class))
+                                    && items.iter().all(Option::is_some) =>
+                            {
+                                let items: Vec<Value> = items.iter().flatten().cloned().collect();
+                                self.external_member(l, &items)
+                            }
                             Some(l) => member_of(l, &items),
                             None => Flow::Unknown(String::new()),
                         };
@@ -4598,6 +4715,19 @@ impl<'s> Interp<'s> {
                                 Some(v) => Flow::Value(v),
                                 None => Flow::Unknown(self.reason.clone().unwrap_or_else(|| "custom comparison result is unknown".into())),
                             },
+                            // `x in VALID` with a tuple, list or set of the
+                            // analyzed code: one `==` question per item.
+                            (Some(l), Some(r))
+                                if membership
+                                    && matches!(l, Value::Object(o) if value::is_external(&o.class))
+                                    && let Some(items) = match r {
+                                        Value::List(_) | Value::Tuple(_) => r.seq_items(),
+                                        Value::Set(items, _) => Some(items.borrow().clone()),
+                                        _ => None,
+                                    } =>
+                            {
+                                self.external_member(l, &items)
+                            }
                             (Some(l), Some(r))
                                 if matches!(l, Value::Object(o) if value::is_external(&o.class))
                                     || matches!(r, Value::Object(o) if value::is_external(&o.class)) =>
@@ -5914,11 +6044,34 @@ impl<'s> Interp<'s> {
                 .get(&format!("?{label} is None"))
                 .is_some_and(Value::truthy)
             {
-                self.answered_about(&about, format!("?{label} is None"));
+                let key = format!("?{label} is None");
+                self.answered_about(&about, key.clone());
+                self.note_fact(
+                    key,
+                    &about,
+                    crate::model::Fact::Eq(crate::model::Lit::None),
+                    true,
+                );
+                self.known_equal.insert(label, crate::model::Lit::None);
                 return Ok(Some(Value::Bool(false)));
             }
+            let key = format!("?bool({label})");
+            // Equal to a plain value already: its truth follows.
+            if let Some(answer) = self
+                .known_equal
+                .get(&label)
+                .and_then(crate::model::Lit::truthy)
+            {
+                self.answered_about(&about, key.clone());
+                self.note_fact(key, &about, crate::model::Fact::Truthy, answer);
+                return Ok(Some(Value::Bool(answer)));
+            }
             return Ok(match self.decide(&about, &format!("bool({label})")) {
-                Some(answer) => Some(Value::Bool(answer)),
+                Some(answer) => {
+                    let answer = self.fitting_answer(&about, &crate::model::Fact::Truthy, answer);
+                    self.note_fact(key, &about, crate::model::Fact::Truthy, answer);
+                    Some(Value::Bool(answer))
+                }
                 None => self.unknown(unanswered(&format!("bool({label})"))),
             });
         }
@@ -11255,6 +11408,20 @@ enum Binding {
 }
 
 /// `x in (a, b, ...)`: Python checks `is` then `==` element by element.
+/// A plain value a question about a value from outside can mean.
+fn lit_of(v: &Value) -> Option<crate::model::Lit> {
+    use crate::model::Lit;
+    Some(match v {
+        Value::None => Lit::None,
+        Value::Bool(b) => Lit::Bool(*b),
+        Value::Int(i) => Lit::Int(*i),
+        Value::Float(f) => Lit::Float(*f),
+        Value::Str(s) => Lit::Str(s.to_string()),
+        Value::Enum(m) => Lit::Enum(m.symbol()),
+        _ => return None,
+    })
+}
+
 fn member_of(x: &Value, items: &[Val]) -> Flow {
     for item in items {
         let Some(item) = item else {

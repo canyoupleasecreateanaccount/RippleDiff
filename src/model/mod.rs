@@ -482,6 +482,121 @@ pub struct SideRun {
     /// arguments) of the values it is about.
     #[serde(skip)]
     pub questions: Vec<(String, Vec<String>)>,
+    /// What the answered questions mean, where it is plain (`x == 200`,
+    /// `x is None`, `bool(x)`), so exploration can tell whether the
+    /// answers of both versions fit one value.
+    #[serde(skip)]
+    pub facts: Vec<QuestionFact>,
+}
+
+/// A plain value that a question compares a value from outside with.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Lit {
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    /// An Enum member, by symbol.
+    Enum(String),
+}
+
+impl Lit {
+    /// Python's `==` between two such values, where it is certain.
+    pub fn equals(&self, other: &Lit) -> Option<bool> {
+        use Lit::*;
+        let number = |l: &Lit| match l {
+            Bool(b) => Some(f64::from(u8::from(*b))),
+            Int(i) => Some(*i as f64),
+            Float(f) => Some(*f),
+            _ => Option::None,
+        };
+        Some(match (self, other) {
+            (None, None) => true,
+            (None, _) | (_, None) => false,
+            (Str(a), Str(b)) => a == b,
+            (Int(a), Int(b)) => a == b,
+            (Bool(a), Bool(b)) => a == b,
+            // Two names of one Enum value are equal: only the same member
+            // is certain. An IntEnum member may equal a number.
+            (Enum(a), Enum(b)) if a == b => true,
+            (Enum(_), _) | (_, Enum(_)) => return Option::None,
+            (Str(_), _) | (_, Str(_)) => false,
+            (Int(i), Float(f)) | (Float(f), Int(i)) => {
+                f.fract() == 0.0 && (*i as f64) == *f && (*f as i64) == *i
+            }
+            (a, b) => number(a)? == number(b)?,
+        })
+    }
+
+    /// Python's truth value, where it is certain.
+    pub fn truthy(&self) -> Option<bool> {
+        match self {
+            Lit::None => Some(false),
+            Lit::Bool(b) => Some(*b),
+            Lit::Int(i) => Some(*i != 0),
+            Lit::Float(f) => Some(*f != 0.0),
+            Lit::Str(s) => Some(!s.is_empty()),
+            Lit::Enum(_) => None,
+        }
+    }
+}
+
+/// What a question asks about a value from outside.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fact {
+    /// `x == lit`; `x is None` is `Eq(Lit::None)`.
+    Eq(Lit),
+    /// `bool(x)`.
+    Truthy,
+}
+
+/// An answered question with its meaning and answer.
+#[derive(Debug, Clone)]
+pub struct QuestionFact {
+    pub key: String,
+    /// The origin of the value it is about (the call with its arguments).
+    pub about: String,
+    pub fact: Fact,
+    pub answer: bool,
+}
+
+/// Whether some value answers all `facts` (about one value) as they were
+/// answered: `Some(false)` when they contradict each other (`x == 1` and
+/// `x == 2`, or `x == 0` and `bool(x)`), `None` when it is not certain.
+pub fn facts_fit(facts: &[&QuestionFact]) -> Option<bool> {
+    let equal = facts.iter().find_map(|f| match &f.fact {
+        Fact::Eq(lit) if f.answer => Some(lit),
+        _ => None,
+    });
+    // Without an equality that holds, some other value fits: equal to none
+    // of the literals, with either truth value. A false value that is not
+    // a false literal it was compared with (`not x` but `x != ""`) needs
+    // another type than the literal (`0`, `None`, `[]`), which the outside
+    // code may never return: not certain.
+    let Some(v) = equal else {
+        let falsy = facts
+            .iter()
+            .any(|f| matches!(f.fact, Fact::Truthy) && !f.answer);
+        let unequal_falsy = facts
+            .iter()
+            .any(|f| matches!(&f.fact, Fact::Eq(lit) if !f.answer && lit.truthy() == Some(false)));
+        return if falsy && unequal_falsy {
+            None
+        } else {
+            Some(true)
+        };
+    };
+    for f in facts {
+        let holds = match &f.fact {
+            Fact::Eq(lit) => v.equals(lit)?,
+            Fact::Truthy => v.truthy()?,
+        };
+        if holds != f.answer {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -675,4 +790,85 @@ fn gen_repr(
         GenEnd::Unknown(_) => out.push_str(&format!("{then}unknown")),
     }
     out
+}
+
+#[cfg(test)]
+mod fact_tests {
+    use super::*;
+
+    fn fact(fact: Fact, answer: bool) -> QuestionFact {
+        QuestionFact {
+            key: String::new(),
+            about: "x".into(),
+            fact,
+            answer,
+        }
+    }
+
+    #[test]
+    fn literals_compare_as_python_does() {
+        assert_eq!(Lit::Int(1).equals(&Lit::Float(1.0)), Some(true));
+        assert_eq!(Lit::Bool(true).equals(&Lit::Int(1)), Some(true));
+        assert_eq!(Lit::Int(0).equals(&Lit::None), Some(false));
+        assert_eq!(Lit::Str("1".into()).equals(&Lit::Int(1)), Some(false));
+        assert_eq!(
+            Lit::Float(f64::NAN).equals(&Lit::Float(f64::NAN)),
+            Some(false)
+        );
+        // An IntEnum member may equal a number; two names may be one member.
+        assert_eq!(Lit::Enum("m.C.A".into()).equals(&Lit::Int(1)), None);
+        assert_eq!(
+            Lit::Enum("m.C.A".into()).equals(&Lit::Enum("m.C.B".into())),
+            None
+        );
+        assert_eq!(Lit::Str(String::new()).truthy(), Some(false));
+        assert_eq!(Lit::Enum("m.C.A".into()).truthy(), None);
+    }
+
+    #[test]
+    fn answers_fit_one_value_or_not() {
+        let eq = |v: Lit, a: bool| fact(Fact::Eq(v), a);
+        let fit = |facts: &[QuestionFact]| facts_fit(&facts.iter().collect::<Vec<_>>());
+        assert_eq!(
+            fit(&[eq(Lit::Int(200), true), eq(Lit::Int(204), false)]),
+            Some(true)
+        );
+        assert_eq!(
+            fit(&[eq(Lit::Int(200), true), eq(Lit::Int(204), true)]),
+            Some(false)
+        );
+        assert_eq!(
+            fit(&[eq(Lit::Str("dev".into()), true), fact(Fact::Truthy, false)]),
+            Some(false)
+        );
+        assert_eq!(
+            fit(&[eq(Lit::None, true), fact(Fact::Truthy, false)]),
+            Some(true)
+        );
+        // No equality holds: some other value fits (`[0]`).
+        assert_eq!(
+            fit(&[
+                eq(Lit::Int(0), false),
+                eq(Lit::None, false),
+                fact(Fact::Truthy, true)
+            ]),
+            Some(true)
+        );
+        // False but not `""`: only a value of another type (`0`, `None`).
+        assert_eq!(
+            fit(&[
+                eq(Lit::Str(String::new()), false),
+                fact(Fact::Truthy, false)
+            ]),
+            None
+        );
+        assert_eq!(
+            fit(&[eq(Lit::Str("a".into()), false), fact(Fact::Truthy, false)]),
+            Some(true)
+        );
+        assert_eq!(
+            fit(&[eq(Lit::Enum("m.C.A".into()), true), eq(Lit::Int(1), false)]),
+            None
+        );
+    }
 }

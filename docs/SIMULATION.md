@@ -450,13 +450,28 @@ the question names the value without its arguments); unanswered, the
 branch is UNKNOWN and the reason names the question. Explore answers each
 question both ways (a stub dimension with two values), for up to six
 rounds, since an answer often leads to the next question. A loop over an
-external value runs with no item or with one.
+external value runs with no item or with one. `x in (200, 204)` (a tuple,
+list or set) asks `x == 200`, then `x == 204`, as Python compares, so it
+asks the same questions as `x == 200` in the other version.
 
 Explore answers each question on its own, so two questions about one
 value can get answers that do not fit together (`x == ""` and `bool(x)`
-both true). When the two versions ask different questions about the same
-value, or about a value read from it (`v` and `v.strip().lower()`), the
-case is UNKNOWN: a difference there may come from such a pair. So is a
+both true). Plain questions (`x == <literal>`, `x is None`, `bool(x)`)
+say what the value is: within a run, once `x == 200` is answered yes,
+`x == 204` is no and `bool(x)` is yes whatever the stubs say, and an
+answer that cannot fit the earlier ones (`bool(x)` no, then `x == "dev"`)
+follows from them. Where the answers both versions used fit one value,
+the versions may ask different plain questions about it (the order of
+the checks changed, `x == 200` became `x in (200, 204)`): both runs hold
+for that value. A false value that is not a false literal it was compared
+with (`not x`, but `x != ""`) would need another type (`0`, `None`) that
+the outside code may never return, so such answers do not count as
+fitting. Answers no value fits in both versions (`x == "dev"`
+true in one, `x == "prod"` true in the other) are no input, and Explore
+drops such a combination. Otherwise, when the two versions ask different
+questions about the same value, or about a value read from it (`v` and
+`v.strip().lower()`), the case is UNKNOWN: a difference there may come
+from such a pair. So is a
 case where each version relies on an answer the other never asks for: one
 outside dependency took the place of another (`pattern.search(key)`
 before, `other.finditer(key)` after), and how their answers relate is not
@@ -470,7 +485,17 @@ first): its one answer would then be about two values, and such a case
 is UNKNOWN too. Answers given in a scenario are deliberate assumptions and
 are not compared this way.
 
-A stub value Explore makes up may be of the wrong kind for the call (a
+For a function of the analyzed code that Explore stubs (it cannot be
+simulated, and the change left it alone), the values are the literals it
+returns, then values for its return annotation. Without an annotation,
+the kinds its `return` statements give decide: `int(...)`, `len(...)`
+and integer literals give integers, comparisons and `isinstance()`
+booleans, f-strings and `str(...)` strings, displays and `list(...)`
+containers, a missing `return` `None`. Where one `return` is not that
+plain (a name, an outside call, `a or b`) or the function is a generator,
+any value may come back and the choice stays as before.
+
+A stub value Explore makes up may still be of the wrong kind for the call (a
 number where the code goes on to call a method of the result). A run that
 then raises `AttributeError` for a method a number or `None` does not
 have makes its case UNKNOWN: the error comes from the made-up value, not

@@ -2208,6 +2208,158 @@ fn returned_literals(def: &StmtFunctionDef) -> Vec<Value> {
     r.0
 }
 
+/// The kinds of value a function can return, read from its `return`
+/// statements: `int(...)`, `len(...)` and int literals are `int`, a
+/// comparison is `bool`, an f-string is `str` and so on. `None` when one of
+/// them is not plain (a name, an outside call, `a or b`) or the function is
+/// a generator: then anything may come back.
+fn return_kinds(def: &StmtFunctionDef) -> Option<BTreeSet<&'static str>> {
+    fn kind(e: &Expr) -> Option<&'static str> {
+        Some(match e {
+            Expr::NoneLiteral(_) => "None",
+            Expr::BooleanLiteral(_) | Expr::Compare(_) => "bool",
+            Expr::UnaryOp(u) if u.op == ruff_python_ast::UnaryOp::Not => "bool",
+            Expr::UnaryOp(u)
+                if matches!(
+                    u.op,
+                    ruff_python_ast::UnaryOp::USub | ruff_python_ast::UnaryOp::UAdd
+                ) && matches!(u.operand.as_ref(), Expr::NumberLiteral(_)) =>
+            {
+                kind(&u.operand)?
+            }
+            Expr::NumberLiteral(n) => match n.value {
+                ruff_python_ast::Number::Int(_) => "int",
+                ruff_python_ast::Number::Float(_) => "float",
+                ruff_python_ast::Number::Complex { .. } => return None,
+            },
+            Expr::StringLiteral(_) | Expr::FString(_) => "str",
+            Expr::List(_) | Expr::ListComp(_) => "list",
+            Expr::Tuple(_) => "tuple",
+            Expr::Dict(_) | Expr::DictComp(_) => "dict",
+            Expr::Call(c) => match c.func.as_ref() {
+                Expr::Name(n) => match n.id.as_str() {
+                    "int" | "len" | "hash" | "ord" => "int",
+                    "float" => "float",
+                    "str" | "repr" | "chr" | "hex" | "oct" | "bin" => "str",
+                    "bool" | "isinstance" | "issubclass" | "callable" | "hasattr" | "any"
+                    | "all" => "bool",
+                    "list" | "sorted" => "list",
+                    "tuple" => "tuple",
+                    "dict" => "dict",
+                    _ => return None,
+                },
+                // `"…".join(...)`, `"…".format(...)`.
+                Expr::Attribute(a)
+                    if matches!(a.value.as_ref(), Expr::StringLiteral(_))
+                        && matches!(a.attr.id.as_str(), "join" | "format") =>
+                {
+                    "str"
+                }
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+    /// Whether the end of `body` cannot be reached (it returns or raises).
+    fn ends(body: &[Stmt]) -> bool {
+        match body.last() {
+            Some(Stmt::Return(_) | Stmt::Raise(_)) => true,
+            Some(Stmt::If(i)) => {
+                ends(&i.body)
+                    && i.elif_else_clauses.last().is_some_and(|c| c.test.is_none())
+                    && i.elif_else_clauses.iter().all(|c| ends(&c.body))
+            }
+            Some(Stmt::While(w)) => {
+                matches!(w.test.as_ref(), Expr::BooleanLiteral(b) if b.value)
+            }
+            _ => false,
+        }
+    }
+    struct Kinds {
+        kinds: BTreeSet<&'static str>,
+        plain: bool,
+    }
+    impl Visitor<'_> for Kinds {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                Stmt::Return(r) => match r.value.as_deref().map_or(Some("None"), kind) {
+                    Some(k) => {
+                        self.kinds.insert(k);
+                    }
+                    None => self.plain = false,
+                },
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Yield(_) | Expr::YieldFrom(_) => self.plain = false,
+                Expr::Lambda(_) => {}
+                _ => ruff_python_ast::visitor::walk_expr(self, expr),
+            }
+        }
+    }
+    if def.is_async {
+        return None;
+    }
+    let mut k = Kinds {
+        kinds: BTreeSet::new(),
+        plain: true,
+    };
+    k.visit_body(&def.body);
+    if !ends(&def.body) {
+        k.kinds.insert("None");
+    }
+    k.plain.then_some(k.kinds)
+}
+
+/// The kind [`return_kinds`] names for a value.
+fn kind_of_value(v: &Value) -> &'static str {
+    match v {
+        Value::None => "None",
+        Value::Bool(_) => "bool",
+        Value::Int(_) | Value::BigInt(_) => "int",
+        Value::Float(_) => "float",
+        Value::Str(_) => "str",
+        Value::List(_) => "list",
+        Value::Tuple(_) => "tuple",
+        Value::Dict(_) => "dict",
+        _ => "?",
+    }
+}
+
+/// Stub values of the kinds a function can return (see [`return_kinds`]).
+fn values_of_kinds(
+    kinds: &BTreeSet<&'static str>,
+    lits: &Literals,
+    envs: &[&dyn SimEnv],
+) -> Vec<Value> {
+    let mut per: Vec<Vec<Value>> = Vec::new();
+    for k in kinds {
+        per.push(match *k {
+            "None" => vec![Value::None],
+            "int" | "float" | "bool" | "str" => {
+                candidates(Some(k), lits, MAX_VALUES_PER_STUB, envs).unwrap_or_default()
+            }
+            "list" => vec![Value::list(Vec::new()), Value::list(vec![Value::Int(0)])],
+            "tuple" => vec![Value::tuple(Vec::new())],
+            "dict" => vec![Value::dict(Vec::new())],
+            _ => Vec::new(),
+        });
+    }
+    // Every kind early.
+    let mut out = Vec::new();
+    for i in 0..MAX_VALUES_PER_STUB {
+        for p in &per {
+            if let Some(v) = p.get(i) {
+                push(&mut out, v.clone());
+            }
+        }
+    }
+    out
+}
+
 struct ExploreOptions<'a> {
     fixed_stubs: &'a BTreeMap<String, Value>,
     max_cases: usize,
@@ -2761,6 +2913,20 @@ fn explore_round(
                 })
             })
     });
+    // The kinds of value a function of the analyzed code returns, in
+    // either version (they are the same function: stubs are only for
+    // unchanged ones).
+    let kinds_of = |s: &str| -> Option<BTreeSet<&'static str>> {
+        let mut all = BTreeSet::new();
+        let mut any = false;
+        for e in [after, before] {
+            if let Some((d, _, _)) = e.function(s) {
+                all.extend(return_kinds(d)?);
+                any = true;
+            }
+        }
+        (any && !all.is_empty()).then_some(all)
+    };
     // Calls whose result was unknown in an earlier round: the values they
     // return literally, then values for their return annotation.
     let mut real_call: HashSet<usize> = HashSet::new();
@@ -2803,7 +2969,17 @@ fn explore_round(
                         push(&mut values, v);
                     }
                 }
-                // Nothing to go on: a few values of different kinds.
+                // No annotation: values of the kinds its `return`
+                // statements give (an `int(...)` is never stubbed with a
+                // float or a string), after the literals it returns.
+                if ret.is_none()
+                    && let Some(kinds) = kinds_of(s)
+                {
+                    values.retain(|v| kinds.contains(kind_of_value(v)));
+                    for v in values_of_kinds(&kinds, &lits, &[after, before]) {
+                        push(&mut values, v);
+                    }
+                }
                 // Nothing to go on: None, then numbers and strings the code
                 // compares against, as for an unannotated parameter.
                 if values.is_empty() {
@@ -2856,13 +3032,14 @@ fn explore_round(
                     let module = e.module_of(&s).unwrap_or_default();
                     Some(annotation_type(*e, module, d.returns.as_deref()))
                 });
-                candidates(
-                    ret.flatten().as_deref(),
-                    &lits,
-                    MAX_VALUES_PER_STUB,
-                    &[after, before],
-                )
-                .unwrap_or_else(|| vec![Value::Float(0.0), Value::Float(1.0)])
+                let ret = ret.flatten();
+                match kinds_of(&s).filter(|_| ret.is_none()) {
+                    Some(kinds) => values_of_kinds(&kinds, &lits, &[after, before]),
+                    None => {
+                        candidates(ret.as_deref(), &lits, MAX_VALUES_PER_STUB, &[after, before])
+                            .unwrap_or_else(|| vec![Value::Float(0.0), Value::Float(1.0)])
+                    }
+                }
             }
         };
         dims.push((s, "stub", values));
@@ -3015,6 +3192,33 @@ fn explore_round(
             by
         };
         let (asked_before, asked_after) = (asked(&run.before), asked(&run.after));
+        // Plain questions (`x == 200`, `x is None`, `bool(x)`) say what the
+        // value is. Where the answers both versions used fit one value,
+        // the versions may ask different ones (`x == 200` before, `x in
+        // (200, 204)` after): both runs then hold for that value.
+        let (settled, contradicting) =
+            settled_values(&run.before, &run.after, &asked_before, &asked_after);
+        // Only values both versions ask about: a settled value only one
+        // version asks about can still be a dependency the other replaced.
+        let asked_in = |by: &BTreeMap<String, BTreeSet<String>>, value: &str| {
+            by.keys().any(|v| related_values(v, value))
+        };
+        let shared: BTreeSet<&String> = settled
+            .iter()
+            .filter(|v| asked_in(&asked_before, v) && asked_in(&asked_after, v))
+            .collect();
+        let unsettled = |by: &BTreeMap<String, BTreeSet<String>>| {
+            let mut by = by.clone();
+            by.retain(|value, _| !shared.contains(value));
+            by
+        };
+        let (asked_before, asked_after) = (unsettled(&asked_before), unsettled(&asked_after));
+        // Answers no value can give in both versions (`x == 'dev'` in one,
+        // `x == 'prod'` in the other, both true): no input is like that,
+        // so the combination is no case.
+        if contradicting {
+            continue;
+        }
         // Each version relying on answers the other never asks for: one
         // outside dependency took the place of another (`search` before,
         // `finditer` after), and how their answers relate is not known.
@@ -3305,6 +3509,54 @@ fn related_values(a: &str, b: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
     };
     within(a, b) || within(b, a)
+}
+
+/// The outside values whose questions in both runs are all plain (see
+/// [`crate::model::QuestionFact`]) and answered so that one value fits
+/// them, with no question about a value read from them that is not; and
+/// whether the answers about some value contradict each other.
+fn settled_values(
+    before: &crate::model::SideRun,
+    after: &crate::model::SideRun,
+    asked_before: &BTreeMap<String, BTreeSet<String>>,
+    asked_after: &BTreeMap<String, BTreeSet<String>>,
+) -> (BTreeSet<String>, bool) {
+    let mut by_value: BTreeMap<&str, Vec<&crate::model::QuestionFact>> = BTreeMap::new();
+    for f in before.facts.iter().chain(&after.facts) {
+        by_value.entry(f.about.as_str()).or_default().push(f);
+    }
+    let mut fits = BTreeSet::new();
+    let mut contradicting = false;
+    for (value, facts) in &by_value {
+        match crate::model::facts_fit(facts) {
+            Some(true) => {
+                fits.insert(value.to_string());
+            }
+            Some(false) => contradicting = true,
+            None => {}
+        }
+    }
+    let plain = |value: &str, keys: &BTreeSet<String>| {
+        keys.iter().all(|k| {
+            by_value
+                .get(value)
+                .is_some_and(|facts| facts.iter().any(|f| f.key == *k))
+        })
+    };
+    let all: BTreeSet<&String> = asked_before.keys().chain(asked_after.keys()).collect();
+    let settled = all
+        .iter()
+        .filter(|value| {
+            all.iter().filter(|v| related_values(v, value)).all(|v| {
+                fits.contains(v.as_str())
+                    && [asked_before, asked_after]
+                        .iter()
+                        .all(|by| by.get(*v).is_none_or(|keys| plain(v, keys)))
+            })
+        })
+        .map(|v| (*v).clone())
+        .collect();
+    (settled, contradicting)
 }
 
 /// Whether the two versions asked different questions about one outside

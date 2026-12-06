@@ -7043,9 +7043,9 @@ def is_pem(key):
 /// Explore answers each question about an outside value on its own, so
 /// two questions about one value can get answers that do not fit together
 /// (`x != ""` false and `bool(x)` true). When the versions ask different
-/// questions about the same value, a difference between them is not
-/// evidence: such cases are UNKNOWN. The same question in both versions
-/// keeps its cases.
+/// questions about the same value, a difference between them is evidence
+/// only where the answers fit one value of the literal's type; other cases
+/// are UNKNOWN. The same question in both versions keeps its cases.
 #[test]
 fn reworded_questions_about_one_value_are_not_a_change() {
     let after = REWORDED_QUESTION
@@ -7095,11 +7095,14 @@ fn reworded_questions_about_one_value_are_not_a_change() {
     };
     let is_url = entry("m.is_url");
     assert_eq!(is_url["counts"]["output_changed"], 0, "{is_url}");
-    assert_eq!(
-        is_url["counts"]["unknown"].as_u64().unwrap() as usize,
-        is_url["cases"].as_array().unwrap().len(),
-        "{is_url}"
-    );
+    // Answers that fit one string (`x == ""` and `not x`) are compared;
+    // a false value that is not `""` would need another type: UNKNOWN.
+    for case in is_url["cases"].as_array().unwrap() {
+        if case["before"]["result"] != case["after"]["result"] {
+            assert_eq!(case["unknown"], true, "{case}");
+        }
+    }
+    assert!(is_url["counts"]["same"].as_u64().unwrap() > 0, "{is_url}");
     // A question about a value read from the outside value is about it
     // too: `"true" in v` and `v.strip().lower() == "true"`.
     let enabled = entry("m.enabled");
@@ -7640,4 +7643,120 @@ fn the_verify_prompt_lists_findings_and_code_of_both_versions() {
         &["--base", "HEAD~1", "--explore", "--no-html"],
     );
     assert!(again.status.success());
+}
+
+fn explored(dir: &std::path::Path, entry: &str) -> serde_json::Value {
+    let data = report(dir);
+    data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == entry)
+        .unwrap_or_else(|| panic!("{entry} is explored"))
+        .clone()
+}
+
+fn explore_ok(before: &str, after: &str) -> tempfile::TempDir {
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    out
+}
+
+#[test]
+fn membership_of_an_outside_value_asks_one_equality_per_item() {
+    let before = "import requests\n\n\ndef status(url):\n    resp = requests.get(url)\n    if resp.status_code == 200:\n        return 'ok'\n    return 'down'\n";
+    let after = before.replace("== 200", "in (200, 204)");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.status");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let names: Vec<&str> = entry["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"?requests.get()#1.status_code == 204"),
+        "{names:?}"
+    );
+    // 204 is the one status the change lets through.
+    let changed: Vec<&serde_json::Value> = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["output_changed"] == true)
+        .collect();
+    assert!(!changed.is_empty(), "{entry}");
+    for c in changed {
+        assert_eq!(
+            c["stubs"]["?requests.get()#1.status_code == 200"]["repr"],
+            "False"
+        );
+        assert_eq!(
+            c["stubs"]["?requests.get()#1.status_code == 204"]["repr"],
+            "True"
+        );
+        assert_eq!(c["before"]["result"]["repr"], "'down'");
+        assert_eq!(c["after"]["result"]["repr"], "'ok'");
+    }
+}
+
+#[test]
+fn answers_about_one_outside_value_fit_together() {
+    // The same checks in another order: no input changes the result. Both
+    // answers true (`mode == 'dev'` and `mode == 'prod'`) is no input, nor
+    // `bool(mode)` false with `mode == 'dev'` true.
+    let before = "import somelib\n\n\ndef mode():\n    m = somelib.load().mode\n    if m == 'dev':\n        return 1\n    if m == 'prod':\n        return 2\n    if not m:\n        return 0\n    return 3\n";
+    let after = "import somelib\n\n\ndef mode():\n    m = somelib.load().mode\n    if not m:\n        return 0\n    if m == 'prod':\n        return 2\n    if m == 'dev':\n        return 1\n    return 3\n";
+    let out = explore_ok(before, after);
+    let entry = explored(out.path(), "m.mode");
+    let counts = &entry["counts"];
+    assert_eq!(counts["output_changed"], 0, "{entry}");
+    assert_eq!(counts["error_changed"], 0, "{entry}");
+    assert_eq!(counts["unknown"], 0, "{entry}");
+    let results: std::collections::BTreeSet<String> = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["after"]["result"]["repr"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        results,
+        ["0", "1", "2", "3"].map(String::from).into(),
+        "{entry}"
+    );
+}
+
+#[test]
+fn stubs_of_analyzed_functions_have_the_kinds_they_return() {
+    // `_page_count` returns `int(...)` only: never a float or None.
+    let before = "import re\nfrom subprocess import PIPE, Popen\n\n\ndef _page_count(path):\n    proc = Popen(['pdfinfo', path], stdout=PIPE)\n    out, err = proc.communicate()\n    return int(re.search(r'Pages: (\\d+)', out.decode()).group(1))\n\n\ndef pages(path, first, last):\n    count = _page_count(path)\n    threads = min(4, count - first + 1)\n    return list(range(threads))\n";
+    let after = before.replace(
+        "    count = _page_count(path)",
+        "    if first > last:\n        return []\n    count = _page_count(path)",
+    );
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.pages");
+    let dim = entry["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "m._page_count")
+        .unwrap_or_else(|| panic!("a stub for _page_count: {entry}"));
+    let values = dim["values"].as_array().unwrap();
+    // The last value runs the real call.
+    for v in &values[..values.len() - 1] {
+        assert_eq!(v["type"], "int", "{dim}");
+    }
+    assert_eq!(entry["counts"]["error_changed"], 0, "{entry}");
 }

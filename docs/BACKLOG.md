@@ -4,6 +4,84 @@ Ideas and known gaps after v0.6, roughly by priority. Each item says why
 it matters; nothing here is promised. Pilots that found an item are in
 [PILOT.md](PILOT.md).
 
+## Usefulness on real pull requests
+
+From an outside review on three pull requests of an ML service (FastAPI,
+ONNX models, Azure, a DI framework), in order of value.
+
+- `partial` says nothing: it is set by unresolved calls and unparsed files
+  anywhere in the repository, so 98% of the pilot runs are partial
+  whatever the change (datalad: 14,425 unresolved call sites). Count only
+  what can affect the change: unresolved calls inside the scope, and an
+  unresolved call elsewhere only when its name matches a changed symbol
+  (`obj.predict(...)` with `predict` changed, a possible missing caller).
+  Show the rest, and the share of resolved calls, as information.
+- Completeness per change set ("complete for A and B, partial for C")
+  instead of one flag for the report; large pull requests with hundreds of
+  unresolved calls are then partial only where they are.
+- Test-only changes: Explore skips `tests/` by design, so such a change
+  gets a list of symbols and nothing else. Read the change statically:
+  removed `assert`s, changed expected literals, added `skip`/`xfail`,
+  weakened checks (`==` to `in`, a dropped `assertRaises`/`pytest.raises`),
+  and which production functions the changed tests call.
+- Web frameworks: resolve FastAPI `Depends(func)` to a call of `func`,
+  `include_router` and route registration; `getattr(obj, name)` where
+  `name` comes from a finite set of literals. Calls into Azure, database
+  and HTTP clients stay unmodeled, but show them as a boundary with an
+  outside library rather than as unknown.
+- Functions whose results come from an ML runtime (`onnxruntime`,
+  `torch`, `numpy` arrays) are 100% UNKNOWN, and that is by design (no
+  outside code runs). Say so in one reason per function ("depends on
+  onnxruntime.InferenceSession.run") and explore the pre- and
+  post-processing helpers that do not depend on the model on their own.
+- Notebooks (`.ipynb`): parse the code cells as a module. Configuration,
+  infrastructure and documentation changes have nothing to analyze; say
+  so in one line.
+
+## From the rerun of the 1667-repository pilot
+
+3,291 runs of the build after the R1-R3 fixes; the numbers are in
+[PILOT.md](PILOT.md).
+
+- Memory of the static phase on large repositories. On openmed (3,222
+  files, 50 MB of Python) each commit keeps about 0.9 GB of syntax trees,
+  0.7 GB of call graph and 1 GB of value flow for all 63,000 functions,
+  and PyCG needs 4.5 GB more while it runs (at `--pycg-cap 100`, 8 GB at
+  its default 1000); the peak is about 7 GB, and GPTQModel needs as much.
+  Build value flow only for the functions a run uses (scope, bundle,
+  interprocedural neighbours), keep call-graph ids interned, and run
+  both PyCG analyses before the snapshots are indexed. A memory limit
+  with a partial report would keep a pilot slot from being killed.
+- 43 runs still time out at 150 s (vllm, astropy, jedi, timm): most of
+  the time goes to PyCG.
+- Large scopes: a helper with 11,000 transitive callers (GPTQModel) gives
+  a 430 MB `analysis.json` even with the value-flow cap (`node_matches`
+  100 MB, CALLS edges 230 MB). Cap the caller graph kept in the report by
+  distance as the value flow is, and drop the edge `id`s and repeated
+  call-site records (about 40% of a snapshot).
+- The time budget (`--explore-seconds`) cut exploration in 37 runs (3,036
+  to 2,215 functions explored), without losing a finding in this pilot;
+  give the budget to functions by expected value (changed functions with
+  changed outputs first), not by order.
+- Unknown cases by rule, top: a function of the analyzed code inside the
+  result (24,600), different outside functions (14,200). Results that
+  hold functions could be compared by the source of the function.
+- Doubtful findings to check: `re` replaced by the third-party `regex`
+  module (arxiv, 2 findings) changes results only through placeholders;
+  `isinstance` answers about one outside value that do not fit together
+  (pysat); a stub `0` against `True` for the same question (frappe).
+  Each needs a rule for when a stub answer may differ between versions.
+- Same-error cases (both versions fail alike) are 36% of all cases: the
+  inputs contradict the types (`device='ZH'`, `filename=4096.0`).
+  Generate inputs from annotations and from how a parameter is used.
+- Multiple inheritance and method lookup order (MRO), `super()` along it,
+  classes with `__getattr__`/`__setattr__`, metaclasses and `__new__`
+  (about 18,000 functions not explored).
+- `bytes` methods and a quadratic trace (`s += "x"` 9,000 times records
+  the whole value each step).
+- The pilot scripts read `analysis.json` whole; a report of hundreds of
+  MB needs a streaming reader.
+
 ## Robustness and security
 
 Found by the audit after 0.6.0; what it fixed is in the changelog.

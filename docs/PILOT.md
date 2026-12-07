@@ -279,3 +279,38 @@ output and error changes (Qwen-MM-Plugins backends, a new `StealthMode`
 field in Twitch-Channel-Points-Miner's `BetSettings`, UFO's shell receiver)
 are real.
 
+
+## Rerun of all pilots: 1,667 projects, 3,291 commits
+
+Every repository of the earlier pilots, one or two pull-request commits
+each, against the parent commit with `--explore`, 150 s per run. The
+first run found the problems fixed in the changelog under "found by a
+pilot on 1667 repositories"; the second ran the fixed build on the same
+commits.
+
+| | First run | After the fixes |
+|---|---|---|
+| Finished (exit code 0) | 3,204 | 3,244 |
+| Timeouts at 150 s | 78 | 43 |
+| PyCG internal error (exit code 3) | 3 | 0 |
+| Killed (out of memory) | 6 | 3 |
+| UNKNOWN share | 43.0% | 41.2% |
+| UNKNOWN with results that hold outside values | 67.5% | 67.0% |
+| Runs with changes and no exploration | 681 | 641 |
+| Output / error changed cases | 4,770 / 4,114 | 4,731 / 2,741 |
+| Runs with output or error findings | 274 | 269 |
+
+The error changes fell by a third, almost all of it oauthlib's
+`raise self._must_implement(...)`, a false difference. Checked by hand
+after the fixes: lsassy, detect-secrets, youtu, AutoCVE and
+gaussian-splatting show real changes; FinRobot, lnbits and an arxiv slice
+were false and are fixed. The remaining problems (memory of the static
+phase, timeouts, the time budget, doubtful findings) are in
+[BACKLOG.md](BACKLOG.md).
+
+Three runs needed more memory than the pilot gave: datalad, where PyCG
+gave 858 possible targets for every decorated test and the report was
+2.3 GB (88 MB after the target cap), and openmed and GPTQModel (about
+50 MB of Python each), which needed 7.5 to 12.8 GB: PyCG and the
+indexed commits themselves. With `--pycg-cap auto` and a faster mapping
+of call sites both finish in under four minutes in about 7 GB.

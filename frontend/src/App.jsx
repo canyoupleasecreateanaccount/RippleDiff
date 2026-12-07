@@ -291,7 +291,7 @@ function Header({ report, sets, current, prompt, onPrompt }) {
       </div>
       <div className="rd-header-right">
         {prompt && <button type="button" onClick={onPrompt} data-testid="open-prompt">Check with an LLM</button>}
-        <span className={`rd-badge ${report.completeness.static_status === 'complete' ? 'b-same' : 'b-unknown'}`} title={report.completeness.reasons.join('\n')}>
+        <span className={`rd-badge ${report.completeness.static_status === 'complete' ? 'b-same' : 'b-unknown'}`} title={[...report.completeness.reasons, ...(report.completeness.notes || []).map((n) => `elsewhere: ${n}`)].join('\n')}>
           analysis {report.completeness.static_status}
         </span>
         <span className="rd-muted rd-warn">Contains source code and values from the repository. Share it like the code itself. Static impact is not a verification of runtime behavior.</span>

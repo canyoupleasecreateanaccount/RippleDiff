@@ -2905,39 +2905,70 @@ impl<'s> Interp<'s> {
     /// generator runs up to its `yield`, the body runs there, and an
     /// exception from the body is raised at the `yield`, as Python does.
     /// `None` when the manager is not such a call.
-    /// `async with` on asyncio primitives and `nullcontext`; other
-    /// asynchronous managers are outside the subset.
+    /// `async with` on an `@asynccontextmanager` function of the analyzed
+    /// code, asyncio primitives and `nullcontext`; a manager from outside
+    /// the analyzed code or an unknown one gives the `as` target an external
+    /// or unknown value, as `with` does. Other asynchronous managers are
+    /// outside the subset.
     fn async_with(&mut self, f: &mut Frame<'s>, s: &'s ast::StmtWith, depth: usize) -> R<Ctl> {
+        if let [item] = s.items.as_slice()
+            && let Some(ctl) = self.with_contextmanager(f, item, &s.body, depth, true)?
+        {
+            return Ok(ctl);
+        }
         let mut held = Vec::new();
         let mut blocked = None;
         for item in &s.items {
-            let Some(cm) = self.eval(f, &item.context_expr, depth)? else {
-                blocked = Some(
-                    "async with on an unknown object is outside the simulation subset".to_string(),
-                );
-                break;
-            };
+            let stubbed_before = self.stub_calls.len();
+            let cm = self.eval(f, &item.context_expr, depth)?;
+            // A stub value Explore made up for a call that returns the
+            // manager is not the manager: it is unknown.
+            let cm = cm.filter(|cm| {
+                !(matches!(item.context_expr, Expr::Call(_))
+                    && self.stub_calls.len() > stubbed_before
+                    && !matches!(cm, Value::Object(o) if asyncprim::is_primitive(&o.class)
+                        || o.class == "contextlib.nullcontext"))
+            });
             let entered = match &cm {
-                Value::Object(o) if asyncprim::is_primitive(&o.class) => {
-                    match asyncprim::enter(o) {
-                        Ok(v) => {
-                            held.push(o.clone());
-                            Some(v)
-                        }
-                        Err(why) => {
-                            blocked = Some(why.to_string());
-                            break;
+                // `async with httpx.AsyncClient() as client`: an external
+                // value; an unknown manager gives an unknown one. Either is
+                // assumed not to suppress exceptions.
+                Some(Value::Object(o)) if value::is_placeholder(&o.class) => {
+                    self.notes.insert(
+                        "an unknown context manager is assumed not to suppress exceptions".into(),
+                    );
+                    self.external_on(o, ".__aenter__", &[], &[])
+                }
+                None => {
+                    self.notes.insert(
+                        "an unknown context manager is assumed not to suppress exceptions".into(),
+                    );
+                    None
+                }
+                Some(cm) => match cm {
+                    Value::Object(o) if asyncprim::is_primitive(&o.class) => {
+                        match asyncprim::enter(o) {
+                            Ok(v) => {
+                                held.push(o.clone());
+                                Some(v)
+                            }
+                            Err(why) => {
+                                blocked = Some(why.to_string());
+                                break;
+                            }
                         }
                     }
-                }
-                Value::Object(o) if o.class == "contextlib.nullcontext" => o.get("enter_result"),
-                other => {
-                    blocked = Some(format!(
-                        "async with on a {} is outside the simulation subset",
-                        other.type_name()
-                    ));
-                    break;
-                }
+                    Value::Object(o) if o.class == "contextlib.nullcontext" => {
+                        o.get("enter_result")
+                    }
+                    other => {
+                        blocked = Some(format!(
+                            "async with on a {} is outside the simulation subset",
+                            other.type_name()
+                        ));
+                        break;
+                    }
+                },
             };
             if let Some(target) = &item.optional_vars
                 && let Some(ctl) = self.assign(f, target, entered, depth)?
@@ -2990,20 +3021,25 @@ impl<'s> Interp<'s> {
     }
 
     /// A generator function whose only decorator is
-    /// `contextlib.contextmanager`.
+    /// `contextlib.contextmanager`, or an asynchronous one whose only
+    /// decorator is `contextlib.asynccontextmanager`.
     fn is_contextmanager_fn(&self, symbol: &str) -> bool {
         self.snap.function(symbol).is_some_and(|(def, _, _)| {
             let [d] = def.decorator_list.as_slice() else {
                 return false;
             };
+            let wanted = if def.is_async {
+                "contextlib.asynccontextmanager"
+            } else {
+                "contextlib.contextmanager"
+            };
             is_generator(&def.body)
-                && !def.is_async
                 && dotted(&d.expression).is_some_and(|p| {
                     let module_name = self.snap.module_of(symbol).unwrap_or_default();
                     self.snap
                         .enums()
                         .resolve(module_name, &p)
-                        .is_some_and(|full| full == "contextlib.contextmanager")
+                        .is_some_and(|full| full == wanted)
                 })
         })
     }
@@ -3050,7 +3086,13 @@ impl<'s> Interp<'s> {
         );
         self.cm_pending = Some(index);
         self.raw_next = true;
+        // An `@asynccontextmanager` runs as `async with`: now.
+        self.run_coroutine = self
+            .snap
+            .function(symbol)
+            .is_some_and(|(def, _, _)| def.is_async);
         let r = self.invoke(symbol, binding, 1);
+        self.run_coroutine = false;
         self.cm_pending = None;
         self.raw_next = false;
         let Some(hook) = self.cm_hooks.pop().flatten() else {
@@ -3068,12 +3110,14 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// `is_async`: an `async with` and an `@asynccontextmanager` function.
     fn with_contextmanager(
         &mut self,
         f: &mut Frame<'s>,
         item: &'s ast::WithItem,
         body: &'s [Stmt],
         depth: usize,
+        is_async: bool,
     ) -> R<Option<Ctl>> {
         let Expr::Call(call) = &item.context_expr else {
             return Ok(None);
@@ -3087,7 +3131,13 @@ impl<'s> Interp<'s> {
         {
             return Ok(None);
         }
-        let is_cm = |me: &Self, symbol: &str| me.is_contextmanager_fn(symbol);
+        let is_cm = |me: &Self, symbol: &str| {
+            me.is_contextmanager_fn(symbol)
+                && me
+                    .snap
+                    .function(symbol)
+                    .is_some_and(|(def, _, _)| def.is_async == is_async)
+        };
         // The generator function, and `self` for a method.
         let (symbol, receiver) = match call.func.as_ref() {
             Expr::Name(n) if !shadowed(f, n.id.as_str()) => {
@@ -3163,7 +3213,10 @@ impl<'s> Interp<'s> {
         }));
         self.cm_pending = Some(index);
         self.raw_next = true;
+        // `async with` awaits the manager: the generator runs now.
+        self.run_coroutine = is_async;
         let r = self.invoke(&symbol, Binding::Call { args, kwargs }, depth + 1);
+        self.run_coroutine = false;
         self.cm_pending = None;
         self.raw_next = false;
         let hook = self.cm_hooks.pop().flatten();
@@ -3811,7 +3864,8 @@ impl<'s> Interp<'s> {
                 },
                 Stmt::With(s) => {
                     if let [item] = s.items.as_slice()
-                        && let Some(ctl) = self.with_contextmanager(f, item, &s.body, depth)?
+                        && let Some(ctl) =
+                            self.with_contextmanager(f, item, &s.body, depth, false)?
                     {
                         match ctl {
                             Ctl::Normal => continue,

@@ -2597,39 +2597,63 @@ pub fn same_known_parts(a: &Value, b: &Value) -> Option<bool> {
     }
 }
 
-/// `after` equals `before` except for attributes that only `after` sets on
-/// objects of the same class (a new `__init__` that adds `self._extra`).
-/// Code of the old version cannot read such attributes, so they are not a
-/// change of the value; an attribute only `before` has still is.
-pub fn same_but_added_attrs(before: &Value, after: &Value) -> bool {
-    fn walk(b: &Value, a: &Value, depth: usize) -> bool {
+/// Whether `after` equals `before` except for attributes that only `after`
+/// sets on objects of the same class (a new `__init__` that adds
+/// `self._extra`). Code of the old version cannot read such attributes, so
+/// they are not a change of the value; an attribute only `before` has
+/// still is. Values from outside the analyzed code compare as in
+/// `same_known_parts`: `None` when the rest is equal but such a value may
+/// differ.
+pub fn same_but_added_attrs(before: &Value, after: &Value) -> Option<bool> {
+    fn all(items: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+        let mut out = Some(true);
+        for r in items {
+            match r {
+                Some(false) => return Some(false),
+                None => out = None,
+                Some(true) => {}
+            }
+        }
+        out
+    }
+    fn walk(b: &Value, a: &Value, depth: usize) -> Option<bool> {
         if depth > 32 {
-            return b.same(a);
+            return same_known_parts(b, a);
         }
         let seq = |x: &[Value], y: &[Value]| {
-            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| walk(p, q, depth + 1))
+            if x.len() != y.len() {
+                return Some(false);
+            }
+            all(x.iter().zip(y).map(|(p, q)| walk(p, q, depth + 1)))
         };
         match (b, a) {
             (Value::Object(x), Value::Object(y))
                 if x.class == y.class && !is_external(&x.class) =>
             {
                 let (xa, ya) = (x.attrs.borrow(), y.attrs.borrow());
-                xa.iter().all(|(k, v)| {
+                all(xa.iter().map(|(k, v)| {
                     ya.iter()
                         .find(|(k2, _)| k2 == k)
-                        .is_some_and(|(_, w)| walk(v, w, depth + 1))
-                })
+                        .map_or(Some(false), |(_, w)| walk(v, w, depth + 1))
+                }))
             }
             (Value::List(x), Value::List(y)) if x.kind == y.kind => seq(&x.borrow(), &y.borrow()),
             (Value::Tuple(x), Value::Tuple(y)) => seq(x, y),
             (Value::Dict(x), Value::Dict(y)) => {
                 let (x, y) = (x.borrow(), y.borrow());
-                x.len() == y.len()
-                    && x.iter()
+                if x.len() != y.len()
+                    || x.iter()
                         .zip(y.iter())
-                        .all(|((ka, va), (kb, vb))| ka.same(kb) && walk(va, vb, depth + 1))
+                        .any(|((ka, _), (kb, _))| !ka.same(kb))
+                {
+                    return Some(false);
+                }
+                all(x
+                    .iter()
+                    .zip(y.iter())
+                    .map(|((_, va), (_, vb))| walk(va, vb, depth + 1)))
             }
-            _ => b.same(a),
+            _ => same_known_parts(b, a),
         }
     }
     walk(before, after, 0)

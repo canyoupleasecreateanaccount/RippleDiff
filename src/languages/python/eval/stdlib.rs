@@ -1016,11 +1016,31 @@ impl Interp<'_> {
                 }
             }
             "json.loads" => {
-                let [Value::Str(s)] = args.as_slice() else {
-                    return Ok(
-                        self.unknown("json.loads() of a non-str is outside the simulation subset")
-                    );
+                let text = match args.as_slice() {
+                    [Value::Str(s)] => s.to_string(),
+                    // `json.loads(resp.content)`: UTF-8 bytes without a BOM
+                    // or NULs (which select UTF-16 or UTF-32) parse as text.
+                    [Value::Bytes(b)]
+                        if !b.starts_with(&[0xEF, 0xBB, 0xBF])
+                            && !b.starts_with(&[0xFF, 0xFE])
+                            && !b.starts_with(&[0xFE, 0xFF])
+                            && !b.iter().take(4).any(|&c| c == 0)
+                            && std::str::from_utf8(b).is_ok() =>
+                    {
+                        String::from_utf8_lossy(b).into_owned()
+                    }
+                    // `json.loads(resp.text)` on a value from outside the
+                    // analyzed code: what it holds comes from outside too.
+                    [v @ Value::Object(o)] if value::is_placeholder(&o.class) => {
+                        return Ok(self.external_call("json.loads", &[Some(v.clone())], &[]));
+                    }
+                    _ => {
+                        return Ok(self.unknown(
+                            "json.loads() of a non-str is outside the simulation subset",
+                        ));
+                    }
                 };
+                let s = text.as_str();
                 match JsonParser::new(s).document() {
                     Ok(v) => Ok(Some(v)),
                     Err(msg) if msg.starts_with("a lone surrogate") => Ok(self.unknown(msg)),

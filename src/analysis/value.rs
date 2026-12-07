@@ -48,6 +48,9 @@ pub struct FlowGraph {
     pub functions: BTreeSet<String>,
     /// Call nodes with no modeled callee (external, class, unresolved).
     pub opaque_calls: BTreeSet<String>,
+    /// Value nodes written to an attribute or item (see `FunctionFlow`).
+    #[serde(skip)]
+    pub escapes: BTreeSet<String>,
     /// Node ids by function, built on first use once the graph is complete.
     #[serde(skip)]
     by_function: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>>,

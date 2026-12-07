@@ -74,7 +74,20 @@ pub struct FunctionFlow {
     pub params: Vec<(String, String, ParamKind)>,
     pub incomplete: BTreeSet<String>,
     pub approximations: BTreeSet<String>,
+    /// Value nodes written to an attribute or item: a value that reaches
+    /// one goes on in state the flow does not follow.
+    pub escapes: BTreeSet<String>,
 }
+
+/// Reason for a write into an attribute or item; where it matters is told
+/// by `FunctionFlow::escapes`.
+pub const ATTRIBUTE_WRITE: &str = "attribute or subscript write (possible effect, not tracked)";
+/// Reason for `del obj.attr` or `del items[key]`: it removes a value, so it
+/// does not hide where values go.
+pub const DELETE: &str = "del of attribute or subscript (possible effect)";
+/// Reason for a comprehension or lambda: its flow is approximated by
+/// joining its parts, so it can only add flow, never hide it.
+pub const APPROXIMATED: &str = "comprehension or lambda (own scope) approximated";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParamKind {
@@ -115,6 +128,43 @@ fn child_exprs(expr: &Expr) -> Vec<&Expr> {
     c.0
 }
 
+/// Assignment expressions in evaluation order (inner ones first), not
+/// those in a lambda, which bind in the lambda's own scope.
+struct NamedExprs<'a>(Vec<&'a ruff_python_ast::ExprNamed>);
+
+impl<'a> Visitor<'a> for NamedExprs<'a> {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if matches!(expr, Expr::Lambda(_)) {
+            return;
+        }
+        walk_expr(self, expr);
+        if let Expr::Named(n) = expr {
+            self.0.push(n);
+        }
+    }
+}
+
+/// The expressions a statement evaluates before anything else, where an
+/// assignment expression binds for the rest of the statement and after
+/// (the tests of `elif` branches run later, only when reached).
+fn own_exprs(stmt: &Stmt) -> Vec<&Expr> {
+    match stmt {
+        Stmt::Expr(e) => vec![&e.value],
+        Stmt::Assign(a) => vec![&a.value],
+        Stmt::AnnAssign(a) => a.value.iter().map(|v| v.as_ref()).collect(),
+        Stmt::AugAssign(a) => vec![&a.value],
+        Stmt::Return(r) => r.value.iter().map(|v| v.as_ref()).collect(),
+        Stmt::If(i) => vec![&i.test],
+        Stmt::While(w) => vec![&w.test],
+        Stmt::For(f) => vec![&f.iter],
+        Stmt::With(w) => w.items.iter().map(|i| &i.context_expr).collect(),
+        Stmt::Assert(a) => std::iter::once(a.test.as_ref())
+            .chain(a.msg.as_deref())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 struct Builder<'a> {
     symbol: &'a str,
     prefix: &'a str,
@@ -122,6 +172,9 @@ struct Builder<'a> {
     root: AnyNodeRef<'a>,
     flow: FunctionFlow,
     guards: Vec<String>,
+    /// Assignment expressions (`(m := f(x))`) bound before their
+    /// statement's own expressions are read, with their value nodes.
+    walrus: std::collections::HashMap<TextRange, String>,
 }
 
 /// Outcome of a block: the state at its normal end (`None` if every path
@@ -307,11 +360,17 @@ impl<'a> Builder<'a> {
             | Expr::SetComp(_)
             | Expr::DictComp(_)
             | Expr::Generator(_) => {
-                self.flow
-                    .incomplete
-                    .insert("comprehension or lambda (own scope) approximated".into());
+                self.flow.incomplete.insert(APPROXIMATED.into());
                 for c in child_exprs(expr) {
                     self.uses(c, consumer, slot.clone(), state);
+                }
+            }
+            // Bound with its statement (see `bind_walrus`): its value
+            // node is what the expression gives.
+            Expr::Named(_) if self.walrus.contains_key(&expr.range()) => {
+                if let Some(c) = consumer {
+                    let id = self.walrus[&expr.range()].clone();
+                    self.def_use(&id, c, slot);
                 }
             }
             Expr::Named(_) => {
@@ -330,6 +389,22 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Bind the assignment expressions of a statement's own expressions
+    /// (`if (m := pattern.match(s)):`), in evaluation order, before the
+    /// statement reads them.
+    fn bind_walrus(&mut self, stmt: &Stmt, state: &mut State) {
+        let mut found = NamedExprs(Vec::new());
+        for e in own_exprs(stmt) {
+            found.visit_expr(e);
+        }
+        for n in found.0 {
+            let id = self.expr_node(&n.value, self.snippet(n.target.range()));
+            self.uses(&n.value, Some(&id), None, state);
+            self.bind(&n.target, &id, state);
+            self.walrus.insert(n.range(), id);
+        }
+    }
+
     /// Bind assignment targets to the node that produced the value.
     fn bind(&mut self, target: &Expr, node: &str, state: &mut State) {
         match target {
@@ -340,9 +415,8 @@ impl<'a> Builder<'a> {
             Expr::List(l) => l.elts.iter().for_each(|e| self.bind(e, node, state)),
             Expr::Starred(s) => self.bind(&s.value, node, state),
             Expr::Attribute(_) | Expr::Subscript(_) => {
-                self.flow
-                    .incomplete
-                    .insert("attribute or subscript write (possible effect, not tracked)".into());
+                self.flow.incomplete.insert(ATTRIBUTE_WRITE.into());
+                self.flow.escapes.insert(node.to_owned());
                 // The written object is read to perform the write.
                 self.uses(target, None, None, state);
             }
@@ -361,6 +435,7 @@ impl<'a> Builder<'a> {
         for stmt in body {
             let Some(current) = state.clone() else { break };
             let mut s = current;
+            self.bind_walrus(stmt, &mut s);
             match stmt {
                 Stmt::Assign(a) => {
                     let label = a
@@ -592,9 +667,7 @@ impl<'a> Builder<'a> {
                         if let Expr::Name(n) = t {
                             s.remove(n.id.as_str());
                         } else {
-                            self.flow
-                                .incomplete
-                                .insert("del of attribute or subscript (possible effect)".into());
+                            self.flow.incomplete.insert(DELETE.into());
                         }
                     }
                 }
@@ -689,6 +762,7 @@ pub(super) fn build(
         root,
         flow: FunctionFlow::default(),
         guards: Vec::new(),
+        walrus: std::collections::HashMap::new(),
     };
     let mut state = State::new();
     let p = &def.parameters;

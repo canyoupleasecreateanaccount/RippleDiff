@@ -397,6 +397,9 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
                 format!("record:{full}")
             }
             _ => match *parts.last().unwrap_or(&"?") {
+                // A bare `dict` (`cfg: dict`): str keys, values of any kind,
+                // and the shapes its reads (`cfg.get("debug")`) show.
+                "dict" | "Dict" | "Mapping" | "MutableMapping" => r#"dict:["str","?"]"#.to_owned(),
                 // Protocols that int/float satisfy.
                 "SupportsInt" | "SupportsIndex" => "int".to_owned(),
                 "SupportsFloat" => "float".to_owned(),

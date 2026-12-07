@@ -1126,6 +1126,7 @@
       "required": [
         "static_status",
         "reasons",
+        "notes",
         "before",
         "after"
       ],
@@ -1137,6 +1138,14 @@
           ]
         },
         "reasons": {
+          "description": "What can make the analysis of this change incomplete; the status is partial when there is any.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notes": {
+          "description": "Gaps elsewhere in the repository (unresolved calls, unanalyzed files, value flow) that cannot reach the change.",
           "type": "array",
           "items": {
             "type": "string"

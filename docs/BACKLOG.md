@@ -9,13 +9,6 @@ it matters; nothing here is promised. Pilots that found an item are in
 From an outside review on three pull requests of an ML service (FastAPI,
 ONNX models, Azure, a DI framework), in order of value.
 
-- `partial` says nothing: it is set by unresolved calls and unparsed files
-  anywhere in the repository, so 98% of the pilot runs are partial
-  whatever the change (datalad: 14,425 unresolved call sites). Count only
-  what can affect the change: unresolved calls inside the scope, and an
-  unresolved call elsewhere only when its name matches a changed symbol
-  (`obj.predict(...)` with `predict` changed, a possible missing caller).
-  Show the rest, and the share of resolved calls, as information.
 - Completeness per change set ("complete for A and B, partial for C")
   instead of one flag for the report; large pull requests with hundreds of
   unresolved calls are then partial only where they are.
@@ -37,6 +30,54 @@ ONNX models, Azure, a DI framework), in order of value.
 - Notebooks (`.ipynb`): parse the code cells as a module. Configuration,
   infrastructure and documentation changes have nothing to analyze; say
   so in one line.
+
+## From the FastAPI and ML pilot
+
+100 repositories (51 FastAPI, 28 ML, 21 both), two commits each; the
+numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
+
+- New code (76 of 200 runs): added functions have no old version, so only
+  their callers are explored, and new code often has none yet (a new
+  route, a new tool). Run the new version alone on generated inputs and
+  report what it raises (`TypeError` on `None`, `KeyError` on a missing
+  key), clearly as "new code", not as a difference.
+- Module- and class-level changes no explorable function uses (68 and 60
+  runs): constants, settings classes, pydantic models, `Enum` members.
+  Say which functions read the changed name, even if none can be
+  explored, and compare the changed value itself (a constant's old and
+  new value, a model's fields).
+- Changed tests (67 runs, 1,476 functions skipped): the "test-only
+  changes" item above.
+- Value flow (`partial` in 75 of 198 runs after the fixes): `global` and
+  `nonlocal` (24 runs), `match` (6 runs), `:=` in an `elif` test.
+- Names of unresolved calls (`partial` in 83 runs): generic names (`run`,
+  `app`, `main`, `get`, `call`) of changed functions match many calls on
+  parameters a framework fills. Narrow by the number of arguments, by
+  keyword names the function does not take, or by the class the
+  parameter is annotated with.
+- Framework types only passed on (`request: Request`, `app: FastAPI`,
+  `db: AsyncSession`, `path: Path`, `x: ndarray`; 30 runs): when the
+  function reads no attributes of the parameter, give it an opaque value
+  from outside instead of skipping the function.
+- Route handlers defined inside factories (`def create_app(): app =
+  FastAPI(); @app.get("/") def index(): ...`, `create_mcp_server`): the
+  nested functions are explored through the factory, which never calls
+  them. Run them with the factory's locals instead.
+- Class decorators that register the class and return it
+  (`@register_dataset`, `@register_provider`) and unsupported base
+  classes (11 runs) make every method unexplorable; a decorator of the
+  analyzed code that returns its argument is an identity.
+- Module-level names changed at import time beyond loggers (`app`,
+  `settings`, `config`, `STORE`, a compiled `re` pattern): 16 runs. A
+  compiled pattern or a `Path` is not changed by its method calls.
+- The `repr` of a function or generator in a value (11 runs, 1,300
+  cases): find where it comes from (a key built with `f"{func}"`, a
+  default `repr` of an object holding a callback) and use the function's
+  qualified name where Python's output does not depend on the address.
+- Results that are not comparable (49 runs, 3,400 cases): mostly values
+  from outside made by different calls in the two versions.
+- Large monorepos: hertz-ai/HARTOS timed out twice at 150 s and was
+  killed once at 3 GB.
 
 ## From the rerun of the 1667-repository pilot
 
@@ -186,7 +227,7 @@ goal is 30%. The sixth pilot ranks the first reason a run became unknown
   `urllib.parse`, `pathlib.Path`, `array`; `sort_keys` with keys of mixed
   kinds (CPython's error text depends on its sort's comparison order).
 - `asyncio` beyond `sleep` and the primitives of one task (`gather`,
-  tasks), `async for`, `@asynccontextmanager`.
+  tasks), `async for`.
 - Subclasses of builtin types (`class S(str)`), `__mro__`, classes defined
   inside functions, `setattr` on classes, `__getattr__`.
 - Descriptors: `__delete__`, `property(fget)` assigned in a class body

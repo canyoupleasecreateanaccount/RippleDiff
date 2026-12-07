@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::value;
-use crate::languages::python::{self, Side};
+use crate::languages::python::{self, Side, flow};
 use crate::model::{self};
 use crate::model::{
     AnalysisReport, Analyzer, ChangeStatus, Comparison, ComparisonMode, Completeness, Diagnostic,
@@ -16,6 +16,8 @@ use crate::model::{
     ValueNode,
 };
 use crate::{analysis, diff, git, report, simulation};
+
+mod completeness;
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_INPUT: i32 = 2;
@@ -476,6 +478,10 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     // Value and control impact (v0.2).
     let mut value_impacts = Vec::new();
     let mut scope_before: BTreeSet<String> = BTreeSet::new();
+    // Functions and value nodes the changed values reach, per snapshot.
+    let mut reached_before: BTreeSet<String> = BTreeSet::new();
+    let mut reached_after: BTreeSet<String> = BTreeSet::new();
+    let mut reached_nodes: BTreeSet<String> = BTreeSet::new();
     let mut scope_after: BTreeSet<String> = BTreeSet::new();
     let mut flow_truncated = false;
     for (c, impact) in changed.iter().zip(impacts.iter_mut()) {
@@ -618,6 +624,14 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         };
         let before_nodes = nodes(&before, &tb, &mut scope_before);
         let after_nodes = nodes(&after, &ta, &mut scope_after);
+        reached_before.extend(before_nodes.iter().map(|n| n.function.clone()));
+        reached_after.extend(after_nodes.iter().map(|n| n.function.clone()));
+        reached_nodes.extend(
+            before_nodes
+                .iter()
+                .chain(&after_nodes)
+                .map(|n| n.id.clone()),
+        );
         value_impacts.push(ValueImpact {
             changed_symbol: c.symbol.clone(),
             before: before_nodes,
@@ -633,14 +647,30 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         }
     }
     let call_changes = diff::call_changes(&before.graph, &after.graph);
-    let mut scope_incomplete = 0;
-    for (side, snap, scope) in [
-        (Side::Before, &before, &scope_before),
-        (Side::After, &after, &scope_after),
+    let changed_symbols: BTreeSet<String> = changed.iter().map(|c| c.symbol.clone()).collect();
+    // Value flow that is not fully modeled matters where the changed values
+    // go: a construct the flow does not model (match, global, some `:=`, a loop
+    // without a fixpoint) in a changed function or one the changed values
+    // reach, and a write of a changed value into an attribute or item.
+    // Approximated comprehensions only add flow, and writes of other values
+    // and `del` of items hide nothing about the change: those, and
+    // everything elsewhere in the scope, are only noted.
+    let mut flow_affecting: BTreeSet<&str> = BTreeSet::new();
+    let mut flow_elsewhere: BTreeSet<&str> = BTreeSet::new();
+    for (side, snap, scope, reached) in [
+        (Side::Before, &before, &scope_before, &reached_before),
+        (Side::After, &after, &scope_after, &reached_after),
     ] {
         for function in scope {
             if let Some(reasons) = snap.flow.incomplete.get(function) {
-                scope_incomplete += 1;
+                let gap = reasons.iter().any(|r| {
+                    ![flow::ATTRIBUTE_WRITE, flow::APPROXIMATED, flow::DELETE].contains(&r.as_str())
+                });
+                if gap && (changed_symbols.contains(function) || reached.contains(function)) {
+                    flow_affecting.insert(function);
+                } else {
+                    flow_elsewhere.insert(function);
+                }
                 diagnostics.push(Diagnostic {
                     code: "RD401",
                     severity: Severity::Info,
@@ -654,25 +684,49 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             }
         }
     }
-
-    let mut reasons = Vec::new();
-    let failures = before_counts.parse_failures + after_counts.parse_failures;
-    if failures > 0 {
-        reasons.push(format!("{failures} Python file(s) could not be parsed"));
+    flow_elsewhere.retain(|f| !flow_affecting.contains(f));
+    let mut written_in: BTreeSet<&str> = BTreeSet::new();
+    let mut written = 0usize;
+    for (snap, prefix) in [(&before, "b:"), (&after, "a:")] {
+        for id in reached_nodes
+            .iter()
+            .filter(|id| id.starts_with(prefix) && snap.flow.escapes.contains(*id))
+        {
+            written += 1;
+            if let Some(n) = snap.flow.nodes.get(id) {
+                written_in.insert(n.function.as_str());
+            }
+        }
     }
-    let skipped = before_counts.skipped_files + after_counts.skipped_files;
-    if skipped > 0 {
+    let coverage = completeness::Coverage::new(
+        &changed,
+        &impacts,
+        (&before, &before_snap),
+        (&after, &after_snap),
+        &diagnostics,
+    );
+
+    let mut reasons = coverage.reasons.clone();
+    let mut notes = coverage.notes.clone();
+    if written > 0 {
+        let names: Vec<&str> = written_in.iter().take(5).copied().collect();
         reasons.push(format!(
-            "{skipped} Python file(s) skipped (symlink, submodule, size or path)"
+            "changed values are written to an attribute or item at {written} place(s) in {} function(s) ({}{}), and the flow does not follow them from there",
+            written_in.len(),
+            names.join(", "),
+            if written_in.len() > 5 { ", ..." } else { "" }
         ));
     }
-    let unresolved = before_counts.unresolved_calls + after_counts.unresolved_calls;
-    if unresolved > 0 {
-        reasons.push(format!("{unresolved} call site(s) with unresolved targets"));
-    }
-    if scope_incomplete > 0 {
+    if !flow_affecting.is_empty() {
         reasons.push(format!(
-            "value flow not fully modeled in {scope_incomplete} function(s) in scope (see RD401)"
+            "value flow not modeled (match, global or nonlocal, `:=` in an `elif` test, a loop without a fixpoint) in {} function(s) the changed values reach (see RD401)",
+            flow_affecting.len()
+        ));
+    }
+    if !flow_elsewhere.is_empty() {
+        notes.push(format!(
+            "value flow approximated or not fully modeled in {} function(s) in scope, where it does not hide where the changed values go (see RD401)",
+            flow_elsewhere.len()
         ));
     }
     if flow_truncated {
@@ -909,7 +963,6 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         diagnostics.sort();
         diagnostics.dedup();
     }
-    let changed_symbols: BTreeSet<String> = changed.iter().map(|c| c.symbol.clone()).collect();
     let keep_before: BTreeSet<String> = scope_before.union(&changed_symbols).cloned().collect();
     let keep_after: BTreeSet<String> = scope_after.union(&changed_symbols).cloned().collect();
     // The report carries the flow nodes of the functions nearest to the
@@ -1021,6 +1074,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 StaticStatus::Partial
             },
             reasons,
+            notes,
             before: before_counts,
             after: after_counts,
         },

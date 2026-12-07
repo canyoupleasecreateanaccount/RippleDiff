@@ -7,7 +7,7 @@ Screenshots of the checkout fixture report (one change set, four scenarios) and 
 ![Annotated change set page](images/report-annotated.png)
 
 1. **Comparison and navigation**: the two commits compared and the mode (merge-base or direct); the link back to the overview and the current change set.
-2. **Analysis status and warning**: `complete` or `partial` (hover for reasons); the report contains repository code and values.
+2. **Analysis status and warning**: `complete` or `partial` (hover for the reasons, and for gaps elsewhere in the repository that cannot reach the change); the report contains repository code and values.
 3. **Changed symbols** in this change set, with a status filter. Clicking one selects it for the graph and the callers list.
 4. **Callers** of the selected symbol: `proven` (uses the returned value), `none` (only calls it), `unknown` (flow not fully modeled), with a filter. Clicking a caller shows it in the graph and the inspector.
 5. **Call changes**: call relations added or removed between the two commits.

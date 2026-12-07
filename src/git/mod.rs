@@ -20,6 +20,7 @@
 //! `git_command` does. A repository found in a parent directory of `--repo`
 //! is still refused.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -171,6 +172,9 @@ pub fn merge_base(repo: &Path, base: &str, head: &str) -> Result<String> {
 pub struct ExportStats {
     pub python_files: u64,
     pub skipped: Vec<(String, String)>,
+    /// Object id of every `.py` entry, skipped ones included: tells which
+    /// files the comparison changed.
+    pub objects: BTreeMap<String, String>,
 }
 
 /// A snapshot of the `.py` files of one commit, written to a private
@@ -238,6 +242,7 @@ pub fn export_python(repo: &Path, sha: &str) -> Result<Snapshot> {
         if !path.ends_with(".py") {
             continue;
         }
+        stats.objects.insert(path.to_owned(), (*object).to_owned());
         let reason = match (*mode, *kind) {
             ("120000", _) => Some("symbolic link (not followed)".to_owned()),
             (_, "commit") => Some("submodule (not traversed)".to_owned()),

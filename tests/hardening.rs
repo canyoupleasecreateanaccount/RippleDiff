@@ -129,7 +129,7 @@ fn assert_skipped_as_unparsed(res: &Output, out: &Path, what: &str) {
     assert_eq!(res.status.code(), Some(0), "{what}: {}", text(&res.stderr));
     let stdout = text(&res.stdout);
     assert!(
-        stdout.contains("1 Python file(s) could not be parsed"),
+        stdout.contains("1 Python file(s) changed by this comparison could not be analyzed"),
         "{what}: {stdout}"
     );
     let report = report(out);

@@ -1111,7 +1111,9 @@ fn module_state(
         let range = [u32::from(r.start()), u32::from(r.end())];
         match module_object(value, aliases, &lit) {
             // An object something changes at import time is not rebuilt.
-            Some(_) if changed.contains(name) => {
+            // A logger configured or used then (`logger.setLevel()`,
+            // `logger.info()`) is still the same opaque logger.
+            Some(o) if changed.contains(name) && o.class != "logging.getLogger" => {
                 skipped.insert(name.to_owned());
             }
             Some(o) => {

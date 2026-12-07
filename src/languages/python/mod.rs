@@ -1795,6 +1795,8 @@ pub fn analyze(
             let mut callsite_ids: HashMap<String, String> = HashMap::new();
             let mut unresolved = Vec::new();
 
+            let by_path: HashMap<&str, &ParsedModule> =
+                modules.values().map(|m| (m.path.as_str(), m)).collect();
             // Scopes by module: a large repository has hundreds of thousands
             // of call sites and tens of thousands of scopes.
             let mut scopes_of: HashMap<&str, Vec<&Scope>> = HashMap::new();
@@ -1878,6 +1880,7 @@ pub fn analyze(
                 // made most of the graph. Such a call counts as unresolved.
                 if targets.len() > MAX_CALL_TARGETS {
                     unresolved.push(UnresolvedCall {
+                        name: called_name(&by_path, &callsite),
                         caller: caller_id,
                         cause: format!(
                             "PyCG gave {} possible targets (more than {MAX_CALL_TARGETS}): too imprecise to follow",
@@ -1913,6 +1916,7 @@ pub fn analyze(
                     Some((caller, mut callsite)) => {
                         callsite.id = claim(&mut callsite_ids, callsite.id, &u.site);
                         unresolved.push(UnresolvedCall {
+                            name: called_name(&by_path, &callsite),
                             caller,
                             callsite,
                             cause: u.cause.clone(),
@@ -1975,6 +1979,34 @@ pub fn analyze(
 
 /// Most targets one call site may have in the call graph; a site PyCG
 /// resolves to more is reported as unresolved.
+/// The name a call ends in: `predict` for `self.model.predict(x)`, `Foo` for
+/// `Foo()`; none for `fns[i]()` or `(a or b)()`, or a site that is not a call.
+fn called_name(by_path: &HashMap<&str, &ParsedModule>, callsite: &Callsite) -> Option<String> {
+    let span = callsite.source.as_ref()?;
+    let text = by_path.get(span.path.as_str())?.source_at(span)?;
+    let mut depth = 0usize;
+    let mut end = None;
+    for (i, c) in text.char_indices() {
+        match c {
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            '(' if depth == 0 => {
+                end = Some(i);
+                break;
+            }
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let func = text[..end?].trim_end();
+    let name = func.rsplit('.').next()?.trim();
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    ((first.is_alphabetic() || first == '_') && chars.all(|c| c.is_alphanumeric() || c == '_'))
+        .then(|| name.to_owned())
+}
+
 const MAX_CALL_TARGETS: usize = 32;
 
 /// Symbol -> index of its first scope (a lookup per name the evaluator
@@ -2090,6 +2122,7 @@ fn build_flow(
             g.incomplete
                 .insert(scope.symbol.clone(), f.incomplete.clone());
         }
+        g.escapes.extend(f.escapes.iter().cloned());
         let decorator_names: Vec<String> = def
             .decorator_list
             .iter()

@@ -1119,13 +1119,15 @@ fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Compa
                 match crate::languages::python::value::same_known_parts(&x, &y) {
                     Some(true) => Comparison3::Same,
                     // Attributes only the new version sets: the old code
-                    // cannot read them.
-                    Some(false)
-                        if crate::languages::python::value::same_but_added_attrs(&x, &y) =>
-                    {
-                        Comparison3::Same
+                    // cannot read them. Equal but for those and for values
+                    // from outside that may differ: not comparable.
+                    Some(false) => {
+                        match crate::languages::python::value::same_but_added_attrs(&x, &y) {
+                            Some(true) => Comparison3::Same,
+                            None => Comparison3::NotComparable,
+                            Some(false) => Comparison3::Different,
+                        }
                     }
-                    Some(false) => Comparison3::Different,
                     None => Comparison3::NotComparable,
                 }
             },

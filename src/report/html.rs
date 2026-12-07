@@ -348,6 +348,7 @@ pub(super) mod tests {
             completeness: Completeness {
                 static_status: StaticStatus::Partial,
                 reasons: vec![text.to_owned()],
+                notes: vec![text.to_owned()],
                 before: Counts::default(),
                 after: Counts::default(),
             },

@@ -65,7 +65,7 @@ How to read a case:
 - `stubs` are values RippleDiff made up for calls it cannot simulate (code outside the repository, I/O, unmodeled libraries). A key like `?requests.get()#1.status_code == 200` is a yes/no answer it chose for a question about such a value. They are assumptions, not facts.
 - `relies on code outside the repository` (`external: true`): the outcome holds only if the real outside code can behave like the stubs.
 - UNKNOWN cases are not findings: the evaluator could not finish them or could not compare the results, and they mean "not checked", never "no change". One kind of UNKNOWN deserves a look: **Not comparable** cases, where both versions returned results built from outside calls with different arguments (`requests.get('…/Ab c')` before, `requests.get('…/ab c')` after). They are often the only sign that the change alters what is sent to a service, a file or a database.
-- `partial` analysis: some calls could not be resolved to a target (the unresolved calls list gives file, line and function). Calls through them are not followed; read that code yourself.
+- `partial` analysis: something may hide part of this change (`completeness.reasons` says what: an unresolved call that uses the name of a changed function or of a caller, a call PyCG lost track of in a changed function, a changed file that could not be parsed, a changed value written to an attribute or item, which the flow does not follow further). The unresolved calls list gives file, line and function; calls through them are not followed, so read that code yourself. Gaps elsewhere in the repository are in `completeness.notes` and do not make the analysis partial.
 
 ## 5. Check every finding against the code
 

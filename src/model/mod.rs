@@ -176,6 +176,11 @@ pub struct UnresolvedCall {
     pub caller: String,
     pub callsite: Callsite,
     pub cause: String,
+    /// The name the call uses (`predict` in `self.model.predict(x)`), when
+    /// it ends in one; used to tell which unresolved calls may reach a
+    /// changed function.
+    #[serde(skip)]
+    pub name: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -340,7 +345,10 @@ pub struct Counts {
 #[derive(Serialize, Debug)]
 pub struct Completeness {
     pub static_status: StaticStatus,
+    /// What can make the analysis of this change incomplete.
     pub reasons: Vec<String>,
+    /// Gaps elsewhere in the repository that cannot reach the change.
+    pub notes: Vec<String>,
     pub before: Counts,
     pub after: Counts,
 }

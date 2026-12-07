@@ -157,16 +157,24 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
     );
     match report.completeness.static_status {
         StaticStatus::Complete => {
-            let _ = writeln!(out, "Analysis: complete for the supported static model\n");
+            let _ = writeln!(out, "Analysis: complete for the supported static model  ");
         }
         StaticStatus::Partial => {
             let _ = writeln!(
                 out,
-                "Analysis: **partial** ({})\n",
+                "Analysis: **partial** ({})  ",
                 report.completeness.reasons.join("; ")
             );
         }
     }
+    if !report.completeness.notes.is_empty() {
+        let _ = writeln!(
+            out,
+            "Elsewhere, not reaching this change: {}  ",
+            report.completeness.notes.join("; ")
+        );
+    }
+    out.push('\n');
     let status: BTreeMap<&str, String> = report
         .changed_symbols
         .iter()

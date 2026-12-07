@@ -600,7 +600,14 @@ fn symlinks_are_skipped_not_followed() {
             .iter()
             .any(|d| d["code"] == "RD001" && d["path"] == "link.py")
     );
-    assert_eq!(r["completeness"]["static_status"], "partial");
+    // The link is unchanged and holds no caller of `f`: a note, not a gap
+    // in the analysis of this change.
+    assert_eq!(r["completeness"]["static_status"], "complete");
+    let notes = r["completeness"]["notes"].to_string();
+    assert!(
+        notes.contains("1 unchanged Python file(s) could not be analyzed"),
+        "{notes}"
+    );
 }
 
 #[test]
@@ -8237,4 +8244,218 @@ fn pycg_cap_option() {
     };
     assert_eq!(callers_of_b("auto"), vec!["m.run".to_owned()]);
     assert_eq!(callers_of_b("1"), Vec::<String>::new());
+}
+
+/// From an outside review: `partial` was set by unresolved calls anywhere in
+/// the repository, so almost every report was partial. An unresolved call
+/// counts only when it may reach the change: here `model.predict(n)` may
+/// call the changed `predict`, and `x.transform()` cannot.
+#[test]
+fn only_unresolved_calls_that_may_reach_the_change_make_it_partial() {
+    let other = "def other(x):\n    return x.transform()\n";
+    let serve = "def serve(model, n):\n    return model.predict(n)\n";
+    let src = |k: i32, extra: &str| format!("def predict(n):\n    return n + {k}\n\n\n{extra}");
+    let completeness = |extra: &str| {
+        let repo = scenario_repo(&src(1, extra), &src(2, extra));
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())["completeness"].clone()
+    };
+    let c = completeness(other);
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(
+        c["notes"]
+            .to_string()
+            .contains("1 other call site(s) have unresolved targets"),
+        "{c}"
+    );
+    // A call on a value from outside the analyzed code does not reach
+    // `predict` of the repository, whatever its name.
+    let outside = "import sklearn\n\n\ndef load(n):\n    model = sklearn.load()\n    return model.predict(n)\n";
+    let c = completeness(outside);
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(
+        c["notes"]
+            .to_string()
+            .contains("1 other call site(s) have unresolved targets"),
+        "{c}"
+    );
+    let c = completeness(&format!("{other}\n\n{serve}"));
+    assert_eq!(c["static_status"], "partial", "{c}");
+    let reasons = c["reasons"].to_string();
+    assert!(
+        reasons.contains("1 call site(s) with unresolved targets use the name of a changed function or of one of its callers (`predict`)"),
+        "{c}"
+    );
+    assert!(!reasons.contains("transform"), "{c}");
+}
+
+#[test]
+fn only_attribute_writes_of_changed_values_make_flow_partial() {
+    let src = |k: i32, extra: &str| format!("def predict(n):\n    return n + {k}\n\n\n{extra}");
+    let completeness = |extra: &str| {
+        let repo = scenario_repo(&src(1, extra), &src(2, extra));
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())["completeness"].clone()
+    };
+    // A reached function writes another value to an attribute; a function
+    // the change does not reach (outside the scope) is not counted.
+    let c = completeness(
+        "class Holder:\n    flag = 0\n\n\ndef keep(n, holder: Holder):\n    y = predict(n)\n    holder.flag = 1\n    return y\n\n\ndef other(xs):\n    return [x * 2 for x in xs]\n",
+    );
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(
+        c["notes"]
+            .to_string()
+            .contains("value flow approximated or not fully modeled in 1 function(s)"),
+        "{c}"
+    );
+    // The changed value itself is written to an attribute.
+    let c = completeness(
+        "class Holder:\n    value = 0\n\n\ndef store(n, holder: Holder):\n    holder.value = predict(n)\n    return 0\n",
+    );
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(
+        c["reasons"]
+            .to_string()
+            .contains("changed values are written to an attribute or item at 1 place(s) in 1 function(s) (m.store)"),
+        "{c}"
+    );
+}
+
+#[test]
+fn a_logger_configured_at_import_time_is_still_a_logger() {
+    // The logger is configured and used at import time; the real unknown
+    // is `REG`, changed at import time, and the reason must name it.
+    let before = "import logging\n\nlogging.basicConfig(level=logging.INFO)\nlogger = logging.getLogger(__name__)\nlogger.setLevel(logging.INFO)\nlogger.propagate = False\nlogger.info('loaded')\n\n\nclass Registry:\n    ready = False\n\n\nREG = Registry()\nREG.ready = True\n\n\ndef label(n: int):\n    logger.info('label %s', n)\n    if n > 5 and REG.ready:\n        return 'ready'\n    if n > 1:\n        return 'many'\n    return 'one'\n";
+    let after = before.replace("n > 1", "n > 2");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.label");
+    let reasons: Vec<&str> = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["unknown"] == true)
+        .filter_map(|c| c["before"]["reason"].as_str())
+        .collect();
+    let reasons = reasons.join("; ");
+    assert!(reasons.contains("'REG'"), "{entry}");
+    assert!(!reasons.contains("'logger'"), "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+#[test]
+fn async_with_runs_asynccontextmanager_functions_and_outside_managers() {
+    // An `@asynccontextmanager` function of the analyzed code runs up to
+    // its `yield`, as `@contextmanager` does.
+    let before = "import contextlib\n\n\n@contextlib.asynccontextmanager\nasync def scaled(k):\n    yield k * 2\n\n\nasync def total(n: int):\n    async with scaled(n) as v:\n        return v + 1\n";
+    let out = explore_ok(before, &before.replace("k * 2", "k * 3"));
+    for name in ["m.total", "m.scaled"] {
+        let entry = explored(out.path(), name);
+        assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+        assert_eq!(entry["counts"]["same_error"], 0, "{entry}");
+        assert!(
+            entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{entry}"
+        );
+    }
+    // A manager from outside the analyzed code gives an external value.
+    let before = "import httpx\n\n\nasync def fetch(url: str, retries: int):\n    async with httpx.AsyncClient() as client:\n        await client.get(url)\n    if retries > 2:\n        return 'many'\n    return 'few'\n";
+    let out = explore_ok(before, &before.replace("retries > 2", "retries > 3"));
+    let entry = explored(out.path(), "m.fetch");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+#[test]
+fn json_loads_of_bytes_and_of_outside_values() {
+    // Bytes parse as UTF-8 text; the text of a response from outside the
+    // analyzed code gives a value from outside, which Explore asks about.
+    let before = "import json\nimport requests\n\n\ndef status(url: str, limit: int):\n    data = json.loads(requests.get(url).text)\n    base = json.loads(b'{\"a\": 1}')['a']\n    if data.get('ok') and limit > 2:\n        return base + 1\n    return base\n";
+    let out = explore_ok(before, &before.replace("limit > 2", "limit > 3"));
+    let entry = explored(out.path(), "m.status");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+#[test]
+fn a_bare_dict_annotation_is_explored_with_the_keys_it_reads() {
+    let before = "def total(cfg: dict, n: int):\n    if cfg.get('debug'):\n        return n * 2\n    return n\n";
+    let out = explore_ok(before, &before.replace("n * 2", "n * 3"));
+    let entry = explored(out.path(), "m.total");
+    assert!(entry["skipped"].is_null(), "{entry}");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+#[test]
+fn assignment_expressions_and_item_deletes_keep_the_flow_complete() {
+    let src = |k: i32| {
+        format!(
+            "def predict(n):\n    return n + {k}\n\n\ndef use(n, cache):\n    del cache['old']\n    if (y := predict(n)) > 3:\n        return y\n    return 0\n"
+        )
+    };
+    let repo = scenario_repo(&src(1), &src(2));
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let r = report(out.path());
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    assert_eq!(value_flow(&r, "m.predict", "m.use"), "PROVEN");
+}
+
+#[test]
+fn a_nested_object_that_only_gained_an_attribute_next_to_outside_values_is_the_same() {
+    let before = "import requests\n\n\nclass Box:\n    def __init__(self, url):\n        self.session = requests.Session()\n        self.url = url\n\n\ndef make(url: str):\n    return (Box(url), 'x')\n";
+    let after = before.replace(
+        "        self.url = url\n",
+        "        self.url = url\n        self.extra = False\n",
+    );
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.make");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert!(entry["counts"]["same"].as_u64().unwrap() > 0, "{entry}");
+    // An outside value made with an argument the evaluator does not know
+    // may differ between the versions: not comparable, and no change.
+    let before = before
+        .replace("class Box:", "class Reg:\n    pass\n\n\nREG = Reg()\nREG.path = 'm'\n\n\nclass Box:")
+        .replace("requests.Session()", "requests.Session(REG.path)");
+    let after = before.replace(
+        "        self.url = url\n",
+        "        self.url = url\n        self.extra = False\n",
+    );
+    let out = explore_ok(&before, &after);
+    let entry = explored(out.path(), "m.make");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
 }

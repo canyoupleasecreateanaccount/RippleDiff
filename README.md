@@ -92,6 +92,8 @@ Then ask, for example, "check this branch against main with RippleDiff". For oth
 
 [`examples/ci/github-actions.yml`](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/examples/ci/github-actions.yml) runs RippleDiff on `pull_request` with a read-only token, uploads the report as an artifact and appends `summary.md` to the job summary; [`examples/ci/Jenkinsfile`](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/examples/ci/Jenkinsfile) does the same in Jenkins. The analyzed code is never executed.
 
+The analysis is `partial` when something may hide part of this change: a changed file that could not be analyzed, a call PyCG lost track of inside a changed function, an unresolved call (or an unanalyzed file) that uses the name of a changed function or of one of its callers (calls on values from outside the analyzed code, such as `client.get()` on an `httpx` client, do not count), a changed value written to an attribute or item (the flow does not follow it from there), a construct the flow does not model (`match`, `global`, `:=` in an `elif` test) in a function the changed values reach, or a truncated traversal. `completeness.reasons` says which; gaps elsewhere in the repository are listed in `completeness.notes` and do not make it partial.
+
 Exit codes: `0` report written (the analysis may be partial, see `completeness`), `2` invalid input, `3` analysis failure, `4` report write failure, `5` partial analysis with `--strict`. A zero exit code is not a statement that the change is safe.
 
 ## Options

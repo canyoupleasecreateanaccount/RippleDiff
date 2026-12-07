@@ -114,7 +114,9 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
 - `json.dumps` (`indent`, `separators`, `sort_keys` for str or number
   keys, sorted before conversion as in CPython,
   `ensure_ascii`, `allow_nan`; CPython's key conversion and errors) and
-  `json.loads` (errors are `JSONDecodeError`, a `ValueError`).
+  `json.loads` (errors are `JSONDecodeError`, a `ValueError`; UTF-8 bytes
+  too, and of a value from outside the analyzed code, such as
+  `resp.text`, it gives a value from outside).
 - `dataclasses.replace`, `asdict`, `astuple`, `is_dataclass`.
 - `os.path` (`join`, `split`, `basename`, `dirname`, `splitext`,
   `normpath`, `isabs`), `os.fspath` and `os.sep`, `os.pathsep`,
@@ -167,7 +169,12 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `BoundedSemaphore` (`async with`, `await acquire()`, `release`,
   `locked`) and `Event` (`set`, `clear`, `is_set`, `await wait()` once
   set). Waiting for another task (a held lock, an unset event) is
-  unknown. `async with` on other managers is outside the subset.
+  unknown. `async with` on an `@asynccontextmanager` function of the
+  analyzed code runs it up to its `yield`, as `with` runs a
+  `@contextmanager`; on a manager from outside the analyzed code
+  (`async with httpx.AsyncClient() as client`) the `as` target is a value
+  from outside, and on an unknown manager it is unknown; either is assumed
+  not to suppress exceptions. Other managers are outside the subset.
 - `match` statements: literal, singleton, capture, wildcard and `|`
   patterns, sequence patterns with `*rest` (lists, tuples, NamedTuples;
   str and bytes are no sequences), mapping patterns with `**rest`, class
@@ -178,8 +185,8 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
 - `X | Y` on types is a `types.UnionType` (`isinstance(x, int | None)`,
   `str(int | str)`); keyword arguments of `str.split`/`rsplit`,
   `splitlines`, `expandtabs` and `replace`.
-- `@contextmanager` functions explored on their own run as
-  `with entry(...) as value: pass` and give `value`. A value Explore makes
+- `@contextmanager` and `@asynccontextmanager` functions explored on their
+  own run as `with entry(...) as value: pass` and give `value`. A value Explore makes
   up for an external call used in `with` is an unknown manager: its `as`
   target is unknown and exceptions pass through.
 - `os.path.abspath` of an absolute path is normalized; of a relative path
@@ -705,7 +712,7 @@ first line of the message.
 
 ## Outside the subset
 
-`async for`, `asyncio` beyond `sleep`, `@contextmanager` outside a one-item `with` (except as an Explore entry), `@asynccontextmanager`, generators that change earlier containers,
+`async for`, `asyncio` beyond `sleep`, `@contextmanager` and `@asynccontextmanager` outside a one-item `with` (except as an Explore entry), generators that change earlier containers,
 metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
 aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration

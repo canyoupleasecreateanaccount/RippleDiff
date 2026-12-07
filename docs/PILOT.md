@@ -314,3 +314,69 @@ gave 858 possible targets for every decorated test and the report was
 50 MB of Python each), which needed 7.5 to 12.8 GB: PyCG and the
 indexed commits themselves. With `--pycg-cap auto` and a faster mapping
 of call sites both finish in under four minutes in about 7 GB.
+
+## Seventh pilot: 100 FastAPI and ML projects, 200 commits
+
+An outside review said RippleDiff fits FastAPI services and ML code
+poorly: framework dependencies and `getattr` make every report partial,
+and inference code ends in UNKNOWN. 100 repositories from GitHub search
+(51 FastAPI services, 28 ML projects, 21 both), two merged pull-request
+commits each, run against the parent commit with `--explore`, 150 s per
+run. The first run used the build before the "partial only for what
+concerns the change" work; the second ran the fixed build on the same
+commits.
+
+| | First run | After the fixes |
+|---|---|---|
+| Finished (exit code 0) | 196 | 196 |
+| Timeouts at 150 s / killed (out of memory) | 3 / 1 | 4 / 0 |
+| Static analysis complete | 13.5% | 30.0% |
+| Explored functions of those in scope | 28.3% | 29.4% |
+| UNKNOWN share | 44.8% | 42.3% |
+| UNKNOWN with results that hold outside values | 76.3% | 75.7% |
+| Runs with changes and no exploration | 48 | 48 |
+| Output / error changed cases | 510 / 7 | 574 / 71 |
+| Runs with output or error findings | 10 | 11 |
+| Median run time | 4.7 s | 4.3 s |
+
+By group after the fixes, FastAPI runs are complete in 31.4% (UNKNOWN
+43.8%), ML runs in 25.0% (41.6%), runs that are both in 33.3% (39.7%).
+What made a run partial (runs; a run can have several reasons):
+
+| Reason | First run | After the fixes |
+|---|---|---|
+| value flow not fully modeled in a function the changed values reach | 168 | 46 (match, `global`, `nonlocal`, loops without a fixpoint) + 13 (a changed value written to an attribute or item) |
+| unresolved call sites that use the name of a changed function or a caller | 107 | 81 |
+| call sites in changed functions PyCG could not narrow down | 10 | 11 |
+
+Most of the first column were attribute writes, `:=` and `del obj[k]`
+anywhere in a reached function, and unresolved calls on values from
+outside the analyzed code whose method name happened to match a changed
+function or a caller. The flow now follows `:=` and `del`, an attribute
+write makes the report partial only when it stores a changed value, and
+calls on outside values are notes. A partial report names the functions
+and call sites that make it partial.
+
+All 12 runs with findings in either run were checked by hand. Real:
+basic-memory messages, Telegram-Stremio chunk size, lean-explore
+`ApiClient(api_key=None)` no longer raising, the snntorch device,
+Facial-Emotion `strip`, a new `rdap` key in Prism-platform's scan result,
+`passage` and `has_passage` added to rubbish's `TopicOut` response,
+PanWatch `Source` to `Evidence` objects, solvent `WebhookLog.record`
+returning `False` instead of `None`, cp_measure's featurizer config that
+now records `{"precision": "input"}`, and modelstore's
+`GensimManager.load`, which raised `NotImplementedError` and now reads
+`meta_data["model"]` (the explored `{}` makes that a `KeyError`). False
+and fixed: ollama-herd, where a result object that only gained an
+attribute next to an outside `ort.InferenceSession(path)` was an output
+change. PanWatch's `gather_sources`, cp_measure and modelstore are
+functions only the fixed build explores.
+
+Fixed after the first run: `async with` on `@asynccontextmanager`
+functions and on outside objects, `json.loads` of bytes and outside
+values, a logger configured at import time, bare `dict` parameters
+explored with the keys the function reads, and nested objects that only
+gained an attribute next to outside values. What the pilot shows is still
+missing (new code with no old version, module- and class-level changes,
+changed tests, framework types passed on, factory-nested routes) is in
+[BACKLOG.md](BACKLOG.md).

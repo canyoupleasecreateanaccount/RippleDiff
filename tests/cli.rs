@@ -8153,3 +8153,50 @@ fn type_errors_on_stub_values_are_not_changes() {
         assert!(!on_stub || c["unknown"] == true, "{c:#}");
     }
 }
+
+/// Found on datalad: PyCG gave 858 possible targets for every call through a
+/// decorator factory, which made a million CALLS edges and a 2.3 GB report.
+/// A call with more than 32 possible targets is listed as unresolved.
+#[test]
+fn calls_with_too_many_possible_targets_are_unresolved() {
+    let mut src = String::new();
+    for i in 0..40 {
+        src.push_str(&format!("def f{i}():\n    return {i}\n\n\n"));
+    }
+    let names: Vec<String> = (0..40).map(|i| format!("f{i}")).collect();
+    let body = |n: i32| {
+        format!(
+            "def run_all():\n    total = {n}\n    for fn in [{}]:\n        total += fn()\n    return total\n",
+            names.join(", ")
+        )
+    };
+    let repo = scenario_repo(&format!("{src}{}", body(0)), &format!("{src}{}", body(1)));
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let after = &data["snapshots"]["after"];
+    let calls_from_run_all = after["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "CALLS" && e["from"] == "a:fn:m.run_all")
+        .count();
+    assert_eq!(calls_from_run_all, 0, "{after}");
+    let causes: Vec<&str> = after["unresolved_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u["cause"].as_str())
+        .collect();
+    assert!(
+        causes
+            .iter()
+            .any(|c| c.contains("PyCG gave 40 possible targets")),
+        "{causes:?}"
+    );
+}

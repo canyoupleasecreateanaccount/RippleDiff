@@ -1863,6 +1863,21 @@ pub fn analyze(
                         }
                     }
                 }
+                // PyCG's points-to sets can grow to hundreds of targets for
+                // one call (a decorator factory in datalad gave 858 for every
+                // decorated test): that says nothing about what is called and
+                // made most of the graph. Such a call counts as unresolved.
+                if targets.len() > MAX_CALL_TARGETS {
+                    unresolved.push(UnresolvedCall {
+                        caller: caller_id,
+                        cause: format!(
+                            "PyCG gave {} possible targets (more than {MAX_CALL_TARGETS}): too imprecise to follow",
+                            targets.len()
+                        ),
+                        callsite,
+                    });
+                    continue;
+                }
                 let resolution = if targets.len() == 1 {
                     Resolution::Resolved
                 } else {
@@ -1948,6 +1963,10 @@ pub fn analyze(
         counts,
     })
 }
+
+/// Most targets one call site may have in the call graph; a site PyCG
+/// resolves to more is reported as unresolved.
+const MAX_CALL_TARGETS: usize = 32;
 
 /// Symbol -> index of its first scope (a lookup per name the evaluator
 /// reads: a scan of every scope was most of the time on large projects).

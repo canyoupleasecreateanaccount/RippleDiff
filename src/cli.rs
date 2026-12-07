@@ -842,14 +842,57 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let changed_symbols: BTreeSet<String> = changed.iter().map(|c| c.symbol.clone()).collect();
     let keep_before: BTreeSet<String> = scope_before.union(&changed_symbols).cloned().collect();
     let keep_after: BTreeSet<String> = scope_after.union(&changed_symbols).cloned().collect();
-    let mut bundles = (before.bundle(&keep_before), after.bundle(&keep_after));
+    // The report carries the flow nodes of the functions nearest to the
+    // change only: a change called from thousands of functions (tests
+    // included) gave a report of gigabytes. The analysis itself used them all.
+    let detail_before = nearest_functions(&scope_before, &changed_symbols, &impacts, "before");
+    let detail_after = nearest_functions(&scope_after, &changed_symbols, &impacts, "after");
+    let left_out =
+        (scope_before.len() - detail_before.len()).max(scope_after.len() - detail_after.len());
+    if left_out > 0 {
+        for v in &mut value_impacts {
+            let (b, a) = (v.before.len(), v.after.len());
+            v.before.retain(|n| detail_before.contains(&n.function));
+            v.after.retain(|n| detail_after.contains(&n.function));
+            v.truncated |= v.before.len() < b || v.after.len() < a;
+        }
+        diagnostics.push(Diagnostic {
+            code: "RD402",
+            severity: Severity::Info,
+            message: format!(
+                "the report keeps value-flow detail for the {MAX_FLOW_FUNCTIONS} functions in scope nearest to the change; {left_out} more are listed without it"
+            ),
+            snapshot: None,
+            path: None,
+        });
+        diagnostics.sort();
+    }
+    // The report's simulator gets the functions with flow detail, the
+    // changed ones and the explored entries (and what they call).
+    let explored: BTreeSet<String> = explorations
+        .iter()
+        .filter(|e| e.skipped.is_none())
+        .map(|e| e.entry.clone())
+        .collect();
+    let bundle_keep = |detail: &BTreeSet<String>| -> BTreeSet<String> {
+        detail
+            .iter()
+            .chain(&changed_symbols)
+            .chain(&explored)
+            .cloned()
+            .collect()
+    };
+    let mut bundles = (
+        before.bundle(&bundle_keep(&detail_before)),
+        after.bundle(&bundle_keep(&detail_after)),
+    );
     bundles.1.samples = simulation::explore::samples::to_source(&explore_samples);
     let mut before_graph = before.graph;
     before_graph.sha = base_sha.clone();
     add_flow(
         &mut before_graph,
         &before.flow,
-        &scope_before,
+        &detail_before,
         &before.callables,
     );
     let mut after_graph = after.graph;
@@ -857,7 +900,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     add_flow(
         &mut after_graph,
         &after.flow,
-        &scope_after,
+        &detail_after,
         &after.callables,
     );
     if args.graph == GraphArg::Scope {
@@ -914,6 +957,42 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         diagnostics,
     };
     Ok(Built { report, bundles })
+}
+
+/// Most functions in scope whose value-flow nodes go into the report, per
+/// snapshot.
+const MAX_FLOW_FUNCTIONS: usize = 400;
+
+/// The functions in `scope` nearest to the change: changed functions
+/// first, then callers by call distance (then by name), at most
+/// `MAX_FLOW_FUNCTIONS`.
+fn nearest_functions(
+    scope: &BTreeSet<String>,
+    changed: &BTreeSet<String>,
+    impacts: &[model::Impact],
+    side: &str,
+) -> BTreeSet<String> {
+    if scope.len() <= MAX_FLOW_FUNCTIONS {
+        return scope.clone();
+    }
+    let mut distance: BTreeMap<&str, u32> = scope
+        .iter()
+        .map(|s| (s.as_str(), if changed.contains(s) { 0 } else { u32::MAX }))
+        .collect();
+    for c in impacts.iter().flat_map(|i| &i.callers) {
+        if c.snapshots.contains(&side)
+            && let Some(d) = distance.get_mut(c.symbol.as_str())
+        {
+            *d = (*d).min(c.distance);
+        }
+    }
+    let mut order: Vec<(&str, u32)> = distance.into_iter().collect();
+    order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    order
+        .into_iter()
+        .take(MAX_FLOW_FUNCTIONS)
+        .map(|(s, _)| s.to_owned())
+        .collect()
 }
 
 /// Serialize the flow nodes of functions in scope, and the flow edges

@@ -93,11 +93,18 @@ pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathB
     Ok(target)
 }
 
+/// Largest `analysis.json` written indented; a larger one is written
+/// compact (indentation was a quarter of a 300 MB report).
+const PRETTY_LIMIT: usize = 16 << 20;
+
 /// Serialize deterministically and replace the file atomically.
 pub fn write_json(dir: &Path, report: &AnalysisReport) -> Result<PathBuf> {
-    let mut text = serde_json::to_string_pretty(report).context("cannot serialize report")?;
-    text.push('\n');
-    write_atomic(dir, ANALYSIS_FILE, text.as_bytes())
+    let mut text = serde_json::to_vec(report).context("cannot serialize report")?;
+    if text.len() <= PRETTY_LIMIT {
+        text = serde_json::to_vec_pretty(report).context("cannot serialize report")?;
+    }
+    text.push(b'\n');
+    write_atomic(dir, ANALYSIS_FILE, &text)
 }
 
 pub fn write_summary(

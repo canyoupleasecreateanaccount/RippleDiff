@@ -106,6 +106,7 @@ Exit codes: `0` report written (the analysis may be partial, see `completeness`)
 - A file nested deeper than 200 levels (brackets, blocks or one chain of operators) is skipped with diagnostic `RD103`; Python itself stops at 200 brackets.
 - In a partial clone the files of both commits must be in the local store: RippleDiff never fetches and names the fetch to run.
 - Reports grow with the scope: a helper with hundreds of callers in a large package gives a report of tens of MB (it still opens in about a second; the graph shows the nearest nodes first).
+- A call for which PyCG gives more than 32 possible targets is unresolved, not followed. Value-flow detail and the simulation bundle are kept for the 400 functions in scope nearest to the change (diagnostic `RD402` counts the rest); on datalad, with 1,200 functions in scope, the report is 88 MB and the run needs 1.3 GB of memory.
 
 ## How this project is built
 

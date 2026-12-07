@@ -48,9 +48,12 @@ numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
   new value, a model's fields).
 - Changed tests (67 runs, 1,476 functions skipped): the "test-only
   changes" item above.
-- Value flow (`partial` in 75 of 198 runs after the fixes): `global` and
-  `nonlocal` (24 runs), `match` (6 runs), `:=` in an `elif` test.
-- Names of unresolved calls (`partial` in 83 runs): generic names (`run`,
+- Value flow (`partial` in 59 of 196 runs after the fixes): 46 for
+  constructs the flow does not model (`global` and `nonlocal`, `match`,
+  `:=` in an `elif` test, loops without a fixpoint), 13 for changed
+  values written to an attribute or item, which the flow does not follow
+  further (to the readers of that attribute).
+- Names of unresolved calls (`partial` in 81 runs): generic names (`run`,
   `app`, `main`, `get`, `call`) of changed functions match many calls on
   parameters a framework fills. Narrow by the number of arguments, by
   keyword names the function does not take, or by the class the

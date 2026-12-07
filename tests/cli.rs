@@ -8053,3 +8053,103 @@ fn class_and_module_body_changes_say_why_they_are_not_explored() {
         "{skipped:?}"
     );
 }
+
+/// Found by the rerun of the 1667-repository pilot: a parameter annotated
+/// with a model class (`req: RegisterRequest` where the class body says
+/// `email: str`, base outside the analyzed code) got numbers for its
+/// attributes, and `req.email.strip()` raised a made-up `AttributeError`.
+/// The declared kinds are used; a kind Explore cannot generate
+/// (`list[Wallet]`) gets no made-up value.
+#[test]
+fn declared_attribute_kinds_of_model_classes_are_used() {
+    let before = "from pydantic import BaseModel\n\n\nclass Wallet:\n    pass\n\n\nclass RegisterRequest(BaseModel):\n    email: str\n    wallets: list[Wallet]\n\n\ndef register(req: RegisterRequest):\n    return req.email.lower()\n\n\ndef count(req: RegisterRequest):\n    return len(req.wallets)\n";
+    let after = before
+        .replace(
+            "return req.email.lower()",
+            "return req.email.strip().lower()",
+        )
+        .replace("return len(req.wallets)", "return [w for w in req.wallets]");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored: {}", data["explorations"]))
+            .clone()
+    };
+    let register = entry("m.register");
+    let email = register["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "req.email")
+        .unwrap_or_else(|| panic!("req.email is a dimension: {register}"))
+        .clone();
+    assert!(
+        email["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["type"] == "str"),
+        "{email}"
+    );
+    assert!(
+        !register.to_string().contains("object has no attribute"),
+        "{register}"
+    );
+    let count = entry("m.count");
+    assert!(!count.to_string().contains("is not iterable"), "{count}");
+    assert_eq!(count["counts"]["error_changed"], 0, "{count}");
+}
+
+/// A made-up number used as a slice index (`t[:find_end(t)]` with the call
+/// stubbed with 0.5) raises `TypeError: slice indices must be integers`;
+/// like a method looked up on a number, that error says nothing about the
+/// code, so the case runs again with the call left as an outside value.
+#[test]
+fn type_errors_on_stub_values_are_not_changes() {
+    let before = "def cut(t: str):\n    return t[:find_end(t)]\n";
+    let after = "def cut(t: str):\n    if not t:\n        return ''\n    return t[:find_end(t)]\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let ex = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.cut")
+        .expect("m.cut is explored")
+        .clone();
+    for c in ex["cases"].as_array().unwrap() {
+        let on_stub = ["before", "after"].iter().any(|s| {
+            c[s]["reason"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("TypeError: slice indices"))
+        });
+        assert!(!on_stub || c["unknown"] == true, "{c:#}");
+    }
+}

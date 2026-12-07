@@ -5281,6 +5281,15 @@ impl<'s> Interp<'s> {
                     let (Some(lo), Some(hi), Some(st)) = (lo, hi, st) else {
                         return Ok(None);
                     };
+                    // A bound from outside the analyzed code may be an int
+                    // (`t[:m.end()]`): its value is not known, and no
+                    // `TypeError` is made up about the placeholder.
+                    if [&lo, &hi, &st]
+                        .iter()
+                        .any(|b| matches!(b, Value::Object(o) if value::is_placeholder(&o.class)))
+                    {
+                        return Ok(self.unknown("a slice bound from outside the analyzed code"));
+                    }
                     if let Value::Object(o) = &obj
                         && value::is_external(&o.class)
                     {

@@ -1427,6 +1427,54 @@ fn attribute_object_use(def: &StmtFunctionDef, param: &str, attr: &str) -> Objec
 }
 
 /// A copy of `def` with reads of `param.attr` written as the plain `name`.
+/// The kind that the class annotating parameter `param` of `entry` declares
+/// for its attribute `attr` (a plain class of the analyzed code whose body,
+/// or a base's, has `attr: str`): `Some(None)` when Explore cannot generate
+/// values of that kind.
+fn declared_attribute_type(
+    envs: &[&dyn SimEnv],
+    entry: &str,
+    param: &str,
+    attr: &str,
+    lits: &Literals,
+) -> Option<Option<String>> {
+    for env in envs {
+        let (Some(module), Some((def, _, _))) = (env.module_of(entry), env.function(entry)) else {
+            continue;
+        };
+        let p = &def.parameters;
+        let Some(annotation) = p
+            .posonlyargs
+            .iter()
+            .chain(p.args.iter())
+            .chain(p.kwonlyargs.iter())
+            .find(|pd| pd.parameter.name.id.as_str() == param)
+            .and_then(|pd| pd.parameter.annotation.as_deref())
+        else {
+            continue;
+        };
+        let Some(class) = dotted(annotation).and_then(|parts| env.enums().resolve(module, &parts))
+        else {
+            continue;
+        };
+        let Some(rec) = env.enums().record_def(&class) else {
+            continue;
+        };
+        for c in std::iter::once(class.as_str()).chain(rec.bases.iter().map(String::as_str)) {
+            let Some(r) = env.enums().record_def(c) else {
+                continue;
+            };
+            let Some(text) = r.annotations.get(attr) else {
+                continue;
+            };
+            let tag = crate::languages::python::nesting::parse_expression(text)
+                .and_then(|parsed| annotation_type(*env, &r.module, Some(parsed.expr())));
+            return Some(tag.filter(|t| candidates(Some(t), lits, 1, envs).is_some()));
+        }
+    }
+    None
+}
+
 fn rename_attribute(def: &StmtFunctionDef, param: &str, attr: &str, name: &str) -> StmtFunctionDef {
     struct Rename<'a> {
         param: &'a str,
@@ -2820,6 +2868,16 @@ fn explore_round(
             // objects themselves: they get no made-up plain values and
             // stay values from outside the analyzed code.
             let plain = |attr: &String| -> Option<Option<String>> {
+                // A kind the parameter's class declares (`email: str` in a
+                // pydantic model) is what the attribute holds, whatever it
+                // is used for.
+                // A declared kind Explore cannot generate (`list[Wallet]`)
+                // gets no made-up value: the attribute stays external.
+                if let Some(declared) =
+                    declared_attribute_type(&[after, before], entry, name, attr, &lits)
+                {
+                    return declared.map(Some);
+                }
                 let tag = users
                     .iter()
                     .find_map(|(d, p)| infer_attribute_usage(d, p, attr));
@@ -3316,7 +3374,9 @@ fn explore_round(
                 .any(|r| r.status != RunStatus::Error && assumed(r));
         // A made-up stub value of the wrong kind: a method looked up on a
         // number or None that a stubbed call returned (`QgsPointXY(...)`
-        // stubbed with 0, then `.x()`). The error says nothing about the code.
+        // stubbed with 0, then `.x()`), or such a value iterated, indexed,
+        // called or used as an index (`text[:m.end()]` with `end` stubbed
+        // with 0.0). The error says nothing about the code.
         let wrong_stub = |r: &crate::model::SideRun, used: &BTreeSet<String>| {
             !used.is_empty() && wrong_kind_error(r)
         };
@@ -3457,10 +3517,21 @@ fn explore_round(
 fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
     r.status == RunStatus::Error
         && r.reason.as_deref().is_some_and(|reason| {
-            ["'int'", "'float'", "'bool'", "'NoneType'"]
-                .iter()
-                .any(|t| {
-                    reason.starts_with(&format!("AttributeError: {t} object has no attribute"))
+            let scalar = ["'int'", "'float'", "'bool'", "'NoneType'"];
+            scalar.iter().any(|t| {
+                reason.starts_with(&format!("AttributeError: {t} object has no attribute"))
+                    || [
+                        "is not iterable",
+                        "is not subscriptable",
+                        "is not callable",
+                        "cannot be interpreted as an integer",
+                    ]
+                    .iter()
+                    .any(|tail| reason.starts_with(&format!("TypeError: {t} object {tail}")))
+            }) || reason.starts_with("TypeError: slice indices must be integers")
+                || ["float", "NoneType"].iter().any(|t| {
+                    reason.starts_with("TypeError: ")
+                        && reason.ends_with(&format!("indices must be integers or slices, not {t}"))
                 })
         })
 }

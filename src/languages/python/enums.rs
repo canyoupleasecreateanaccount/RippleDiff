@@ -293,6 +293,11 @@ pub struct RecordDef {
     /// attributes.
     #[serde(default)]
     pub slots: bool,
+    /// Annotations of a plain class body without `ClassVar` (`email: str`
+    /// in a pydantic model): the declared kinds of its attributes, source
+    /// text by name, for exploration only.
+    #[serde(default)]
+    pub annotations: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1847,6 +1852,7 @@ impl EnumIndex {
             abstract_inherited: Default::default(),
             attrs: false,
             slots: false,
+            annotations: BTreeMap::new(),
         })
     }
 
@@ -1875,6 +1881,7 @@ impl EnumIndex {
             abstract_inherited: Default::default(),
             attrs: false,
             slots: false,
+            annotations: BTreeMap::new(),
         };
         // `auto_attribs` of an attrs class: `None` guesses from the body.
         let mut attrs_auto: Option<bool> = None;
@@ -2136,6 +2143,9 @@ impl EnumIndex {
                         || a.value
                             .as_deref()
                             .is_some_and(|v| self.is_attr_ib(module, v));
+                    if def.kind == RecordKind::Plain {
+                        def.annotations.insert(n.id.to_string(), ann.clone());
+                    }
                     if def.kind == RecordKind::Plain || (def.attrs && !attrs_field) {
                         if let Some(v) = a
                             .value

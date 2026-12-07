@@ -370,6 +370,15 @@ A case whose made-up stub value has the wrong kind (a number for a call
 whose result the code uses as an object, so the run raises
 `AttributeError` or `TypeError` about it) runs again with an object
 placeholder for that stub; only if it still fails that way is it UNKNOWN.
+Iterating, indexing or calling such a number or None, or using it as an
+index (`TypeError: 'int' object is not iterable`, `slice indices must be
+integers`), counts the same way. A slice bound from outside the analyzed
+code (`text[:m.end()]`) makes the result UNKNOWN.
+
+A parameter annotated with a class of the analyzed code whose body
+declares its attributes (`email: str`, as in a pydantic model) gets values
+of the declared kinds for them; a declared kind Explore cannot generate
+(`list[Wallet]`) gets no made-up value: the attribute is an outside value.
 A case left UNKNOWN although both runs ended (results not comparable, a
 replaced outside dependency, questions that do not fit together, a stub
 of the wrong kind) says which rule applied in `unknown_reason`. Two

@@ -4,6 +4,8 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ## Unreleased
 
+- Large repositories, faster: mapping PyCG's call sites to functions looked through every function of the repository for each call; on openmed (3,222 files) that took 135 s per commit and now takes 18 s.
+- `--pycg-cap <n|auto>`: the most objects PyCG keeps for one value before it gives up on it (calls through it are unresolved). `auto` (the default) keeps PyCG's 1000, or 100 when a commit has more than 20 MB of Python, which `RD304` reports. On openmed (50 MB) this takes the run from 12.8 GB and 445 s to 7.0 GB and 225 s with the same callers and explored functions; on 119 pilot commits of ordinary size a cap of 100 would have lost half of the callers for 11% of the time, so they keep 1000.
 - Large repositories: a call for which PyCG gives more than 32 possible targets is listed as unresolved ("too imprecise to follow") instead of getting an edge to each of them. On datalad a decorator factory gave 858 targets for every decorated test, a million CALLS edges per snapshot and a 2.3 GB `analysis.json` (2.7 GB of memory, killed in the pilot); the same run now writes 88 MB and needs 1.3 GB.
 - The report keeps value-flow detail (flow nodes, value impacts, the simulation bundle) for the 400 functions in scope nearest to the change; more are listed without it, and `RD402` says how many. Explored functions and changed symbols always keep their bundle, and a bundled function still brings along every function it calls.
 - `analysis.json` over 16 MB is written without indentation.

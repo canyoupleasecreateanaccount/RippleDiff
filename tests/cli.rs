@@ -8200,3 +8200,41 @@ fn calls_with_too_many_possible_targets_are_unresolved() {
         "{causes:?}"
     );
 }
+
+/// `--pycg-cap`: PyCG's object cap is a positive number or `auto`; a low
+/// cap leaves calls through a value with more objects unresolved.
+#[test]
+fn pycg_cap_option() {
+    let repo = scenario_repo(
+        "def a():\n    return 1\n\n\ndef b():\n    return 2\n\n\ndef run(flag):\n    f = a if flag else b\n    return f()\n",
+        "def a():\n    return 1\n\n\ndef b():\n    return 3\n\n\ndef run(flag):\n    f = a if flag else b\n    return f()\n",
+    );
+    let out = tempfile::tempdir().unwrap();
+    let bad = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--no-html", "--pycg-cap", "0"],
+    );
+    assert_eq!(
+        bad.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    let callers_of_b = |cap: &str| {
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(
+            &repo,
+            out.path(),
+            &["--base", "HEAD~1", "--no-html", "--pycg-cap", cap],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        callers(&report(out.path()), "m.b", "DIRECT")
+    };
+    assert_eq!(callers_of_b("auto"), vec!["m.run".to_owned()]);
+    assert_eq!(callers_of_b("1"), Vec::<String>::new());
+}

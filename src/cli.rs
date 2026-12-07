@@ -131,7 +131,35 @@ pub struct AnalyzeArgs {
     /// the time is up are listed as skipped (0: no time limit).
     #[arg(long, default_value_t = DEFAULT_EXPLORE_SECONDS)]
     pub explore_seconds: u64,
+    /// Most objects PyCG keeps for one value before it gives up on it
+    /// (calls through it are unresolved): a number, or `auto` for 1000, or
+    /// 100 when a commit has more than 20 MB of Python.
+    #[arg(long, default_value = "auto", value_parser = parse_pycg_cap)]
+    pub pycg_cap: PycgCap,
 }
+
+/// PyCG's object cap (`--pycg-cap`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PycgCap {
+    Auto,
+    Objects(u32),
+}
+
+fn parse_pycg_cap(s: &str) -> std::result::Result<PycgCap, String> {
+    if s == "auto" {
+        return Ok(PycgCap::Auto);
+    }
+    match s.parse::<u32>() {
+        Ok(n) if n > 0 => Ok(PycgCap::Objects(n)),
+        _ => Err(format!("expected `auto` or a positive number, not `{s}`")),
+    }
+}
+
+/// PyCG's own default object cap.
+const PYCG_CAP: u32 = pycg_analysis::CAP_DEFAULT_OBJECTS;
+/// `--pycg-cap auto` on a commit with more Python than this.
+const LARGE_PYTHON_BYTES: u64 = 20_000_000;
+const LARGE_PYCG_CAP: u32 = 100;
 
 /// Most seconds spent exploring with --explore.
 const DEFAULT_EXPLORE_SECONDS: u64 = 60;
@@ -236,6 +264,17 @@ struct Loaded {
     after_snap: git::Snapshot,
     before: python::PythonSnapshot,
     after: python::PythonSnapshot,
+    /// Why PyCG ran with a lower object cap than its default.
+    cap_note: Option<String>,
+}
+
+/// Bytes of the files a snapshot exported.
+fn snapshot_bytes(snap: &git::Snapshot) -> u64 {
+    snap.files
+        .iter()
+        .filter_map(|f| std::fs::metadata(snap.dir.path().join(f)).ok())
+        .map(|m| m.len())
+        .sum()
 }
 
 fn load(
@@ -244,6 +283,7 @@ fn load(
     head: &str,
     comparison: ModeArg,
     source_root: &str,
+    cap: PycgCap,
 ) -> Result<Loaded> {
     git::check_repository(repo)?;
     let requested_base_sha = git::resolve_commit(repo, base)?;
@@ -257,17 +297,34 @@ fn load(
     };
     let before_snap = git::export_python(repo, &base_sha)?;
     let after_snap = git::export_python(repo, &head_sha)?;
+    // PyCG's memory and time grow with its object cap on large code bases
+    // (8 GB and over two minutes per commit for 50 MB of Python at 1000).
+    // Both commits use the same cap, so their call graphs compare.
+    let largest = snapshot_bytes(&before_snap).max(snapshot_bytes(&after_snap));
+    let (objects, cap_note) = match cap {
+        PycgCap::Objects(n) => (n, None),
+        PycgCap::Auto if largest > LARGE_PYTHON_BYTES => (
+            LARGE_PYCG_CAP,
+            Some(format!(
+                "a large commit ({} MB of Python): PyCG keeps at most {LARGE_PYCG_CAP} objects per value instead of {PYCG_CAP}, so more calls are unresolved and some callers may be missing (--pycg-cap {PYCG_CAP} restores the default at the cost of memory and time)",
+                largest / 1_000_000
+            )),
+        ),
+        PycgCap::Auto => (PYCG_CAP, None),
+    };
     let before = python::analyze(
         before_snap.dir.path(),
         &before_snap.files,
         source_root,
         Side::Before,
+        objects,
     )?;
     let after = python::analyze(
         after_snap.dir.path(),
         &after_snap.files,
         source_root,
         Side::After,
+        objects,
     )?;
     Ok(Loaded {
         mode,
@@ -278,6 +335,7 @@ fn load(
         after_snap,
         before,
         after,
+        cap_note,
     })
 }
 
@@ -297,6 +355,7 @@ fn scenario_template(args: &TemplateArgs) -> Result<i32> {
         &args.head,
         args.comparison,
         &args.source_root,
+        PycgCap::Auto,
     )?;
     let spec = simulation::template(&args.entry, &l.before, &l.after)?;
     let text = serde_json::to_string_pretty(&spec)? + "\n";
@@ -350,12 +409,14 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         after_snap,
         before,
         after,
+        cap_note,
     } = load(
         &args.repo,
         &args.base,
         &args.head,
         args.comparison,
         &args.source_root,
+        args.pycg_cap,
     )?;
     let mut scenario_runs = Vec::new();
     for spec in &specs {
@@ -368,6 +429,15 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         .chain(&after.diagnostics)
         .cloned()
         .collect();
+    if let Some(note) = cap_note {
+        diagnostics.push(Diagnostic {
+            code: "RD304",
+            severity: Severity::Info,
+            message: note,
+            snapshot: None,
+            path: None,
+        });
+    }
     let mut before_counts = before.counts.clone();
     let mut after_counts = after.counts.clone();
     for (snap, side, counts) in [
@@ -1223,7 +1293,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(status.status.success());
-        let l = load(&repo, "HEAD~1", "HEAD", ModeArg::Direct, ".").unwrap();
+        let l = load(&repo, "HEAD~1", "HEAD", ModeArg::Direct, ".", PycgCap::Auto).unwrap();
         let entry: BTreeSet<String> = ["shop.api.checkout".to_owned()].into();
         let roundtrip = |b: BundleData| {
             SimBundle::from_data(serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap())
@@ -1288,7 +1358,7 @@ mod tests {
         git(&["commit", "-qm", "base"]);
         std::fs::write(pkg.join("api.py"), api("-")).unwrap();
         git(&["commit", "-qam", "head"]);
-        let l = load(&repo, "HEAD~1", "HEAD", ModeArg::Direct, ".").unwrap();
+        let l = load(&repo, "HEAD~1", "HEAD", ModeArg::Direct, ".", PycgCap::Auto).unwrap();
         let entry: BTreeSet<String> = ["pkg.api.lookup".to_owned()].into();
         let roundtrip = |b: BundleData| {
             SimBundle::from_data(serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap())

@@ -1595,6 +1595,7 @@ pub fn analyze(
     files: &[String],
     source_root: &str,
     side: Side,
+    cap: u32,
 ) -> Result<PythonSnapshot> {
     let root_prefix = root_prefix(source_root);
     let mut diagnostics = Vec::new();
@@ -1718,7 +1719,7 @@ pub fn analyze(
             let request = Request {
                 entry_points,
                 package: Some(OsString::from(".")),
-                cap: Cap::Objects(pycg_analysis::CAP_DEFAULT_OBJECTS.into()),
+                cap: Cap::Objects(cap.into()),
                 order: Order::Canonical,
             };
             let mut warnings = Vec::new();
@@ -1794,6 +1795,12 @@ pub fn analyze(
             let mut callsite_ids: HashMap<String, String> = HashMap::new();
             let mut unresolved = Vec::new();
 
+            // Scopes by module: a large repository has hundreds of thousands
+            // of call sites and tens of thousands of scopes.
+            let mut scopes_of: HashMap<&str, Vec<&Scope>> = HashMap::new();
+            for s in &scopes {
+                scopes_of.entry(s.module.as_str()).or_default().push(s);
+            }
             // Resolve a PyCG site to (caller id, callsite).
             let locate = |site: &str, construct: &Construct| -> Option<(String, Callsite)> {
                 let (module_name, start, end) = parse_site(site)?;
@@ -1802,9 +1809,11 @@ pub fn analyze(
                     module.offset(start.0, start.1)?,
                     module.offset(end.0, end.1)?,
                 );
-                let scope = scopes
-                    .iter()
-                    .filter(|s| s.module == module_name && s.body.contains_range(range))
+                let scope = scopes_of
+                    .get(module_name.as_str())
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| s.body.contains_range(range))
                     .min_by_key(|s| s.body.len());
                 let (caller_symbol, root) = match scope {
                     Some(s) => (s.symbol.clone(), scope_root(&module.ast, s)?),

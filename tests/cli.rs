@@ -8449,7 +8449,10 @@ fn a_nested_object_that_only_gained_an_attribute_next_to_outside_values_is_the_s
     // An outside value made with an argument the evaluator does not know
     // may differ between the versions: not comparable, and no change.
     let before = before
-        .replace("class Box:", "class Reg:\n    pass\n\n\nREG = Reg()\nREG.path = 'm'\n\n\nclass Box:")
+        .replace(
+            "class Box:",
+            "class Reg:\n    pass\n\n\nREG = Reg()\nREG.path = 'm'\n\n\nclass Box:",
+        )
         .replace("requests.Session()", "requests.Session(REG.path)");
     let after = before.replace(
         "        self.url = url\n",

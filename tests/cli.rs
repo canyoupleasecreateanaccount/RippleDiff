@@ -7559,7 +7559,8 @@ fn pilot_false_changes_are_gone() {
 /// A made-up stub value of the wrong kind (a number for a call whose
 /// result the code uses as an object) makes a method lookup raise
 /// `AttributeError`; that error says nothing about the code, so the case
-/// is UNKNOWN rather than an error change or a shared error.
+/// runs again with an object placeholder for the stub, and is never an
+/// error change or a shared error on the made-up value.
 #[test]
 fn attribute_errors_on_stub_values_are_unknown() {
     let before = "class Client:\n    def __init__(self):\n        self.sock = open_socket()\n\n    def get(self, path):\n        return self.sock.recv(path)\n\n\ndef fetch(path):\n    with Client() as c:\n        return c.get(path)\n\n\ndef label(path):\n    code = fetch(path)\n    if code is None:\n        return None[0]\n    return code.upper()\n";
@@ -7595,8 +7596,11 @@ fn attribute_errors_on_stub_values_are_unknown() {
             })
         })
         .collect();
-    assert!(!on_stub.is_empty(), "{ex:#}");
     assert!(on_stub.iter().all(|c| c["unknown"] == true), "{ex:#}");
+    // The retried cases (object placeholder for `fetch`) are UNKNOWN, not
+    // errors about the made-up number.
+    assert!(ex["counts"]["unknown"].as_u64().unwrap() > 0, "{ex:#}");
+    assert_eq!(ex["counts"]["same_error"], 0, "{ex:#}");
 }
 
 #[test]
@@ -7759,4 +7763,293 @@ fn stubs_of_analyzed_functions_have_the_kinds_they_return() {
         assert_eq!(v["type"], "int", "{dim}");
     }
     assert_eq!(entry["counts"]["error_changed"], 0, "{entry}");
+}
+
+const PILOT8_FIXES: &str = r#"class Ctx:
+    def __init__(self, name):
+        self.name = name
+        self.token = None
+
+    def enter(self):
+        self.token = self.name
+        return self
+
+
+class Gone:
+    def __init__(self, a):
+        self.a = a
+        self.b = 1
+
+    def get(self):
+        return self
+
+
+class Validator:
+    def _missing(self, fn):
+        return NotImplementedError("Missing implementation: " + fn)
+
+    def secret(self, key):
+        raise NotImplementedError("Subclasses must implement this function.")
+"#;
+
+/// Found by the eighth pilot: attributes only a new `__init__` sets are
+/// not a change of a returned object (one the new version drops is), and
+/// `raise self._missing(...)` raises the exception the helper returns.
+#[test]
+fn added_attributes_and_raised_helpers_are_compared_by_value() {
+    let after = PILOT8_FIXES
+        .replace(
+            "        self.token = None\n",
+            "        self.token = None\n        self._exited = False\n",
+        )
+        .replace("        self.b = 1\n", "")
+        .replace(
+            "        self.token = self.name\n",
+            "        token = self.name\n        self.token = token\n",
+        )
+        .replace(
+            "    def get(self):\n        return self\n",
+            "    def get(self):\n        found = self\n        return found\n",
+        )
+        .replace(
+            r#"        raise NotImplementedError("Subclasses must implement this function.")"#,
+            r#"        raise self._missing("secret")"#,
+        );
+    assert!(after.contains("_exited") && after.contains("raise self._missing"));
+    assert!(after.contains("self.token = token") && after.contains("return found"));
+    let repo = scenario_repo(PILOT8_FIXES, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored: {}", data["explorations"]))
+            .clone()
+    };
+    let enter = entry("m.Ctx.enter");
+    assert_eq!(enter["counts"]["output_changed"], 0, "{enter}");
+    assert!(enter["counts"]["same"].as_u64().unwrap() > 0, "{enter}");
+    let get = entry("m.Gone.get");
+    assert!(
+        get["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{get}"
+    );
+    let secret = entry("m.Validator.secret");
+    assert_eq!(secret["counts"]["error_changed"], 0, "{secret}");
+    assert!(
+        secret["counts"]["same_error"].as_u64().unwrap() > 0,
+        "{secret}"
+    );
+}
+
+const WRONG_KIND_STUB: &str = r#"import thirdparty
+import zlib
+import gzip
+
+
+def area(p):
+    return p.x()
+
+
+def compute(name):
+    pt = thirdparty.make_point(name)
+    return area(pt)
+
+
+def unpack(data):
+    return zlib.adler32(data) + 1
+"#;
+
+/// A made-up number for a call whose result another function uses as an
+/// object raises AttributeError: the case runs again with the call left
+/// as a value from outside. A case still unknown by a rule says which.
+#[test]
+fn wrong_kind_stubs_run_again_and_unknown_cases_say_why() {
+    let after = WRONG_KIND_STUB
+        .replace("    return area(pt)\n", "    a = area(pt)\n    return a\n")
+        .replace("zlib.adler32(data)", "zlib.crc32(data)");
+    assert!(after.contains("a = area(pt)") && after.contains("zlib.crc32"));
+    let repo = scenario_repo(WRONG_KIND_STUB, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored: {}", data["explorations"]))
+            .clone()
+    };
+    let compute = entry("m.compute");
+    let cases = compute["cases"].as_array().unwrap();
+    assert!(!cases.is_empty(), "{compute}");
+    for case in cases {
+        let side = |s: &str| case[s]["reason"].as_str().unwrap_or("").to_owned();
+        assert!(
+            !side("before").starts_with("AttributeError")
+                && !side("after").starts_with("AttributeError"),
+            "{case}"
+        );
+    }
+    assert_eq!(compute["counts"]["unknown"], 0, "{compute}");
+    let unpack = entry("m.unpack");
+    let reasons: Vec<&str> = unpack["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["unknown"] == true)
+        .filter_map(|c| c["unknown_reason"].as_str())
+        .collect();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("call different functions outside")),
+        "{unpack}"
+    );
+}
+
+const FRAMEWORK_DECORATORS: &str = r#"import click
+import numba
+import torch
+from fastapi import APIRouter, FastAPI
+
+app = FastAPI()
+router = APIRouter()
+
+
+@app.get("/items")
+def items(limit):
+    return limit * 2
+
+
+@router.post("/add")
+def add(a, b):
+    return a + b
+
+
+@torch.no_grad()
+def scale(x):
+    return x * 3
+
+
+@numba.njit
+def square(x):
+    return x * x
+
+
+@click.command()
+@click.option("--n")
+def cli(n):
+    return n + 1
+"#;
+
+/// Found by the eighth pilot: route decorators of a FastAPI app or router
+/// give the function back, and `torch.no_grad` / `numba.njit` only wrap
+/// it; a click command is another object and stays outside the subset.
+#[test]
+fn framework_route_decorators_give_the_function_back() {
+    let after = FRAMEWORK_DECORATORS
+        .replace("return limit * 2", "return limit * 3")
+        .replace("return a + b", "return a - b")
+        .replace("return x * 3", "return x * 4")
+        .replace("return x * x", "return x * x * x")
+        .replace("return n + 1", "return n + 2");
+    let repo = scenario_repo(FRAMEWORK_DECORATORS, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored: {}", data["explorations"]))
+            .clone()
+    };
+    for name in ["m.items", "m.add", "m.scale", "m.square"] {
+        let e = entry(name);
+        assert!(
+            e["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{name}: {e}"
+        );
+    }
+    let cli = entry("m.cli");
+    assert_eq!(cli["counts"]["output_changed"], 0, "{cli}");
+    assert!(cli["counts"]["unknown"].as_u64().unwrap() > 0, "{cli}");
+}
+
+/// Found by the eighth pilot: a change to a class or module body alone
+/// (attributes, a migration) left Explore empty without a word; each such
+/// symbol now has a skipped exploration that says why.
+#[test]
+fn class_and_module_body_changes_say_why_they_are_not_explored() {
+    let before = "LIMIT = 3\n\n\nclass Config:\n    size = 1\n";
+    let after = "LIMIT = 4\n\n\nclass Config:\n    size = 2\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let skipped: Vec<String> = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| {
+            e["skipped"]
+                .as_str()
+                .map(|s| format!("{}: {s}", e["entry"]))
+        })
+        .collect();
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s.contains("m.Config") && s.contains("a class-level change")),
+        "{skipped:?}"
+    );
+    assert!(
+        skipped.iter().any(|s| s.contains("a module-level change")),
+        "{skipped:?}"
+    );
 }

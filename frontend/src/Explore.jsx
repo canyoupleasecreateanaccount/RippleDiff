@@ -272,7 +272,12 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                     {c.branch_changed && <span className="rd-badge b-branch">branch</span>}
                     {c.error_changed && <span className="rd-badge b-removed">error</span>}
                     {sameError(c) && <span className="rd-badge b-unknown">same exception type</span>}
-                    {c.unknown && <span className="rd-badge b-unknown">unknown</span>}
+                    {c.unknown && (
+                      <span className="rd-badge b-unknown" title={c.unknown_reason || undefined} data-testid="explore-unknown">
+                        unknown
+                      </span>
+                    )}
+                    {c.unknown_reason && <div className="rd-muted">{c.unknown_reason}</div>}
                     {c.external && (
                       <span
                         className="rd-badge b-unknown"

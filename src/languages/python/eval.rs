@@ -2867,6 +2867,12 @@ impl<'s> Interp<'s> {
         let end = match ctl {
             Ok(Ctl::Return(_) | Ctl::Normal | Ctl::Break | Ctl::Continue) => value::GenEnd::Done,
             Ok(Ctl::Blocked(reason)) => value::GenEnd::Unknown(reason),
+            // PEP 479: a StopIteration leaving a generator body becomes a
+            // RuntimeError (Python 3.7+).
+            Err(Abort::Raise { exc, .. }) if exc == "StopIteration" => value::GenEnd::Raise(
+                "RuntimeError".into(),
+                "generator raised StopIteration".into(),
+            ),
             Err(Abort::Raise { exc, msg }) => value::GenEnd::Raise(exc, msg),
             Err(Abort::Budget(r)) if cap < saved_max => value::GenEnd::Unknown(format!(
                 "the generator did not finish within its steps ({r})"
@@ -4138,10 +4144,22 @@ impl<'s> Interp<'s> {
                         }
                         _ => None,
                     };
-                    let raised = match r.exc.as_deref() {
+                    let mut raised = match r.exc.as_deref() {
                         Some(Expr::Call(c)) => self.raised_object(f, c, depth)?,
                         _ => None,
                     };
+                    // `raise self._error(...)`: a function of the analyzed
+                    // code that returns the exception object to raise.
+                    if raised.is_none()
+                        && held.is_none()
+                        && let Some(Expr::Call(c)) = r.exc.as_deref()
+                    {
+                        match self.raised_by_function(f, c, depth)? {
+                            Some(Ok(found)) => raised = Some(found),
+                            Some(Err(reason)) => return Ok(Ctl::Blocked(reason)),
+                            None => {}
+                        }
+                    }
                     let (exc, msg) = match r.exc.as_deref() {
                         Some(Expr::Call(_)) if raised.is_some() => {
                             let Some((name, o)) = raised else {
@@ -6351,6 +6369,46 @@ impl<'s> Interp<'s> {
 
     /// `raise C(...)` where `C` is an exception class of the analyzed code or
     /// a builtin exception with known arguments: the raised object.
+    /// `raise helper(...)` where `helper` is a function of the analyzed code
+    /// (not a class): the call runs and the exception object it returns is
+    /// raised. `None` when the callee is not such a function; `Err` with a
+    /// reason when what it returns is not a known exception.
+    fn raised_by_function(
+        &mut self,
+        f: &mut Frame<'s>,
+        c: &ast::ExprCall,
+        depth: usize,
+    ) -> R<Option<Result<(String, Value), String>>> {
+        if !matches!(c.func.as_ref(), Expr::Name(_) | Expr::Attribute(_)) {
+            return Ok(None);
+        }
+        let saved = self.reason.clone();
+        if !matches!(self.eval(f, &c.func, depth)?, Some(Value::Func(_))) {
+            self.reason = saved;
+            return Ok(None);
+        }
+        let text = &f.module.text[c.func.range()];
+        let unknown = || format!("the exception that {text}() returns is not known");
+        let Some(v) = self.eval(f, &Expr::Call(c.clone()), depth)? else {
+            return Ok(Some(Err(unknown())));
+        };
+        let Value::Object(o) = &v else {
+            return Ok(Some(Err(unknown())));
+        };
+        if let Some(name) = o.class.strip_prefix(value::EXCEPTION_PREFIX) {
+            return Ok(Some(Ok((name.to_owned(), v.clone()))));
+        }
+        if self
+            .snap
+            .enums()
+            .record_def(&o.class)
+            .is_some_and(|r| r.exception_base.is_some())
+        {
+            return Ok(Some(Ok((o.class.clone(), v.clone()))));
+        }
+        Ok(Some(Err(unknown())))
+    }
+
     fn raised_object(
         &mut self,
         f: &mut Frame<'s>,
@@ -7298,7 +7356,10 @@ impl<'s> Interp<'s> {
             other => (other, None),
         };
         let full = dotted(head).and_then(|p| self.snap.enums().resolve(module, &p));
-        if full.as_deref().is_some_and(is_identity_decorator) {
+        if full
+            .as_deref()
+            .is_some_and(|f| is_identity_decorator(f) || self.registers_and_returns(f))
+        {
             return Ok(Some(func));
         }
         let Some(full) = full else {
@@ -7355,6 +7416,46 @@ impl<'s> Interp<'s> {
             }
         };
         self.call_value(&decorator, vec![Some(func)], Vec::new(), depth)
+    }
+
+    /// `full` is a method of a module-level web, CLI or tool framework
+    /// object (`app = FastAPI()`, then `@app.get("/")`) that registers the
+    /// function and gives it back unchanged.
+    fn registers_and_returns(&self, full: &str) -> bool {
+        let Some((owner, method)) = full.rsplit_once('.') else {
+            return false;
+        };
+        let Some((module, name)) = owner.rsplit_once('.') else {
+            return false;
+        };
+        let Some(m) = self.snap.parsed_module(module) else {
+            return false;
+        };
+        let value = super::effective_body(&m.ast.body)
+            .into_iter()
+            .find_map(|s| match s {
+                Stmt::Assign(a)
+                    if matches!(a.targets.as_slice(), [Expr::Name(n)] if n.id.as_str() == name) =>
+                {
+                    Some(a.value.as_ref())
+                }
+                Stmt::AnnAssign(a)
+                    if matches!(a.target.as_ref(), Expr::Name(n) if n.id.as_str() == name) =>
+                {
+                    a.value.as_deref()
+                }
+                _ => None,
+            });
+        let Some(Expr::Call(c)) = value else {
+            return false;
+        };
+        let Some(class) = dotted(&c.func).and_then(|p| self.snap.enums().resolve(module, &p))
+        else {
+            return false;
+        };
+        REGISTRARS
+            .iter()
+            .any(|(c, methods)| *c == class && methods.contains(&method))
     }
 
     /// Apply a decorator inside a function body (nested defs).
@@ -9290,6 +9391,11 @@ impl<'s> Interp<'s> {
                         msg: "chr() arg not in range(0x110000)".into(),
                     }),
                 },
+                // A builtin exception made as a value (`return
+                // NotImplementedError(m)`, `err = ValueError("bad", n)`).
+                (name, args) if is_known_exception(name) => {
+                    Ok(Some(value::exception_with_args(name, args.to_vec())))
+                }
                 _ => Ok(self.unknown(format!("builtin {builtin}() is outside the simulation subset; stub <builtin>.{builtin} to supply a value"))),
             }
     }
@@ -12611,7 +12717,7 @@ fn trusted_message(exc: &str, msg: &str) -> bool {
                 | "string index out of range"
                 | "pop from empty list"
                 | "range object index out of range"
-        )
+        ) | ("RuntimeError", "generator raised StopIteration")
     ) || (exc == "ValueError" && msg.starts_with("invalid literal for int() with base "))
         || (exc == "UnboundLocalError" && msg.starts_with("cannot access local variable '"))
         || (exc == "NameError" && msg.starts_with("name '") && msg.ends_with("' is not defined"))
@@ -13691,10 +13797,72 @@ pub(super) fn update_wrapper(
     }
 }
 
+/// Classes of web, CLI and tool frameworks, with their methods that
+/// register a function and return it unchanged (`return func` in the
+/// framework's decorator).
+const REGISTRARS: &[(&str, &[&str])] = &[
+    ("fastapi.FastAPI", FASTAPI_ROUTES),
+    ("fastapi.applications.FastAPI", FASTAPI_ROUTES),
+    ("fastapi.APIRouter", FASTAPI_ROUTES),
+    ("fastapi.routing.APIRouter", FASTAPI_ROUTES),
+    ("flask.Flask", FLASK_ROUTES),
+    ("flask.Blueprint", FLASK_ROUTES),
+    ("typer.Typer", &["command", "callback"]),
+    (
+        "mcp.server.fastmcp.FastMCP",
+        &["tool", "resource", "prompt"],
+    ),
+    (
+        "mcp.server.fastmcp.server.FastMCP",
+        &["tool", "resource", "prompt"],
+    ),
+];
+
+const FASTAPI_ROUTES: &[&str] = &[
+    "get",
+    "post",
+    "put",
+    "delete",
+    "patch",
+    "options",
+    "head",
+    "trace",
+    "api_route",
+    "websocket",
+    "on_event",
+    "middleware",
+    "exception_handler",
+];
+
+const FLASK_ROUTES: &[&str] = &[
+    "route",
+    "get",
+    "post",
+    "put",
+    "delete",
+    "patch",
+    "before_request",
+    "after_request",
+    "teardown_request",
+    "errorhandler",
+    "context_processor",
+    "before_app_request",
+    "app_errorhandler",
+];
+
+/// Decorators that leave what calling the function gives unchanged: they
+/// return it, or a wrapper that calls it with the same arguments (`torch`
+/// gradient modes, `numba` compilation; an int beyond i64, where numba
+/// would wrap, is unknown to the evaluator anyway).
 fn is_identity_decorator(full: &str) -> bool {
     matches!(
         full,
-        "functools.wraps"
+        "torch.no_grad"
+            | "torch.inference_mode"
+            | "torch.enable_grad"
+            | "numba.njit"
+            | "numba.jit"
+            | "functools.wraps"
             | "functools.lru_cache"
             | "functools.cache"
             | "abc.abstractmethod"

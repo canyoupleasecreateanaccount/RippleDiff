@@ -127,7 +127,14 @@ pub struct AnalyzeArgs {
     /// unsupported parameter or class do not count.
     #[arg(long, default_value_t = DEFAULT_EXPLORED_FUNCTIONS)]
     pub explore_functions: usize,
+    /// Most seconds spent exploring with --explore; functions left when
+    /// the time is up are listed as skipped (0: no time limit).
+    #[arg(long, default_value_t = DEFAULT_EXPLORE_SECONDS)]
+    pub explore_seconds: u64,
 }
+
+/// Most seconds spent exploring with --explore.
+const DEFAULT_EXPLORE_SECONDS: u64 = 60;
 
 /// Most functions explored with --explore.
 const DEFAULT_EXPLORED_FUNCTIONS: usize = 100;
@@ -610,6 +617,20 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             args.max_nodes
         ));
     }
+    let failed: Vec<&str> = [
+        ("before", before_counts.call_graph_failed),
+        ("after", after_counts.call_graph_failed),
+    ]
+    .iter()
+    .filter(|(_, f)| *f)
+    .map(|(n, _)| *n)
+    .collect();
+    if !failed.is_empty() {
+        reasons.push(format!(
+            "call graph analysis stopped on an internal PyCG error ({}): call relations are not known (see RD303)",
+            failed.join(", ")
+        ));
+    }
     if diagnostics.iter().any(|d| d.code == "RD302") {
         reasons.push("some call sites could not be mapped to source".into());
     }
@@ -724,6 +745,33 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 entries.push((entry, priority));
             }
         }
+        // Explore runs functions: say why a changed class or module body
+        // (attributes, bases, module-level code) has no exploration of its own.
+        for c in changed
+            .iter()
+            .filter(|c| matches!(c.kind, model::NodeKind::Class | model::NodeKind::Module))
+        {
+            let prefix = format!("{}.", c.symbol);
+            let through = entries
+                .iter()
+                .filter(|(e, _)| e.starts_with(&prefix))
+                .count();
+            let what = if c.kind == model::NodeKind::Class {
+                "class"
+            } else {
+                "module"
+            };
+            let reason = if through > 0 {
+                format!(
+                    "a {what}-level change: explored through {through} function(s) defined in it"
+                )
+            } else {
+                format!(
+                    "a {what}-level change: Explore runs functions, and no explorable function in scope uses it"
+                )
+            };
+            explorations.push(model::Exploration::skipped(&c.symbol, reason));
+        }
         entries.sort_by(|(left, p), (right, q)| p.cmp(q).then_with(|| left.cmp(right)));
         let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
         let mut replay = simulation::explore::Replay::new(&before, &after, &entries);
@@ -739,13 +787,22 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         let samples = &explore_samples;
         let max_functions = args.explore_functions.max(1);
         let (mut explored, mut steps, mut omitted) = (0usize, 0u64, 0usize);
+        simulation::explore::set_deadline((args.explore_seconds > 0).then(|| {
+            std::time::Instant::now() + std::time::Duration::from_secs(args.explore_seconds)
+        }));
         for entry in replay.order(&entries) {
-            if explored >= max_functions || steps >= MAX_RUN_EXPLORE_STEPS {
+            let out_of_time = simulation::explore::past_deadline();
+            if explored >= max_functions || steps >= MAX_RUN_EXPLORE_STEPS || out_of_time {
                 omitted += 1;
                 explorations.push(model::Exploration::skipped(
                     &entry,
                     if explored >= max_functions {
                         format!("the {max_functions}-function exploration budget was exhausted (--explore-functions)")
+                    } else if out_of_time {
+                        format!(
+                            "the {}-second exploration time budget was exhausted (--explore-seconds)",
+                            args.explore_seconds
+                        )
                     } else {
                         "the run's exploration step budget was exhausted".into()
                     },
@@ -768,6 +825,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             replay.observe(&exploration);
             explorations.push(exploration);
         }
+        simulation::explore::set_deadline(None);
         if omitted > 0 {
             diagnostics.push(Diagnostic {
                 code: "RD501",

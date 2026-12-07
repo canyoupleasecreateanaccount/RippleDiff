@@ -1368,6 +1368,10 @@
                 "unknown": {
                   "type": "boolean"
                 },
+                "unknown_reason": {
+                  "description": "Why the case is unknown when neither version's own reason says it: the rule that set unknown.",
+                  "type": "string"
+                },
                 "external": {
                   "description": "The compared outcome relies on code outside the analyzed repository: a call there gave a placeholder value, or a generated stub answered a question about such a value.",
                   "type": "boolean"

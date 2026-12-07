@@ -2087,6 +2087,7 @@ fn explore_unguarded(
         if best.skipped.is_some()
             || best.counts.unknown == 0
             || SPENT.with(|s| s.get()) > MAX_EXPLORE_STEPS / 2
+            || past_deadline()
         {
             break;
         }
@@ -2160,6 +2161,31 @@ thread_local! {
 /// Steps the last exploration spent.
 pub fn spent_steps() -> u64 {
     SPENT.with(|s| s.get())
+}
+
+thread_local! {
+    /// When exploration must stop (`--explore-seconds`).
+    static DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets (or clears) the time exploration must stop at; a function being
+/// explored then keeps the cases it ran.
+pub fn set_deadline(deadline: Option<std::time::Instant>) {
+    DEADLINE.with(|d| d.set(deadline));
+}
+
+/// The exploration time budget is spent.
+pub fn past_deadline() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        DEADLINE
+            .with(|d| d.get())
+            .is_some_and(|d| std::time::Instant::now() >= d)
+    }
 }
 
 /// Rounds of stubbing calls whose result was unknown.
@@ -3065,6 +3091,7 @@ fn explore_round(
         let mut field_values = BTreeMap::new();
         let mut spec_inputs = BTreeMap::new();
         let mut spec_stubs = BTreeMap::new();
+        let mut scalar_stubs: Vec<String> = Vec::new();
         for (d, ((name, kind, values), &i)) in dims.iter().zip(&idx).enumerate() {
             if i + 1 == values.len() && real_call.contains(&d) {
                 continue;
@@ -3076,6 +3103,18 @@ fn explore_round(
                 inputs.insert(name.clone(), typed(&v));
                 spec_inputs.insert(name.clone(), json(&v));
             } else {
+                // A made-up number or None for a call: it may be of the
+                // wrong kind (see the retry below).
+                if !fixed_stubs.contains_key(name)
+                    && !name.starts_with('?')
+                    && !clocks.contains(name)
+                    && matches!(
+                        v,
+                        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::None
+                    )
+                {
+                    scalar_stubs.push(name.clone());
+                }
                 stub_values.insert(name.clone(), typed(&v));
                 spec_stubs.insert(name.clone(), json(&v));
             }
@@ -3124,11 +3163,27 @@ fn explore_round(
             stubs_after: BTreeMap::new(),
             limits: ScenarioLimits::default(),
         };
-        if SPENT.with(|s| s.get()) > MAX_EXPLORE_STEPS {
+        if SPENT.with(|s| s.get()) > MAX_EXPLORE_STEPS || past_deadline() {
             break;
         }
-        let run = super::run_summary(&spec, before, after)?;
+        let mut run = super::run_summary(&spec, before, after)?;
         SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
+        // A made-up number or None that the code then used as an object
+        // (`.x()` on what a stubbed call returned): the error says nothing
+        // about the code. Run again with those calls left as values from
+        // outside the analyzed code (or, for a function of the analyzed
+        // code, its real call).
+        if !scalar_stubs.is_empty()
+            && (wrong_kind_error(&run.before) || wrong_kind_error(&run.after))
+        {
+            let mut retry = spec.clone();
+            for name in &scalar_stubs {
+                retry.stubs.remove(name);
+                stub_values.remove(name);
+            }
+            run = super::run_summary(&retry, before, after)?;
+            SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
+        }
         for s in run
             .before
             .unknown_calls
@@ -3263,17 +3318,7 @@ fn explore_round(
         // number or None that a stubbed call returned (`QgsPointXY(...)`
         // stubbed with 0, then `.x()`). The error says nothing about the code.
         let wrong_stub = |r: &crate::model::SideRun, used: &BTreeSet<String>| {
-            r.status == RunStatus::Error
-                && !used.is_empty()
-                && r.reason.as_deref().is_some_and(|reason| {
-                    ["'int'", "'float'", "'bool'", "'NoneType'"]
-                        .iter()
-                        .any(|t| {
-                            reason.starts_with(&format!(
-                                "AttributeError: {t} object has no attribute"
-                            ))
-                        })
-                })
+            !used.is_empty() && wrong_kind_error(r)
         };
         let stub_guess =
             wrong_stub(&run.before, &used_before) || wrong_stub(&run.after, &used_after);
@@ -3338,6 +3383,29 @@ fn explore_round(
                 && run.result.comparison == Comparison3::Same
                 && !branch_changed,
         );
+        // The rule that made the case unknown, when neither side's own
+        // reason says it.
+        let side_unknown =
+            |r: &crate::model::SideRun| matches!(r.status, RunStatus::Unknown | RunStatus::Absent);
+        let unknown_reason = (unknown && !side_unknown(&run.before) && !side_unknown(&run.after))
+            .then(|| {
+                if stub_guess {
+                    "a generated stub value of the wrong kind: an attribute was looked up on a number or None that a stubbed call returned"
+                } else if unpaired_stubs {
+                    "the versions call different functions outside the analyzed code, so generated stub values do not fit both"
+                } else if replaced || renamed {
+                    "the versions ask about different values from outside the analyzed code"
+                } else if unpaired_questions {
+                    "the versions ask different questions about a value from outside the analyzed code"
+                } else if unsure_error {
+                    "only one version raises, and the other went past an unknown value that may have raised too"
+                } else {
+                    run.result
+                        .not_comparable
+                        .unwrap_or("the returned values cannot be compared")
+                }
+                .to_owned()
+            });
         cases.push(ExploreCase {
             inputs,
             fields: field_values,
@@ -3349,6 +3417,7 @@ fn explore_round(
             error_changed,
             same_error,
             unknown,
+            unknown_reason,
             external,
         });
     }
@@ -3381,6 +3450,19 @@ fn explore_round(
         counts,
         cases,
     })
+}
+
+/// An AttributeError for a method a number, a bool or None lacks: what a
+/// made-up stub value of the wrong kind gives.
+fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
+    r.status == RunStatus::Error
+        && r.reason.as_deref().is_some_and(|reason| {
+            ["'int'", "'float'", "'bool'", "'NoneType'"]
+                .iter()
+                .any(|t| {
+                    reason.starts_with(&format!("AttributeError: {t} object has no attribute"))
+                })
+        })
 }
 
 fn constructor_parameter_has_default(env: &dyn SimEnv, class: &str, name: &str) -> bool {

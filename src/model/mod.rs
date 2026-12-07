@@ -331,6 +331,10 @@ pub struct Counts {
     pub unresolved_calls: u64,
     pub flow_functions: u64,
     pub flow_incomplete_functions: u64,
+    /// PyCG stopped on an internal error: no call relations are known
+    /// (reported as a completeness reason, not serialized).
+    #[serde(skip)]
+    pub call_graph_failed: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -632,6 +636,10 @@ pub struct CellComparison {
 pub struct ResultComparison {
     pub comparison: Comparison3,
     pub status_changed: bool,
+    /// Why two returned values could not be compared (not serialized; an
+    /// exploration case reports it as its `unknown_reason`).
+    #[serde(skip)]
+    pub not_comparable: Option<&'static str>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -710,6 +718,11 @@ pub struct ExploreCase {
     pub same_error: bool,
     /// One side is missing, evaluation stopped, or the returned values cannot be compared.
     pub unknown: bool,
+    /// Why the case is unknown when neither version's own reason says it:
+    /// the rule that set `unknown` (stub values that fit only one version,
+    /// returned values that cannot be compared, and so on).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown_reason: Option<String>,
     /// The compared outcome relies on code outside the analyzed repository:
     /// a call there gave a placeholder value, or a question about such a
     /// value was answered by a generated stub. The outcome holds only

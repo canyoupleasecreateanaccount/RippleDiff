@@ -415,6 +415,7 @@ pub struct SimBundle {
     prefix: &'static str,
     modules: BTreeMap<String, ParsedModule>,
     scopes: Vec<Scope>,
+    scope_index: HashMap<String, usize>,
     call_targets: HashMap<String, Vec<String>>,
     methods: BTreeSet<String>,
     flow: FlowGraph,
@@ -462,7 +463,7 @@ impl SimBundle {
                 },
             );
         }
-        let scopes = data
+        let scopes: Vec<Scope> = data
             .scopes
             .into_iter()
             .map(|s| Scope {
@@ -482,6 +483,7 @@ impl SimBundle {
         Ok(SimBundle {
             prefix,
             modules,
+            scope_index: super::index_scopes(&scopes),
             scopes,
             call_targets: data.call_targets.into_iter().collect(),
             methods: data.methods.into_iter().collect(),
@@ -498,7 +500,7 @@ impl SimEnv for SimBundle {
     }
 
     fn function(&self, symbol: &str) -> Option<(&StmtFunctionDef, AnyNodeRef<'_>, &ParsedModule)> {
-        let scope = self.scopes.iter().find(|s| s.symbol == symbol)?;
+        let scope = &self.scopes[*self.scope_index.get(symbol)?];
         let module = self.modules.get(&scope.module)?;
         match scope_root(&module.ast, scope)? {
             root @ AnyNodeRef::StmtFunctionDef(def) => Some((def, root, module)),
@@ -523,10 +525,9 @@ impl SimEnv for SimBundle {
     }
 
     fn module_of(&self, symbol: &str) -> Option<&str> {
-        self.scopes
-            .iter()
-            .find(|s| s.symbol == symbol)
-            .map(|s| s.module.as_str())
+        self.scope_index
+            .get(symbol)
+            .map(|&i| self.scopes[i].module.as_str())
     }
 
     fn parsed_module(&self, name: &str) -> Option<&ParsedModule> {

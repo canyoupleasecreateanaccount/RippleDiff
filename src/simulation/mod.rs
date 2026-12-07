@@ -1118,6 +1118,13 @@ fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Compa
                 // may not be equal.
                 match crate::languages::python::value::same_known_parts(&x, &y) {
                     Some(true) => Comparison3::Same,
+                    // Attributes only the new version sets: the old code
+                    // cannot read them.
+                    Some(false)
+                        if crate::languages::python::value::same_but_added_attrs(&x, &y) =>
+                    {
+                        Comparison3::Same
+                    }
                     Some(false) => Comparison3::Different,
                     None => Comparison3::NotComparable,
                 }
@@ -1235,7 +1242,12 @@ fn paired(
     let by_id = |cells: &[eval::Cell]| -> HashMap<String, Vec<eval::Cell>> {
         let mut m: HashMap<String, Vec<eval::Cell>> = HashMap::new();
         for c in cells {
-            m.entry(c.id.clone()).or_default().push(c.clone());
+            match m.get_mut(c.id.as_str()) {
+                Some(v) => v.push(c.clone()),
+                None => {
+                    m.insert(c.id.clone(), vec![c.clone()]);
+                }
+            }
         }
         m
     };
@@ -1260,6 +1272,14 @@ fn paired(
                 continue;
             }
             let (comparison, status_changed) = compare(sb.clone(), sa.clone());
+            // A summary (Explore) only reads changed conditions and
+            // changed statuses.
+            if detail == Detail::Summary
+                && !status_changed
+                && !(kind == NodeKind::Condition && comparison == Comparison3::Different)
+            {
+                continue;
+            }
             let occurrence = if bc.len().max(ac.len()) == 0 {
                 0
             } else {
@@ -1285,18 +1305,20 @@ fn paired(
             });
         }
     }
-    comparisons.sort_by(|x, y| {
-        (
-            &x.function,
-            x.after_id.as_ref().or(x.before_id.as_ref()),
-            x.occurrence,
-        )
-            .cmp(&(
-                &y.function,
-                y.after_id.as_ref().or(y.before_id.as_ref()),
-                y.occurrence,
-            ))
-    });
+    if detail == Detail::Full {
+        comparisons.sort_by(|x, y| {
+            (
+                &x.function,
+                x.after_id.as_ref().or(x.before_id.as_ref()),
+                x.occurrence,
+            )
+                .cmp(&(
+                    &y.function,
+                    y.after_id.as_ref().or(y.before_id.as_ref()),
+                    y.occurrence,
+                ))
+        });
+    }
 
     let result_state = |r: &Option<Result<Val, String>>| -> Option<(CellStatus, Val)> {
         match r {
@@ -1307,6 +1329,7 @@ fn paired(
         }
     };
     let (mut rc, rs) = compare(result_state(&b.result), result_state(&a.result));
+    let mut not_comparable = None;
     // Results holding functions: the same when the code they run is
     // unchanged and what they captured is equal.
     if rc == Comparison3::NotComparable
@@ -1335,6 +1358,22 @@ fn paired(
         )
     {
         rc = Comparison3::NotComparable;
+        not_comparable = Some(
+            "the returned values hold values from outside the analyzed code, and the versions made different outside calls before returning them",
+        );
+    }
+    if rc == Comparison3::NotComparable
+        && not_comparable.is_none()
+        && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
+    {
+        use crate::languages::python::value as v;
+        not_comparable = Some(if holds_function(x) || holds_function(y) {
+            "the returned values hold functions whose behavior cannot be compared"
+        } else if v::holds_unknown_attr(x) || v::holds_unknown_attr(y) {
+            "the returned objects have attributes whose values are not known"
+        } else {
+            "the returned values hold values from outside the analyzed code that may differ"
+        });
     }
 
     let mut assumptions = Vec::new();
@@ -1421,6 +1460,7 @@ fn paired(
         result: ResultComparison {
             comparison: rc,
             status_changed: rs,
+            not_comparable,
         },
         comparisons,
         assumptions,

@@ -96,7 +96,7 @@ Exit codes: `0` report written (the analysis may be partial, see `completeness`)
 
 ## Options
 
-`--base <ref>` (required), `--head <ref>` (default `HEAD`), `--comparison merge-base|direct`, `--repo <dir>` (the top-level directory of the repository; it may belong to another user, as a checkout mounted into a container does), `--source-root <dir>`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files, and links or directories under a report name), `--symbol <name>`, `--scenario <file>`, `--explore`, `--explore-cases <n>` (default 64), `--explore-functions <n>` (default 100), `--graph scope|full`, `--max-nodes <n>`, `--no-html`, `--artifact-url <https URL>`, `--strict`. `ripplediff analyze --help` describes each.
+`--base <ref>` (required), `--head <ref>` (default `HEAD`), `--comparison merge-base|direct`, `--repo <dir>` (the top-level directory of the repository; it may belong to another user, as a checkout mounted into a container does), `--source-root <dir>`, `--out <dir>` (default `ripplediff-report`; refuses directories with unrelated files, and links or directories under a report name), `--symbol <name>`, `--scenario <file>`, `--explore`, `--explore-cases <n>` (default 64), `--explore-functions <n>` (default 100), `--explore-seconds <n>` (default 60), `--graph scope|full`, `--max-nodes <n>`, `--no-html`, `--artifact-url <https URL>`, `--strict`. `ripplediff analyze --help` describes each.
 
 ## Limitations
 

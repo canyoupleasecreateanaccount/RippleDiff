@@ -228,6 +228,24 @@ that was not followed may have set them, and the run notes what it did
 not follow. A decorator that may return something else stops the run as
 before.
 
+Framework decorators that register the function and give it back are
+followed the same way: FastAPI and Starlette routes and handlers
+(`get`, `post`, `put`, `delete`, `patch`, `options`, `head`, `trace`,
+`api_route`, `websocket`, `on_event`, `middleware`, `exception_handler`)
+and Flask routes and hooks (`route`, the HTTP-method shortcuts,
+`before_request`, `after_request`, `teardown_request`, `errorhandler`,
+`context_processor`, `before_app_request`, `app_errorhandler`), when the
+receiver is a module-level `name = FastAPI(...)`, `APIRouter(...)`,
+`Flask(...)` or `Blueprint(...)`. `torch.no_grad`, `torch.inference_mode`,
+`torch.enable_grad`, `numba.njit` and `numba.jit` count as identity
+decorators (they change how the body runs, not what it computes). A click
+command is not: click replaces the function with a command object.
+
+`raise helper(...)`, where `helper` is a function of the analyzed code,
+calls it and raises the exception it returns; an exception it cannot name
+makes the run UNKNOWN. Exception objects are values: `ValueError("bad",
+n)` has its `args`, `str()`, `repr()` and type.
+
 A class decorator other than those listed below may replace the methods
 of its class (`for k, v in vars(cls).items(): setattr(cls, k, wrap(v))`),
 so a method of such a class is UNKNOWN rather than run undecorated. A
@@ -348,6 +366,25 @@ one list for the run. Plain int and bytes constants of `os`, `io`,
 `contextlib.suppress` swallows the exceptions it lists, and
 `threading.local()` is an attribute bag.
 
+A case whose made-up stub value has the wrong kind (a number for a call
+whose result the code uses as an object, so the run raises
+`AttributeError` or `TypeError` about it) runs again with an object
+placeholder for that stub; only if it still fails that way is it UNKNOWN.
+A case left UNKNOWN although both runs ended (results not comparable, a
+replaced outside dependency, questions that do not fit together, a stub
+of the wrong kind) says which rule applied in `unknown_reason`. Two
+result objects of one class where the new one only has more attributes,
+the shared ones equal, are the same result (the change added a field);
+a missing or different attribute is a change.
+
+Explore spends at most `--explore-seconds` (default 60) in all: when the
+time is up, no new function or stub round starts and the functions left
+are listed as skipped with that reason.
+
+A changed class or module body (class attributes, module-level code) is
+not explored itself, since Explore runs functions: it is listed as
+skipped, with the functions defined in it that were explored, if any.
+
 ## Closures and generators
 
 Nested functions and lambdas share the variables they read with the
@@ -369,7 +406,9 @@ code runs this way only when it changes neither its arguments nor module
 state. Its call read whole right away (`list(gen())`, `tuple`, `set`,
 `sorted`, `sum`, `min`, `max`, `dict`, `"sep".join(gen())`) needs no
 check, since no other code runs in between. A generator that
-does not finish within a step allowance is unknown. Generator expressions
+does not finish within a step allowance is unknown. A generator that
+raises `StopIteration` (also from `next()` on an exhausted iterator)
+raises `RuntimeError: generator raised StopIteration` instead (PEP 479). Generator expressions
 held as values are evaluated the same way; `iter()` and `next()` work on
 them and on containers.
 

@@ -87,6 +87,8 @@ pub struct PythonSnapshot {
     pub flow: FlowGraph,
     pub(crate) modules: BTreeMap<String, ParsedModule>,
     pub(crate) scopes: Vec<Scope>,
+    /// Symbol -> index of its first scope in `scopes`.
+    pub(crate) scope_index: HashMap<String, usize>,
     pub(crate) enums: enums::EnumIndex,
     /// Callsite id -> symbols of its CALLS targets (functions, classes or
     /// external names such as `<builtin>.min`).
@@ -1712,182 +1714,202 @@ pub fn analyze(
     let cwd = dir.join(source_root);
     let mut graph = SnapshotGraph::default();
     if !entry_points.is_empty() {
-        let request = Request {
-            entry_points,
-            package: Some(OsString::from(".")),
-            cap: Cap::Objects(pycg_analysis::CAP_DEFAULT_OBJECTS.into()),
-            order: Order::Canonical,
-        };
-        let mut warnings = Vec::new();
-        // An internal assertion of PyCG on unusual code is an analysis error,
-        // not a crash of the whole run.
-        let analysed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            analyse(&request, &cwd, &mut |w| {
-                warnings.push(w.to_string_lossy().into_owned())
-            })
-        }))
-        .map_err(|p| {
-            let msg = p
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-                .unwrap_or_default();
-            let first = msg.lines().next().unwrap_or("").to_owned();
-            anyhow!(
-                "call graph analysis failed ({}): PyCG stopped on an internal error: {first}",
-                side.name()
-            )
-        })?
-        .map_err(|e| anyhow!("call graph analysis failed ({}): {e}", side.name()))?;
-        // Paths relative to the snapshot, not its temporary checkout.
-        let checkout = dir.display().to_string();
-        for w in warnings {
-            let w = without_dir(&w, &checkout);
-            diagnostics.push(diag(
-                "RD301",
-                Severity::Warning,
-                format!("PyCG: {w}"),
-                side,
-                None,
-            ));
-        }
-        let results = analysed.results;
-        let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
-        for (symbol, c) in &callables {
-            nodes.insert(
-                c.id.clone(),
-                Node {
-                    id: c.id.clone(),
-                    kind: c.kind,
-                    language: "python",
-                    symbol: symbol.clone(),
-                    source: c.span.clone(),
-                    function: None,
-                    label: None,
-                    expression: None,
-                },
-            );
-        }
-        let mut edges: BTreeMap<String, Edge> = BTreeMap::new();
-        // Callsite id -> the PyCG site that owns it.
-        let mut callsite_ids: HashMap<String, String> = HashMap::new();
-        let mut unresolved = Vec::new();
-
-        // Resolve a PyCG site to (caller id, callsite).
-        let locate = |site: &str, construct: &Construct| -> Option<(String, Callsite)> {
-            let (module_name, start, end) = parse_site(site)?;
-            let module = modules.get(&module_name)?;
-            let range = TextRange::new(
-                module.offset(start.0, start.1)?,
-                module.offset(end.0, end.1)?,
-            );
-            let scope = scopes
-                .iter()
-                .filter(|s| s.module == module_name && s.body.contains_range(range))
-                .min_by_key(|s| s.body.len());
-            let (caller_symbol, root) = match scope {
-                Some(s) => (s.symbol.clone(), scope_root(&module.ast, s)?),
-                None => (module_name.clone(), AnyNodeRef::from(&module.ast)),
+        'pycg: {
+            let request = Request {
+                entry_points,
+                package: Some(OsString::from(".")),
+                cap: Cap::Objects(pycg_analysis::CAP_DEFAULT_OBJECTS.into()),
+                order: Order::Canonical,
             };
-            let is_call = matches!(construct, Construct::Call);
-            let path = paths::find_path(root, range, &|n| {
-                !is_call || matches!(n, AnyNodeRef::ExprCall(_))
+            let mut warnings = Vec::new();
+            // An internal assertion of PyCG on unusual code is an analysis error,
+            // not a crash of the whole run.
+            let analysed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                analyse(&request, &cwd, &mut |w| {
+                    warnings.push(w.to_string_lossy().into_owned())
+                })
+            }))
+            .map_err(|p| {
+                let msg = p
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                    .unwrap_or_default();
+                let first = msg.lines().next().unwrap_or("").to_owned();
+                anyhow!(
+                    "call graph analysis failed ({}): PyCG stopped on an internal error: {first}",
+                    side.name()
+                )
             })
-            .unwrap_or_else(|| "?".into());
-            let kind = construct_name(construct);
-            let mut id = format!("{}:call:{caller_symbol}@{path}", side.prefix());
-            if let Some(role) = kind.strip_prefix("implicit:") {
-                id.push_str(&format!("#implicit:{role}"));
-            }
-            let caller_id = callables.get(&caller_symbol).map(|c| c.id.clone())?;
-            Some((
-                caller_id,
-                Callsite {
-                    id,
-                    source: Some(module.span(range)),
-                    construct: kind,
-                },
-            ))
-        };
-
-        for edge in &results.site_edges {
-            let Some((caller_id, mut callsite)) = locate(&edge.site, &edge.construct) else {
+            .and_then(|r| {
+                r.map_err(|e| anyhow!("call graph analysis failed ({}): {e}", side.name()))
+            });
+            // PyCG stopped on an internal error: the snapshot goes on without
+            // call relations, and the analysis says it is partial.
+            let analysed = match analysed {
+                Ok(a) => a,
+                Err(e) => {
+                    diagnostics.push(diag(
+                        "RD303",
+                        Severity::Warning,
+                        format!("{e}; call relations of this snapshot are not known"),
+                        side,
+                        None,
+                    ));
+                    counts.call_graph_failed = true;
+                    break 'pycg;
+                }
+            };
+            // Paths relative to the snapshot, not its temporary checkout.
+            let checkout = dir.display().to_string();
+            for w in warnings {
+                let w = without_dir(&w, &checkout);
                 diagnostics.push(diag(
-                    "RD302",
+                    "RD301",
                     Severity::Warning,
-                    format!("call site {} could not be mapped to source", edge.site),
+                    format!("PyCG: {w}"),
                     side,
                     None,
                 ));
-                continue;
-            };
-            callsite.id = claim(&mut callsite_ids, callsite.id, &edge.site);
-            let mut targets: Vec<String> = Vec::new();
-            for callee in &edge.callees {
-                match groups.get(callee) {
-                    Some(defs) => targets.extend(defs.iter().map(|s| callables[s].id.clone())),
-                    None => {
-                        let id = format!("{}:ext:{callee}", side.prefix());
-                        nodes.entry(id.clone()).or_insert_with(|| Node {
-                            id: id.clone(),
-                            kind: NodeKind::External,
-                            language: "python",
-                            symbol: callee.clone(),
-                            source: None,
-                            function: None,
-                            label: None,
-                            expression: None,
-                        });
-                        targets.push(id);
-                    }
-                }
             }
-            let resolution = if targets.len() == 1 {
-                Resolution::Resolved
-            } else {
-                Resolution::Possible
-            };
-            for to in targets {
-                let id = format!("{}->{to}", callsite.id);
-                edges.insert(
-                    id.clone(),
-                    Edge {
-                        id,
-                        kind: EdgeKind::Calls,
-                        from: caller_id.clone(),
-                        to,
-                        resolution,
-                        callsite: Some(callsite.clone()),
-                        slot: None,
+            let results = analysed.results;
+            let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
+            for (symbol, c) in &callables {
+                nodes.insert(
+                    c.id.clone(),
+                    Node {
+                        id: c.id.clone(),
+                        kind: c.kind,
+                        language: "python",
+                        symbol: symbol.clone(),
+                        source: c.span.clone(),
+                        function: None,
+                        label: None,
+                        expression: None,
                     },
                 );
             }
-        }
-        for u in &results.unresolved {
-            match locate(&u.site, &Construct::Call) {
-                Some((caller, mut callsite)) => {
-                    callsite.id = claim(&mut callsite_ids, callsite.id, &u.site);
-                    unresolved.push(UnresolvedCall {
-                        caller,
-                        callsite,
-                        cause: u.cause.clone(),
-                    });
+            let mut edges: BTreeMap<String, Edge> = BTreeMap::new();
+            // Callsite id -> the PyCG site that owns it.
+            let mut callsite_ids: HashMap<String, String> = HashMap::new();
+            let mut unresolved = Vec::new();
+
+            // Resolve a PyCG site to (caller id, callsite).
+            let locate = |site: &str, construct: &Construct| -> Option<(String, Callsite)> {
+                let (module_name, start, end) = parse_site(site)?;
+                let module = modules.get(&module_name)?;
+                let range = TextRange::new(
+                    module.offset(start.0, start.1)?,
+                    module.offset(end.0, end.1)?,
+                );
+                let scope = scopes
+                    .iter()
+                    .filter(|s| s.module == module_name && s.body.contains_range(range))
+                    .min_by_key(|s| s.body.len());
+                let (caller_symbol, root) = match scope {
+                    Some(s) => (s.symbol.clone(), scope_root(&module.ast, s)?),
+                    None => (module_name.clone(), AnyNodeRef::from(&module.ast)),
+                };
+                let is_call = matches!(construct, Construct::Call);
+                let path = paths::find_path(root, range, &|n| {
+                    !is_call || matches!(n, AnyNodeRef::ExprCall(_))
+                })
+                .unwrap_or_else(|| "?".into());
+                let kind = construct_name(construct);
+                let mut id = format!("{}:call:{caller_symbol}@{path}", side.prefix());
+                if let Some(role) = kind.strip_prefix("implicit:") {
+                    id.push_str(&format!("#implicit:{role}"));
                 }
-                None => diagnostics.push(diag(
-                    "RD302",
-                    Severity::Warning,
-                    format!("unresolved site {} could not be mapped to source", u.site),
-                    side,
-                    None,
-                )),
+                let caller_id = callables.get(&caller_symbol).map(|c| c.id.clone())?;
+                Some((
+                    caller_id,
+                    Callsite {
+                        id,
+                        source: Some(module.span(range)),
+                        construct: kind,
+                    },
+                ))
+            };
+
+            for edge in &results.site_edges {
+                let Some((caller_id, mut callsite)) = locate(&edge.site, &edge.construct) else {
+                    diagnostics.push(diag(
+                        "RD302",
+                        Severity::Warning,
+                        format!("call site {} could not be mapped to source", edge.site),
+                        side,
+                        None,
+                    ));
+                    continue;
+                };
+                callsite.id = claim(&mut callsite_ids, callsite.id, &edge.site);
+                let mut targets: Vec<String> = Vec::new();
+                for callee in &edge.callees {
+                    match groups.get(callee) {
+                        Some(defs) => targets.extend(defs.iter().map(|s| callables[s].id.clone())),
+                        None => {
+                            let id = format!("{}:ext:{callee}", side.prefix());
+                            nodes.entry(id.clone()).or_insert_with(|| Node {
+                                id: id.clone(),
+                                kind: NodeKind::External,
+                                language: "python",
+                                symbol: callee.clone(),
+                                source: None,
+                                function: None,
+                                label: None,
+                                expression: None,
+                            });
+                            targets.push(id);
+                        }
+                    }
+                }
+                let resolution = if targets.len() == 1 {
+                    Resolution::Resolved
+                } else {
+                    Resolution::Possible
+                };
+                for to in targets {
+                    let id = format!("{}->{to}", callsite.id);
+                    edges.insert(
+                        id.clone(),
+                        Edge {
+                            id,
+                            kind: EdgeKind::Calls,
+                            from: caller_id.clone(),
+                            to,
+                            resolution,
+                            callsite: Some(callsite.clone()),
+                            slot: None,
+                        },
+                    );
+                }
             }
+            for u in &results.unresolved {
+                match locate(&u.site, &Construct::Call) {
+                    Some((caller, mut callsite)) => {
+                        callsite.id = claim(&mut callsite_ids, callsite.id, &u.site);
+                        unresolved.push(UnresolvedCall {
+                            caller,
+                            callsite,
+                            cause: u.cause.clone(),
+                        });
+                    }
+                    None => diagnostics.push(diag(
+                        "RD302",
+                        Severity::Warning,
+                        format!("unresolved site {} could not be mapped to source", u.site),
+                        side,
+                        None,
+                    )),
+                }
+            }
+            unresolved.sort_by(|a, b| a.callsite.id.cmp(&b.callsite.id));
+            counts.call_edges = edges.len() as u64;
+            counts.unresolved_calls = unresolved.len() as u64;
+            graph.nodes = nodes.into_values().collect();
+            graph.edges = edges.into_values().collect();
+            graph.unresolved_calls = unresolved;
         }
-        unresolved.sort_by(|a, b| a.callsite.id.cmp(&b.callsite.id));
-        counts.call_edges = edges.len() as u64;
-        counts.unresolved_calls = unresolved.len() as u64;
-        graph.nodes = nodes.into_values().collect();
-        graph.edges = edges.into_values().collect();
-        graph.unresolved_calls = unresolved;
     }
     counts.callables = callables
         .values()
@@ -1918,12 +1940,23 @@ pub fn analyze(
         flow,
         enums,
         modules,
+        scope_index: index_scopes(&scopes),
         scopes,
         call_targets,
         callables,
         diagnostics,
         counts,
     })
+}
+
+/// Symbol -> index of its first scope (a lookup per name the evaluator
+/// reads: a scan of every scope was most of the time on large projects).
+pub(crate) fn index_scopes(scopes: &[Scope]) -> HashMap<String, usize> {
+    let mut index = HashMap::with_capacity(scopes.len());
+    for (i, s) in scopes.iter().enumerate() {
+        index.entry(s.symbol.clone()).or_insert(i);
+    }
+    index
 }
 
 impl eval::SimEnv for PythonSnapshot {
@@ -1953,10 +1986,9 @@ impl eval::SimEnv for PythonSnapshot {
         &self.enums
     }
     fn module_of(&self, symbol: &str) -> Option<&str> {
-        self.scopes
-            .iter()
-            .find(|s| s.symbol == symbol)
-            .map(|s| s.module.as_str())
+        self.scope_index
+            .get(symbol)
+            .map(|&i| self.scopes[i].module.as_str())
     }
     fn parsed_module(&self, name: &str) -> Option<&ParsedModule> {
         self.modules.get(name)
@@ -1973,7 +2005,7 @@ impl PythonSnapshot {
         AnyNodeRef<'_>,
         &ParsedModule,
     )> {
-        let scope = self.scopes.iter().find(|s| s.symbol == symbol)?;
+        let scope = &self.scopes[*self.scope_index.get(symbol)?];
         let module = self.modules.get(&scope.module)?;
         let root = scope_root(&module.ast, scope)?;
         match root {

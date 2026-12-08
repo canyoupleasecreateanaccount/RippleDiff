@@ -90,6 +90,13 @@ impl PythonSnapshot {
                 if !closure.insert(f.clone()) {
                     continue;
                 }
+                // A nested entry runs its enclosing function first.
+                if let Some((owner, _)) = f.rsplit_once('.')
+                    && self.function(owner).is_some()
+                    && !closure.contains(owner)
+                {
+                    queue.push_back(owner.to_owned());
+                }
                 for (id, targets) in sites_by_fn.get(f.as_str()).into_iter().flatten() {
                     call_targets.insert((*id).clone(), (*targets).clone());
                     for t in targets.iter() {

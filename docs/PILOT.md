@@ -345,7 +345,7 @@ What made a run partial (runs; a run can have several reasons):
 
 | Reason | First run | After the fixes |
 |---|---|---|
-| value flow not fully modeled in a function the changed values reach | 168 | 46 (match, `global`, `nonlocal`, loops without a fixpoint) + 13 (a changed value written to an attribute or item) |
+| value flow not fully modeled in a function the changed values reach | 168 | 46 (match, `global`, `nonlocal`, loops without a fixpoint) and 107 (a changed value written to an attribute or item) |
 | unresolved call sites that use the name of a changed function or a caller | 107 | 81 |
 | call sites in changed functions PyCG could not narrow down | 10 | 11 |
 
@@ -376,7 +376,67 @@ Fixed after the first run: `async with` on `@asynccontextmanager`
 functions and on outside objects, `json.loads` of bytes and outside
 values, a logger configured at import time, bare `dict` parameters
 explored with the keys the function reads, and nested objects that only
-gained an attribute next to outside values. What the pilot shows is still
+gained an attribute next to outside values. What the pilot showed was still
 missing (new code with no old version, module- and class-level changes,
-changed tests, framework types passed on, factory-nested routes) is in
-[BACKLOG.md](BACKLOG.md).
+changed tests, framework types passed on, factory-nested routes) is the
+next section. An earlier version of this section gave 13 runs for
+attribute writes: the count grouped reasons by their text, which names
+the functions, and kept the 15 most common texts only.
+
+### Rerun with what the pilot found missing
+
+The same 200 commits with the build that runs new code alone, describes
+module-, class-level and test changes, gives framework-typed parameters
+outside values, runs factory-nested routes with the factory's variables,
+narrows names of unresolved calls by signature and receiver class and
+follows `match`, `global` and `nonlocal` in the value flow. Explorations
+of new code are counted apart: their cases have nothing to compare.
+
+| | Before | After |
+|---|---|---|
+| Finished (exit code 0) | 196 | 197 |
+| Timeouts at 150 s / killed (out of memory) | 4 / 0 | 2 / 1 (HARTOS, as in the first run) |
+| Static analysis complete | 30.0% | 34.5% |
+| Explored functions of those in scope (new code apart) | 29.4% | 37.8% |
+| UNKNOWN share (new code apart) | 42.3% | 47.2% |
+| Runs with changes and no exploration (new code counts) | 48 | 29 |
+| Output / error changed cases | 574 / 71 | 677 / 103 |
+| Runs with output or error findings | 11 | 13 |
+| Median / 90th percentile run time | 4.3 s / 42 s | 4.6 s / 46 s |
+
+On the 196 runs both builds finished:
+
+- `partial` for constructs the flow does not model: 46 runs, now none.
+  Unresolved calls that use the name of a changed function or caller:
+  82 runs, now 76, with 26% fewer such call sites. What is left are
+  calls on receivers without an annotation (`self.client.select(...)`,
+  `model.fit(x)`). Attribute writes of changed values: 107 runs, now
+  108, the main reason left (49 runs are partial for it alone).
+- New code: 592 new functions in 102 runs ran alone on 21,959 cases;
+  11,092 return a value, 5,665 raise (in 154 functions: `TypeError` 40,
+  `ValueError` and `AttributeError` 22, `KeyError` 15, `HTTPException`
+  12), 5,202 are UNKNOWN.
+- Module and class bodies: 589 skipped explorations in 134 runs list the
+  changed names with old and new values; 235 name the functions that
+  read them.
+- Tests: 1,673 changed tests and helpers in 111 runs describe their
+  checks; 152 call a function the same commit changes, 16 removed a
+  check, 10 changed an expected value.
+- Functions skipped as "nested, explored through" the enclosing
+  function: 869, now 426; parameters of framework types (`Request`,
+  `ForumTopic`) no longer skip a function.
+- More explored functions use more of the budget: the 60-second time
+  budget or the 100-function limit stopped exploration in 11 runs (7
+  before).
+
+The three new findings were checked by hand, all real: rubbish's
+`_topic_out` now returns `TopicOut` with `has_passage=False` (it takes a
+`ForumTopic`, skipped before); alphadesk's `api_data_vendors(request)`
+adds `'official': True` to each vendor (a `Request` parameter, skipped
+before); creatorhub's `fetch_videos.on_response`, a callback nested in
+`fetch_videos` and run with its variables now, moved the URL checks and
+`data.get(...)` out of a `try: ... except Exception: pass`, so an error
+there now propagates. The input that shows it (`resp.url` a number) is
+not one Playwright gives, but the narrowed `try` is real. The run also
+found that `"x" in 0` raised `TypeError` with another message than
+CPython's (`argument of type 'int' is not iterable`); fixed.

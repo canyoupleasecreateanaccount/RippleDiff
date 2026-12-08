@@ -5187,6 +5187,18 @@ pub fn contains(x: &Value, container: &Value) -> Flow {
     }
     let items = match iterate(c) {
         Ok(items) => items,
+        // CPython words `in` on a number or None its own way.
+        Err(_)
+            if matches!(
+                c,
+                Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::None
+            ) =>
+        {
+            return raise(
+                "TypeError",
+                &format!("argument of type '{}' is not iterable", c.type_name()),
+            );
+        }
         Err(e) => return e,
     };
     for item in &items {

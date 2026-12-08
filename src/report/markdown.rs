@@ -12,6 +12,8 @@ use crate::model::{AnalysisReport, ChangeSet, ImpactKind, StaticStatus, ValueFlo
 
 /// Most callers named per list; the rest are counted.
 const MAX_NAMES: usize = 6;
+/// Notes shown per skipped exploration (all are in `analysis.json`).
+const MAX_NOTES: usize = 3;
 /// Most nodes per Mermaid diagram.
 const MAX_DIAGRAM_NODES: usize = 12;
 
@@ -280,6 +282,21 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
             );
             for e in explored {
                 let c = &e.counts;
+                if e.new_code {
+                    let _ = writeln!(
+                        out,
+                        "  - {} (new code, run alone): returns a value in {}, raises in {}, unknown {} of {}",
+                        code(&e.entry),
+                        c.same,
+                        c.same_error,
+                        c.unknown,
+                        e.cases.len()
+                    );
+                    for n in e.notes.iter().skip(1).take(MAX_NAMES) {
+                        let _ = writeln!(out, "    - {}", code(n));
+                    }
+                    continue;
+                }
                 let _ = writeln!(
                     out,
                     "  - {}: output changed in {}, branch changed in {}, errors changed in {}, same exception type in {}, unchanged in {}, unknown {} of {}{}",
@@ -307,6 +324,16 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
             for e in skipped.iter().take(MAX_NAMES) {
                 if let Some(reason) = &e.skipped {
                     let _ = writeln!(out, "  - {} skipped ({})", code(&e.entry), code(reason));
+                }
+                for n in e.notes.iter().take(MAX_NOTES) {
+                    let _ = writeln!(out, "    - {}", code(n));
+                }
+                if e.notes.len() > MAX_NOTES {
+                    let _ = writeln!(
+                        out,
+                        "    - {} more in `analysis.json`",
+                        e.notes.len() - MAX_NOTES
+                    );
                 }
             }
             if skipped.len() > MAX_NAMES {

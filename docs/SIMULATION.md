@@ -397,9 +397,44 @@ Explore spends at most `--explore-seconds` (default 60) in all: when the
 time is up, no new function or stub round starts and the functions left
 are listed as skipped with that reason.
 
+A parameter annotated with a class Explore cannot build (a class from
+outside the analyzed code such as `Request` or `FastAPI`, or `Optional`
+of one) that no other rule gives values gets a value from outside the
+analyzed code, plus `None` when it is optional or defaults to `None`:
+a function that only passes it on runs, and what it reads from it is a
+question or stays UNKNOWN as for any outside value.
+
+A function defined inside a module-level function that never calls it (a
+route of `def create_app(): app = FastAPI(); @app.get("/") def
+index(): ...`) runs with the enclosing function's variables: Explore runs
+the enclosing function up to the `def`, with literal defaults or
+placeholders for its parameters, and calls the nested function with the
+cells it captured. When the enclosing function stops before the `def`
+(it needs an outside value it cannot get), the nested function is
+UNKNOWN with that reason.
+
+A function the change adds has no old version. Explore runs the new
+version alone on the inputs it would generate and marks the exploration
+`new_code`: its cases have the same result on both sides by
+construction, and its `notes` count the cases that return, raise or are
+UNKNOWN and give an example input for each exception type. This is no
+difference, only what the new code does on generated inputs, for the
+reader to judge (a `KeyError` on a missing key may be the contract).
+
 A changed class or module body (class attributes, module-level code) is
 not explored itself, since Explore runs functions: it is listed as
 skipped, with the functions defined in it that were explored, if any.
+Its `notes` list each changed name (an assignment at module level or in
+the class body, a pydantic or dataclass field, an `Enum` member) with its
+old and new value as written, and the functions that read it: a name
+chain in their body that resolves to it, or `self.name` in a method of
+the class. Other statements added or removed (a module-level call, a
+class header) are listed as they are. A changed test is skipped as well;
+its `notes` list the checks (`assert`, `assert*` calls, `pytest.raises`)
+it removed or added, those that kept their subject but changed the
+expected value, new or removed `skip` and `xfail` markers, changed
+`parametrize` lists, and the analyzed functions it calls, marked when
+the change touches them.
 
 ## Closures and generators
 

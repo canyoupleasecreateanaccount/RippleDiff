@@ -633,6 +633,7 @@ enum Detail {
     Summary,
 }
 
+#[derive(Clone)]
 struct SideOutcome {
     run: SideRun,
     raw: Vec<eval::Cell>,
@@ -1169,7 +1170,16 @@ fn run_with(
         &spec.stubs_before,
         detail,
     )?;
-    let a = run_side(spec, after, &spec.inputs_after, &spec.stubs_after, detail)?;
+    // New code runs alone: both sides are the same version with the same
+    // inputs, so its one run is both.
+    let alone = std::ptr::addr_eq(before as *const dyn SimEnv, after as *const dyn SimEnv)
+        && spec.inputs_before == spec.inputs_after
+        && spec.stubs_before == spec.stubs_after;
+    let a = if alone {
+        b.clone()
+    } else {
+        run_side(spec, after, &spec.inputs_after, &spec.stubs_after, detail)?
+    };
     // Comparing the two sides walks their values too: a panic there
     // leaves both sides unknown.
     let guarded = guard::guarded(|| {

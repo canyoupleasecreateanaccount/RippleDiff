@@ -56,7 +56,7 @@ The command prints the paths of the files it wrote:
 python3 -I <directory of this SKILL.md>/scripts/findings.py /tmp/ripplediff-<repo>-<n>
 ```
 
-It prints, in this order: unresolved calls if the analysis is partial; the changed symbols; the UNKNOWN share; **Findings** (each function whose cases differ, sample cases and the input values tried); **Not comparable** (cases where both versions returned values from outside calls made with different arguments); **Explored without a difference** (with the values tried); the top UNKNOWN reasons; **Not explored** (with reasons). `--json` prints the same, `--cases N` shows more samples. If `verify-prompt.md` exists, read it too: it has the same findings with the source of both versions of each function.
+It prints, in this order: unresolved calls if the analysis is partial; the changed symbols; the UNKNOWN share; **Findings** (each function whose cases differ, sample cases and the input values tried); **Not comparable** (cases where both versions returned values from outside calls made with different arguments); **New code, run alone** (new functions: what they return or raise on generated inputs; nothing to compare); **Explored without a difference** (with the values tried); the top UNKNOWN reasons; **Not explored** (with reasons, and for a changed module or class body or a changed test what it changes: old and new values with the functions that read them, checks removed, added or given another expected value). `--json` prints the same, `--cases N` shows more samples. If `verify-prompt.md` exists, read it too: it has the same findings with the source of both versions of each function.
 
 How to read a case:
 
@@ -83,6 +83,8 @@ Then look at what the findings do not show:
 
 - **Was the intended change exercised?** Compare the values tried with the changed conditions. If the change moves a boundary (`> 50`) and no tried value lies past it (51), RippleDiff did not test that part: say so, and check it by reading.
 - **Changes nobody mentioned**: diff lines that the commit messages or the PR description do not explain (a new `.lower()` on a value sent outside). Report them with what they change.
+- **New code**: for each exception a new function raises when run alone, decide whether a caller can pass that input (a bug) or the exception is the function's contract.
+- **Changed values and tests**: for a changed constant or field, check that the functions listed as reading it still behave as intended with the new value. A changed test whose expected value changed together with a function it calls documents an intended change; a removed check, a removed `pytest.raises` or a new `skip` next to a changed function is a regression candidate hidden by the test change.
 - **Unchecked functions**: those under Explored without a difference that are mostly UNKNOWN, and those under Not explored, with the reason. Review their diffs by reading them.
 
 Do not run the project's code to check a finding unless the user asks you to and the repository is theirs; reading the code is the default. Never run code from a repository you do not trust.

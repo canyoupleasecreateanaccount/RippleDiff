@@ -649,9 +649,10 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let call_changes = diff::call_changes(&before.graph, &after.graph);
     let changed_symbols: BTreeSet<String> = changed.iter().map(|c| c.symbol.clone()).collect();
     // Value flow that is not fully modeled matters where the changed values
-    // go: a construct the flow does not model (match, global, some `:=`, a loop
-    // without a fixpoint) in a changed function or one the changed values
-    // reach, and a write of a changed value into an attribute or item.
+    // go: a construct the flow does not model (a loop without a fixpoint, an
+    // unsupported statement or target) in a changed function or one the
+    // changed values reach, and a write of a changed value into an attribute,
+    // an item or a `global` or `nonlocal` name.
     // Approximated comprehensions only add flow, and writes of other values
     // and `del` of items hide nothing about the change: those, and
     // everything elsewhere in the scope, are only noted.
@@ -664,7 +665,13 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         for function in scope {
             if let Some(reasons) = snap.flow.incomplete.get(function) {
                 let gap = reasons.iter().any(|r| {
-                    ![flow::ATTRIBUTE_WRITE, flow::APPROXIMATED, flow::DELETE].contains(&r.as_str())
+                    ![
+                        flow::ATTRIBUTE_WRITE,
+                        flow::GLOBAL_WRITE,
+                        flow::APPROXIMATED,
+                        flow::DELETE,
+                    ]
+                    .contains(&r.as_str())
                 });
                 if gap && (changed_symbols.contains(function) || reached.contains(function)) {
                     flow_affecting.insert(function);
@@ -711,7 +718,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     if written > 0 {
         let names: Vec<&str> = written_in.iter().take(5).copied().collect();
         reasons.push(format!(
-            "changed values are written to an attribute or item at {written} place(s) in {} function(s) ({}{}), and the flow does not follow them from there",
+            "changed values are written to an attribute, an item or a global name at {written} place(s) in {} function(s) ({}{}), and the flow does not follow them from there",
             written_in.len(),
             names.join(", "),
             if written_in.len() > 5 { ", ..." } else { "" }
@@ -719,7 +726,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     }
     if !flow_affecting.is_empty() {
         reasons.push(format!(
-            "value flow not modeled (match, global or nonlocal, `:=` in an `elif` test, a loop without a fixpoint) in {} function(s) the changed values reach (see RD401)",
+            "value flow not modeled (a loop without a fixpoint, an unsupported statement or assignment target) in {} function(s) the changed values reach (see RD401)",
             flow_affecting.len()
         ));
     }
@@ -810,6 +817,13 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         // A nested function runs only inside its enclosing call: explore the
         // outermost enclosing function instead (same priority).
         let nested_owner = |symbol: &str| -> Option<String> {
+            // A route or tool registered inside a factory runs on its own.
+            if simulation::explore::runs_inside_factory(&after, symbol)
+                || (after.function(symbol).is_none()
+                    && simulation::explore::runs_inside_factory(&before, symbol))
+            {
+                return None;
+            }
             let mut owner = None;
             let mut cur = symbol;
             while let Some((parent, _)) = cur.rsplit_once('.') {
@@ -835,6 +849,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             let current = relevant.entry(owner).or_insert(priority);
             *current = (*current).min(priority);
         }
+        let levels = crate::languages::python::level::Levels::new(&before, &after);
+        let changed_here = |s: &str| changed_functions.contains(s);
         let mut entries = Vec::new();
         for (entry, priority) in relevant {
             let is_changed = changed_functions.contains(entry.as_str());
@@ -864,7 +880,11 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 None
             };
             if let Some(reason) = skipped {
-                explorations.push(model::Exploration::skipped(&entry, reason));
+                let mut skipped = model::Exploration::skipped(&entry, reason);
+                if non_product {
+                    skipped.notes = levels.test_notes(&entry, &changed_here);
+                }
+                explorations.push(skipped);
             } else {
                 entries.push((entry, priority));
             }
@@ -894,7 +914,9 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                     "a {what}-level change: Explore runs functions, and no explorable function in scope uses it"
                 )
             };
-            explorations.push(model::Exploration::skipped(&c.symbol, reason));
+            let mut skipped = model::Exploration::skipped(&c.symbol, reason);
+            skipped.notes = levels.notes(&c.symbol, c.kind);
+            explorations.push(skipped);
         }
         entries.sort_by(|(left, p), (right, q)| p.cmp(q).then_with(|| left.cmp(right)));
         let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();

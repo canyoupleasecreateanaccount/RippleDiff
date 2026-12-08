@@ -164,16 +164,22 @@ def summarize(report, max_cases):
         "unresolved_calls": unresolved,
         "findings": findings,
         "not_comparable": opaque,
+        "new_code": [
+            {"entry": e["entry"], "notes": e.get("notes", []), "tried": tried(e)}
+            for e in explored if e.get("new_code")
+        ],
         "explored_without_difference": [
             {"entry": e["entry"], "unknown": e["counts"]["unknown"], "cases": len(e["cases"]),
              "tried": tried(e)}
             for e in explored
-            if not any(differs(c) or incomparable(c) for c in e["cases"])
+            if not e.get("new_code")
+            and not any(differs(c) or incomparable(c) for c in e["cases"])
         ],
         "changed_inputs_tried": {
             e["entry"]: tried(e) for e in explored if e["entry"] in changed
         },
         "not_explored": ["%s: %s" % (e["entry"], e["skipped"]) for e in skipped],
+        "not_explored_notes": {e["entry"]: e["notes"] for e in skipped if e.get("notes")},
     }
 
 
@@ -214,6 +220,14 @@ def show(s):
             print("\n* %s: %d of %d cases" % (f["entry"], f["count"], f["cases_total"]))
             for c in f["samples"]:
                 show_sample(c)
+    if s["new_code"]:
+        print("\nNew code, run alone (nothing to compare; check whether each exception is the contract or a bug):")
+        for q in s["new_code"]:
+            print("\n* " + q["entry"])
+            for n in q["notes"]:
+                print("    " + n)
+            for name, vals in q["tried"].items():
+                print("    tried %s: %s" % (name, vals))
     if s["explored_without_difference"]:
         print("\nExplored without a difference:")
         for q in s["explored_without_difference"]:
@@ -228,6 +242,8 @@ def show(s):
         print("\nNot explored (%d):" % len(s["not_explored"]))
         for k in s["not_explored"]:
             print("  " + k)
+            for n in s["not_explored_notes"].get(k.split(": ", 1)[0], []):
+                print("      " + n)
 
 
 def main():

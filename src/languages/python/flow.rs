@@ -6,17 +6,19 @@
 //! `break`/`continue` states, `try` is approximated. Nodes get line-free ids
 //! (ADR 0003); edges are DEF_USE (value) and CONTROL_DEP (innermost guard).
 //!
-//! Anything the model does not cover (attribute or subscript writes,
-//! `global`, comprehensions, lambdas, `match`, ...) is recorded in
-//! `incomplete`, so callers can say UNKNOWN instead of "no flow".
+//! Anything the model does not cover (attribute or subscript writes and
+//! writes to `global` or `nonlocal` names, comprehensions, lambdas, ...) is
+//! recorded in `incomplete`, so callers can say UNKNOWN instead of "no flow".
+//! A `match` is modeled like `if/elif`: each case pattern is a condition on
+//! the subject, and the names it captures take the subject's value.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
-use ruff_python_ast::comparable::{ComparableExpr, ComparableStmt};
+use ruff_python_ast::comparable::{ComparableExpr, ComparablePattern, ComparableStmt};
 use ruff_python_ast::visitor::{Visitor, walk_expr};
-use ruff_python_ast::{AnyNodeRef, Expr, ExprContext, Stmt, StmtFunctionDef};
+use ruff_python_ast::{AnyNodeRef, Expr, ExprContext, Pattern, Stmt, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange};
 
 use super::ParsedModule;
@@ -82,6 +84,9 @@ pub struct FunctionFlow {
 /// Reason for a write into an attribute or item; where it matters is told
 /// by `FunctionFlow::escapes`.
 pub const ATTRIBUTE_WRITE: &str = "attribute or subscript write (possible effect, not tracked)";
+/// Reason for a write to a name declared `global` or `nonlocal`: like an
+/// attribute write, the written nodes are in `FunctionFlow::escapes`.
+pub const GLOBAL_WRITE: &str = "write to a global or nonlocal name (possible effect, not tracked)";
 /// Reason for `del obj.attr` or `del items[key]`: it removes a value, so it
 /// does not hide where values go.
 pub const DELETE: &str = "del of attribute or subscript (possible effect)";
@@ -158,11 +163,87 @@ fn own_exprs(stmt: &Stmt) -> Vec<&Expr> {
         Stmt::While(w) => vec![&w.test],
         Stmt::For(f) => vec![&f.iter],
         Stmt::With(w) => w.items.iter().map(|i| &i.context_expr).collect(),
+        Stmt::Match(m) => vec![&m.subject],
         Stmt::Assert(a) => std::iter::once(a.test.as_ref())
             .chain(a.msg.as_deref())
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// What a `case` pattern reads (value patterns, class names, mapping keys)
+/// and the names it captures.
+#[derive(Default)]
+struct PatternParts<'a> {
+    exprs: Vec<&'a Expr>,
+    names: Vec<&'a str>,
+}
+
+impl<'a> PatternParts<'a> {
+    fn visit(&mut self, pattern: &'a Pattern) {
+        match pattern {
+            Pattern::MatchValue(v) => self.exprs.push(&v.value),
+            Pattern::MatchSingleton(_) => {}
+            Pattern::MatchSequence(s) => s.patterns.iter().for_each(|p| self.visit(p)),
+            Pattern::MatchMapping(m) => {
+                self.exprs.extend(m.keys.iter());
+                m.patterns.iter().for_each(|p| self.visit(p));
+                if let Some(rest) = &m.rest {
+                    self.names.push(rest.id.as_str());
+                }
+            }
+            Pattern::MatchClass(c) => {
+                self.exprs.push(&c.cls);
+                c.arguments.patterns.iter().for_each(|p| self.visit(p));
+                c.arguments
+                    .keywords
+                    .iter()
+                    .for_each(|k| self.visit(&k.pattern));
+            }
+            Pattern::MatchStar(s) => {
+                if let Some(n) = &s.name {
+                    self.names.push(n.id.as_str());
+                }
+            }
+            Pattern::MatchAs(a) => {
+                if let Some(p) = &a.pattern {
+                    self.visit(p);
+                }
+                if let Some(n) = &a.name {
+                    self.names.push(n.id.as_str());
+                }
+            }
+            Pattern::MatchOr(o) => o.patterns.iter().for_each(|p| self.visit(p)),
+        }
+    }
+}
+
+/// A pattern every subject matches (`case _`, `case x`).
+fn irrefutable(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::MatchAs(a) => a.pattern.as_deref().is_none_or(irrefutable),
+        Pattern::MatchOr(o) => o.patterns.iter().any(irrefutable),
+        _ => false,
+    }
+}
+
+/// Names a function body declares `global` or `nonlocal` (not those of
+/// nested functions or classes, which have their own scope).
+fn outer_names(body: &[Stmt]) -> BTreeSet<String> {
+    struct Declared(BTreeSet<String>);
+    impl<'a> ruff_python_ast::statement_visitor::StatementVisitor<'a> for Declared {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Global(g) => self.0.extend(g.names.iter().map(|n| n.id.to_string())),
+                Stmt::Nonlocal(n) => self.0.extend(n.names.iter().map(|n| n.id.to_string())),
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                _ => ruff_python_ast::statement_visitor::walk_stmt(self, stmt),
+            }
+        }
+    }
+    let mut d = Declared(BTreeSet::new());
+    ruff_python_ast::statement_visitor::StatementVisitor::visit_body(&mut d, body);
+    d.0
 }
 
 struct Builder<'a> {
@@ -175,6 +256,9 @@ struct Builder<'a> {
     /// Assignment expressions (`(m := f(x))`) bound before their
     /// statement's own expressions are read, with their value nodes.
     walrus: std::collections::HashMap<TextRange, String>,
+    /// Names the function declares `global` or `nonlocal`: a write to one
+    /// leaves the function.
+    outer: BTreeSet<String>,
 }
 
 /// Outcome of a block: the state at its normal end (`None` if every path
@@ -405,10 +489,42 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Bind the assignment expressions in one expression that is evaluated
+    /// later than its statement's own expressions (an `elif` test, a case
+    /// guard).
+    fn bind_walrus_in(&mut self, expr: &Expr, state: &mut State) {
+        let mut found = NamedExprs(Vec::new());
+        found.visit_expr(expr);
+        for n in found.0 {
+            let id = self.expr_node(&n.value, self.snippet(n.target.range()));
+            self.uses(&n.value, Some(&id), None, state);
+            self.bind(&n.target, &id, state);
+            self.walrus.insert(n.range(), id);
+        }
+    }
+
+    /// A `case` pattern: a condition on the match subject.
+    fn case_node(&mut self, pattern: &Pattern) -> String {
+        let path = self.path(pattern.range(), &|_| true);
+        self.node(
+            FlowKind::Condition,
+            "cond",
+            path,
+            pattern.range(),
+            "case".into(),
+            hash_of(ComparablePattern::from(pattern)),
+            false,
+        )
+    }
+
     /// Bind assignment targets to the node that produced the value.
     fn bind(&mut self, target: &Expr, node: &str, state: &mut State) {
         match target {
             Expr::Name(n) => {
+                if self.outer.contains(n.id.as_str()) {
+                    self.flow.incomplete.insert(GLOBAL_WRITE.into());
+                    self.flow.escapes.insert(node.to_owned());
+                }
                 state.insert(n.id.to_string(), BTreeSet::from([node.to_owned()]));
             }
             Expr::Tuple(t) => t.elts.iter().for_each(|e| self.bind(e, node, state)),
@@ -511,8 +627,13 @@ impl<'a> Builder<'a> {
                     let mut ends: Vec<State> = Vec::new();
                     let mut guards_pushed = 0;
                     let mut any_terminated = false;
-                    for (test, body) in tests {
+                    for (i, (test, body)) in tests.into_iter().enumerate() {
                         if let Some(t) = test {
+                            // An `elif` test runs only when reached: its
+                            // assignment expressions bind there.
+                            if i > 0 {
+                                self.bind_walrus_in(t, &mut s);
+                            }
                             let c = self.cond_node(t);
                             self.uses(t, Some(&c), None, &s);
                             self.guards.push(c);
@@ -692,15 +813,68 @@ impl<'a> Builder<'a> {
                     }
                 }
                 Stmt::Pass(_) => {}
-                Stmt::Global(_) | Stmt::Nonlocal(_) => {
-                    self.flow
-                        .incomplete
-                        .insert("global or nonlocal names not tracked".into());
-                }
-                Stmt::Match(_) => {
-                    self.flow
-                        .incomplete
-                        .insert("match statement not modeled".into());
+                // Declared for the whole function (see `outer`).
+                Stmt::Global(_) | Stmt::Nonlocal(_) => {}
+                Stmt::Match(m) => {
+                    let label = self.snippet(m.subject.range());
+                    let subject = self.expr_node(&m.subject, label);
+                    self.uses(&m.subject, Some(&subject), None, &s);
+                    let mut ends: Vec<State> = Vec::new();
+                    let mut guards_pushed = 0;
+                    let mut any_terminated = false;
+                    let mut exhaustive = false;
+                    for case in &m.cases {
+                        let c = self.case_node(&case.pattern);
+                        self.def_use(&subject, &c, None);
+                        let mut cs = s.clone();
+                        let mut found = PatternParts::default();
+                        found.visit(&case.pattern);
+                        for e in found.exprs {
+                            self.uses(e, Some(&c), None, &cs);
+                        }
+                        for name in found.names {
+                            if self.outer.contains(name) {
+                                self.flow.incomplete.insert(GLOBAL_WRITE.into());
+                                self.flow.escapes.insert(subject.clone());
+                            }
+                            cs.insert(name.to_owned(), BTreeSet::from([subject.clone()]));
+                        }
+                        if let Some(g) = &case.guard {
+                            self.bind_walrus_in(g, &mut cs);
+                            self.uses(g, Some(&c), None, &cs);
+                        }
+                        self.guards.push(c);
+                        guards_pushed += 1;
+                        let o = self.block(&case.body, cs);
+                        out.breaks.extend(o.breaks);
+                        out.continues.extend(o.continues);
+                        match o.state {
+                            Some(st) => ends.push(st),
+                            None => any_terminated = true,
+                        }
+                        if case.guard.is_none() && irrefutable(&case.pattern) {
+                            exhaustive = true;
+                            break;
+                        }
+                    }
+                    let innermost = self.guards.last().cloned();
+                    for _ in 0..guards_pushed {
+                        self.guards.pop();
+                    }
+                    if !exhaustive {
+                        ends.push(s.clone());
+                    }
+                    if ends.is_empty() {
+                        state = None;
+                        continue;
+                    }
+                    s = ends
+                        .iter()
+                        .skip(1)
+                        .fold(ends[0].clone(), |acc, e| join(&acc, e));
+                    if any_terminated && let Some(g) = innermost {
+                        self.guards.push(g);
+                    }
                 }
                 _ => {
                     self.flow.incomplete.insert("unsupported statement".into());
@@ -763,6 +937,7 @@ pub(super) fn build(
         flow: FunctionFlow::default(),
         guards: Vec::new(),
         walrus: std::collections::HashMap::new(),
+        outer: outer_names(&def.body),
     };
     let mut state = State::new();
     let p = &def.parameters;
@@ -948,6 +1123,93 @@ mod tests {
             f.incomplete
                 .iter()
                 .any(|r| r.contains("attribute or subscript write"))
+        );
+    }
+
+    #[test]
+    fn match_cases_are_conditions_on_the_subject_and_bind_captures() {
+        let f = flow_of(
+            "def f(x):\n    match g(x):\n        case 0:\n            return 1\n        case int(y) if y > 3:\n            return y\n        case _:\n            pass\n    return 2\n",
+        );
+        assert!(f.incomplete.is_empty(), "{:?}", f.incomplete);
+        let subject = f
+            .nodes
+            .values()
+            .find(|n| n.kind == FlowKind::Expression && n.expression == "g(x)")
+            .expect("subject node")
+            .id
+            .clone();
+        let cases: Vec<&FlowNode> = f
+            .nodes
+            .values()
+            .filter(|n| n.kind == FlowKind::Condition && n.label == "case")
+            .collect();
+        assert_eq!(cases.len(), 3, "{:?}", f.nodes.keys().collect::<Vec<_>>());
+        for c in &cases {
+            assert!(
+                f.edges
+                    .iter()
+                    .any(|e| e.from == subject && e.to == c.id && e.kind == FlowEdgeKind::DefUse)
+            );
+        }
+        // `y` is the subject: it reaches the second return, under its case.
+        let returns: Vec<&FlowNode> = f
+            .nodes
+            .values()
+            .filter(|n| n.kind == FlowKind::Return)
+            .collect();
+        assert!(returns.iter().any(|r| {
+            f.edges
+                .iter()
+                .any(|e| e.from == subject && e.to == r.id && e.kind == FlowEdgeKind::DefUse)
+        }));
+        assert!(returns.iter().all(|r| {
+            r.expression == "return 2"
+                || f.edges
+                    .iter()
+                    .any(|e| e.to == r.id && e.kind == FlowEdgeKind::ControlDep)
+        }));
+    }
+
+    #[test]
+    fn global_and_nonlocal_writes_escape_and_reads_are_not_gaps() {
+        let f = flow_of("def f(x):\n    global TOTAL\n    TOTAL = x + 1\n    return TOTAL\n");
+        assert_eq!(
+            f.incomplete,
+            BTreeSet::from([GLOBAL_WRITE.to_owned()]),
+            "{:?}",
+            f.incomplete
+        );
+        assert_eq!(f.escapes.len(), 1);
+        let f = flow_of("def f(x):\n    global TOTAL\n    return TOTAL + x\n");
+        assert!(f.incomplete.is_empty(), "{:?}", f.incomplete);
+        // A nested function's declaration is its own.
+        let f = flow_of(
+            "def f(x):\n    total = 0\n    def add(v):\n        nonlocal total\n        total += v\n    total = x\n    return total\n",
+        );
+        assert!(f.incomplete.is_empty(), "{:?}", f.incomplete);
+    }
+
+    #[test]
+    fn assignment_expressions_in_elif_tests_bind() {
+        let f = flow_of(
+            "def f(x):\n    if x > 9:\n        return 0\n    elif (y := g(x)) > 3:\n        return y\n    return 1\n",
+        );
+        assert!(f.incomplete.is_empty(), "{:?}", f.incomplete);
+        let value = f
+            .nodes
+            .values()
+            .find(|n| n.kind == FlowKind::Expression && n.label == "y")
+            .expect("walrus value node");
+        let ret = f
+            .nodes
+            .values()
+            .find(|n| n.expression == "return y")
+            .expect("return");
+        assert!(
+            f.edges
+                .iter()
+                .any(|e| e.from == value.id && e.to == ret.id && e.kind == FlowEdgeKind::DefUse)
         );
     }
 

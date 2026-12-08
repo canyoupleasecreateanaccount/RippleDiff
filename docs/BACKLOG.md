@@ -12,11 +12,12 @@ ONNX models, Azure, a DI framework), in order of value.
 - Completeness per change set ("complete for A and B, partial for C")
   instead of one flag for the report; large pull requests with hundreds of
   unresolved calls are then partial only where they are.
-- Test-only changes: Explore skips `tests/` by design, so such a change
-  gets a list of symbols and nothing else. Read the change statically:
-  removed `assert`s, changed expected literals, added `skip`/`xfail`,
-  weakened checks (`==` to `in`, a dropped `assertRaises`/`pytest.raises`),
-  and which production functions the changed tests call.
+- Test-only changes: a changed test now lists the checks it removed,
+  added or gave another expected value, `skip`/`xfail` markers and the
+  analyzed functions it calls. Left: weakened checks that keep their
+  subject (`==` to `in`, `assertEqual` to `assertTrue`) are shown as a
+  changed expected value, not named as weaker; fixtures that change the
+  data a test sees are listed only as helpers.
 - Web frameworks: resolve FastAPI `Depends(func)` to a call of `func`,
   `include_router` and route registration; `getattr(obj, name)` where
   `name` comes from a finite set of literals. Calls into Azure, database
@@ -36,36 +37,27 @@ ONNX models, Azure, a DI framework), in order of value.
 100 repositories (51 FastAPI, 28 ML, 21 both), two commits each; the
 numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
 
-- New code (76 of 200 runs): added functions have no old version, so only
-  their callers are explored, and new code often has none yet (a new
-  route, a new tool). Run the new version alone on generated inputs and
-  report what it raises (`TypeError` on `None`, `KeyError` on a missing
-  key), clearly as "new code", not as a difference.
-- Module- and class-level changes no explorable function uses (68 and 60
-  runs): constants, settings classes, pydantic models, `Enum` members.
-  Say which functions read the changed name, even if none can be
-  explored, and compare the changed value itself (a constant's old and
-  new value, a model's fields).
-- Changed tests (67 runs, 1,476 functions skipped): the "test-only
-  changes" item above.
-- Value flow (`partial` in 59 of 196 runs after the fixes): 46 for
-  constructs the flow does not model (`global` and `nonlocal`, `match`,
-  `:=` in an `elif` test, loops without a fixpoint), 13 for changed
-  values written to an attribute or item, which the flow does not follow
-  further (to the readers of that attribute).
-- Names of unresolved calls (`partial` in 81 runs): generic names (`run`,
-  `app`, `main`, `get`, `call`) of changed functions match many calls on
-  parameters a framework fills. Narrow by the number of arguments, by
-  keyword names the function does not take, or by the class the
-  parameter is annotated with.
-- Framework types only passed on (`request: Request`, `app: FastAPI`,
-  `db: AsyncSession`, `path: Path`, `x: ndarray`; 30 runs): when the
-  function reads no attributes of the parameter, give it an opaque value
-  from outside instead of skipping the function.
-- Route handlers defined inside factories (`def create_app(): app =
-  FastAPI(); @app.get("/") def index(): ...`, `create_mcp_server`): the
-  nested functions are explored through the factory, which never calls
-  them. Run them with the factory's locals instead.
+- Readers of a changed module or class value are named in the notes,
+  but only explored when they are in scope for another reason. Add them
+  to Explore (a changed constant run through each function that reads
+  it), as callers of a changed function are.
+- Changed values written to an attribute or item (`self.x = changed`):
+  the flow stops there, which makes 108 of the 197 runs partial (49 for
+  this reason alone), the main reason left. Follow the attribute to the
+  methods of the class that read it (`self.x`), and to reads on objects
+  of that class where the receiver's class is known.
+- Names of unresolved calls (`partial` in 76 runs; 26% fewer call sites
+  after narrowing by signature and receiver class): what is left are
+  calls on receivers with no annotation (`self.client.select(...)`,
+  `model.fit(x)`): duck-typed names the analysis cannot tell apart
+  without the types of attributes.
+- More explored functions (new code, framework-typed parameters,
+  factory routes) use more of the Explore budget: it stopped
+  exploration in 11 runs, 7 before. Give new code a share of its own.
+- New code run alone raises mostly on inputs no caller gives (an object
+  with numbers for attributes the code uses as strings). Rank the
+  exceptions by whether a caller in the analyzed code can pass such an
+  input.
 - Class decorators that register the class and return it
   (`@register_dataset`, `@register_provider`) and unsupported base
   classes (11 runs) make every method unexplorable; a decorator of the

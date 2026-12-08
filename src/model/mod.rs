@@ -758,6 +758,18 @@ pub struct Exploration {
     pub entry: String,
     /// Why the entry was not explored (for example a parameter of an unsupported type).
     pub skipped: Option<String>,
+    /// The entry is new in this change: each case runs the new version
+    /// alone, since there is no old one, so nothing is compared. `same`
+    /// counts the cases that return a value and `same_error` those that
+    /// raise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub new_code: bool,
+    /// What is known about the entry besides its cases: what new code
+    /// raises, the old and new values of names a module- or class-level
+    /// change sets and the functions that read them, what a changed test
+    /// checks differently.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     pub dimensions: Vec<ExploreDimension>,
     /// Number of value combinations; only `cases.len()` of them were run.
     pub combinations: u64,
@@ -770,6 +782,8 @@ impl Exploration {
         Self {
             entry: entry.to_owned(),
             skipped: Some(reason),
+            new_code: false,
+            notes: Vec::new(),
             dimensions: Vec::new(),
             combinations: 0,
             counts: ExploreCounts::default(),

@@ -2003,6 +2003,10 @@ def splits(s):
 def bad_key(d):
     d[[1]] = 2
     return d
+
+
+def member(xs):
+    return "a" in xs
 "#;
     let cases: Vec<(&str, Value)> = vec![
         (
@@ -2053,6 +2057,10 @@ def bad_key(d):
         ),
         ("splits", serde_json::json!([" a,b  c "])),
         ("bad_key", serde_json::json!([{}])),
+        ("member", serde_json::json!([0])),
+        ("member", serde_json::json!([1.5])),
+        ("member", serde_json::json!([null])),
+        ("member", serde_json::json!([true])),
     ];
     let params = |entry: &str| -> Vec<&'static str> {
         match entry {
@@ -7684,6 +7692,76 @@ fn explore_ok(before: &str, after: &str) -> tempfile::TempDir {
 }
 
 #[test]
+fn parameters_of_framework_classes_are_values_from_outside() {
+    let before = "from pathlib import Path\n\nfrom fastapi import Request\nfrom sqlalchemy.ext.asyncio import AsyncSession\n\n\ndef audit(request, db, path):\n    return None\n\n\ndef route(request: Request, db: AsyncSession, path: Path, n: int):\n    audit(request, db, path)\n    return n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.route");
+    assert!(entry["skipped"].is_null(), "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    let names: Vec<&str> = entry["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"request") && names.contains(&"db"),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn routes_registered_inside_a_factory_run_with_its_variables() {
+    let before = "from fastapi import FastAPI\n\n\ndef create_app(title='svc'):\n    app = FastAPI()\n    name = title.upper()\n\n    @app.get('/')\n    def index(n: int):\n        return {'name': name, 'n': n * 2}\n\n    return app\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.create_app.index");
+    assert!(entry["skipped"].is_null(), "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["output_changed"] == true)
+        .unwrap();
+    assert!(
+        case["after"]["result"]["repr"]
+            .as_str()
+            .unwrap()
+            .contains("'SVC'"),
+        "{case}"
+    );
+}
+
+#[test]
+fn new_functions_run_alone_and_say_what_they_raise() {
+    let before = "def total(items):\n    return sum(items)\n";
+    let after = "def total(items):\n    return sum(items)\n\n\ndef load(meta: dict):\n    kind = meta['model']['type']\n    if kind != 'w2v':\n        raise ValueError(kind)\n    return kind\n";
+    let out = explore_ok(before, after);
+    let entry = explored(out.path(), "m.load");
+    assert!(entry["skipped"].is_null(), "{entry}");
+    assert_eq!(entry["new_code"], true, "{entry}");
+    let c = &entry["counts"];
+    assert_eq!(c["output_changed"], 0, "{entry}");
+    assert_eq!(c["error_changed"], 0, "{entry}");
+    assert!(c["same_error"].as_u64().unwrap() > 0, "{entry}");
+    let notes = entry["notes"].to_string();
+    assert!(notes.contains("new code, run alone"), "{notes}");
+    assert!(notes.contains("raises KeyError"), "{notes}");
+    // Not a finding: summary.md says it is new code.
+    let summary = std::fs::read_to_string(out.path().join("summary.md")).unwrap();
+    assert!(summary.contains("(new code, run alone)"), "{summary}");
+}
+
+#[test]
 fn membership_of_an_outside_value_asks_one_equality_per_item() {
     let before = "import requests\n\n\ndef status(url):\n    resp = requests.get(url)\n    if resp.status_code == 200:\n        return 'ok'\n    return 'down'\n";
     let after = before.replace("== 200", "in (200, 204)");
@@ -8296,6 +8374,35 @@ fn only_unresolved_calls_that_may_reach_the_change_make_it_partial() {
 }
 
 #[test]
+fn unresolved_calls_by_a_generic_name_count_only_when_they_fit() {
+    let src = |k: i32, extra: &str| {
+        format!("def get(key, default=None):\n    return key + {k}\n\n\n{extra}")
+    };
+    let completeness = |extra: &str| {
+        let repo = scenario_repo(&src(1, extra), &src(2, extra));
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())["completeness"].clone()
+    };
+    // A method call on a parameter annotated with an outside class, on a
+    // builtin type, or with arguments `get` does not take: not a call of
+    // the module function `get`.
+    let c = completeness(
+        "from fastapi import Request\n\n\ndef route(request: Request, data: dict, store):\n    a = request.get('x')\n    b = data.get('y', 1)\n    c = store.get(1, 2, 3)\n    d = store.get(1, limit=2)\n    return a, b, c, d\n",
+    );
+    assert_eq!(c["static_status"], "complete", "{c}");
+    // A call that fits stays a possible caller.
+    let c = completeness("def route(store):\n    return store.get('x', default=2)\n");
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(c["reasons"].to_string().contains("(`get`)"), "{c}");
+}
+
+#[test]
 fn only_attribute_writes_of_changed_values_make_flow_partial() {
     let src = |k: i32, extra: &str| format!("def predict(n):\n    return n + {k}\n\n\n{extra}");
     let completeness = |extra: &str| {
@@ -8329,7 +8436,7 @@ fn only_attribute_writes_of_changed_values_make_flow_partial() {
     assert!(
         c["reasons"]
             .to_string()
-            .contains("changed values are written to an attribute or item at 1 place(s) in 1 function(s) (m.store)"),
+            .contains("changed values are written to an attribute, an item or a global name at 1 place(s) in 1 function(s) (m.store)"),
         "{c}"
     );
 }
@@ -8436,6 +8543,41 @@ fn assignment_expressions_and_item_deletes_keep_the_flow_complete() {
 }
 
 #[test]
+fn match_global_and_nonlocal_keep_the_flow_complete() {
+    let src = |k: i32, store: &str| {
+        format!(
+            "COUNT = 0\n\n\ndef predict(n):\n    return n + {k}\n\n\ndef use(n):\n    global COUNT\n    COUNT = {store}\n    match predict(n):\n        case 0:\n            return 'zero'\n        case int(x) if x > 3:\n            return x\n        case _:\n            pass\n    return 0\n\n\ndef counter(n):\n    total = predict(n)\n\n    def add(v):\n        nonlocal total\n        total += v\n        return total\n\n    return add\n"
+        )
+    };
+    let repo = scenario_repo(&src(1, "1"), &src(2, "1"));
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let r = report(out.path());
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    assert_eq!(value_flow(&r, "m.predict", "m.use"), "PROVEN");
+    // A changed value stored in a global leaves the function.
+    let repo = scenario_repo(&src(1, "predict(n)"), &src(2, "predict(n)"));
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(result.status.success());
+    let r = report(out.path());
+    let reasons = r["completeness"]["reasons"].to_string();
+    assert!(
+        reasons.contains("written to an attribute, an item or a global name"),
+        "{reasons}"
+    );
+}
+
+#[test]
 fn a_nested_object_that_only_gained_an_attribute_next_to_outside_values_is_the_same() {
     let before = "import requests\n\n\nclass Box:\n    def __init__(self, url):\n        self.session = requests.Session()\n        self.url = url\n\n\ndef make(url: str):\n    return (Box(url), 'x')\n";
     let after = before.replace(
@@ -8461,4 +8603,87 @@ fn a_nested_object_that_only_gained_an_attribute_next_to_outside_values_is_the_s
     let out = explore_ok(&before, &after);
     let entry = explored(out.path(), "m.make");
     assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+}
+
+#[test]
+fn module_and_class_level_changes_say_what_changed_and_who_reads_it() {
+    let before = "LIMIT = 3\nTAGS = ['a']\n\n\nclass Item:\n    name: str\n    size: int = 1\n\n    def big(self):\n        return self.size > 1\n\n\ndef check(n):\n    return n < LIMIT\n\n\ndef label(item):\n    return item.name\n";
+    let after = "LIMIT = 5\n\n\nclass Item:\n    name: str\n    size: int = 2\n    kind: str = 'x'\n\n    def big(self):\n        return self.size > 1\n\n\ndef check(n):\n    return n < LIMIT\n\n\ndef label(item):\n    return item.name\n\n\nclass Extra(Item):\n    tag = 'e'\n";
+    let out = explore_ok(before, after);
+    let module = explored(out.path(), "m");
+    let notes = module["notes"].to_string();
+    assert!(notes.contains("`LIMIT`: 3 → 5; read by m.check"), "{notes}");
+    assert!(
+        notes.contains("`TAGS`: removed (was ['a']); no function reads it in the old version"),
+        "{notes}"
+    );
+    let class = explored(out.path(), "m.Item");
+    let notes = class["notes"].to_string();
+    assert!(
+        notes.contains("`size`: int = 1 → int = 2; read by m.Item.big"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("`kind`: added (str = 'x'); no function reads it"),
+        "{notes}"
+    );
+    // Unchanged fields are not listed.
+    assert!(!notes.contains("`name`"), "{notes}");
+    // A class of one version only is said to be new, not listed as an
+    // added header.
+    let extra = explored(out.path(), "m.Extra")["notes"].to_string();
+    assert!(extra.contains("new class: class Extra(Item)"), "{extra}");
+    assert!(extra.contains("`tag`: added ('e')"), "{extra}");
+    assert!(!extra.contains("added: class"), "{extra}");
+    // The class body is the class's own change, not the module's.
+    assert!(
+        !module["notes"].to_string().contains("class Item"),
+        "{module}"
+    );
+    let summary = std::fs::read_to_string(out.path().join("summary.md")).unwrap();
+    assert!(summary.contains("3 → 5"), "{summary}");
+    let prompt = std::fs::read_to_string(out.path().join("verify-prompt.md")).unwrap();
+    assert!(
+        prompt.contains("## Changes Explore does not run"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("`LIMIT`: 3 → 5"), "{prompt}");
+}
+
+#[test]
+fn changed_tests_say_which_checks_changed() {
+    let before = "import pytest\n\n\ndef total(items):\n    return sum(items)\n\n\ndef test_total():\n    assert total([1, 2]) == 3\n    assert total([]) == 0\n\n\ndef test_empty():\n    with pytest.raises(TypeError):\n        total(None)\n";
+    let after = "import pytest\n\n\ndef total(items):\n    return sum(items) + 1\n\n\n@pytest.mark.skip(reason='flaky')\ndef test_total():\n    assert total([1, 2]) == 4\n\n\ndef test_empty():\n    total(None)\n\n\ndef test_one():\n    assert total([5]) == 6\n";
+    let out = explore_ok(before, after);
+    let notes = explored(out.path(), "m.test_total")["notes"].to_string();
+    assert!(
+        notes.contains("test changed: 2 check(s) → 1; calls m.total (changed)"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains(
+            "expected value changed: assert total([1, 2]) == 3 → assert total([1, 2]) == 4"
+        ),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("check removed: assert total([]) == 0"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("now skipped or expected to fail: @pytest.mark.skip(reason='flaky')"),
+        "{notes}"
+    );
+    // An expected exception that is no longer checked.
+    let notes = explored(out.path(), "m.test_empty")["notes"].to_string();
+    assert!(
+        notes.contains("check removed: pytest.raises(TypeError)"),
+        "{notes}"
+    );
+    let notes = explored(out.path(), "m.test_one")["notes"].to_string();
+    assert!(
+        notes.contains("new test with 1 check(s); calls m.total (changed)"),
+        "{notes}"
+    );
+    assert!(notes.contains("checks: assert total([5]) == 6"), "{notes}");
 }

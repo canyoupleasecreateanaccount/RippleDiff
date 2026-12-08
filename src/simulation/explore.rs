@@ -1509,6 +1509,29 @@ fn rename_attribute(def: &StmtFunctionDef, param: &str, attr: &str, name: &str) 
     copy
 }
 
+/// An annotation that names a class Explore has no values for (`Request`,
+/// `Optional[AsyncSession]`): whether it may be None, and the class's
+/// short name. Containers, unions and generated kinds are not.
+fn opaque_class(ty: &str) -> Option<(bool, String)> {
+    let (nullable, class) = match ty.strip_prefix("optional:") {
+        Some(c) => (true, c),
+        None => (false, ty),
+    };
+    let plain = !class.is_empty()
+        && !class.contains([':', '[', ']', '"', ',', ' '])
+        && class.split('.').all(|p| {
+            p.chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_')
+        });
+    plain.then(|| {
+        (
+            nullable,
+            class.rsplit('.').next().unwrap_or(class).to_owned(),
+        )
+    })
+}
+
 /// An input whose class the analyzed code does not show: an object that
 /// gives external values for its attributes and calls.
 fn external_input(label: &str) -> Value {
@@ -2122,6 +2145,24 @@ fn explore_unguarded(
     preferred: &[Inputs],
     samples: Option<&BTreeMap<String, Vec<Value>>>,
 ) -> Result<Exploration> {
+    // New code has no old version: run the new one alone, and say what
+    // it raises rather than how it changed.
+    if before.function(entry).is_none() && after.function(entry).is_some() {
+        let mut exploration = explore_unguarded(
+            after,
+            after,
+            entry,
+            fixed_stubs,
+            max_cases,
+            preferred,
+            samples,
+        )?;
+        if exploration.skipped.is_none() {
+            exploration.new_code = true;
+            exploration.notes = new_code_notes(&exploration);
+        }
+        return Ok(exploration);
+    }
     let options = ExploreOptions {
         fixed_stubs,
         max_cases,
@@ -2177,6 +2218,75 @@ fn explore_unguarded(
         }
     }
     Ok(best)
+}
+
+/// What new code does on the generated inputs: how often it returns and
+/// which exceptions it raises, each with the inputs of its first case.
+fn new_code_notes(e: &Exploration) -> Vec<String> {
+    let mut raised: BTreeMap<String, (u32, String)> = BTreeMap::new();
+    for c in e.cases.iter().filter(|c| c.same_error) {
+        let reason = c.after.reason.as_deref().unwrap_or("an exception");
+        let kind = reason.split(':').next().unwrap_or(reason).trim().to_owned();
+        let entry = raised.entry(kind).or_insert_with(|| {
+            let inputs: Vec<String> = c
+                .inputs
+                .iter()
+                .map(|(k, v)| format!("{k}={}", v.repr))
+                .collect();
+            (0, format!("{reason} with {}", inputs.join(", ")))
+        });
+        entry.0 += 1;
+    }
+    let mut notes = vec![format!(
+        "new code, run alone on {} generated case(s): returns a value in {}, raises in {}, unknown in {}",
+        e.cases.len(),
+        e.counts.same,
+        e.counts.same_error,
+        e.counts.unknown
+    )];
+    for (kind, (count, example)) in raised {
+        let example: String = example.chars().take(300).collect();
+        notes.push(format!(
+            "raises {kind} in {count} case(s), for example {example}"
+        ));
+    }
+    notes
+}
+
+/// A function defined directly in a module-level function that never calls
+/// it by name (a route registered with `@app.get` inside `create_app`, a
+/// tool inside `create_mcp_server`): it is explored on its own, with the
+/// variables its enclosing function gives it, since running the enclosing
+/// function would not run it.
+pub fn runs_inside_factory(env: &dyn SimEnv, symbol: &str) -> bool {
+    let Some((owner, name)) = symbol.rsplit_once('.') else {
+        return false;
+    };
+    let Some((def, _, _)) = env.function(owner) else {
+        return false;
+    };
+    if env.function(symbol).is_none()
+        || env.is_method(owner)
+        || owner
+            .rsplit_once('.')
+            .is_some_and(|(o, _)| env.function(o).is_some())
+    {
+        return false;
+    }
+    struct Calls<'n>(&'n str, bool);
+    impl<'a> Visitor<'a> for Calls<'_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Call(c) = expr
+                && matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == self.0)
+            {
+                self.1 = true;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut calls = Calls(name, false);
+    calls.visit_body(&def.body);
+    !calls.1
 }
 
 /// Functions in tests, examples, docs or benchmarks (by module and name).
@@ -2961,6 +3071,18 @@ fn explore_round(
             }
         }
         if generated.is_none() && seen.is_empty() {
+            // An object of a class Explore cannot build (`request: Request`,
+            // `db: AsyncSession`, `path: Path`, `x: ndarray`): a value from
+            // outside the analyzed code. Reads and calls on it give further
+            // outside values, so a function that passes it on still runs.
+            if let Some((nullable, label)) = ty.as_deref().and_then(opaque_class) {
+                let mut values = vec![external_input(&label)];
+                if nullable || matches!(default, Some(Value::None)) {
+                    values.push(Value::None);
+                }
+                dims.push((name.clone(), "input", values));
+                continue;
+            }
             return Ok(skipped(format!(
                 "parameter '{name}' has type {} outside the simulation subset",
                 ty.as_deref().map_or("?", |t| t.trim_start_matches("enum:"))
@@ -3487,6 +3609,8 @@ fn explore_round(
     Ok(Exploration {
         entry: entry.to_owned(),
         skipped: None,
+        new_code: false,
+        notes: Vec::new(),
         dimensions: dims
             .into_iter()
             .enumerate()

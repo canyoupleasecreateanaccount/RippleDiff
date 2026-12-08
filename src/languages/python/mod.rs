@@ -16,6 +16,7 @@ pub mod decimal;
 pub mod enums;
 pub mod eval;
 pub mod flow;
+pub mod level;
 pub mod mutation;
 pub mod paths;
 pub mod regex;
@@ -2075,6 +2076,27 @@ impl PythonSnapshot {
     }
 
     /// Whether a function symbol is defined directly in a class body.
+    /// The `class` statement of a class symbol and its module.
+    pub(crate) fn class(
+        &self,
+        symbol: &str,
+    ) -> Option<(&ruff_python_ast::StmtClassDef, &ParsedModule)> {
+        let scope = &self.scopes[*self.scope_index.get(symbol)?];
+        let module = self.modules.get(&scope.module)?;
+        match scope_root(&module.ast, scope)? {
+            AnyNodeRef::StmtClassDef(c) => Some((c, module)),
+            _ => None,
+        }
+    }
+
+    /// Parsed modules by file path.
+    pub(crate) fn modules_by_path(&self) -> HashMap<&str, &ParsedModule> {
+        self.modules
+            .values()
+            .map(|m| (m.path.as_str(), m))
+            .collect()
+    }
+
     pub(crate) fn is_method(&self, symbol: &str) -> bool {
         let base = symbol.split('#').next().unwrap_or(symbol);
         base.rsplit_once('.')

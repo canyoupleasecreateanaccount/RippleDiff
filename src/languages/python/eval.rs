@@ -440,6 +440,10 @@ pub struct Interp<'s> {
     /// The first reason in the run that a value is unknown which is not a
     /// consequence of an earlier unknown value.
     first_cause: Option<String>,
+    /// A nested function whose enclosing call is being run to get its
+    /// closure (see `enclosing_scope`), and the closure once its `def` ran.
+    capture_def: Option<String>,
+    captured_def: Option<Vec<(String, Val)>>,
 }
 
 fn literal(expr: &Expr) -> Option<Value> {
@@ -468,6 +472,61 @@ pub fn literal_default(expr: &Expr) -> Option<Value> {
 }
 
 impl<'s> Interp<'s> {
+    /// For an entry defined directly in a module-level function, run that
+    /// function until the entry's `def` (parameters at their literal
+    /// defaults, or values from outside) and give the closure it made.
+    /// `None` when the entry is not such a function.
+    fn enclosing_scope(&mut self, entry: &str) -> Option<Result<Vec<(String, Val)>, String>> {
+        let (owner, name) = entry.rsplit_once('.')?;
+        let (def, _, _) = self.snap.function(owner)?;
+        if self.snap.is_method(owner) || self.snap.is_method(entry) {
+            return None;
+        }
+        // Only one level: the owner itself is not nested.
+        if owner
+            .rsplit_once('.')
+            .is_some_and(|(o, _)| self.snap.function(o).is_some())
+        {
+            return None;
+        }
+        let p = &def.parameters;
+        let mut params = Vec::new();
+        for pd in p
+            .posonlyargs
+            .iter()
+            .chain(p.args.iter())
+            .chain(p.kwonlyargs.iter())
+        {
+            let pname = pd.parameter.name.id.to_string();
+            let v = pd
+                .default
+                .as_deref()
+                .and_then(literal)
+                .unwrap_or_else(|| value::synthesized_object(&pname, Vec::new()));
+            params.push((pname, Some(v), Provenance::Default, None));
+        }
+        let saved = (self.reason.take(), self.first_cause.take());
+        self.capture_def = Some(entry.to_owned());
+        // The function itself, not what its decorators made of it.
+        self.raw_next = true;
+        self.run_coroutine = def.is_async;
+        let ran = self.invoke(owner, Binding::Named(params), 0);
+        self.run_coroutine = false;
+        self.capture_def = None;
+        (self.reason, self.first_cause) = saved;
+        if let Some(captured) = self.captured_def.take() {
+            return Some(Ok(captured));
+        }
+        let why = match ran {
+            Err(Abort::Raise { exc, msg }) => format!("raised {exc}: {msg}"),
+            Err(Abort::Budget(m)) => m,
+            _ => "did not run it".into(),
+        };
+        Some(Err(format!(
+            "{entry} is defined inside {owner}, which stopped before defining {name} ({why})"
+        )))
+    }
+
     /// Bind a local name, also in its closure cell when nested functions
     /// share it.
     fn bind_local(&mut self, f: &mut Frame<'s>, name: &str, v: Val) {
@@ -940,6 +999,8 @@ impl<'s> Interp<'s> {
             cell_bound: Vec::new(),
             run_coroutine: false,
             first_cause: None,
+            capture_def: None,
+            captured_def: None,
         }
     }
 
@@ -992,7 +1053,17 @@ impl<'s> Interp<'s> {
         }
         let result = match failed {
             Some(r) => r,
-            None => self.invoke(entry, Binding::Named(ready), 0),
+            None => match self.enclosing_scope(entry) {
+                // A nested function (a route registered inside `create_app`)
+                // runs with the variables its enclosing function gave it.
+                Some(Ok(captured)) => {
+                    self.raw_next = true;
+                    self.pending_capture = Some(captured);
+                    self.invoke(entry, Binding::Named(ready), 0)
+                }
+                Some(Err(why)) => Ok(self.unknown(why)),
+                None => self.invoke(entry, Binding::Named(ready), 0),
+            },
         };
         // An `async def` entry's result is what awaiting it gives.
         let result = match result {
@@ -3331,6 +3402,14 @@ impl<'s> Interp<'s> {
                         partial_kwargs: Vec::new(),
                         attrs: Default::default(),
                     })));
+                    // The nested entry being prepared: its closure, before
+                    // the decorators register it.
+                    if let (Some(want), Some(Value::Func(func))) = (&self.capture_def, &value)
+                        && *want == func.symbol
+                    {
+                        self.captured_def = Some(func.captured.clone());
+                        return Ok(Ctl::Blocked(format!("{want} is defined")));
+                    }
                     for dec in d.decorator_list.iter().rev() {
                         let Some(v) = value.clone() else { break };
                         value = self.decorate_in_frame(f, &dec.expression, v, depth)?;

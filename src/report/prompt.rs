@@ -350,9 +350,49 @@ Answer briefly: one line per finding, then the bugs.\n"
             let _ = writeln!(out);
         }
     }
+    let new_code: Vec<_> = explored.iter().filter(|e| e.new_code).collect();
+    if !new_code.is_empty() {
+        let _ = writeln!(
+            out,
+            "## New code run alone
+"
+        );
+        let _ = writeln!(
+            out,
+            "These functions are new in this change, so there is nothing to compare: RippleDiff ran the new version alone on generated inputs. Check whether each exception is what the function should do for such an input (a contract) or a bug.\n"
+        );
+        for e in new_code.iter().take(MAX_ENTRIES) {
+            let _ = writeln!(out, "### {}\n", code(&e.entry));
+            for n in &e.notes {
+                let _ = writeln!(out, "- {n}");
+            }
+            let _ = writeln!(out);
+        }
+    }
+    let described: Vec<_> = report
+        .explorations
+        .iter()
+        .filter(|e| e.skipped.is_some() && !e.notes.is_empty())
+        .collect();
+    if !described.is_empty() {
+        let _ = writeln!(out, "## Changes Explore does not run\n");
+        let _ = writeln!(
+            out,
+            "Explore runs functions. These changes are module or class bodies, or tests, so RippleDiff only says what each one changes and which functions read it. Check them by reading the code.\n"
+        );
+        for e in described.iter().take(MAX_ENTRIES) {
+            let _ = writeln!(out, "### {}\n", code(&e.entry));
+            for n in &e.notes {
+                let _ = writeln!(out, "- {n}");
+            }
+            let _ = writeln!(out);
+        }
+    }
     let quiet: Vec<_> = explored
         .iter()
-        .filter(|e| !e.cases.iter().any(differs) && !e.cases.iter().any(incomparable))
+        .filter(|e| {
+            !e.new_code && !e.cases.iter().any(differs) && !e.cases.iter().any(incomparable)
+        })
         .collect();
     if !quiet.is_empty() {
         let _ = writeln!(out, "Explored without a difference:\n");

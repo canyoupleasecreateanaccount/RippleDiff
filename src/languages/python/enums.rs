@@ -181,6 +181,15 @@ pub struct EnumIndex {
     /// import time (`@registry.add`, `setup()`): not computed.
     #[serde(default)]
     pub module_changed: std::collections::BTreeSet<String>,
+    /// Module names bound more than once at import time, each time to a
+    /// literal or a value from outside the analyzed code (`client = None`,
+    /// then `if URL: client = create_client(URL)`; `try: import redis;
+    /// HAS_REDIS = True` / `except ImportError: HAS_REDIS = False`): which
+    /// binding applies depends on the environment, so the name is a value
+    /// from outside. The digest of the binding statements' text tells two
+    /// versions' values apart when that code differs.
+    #[serde(default)]
+    pub module_external: BTreeMap<String, String>,
     /// Dotted names of the analyzed modules (modules as values).
     #[serde(default)]
     pub modules: std::collections::BTreeSet<String>,
@@ -1049,6 +1058,246 @@ fn changed_names(m: &ParsedModule) -> std::collections::BTreeSet<String> {
     out
 }
 
+/// Names bound more than once at module level (also inside `if`, `try`
+/// and `with`), each time to a literal or to a value from outside the
+/// analyzed code, at least once conditionally or from outside, never in a
+/// loop and never declared `global` in a function: which binding applies
+/// depends on the environment. Each maps to the digest of the text of the
+/// top-level statements that bind it and of those that bind the names they
+/// read, transitively, so a change to any of them tells the versions apart.
+fn environment_bindings(
+    m: &ParsedModule,
+    aliases: &BTreeMap<String, String>,
+    modules: &std::collections::BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    use ruff_python_ast::visitor::Visitor;
+    /// Whether `e` is a literal or a value from outside the analyzed code:
+    /// a name, attribute or call (without lambdas) whose dotted head is an
+    /// import of a module outside it, or a boolean, comparison or literal
+    /// subscript of such values.
+    fn plain(
+        e: &Expr,
+        aliases: &BTreeMap<String, String>,
+        modules: &std::collections::BTreeSet<String>,
+    ) -> (bool, bool) {
+        let leaf = |e: &Expr| -> bool {
+            let head = match e {
+                Expr::Call(c) => {
+                    if c.arguments
+                        .args
+                        .iter()
+                        .chain(c.arguments.keywords.iter().map(|k| &k.value))
+                        .any(|a| matches!(a, Expr::Lambda(_)))
+                    {
+                        return false;
+                    }
+                    c.func.as_ref()
+                }
+                other => other,
+            };
+            let Some(parts) = dotted(head) else {
+                return false;
+            };
+            let Some(target) = aliases.get(parts[0]) else {
+                return false;
+            };
+            !modules.iter().any(|m| {
+                target == m
+                    || target.starts_with(&format!("{m}."))
+                    || m.starts_with(&format!("{target}."))
+            })
+        };
+        match e {
+            Expr::NoneLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NumberLiteral(_)
+            | Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_) => (true, false),
+            Expr::BoolOp(b) => b.values.iter().fold((true, false), |(ok, out), v| {
+                let (o, x) = plain(v, aliases, modules);
+                (ok && o, out || x)
+            }),
+            Expr::Compare(c) => c.operands.iter().fold((true, false), |(ok, out), v| {
+                let (o, x) = plain(v, aliases, modules);
+                (ok && o, out || x)
+            }),
+            Expr::UnaryOp(u) if u.op == UnaryOp::Not => plain(&u.operand, aliases, modules),
+            Expr::Subscript(sub) if literal(&sub.slice).is_some() => {
+                let (ok, out) = plain(&sub.value, aliases, modules);
+                (ok && out, out)
+            }
+            other => {
+                let ok = leaf(other);
+                (ok, ok)
+            }
+        }
+    }
+    // name -> (bindings, all plain, some conditional or from outside,
+    // top-level statement indices)
+    type Found = (u32, bool, bool, std::collections::BTreeSet<usize>);
+    let mut found: BTreeMap<String, Found> = BTreeMap::new();
+    fn walk<'a>(
+        stmts: &'a [Stmt],
+        top: usize,
+        nested: bool,
+        out: &mut Vec<(usize, bool, &'a Stmt)>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::If(s) => {
+                    walk(&s.body, top, true, out);
+                    for c in &s.elif_else_clauses {
+                        walk(&c.body, top, true, out);
+                    }
+                }
+                Stmt::Try(t) => {
+                    walk(&t.body, top, true, out);
+                    for h in &t.handlers {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
+                        walk(&h.body, top, true, out);
+                    }
+                    walk(&t.orelse, top, true, out);
+                    walk(&t.finalbody, top, true, out);
+                }
+                Stmt::With(w) => walk(&w.body, top, true, out),
+                other => out.push((top, nested, other)),
+            }
+        }
+    }
+    let mut flat = Vec::new();
+    for (i, stmt) in m.ast.body.iter().enumerate() {
+        walk(std::slice::from_ref(stmt), i, false, &mut flat);
+    }
+    let mut bind = |name: &str, (ok, out): (bool, bool), nested: bool, top: usize| {
+        let e = found
+            .entry(name.to_owned())
+            .or_insert((0, true, false, Default::default()));
+        e.0 += 1;
+        e.1 &= ok;
+        e.2 |= nested || out;
+        e.3.insert(top);
+    };
+    for &(top, nested, stmt) in &flat {
+        match stmt {
+            Stmt::Assign(a) => {
+                for t in &a.targets {
+                    match t {
+                        Expr::Name(n) if a.targets.len() == 1 => {
+                            bind(
+                                n.id.as_str(),
+                                plain(&a.value, aliases, modules),
+                                nested,
+                                top,
+                            );
+                        }
+                        other => {
+                            let mut names = Vec::new();
+                            target_names(other, &mut names);
+                            for n in names {
+                                bind(&n, (false, false), nested, top);
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                if let (Expr::Name(n), Some(v)) = (a.target.as_ref(), &a.value) {
+                    bind(n.id.as_str(), plain(v, aliases, modules), nested, top);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Every store at module level (loops, imports, defs, `with ... as`,
+    // `:=`) counts: a name bound anywhere else than by the assignments
+    // above is not one of these.
+    let mut stores = Stores::default();
+    for stmt in &m.ast.body {
+        stores.visit_stmt(stmt);
+    }
+    let names: Vec<(String, std::collections::BTreeSet<usize>)> = found
+        .into_iter()
+        .filter(|(name, (count, ok, either, _))| {
+            *count > 1
+                && *ok
+                && *either
+                && stores.counts.get(name) == Some(count)
+                && !stores.globals.contains(name)
+                && !stores.unsafe_names.contains(name)
+                && !stores.changed.contains(name)
+        })
+        .map(|(name, (_, _, _, tops))| (name, tops))
+        .collect();
+    if names.is_empty() {
+        return BTreeMap::new();
+    }
+    /// Names read anywhere in a statement.
+    #[derive(Default)]
+    struct Reads(std::collections::BTreeSet<String>);
+    impl<'a> Visitor<'a> for Reads {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Name(n) = expr
+                && n.ctx == ast::ExprContext::Load
+            {
+                self.0.insert(n.id.to_string());
+            }
+            ruff_python_ast::visitor::walk_expr(self, expr);
+        }
+    }
+    let body = &m.ast.body;
+    let bound: Vec<std::collections::BTreeSet<String>> = body
+        .iter()
+        .map(|stmt| {
+            let mut st = Stores::default();
+            st.visit_stmt(stmt);
+            st.counts.into_keys().collect()
+        })
+        .collect();
+    let reads: Vec<std::collections::BTreeSet<String>> = body
+        .iter()
+        .map(|stmt| {
+            let mut r = Reads::default();
+            r.visit_stmt(stmt);
+            r.0
+        })
+        .collect();
+    names
+        .into_iter()
+        .map(|(name, mut tops)| {
+            loop {
+                let wanted: std::collections::BTreeSet<&String> =
+                    tops.iter().flat_map(|&i| reads[i].iter()).collect();
+                let more: Vec<usize> = (0..body.len())
+                    .filter(|j| !tops.contains(j) && bound[*j].iter().any(|n| wanted.contains(n)))
+                    .collect();
+                if more.is_empty() {
+                    break;
+                }
+                tops.extend(more);
+            }
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for i in tops {
+                let r = ruff_text_size::Ranged::range(&body[i]);
+                for b in m.text[usize::from(r.start())..usize::from(r.end())].bytes() {
+                    hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            (name, format!("{:08x}", hash as u32))
+        })
+        .collect()
+}
+
+/// The names an assignment target binds (`a`, `a, (b, *c)`).
+fn target_names(target: &Expr, out: &mut Vec<String>) {
+    match target {
+        Expr::Name(n) => out.push(n.id.to_string()),
+        Expr::Tuple(t) => t.elts.iter().for_each(|e| target_names(e, out)),
+        Expr::List(l) => l.elts.iter().for_each(|e| target_names(e, out)),
+        Expr::Starred(s) => target_names(&s.value, out),
+        _ => {}
+    }
+}
+
 type ModuleState = (
     BTreeMap<String, ModuleObject>,
     BTreeMap<String, Lit>,
@@ -1421,6 +1670,9 @@ impl EnumIndex {
                         .type_aliases
                         .insert(format!("{name}.{target}"), text_of(name, value));
                 }
+            }
+            for (k, digest) in environment_bindings(m, &aliases, &index.modules) {
+                index.module_external.insert(format!("{name}.{k}"), digest);
             }
             let (objects, initials, exprs, skipped) =
                 module_state(m, &aliases, &constants, &changed);
@@ -2449,6 +2701,7 @@ impl EnumIndex {
             global_initials: self.global_initials.clone(),
             module_exprs: self.module_exprs.clone(),
             module_changed: self.module_changed.clone(),
+            module_external: self.module_external.clone(),
             modules: self.modules.clone(),
         }
     }

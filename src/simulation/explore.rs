@@ -1467,7 +1467,14 @@ fn declared_attribute_type(
             let Some(r) = env.enums().record_def(c) else {
                 continue;
             };
-            let Some(text) = r.annotations.get(attr) else {
+            // Plain classes keep their annotations; dataclasses and
+            // NamedTuples their fields' (`status: Status`).
+            let Some(text) = r.annotations.get(attr).or_else(|| {
+                r.fields
+                    .iter()
+                    .find(|f| f.name == attr)
+                    .and_then(|f| f.annotation.as_ref())
+            }) else {
                 continue;
             };
             let tag = crate::languages::python::nesting::parse_expression(text)
@@ -3271,6 +3278,8 @@ fn explore_round(
     for (k, idx) in vectors.take(max_cases.max(1)).enumerate() {
         let mut inputs = BTreeMap::new();
         let mut stub_values = BTreeMap::new();
+        // The generated values themselves, for the wrong-kind check.
+        let mut stub_raw: BTreeMap<String, Value> = BTreeMap::new();
         let mut field_values = BTreeMap::new();
         let mut spec_inputs = BTreeMap::new();
         let mut spec_stubs = BTreeMap::new();
@@ -3300,6 +3309,7 @@ fn explore_round(
                 }
                 stub_values.insert(name.clone(), typed(&v));
                 spec_stubs.insert(name.clone(), json(&v));
+                stub_raw.insert(name.clone(), v);
             }
         }
         if let Some((param, class, args)) = &ctor_group {
@@ -3363,6 +3373,7 @@ fn explore_round(
             for name in &scalar_stubs {
                 retry.stubs.remove(name);
                 stub_values.remove(name);
+                stub_raw.remove(name);
             }
             run = super::run_summary(&retry, before, after)?;
             SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
@@ -3502,8 +3513,18 @@ fn explore_round(
         // stubbed with 0, then `.x()`), or such a value iterated, indexed,
         // called or used as an index (`text[:m.end()]` with `end` stubbed
         // with 0.0). The error says nothing about the code.
+        // The wrong kind must be one a used stub's value has (or holds):
+        // `'int' object has no attribute 'begin'` with only `time.monotonic`
+        // stubbed with a float came from a generated input, and is an
+        // error of the code for that input.
         let wrong_stub = |r: &crate::model::SideRun, used: &BTreeSet<String>| {
-            !used.is_empty() && wrong_kind_error(r)
+            wrong_kind_error(r)
+                && used
+                    .iter()
+                    .any(|name| match r.reason.as_deref().and_then(wrong_kind_type) {
+                        Some(ty) => stub_raw.get(name).is_none_or(|v| holds_type(v, ty, 0)),
+                        None => true,
+                    })
         };
         let stub_guess =
             wrong_stub(&run.before, &used_before) || wrong_stub(&run.after, &used_after);
@@ -3639,13 +3660,16 @@ fn explore_round(
     })
 }
 
-/// An AttributeError for a method a number, a bool or None lacks: what a
-/// made-up stub value of the wrong kind gives.
+/// An AttributeError for a method a number, a bool, None, a str or a
+/// container lacks: what a made-up stub value of the wrong kind gives.
 fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
     r.status == RunStatus::Error
         && r.reason.as_deref().is_some_and(|reason| {
             let scalar = ["'int'", "'float'", "'bool'", "'NoneType'"];
-            scalar.iter().any(|t| {
+            let builtin = ["'str'", "'list'", "'dict'", "'tuple'", "'set'"];
+            builtin.iter().any(|t| {
+                reason.starts_with(&format!("AttributeError: {t} object has no attribute"))
+            }) || scalar.iter().any(|t| {
                 reason.starts_with(&format!("AttributeError: {t} object has no attribute"))
                     || [
                         "is not iterable",
@@ -3661,6 +3685,39 @@ fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
                         && reason.ends_with(&format!("indices must be integers or slices, not {t}"))
                 })
         })
+}
+
+/// The Python type a wrong-kind error names (`'int'` in `AttributeError:
+/// 'int' object has no attribute 'x'`, `float` in `list indices must be
+/// integers or slices, not float`); `None` when it names none.
+fn wrong_kind_type(reason: &str) -> Option<&str> {
+    if let Some((_, ty)) = reason.rsplit_once("indices must be integers or slices, not ") {
+        return Some(ty);
+    }
+    let rest = reason
+        .strip_prefix("AttributeError: '")
+        .or_else(|| reason.strip_prefix("TypeError: '"))?;
+    rest.split_once('\'').map(|(ty, _)| ty)
+}
+
+/// Whether `v` is, or holds among its items, a value of the Python type
+/// `ty`. Objects may hold anything.
+fn holds_type(v: &Value, ty: &str, depth: usize) -> bool {
+    if v.type_name() == ty {
+        return true;
+    }
+    if depth > 8 {
+        return false;
+    }
+    let deeper = |x: &Value| holds_type(x, ty, depth + 1);
+    match v {
+        Value::List(l) => l.borrow().iter().any(deeper),
+        Value::Tuple(items) => items.iter().any(deeper),
+        Value::Set(items, _) => items.borrow().iter().any(deeper),
+        Value::Dict(d) => d.borrow().iter().any(|(k, x)| deeper(k) || deeper(x)),
+        Value::Object(_) | Value::New(_) => true,
+        _ => false,
+    }
 }
 
 fn constructor_parameter_has_default(env: &dyn SimEnv, class: &str, name: &str) -> bool {

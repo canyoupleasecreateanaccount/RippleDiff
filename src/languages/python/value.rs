@@ -1959,11 +1959,23 @@ fn float_repr(x: f64) -> String {
 }
 
 /// A value whose repr includes an object address in CPython (functions,
-/// generators, coroutines, directly or inside containers).
+/// generators, coroutines, directly or inside containers), or holds an
+/// external value, whose text is not known either.
 pub fn shows_address(v: &Value, depth: usize) -> bool {
+    text_hidden(v, depth, true)
+}
+
+/// A value whose text is not known only because it holds external values:
+/// its text is the same whenever it holds the same ones (see
+/// `Interp::external_text`).
+pub fn text_from_external(v: &Value) -> bool {
+    text_hidden(v, 0, true) && !text_hidden(v, 0, false)
+}
+
+fn text_hidden(v: &Value, depth: usize, external: bool) -> bool {
     // Each container is searched once: one that holds itself, or is
     // shared, has nothing new the second time.
-    fn walk(v: &Value, depth: usize, seen: &mut HashSet<usize>) -> bool {
+    fn walk(v: &Value, depth: usize, external: bool, seen: &mut HashSet<usize>) -> bool {
         if depth > 20 || !visit(1) {
             return false;
         }
@@ -1973,7 +1985,7 @@ pub fn shows_address(v: &Value, depth: usize) -> bool {
             }
             Value::Func(_) | Value::Coro(_) | Value::Module(_) => return true,
             // The class of an external value is not known, so neither is its text.
-            Value::Object(o) if is_external(&o.class) => return true,
+            Value::Object(o) if is_external(&o.class) => return external,
             Value::List(l) => address(l),
             Value::Tuple(items) => address(items),
             Value::Set(items, _) => address(items),
@@ -1983,20 +1995,19 @@ pub fn shows_address(v: &Value, depth: usize) -> bool {
         if !seen.insert(key) {
             return false;
         }
+        let mut walk = |x: &Value| walk(x, depth + 1, external, seen);
         match v {
-            Value::List(l) => l.borrow().iter().any(|x| walk(x, depth + 1, seen)),
-            Value::Tuple(items) => items.iter().any(|x| walk(x, depth + 1, seen)),
-            Value::Set(items, _) => items.borrow().iter().any(|x| walk(x, depth + 1, seen)),
+            Value::List(l) => l.borrow().iter().any(walk),
+            Value::Tuple(items) => items.iter().any(walk),
+            Value::Set(items, _) => items.borrow().iter().any(walk),
             Value::Dict(d) => {
-                matches!(&d.kind, DictKind::Default(f) if walk(f, depth + 1, seen))
-                    || d.borrow()
-                        .iter()
-                        .any(|(k, x)| walk(k, depth + 1, seen) || walk(x, depth + 1, seen))
+                matches!(&d.kind, DictKind::Default(f) if walk(f))
+                    || d.borrow().iter().any(|(k, x)| walk(k) || walk(x))
             }
             _ => false,
         }
     }
-    walk(v, depth, &mut HashSet::new())
+    walk(v, depth, external, &mut HashSet::new())
 }
 
 /// Python `str(v)`; `None` when it depends on something not modeled.
@@ -2297,6 +2308,14 @@ pub const EXTERNAL_TYPE: &str = "<external>";
 
 pub fn is_external(class: &str) -> bool {
     class.starts_with(EXTERNAL_PREFIX)
+}
+
+/// An external value that is the text of other external values (see
+/// `Interp::external_text`): a str whose content is not known.
+pub fn is_external_text(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if is_external(&o.class)
+        && (placeholder_label(&o.class).starts_with("str(")
+            || placeholder_label(&o.class).starts_with("repr(")))
 }
 
 /// An object whose class is not known: a synthesized input or an external

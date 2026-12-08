@@ -50,7 +50,11 @@ base), `float`, `str`, `bool`, `repr`, `list`, `tuple`, `dict`, `range`,
 `bin`, `chr`, `ord`, `typing.cast`, the `operator` module (also
 `itemgetter`, `attrgetter` and its functions as values) and most of the
 `math` module. Builtins can be passed as values (`key=len`,
-`map(str.strip, xs)`).
+`map(str.strip, xs)`). `enumerate(start=)` and `zip(strict=True)` (with
+CPython's `ValueError` when the lengths differ) take their keywords. A
+method or attribute that a builtin type does not have (`text.get(...)` on
+a `str`, `.key` of an `int`) raises CPython's `AttributeError`; one it has
+but the evaluator does not model is UNKNOWN.
 
 str methods: case conversion, `strip` family, `split`/`rsplit`,
 `partition`, `replace`, `find`/`index`/`count`, `startswith`/`endswith`
@@ -383,9 +387,16 @@ integers`), counts the same way. A slice bound from outside the analyzed
 code (`text[:m.end()]`) makes the result UNKNOWN.
 
 A parameter annotated with a class of the analyzed code whose body
-declares its attributes (`email: str`, as in a pydantic model) gets values
-of the declared kinds for them; a declared kind Explore cannot generate
-(`list[Wallet]`) gets no made-up value: the attribute is an outside value.
+declares its attributes (`email: str`, as in a pydantic model, or the
+fields of a dataclass or NamedTuple Explore cannot build whole) gets
+values of the declared kinds for them (`status: Status` gets the `Enum`
+members); a declared kind Explore cannot generate (`list[Wallet]`) gets
+no made-up value: the attribute is an outside value. Such an input runs
+the methods of the class it is annotated with (`game.is_complete()` for
+`game: Game`), on the attributes it has; where several classes of the
+analyzed code have that name, only a method they all share. A method
+that ends UNKNOWN on it is still a call Explore may stub in a later
+round.
 A case left UNKNOWN although both runs ended (results not comparable, a
 replaced outside dependency, questions that do not fit together, a stub
 of the wrong kind) says which rule applied in `unknown_reason`. Two
@@ -407,8 +418,10 @@ question or stays UNKNOWN as for any outside value.
 A function defined inside a module-level function that never calls it (a
 route of `def create_app(): app = FastAPI(); @app.get("/") def
 index(): ...`) runs with the enclosing function's variables: Explore runs
-the enclosing function up to the `def`, with literal defaults or
-placeholders for its parameters, and calls the nested function with the
+the enclosing function up to the `def`, with literal defaults, an object
+of a parameter's annotated class of the analyzed code built with no
+arguments (when that works), or placeholders for its parameters, and
+calls the nested function with the
 cells it captured. When the enclosing function stops before the `def`
 (it needs an outside value it cannot get), the nested function is
 UNKNOWN with that reason.
@@ -461,7 +474,12 @@ does not finish within a step allowance is unknown. A generator that
 raises `StopIteration` (also from `next()` on an exhausted iterator)
 raises `RuntimeError: generator raised StopIteration` instead (PEP 479). Generator expressions
 held as values are evaluated the same way; `iter()` and `next()` work on
-them and on containers.
+them and on containers. `next(x for x in items if ...)`, with or without
+a default, runs the generator expression only to its first item, as
+Python does. A generator expression passed to another consumer (a call
+of the analyzed code, `any()` with a key) is read ahead in full; if that
+raises, the case is UNKNOWN, since the consumer may have stopped before
+the item that raised.
 
 A one-item `with` on a call of a generator function decorated with
 `contextlib.contextmanager` (a function or a method) runs the generator up
@@ -510,8 +528,9 @@ comprehensions); iterating a set where order matters (`for`, `list(s)`,
 
 A call into a package the repository does not contain
 (`requests.get(url)`), a name imported from one (`peewee`, `redis.Redis`),
-a standard-library name or call without a model (`sys.stdout`) and a call
-of a name nothing defines give an *external value*: a placeholder that
+a standard-library name or call without a model (`sys.stdout`), a file
+(`open(path)`, `open(path, "w")`) and a call of a name nothing defines
+give an *external value*: a placeholder that
 says where the value came from, never a made-up result. It is shown as
 `<external requests.get('https://example.org')#1>`: the call, its
 arguments (a digest when they are long) and how many times that name was
@@ -526,11 +545,30 @@ it) and can
 - call it or one of its methods, `await` it, or enter it in `with`:
   another external value.
 
-Everything that needs the real value is UNKNOWN: arithmetic, `len()`,
-`str()` and formatting, unpacking, an item under a computed key. An
-exception the evaluator itself would raise about the placeholder's type
-(`'...' object is not iterable`) is not raised and never reaches an
-`except`: that use is UNKNOWN.
+Its text (`str(v)`, `repr(v)`, an f-string field, `"x" + str(v)`) is an
+external value too, an *outside text* named after how it was made
+(`<external str(<external requests.get('u')#1.status_code>, ' u')>`): the
+same text when made the same way from the same values, a `str` for
+`isinstance()`, and different from a text made another way. Everything
+that needs the real value is UNKNOWN: arithmetic, `len()`, the characters
+of a text, an item under a computed key, and unpacking it into call
+arguments or a display (`f(*v)`, `[*v]`), whose number of items is not
+known; `zip(*v)` is an external value. An exception the evaluator itself
+would raise about the placeholder's type (`'...' object is not
+iterable`) is not raised and never reaches an `except`: that use is
+UNKNOWN.
+
+A module name bound more than once at import time, each time to a
+literal or a value from outside, and at least once in an `if`, `try` or
+`with` or from outside (`client = None` then `if URL: client =
+create_client(URL)`; `HAS_REDIS = True` in a `try` that imports `redis`
+and `False` in its `except ImportError`), depends on the environment the
+module is imported in. Read in a function, it is an external value named
+after it (`<external m.HAS_REDIS>`), the same in both versions while the
+top-level statements that bind it, and those that bind the names they
+read (`URL`, the imports), are unchanged. A name bound in a loop, by a
+function's `global` or by other statements stays UNKNOWN, and so does
+one rebound only to literals (`LEVEL = 1` then `LEVEL = 2`).
 
 A decision about an external value is a *question*: its truth
 (`if resp.ok`), `is None`, `==`, `<` or `in` against a literal,
@@ -542,7 +580,8 @@ question both ways (a stub dimension with two values), for up to six
 rounds, since an answer often leads to the next question. A loop over an
 external value runs with no item or with one. `x in (200, 204)` (a tuple,
 list or set) asks `x == 200`, then `x == 204`, as Python compares, so it
-asks the same questions as `x == 200` in the other version.
+asks the same questions as `x == 200` in the other version. `min(v, 8)`
+and `max(0, v)` ask the question `<` or `>` would (`?8 < v`, `?v > 0`).
 
 Explore answers each question on its own, so two questions about one
 value can get answers that do not fit together (`x == ""` and `bool(x)`
@@ -589,7 +628,10 @@ A stub value Explore makes up may still be of the wrong kind for the call (a
 number where the code goes on to call a method of the result). A run that
 then raises `AttributeError` for a method a number or `None` does not
 have makes its case UNKNOWN: the error comes from the made-up value, not
-from the code.
+from the code. That holds only when a stub the case used has, or holds,
+a value of the type the error names: `'int' object has no attribute
+'begin'` with only the clock stubbed with a float comes from an input,
+and is what the code does for it.
 
 What this assumes, and each run's diagnostics say so when it applies:
 
@@ -691,6 +733,12 @@ the object's other attributes stay known, and a later assignment makes
 the attribute known again. Changes through another name, a nested
 attribute (`state.items[0] = 1`), a method or a call still stop the
 caller.
+
+The reason of an UNKNOWN result names where the run stopped and, when
+that came from an earlier unknown value (a callee that stopped, a
+module-level value that could not be computed), the first one:
+`m.helper stopped before finishing (...) (first unknown value: name
+'client' is not a local of m.helper or a module constant)`.
 
 A run that computed an unknown value its result does not depend on (an
 assignment to a variable read nowhere after) still ends with a value or

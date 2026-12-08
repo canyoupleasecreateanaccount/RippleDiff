@@ -74,6 +74,43 @@ numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
 - Large monorepos: hertz-ai/HARTOS timed out twice at 150 s and was
   killed once at 3 GB.
 
+## Root causes of UNKNOWN left in the FastAPI and ML pilot
+
+After five rounds of fixes (47.3% to 41.6% UNKNOWN, see
+[PILOT.md](PILOT.md)), by the runs they affect (runs, cases):
+
+- A made-up stub of the wrong kind (33, 1,094): a string stub used as an
+  object (`asyncio.get_running_loop` stubbed with `'vnc'`, then `.time()`)
+  is not run again with the call left outside, as numbers and `None` are.
+- Results that hold outside values after different outside calls (29,
+  1,138) or outside values that may differ (16, 532): mostly real
+  differences in how the versions use a client, which a comparison of
+  values cannot settle. The calls themselves could be compared as a
+  sequence (the same calls with known arguments in the same order).
+- Results that hold functions (26, 2,327): compare a returned function by
+  its source and the values it captured, as arguments to outside calls
+  are.
+- Module names changed at import time (20, 1,247): `app`, `router`,
+  `settings` built at import time and changed by decorators or method
+  calls. Making them outside values would hide changes to analyzed
+  objects (an app with analyzed routes, a settings class of the
+  repository), so they stay UNKNOWN.
+- Methods called on an object whose class is not known (19, 761): an
+  outside value or an untyped input whose method the call graph resolves
+  into the analyzed code.
+- Comparing an object whose class is not known (14, 1,002) and an outside
+  value with a value that is not a literal (10, 404): the class may define
+  the comparison.
+- Names that are neither locals nor module constants (11, 1,096): names
+  bound in loops, by `global` in a function, or by tuple targets.
+- `int()` and `float()` of an outside value (10, 417): could be an
+  outside number asked about as the value is (`json.loads` of an outside
+  value already is).
+- Loops over an outside value run with no item or one, so a list built
+  from one has at most one item and unpacking it into arguments is
+  UNKNOWN (195 cases): an outside length would let `zip(*v)`-like code
+  and `[*a, *v]` go on.
+
 ## From the rerun of the 1667-repository pilot
 
 3,291 runs of the build after the R1-R3 fixes; the numbers are in

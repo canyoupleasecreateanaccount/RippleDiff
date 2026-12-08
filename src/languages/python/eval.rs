@@ -258,6 +258,8 @@ enum CompKind<'e> {
     Dict(&'e Expr, &'e Expr),
     /// `any(...)` (false) or `all(...)` (true) over a generator: lazy.
     AnyAll(&'e Expr, bool),
+    /// `next(...)` over a generator: its first item, read lazily.
+    First(&'e Expr),
 }
 
 /// How a comprehension ended.
@@ -444,6 +446,10 @@ pub struct Interp<'s> {
     /// closure (see `enclosing_scope`), and the closure once its `def` ran.
     capture_def: Option<String>,
     captured_def: Option<Vec<(String, Val)>>,
+    /// A generator expression passed to a consumer the simulation does not
+    /// know: it is read ahead, and a raise while reading ahead makes the
+    /// value unknown, since the consumer may stop before that item.
+    read_ahead: Option<TextRange>,
 }
 
 fn literal(expr: &Expr) -> Option<Value> {
@@ -498,11 +504,13 @@ impl<'s> Interp<'s> {
             .chain(p.kwonlyargs.iter())
         {
             let pname = pd.parameter.name.id.to_string();
-            let v = pd
-                .default
-                .as_deref()
-                .and_then(literal)
-                .unwrap_or_else(|| value::synthesized_object(&pname, Vec::new()));
+            let v = match pd.default.as_deref().and_then(literal) {
+                Some(v) => v,
+                None => match self.default_instance(owner, pd.parameter.annotation.as_deref()) {
+                    Some(v) => v,
+                    None => value::synthesized_object(&pname, Vec::new()),
+                },
+            };
             params.push((pname, Some(v), Provenance::Default, None));
         }
         let saved = (self.reason.take(), self.first_cause.take());
@@ -525,6 +533,87 @@ impl<'s> Interp<'s> {
         Some(Err(format!(
             "{entry} is defined inside {owner}, which stopped before defining {name} ({why})"
         )))
+    }
+
+    /// An object of the analyzed class a parameter of `function` is
+    /// annotated with, made by calling the class with no arguments
+    /// (`build_tools(ctx: AdvisorContext)` gets `AdvisorContext()`), when
+    /// that runs to the end.
+    fn default_instance(&mut self, function: &str, annotation: Option<&Expr>) -> Option<Value> {
+        let parts = dotted(annotation?)?;
+        let module = self.snap.module_of(function)?.to_owned();
+        let full = self.snap.enums().resolve(&module, &parts)?;
+        let record = self.snap.enums().record_def(&full)?;
+        if record.exception_base.is_some() || self.enum_class(&Value::Class(full.as_str().into())) {
+            return None;
+        }
+        let saved = (self.reason.take(), self.first_cause.take());
+        let made = self.call_value(
+            &Value::Class(full.as_str().into()),
+            Vec::new(),
+            Vec::new(),
+            1,
+        );
+        (self.reason, self.first_cause) = saved;
+        match made {
+            Ok(Some(v @ Value::Object(_))) if !value::holds_unknown_attr(&v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// `zip(..., strict=True)` over known sequences: the ValueError Python
+    /// raises in the first round where one of them has run out.
+    fn zip_strict(&mut self, args: &[Value]) -> Option<Abort> {
+        let mut lens = Vec::new();
+        for a in args {
+            lens.push(self.iterate(a).ok()?.len());
+        }
+        let m = *lens.iter().min()?;
+        let plural = |i: usize| {
+            if i == 1 {
+                " 1".to_owned()
+            } else {
+                format!("s 1-{i}")
+            }
+        };
+        let msg = match lens.iter().position(|&n| n == m)? {
+            0 => {
+                let i = lens.iter().position(|&n| n > m)?;
+                format!(
+                    "zip() argument {} is longer than argument{}",
+                    i + 1,
+                    plural(i)
+                )
+            }
+            i => format!(
+                "zip() argument {} is shorter than argument{}",
+                i + 1,
+                plural(i)
+            ),
+        };
+        Some(Abort::Raise {
+            exc: "ValueError".into(),
+            msg,
+        })
+    }
+
+    /// The method `name` resolves to on the analyzed class(es) whose name
+    /// is `label`, when they all agree (`None` for no such class).
+    fn synthesized_method(&self, label: &str, name: &str) -> Option<String> {
+        let enums = self.snap.enums();
+        let mut found: Option<String> = None;
+        for class in enums
+            .records
+            .keys()
+            .filter(|c| c.rsplit('.').next() == Some(label))
+        {
+            let symbol = enums.find_method(class, name)?.0;
+            if found.as_ref().is_some_and(|f| *f != symbol) {
+                return None;
+            }
+            found = Some(symbol);
+        }
+        found
     }
 
     /// Bind a local name, also in its closure cell when nested functions
@@ -574,13 +663,13 @@ impl<'s> Interp<'s> {
     /// `global` (from its initial value) or a module-level object (built
     /// once per run). `None` when the symbol is neither.
     fn module_value(&mut self, full: &str, depth: usize) -> R<Option<Val>> {
-        if let Some(v) = self.module_state.get(full) {
+        if let Some(v) = self.module_state.get(full).cloned() {
             if v.is_none()
-                && let Some(r) = self.module_reasons.get(full)
+                && let Some(r) = self.module_reasons.get(full).cloned()
             {
-                self.reason = Some(r.clone());
+                self.set_reason(r);
             }
-            return Ok(Some(v.clone()));
+            return Ok(Some(v));
         }
         // The simulation runs with an empty environment (docs/SIMULATION.md).
         if full == "os.environ" {
@@ -809,13 +898,13 @@ impl<'s> Interp<'s> {
             return Ok(None);
         };
         let key = format!("{owner}.{name}");
-        let v = if let Some(v) = self.module_state.get(&key) {
+        let v = if let Some(v) = self.module_state.get(&key).cloned() {
             if v.is_none()
-                && let Some(r) = self.module_reasons.get(&key)
+                && let Some(r) = self.module_reasons.get(&key).cloned()
             {
-                self.reason = Some(r.clone());
+                self.set_reason(r);
             }
-            v.clone()
+            v
         } else {
             let Some(module) = snap.parsed_module(&rec.module) else {
                 return Ok(None);
@@ -889,7 +978,7 @@ impl<'s> Interp<'s> {
             Ok(v) => v,
             // CPython would fail at import time; the run cannot model it.
             Err(Abort::Raise { exc, .. }) => {
-                self.reason = Some(format!("computing it raised {exc} at import time"));
+                self.set_reason(format!("computing it raised {exc} at import time"));
                 None
             }
             Err(e) => return Err(e),
@@ -901,7 +990,7 @@ impl<'s> Interp<'s> {
                 .unwrap_or_else(|| "its value is unknown".into());
             let r = format!("module-level {short}: {why}");
             self.module_reasons.insert(full.to_owned(), r.clone());
-            self.reason = Some(r);
+            self.set_reason(r);
         } else {
             self.reason = saved;
         }
@@ -1001,6 +1090,7 @@ impl<'s> Interp<'s> {
             first_cause: None,
             capture_def: None,
             captured_def: None,
+            read_ahead: None,
         }
     }
 
@@ -1202,12 +1292,17 @@ impl<'s> Interp<'s> {
     }
 
     fn unknown(&mut self, reason: impl Into<String>) -> Val {
-        let reason = reason.into();
+        self.set_reason(reason.into());
+        None
+    }
+
+    /// Why the last value is unknown; the first such reason of a run that
+    /// is not derived from another unknown value is its first cause.
+    fn set_reason(&mut self, reason: String) {
         if self.first_cause.is_none() && !is_derived_reason(&reason) {
             self.first_cause = Some(reason.clone());
         }
         self.reason = Some(reason);
-        None
     }
 
     /// A value from outside the analyzed code that came from `origin`
@@ -1242,6 +1337,19 @@ impl<'s> Interp<'s> {
             return Some(v.clone());
         }
         let v = self.external(full)?;
+        self.external_names.insert(full.to_owned(), v.clone());
+        Some(v)
+    }
+
+    /// A module name whose import-time binding depends on the environment
+    /// (see `EnumIndex::module_external`): an external value named by it,
+    /// which keeps the digest of its binding code for comparison.
+    fn environment_name(&mut self, full: &str, digest: &str) -> Val {
+        if let Some(v) = self.external_names.get(full) {
+            return Some(v.clone());
+        }
+        let v = self.external(full)?;
+        value::set_opaque_args(&v, vec![Value::str(digest)]);
         self.external_names.insert(full.to_owned(), v.clone());
         Some(v)
     }
@@ -1303,11 +1411,7 @@ impl<'s> Interp<'s> {
         parts.extend(kwargs.iter().map(|(k, v)| format!("{k}={}", show(v))));
         let mut text = parts.join(", ");
         if text.len() > 48 {
-            // FNV-1a: the same digest on every platform and in the browser.
-            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-            for b in text.bytes() {
-                hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
+            let hash = fnv(&text);
             let unknown = if text.contains(value::UNKNOWN_ARGUMENT) {
                 value::UNKNOWN_ARGUMENT
             } else {
@@ -1326,6 +1430,41 @@ impl<'s> Interp<'s> {
             let mut kept: Vec<Value> = inherited.into_iter().collect();
             kept.extend(known().cloned());
             value::set_opaque_args(&result, kept);
+        }
+        self.external_seen(&result);
+        Some(result)
+    }
+
+    /// The text of values from outside the analyzed code: `str(x)`,
+    /// `repr(x)` or an f-string that formats them (`how` is `str` or
+    /// `repr`; `pieces` are the known text around them and the values,
+    /// a conversion or format spec written before its value). Its content
+    /// is not known, but it is the same whenever it is made the same way
+    /// from the same values, so it is an external value named by how it was
+    /// made, and two versions that make it alike make the same text.
+    fn external_text(&mut self, how: &str, pieces: Vec<Value>) -> Val {
+        // Shown with the arguments of the calls the values came from, and
+        // named in questions without them.
+        fn join(pieces: &[Value], show: &dyn Fn(&Value) -> String) -> String {
+            let text = pieces.iter().map(show).collect::<Vec<_>>().join(", ");
+            if text.len() > 120 {
+                format!("...{:08x}", fnv(&text) as u32)
+            } else {
+                text
+            }
+        }
+        fn named(v: &Value) -> String {
+            match v {
+                Value::Object(o) if value::is_external(&o.class) => value::question_label(o),
+                Value::Tuple(items) => items.iter().map(named).collect::<Vec<_>>().join(" "),
+                other => other.to_string(),
+            }
+        }
+        let origin = format!("{how}({})", join(&pieces, &ToString::to_string));
+        self.external(&origin)?;
+        let result = value::external_named(&origin, &format!("{how}({})", join(&pieces, &named)));
+        if pieces.iter().any(|v| !value::described_by_text(v)) {
+            value::set_opaque_args(&result, pieces);
         }
         self.external_seen(&result);
         Some(result)
@@ -2809,9 +2948,9 @@ impl<'s> Interp<'s> {
         for (name, v, prov, reason) in bound {
             let id = format!("{}:param:{symbol}@args.{name}", self.snap_prefix());
             if let Some(r) = &reason {
-                self.reason = Some(r.clone());
+                self.set_reason(r.clone());
             } else if v.is_none() {
-                self.reason = Some(format!("no value for parameter '{name}'"));
+                self.set_reason(format!("no value for parameter '{name}'"));
             }
             self.record(
                 &frame,
@@ -4400,6 +4539,15 @@ impl<'s> Interp<'s> {
         let (Some(l), Some(r)) = (l, r) else {
             return Ok(None);
         };
+        // Text joined with the text of external values.
+        let text = |v: &Value| matches!(v, Value::Str(_)) || value::is_external_text(v);
+        if op == Operator::Add
+            && (value::is_external_text(&l) || value::is_external_text(&r))
+            && text(&l)
+            && text(&r)
+        {
+            return Ok(self.external_text("str", vec![l, r]));
+        }
         if let Some(res) = self.collection_binop(op, &l, &r) {
             return res;
         }
@@ -4629,7 +4777,7 @@ impl<'s> Interp<'s> {
                         .resolve(&f.module_name, &[n.id.as_str()])
                         .is_some_and(|full| is_stdlib_path(self.snap, &full)) =>
                     {
-                        self.reason = Some(format!(
+                        self.set_reason(format!(
                             "module '{}' of the standard library is not a value in the simulation",
                             n.id
                         ));
@@ -4661,6 +4809,21 @@ impl<'s> Interp<'s> {
                         && self.outside_code(&full) =>
                     {
                         Ok(self.external_name(&full))
+                    }
+                    // Bound at import time to literals or values from
+                    // outside, depending on the environment.
+                    None if let Some((full, digest)) = [
+                        self.resolve_in(f, &[n.id.as_str()]),
+                        Some(format!("{}.{}", f.module_name, n.id)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|full| {
+                        let digest = self.snap.enums().module_external.get(&full)?.clone();
+                        Some((full, digest))
+                    }) =>
+                    {
+                        Ok(self.environment_name(&full, &digest))
                     }
                     None => Ok(self.unknown(format!(
                         "name '{}' is not a local of {} or a module constant",
@@ -5250,6 +5413,34 @@ impl<'s> Interp<'s> {
                             Ok(self.unknown(format!("value of {} is not a literal", m.symbol())))
                         }
                     },
+                    // An attribute a builtin type does not have at all
+                    // (`.key` of an int): CPython's AttributeError.
+                    (
+                        Value::None
+                        | Value::Bool(_)
+                        | Value::Int(_)
+                        | Value::Float(_)
+                        | Value::Str(_)
+                        | Value::List(_)
+                        | Value::Tuple(_)
+                        | Value::Dict(_)
+                        | Value::Set(..),
+                        attr,
+                    ) if matches!(
+                        obj.type_name(),
+                        "NoneType" | "bool" | "int" | "float" | "str" | "list" | "tuple"
+                            | "dict" | "set" | "frozenset"
+                    ) && super::builtin_attrs::instance_attrs(obj.type_name())
+                        .is_some_and(|attrs| attrs.binary_search(&attr).is_err()) =>
+                    {
+                        Err(Abort::Raise {
+                            exc: "AttributeError".into(),
+                            msg: format!(
+                                "'{}' object has no attribute '{attr}'",
+                                obj.type_name()
+                            ),
+                        })
+                    }
                     (_, attr) => Ok(self.unknown(format!(
                         "attribute .{attr} of a {} is outside the simulation subset",
                         obj.type_name()
@@ -5662,14 +5853,25 @@ impl<'s> Interp<'s> {
                 }
             }
             // A generator expression held as a value: evaluated now.
-            Expr::Generator(g) => match self.generator_items(f, g, depth, false)? {
-                Some(items) => Ok(Some(Value::generator(
-                    "<genexpr>",
-                    items,
-                    value::GenEnd::Done,
-                ))),
-                None => Ok(None),
-            },
+            Expr::Generator(g) => {
+                let ahead = self.read_ahead.take() == Some(g.range());
+                let items = match self.generator_items(f, g, depth, false) {
+                    Err(Abort::Raise { exc, .. }) if ahead => {
+                        return Ok(self.unknown(format!(
+                            "a generator expression raised {exc} while read ahead for a consumer that may stop before that item"
+                        )));
+                    }
+                    other => other?,
+                };
+                match items {
+                    Some(items) => Ok(Some(Value::generator(
+                        "<genexpr>",
+                        items,
+                        value::GenEnd::Done,
+                    ))),
+                    None => Ok(None),
+                }
+            }
             Expr::Yield(y) if f.cm.is_some() => {
                 let i = f.cm.unwrap_or_default();
                 let v = match &y.value {
@@ -6722,6 +6924,10 @@ impl<'s> Interp<'s> {
         }
         // CPython shows functions, generators and coroutines with their
         // address, which is not reproducible.
+        if value::text_from_external(v) {
+            self.unknown("the text of a value from outside the analyzed code is not known here");
+            return Ok(None);
+        }
         if value::shows_address(v, 0) {
             self.unknown(
                 "the repr of a function or generator shows its address, which is not reproducible",
@@ -6771,7 +6977,7 @@ impl<'s> Interp<'s> {
             None => match value::to_str(v) {
                 Some(s) => Ok(Some(s)),
                 None => {
-                    self.reason = Some(format!("str() of {v} is outside the simulation subset"));
+                    self.set_reason(format!("str() of {v} is outside the simulation subset"));
                     Ok(None)
                 }
             },
@@ -7055,6 +7261,17 @@ impl<'s> Interp<'s> {
                 let Some(it) = self.eval(f, &st.value, depth)? else {
                     return Ok(None);
                 };
+                // `[*rows]` of a value from outside: how many items is not
+                // known (iteration follows it with at most one).
+                if let Value::Object(o) = &it
+                    && value::is_external(&o.class)
+                {
+                    let label = value::placeholder_label(&o.class).to_owned();
+                    self.unknown(format!(
+                        "the number of items unpacked from a value from outside the analyzed code ({label}) is not known"
+                    ));
+                    return Ok(None);
+                }
                 match self.iterate(&it) {
                     Ok(more) => items.extend(more),
                     Err(e) => {
@@ -7280,6 +7497,12 @@ impl<'s> Interp<'s> {
                         }),
                     };
                 }
+                if matches!(name, "str" | "repr")
+                    && let [v] = known.as_slice()
+                    && value::text_from_external(v)
+                {
+                    return Ok(self.external_text(name, vec![v.clone()]));
+                }
                 if name == "repr" && known.len() == 1 {
                     return Ok(self.str_of(&known[0], true)?.map(|s| Value::str(&s)));
                 }
@@ -7334,6 +7557,11 @@ impl<'s> Interp<'s> {
                     return Ok(None);
                 }
                 let known: Vec<Value> = args.into_iter().flatten().collect();
+                if let ("str" | "repr", [v]) = (&**c, known.as_slice())
+                    && value::text_from_external(v)
+                {
+                    return Ok(self.external_text(c, vec![v.clone()]));
+                }
                 let flow = match (&**c, known.as_slice()) {
                     ("int", [v]) => value::to_int(v),
                     ("float", [v]) => value::to_float(v),
@@ -8497,6 +8725,11 @@ impl<'s> Interp<'s> {
         let Some(v) = self.eval(f, x, depth)? else {
             return Ok(Some(None));
         };
+        // The text of an external value is a str.
+        if value::is_external_text(&v) && (outside.is_empty() || names.iter().any(|n| n == "str")) {
+            let is = names.iter().any(|n| matches!(n.as_str(), "str" | "object"));
+            return Ok(Some(Some(Value::Bool(is))));
+        }
         // The real class of a synthesized input is not known.
         if let Value::Object(o) = &v
             && value::is_placeholder(&o.class)
@@ -8774,6 +9007,17 @@ impl<'s> Interp<'s> {
                         return Ok(CompEnd::Decided(!*all));
                     }
                 }
+                CompKind::First(e) => {
+                    let Some(v) = self.eval(f, e, depth)? else {
+                        return Ok(CompEnd::Unknown(
+                            self.reason
+                                .clone()
+                                .unwrap_or_else(|| "unknown element".into()),
+                        ));
+                    };
+                    acc.push((Value::None, v));
+                    return Ok(CompEnd::Decided(true));
+                }
             }
             if acc.len() > value::MAX_ITEMS {
                 return Ok(CompEnd::Unknown(
@@ -8916,7 +9160,7 @@ impl<'s> Interp<'s> {
         };
         match self.comprehension(f, &g.generators, 0, &kind, &mut acc, depth)? {
             CompEnd::Unknown(r) => {
-                self.reason = Some(r);
+                self.set_reason(r);
                 Ok(None)
             }
             _ => Ok(Some(acc.into_iter().map(|(_, v)| v).collect())),
@@ -9361,6 +9605,9 @@ impl<'s> Interp<'s> {
                     Ok(Some(Value::Int(self.iterate(v).map_or(0, |m| m.len() as i64))))
                 }
                 ("len", [v]) => self.flow(value::length(v)),
+                ("str" | "repr", [v]) if value::text_from_external(v) => {
+                    Ok(self.external_text(builtin, vec![v.clone()]))
+                }
                 ("str" | "repr", [v @ Value::Object(_)]) => match self.str_of(v, builtin == "repr")? {
                     Some(s) => Ok(Some(Value::str(&s))),
                     None => Ok(None),
@@ -9533,6 +9780,15 @@ impl<'s> Interp<'s> {
                         msg: "chr() arg not in range(0x110000)".into(),
                     }),
                 },
+                // A file is outside the analyzed code, as a network call
+                // is: `open(path[, mode])` is a value from outside, read and
+                // written through its methods.
+                ("open", [_, rest @ ..])
+                    if rest.len() <= 1 && rest.iter().all(|m| matches!(m, Value::Str(_))) =>
+                {
+                    let args: Vec<Val> = known.iter().cloned().map(Some).collect();
+                    Ok(self.external_call("open", &args, &[]))
+                }
                 // A builtin exception made as a value (`return
                 // NotImplementedError(m)`, `err = ValueError("bad", n)`).
                 (name, args) if is_known_exception(name) => {
@@ -9963,6 +10219,30 @@ impl<'s> Interp<'s> {
 
     /// `min`/`max` of items; objects compare with their own methods.
     fn extreme(&mut self, min: bool, items: &[Value]) -> R<Val> {
+        // `min(loc.count(), limit)` with a value from outside the analyzed
+        // code: each pair with it is a question (`?... < 8`), as `<` is.
+        let outside = |v: &Value| matches!(v, Value::Object(o) if value::is_external(&o.class));
+        if items.iter().any(outside) && items.len() <= 4 {
+            let op = if min { ast::CmpOp::Lt } else { ast::CmpOp::Gt };
+            let mut best = items[0].clone();
+            for item in &items[1..] {
+                if !outside(item) && !outside(&best) {
+                    match value::min_max(min, &[best.clone(), item.clone()]) {
+                        Flow::Value(v) => {
+                            best = v;
+                            continue;
+                        }
+                        other => return self.flow(other),
+                    }
+                }
+                match self.external_compare(op, item, &best) {
+                    Flow::Value(v) if v.truthy() => best = item.clone(),
+                    Flow::Value(_) => {}
+                    other => return self.flow(other),
+                }
+            }
+            return Ok(Some(best));
+        }
         if !items.iter().any(is_custom_object) {
             return self.flow(value::min_max(min, items));
         }
@@ -10065,6 +10345,9 @@ impl<'s> Interp<'s> {
     /// format spec of `d` or `.Nf`.
     fn fstring(&mut self, f: &mut Frame<'s>, fs: &ast::ExprFString, depth: usize) -> R<Val> {
         let mut out = String::new();
+        // Values from outside the analyzed code, with the known text before
+        // each: the result is their text (see `external_text`).
+        let mut pieces: Vec<Value> = Vec::new();
         for part in fs.value.iter() {
             let elements = match part {
                 ast::FStringPartRef::Literal(l) => {
@@ -10108,6 +10391,36 @@ impl<'s> Interp<'s> {
                         let Some(v) = self.eval(f, &i.expression, depth)? else {
                             return Ok(None);
                         };
+                        if value::text_from_external(&v) {
+                            if !out.is_empty() {
+                                pieces.push(Value::str(&std::mem::take(&mut out)));
+                            }
+                            let how = match i.conversion {
+                                ast::ConversionFlag::Repr => "!r",
+                                ast::ConversionFlag::Ascii => "!a",
+                                ast::ConversionFlag::Str => "!s",
+                                ast::ConversionFlag::None
+                                    if i.debug_text.is_some() && spec.is_empty() =>
+                                {
+                                    "!r"
+                                }
+                                ast::ConversionFlag::None => "",
+                            };
+                            let how = format!(
+                                "{how}{}",
+                                if spec.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(":{spec}")
+                                }
+                            );
+                            pieces.push(if how.is_empty() {
+                                v
+                            } else {
+                                Value::tuple(vec![Value::str(&how), v])
+                            });
+                            continue;
+                        }
                         let conversion = match i.conversion {
                             ast::ConversionFlag::None
                                 if i.debug_text.is_some() && i.format_spec.is_none() =>
@@ -10166,6 +10479,12 @@ impl<'s> Interp<'s> {
                     }
                 }
             }
+        }
+        if !pieces.is_empty() {
+            if !out.is_empty() {
+                pieces.push(Value::str(&out));
+            }
+            return Ok(self.external_text("str", pieces));
         }
         Ok(Some(Value::str(&out)))
     }
@@ -10410,6 +10729,35 @@ impl<'s> Interp<'s> {
         {
             return self.eval(f, value_expr, depth);
         }
+        // `next(x for x in xs if p(x))`, `next((...), default)`: the first
+        // item, read lazily.
+        if let [Expr::Generator(g), rest @ ..] = &*call.arguments.args
+            && rest.len() <= 1
+            && call.arguments.keywords.is_empty()
+            && receiver.is_none()
+            && matches!(self.snap.call_targets(id).map(Vec::as_slice), Some([t]) if t == "<builtin>.next")
+            && !self.stubs.contains_key("<builtin>.next")
+        {
+            let mut acc = Vec::new();
+            return match self.comprehension(
+                f,
+                &g.generators,
+                0,
+                &CompKind::First(&g.elt),
+                &mut acc,
+                depth,
+            )? {
+                CompEnd::Decided(_) => Ok(acc.pop().map(|(_, v)| v)),
+                CompEnd::Done => match rest.first() {
+                    Some(default) => self.eval(f, default, depth),
+                    None => Err(Abort::Raise {
+                        exc: "StopIteration".into(),
+                        msg: String::new(),
+                    }),
+                },
+                CompEnd::Unknown(r) => Ok(self.unknown(r)),
+            };
+        }
         // A generator expression as the only argument of a builtin that
         // consumes it (any/all lazily, the others fully).
         if let [Expr::Generator(g)] = &*call.arguments.args
@@ -10452,11 +10800,8 @@ impl<'s> Interp<'s> {
                     };
                     return self.consume(builtin.as_deref().unwrap_or_default(), &receiver, items);
                 }
-                _ => {
-                    return Ok(
-                        self.unknown("this generator expression is outside the simulation subset")
-                    );
-                }
+                // Another consumer: read ahead as a value below.
+                _ => self.read_ahead = Some(g.range()),
             }
         }
         // A generator expression as the first argument of a builtin that
@@ -10501,6 +10846,29 @@ impl<'s> Interp<'s> {
                 let Some(it) = self.eval(f, &st.value, depth)? else {
                     return Ok(None);
                 };
+                // A value from outside the analyzed code makes a number of
+                // arguments not known here: iteration follows it with at
+                // most one item, too few for `zip(*np.where(m))`. `zip`
+                // over it is another value from outside.
+                if let Value::Object(o) = &it
+                    && value::is_external(&o.class)
+                {
+                    let label = value::placeholder_label(&o.class).to_owned();
+                    if call.arguments.args.len() == 1
+                        && call.arguments.keywords.is_empty()
+                        && receiver.is_none()
+                        && matches!(
+                            self.snap.call_targets(id).map(Vec::as_slice),
+                            Some([t]) if t == "<builtin>.zip"
+                        )
+                        && !self.stubs.contains_key("<builtin>.zip")
+                    {
+                        return Ok(self.external(&format!("zip(*{label})")));
+                    }
+                    return Ok(self.unknown(format!(
+                        "the number of arguments unpacked from a value from outside the analyzed code ({label}) is not known"
+                    )));
+                }
                 match self.iterate(&it) {
                     Ok(items) => args.extend(items.into_iter().map(Some)),
                     Err(e) => return self.flow(e),
@@ -11086,6 +11454,26 @@ impl<'s> Interp<'s> {
                 msg: format!("'{type_name}' object has no attribute '{method}'"),
             });
         }
+        // A method str, list, dict, tuple or set does not have at all
+        // (`text.get(k)`): the same AttributeError.
+        if let Some((Some(obj), method)) = &receiver
+            && matches!(
+                obj,
+                Value::Str(_) | Value::List(_) | Value::Dict(_) | Value::Tuple(_) | Value::Set(..)
+            )
+            && let type_name = obj.type_name()
+            && matches!(
+                type_name,
+                "str" | "list" | "dict" | "tuple" | "set" | "frozenset"
+            )
+            && let Some(attrs) = super::builtin_attrs::instance_attrs(type_name)
+            && attrs.binary_search(&method.as_str()).is_err()
+        {
+            return Err(Abort::Raise {
+                exc: "AttributeError".into(),
+                msg: format!("'{type_name}' object has no attribute '{method}'"),
+            });
+        }
         if let Some((Some(obj), method)) = &receiver
             && (matches!(obj, Value::Bytes(_))
                 || (method == "encode" && matches!(obj, Value::Str(_))))
@@ -11502,6 +11890,46 @@ impl<'s> Interp<'s> {
             if builtin.contains('.') && matches!(&receiver, Some((None, _))) {
                 return Ok(None);
             }
+            let mut args = args;
+            let mut kwargs = kwargs;
+            // Keywords that only name a positional argument or change
+            // nothing the simulation models: `enumerate(xs, start=1)`,
+            // `zip(a, b, strict=False)`, `open(p, encoding="utf-8")`.
+            match builtin {
+                "enumerate" if args.len() == 1 && kwargs.len() == 1 && kwargs[0].0 == "start" => {
+                    args.push(kwargs.remove(0).1);
+                }
+                "zip" if kwargs.len() == 1 && kwargs[0].0 == "strict" => {
+                    let Some(strict) = kwargs.remove(0).1 else {
+                        return Ok(None);
+                    };
+                    if strict.truthy() {
+                        let Some(known) = args.iter().cloned().collect::<Option<Vec<Value>>>()
+                        else {
+                            return Ok(None);
+                        };
+                        if known.iter().any(|a| matches!(a, Value::Gen(_))) {
+                            return Ok(self.unknown(
+                                "zip(strict=True) over a generator is outside the simulation subset",
+                            ));
+                        }
+                        if let Some(e) = self.zip_strict(&known) {
+                            return Err(e);
+                        }
+                    }
+                }
+                "open" => {
+                    if let Some(i) = kwargs.iter().position(|(k, _)| k == "mode")
+                        && args.len() == 1
+                    {
+                        args.push(kwargs.remove(i).1);
+                    }
+                    kwargs.retain(|(k, _)| {
+                        !matches!(k.as_str(), "encoding" | "errors" | "newline" | "buffering")
+                    });
+                }
+                _ => {}
+            }
             if !kwargs.is_empty() {
                 return Ok(self.unknown(format!(
                     "keyword arguments to {builtin}() are outside the simulation subset"
@@ -11536,6 +11964,29 @@ impl<'s> Interp<'s> {
                             Binding::Call { args: all, kwargs },
                             depth + 1,
                         );
+                    }
+                    // A synthesized input named after a class whose
+                    // method this is (`game: Game`, then `game.is_complete()`):
+                    // the method runs on it, reading its attributes.
+                    _ if let Some((Some(obj @ Value::Object(o)), method)) = &receiver
+                        && value::is_synthesized(&o.class)
+                        && self
+                            .synthesized_method(value::synthesized_label(&o.class), method)
+                            .as_deref()
+                            == Some(callee.as_str()) =>
+                    {
+                        let mut all = vec![Some(obj.clone())];
+                        all.extend(args);
+                        let r =
+                            self.invoke(&callee, Binding::Call { args: all, kwargs }, depth + 1);
+                        // Not settled on this object: still a place a stub
+                        // can fill, as when the method did not run.
+                        if matches!(r, Ok(None) | Err(Abort::Budget(_)))
+                            && !self.unknown_calls.contains(&callee)
+                        {
+                            self.unknown_calls.push(callee.clone());
+                        }
+                        return r;
                     }
                     _ => {
                         if !self.unknown_calls.contains(&callee) {
@@ -13633,6 +14084,15 @@ fn is_method_kind_decorator(expr: &Expr) -> bool {
 const DEFAULT_KEY: &str = "\u{0}default:";
 
 /// Reasons that only report a consequence of an earlier unknown value.
+/// FNV-1a: the same digest on every platform and in the browser.
+fn fnv(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 fn is_derived_reason(reason: &str) -> bool {
     reason.starts_with("unknown predicate")
         || reason.starts_with("unknown iterable")

@@ -440,3 +440,72 @@ there now propagates. The input that shows it (`resp.url` a number) is
 not one Playwright gives, but the narrowed `try` is real. The run also
 found that `"x" in 0` raised `TypeError` with another message than
 CPython's (`argument of type 'int' is not iterable`); fixed.
+
+### The causes of UNKNOWN
+
+The same 200 commits, five more times, each run after fixing the most
+common root causes of the last one: the first cause of each UNKNOWN case
+(see "When state becomes unknown" in SIMULATION.md), grouped by its text
+with names and numbers left out. On the 197 runs every build finished,
+new code apart:
+
+| Build | UNKNOWN share | Output / error changed cases |
+|---|---|---|
+| After the rerun above | 47.3% | 677 / 103 |
+| The first cause kept through callees and module values | 46.9% | 677 / 106 |
+| Text of outside values, factory parameters built with no arguments | 46.5% | 684 / 110 |
+| Methods builtin types lack, `next(genexp)`, builtin keywords | 45.2% | 704 / 124 |
+| Environment names, methods and declared field kinds of built inputs, unpacking outside values | 45.5% | 704 / 112 |
+| Wrong-kind rule narrowed, attributes builtin types lack, `open()`, `min`/`max` questions | 41.6% | 704 / 114 |
+
+The median run took 3.8 s instead of 4.5 s (the 90th percentile 36 s
+instead of 41 s): fewer UNKNOWN cases need fewer stub rounds. Same-error
+cases went from 48,976 to 58,908: an input of the wrong kind that the
+code uses as an object (an `int` where it reads `.begin`) raised what
+CPython raises, where it was UNKNOWN for a made-up stub that had nothing
+to do with it, or for an attribute the evaluator did not know a builtin
+type lacks.
+
+What the root causes were and what was done (runs, cases):
+
+- `name 'client' is not a local or a module constant` (13, 1,349): a
+  module name bound to `None` and then, under `if URL:`, to an outside
+  client, or a flag set in `try: import redis` and its `except`. Such a
+  name is a value from outside now, the same in both versions while its
+  binding code is.
+- `method ... needs an object` (23, 1,043): `game.is_complete()` on the
+  input Explore built for `game: Game`. The method runs on that input;
+  one that still ends UNKNOWN is stubbed in a later round if that
+  settles more cases. Its fields got numbers where the dataclass
+  declares an `Enum`; they get the members now.
+- A made-up stub of the wrong kind (28, 1,017): the rule counted any
+  `AttributeError` on a number while any stub was used. It counts now
+  only when a used stub's value has the type the error names.
+- The text of an outside value (`f"{r.status_code} {url}"`, `str(row.id)`)
+  and `str.get()`-style calls on builtin types (Explore's wrong-kind
+  inputs) were the largest groups of the first rounds.
+- Generator expressions passed to `next()` or to a call of the analyzed
+  code, `enumerate(start=)`, `zip(strict=)` and `open(..., encoding=)`
+  were outside the subset; `open()` and `min`/`max` of outside values
+  stopped runs.
+
+Unpacking an outside value into call arguments counted it as one item,
+since a loop over an outside value runs with at most one: visualtorch's
+`for a, b in zip(*np.where(adj))` raised a `ValueError` CPython does not
+raise there, and 12 changed errors were shown. `zip(*v)` is an outside
+value now and other such unpacking is UNKNOWN; that adds 195 UNKNOWN
+cases. The five findings the builds added were checked by hand, all
+real: caura's `_assemble_field` and `_serve_since` add `total_capped` to
+their result, WebVideo2NAS's `get_job` adds `download_bytes` and
+`download_seconds` (found once `str(row.id)` was an outside text),
+creatorhub's `on_response` raises where the old version swallowed the
+error (seven more inputs show it), and reflop's `embedding_bag_runtime`
+reads `a["weight"]` before `a["offsets"]` now, so an input without both
+raises another error.
+
+An earlier count in the section above said 1,673 changed tests describe
+their checks: that build still wrote "new test with 0 check(s)" for
+helpers; the final one writes a note only for helpers that call
+analyzed functions, so 1,147 of the 1,673 skipped tests have notes.
+
+The largest root causes left are in [BACKLOG.md](BACKLOG.md).

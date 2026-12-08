@@ -8116,6 +8116,137 @@ fn files_opened_by_the_code_are_values_from_outside() {
     assert!(repr.contains("<external open("), "{repr}");
 }
 
+fn explore_repo(repo: &Repo) -> tempfile::TempDir {
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    out
+}
+
+/// A module constant imported inside the function (`from .timing import
+/// STRONG`) is the constant, also in a comprehension.
+#[test]
+fn constants_imported_inside_a_function_are_their_values() {
+    let repo = Repo::new();
+    repo.write("pkg/__init__.py", "");
+    repo.write("pkg/timing.py", "STRONG = 0.5\n");
+    let before = "def select(tilts: dict):\n    from .timing import STRONG\n    liked = [c for c, t in tilts.items() if t >= STRONG]\n    if STRONG > 0.1:\n        return liked\n    return []\n";
+    repo.write("pkg/advisor.py", before);
+    repo.commit("before");
+    repo.write("pkg/advisor.py", &before.replace("return []", "return [0]"));
+    repo.commit("after");
+    let out = explore_repo(&repo);
+    let entry = explored(out.path(), "pkg.advisor.select");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(entry["counts"]["same"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A made-up stub value that still explains a wrong-kind error (a clock
+/// reading, when the input is a float too) is left out and the case runs
+/// again: an error that stays came from the input.
+#[test]
+fn wrong_kind_errors_are_rerun_without_the_stubs_they_name() {
+    let before = "import time\n\n\ndef elapsed(job: float, n: int):\n    start = time.monotonic()\n    if n > 1:\n        return job.begin\n    return [n * 2, start]\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.elapsed");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["same_error"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+/// `await asyncio.gather(...)`, `asyncio.wait_for(...)` and
+/// `asyncio.shield(...)` run the analyzed coroutines they are given.
+#[test]
+fn awaited_asyncio_combinators_run_the_coroutines() {
+    let before = "import asyncio\n\n\nasync def fetch(x):\n    return x + 1\n\n\nasync def collect(n: int):\n    pair = await asyncio.gather(fetch(n), fetch(2))\n    one = await asyncio.wait_for(fetch(n), timeout=5)\n    two = await asyncio.shield(fetch(3))\n    return [pair, one, two]\n";
+    let after = before.replace("return x + 1", "return x + 2");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.collect");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["inputs"]["n"]["repr"] == "1")
+        .unwrap_or_else(|| panic!("{entry}"));
+    assert_eq!(case["before"]["result"]["repr"], "[[2, 3], 2, 4]", "{case}");
+    assert_eq!(case["after"]["result"]["repr"], "[[3, 4], 3, 5]", "{case}");
+}
+
+/// What decides whether two results holding outside values are the same
+/// is the calls that may change outside state: reading an attribute of an
+/// outside value or computing a path does not, and a coroutine of
+/// unchanged code passed outside is the same argument.
+#[test]
+fn reads_and_pure_calls_outside_do_not_make_results_incomparable() {
+    let before = "import asyncio\nimport pathlib\nimport requests\n\n\nasync def ping(x):\n    return x\n\n\nasync def fetch(url: str, n: int):\n    r = requests.get(url)\n    r.raise_for_status()\n    t = asyncio.create_task(ping(url))\n    t.cancel()\n    return [n * 2, r]\n";
+    let after = "import asyncio\nimport pathlib\nimport requests\n\n\nasync def ping(x):\n    return x\n\n\nasync def fetch(url: str, n: int):\n    stem = pathlib.Path(url).stem\n    r = requests.get(url)\n    r.raise_for_status()\n    code = r.status_code\n    t = asyncio.create_task(ping(url))\n    t.cancel()\n    return [n * 2 if n < 5 else n * 3, r]\n";
+    let out = explore_ok(before, after);
+    let entry = explored(out.path(), "m.fetch");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(entry["counts"]["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+/// A method passed outside (`run_in_executor(None, self._set, key)`) is the
+/// same in both versions when its code and its object's data are: a call
+/// on an attribute of the object that holds an outside value goes outside,
+/// whatever the call graph guessed for its name (`self._cache.set` and a
+/// changed `Redis.set`), and the object's other methods (the changed
+/// `put` itself) are not what is passed.
+#[test]
+fn methods_passed_outside_call_outside_through_their_object() {
+    let before = "import asyncio\nimport diskcache\n\n\nclass Redis:\n    def set(self, key):\n        return key + 1\n\n\nclass Disk:\n    def __init__(self):\n        self._cache = diskcache.Cache()\n\n    def _set(self, key):\n        return self._cache.set(key)\n\n    async def put(self, key: int):\n        loop = asyncio.get_running_loop()\n        out = await loop.run_in_executor(None, self._set, key)\n        return [key * 2, out]\n\n\ndef swap():\n    d = Disk()\n    d._cache = Redis()\n    return d\n";
+    let after = "import asyncio\nimport diskcache\n\n\nclass Redis:\n    def set(self, key):\n        return key + 2\n\n\nclass Disk:\n    def __init__(self):\n        self._cache = diskcache.Cache()\n\n    def _set(self, key):\n        return self._cache.set(key)\n\n    async def put(self, key: int):\n        loop = asyncio.get_running_loop()\n        out = await loop.run_in_executor(None, self._set, key)\n        return [key * 2 if key < 5 else key * 3, out]\n\n\ndef swap():\n    d = Disk()\n    d._cache = Redis()\n    return d\n";
+    let out = explore_ok(before, after);
+    let entry = explored(out.path(), "m.Disk.put");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(entry["counts"]["same"].as_u64().unwrap() > 0, "{entry}");
+    // A changed method passed outside may behave differently.
+    let changed = "import asyncio\nimport diskcache\n\n\nclass Redis:\n    def set(self, key):\n        return key + 1\n\n\nclass Disk:\n    def __init__(self):\n        self._cache = diskcache.Cache()\n\n    def _set(self, key):\n        return self._cache.set(key + 1)\n\n    async def put(self, key: int):\n        loop = asyncio.get_running_loop()\n        out = await loop.run_in_executor(None, self._set, key)\n        return [key * 2 if key < 5 else key * 3, out]\n\n\ndef swap():\n    d = Disk()\n    d._cache = Redis()\n    return d\n";
+    let out = explore_ok(before, changed);
+    let entry = explored(out.path(), "m.Disk.put");
+    assert_eq!(entry["counts"]["same"], 0, "{entry}");
+    assert!(entry["counts"]["unknown"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// An unchanged helper of the analyzed code that stops on an outside
+/// value it was given (`int(seg)` of a version string read from a reply)
+/// is a place a stub fills, even when it may have changed what it got.
+#[test]
+fn helpers_stopped_by_outside_values_are_stubbed() {
+    let before = "import json\nimport urllib.request\n\n\ndef _parse(v: str) -> tuple:\n    parts = []\n    for seg in v.strip().split('.'):\n        try:\n            parts.append(int(seg))\n        except ValueError:\n            parts.append(0)\n    return tuple(parts)\n\n\ndef latest():\n    with urllib.request.urlopen('https://example.org/x.json') as r:\n        return json.loads(r.read())['version']\n\n\ndef check(quiet: bool):\n    new = latest()\n    ok = _parse('0.1.0') >= _parse(new)\n    if not quiet:\n        print(f'up to date: {ok}')\n    return ok\n";
+    let after = before.replace("print(f'up to date: {ok}')", "print('up to date:', ok)");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.check");
+    let stubbed = entry["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["name"] == "m._parse");
+    assert!(stubbed, "{entry}");
+    assert!(entry["counts"]["same"].as_u64().unwrap() > 0, "{entry}");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+}
+
 #[test]
 fn new_functions_run_alone_and_say_what_they_raise() {
     let before = "def total(items):\n    return sum(items)\n";

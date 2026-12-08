@@ -28,6 +28,7 @@ pub fn same_behavior(
         after,
         checked: BTreeSet::new(),
         classes: BTreeSet::new(),
+        classes_failed: BTreeSet::new(),
     };
     cx.same(x, y, 0)
 }
@@ -48,8 +49,70 @@ pub fn same_outside_accesses(
         after,
         checked: BTreeSet::new(),
         classes: BTreeSet::new(),
+        classes_failed: BTreeSet::new(),
     };
-    b.len() == a.len() && b.iter().zip(a).all(|(x, y)| cx.same(x, y, 0) == Some(true))
+    let (b, a): (Vec<&Value>, Vec<&Value>) = (
+        b.iter().filter(|v| changes_outside(v)).collect(),
+        a.iter().filter(|v| changes_outside(v)).collect(),
+    );
+    b.len() == a.len()
+        && b.iter()
+            .zip(&a)
+            .all(|(x, y)| cx.same(x, y, 0) == Some(true))
+}
+
+/// Whether getting this value from outside may have changed what later
+/// outside values are: a call or an `await`. Attribute and item reads do
+/// not, nor do calls of standard-library functions that only compute
+/// (`hashlib.sha256(data)`, `pathlib.Path(p)`); what they give is
+/// compared where it is used.
+fn changes_outside(v: &Value) -> bool {
+    let Value::Object(o) = v else {
+        return true;
+    };
+    let Some(name) = value::assigned_attrs(o)
+        .into_iter()
+        .find(|(k, _)| k == "(name)")
+        .and_then(|(_, v)| match v {
+            Value::Str(s) => Some(s.to_string()),
+            _ => None,
+        })
+    else {
+        return true;
+    };
+    if name.starts_with("(await ") {
+        return true;
+    }
+    let Some(head) = name
+        .rsplit_once('#')
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|(h, _)| h.strip_suffix("()"))
+    else {
+        // Not a call: an attribute or an item read from an outside value.
+        return false;
+    };
+    const PURE: [&str; 14] = [
+        "hashlib.",
+        "base64.",
+        "binascii.",
+        "pathlib.Path",
+        "pathlib.PurePath",
+        "pathlib.PurePosixPath",
+        "uuid.UUID",
+        "json.dumps",
+        "json.loads",
+        "re.compile",
+        "re.escape",
+        "urllib.parse.",
+        "shlex.quote",
+        "html.escape",
+    ];
+    let module_function = !head.contains(['(', ')', '[', '#']);
+    !(module_function
+        && PURE.iter().any(|p| {
+            head.strip_prefix(p)
+                .is_some_and(|rest| (p.ends_with('.') && !rest.contains('.')) || rest.is_empty())
+        }))
 }
 
 struct Cx<'a> {
@@ -59,6 +122,8 @@ struct Cx<'a> {
     checked: BTreeSet<String>,
     /// Classes being checked (their methods may name them again).
     classes: BTreeSet<String>,
+    /// Classes found changed (without a receiver).
+    classes_failed: BTreeSet<String>,
 }
 
 const MAX_DEPTH: usize = 24;
@@ -70,6 +135,36 @@ impl Cx<'_> {
         }
         match (x, y) {
             (Value::Func(f), Value::Func(g)) => self.same_func(f, g, depth).then_some(true),
+            // A coroutine object not yet awaited (`asyncio.gather(fetch(a))`):
+            // the same unchanged function called with the same arguments.
+            (Value::Coro(c), Value::Coro(d)) => {
+                if c.symbol != d.symbol
+                    || c.awaited.get() != d.awaited.get()
+                    || c.captured.is_some()
+                    || d.captured.is_some()
+                    || c.args.len() != d.args.len()
+                    || c.kwargs.len() != d.kwargs.len()
+                    || !self.code_unchanged(&c.symbol)
+                {
+                    return None;
+                }
+                let kwargs = c.kwargs.iter().zip(&d.kwargs);
+                if kwargs.clone().any(|((n, _), (m, _))| n != m) {
+                    return None;
+                }
+                let pairs = c
+                    .args
+                    .iter()
+                    .zip(&d.args)
+                    .chain(kwargs.map(|((_, a), (_, b))| (a, b)));
+                for (a, b) in pairs {
+                    match (a, b) {
+                        (Some(a), Some(b)) if self.same(a, b, depth + 1) == Some(true) => {}
+                        _ => return None,
+                    }
+                }
+                Some(true)
+            }
             (Value::List(l), Value::List(m)) => {
                 let (l, m) = (l.borrow().clone(), m.borrow().clone());
                 self.all(&l, &m, depth)
@@ -121,7 +216,7 @@ impl Cx<'_> {
                 if o.class != p.class
                     || o.has_unknown()
                     || p.has_unknown()
-                    || !self.class_unchanged(&o.class)
+                    || !self.class_unchanged_on(&o.class, Some((o, p)))
                 {
                     return None;
                 }
@@ -167,7 +262,12 @@ impl Cx<'_> {
             f.lambda.is_none() && g.lambda.is_none()
         } else {
             match (&f.lambda, &g.lambda) {
-                (None, None) => self.code_unchanged(&f.symbol),
+                (None, None) => match (&f.bound, &g.bound) {
+                    (Some(Value::Object(o)), Some(Value::Object(p))) => {
+                        self.code_unchanged_on(&f.symbol, Some((o, p)))
+                    }
+                    _ => self.code_unchanged(&f.symbol),
+                },
                 (Some((c1, s1, e1)), Some((c2, s2, e2))) => {
                     let text = lambda_text(self.before, c1, *s1, *e1);
                     c1 == c2
@@ -256,6 +356,17 @@ impl Cx<'_> {
             })
             .chain(match (&f.bound, &g.bound) {
                 (None, None) => Vec::new(),
+                // The object of a method passed on: what the method reads
+                // of it. Its other methods are not what is passed; the ones
+                // this method calls are in its code checked above.
+                (Some(Value::Object(o)), Some(Value::Object(p)))
+                    if !value::is_external(&o.class) && !value::is_external(&p.class) =>
+                {
+                    if !self.receiver_same(o, p, depth) {
+                        return false;
+                    }
+                    Vec::new()
+                }
                 (a, b) => vec![(a.clone(), b.clone())],
             })
             .collect::<Vec<_>>();
@@ -271,6 +382,33 @@ impl Cx<'_> {
         a.len() == b.len()
             && a.iter()
                 .zip(b.iter())
+                .all(|((n1, v1), (n2, v2))| n1 == n2 && self.same(v1, v2, depth + 1) == Some(true))
+    }
+
+    /// The receivers of a method passed on: the same class with the same
+    /// definition (class attributes, fields, bases) and equal attributes.
+    fn receiver_same(&mut self, o: &value::Object, p: &value::Object, depth: usize) -> bool {
+        let (b, a) = (self.before.enums(), self.after.enums());
+        let defined_same = |class: &str| matches!((b.record_def(class), a.record_def(class)), (Some(x), Some(y)) if x == y);
+        if o.class != p.class
+            || o.has_unknown()
+            || p.has_unknown()
+            || !defined_same(&o.class)
+            || !b
+                .record_def(&o.class)
+                .is_some_and(|r| r.bases.iter().all(|c| defined_same(c)))
+        {
+            return false;
+        }
+        let sorted = |o: &value::Object| {
+            let mut v = value::assigned_attrs(o);
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+        let (x, y) = (sorted(o), sorted(p));
+        x.len() == y.len()
+            && x.iter()
+                .zip(&y)
                 .all(|((n1, v1), (n2, v2))| n1 == n2 && self.same(v1, v2, depth + 1) == Some(true))
     }
 
@@ -324,8 +462,22 @@ impl Cx<'_> {
     /// module names those read have the same source in both versions, and
     /// none of those names is module state a run can change.
     fn code_unchanged(&mut self, symbol: &str) -> bool {
+        self.code_unchanged_on(symbol, None)
+    }
+
+    /// `code_unchanged` for a method bound to `receivers` (the before and
+    /// the after object): a call of a method of an attribute of its
+    /// receiver that holds a value from outside the analyzed code
+    /// (`self._cache.set(...)` with `_cache` a `diskcache.Cache(...)`) goes
+    /// outside, whatever the call graph guessed for `.set`.
+    fn code_unchanged_on(
+        &mut self,
+        symbol: &str,
+        receivers: Option<(&value::Object, &value::Object)>,
+    ) -> bool {
         let mut todo = vec![symbol.to_owned()];
         let mut seen = BTreeSet::new();
+        let mut by_receiver = false;
         while let Some(s) = todo.pop() {
             if self.checked.contains(&s) || !seen.insert(s.clone()) {
                 continue;
@@ -333,7 +485,7 @@ impl Cx<'_> {
             if !unchanged_text(self.before, self.after, &s) {
                 return false;
             }
-            for env in [self.before, self.after] {
+            for (side, env) in [self.before, self.after].into_iter().enumerate() {
                 let Some((def, _, _)) = env.function(&s) else {
                     return false;
                 };
@@ -343,6 +495,28 @@ impl Cx<'_> {
                     names.1.insert(p.name().to_string());
                 }
                 names.visit_body(&def.body);
+                let receiver = receivers
+                    .filter(|_| s == symbol)
+                    .map(|(b, a)| if side == 0 { b } else { a })
+                    .zip(
+                        def.parameters
+                            .iter()
+                            .next()
+                            .map(|p| p.name().to_string())
+                            .filter(|n| n == "self"),
+                    );
+                // Methods and properties of the receiver's class it uses
+                // through `self.x` (calls the call graph may have missed,
+                // properties read, methods passed on): their code counts.
+                if let Some((obj, this)) = &receiver {
+                    let mut attrs = SelfAttrs(this.clone(), BTreeSet::new());
+                    attrs.visit_body(&def.body);
+                    for a in attrs.1 {
+                        if let Some((m, _)) = env.enums().find_method(&obj.class, &a) {
+                            todo.push(m);
+                        }
+                    }
+                }
                 // Call targets of its call sites (methods included). A call
                 // of a parameter, local or captured name runs the value it
                 // holds, compared as a value; the call graph's guesses for
@@ -355,6 +529,12 @@ impl Cx<'_> {
                         && (names.1.contains(&n.label)
                             || env.enums().resolve(&module, &[n.label.as_str()]).is_none());
                     if local_callee {
+                        continue;
+                    }
+                    if let Some((obj, this)) = &receiver
+                        && outside_attribute_call(&n.label, this, obj)
+                    {
+                        by_receiver = true;
                         continue;
                     }
                     for t in env.call_targets(id).into_iter().flatten() {
@@ -386,6 +566,9 @@ impl Cx<'_> {
                     }
                 }
             }
+        }
+        if by_receiver {
+            seen.remove(symbol);
         }
         self.checked.extend(seen);
         true
@@ -612,9 +795,42 @@ impl Cx<'_> {
 
     /// A class of the code with the same definition and unchanged methods.
     fn class_unchanged(&mut self, class: &str) -> bool {
+        self.class_unchanged_on(class, None)
+    }
+
+    /// `class_unchanged` for the class of `receivers` (the before and the
+    /// after object), whose methods' calls on its outside attributes go
+    /// outside (see `code_unchanged_on`).
+    fn class_unchanged_on(
+        &mut self,
+        class: &str,
+        receivers: Option<(&value::Object, &value::Object)>,
+    ) -> bool {
+        if self.classes_failed.contains(class) {
+            if receivers.is_none() {
+                return false;
+            }
+            self.classes.remove(class);
+        }
         if !self.classes.insert(class.to_owned()) {
             return true;
         }
+        let same = self.class_methods_unchanged(class, receivers);
+        // What holds for this receiver need not hold for another object.
+        if receivers.is_some() {
+            self.classes.remove(class);
+        }
+        if !same && receivers.is_none() {
+            self.classes_failed.insert(class.to_owned());
+        }
+        same
+    }
+
+    fn class_methods_unchanged(
+        &mut self,
+        class: &str,
+        receivers: Option<(&value::Object, &value::Object)>,
+    ) -> bool {
         let (b, a) = (self.before.enums(), self.after.enums());
         let (Some(rb), Some(ra)) = (b.record_def(class), a.record_def(class)) else {
             return false;
@@ -637,7 +853,7 @@ impl Cx<'_> {
             .collect();
         methods.iter().all(|m| {
             self.before.function(m).is_none() && self.after.function(m).is_none()
-                || self.code_unchanged(m)
+                || self.code_unchanged_on(m, receivers)
         })
     }
 }
@@ -663,6 +879,23 @@ fn plain(x: &Value, y: &Value) -> Option<bool> {
 
 fn holds_code(v: &Value) -> bool {
     super::holds_function(v)
+}
+
+/// Whether the call `label` (`self._cache.set`) calls a method of an
+/// attribute of the receiver `this` that holds a value from outside the
+/// analyzed code in `obj`.
+fn outside_attribute_call(label: &str, this: &str, obj: &value::Object) -> bool {
+    let mut parts = label.split('.');
+    if parts.next() != Some(this) {
+        return false;
+    }
+    let (Some(attr), Some(_)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    is_identifier(attr)
+        && obj.attrs.borrow().iter().any(|(k, v)| {
+            k == attr && matches!(v, Value::Object(o) if value::is_external(&o.class))
+        })
 }
 
 /// The same `def` source in both versions.
@@ -723,6 +956,20 @@ fn lambda_text(env: &dyn SimEnv, container: &str, start: u32, end: u32) -> Optio
 /// Names a function body reads, and the names it binds.
 #[derive(Default)]
 struct Names(BTreeSet<String>, BTreeSet<String>);
+
+/// Attributes read through the receiver name (`self.x`).
+struct SelfAttrs(String, BTreeSet<String>);
+
+impl<'a> Visitor<'a> for SelfAttrs {
+    fn visit_expr(&mut self, e: &'a Expr) {
+        if let Expr::Attribute(a) = e
+            && matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.0)
+        {
+            self.1.insert(a.attr.to_string());
+        }
+        walk_expr(self, e);
+    }
+}
 
 impl<'a> Visitor<'a> for Names {
     fn visit_expr(&mut self, e: &'a Expr) {

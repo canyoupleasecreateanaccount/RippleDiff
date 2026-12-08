@@ -443,7 +443,7 @@ CPython's (`argument of type 'int' is not iterable`); fixed.
 
 ### The causes of UNKNOWN
 
-The same 200 commits, five more times, each run after fixing the most
+The same 200 commits, six more times, each run after fixing the most
 common root causes of the last one: the first cause of each UNKNOWN case
 (see "When state becomes unknown" in SIMULATION.md), grouped by its text
 with names and numbers left out. On the 197 runs every build finished,
@@ -457,6 +457,7 @@ new code apart:
 | Methods builtin types lack, `next(genexp)`, builtin keywords | 45.2% | 704 / 124 |
 | Environment names, methods and declared field kinds of built inputs, unpacking outside values | 45.5% | 704 / 112 |
 | Wrong-kind rule narrowed, attributes builtin types lack, `open()`, `min`/`max` questions | 41.6% | 704 / 114 |
+| Outside reads and pure calls, imports inside functions, asyncio combinators, helpers stopped by outside values stubbed, changed cases of earlier rounds kept | 39.4% | 788 / 114 |
 
 The median run took 3.8 s instead of 4.5 s (the 90th percentile 36 s
 instead of 41 s): fewer UNKNOWN cases need fewer stub rounds. Same-error
@@ -507,5 +508,44 @@ An earlier count in the section above said 1,673 changed tests describe
 their checks: that build still wrote "new test with 0 check(s)" for
 helpers; the final one writes a note only for helpers that call
 analyzed functions, so 1,147 of the 1,673 skipped tests have notes.
+
+The last round (41.6% to 39.4%):
+
+- Results that hold outside values after different outside calls (29
+  runs, 1,138 cases): the log of outside calls counted reads of an
+  outside value's attributes and calls of standard-library functions that
+  only compute (`pathlib.Path(url).stem`, `r.status_code`); only calls
+  that may change outside state count now. A coroutine or method of
+  unchanged code passed outside (`create_task(ping(url))`,
+  `run_in_executor(None, self._set, key)`) is the same argument in both
+  versions, and a call on an attribute that holds an outside value
+  (`self._cache.set`) goes outside, whatever the call graph guessed for
+  `.set` (a changed `Redis.set` elsewhere made the method "changed").
+- A wrong-kind error that a made-up text, a clock reading or a stubbed
+  helper's value still explains runs again without those stubs; only
+  numbers and `None` did.
+- A constant imported inside a function (`from .timing import STRONG`)
+  and `asyncio.gather`, `wait_for` and `shield` of analyzed coroutines.
+- An unchanged helper that stops on an outside value it was given
+  (solvent-agent's `_parse_version` running `int(seg)` on the version
+  PyPI returned) is stubbed in the next round; it stopped the whole run
+  before, since it might have changed what it was given.
+- A later round that settles more cases replaced the earlier one whole,
+  so a difference only the earlier round's sample showed was lost
+  (rubbish's `moderate_topic` lost its five changed results once its
+  helpers were stubbed). Those cases are kept now, which adds 83 changed
+  outputs to the count.
+
+Some cases that were the same are UNKNOWN now, and rightly: cp_measure's
+`get_correlation_measurements` returns a table of the measurement
+functions the commit changed, which a stub of `_dispatch` hid while the
+imports inside it did not resolve; basic-memory's `_query` imports
+`search_notes` in its body, which now resolves to the analyzed tool
+behind `@mcp.tool(...)`, a decorator outside the subset. The finding the
+round added was checked by hand: caura's `build_field` returns
+`total_capped` in 25 more cases (the change already found in
+`_serve_since`). Prism's `run_scan` adds `rdap` to a domain scan; the
+round this build keeps shows it as a changed branch, not a changed
+output.
 
 The largest root causes left are in [BACKLOG.md](BACKLOG.md).

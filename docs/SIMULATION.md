@@ -300,7 +300,8 @@ not modeled.
 Module constants (a top-level name assigned once to literals or
 expressions of earlier constants) are read directly or through imports,
 including `from module import *` (the module's `__all__` or public
-names). Builtin types and exceptions are values (`kinds = (bytes,
+names) and imports inside a function (`from .timing import STRONG`).
+Builtin types and exceptions are values (`kinds = (bytes,
 bytearray)`), as are module-level aliases such as `text_type = str`.
 `print()` returns None; its output is not compared.
 
@@ -383,7 +384,12 @@ whose result the code uses as an object, so the run raises
 placeholder for that stub; only if it still fails that way is it UNKNOWN.
 Iterating, indexing or calling such a number or None, or using it as an
 index (`TypeError: 'int' object is not iterable`, `slice indices must be
-integers`), counts the same way. A slice bound from outside the analyzed
+integers`), counts the same way. When a stub the case used still has, or
+holds, a value of the type the error names (a made-up text, a clock
+reading, a stubbed helper's dict of numbers), the case runs once more
+without those stubs (their calls are outside values, or the real call of
+a function of the analyzed code): an error that stays came from the
+inputs. A slice bound from outside the analyzed
 code (`text[:m.end()]`) makes the result UNKNOWN.
 
 A parameter annotated with a class of the analyzed code whose body
@@ -511,6 +517,11 @@ Calling an `async def` function makes a coroutine; `await` runs it (a
 second `await` raises `RuntimeError`, as in Python), so a forgotten
 `await` shows as a different value. An `async def` entry runs as an event
 loop would run it. `await asyncio.sleep(...)` gives None at once (noted).
+`await asyncio.wait_for(c, timeout)` and `await asyncio.shield(c)` give
+what awaiting `c` gives (time is not modeled, so nothing times out), and
+`await asyncio.gather(c1, c2)` the list of their results, awaited one
+after another (noted: the coroutines do not interleave, so one that
+waits on another's progress is not modeled).
 Objects whose class defines `__call__` can be called, also when they are
 held in attributes (`self.step(x)`), and `callable()` reports them.
 
@@ -577,7 +588,12 @@ named after the question answers it (`"?bool(requests.get()#1.ok)": true`;
 the question names the value without its arguments); unanswered, the
 branch is UNKNOWN and the reason names the question. Explore answers each
 question both ways (a stub dimension with two values), for up to six
-rounds, since an answer often leads to the next question. A loop over an
+rounds, since an answer often leads to the next question. A round is kept
+when it settles more of its own cases than the one before; the cases of
+the rounds left behind that showed a difference are added to the result,
+since the kept round's sample of combinations may not hold them (one that
+shows the same difference on the same inputs as a kept case is not
+repeated). A loop over an
 external value runs with no item or with one. `x in (200, 204)` (a tuple,
 list or set) asks `x == 200`, then `x == 204`, as Python compares, so it
 asks the same questions as `x == 200` in the other version. `min(v, 8)`
@@ -631,7 +647,8 @@ have makes its case UNKNOWN: the error comes from the made-up value, not
 from the code. That holds only when a stub the case used has, or holds,
 a value of the type the error names: `'int' object has no attribute
 'begin'` with only the clock stubbed with a float comes from an input,
-and is what the code does for it.
+and is what the code does for it. Before giving up on such a case, Explore
+runs it again without the stubs that hold that type (see above).
 
 What this assumes, and each run's diagnostics say so when it applies:
 
@@ -646,7 +663,13 @@ What this assumes, and each run's diagnostics say so when it applies:
   (`pool.submit(job, n)`, `session.add(User(n))`) is the same only when
   its code is unchanged in the way results holding functions are compared
   (same source, unchanged callees, equal captured values and fields);
-  otherwise the results are not comparable;
+  otherwise the results are not comparable. For a bound method
+  (`run_in_executor(None, self._set, key)`) that means its own code and
+  what its object holds, not the object's other methods; a call on an
+  attribute of the object that holds an outside value
+  (`self._cache.set(...)`) goes outside, whatever the call graph guessed
+  for it. A coroutine object of the analyzed code not yet awaited is the
+  same when its function is unchanged and its arguments are;
 - a method called on an object whose class the run does not know (an
   external value, or an input Explore built for an untyped parameter) is
   outside the analyzed code. Where the call graph resolves such a call
@@ -687,9 +710,14 @@ to store the value, and the run says so in its notes.
 An object outside the analyzed code has state the run cannot see: what
 `q.get()` gives depends on the `q.put(...)` calls before it. So a result
 that holds an external value is the same in both versions only when both
-runs got the same external values in the same order: the same outside
-calls with the same arguments, and the same reads of attributes and
-items. A known result (`return n + 1` after `q.put(x)`) is compared as
+runs made the same outside calls with the same arguments in the same
+order. Reading an attribute or an item of an outside value does not count
+(it is assumed not to change what later calls give), nor does a call of a
+standard-library function that only computes (`pathlib.Path(p)`,
+`hashlib.sha256(b)`, `base64`, `binascii`, `json.dumps`/`loads`,
+`re.compile`, `urllib.parse`, `uuid.UUID`, `shlex.quote`,
+`html.escape`): what such a read or call gives is compared where it is
+used. A known result (`return n + 1` after `q.put(x)`) is compared as
 usual; that the versions called outside code differently is not a
 difference of the result.
 
@@ -795,11 +823,14 @@ first line of the message.
 
 ## Outside the subset
 
-`async for`, `asyncio` beyond `sleep`, `@contextmanager` and `@asynccontextmanager` outside a one-item `with` (except as an Explore entry), generators that change earlier containers,
+`async for`, `asyncio` beyond `sleep`, `gather`, `wait_for` and `shield`, `@contextmanager` and `@asynccontextmanager` outside a one-item `with` (except as an Explore entry), generators that change earlier containers,
 metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
 aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration
-stubs calls into project code whose result is unknown. For a call into a
+stubs calls into project code whose result is unknown, including an
+unchanged helper that stopped on an outside value it was given (`int(seg)`
+of a version string read from a reply) even when it may have changed what
+it received: a stub returns a value and changes nothing. For a call into a
 third-party package Explore tries numbers and strings only where the code
 uses the result as a plain value; where it reads attributes of the result,
 calls it, loops over it or indexes it, the result stays an external value.

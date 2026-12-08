@@ -2255,6 +2255,21 @@ impl<'s> Interp<'s> {
         // An unknown result whose side effects are all known: the caller
         // may go on after a statement call.
         self.contained_unknown = matches!(r, Ok(None)) && !changes_args && !changes_module;
+        // A function of the analyzed code that stopped on its own, not
+        // because of a deeper unknown call: a stub for the whole call can
+        // fill it (a stub returns a value and changes nothing).
+        let stub_place = depth > 0
+            && matches!(r, Ok(None))
+            && (unknown_arg || self.unknown_calls.len() == before)
+            && self.snap.function(symbol).is_some()
+            // `__init__` and other dunders shape objects: never stubbed.
+            && !symbol.rsplit('.').next().is_some_and(|n| n.starts_with("__"));
+        if stub_place {
+            self.unknown_calls.truncate(before);
+            if !self.unknown_calls.iter().any(|s| s == symbol) {
+                self.unknown_calls.push(symbol.to_owned());
+            }
+        }
         if depth > 0 && !mutable_params.is_empty() && changes_args {
             // It may have changed the objects it received only partly: the
             // caller cannot go on with them.
@@ -2262,18 +2277,6 @@ impl<'s> Interp<'s> {
                 "{symbol} stopped before finishing ({}) after receiving a mutable object, so that object's state is unknown",
                 self.reason.clone().unwrap_or_default()
             )));
-        }
-        if depth > 0
-            && matches!(r, Ok(None))
-            && (unknown_arg || self.unknown_calls.len() == before)
-            && self.snap.function(symbol).is_some()
-            // `__init__` and other dunders shape objects: never stubbed.
-            && !symbol.rsplit('.').next().is_some_and(|n| n.starts_with("__"))
-        {
-            self.unknown_calls.truncate(before);
-            if !self.unknown_calls.iter().any(|s| s == symbol) {
-                self.unknown_calls.push(symbol.to_owned());
-            }
         }
         r
     }
@@ -3000,6 +3003,110 @@ impl<'s> Interp<'s> {
     }
 
     /// `await coro`: run the coroutine's function once.
+    /// `await v`.
+    fn await_value(&mut self, v: &Value, depth: usize) -> R<Val> {
+        match v {
+            Value::Coro(c) => self.await_coroutine(c, depth),
+            Value::Object(o) if o.class == asyncprim::AWAITABLE => {
+                match asyncprim::await_pending(o) {
+                    Ok(v) => Ok(v),
+                    Err(why) => Ok(self.unknown(why)),
+                }
+            }
+            Value::Object(o) if value::is_placeholder(&o.class) => {
+                let origin = format!("(await {})", value::placeholder_label(&o.class));
+                let name = format!("(await {})", value::question_label(o));
+                Ok(self
+                    .external(&origin)
+                    .map(|_| value::external_named(&origin, &name)))
+            }
+            Value::Object(_) => {
+                Ok(self
+                    .unknown("awaiting an object with __await__ is outside the simulation subset"))
+            }
+            other => Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: format!(
+                    "object {} can't be used in 'await' expression",
+                    other.type_name()
+                ),
+            }),
+        }
+    }
+
+    /// `await asyncio.wait_for(...)`, `asyncio.shield(...)` or
+    /// `asyncio.gather(...)` (see `Expr::Await`); `None` when the call has
+    /// a form this does not follow (keywords other than `timeout`, or
+    /// `return_exceptions=True`).
+    fn await_combinator(
+        &mut self,
+        f: &mut Frame<'s>,
+        name: &str,
+        c: &ast::ExprCall,
+        depth: usize,
+    ) -> R<Option<Val>> {
+        let args = &c.arguments;
+        let plain = |e: &Expr| !matches!(e, Expr::Starred(_));
+        match name {
+            "asyncio.gather" => {
+                let ok_kw = args.keywords.iter().all(|k| {
+                    k.arg
+                        .as_ref()
+                        .is_some_and(|a| a.as_str() == "return_exceptions")
+                        && matches!(&k.value, Expr::BooleanLiteral(b) if !b.value)
+                });
+                if !ok_kw || !args.args.iter().all(plain) {
+                    return Ok(None);
+                }
+                let mut items = Vec::new();
+                for arg in args.args.iter() {
+                    let Some(v) = self.eval(f, arg, depth)? else {
+                        return Ok(Some(None));
+                    };
+                    items.push(v);
+                }
+                self.notes
+                    .insert("asyncio.gather() awaits its awaitables one after another".into());
+                let mut out = Vec::new();
+                for v in &items {
+                    let Some(r) = self.await_value(v, depth)? else {
+                        return Ok(Some(None));
+                    };
+                    out.push(r);
+                }
+                Ok(Some(Some(Value::list(out))))
+            }
+            _ => {
+                let timeout_kw = args.keywords.iter().all(|k| {
+                    name == "asyncio.wait_for"
+                        && k.arg.as_ref().is_some_and(|a| a.as_str() == "timeout")
+                });
+                let max = if name == "asyncio.wait_for" { 2 } else { 1 };
+                if !timeout_kw
+                    || args.args.is_empty()
+                    || args.args.len() > max
+                    || !args.args.iter().all(plain)
+                {
+                    return Ok(None);
+                }
+                let Some(v) = self.eval(f, &args.args[0], depth)? else {
+                    return Ok(Some(None));
+                };
+                for arg in args.args[1..]
+                    .iter()
+                    .chain(args.keywords.iter().map(|k| &k.value))
+                {
+                    self.eval(f, arg, depth)?;
+                }
+                if name == "asyncio.wait_for" {
+                    self.notes
+                        .insert("asyncio.wait_for() does not time out in the simulation".into());
+                }
+                Ok(Some(self.await_value(&v, depth)?))
+            }
+        }
+    }
+
     fn await_coroutine(&mut self, c: &value::CoroVal, depth: usize) -> R<Val> {
         if c.awaited.replace(true) {
             return Err(Abort::Raise {
@@ -4698,15 +4805,12 @@ impl<'s> Interp<'s> {
                     })
                 }
                 None if let Some(full) =
-                    self.snap.enums().resolve(&f.module_name, &[n.id.as_str()])
+                    self.resolve_in(f, &[n.id.as_str()])
                     && self.module_state.contains_key(&full) =>
                 {
                     Ok(self.module_value(&full, depth)?.flatten())
                 }
-                None => match self
-                    .snap
-                    .enums()
-                    .resolve(&f.module_name, &[n.id.as_str()])
+                None => match self.resolve_in(f, &[n.id.as_str()])
                     .and_then(|full| {
                         self.snap
                             .enums()
@@ -4715,7 +4819,7 @@ impl<'s> Interp<'s> {
                     }) {
                     Some(v) => Ok(Some(v)),
                     None if let Some(full) =
-                        self.snap.enums().resolve(&f.module_name, &[n.id.as_str()])
+                        self.resolve_in(f, &[n.id.as_str()])
                         && let Some(v) = self.module_value(&full, depth)? =>
                     {
                         Ok(v)
@@ -4750,7 +4854,7 @@ impl<'s> Interp<'s> {
                     }
                     // `from pkg import tokens`, `import pkg.util as util`.
                     None if let Some(full) =
-                        self.snap.enums().resolve(&f.module_name, &[n.id.as_str()])
+                        self.resolve_in(f, &[n.id.as_str()])
                         && self.snap.enums().modules.contains(&full) =>
                     {
                         Ok(Some(Value::Module(full.into())))
@@ -4762,7 +4866,7 @@ impl<'s> Interp<'s> {
                     // A standard-library class as a value: `file_types =
                     // (StringIO, TextIOBase)` for a later isinstance().
                     None if let Some(full) =
-                        self.snap.enums().resolve(&f.module_name, &[n.id.as_str()])
+                        self.resolve_in(f, &[n.id.as_str()])
                         && is_stdlib_path(self.snap, &full)
                         && ((foreign_stdlib_class(&full) && !is_special_stdlib(&full))
                             || numbers_level(&full).is_some()) =>
@@ -4771,10 +4875,7 @@ impl<'s> Interp<'s> {
                     }
                     // A standard-library module as a value: what matters is
                     // the call or attribute that uses it, which names itself.
-                    None if self
-                        .snap
-                        .enums()
-                        .resolve(&f.module_name, &[n.id.as_str()])
+                    None if self.resolve_in(f, &[n.id.as_str()])
                         .is_some_and(|full| is_stdlib_path(self.snap, &full)) =>
                     {
                         self.set_reason(format!(
@@ -4783,10 +4884,7 @@ impl<'s> Interp<'s> {
                         ));
                         Ok(None)
                     }
-                    None if self
-                        .snap
-                        .enums()
-                        .resolve(&f.module_name, &[n.id.as_str()])
+                    None if self.resolve_in(f, &[n.id.as_str()])
                         .is_some_and(|full| self.snap.enums().module_changed.contains(&full)) =>
                     {
                         Ok(self.unknown(format!(
@@ -5799,6 +5897,23 @@ impl<'s> Interp<'s> {
                 Ok(v)
             }
             Expr::Await(a) => {
+                // `await asyncio.wait_for(c, t)`, `await asyncio.shield(c)`:
+                // the awaitable's result (time is not modeled, so it never
+                // times out); `await asyncio.gather(c1, c2)`: their results
+                // in order, awaited one after another.
+                if let Expr::Call(c) = a.value.as_ref()
+                    && let Some(name) = dotted(&c.func)
+                        .filter(|p| !shadowed(f, p[0]))
+                        .and_then(|p| self.resolve_in(f, &p))
+                    && matches!(
+                        name.as_str(),
+                        "asyncio.wait_for" | "asyncio.shield" | "asyncio.gather"
+                    )
+                    && !self.stubs.contains_key(&name)
+                    && let Some(r) = self.await_combinator(f, &name, c, depth)?
+                {
+                    return Ok(r);
+                }
                 // `await asyncio.sleep(...)`: time is not modeled; it gives None.
                 if let Expr::Call(c) = a.value.as_ref()
                     && dotted(&c.func)
@@ -5825,32 +5940,7 @@ impl<'s> Interp<'s> {
                 {
                     return Ok(Some(v));
                 }
-                match &v {
-                    Value::Coro(c) => self.await_coroutine(c, depth),
-                    Value::Object(o) if o.class == asyncprim::AWAITABLE => {
-                        match asyncprim::await_pending(o) {
-                            Ok(v) => Ok(v),
-                            Err(why) => Ok(self.unknown(why)),
-                        }
-                    }
-                    Value::Object(o) if value::is_placeholder(&o.class) => {
-                        let origin = format!("(await {})", value::placeholder_label(&o.class));
-                        let name = format!("(await {})", value::question_label(o));
-                        Ok(self
-                            .external(&origin)
-                            .map(|_| value::external_named(&origin, &name)))
-                    }
-                    Value::Object(_) => Ok(self.unknown(
-                        "awaiting an object with __await__ is outside the simulation subset",
-                    )),
-                    other => Err(Abort::Raise {
-                        exc: "TypeError".into(),
-                        msg: format!(
-                            "object {} can't be used in 'await' expression",
-                            other.type_name()
-                        ),
-                    }),
-                }
+                self.await_value(&v, depth)
             }
             // A generator expression held as a value: evaluated now.
             Expr::Generator(g) => {

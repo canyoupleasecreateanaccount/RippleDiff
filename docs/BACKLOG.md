@@ -76,36 +76,44 @@ numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
 
 ## Root causes of UNKNOWN left in the FastAPI and ML pilot
 
-After five rounds of fixes (47.3% to 41.6% UNKNOWN, see
+After six rounds of fixes (47.3% to 39.4% UNKNOWN, see
 [PILOT.md](PILOT.md)), by the runs they affect (runs, cases):
 
-- A made-up stub of the wrong kind (33, 1,094): a string stub used as an
-  object (`asyncio.get_running_loop` stubbed with `'vnc'`, then `.time()`)
-  is not run again with the call left outside, as numbers and `None` are.
-- Results that hold outside values after different outside calls (29,
-  1,138) or outside values that may differ (16, 532): mostly real
+- Results that hold functions (25, 2,373): mostly decorator factories and
+  builders that return nested functions whose code, or code they call,
+  the change touched (cashews' decorators over its changed Redis backend,
+  cp_measure's tables of changed measurement functions). Many are real
+  differences. For the rest, a call on an object the function captured
+  (`backend.set`) counts every method of that name the call graph knows;
+  picking it by the captured object's class, as is done for `self` of a
+  method passed outside, would settle those whose class is unchanged.
+- Results that hold outside values after different outside calls (22,
+  827) or outside values that may differ (16, 539): mostly real
   differences in how the versions use a client, which a comparison of
-  values cannot settle. The calls themselves could be compared as a
-  sequence (the same calls with known arguments in the same order).
-- Results that hold functions (26, 2,327): compare a returned function by
-  its source and the values it captured, as arguments to outside calls
-  are.
-- Module names changed at import time (20, 1,247): `app`, `router`,
+  values cannot settle.
+- Module names changed at import time (20, 1,188): `app`, `router`,
   `settings` built at import time and changed by decorators or method
   calls. Making them outside values would hide changes to analyzed
   objects (an app with analyzed routes, a settings class of the
   repository), so they stay UNKNOWN.
-- Methods called on an object whose class is not known (19, 761): an
+- Methods called on an object whose class is not known (19, 762): an
   outside value or an untyped input whose method the call graph resolves
   into the analyzed code.
-- Comparing an object whose class is not known (14, 1,002) and an outside
-  value with a value that is not a literal (10, 404): the class may define
-  the comparison.
-- Names that are neither locals nor module constants (11, 1,096): names
-  bound in loops, by `global` in a function, or by tuple targets.
-- `int()` and `float()` of an outside value (10, 417): could be an
+- Comparing an object whose class is not known (14, 827) and an outside
+  value with a value that is not a literal (10, 218): the class may define
+  the comparison. For an input built for a class of the analyzed code
+  that defines no comparison, `==` could be identity.
+- Different outside functions in the two versions (12, 425): generated
+  stub values cannot fit both.
+- `int()` and `float()` of an outside value (11, 385): could be an
   outside number asked about as the value is (`json.loads` of an outside
-  value already is).
+  value already is). An unchanged helper that does it is stubbed now.
+- `super().__init__` with more than one base class (5, 1,936; cashews'
+  backends, liesel, gators): `super()` would need the C3 method
+  resolution order, which `bases` does not keep (it follows the first
+  base).
+- An operator on an outside value (`pathlib.Path(root) / name`, 6 runs,
+  1,611 cases): it could give an outside value, as a method call does.
 - Loops over an outside value run with no item or one, so a list built
   from one has at most one item and unpacking it into arguments is
   UNKNOWN (195 cases): an outside length would let `zip(*v)`-like code

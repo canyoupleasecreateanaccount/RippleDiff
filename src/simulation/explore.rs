@@ -2182,6 +2182,8 @@ fn explore_unguarded(
     let mut found = Vec::new();
     SPENT.with(|s| s.set(0));
     let mut best = explore_round(before, after, entry, &options, &extra, &mut found)?;
+    // The cases of the rounds left behind, for `carry_changed`.
+    let mut left: Vec<ExploreCase> = Vec::new();
     for _ in 0..MAX_STUB_ROUNDS {
         if best.skipped.is_some()
             || best.counts.unknown == 0
@@ -2219,12 +2221,42 @@ fn explore_unguarded(
         // is kept when it settles no smaller a share of the cases.
         let share = |e: &Exploration| settled(e) as f64 / e.cases.len().max(1) as f64;
         if settled(&next) > settled(&best) || (questions && share(&next) >= share(&best)) {
-            best = next;
+            left.extend(std::mem::replace(&mut best, next).cases);
         } else {
             break;
         }
     }
+    carry_changed(&mut best, left);
     Ok(best)
+}
+
+/// Cases of an earlier round that showed a difference stay when a later
+/// round settles more cases: each ran on its own inputs and stubs, and the
+/// later round's sample of combinations may not hold them. Rounds are
+/// compared on their own cases, so this is done once at the end; a
+/// difference the kept cases already show on the same inputs is not
+/// repeated.
+fn carry_changed(best: &mut Exploration, earlier: Vec<ExploreCase>) {
+    for case in earlier {
+        if case.unknown || !(case.output_changed || case.error_changed || case.branch_changed) {
+            continue;
+        }
+        if best.cases.iter().any(|c| {
+            c.inputs == case.inputs
+                && c.fields == case.fields
+                && (c.output_changed, c.error_changed, c.branch_changed)
+                    == (case.output_changed, case.error_changed, case.branch_changed)
+        }) {
+            continue;
+        }
+        let counts = &mut best.counts;
+        counts.output_changed += u32::from(case.output_changed);
+        counts.branch_changed += u32::from(case.branch_changed);
+        counts.error_changed += u32::from(case.error_changed);
+        counts.same_error += u32::from(case.same_error);
+        counts.external += u32::from(case.external);
+        best.cases.push(case);
+    }
 }
 
 /// What new code does on the generated inputs: how often it returns and
@@ -3366,16 +3398,30 @@ fn explore_round(
         // about the code. Run again with those calls left as values from
         // outside the analyzed code (or, for a function of the analyzed
         // code, its real call).
+        let mut current = spec;
         if !scalar_stubs.is_empty()
             && (wrong_kind_error(&run.before) || wrong_kind_error(&run.after))
         {
-            let mut retry = spec.clone();
             for name in &scalar_stubs {
-                retry.stubs.remove(name);
+                current.stubs.remove(name);
                 stub_values.remove(name);
                 stub_raw.remove(name);
             }
-            run = super::run_summary(&retry, before, after)?;
+            run = super::run_summary(&current, before, after)?;
+            SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
+        }
+        // A wrong-kind error that a used stub's value may still explain
+        // (a made-up text, a clock reading, a stubbed helper's dict of
+        // numbers): run once more without those stubs. An error that stays
+        // came from the inputs and is an error of the code for them.
+        let suspects = wrong_kind_suspects(&run, &stub_raw, fixed_stubs);
+        if !suspects.is_empty() && suspects.iter().all(|n| current.stubs.contains_key(n)) {
+            for name in &suspects {
+                current.stubs.remove(name);
+                stub_values.remove(name);
+                stub_raw.remove(name);
+            }
+            run = super::run_summary(&current, before, after)?;
             SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
         }
         for s in run
@@ -3687,6 +3733,32 @@ fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
         })
 }
 
+/// The used stubs (not fixed ones, not answers to questions) whose values
+/// hold the type a side's wrong-kind error names, or all of them when the
+/// error names none.
+fn wrong_kind_suspects(
+    run: &crate::model::ScenarioRun,
+    stub_raw: &BTreeMap<String, Value>,
+    fixed_stubs: &BTreeMap<String, Value>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for r in [&run.before, &run.after] {
+        if !wrong_kind_error(r) {
+            continue;
+        }
+        let ty = r.reason.as_deref().and_then(wrong_kind_type);
+        for c in &r.stub_calls {
+            if fixed_stubs.contains_key(&c.callee) || c.callee.starts_with('?') {
+                continue;
+            }
+            if ty.is_none_or(|ty| stub_raw.get(&c.callee).is_none_or(|v| holds_type(v, ty, 0))) {
+                out.insert(c.callee.clone());
+            }
+        }
+    }
+    out
+}
+
 /// The Python type a wrong-kind error names (`'int'` in `AttributeError:
 /// 'int' object has no attribute 'x'`, `float` in `list indices must be
 /// integers or slices, not float`); `None` when it names none.
@@ -3954,6 +4026,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn changed_cases_of_an_earlier_round_are_kept() {
+        let value = |repr: &str| CaseResult {
+            status: RunStatus::Value,
+            result: Some(TypedValue {
+                ty: "int",
+                repr: repr.into(),
+                text: None,
+                symbol: None,
+                json: None,
+            }),
+            reason: None,
+        };
+        let case = |n: &str, changed: bool| ExploreCase {
+            inputs: BTreeMap::from([(
+                "n".into(),
+                TypedValue {
+                    ty: "int",
+                    repr: n.into(),
+                    text: None,
+                    symbol: None,
+                    json: None,
+                },
+            )]),
+            fields: BTreeMap::new(),
+            stubs: BTreeMap::new(),
+            before: value("1"),
+            after: value(if changed { "2" } else { "1" }),
+            output_changed: changed,
+            branch_changed: false,
+            error_changed: false,
+            same_error: false,
+            unknown: false,
+            unknown_reason: None,
+            external: false,
+        };
+        let exploration = |cases: Vec<ExploreCase>| {
+            let mut e = Exploration::skipped("m.f", String::new());
+            e.skipped = None;
+            e.counts.output_changed = cases.iter().filter(|c| c.output_changed).count() as u32;
+            e.counts.same = cases.iter().filter(|c| !c.output_changed).count() as u32;
+            e.cases = cases;
+            e
+        };
+        // "3" shows the same difference in the kept round; "4" does not.
+        let earlier = vec![
+            case("1", true),
+            case("2", false),
+            case("3", true),
+            case("4", true),
+        ];
+        let mut best = exploration(vec![case("3", true), case("4", false)]);
+        carry_changed(&mut best, earlier);
+        let inputs: Vec<&str> = best
+            .cases
+            .iter()
+            .map(|c| c.inputs["n"].repr.as_str())
+            .collect();
+        assert_eq!(inputs, ["3", "4", "1", "4"]);
+        assert_eq!(best.counts.output_changed, 3);
+        assert_eq!(best.counts.same, 1);
     }
 
     #[test]

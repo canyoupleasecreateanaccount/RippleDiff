@@ -467,6 +467,11 @@ new code apart:
 | `default_factory` lambdas and standard-library factories, constant-expression defaults, `str` Enum methods, `astimezone`, inherited class methods | 29.0% | 1,163 / 150 |
 | `json.dumps(default=)`, `input()`, FastMCP and MCPServer tools, `frozenset()` and outside-name defaults, set and bare container inputs | 28.2% | 1,163 / 150 |
 | pydantic model fields, `with` of several items, `@contextmanager` managers made before the `with` | 27.7% | 1,163 / 150 |
+| Made-up inputs of outside classes compared by questions, items written into outside values, dict lookups by outside keys, objects with attributes stored at import time | 27.2% | 1,172 / 150 |
+| `id()`, `round()` and slices of outside values, `isinstance` of `Awaitable`, a lock class reached through `__import__` | 26.6% | 1,256 / 150 |
+| Items stored under outside keys | 26.4% | 1,260 / 150 |
+| `hasattr` of outside values a question, why a method's object is unknown, keyword attributes of outside constructors not read from the class body | 26.2% | 1,238 / 150 |
+| `getattr` of outside values read as attributes, classes with `__getattr__`, `lambda *args`, numpy-index stores, `self.total += n` on class attributes | 25.4% | 1,254 / 150 |
 
 The median run took 3.8 s instead of 4.5 s (the 90th percentile 36 s
 instead of 41 s): fewer UNKNOWN cases need fewer stub rounds. Same-error
@@ -672,5 +677,44 @@ sloptotal's `QueueManager.queue_status` reports another expected wait
 for a queue with no measured latency, since the commit gives each
 endpoint a default latency (`EndpointCapacity(default_latency_ms=...)`,
 30 or 10 seconds instead of 500 ms), 64 changed outputs.
+
+The five rounds after that (27.7% to 25.4%):
+
+- An input Explore made up for a class outside the analyzed code
+  (`adj: np.ndarray`) compared with a plain value is a question, as an
+  outside value is. Items written into an outside value (`profile =
+  dict(row)`, then `profile["tags"] = [...]`) are kept on it, and a dict
+  of the analyzed code looked up with an outside key asks `==` for each
+  key in order, also when the item is stored there. An object that only
+  gets attributes stored at import time (ComparIA's `settings`) is built.
+- `id(x)` numbers the objects of a run (fastapi-guard's
+  `_STATE_REGISTRY[(id(config), id(decorator))]`), `round()` and slices
+  of outside values are outside values, `isinstance(v, Awaitable)` is
+  known or a question, and `__import__("threading").Lock()` is a lock.
+- `hasattr(v, "x")` of an outside value is a question with both answers,
+  `getattr(v, "x")` and `getattr(v, "x", default)` read `v.x`, and an
+  attribute named by an outside value is one too. A class of the analyzed
+  code that defines `__getattr__` runs it for what the usual lookup does
+  not find (AutoMaintainer's GitHub client proxy, alphadesk's
+  `DataRouter`, 663 cases of five runs), and a lambda takes `*args` and
+  `**kwargs`. Items written under a numpy index (`mask[:, -1, :] =
+  False`) are kept.
+
+The fourth round asked `hasattr` also for `getattr(v, "x", default)`,
+which split cases of rubbish's `moderate_topic` and WebVideo2NAS's
+`get_job` into more questions than their time allowed, and their changed
+outputs (13 and 3) were lost; the fifth reads the attribute there, and
+both findings are back. Checking those cases found a wrong result:
+`self.total += n` where `total` is a class attribute raised a made-up
+`AttributeError` in both versions, so a change in that method showed as
+the same error; fixed. The fourth round also stopped reading an
+attribute given as a keyword to an outside constructor from the class
+body, a false default, but made it UNKNOWN also where the class body
+does not have it (`self.routes` of fastapi's `APIRouter(routes=...)`);
+such a name reads as an attribute the outside base gives again. On the 187 runs that explored the same
+functions in all six builds, the UNKNOWN share went from 26.88% to
+26.28%, 25.59%, 25.36%, 25.21% and 24.92%; same-error cases went from
+55,081 to 55,698, same cases from 43,079 to 45,239, and no changed output
+of an earlier round was lost in the last one.
 
 The largest root causes left are in [BACKLOG.md](BACKLOG.md).

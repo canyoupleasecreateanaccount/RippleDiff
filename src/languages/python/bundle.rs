@@ -409,6 +409,10 @@ impl PythonSnapshot {
             if let Some(a) = pd.parameter.annotation.as_deref() {
                 names.visit_expr(a);
             }
+            // A default that builds an object (`highlighter=Highlighter()`).
+            if let Some(d) = pd.default.as_deref() {
+                names.visit_expr(d);
+            }
         }
         if let Some(r) = def.returns.as_deref() {
             names.visit_expr(r);

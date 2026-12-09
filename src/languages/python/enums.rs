@@ -444,6 +444,25 @@ struct Stores {
     /// What a module-level function may change, by function.
     fn_receivers: BTreeMap<String, Vec<Touch>>,
     current_fn: Option<String>,
+    /// Module-level classes, with the plain names of their bases.
+    classes: BTreeMap<String, Vec<String>>,
+    /// What a method of a module-level class may change, by
+    /// `Class.method`.
+    method_receivers: BTreeMap<String, Vec<Touch>>,
+    /// Attributes a method uses on its first parameter, by `Class.method`.
+    self_attrs: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Methods that pass their first parameter on (`register(self)`).
+    escapes: std::collections::BTreeSet<String>,
+    /// `Class.method` and the name of its first parameter, in a method.
+    current_method: Option<(String, String)>,
+    /// Module names assigned an object of a module-level class
+    /// (`pool = Pool()`), with that class.
+    instances: BTreeMap<String, String>,
+    /// Reads of a name, and reads of it as the base of an attribute, at
+    /// import time (`None`) or in a module-level function or class: one
+    /// read other than as a base (`register(pool)`, `with pool:`) may run
+    /// any method of the object.
+    reads: BTreeMap<(Option<String>, String), (u32, u32)>,
     depth: u32,
     fn_depth: u32,
 }
@@ -497,9 +516,78 @@ impl Stores {
         let Some(t) = t else { return };
         if self.fn_depth == 0 {
             self.changed.push(t);
+        } else if let Some((m, _)) = &self.current_method {
+            self.method_receivers.entry(m.clone()).or_default().push(t);
         } else if let Some(f) = &self.current_fn {
             self.fn_receivers.entry(f.clone()).or_default().push(t);
         }
+    }
+
+    /// The module-level class `class` and its bases defined in the module.
+    fn class_chain(&self, class: &str) -> Vec<String> {
+        let mut chain = vec![class.to_owned()];
+        let mut i = 0;
+        while i < chain.len() {
+            for b in self.classes.get(&chain[i]).into_iter().flatten() {
+                if self.classes.contains_key(b) && !chain.contains(b) {
+                    chain.push(b.clone());
+                }
+            }
+            i += 1;
+        }
+        chain
+    }
+
+    /// What any method of `class` (or of its bases in the module) may
+    /// change.
+    fn all_method_touches(&self, class: &str) -> Vec<Touch> {
+        let mut out = Vec::new();
+        for c in self.class_chain(class) {
+            let prefix = format!("{c}.");
+            for (k, t) in &self.method_receivers {
+                if k.starts_with(&prefix) && !k[prefix.len()..].contains('.') {
+                    out.extend(t.iter().cloned());
+                }
+            }
+            out.extend(self.fn_receivers.get(&c).into_iter().flatten().cloned());
+        }
+        out
+    }
+
+    /// What building an object of `class` may change: its constructor
+    /// methods and the methods they use on `self`, or every method when one
+    /// of those passes `self` on.
+    fn construction_touches(&self, class: &str) -> Vec<Touch> {
+        let chain = self.class_chain(class);
+        let mut todo: Vec<String> = ["__new__", "__init__", "__post_init__"]
+            .map(str::to_owned)
+            .to_vec();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        while let Some(m) = todo.pop() {
+            if !seen.insert(m.clone()) {
+                continue;
+            }
+            for c in &chain {
+                let key = format!("{c}.{m}");
+                if self.escapes.contains(&key) {
+                    return self.all_method_touches(class);
+                }
+                out.extend(
+                    self.method_receivers
+                        .get(&key)
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                );
+                todo.extend(self.self_attrs.get(&key).into_iter().flatten().cloned());
+            }
+        }
+        // Nested classes and other definitions in the class body.
+        for c in &chain {
+            out.extend(self.fn_receivers.get(c).into_iter().flatten().cloned());
+        }
+        out
     }
 
     /// Whether something at import time may change what `name` holds.
@@ -523,6 +611,20 @@ fn root_name(mut e: &Expr) -> Option<&str> {
 
 impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        // `pool = Pool()` at module level.
+        if self.depth == 0 {
+            let bound = match stmt {
+                Stmt::Assign(a) if a.targets.len() == 1 => Some((&a.targets[0], Some(&*a.value))),
+                Stmt::AnnAssign(a) => Some((&*a.target, a.value.as_deref())),
+                _ => None,
+            };
+            if let Some((Expr::Name(t), Some(Expr::Call(c)))) = bound
+                && let Expr::Name(f) = c.func.as_ref()
+                && self.classes.contains_key(f.id.as_str())
+            {
+                self.instances.insert(t.id.to_string(), f.id.to_string());
+            }
+        }
         match stmt {
             Stmt::Global(g) => {
                 self.unsafe_names
@@ -578,15 +680,42 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
                 }
                 let is_fn = matches!(stmt, Stmt::FunctionDef(_));
                 let saved_fn = self.current_fn.clone();
+                let saved_method = self.current_method.clone();
                 if self.depth == 0 {
                     let name = match stmt {
                         Stmt::FunctionDef(f) => f.name.id.to_string(),
                         Stmt::ClassDef(c) => c.name.id.to_string(),
                         _ => unreachable!(),
                     };
+                    if let Stmt::ClassDef(c) = stmt {
+                        let bases = c
+                            .bases()
+                            .iter()
+                            .filter_map(|b| match b {
+                                Expr::Name(n) => Some(n.id.to_string()),
+                                _ => None,
+                            })
+                            .collect();
+                        self.classes.insert(name.clone(), bases);
+                    }
                     // Methods run when the class is used at import time.
                     self.current_fn = Some(name.clone());
                     *self.counts.entry(name).or_default() += 1;
+                } else if self.depth == 1
+                    && self.current_method.is_none()
+                    && let Stmt::FunctionDef(f) = stmt
+                    && let Some(class) = &self.current_fn
+                    && self.classes.contains_key(class)
+                {
+                    // A method of a module-level class, kept apart: building
+                    // an object runs only some of them.
+                    let this = f
+                        .parameters
+                        .iter()
+                        .next()
+                        .map(|p| p.name().to_string())
+                        .unwrap_or_default();
+                    self.current_method = Some((format!("{class}.{}", f.name.id), this));
                 }
                 self.depth += 1;
                 self.fn_depth += u32::from(is_fn);
@@ -594,6 +723,7 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
                 self.fn_depth -= u32::from(is_fn);
                 self.depth -= 1;
                 self.current_fn = saved_fn;
+                self.current_method = saved_method;
                 return;
             }
             _ => {}
@@ -607,6 +737,41 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
             && n.ctx == ast::ExprContext::Store
         {
             *self.counts.entry(n.id.to_string()).or_default() += 1;
+        }
+        // How names are read, for objects built at import time.
+        let context = if self.fn_depth == 0 {
+            None
+        } else {
+            self.current_fn.clone()
+        };
+        match expr {
+            Expr::Name(n) if n.ctx == ast::ExprContext::Load => {
+                self.reads.entry((context, n.id.to_string())).or_default().0 += 1;
+            }
+            Expr::Attribute(a) => {
+                if let Expr::Name(n) = a.value.as_ref() {
+                    self.reads.entry((context, n.id.to_string())).or_default().1 += 1;
+                }
+            }
+            _ => {}
+        }
+        // What a method uses on `self`, and whether it passes `self` on.
+        let mut on_self = false;
+        if let Some((key, this)) = &self.current_method {
+            match expr {
+                Expr::Attribute(a) if matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == this) =>
+                {
+                    on_self = true;
+                    self.self_attrs
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(a.attr.id.to_string());
+                }
+                Expr::Name(n) if n.id.as_str() == this && n.ctx == ast::ExprContext::Load => {
+                    self.escapes.insert(key.clone());
+                }
+                _ => {}
+            }
         }
         // Method calls run at import time change their receiver; those in
         // a function change it when the function runs at import time.
@@ -656,6 +821,10 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
                 }
             }
             _ => {}
+        }
+        // `self.x`: its only part is `self`, which is not passed on here.
+        if on_self {
+            return;
         }
         ruff_python_ast::visitor::walk_expr(self, expr);
     }
@@ -1315,10 +1484,13 @@ fn changed_names(
         .flatten()
         .collect();
     let mut stores = Stores::default();
+    // Names whose methods those statements call.
+    let mut updated = Vec::new();
     for stmt in super::effective_body(&m.ast.body) {
         let r = ruff_text_size::Ranged::range(stmt);
         if updates.contains(&[u32::from(r.start()), u32::from(r.end())]) {
             visit_update(&mut stores, stmt);
+            updated.extend(updated_name(stmt).map(str::to_owned));
         } else {
             stores.visit_stmt(stmt);
         }
@@ -1329,6 +1501,43 @@ fn changed_names(
         if let Some(r) = stores.fn_receivers.get(f) {
             touches.extend(r.iter().cloned());
         }
+        // Building an object runs its constructor methods.
+        if stores.classes.contains_key(f) {
+            touches.extend(stores.construction_touches(f));
+        }
+    }
+    // A method called at import time on a module-level class or on an
+    // object built from one (`pool.start()`): any of its methods may run.
+    let mut used = std::collections::BTreeSet::new();
+    let passed = stores
+        .reads
+        .iter()
+        .filter(|((at, _), (all, bases))| {
+            all > bases && at.as_ref().is_none_or(|f| stores.import_calls.contains(f))
+        })
+        .map(|((_, name), _)| name.clone());
+    let seeds: Vec<String> = updated.into_iter().chain(passed).collect();
+    for name in seeds {
+        if let Some(c) = stores.instances.get(&name).cloned()
+            && used.insert(c.clone())
+        {
+            touches.extend(stores.all_method_touches(&c));
+        }
+    }
+    let mut i = 0;
+    while i < touches.len() {
+        let root = touches[i].root();
+        let class = if stores.classes.contains_key(root) {
+            Some(root.to_owned())
+        } else {
+            stores.instances.get(root).cloned()
+        };
+        if let Some(c) = class
+            && used.insert(c.clone())
+        {
+            touches.extend(stores.all_method_touches(&c));
+        }
+        i += 1;
     }
     let mut out = Vec::new();
     for t in touches {

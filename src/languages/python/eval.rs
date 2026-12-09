@@ -434,6 +434,10 @@ pub struct Interp<'s> {
     /// Module-level state of this run: names rebound with `global` and
     /// module-level objects, by full symbol.
     module_state: HashMap<String, Val>,
+    /// Objects defaults made by calling a class (`highlighter=
+    /// ReprHighlighter()`), by `function(parameter)`: made once, as the
+    /// `def` does.
+    call_defaults: HashMap<String, Val>,
     /// Why a module name computed from its expression is unknown.
     module_reasons: HashMap<String, String>,
     /// Module names whose expression is being computed (cycle guard).
@@ -1273,6 +1277,100 @@ impl<'s> Interp<'s> {
         self.external_name(&full)
     }
 
+    /// A default that calls a class of the analyzed code with literal
+    /// arguments (`highlighter=ReprHighlighter()`): the object made once
+    /// when the `def` runs, shared by the calls of the run that use it.
+    fn call_default(
+        &mut self,
+        f: &Frame<'s>,
+        d: &Expr,
+        symbol: &str,
+        name: &str,
+        depth: usize,
+    ) -> Option<Value> {
+        let Expr::Call(c) = d else {
+            return None;
+        };
+        let key = format!("{symbol}({name})");
+        if let Some(v) = self.call_defaults.get(&key) {
+            return v.clone();
+        }
+        let parts = dotted(&c.func)?;
+        let class = self.snap.enums().resolve(&f.module_name, &parts)?;
+        self.snap.enums().records.get(&class)?;
+        let args: Vec<Val> = c
+            .arguments
+            .args
+            .iter()
+            .map(|a| literal(a).map(Some))
+            .collect::<Option<_>>()?;
+        let kwargs: Vec<(String, Val)> = c
+            .arguments
+            .keywords
+            .iter()
+            .map(|k| Some((k.arg.as_ref()?.id.to_string(), Some(literal(&k.value)?))))
+            .collect::<Option<_>>()?;
+        let made = match self.call_value(
+            &Value::Class(class.as_str().into()),
+            args,
+            kwargs,
+            depth + 1,
+        ) {
+            Ok(Some(v)) => Some(v),
+            _ => None,
+        };
+        self.call_defaults.insert(key, made.clone());
+        made
+    }
+
+    /// A default naming a function or a class (`key=len`, `factory=dict`,
+    /// `parser=parse_line`, `lock=threading.Lock`): what the name holds when
+    /// the `def` runs, read from the module as a name expression would.
+    fn ref_default(&self, f: &Frame<'s>, d: &Expr) -> Option<Value> {
+        let parts = dotted(d)?;
+        // A method's default is computed in the class body, which may bind
+        // the name itself.
+        if self.snap.is_method(&f.symbol) {
+            let (class, _) = f.symbol.rsplit_once('.')?;
+            let r = self.snap.enums().record_def(class)?;
+            let first = *parts.first()?;
+            if r.methods.contains_key(first)
+                || r.class_attrs.contains_key(first)
+                || r.class_exprs.contains_key(first)
+                || r.fields.iter().any(|fd| fd.name == first)
+            {
+                return None;
+            }
+        }
+        if let [name] = parts.as_slice() {
+            return self.name_value(f, name);
+        }
+        let full = self.snap.enums().resolve(&f.module_name, &parts)?;
+        if self.snap.function(&full).is_some() && !self.snap.is_method(&full) {
+            return Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                symbol: full,
+                captured: Vec::new(),
+                bound: None,
+                raw: false,
+                lambda: None,
+                partial: Vec::new(),
+                partial_kwargs: Vec::new(),
+                attrs: Default::default(),
+            })));
+        }
+        if self.snap.enums().records.contains_key(&full)
+            || self.snap.enums().classes.contains_key(&full)
+            || COLLECTION_CALLS.contains(&full.as_str())
+            || (is_stdlib_path(self.snap, &full)
+                && foreign_stdlib_class(&full)
+                && !is_special_stdlib(&full))
+        {
+            return Some(Value::Class(full.as_str().into()));
+        }
+        (OPERATOR_CALLS.contains(&full.as_str()) || PURE_STDLIB_CALLS.contains(&full.as_str()))
+            .then(|| builtin_func(&full))
+    }
+
     fn module_object_default(&mut self, f: &Frame<'s>, d: &Expr, depth: usize) -> Option<Value> {
         let parts = dotted(d)?;
         let full = self.snap.enums().resolve(&f.module_name, &parts)?;
@@ -1356,6 +1454,7 @@ impl<'s> Interp<'s> {
             cm_pending: None,
             init_kept: false,
             module_state: HashMap::new(),
+            call_defaults: HashMap::new(),
             module_reasons: HashMap::new(),
             module_init: Default::default(),
             module_names: HashMap::new(),
@@ -3325,7 +3424,20 @@ impl<'s> Interp<'s> {
         if let Some(v) = fv.attr(name) {
             return Ok(Some(Some(v)));
         }
-        let decorated = !fv.raw
+        if !self.decorators_replace(fv) {
+            return Ok(None);
+        }
+        Ok(match self.decorated(&fv.symbol, depth)? {
+            Ok(Value::Func(d)) if d.attrs_unknown() => Some(self.unknown(FUNC_ATTRS_WHY)),
+            Ok(Value::Func(d)) => d.attr(name).map(Some),
+            _ => None,
+        })
+    }
+
+    /// A function value that stands for what its decorators made of the
+    /// `def` (not the undecorated function a decorator holds).
+    fn decorators_replace(&self, fv: &value::FuncVal) -> bool {
+        !fv.raw
             && fv.bound.is_none()
             && fv.captured.is_empty()
             && fv.lambda.is_none()
@@ -3334,15 +3446,7 @@ impl<'s> Interp<'s> {
                 def.decorator_list
                     .iter()
                     .any(|d| !is_method_kind_decorator(&d.expression))
-            });
-        if !decorated {
-            return Ok(None);
-        }
-        Ok(match self.decorated(&fv.symbol, depth)? {
-            Ok(Value::Func(d)) if d.attrs_unknown() => Some(self.unknown(FUNC_ATTRS_WHY)),
-            Ok(Value::Func(d)) => d.attr(name).map(Some),
-            _ => None,
-        })
+            })
     }
 
     /// What the decorators of a module-level `def` made of it, or the text
@@ -3999,6 +4103,8 @@ impl<'s> Interp<'s> {
                             .default_value(&frame, d)
                             .or_else(|| self.module_object_default(&frame, d, depth))
                             .or_else(|| self.outside_default(&frame, d))
+                            .or_else(|| self.call_default(&frame, d, symbol, &name, depth))
+                            .or_else(|| self.ref_default(&frame, d))
                         {
                             Some(v) => bound.push((name, Some(v), Provenance::Default, None)),
                             None => bound.push((
@@ -6022,6 +6128,18 @@ impl<'s> Interp<'s> {
                     None if n.id.as_str() == "__name__" && !f.module_name.is_empty() => {
                         Ok(Some(Value::str(&f.module_name)))
                     }
+                    // The package the module belongs to: itself for a
+                    // package's `__init__`, else its parent ("" at the top).
+                    None if n.id.as_str() == "__package__"
+                        && let Some(m) = self.snap.parsed_module(&f.module_name) =>
+                    {
+                        let package = if m.path.ends_with("__init__.py") {
+                            f.module_name.as_str()
+                        } else {
+                            f.module_name.rsplit_once('.').map_or("", |(p, _)| p)
+                        };
+                        Ok(Some(Value::str(package)))
+                    }
                     None if n.id.as_str() == "__file__"
                         && let Some(m) = self.snap.parsed_module(&f.module_name) =>
                     {
@@ -6103,8 +6221,11 @@ impl<'s> Interp<'s> {
                     // assignment in the handler: which one applies depends
                     // on what is installed, so the name is external and
                     // `Redis is None` is a question.
+                    // So is a standard-library module imported under a
+                    // version check there (`if sys.version_info >= (3, 11):
+                    // import tomllib`).
                     None if let Some(full) = imported_in_try(&f.module.ast.body, n.id.as_str())
-                        && self.outside_code(&full) =>
+                        && (self.outside_code(&full) || is_stdlib_module(&full)) =>
                     {
                         Ok(self.external_name(&full))
                     }
@@ -6953,6 +7074,23 @@ impl<'s> Interp<'s> {
                 let Some(obj) = self.eval(f, &s.value, depth)? else {
                     return Ok(None);
                 };
+                // A function its decorators replaced (`@triton.jit` makes a
+                // kernel that `kernel[grid]` indexes): what they made of it.
+                let obj = match &obj {
+                    Value::Func(fv) if self.decorators_replace(fv) => {
+                        match self.decorated(&fv.symbol.clone(), depth)? {
+                            Ok(v) => v,
+                            Err(text) => {
+                                let why = match self.reason.take() {
+                                    Some(r) => format!("decorator @{text} could not be applied ({r})"),
+                                    None => format!("decorator @{text} is outside the simulation subset"),
+                                };
+                                return Ok(self.unknown(why));
+                            }
+                        }
+                    }
+                    _ => obj,
+                };
                 // `Box[int]`, `list[str]`: a generic alias (`Generic[T]` and
                 // builtin collections define `__class_getitem__`), which the
                 // evaluator does not model.
@@ -7021,6 +7159,13 @@ impl<'s> Interp<'s> {
                                 "this slice of a value from outside the analyzed code",
                             ),
                         });
+                    }
+                    // An object whose class defines `__getitem__` gets the
+                    // `slice` itself.
+                    if matches!(obj, Value::Object(_)) && has_method(self.snap, &obj, "__getitem__")
+                    {
+                        let key = Value::Slice(std::rc::Rc::new([lo, hi, st]));
+                        return self.call_dunder(&obj, "__getitem__", vec![Some(key)]);
                     }
                     if let Value::List(l) = &obj
                         && l.kind != value::ListKind::Plain
@@ -7362,6 +7507,19 @@ impl<'s> Interp<'s> {
 
             Expr::FString(fs) => self.fstring(f, fs, depth),
             Expr::BytesLiteral(b) => Ok(Some(Value::Bytes(b.value.bytes().collect()))),
+            // A slice inside a key (`obj[1:2, 0]`): a `slice` object.
+            Expr::Slice(sl) => {
+                let mut parts = [Value::None, Value::None, Value::None];
+                for (part, e) in parts.iter_mut().zip([&sl.lower, &sl.upper, &sl.step]) {
+                    if let Some(e) = e {
+                        let Some(v) = self.eval(f, e, depth)? else {
+                            return Ok(None);
+                        };
+                        *part = v;
+                    }
+                }
+                Ok(Some(Value::Slice(std::rc::Rc::new(parts))))
+            }
             other => {
                 let kind = format!("{other:?}");
                 let kind = kind.split(['(', ' ', '{']).next().unwrap_or("?").to_owned();
@@ -9604,6 +9762,52 @@ impl<'s> Interp<'s> {
             }
             Value::Enum(m) if name == "name" => Ok(Some(Some(Value::str(&m.name)))),
             Value::Enum(m) if name == "value" => Ok(Some(m.value.clone())),
+            Value::Module(m) => {
+                if name == "__name__" {
+                    return Ok(Some(Some(Value::str(m))));
+                }
+                // Runs are a plain CPython on Linux, not a frozen
+                // executable (`getattr(sys, "frozen", False)`, PyInstaller's
+                // `sys._MEIPASS`).
+                if &**m == "sys"
+                    && matches!(
+                        name,
+                        "frozen"
+                            | "_MEIPASS"
+                            | "pypy_version_info"
+                            | "getwindowsversion"
+                            | "winver"
+                            | "dllhandle"
+                    )
+                {
+                    return Ok(None);
+                }
+                let full = format!("{m}.{name}");
+                if let Some(v) = self.symbol_value(&full, true, depth)? {
+                    return Ok(Some(v));
+                }
+                // A module of the analyzed code that binds no names
+                // dynamically and has no `__getattr__` lacks a name it does
+                // not bind (and that is no submodule).
+                if !name.starts_with("__")
+                    && !self.snap.enums().modules.contains(&full)
+                    && let Some(module) = self.snap.parsed_module(m)
+                {
+                    let names = self
+                        .module_names
+                        .entry(module.path.clone())
+                        .or_insert_with(|| module_bindings(module).map(std::rc::Rc::new));
+                    if names
+                        .as_ref()
+                        .is_some_and(|n| !n.contains(name) && !n.contains("__getattr__"))
+                    {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(self.unknown(format!(
+                    "attribute .{name} of module {m} is outside the simulation subset"
+                ))))
+            }
             // A builtin value without that attribute: absent. One it has
             // (a method) is not modeled as a value.
             _ if builtin_attr_table(obj).is_some_and(|a| a.binary_search(&name).is_err()) => {
@@ -13673,6 +13877,18 @@ impl<'s> Interp<'s> {
             {
                 vec![full]
             }
+            // Several targets for a name the module imports in `try:` and
+            // again in `except ImportError:` (`urllib.parse.urlparse` and
+            // Python 2's `urlparse.urlparse`): the import that runs binds
+            // one of them.
+            None if targets.len() > 1
+                && let Some(full) = dotted(&call.func)
+                    .filter(|p| !shadowed(f, p[0]))
+                    .and_then(|p| self.resolve_in(f, &p))
+                && targets.contains(&full) =>
+            {
+                vec![full]
+            }
             None if targets.is_empty() => match call.func.as_ref() {
                 // A builtin the call graph did not record.
                 Expr::Name(n)
@@ -14017,6 +14233,33 @@ impl<'s> Interp<'s> {
                             .enums()
                             .find_method(&class, method)
                             .is_some_and(|(m, kind)| m == callee && kind.is_empty()) =>
+                    {
+                        let mut all = vec![Some(obj.clone())];
+                        all.extend(args);
+                        let r =
+                            self.invoke(&callee, Binding::Call { args: all, kwargs }, depth + 1);
+                        if matches!(r, Ok(None) | Err(Abort::Budget(_)))
+                            && !self.unknown_calls.contains(&callee)
+                        {
+                            self.unknown_calls.push(callee.clone());
+                        }
+                        return r;
+                    }
+                    // Any other value from outside whose method the call
+                    // graph resolved to this one method alone
+                    // (`cpu.mb.setitem(a, v)` with `cpu` an input Explore
+                    // made up and `self.mb = mb` set from a `Motherboard`):
+                    // the method runs on it, reading its attributes from
+                    // outside, as for a declared class.
+                    Some("")
+                        if let Some((Some(obj @ Value::Object(o)), method)) = &receiver
+                            && value::is_external(&o.class)
+                            && !value::has_opaque_args(o)
+                            && callee.rsplit('.').next() == Some(method.as_str())
+                            && matches!(
+                                self.snap.call_targets(id).map(Vec::as_slice),
+                                Some([t]) if *t == callee
+                            ) =>
                     {
                         let mut all = vec![Some(obj.clone())];
                         all.extend(args);
@@ -14599,7 +14842,7 @@ fn local_names(def: &ast::StmtFunctionDef) -> std::collections::HashSet<String> 
 }
 
 /// Every builtin name of CPython 3.8 to 3.13.
-const PY_BUILTIN_NAMES: &[&str] = &[
+pub(crate) const PY_BUILTIN_NAMES: &[&str] = &[
     "ArithmeticError",
     "AssertionError",
     "AttributeError",
@@ -15109,6 +15352,31 @@ pub(super) fn stdlib_constant(full: &str) -> Option<Value> {
         "os.X_OK" => return Some(Value::Int(1)),
         "os.W_OK" => return Some(Value::Int(2)),
         "os.R_OK" => return Some(Value::Int(4)),
+        // Levels of `logging` (plain ints in CPython).
+        "logging.NOTSET" => return Some(Value::Int(0)),
+        "logging.DEBUG" => return Some(Value::Int(10)),
+        "logging.INFO" => return Some(Value::Int(20)),
+        "logging.WARNING" | "logging.WARN" => return Some(Value::Int(30)),
+        "logging.ERROR" => return Some(Value::Int(40)),
+        "logging.CRITICAL" | "logging.FATAL" => return Some(Value::Int(50)),
+        "errno.EPERM" => return Some(Value::Int(1)),
+        "errno.ENOENT" => return Some(Value::Int(2)),
+        "errno.EINTR" => return Some(Value::Int(4)),
+        "errno.EIO" => return Some(Value::Int(5)),
+        "errno.EBADF" => return Some(Value::Int(9)),
+        "errno.EAGAIN" | "errno.EWOULDBLOCK" => return Some(Value::Int(11)),
+        "errno.EACCES" => return Some(Value::Int(13)),
+        "errno.EEXIST" => return Some(Value::Int(17)),
+        "errno.ENOTDIR" => return Some(Value::Int(20)),
+        "errno.EISDIR" => return Some(Value::Int(21)),
+        "errno.EINVAL" => return Some(Value::Int(22)),
+        "errno.ENOSPC" => return Some(Value::Int(28)),
+        "errno.EPIPE" => return Some(Value::Int(32)),
+        "errno.ENOTEMPTY" => return Some(Value::Int(39)),
+        "errno.EADDRINUSE" => return Some(Value::Int(98)),
+        "errno.ECONNRESET" => return Some(Value::Int(104)),
+        "errno.ETIMEDOUT" => return Some(Value::Int(110)),
+        "errno.ECONNREFUSED" => return Some(Value::Int(111)),
         "subprocess.PIPE" => return Some(Value::Int(-1)),
         "subprocess.STDOUT" => return Some(Value::Int(-2)),
         "subprocess.DEVNULL" => return Some(Value::Int(-3)),
@@ -15349,11 +15617,12 @@ fn thread_call(callee: &str, args: &[Val], kwargs: &[(String, Val)]) -> Option<V
 }
 
 /// A value one call outside the analyzed code made from plain data
-/// (`diskcache.Cache()#1`): not an object of the analyzed code, so the
-/// call graph's guess of a method of the analyzed code for it is not what
-/// runs.
+/// (`diskcache.Cache()#1`), or one a class of the standard library made
+/// from anything (`threading.Thread(target=self._run)#1`): not an object
+/// of the analyzed code, so the call graph's guess of a method of the
+/// analyzed code for it is not what runs.
 fn made_outside(o: &value::Object) -> bool {
-    if !value::is_external(&o.class) || value::has_opaque_args(o) {
+    if !value::is_external(&o.class) {
         return false;
     }
     let label = value::placeholder_label(&o.class);
@@ -15365,6 +15634,7 @@ fn made_outside(o: &value::Object) -> bool {
         || !callee
             .split('.')
             .all(|p| !p.is_empty() && p.chars().all(|c| c == '_' || c.is_alphanumeric()))
+        || (value::has_opaque_args(o) && !foreign_stdlib_class(callee))
     {
         return false;
     }
@@ -15477,7 +15747,7 @@ fn builtin_attr_table(v: &Value) -> Option<&'static [&'static str]> {
 /// Builtin functions a name can hold as a value.
 const BUILTIN_FUNCTION_VALUES: &[&str] = &[
     "len", "abs", "repr", "min", "max", "sum", "sorted", "round", "any", "all", "callable", "hex",
-    "oct", "bin", "chr", "ord", "pow", "divmod",
+    "oct", "bin", "chr", "ord", "pow", "divmod", "iter", "next",
 ];
 
 fn builtin_func(name: &str) -> Value {
@@ -16449,6 +16719,12 @@ fn imported_in_try(body: &[Stmt], name: &str) -> Option<String> {
                     (bound.as_str() == name).then(|| format!("{module}.{}", a.name))
                 })
             }
+            // `try: if sys.version_info >= (3, 11): import tomllib`.
+            Stmt::If(i) => imported(&i.body, name).or_else(|| {
+                i.elif_else_clauses
+                    .iter()
+                    .find_map(|c| imported(&c.body, name))
+            }),
             _ => None,
         })
     }

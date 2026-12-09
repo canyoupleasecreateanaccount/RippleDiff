@@ -422,7 +422,14 @@ pub fn effective_body(body: &[Stmt]) -> Vec<&Stmt> {
                     walk(&h.body, module, out);
                     walk(&t.finalbody, module, out);
                 }
-                Stmt::Try(t) if import_guard_succeeds(t) => {
+                // `try: socket_map` / `except NameError: socket_map = {}`:
+                // nothing before binds the name, so the handler runs.
+                Stmt::Try(t) if unbound_name_probe(t, out, module) => {
+                    let ruff_python_ast::ExceptHandler::ExceptHandler(h) = &t.handlers[0];
+                    walk(&h.body, module, out);
+                    walk(&t.finalbody, module, out);
+                }
+                Stmt::Try(t) if import_guard_succeeds(t, module) => {
                     walk(&t.body, module, out);
                     walk(&t.orelse, module, out);
                     walk(&t.finalbody, module, out);
@@ -454,7 +461,7 @@ const PY2_ONLY_NAMES: &[&str] = &[
 /// NameError` (or a bare `except`/`except Exception`): Python 3 runs the
 /// first handler, and nothing after the failing statement.
 fn py2_name_guard(t: &ruff_python_ast::StmtTry) -> bool {
-    use ruff_python_ast::{ExceptHandler, Expr};
+    use ruff_python_ast::Expr;
     if t.handlers.is_empty() || t.is_star || t.body.is_empty() {
         return false;
     }
@@ -470,8 +477,15 @@ fn py2_name_guard(t: &ruff_python_ast::StmtTry) -> bool {
         Stmt::Assign(a) => py2(&a.value),
         _ => false,
     };
+    fails && catches_name_error(t)
+}
+
+/// The first handler of `t` catches `NameError` (or is bare, or catches
+/// `Exception`/`BaseException`).
+fn catches_name_error(t: &ruff_python_ast::StmtTry) -> bool {
+    use ruff_python_ast::{ExceptHandler, Expr};
     let ExceptHandler::ExceptHandler(h) = &t.handlers[0];
-    let catches = match h.type_.as_deref() {
+    match h.type_.as_deref() {
         None => true,
         Some(Expr::Name(n)) => matches!(n.id.as_str(), "NameError" | "Exception" | "BaseException"),
         Some(Expr::Tuple(tu)) => tu
@@ -479,13 +493,131 @@ fn py2_name_guard(t: &ruff_python_ast::StmtTry) -> bool {
             .iter()
             .any(|e| matches!(e, Expr::Name(n) if n.id.as_str() == "NameError")),
         _ => false,
+    }
+}
+
+/// `try: name` (the whole body) with a first handler that catches
+/// `NameError`, where `name` is no builtin, no statement run before
+/// (`before`) binds it, and nothing in the module binds it otherwise
+/// (`global name`, `globals()`, `exec`, a star import): reading it raises
+/// `NameError`, so the handler runs.
+fn unbound_name_probe(t: &ruff_python_ast::StmtTry, before: &[&Stmt], module: &[Stmt]) -> bool {
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    use ruff_python_ast::{Expr, ExprContext};
+    if t.handlers.is_empty() || t.is_star || !t.orelse.is_empty() {
+        return false;
+    }
+    let [Stmt::Expr(e)] = t.body.as_slice() else {
+        return false;
     };
-    fails && catches
+    let Expr::Name(n) = &*e.value else {
+        return false;
+    };
+    let name = n.id.as_str();
+    if eval::PY_BUILTIN_NAMES.contains(&name)
+        || (name.starts_with("__") && name.ends_with("__"))
+        || !catches_name_error(t)
+    {
+        return false;
+    }
+    // Anything that may bind the name at import time.
+    struct Binds<'n> {
+        name: &'n str,
+        nested: bool,
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for Binds<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Global(g) if g.names.iter().any(|n| n.id.as_str() == self.name) => {
+                    self.found = true;
+                }
+                Stmt::Import(i) => {
+                    self.found |= !self.nested
+                        && i.names.iter().any(|a| {
+                            a.asname.as_ref().map_or_else(
+                                || a.name.id.split('.').next().unwrap_or(""),
+                                |n| n.id.as_str(),
+                            ) == self.name
+                        });
+                }
+                Stmt::ImportFrom(f) => {
+                    self.found |= f.names.iter().any(|a| {
+                        a.name.id.as_str() == "*"
+                            || (!self.nested
+                                && a.asname.as_ref().unwrap_or(&a.name).id.as_str() == self.name)
+                    });
+                }
+                Stmt::FunctionDef(f) => {
+                    self.found |= !self.nested && f.name.id.as_str() == self.name;
+                    // Only `global name` counts inside a function.
+                    let outer = std::mem::replace(&mut self.nested, true);
+                    walk_stmt(self, stmt);
+                    self.nested = outer;
+                    return;
+                }
+                Stmt::ClassDef(c) => {
+                    self.found |= !self.nested && c.name.id.as_str() == self.name;
+                    let outer = std::mem::replace(&mut self.nested, true);
+                    walk_stmt(self, stmt);
+                    self.nested = outer;
+                    return;
+                }
+                Stmt::Try(t) if !self.nested => {
+                    for h in &t.handlers {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
+                        self.found |= h.name.as_ref().is_some_and(|n| n.id.as_str() == self.name);
+                    }
+                }
+                Stmt::Match(_) if !self.nested => self.found = true,
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Name(n)
+                    if !self.nested
+                        && n.ctx == ExprContext::Store
+                        && n.id.as_str() == self.name =>
+                {
+                    self.found = true;
+                }
+                Expr::Call(c)
+                    if matches!(&*c.func, Expr::Name(f)
+                        if matches!(f.id.as_str(), "globals" | "vars" | "locals" | "exec" | "eval" | "setattr")) =>
+                {
+                    self.found = true;
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    // Bindings anywhere in the module: `global name` in a function, or a
+    // dynamic binding.
+    let mut v = Binds {
+        name,
+        nested: true,
+        found: false,
+    };
+    for st in module {
+        v.visit_stmt(st);
+    }
+    if v.found {
+        return false;
+    }
+    // Module-level bindings run before the probe.
+    v.nested = false;
+    for st in before {
+        v.visit_stmt(st);
+    }
+    !v.found
 }
 
 /// `try:` with only imports and simple assignments, handled by `except
 /// ImportError` (or `ModuleNotFoundError`), whose imports cannot fail.
-fn import_guard_succeeds(t: &ruff_python_ast::StmtTry) -> bool {
+fn import_guard_succeeds(t: &ruff_python_ast::StmtTry, module: &[Stmt]) -> bool {
     use ruff_python_ast::{ExceptHandler, Expr};
     if t.handlers.is_empty() || t.is_star {
         return false;
@@ -503,27 +635,47 @@ fn import_guard_succeeds(t: &ruff_python_ast::StmtTry) -> bool {
         let top = name.split('.').next().unwrap_or(name);
         stdlib_names::STDLIB_MODULES.contains(&top)
     };
-    let mut any_import = false;
-    for st in &t.body {
-        match st {
-            Stmt::Import(i) => {
-                any_import = true;
-                if !i.names.iter().all(|a| stdlib(a.name.id.as_str())) {
-                    return false;
+    // Statements whose imports cannot fail, with the version checks among
+    // them decided (`if sys.version_info >= (3, 11): import tomllib`).
+    fn sure(
+        stmts: &[Stmt],
+        module: &[Stmt],
+        stdlib: &dyn Fn(&str) -> bool,
+        any_import: &mut bool,
+    ) -> bool {
+        for st in stmts {
+            match st {
+                Stmt::Import(i) => {
+                    *any_import = true;
+                    if !i.names.iter().all(|a| stdlib(a.name.id.as_str())) {
+                        return false;
+                    }
                 }
-            }
-            Stmt::ImportFrom(f) => {
-                any_import = true;
-                let ok = f.level > 0 || f.module.as_ref().is_some_and(|m| stdlib(m.id.as_str()));
-                if !ok || f.names.iter().any(|a| a.name.id.as_str() == "*") {
-                    return false;
+                Stmt::ImportFrom(f) => {
+                    *any_import = true;
+                    let ok =
+                        f.level > 0 || f.module.as_ref().is_some_and(|m| stdlib(m.id.as_str()));
+                    if !ok || f.names.iter().any(|a| a.name.id.as_str() == "*") {
+                        return false;
+                    }
                 }
+                Stmt::If(s) => match taken_branch(s, module) {
+                    Some(Some(b)) => {
+                        if !sure(b, module, stdlib, any_import) {
+                            return false;
+                        }
+                    }
+                    Some(None) => {}
+                    None => return false,
+                },
+                Stmt::Assign(_) | Stmt::AnnAssign(_) | Stmt::Pass(_) => {}
+                _ => return false,
             }
-            Stmt::Assign(_) | Stmt::AnnAssign(_) | Stmt::Pass(_) => {}
-            _ => return false,
         }
+        true
     }
-    handles_import && any_import
+    let mut any_import = false;
+    handles_import && sure(&t.body, module, &stdlib, &mut any_import) && any_import
 }
 
 /// The block of `s` that Python 3 runs when every test up to it is a

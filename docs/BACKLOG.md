@@ -76,62 +76,62 @@ numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
 
 ## Root causes of UNKNOWN left in the FastAPI and ML pilot
 
-After fifteen rounds of fixes (47.3% to 27.7% UNKNOWN, see
+After twenty rounds of fixes (47.3% to 25.4% UNKNOWN, see
 [PILOT.md](PILOT.md)), by the runs they affect (runs, cases):
 
-- Comparing an object whose class is not known (26, 1,253): an input
-  Explore made for a parameter it knows nothing about, or an object of a
-  class with a base outside the analyzed code, compared or used as a
-  dict key (reflop's tensors and dtypes, novusai's menu entries,
-  PanWatch's `db.get(Task, str(task_id))` with the `db` Explore took for
-  a dict). The class may define the comparison (a `str` Enum equals its
-  text, a SQLAlchemy column builds an expression), so it stays UNKNOWN.
-  For an input built for a class of the analyzed code that defines no
-  comparison, `==` could be identity; `db` could be left out of the dict
-  inference when `.get` is given a class.
-- Results that hold functions (25, 1,934): mostly decorator factories and
-  builders that return nested functions whose code, or code they call,
-  the change touched (cashews' decorators over its changed Redis backend,
-  cp_measure's tables of changed measurement functions). Many are real
-  differences. For the rest, a call on an object the function captured
-  (`backend.set`) counts every method of that name the call graph knows;
-  picking it by the captured object's class, as is done for `self` of a
-  method passed outside, would settle those whose class is unchanged.
 - Results that hold outside values after different outside calls (23,
-  1,086) or outside values that may differ (20, 759), and different
-  outside functions in the two versions (20, 962): mostly real
-  differences in how the versions use a client, which a comparison of
-  values cannot settle; generated stub values cannot fit both.
-- Methods called on an object whose class is not known (19, 529):
-  cashews' `ProxyBackend.get` calls `self._target.get(...)` on a target
-  that is set elsewhere and has no annotation; the call graph resolves
-  the method into the analyzed code, so it is not an outside call.
+  1,098), computed from objects of the analyzed code (21, 1,098) or that
+  may differ (21, 768), and different outside functions in the two
+  versions (22, 1,071): mostly real differences in how the versions use a
+  client, which a comparison of values cannot settle; generated stub
+  values cannot fit both.
+- Results that hold functions (12, 1,104): decorator factories and
+  builders that return nested functions whose code, or code they call,
+  the change touched. Many are real differences. A call on an object the
+  function captured (`backend.set`) counts every method of that name the
+  call graph knows; picking it by the captured object's class would
+  settle those whose class is unchanged.
+- Module names changed at import time (13, 886 before the build that
+  runs a module's own top-level updates, which settles resin's
+  `MODEL_SPECS` and job-radar's `_PREVIEWS`, 601 of them): what is left
+  is changed through functions run at import time (blombooru's
+  `settings`), by calls that fetch data at module level (Multi-Agent
+  Finance Assistant's `api_agent.get_market_data(...)`) or by
+  decorators (`app`, `fastapi_app`). Making them outside values would
+  hide changes to analyzed objects, so they stay UNKNOWN.
 - Different questions, or questions about different outside values, in
-  the two versions (13, 616 and 6, 73), and comparing an outside value
-  with a value that is not a literal (15, 358; the build after the last
-  round asks questions for long texts, small containers and `is` with
-  an object of the analyzed code).
-- Module names changed at import time (13, 1,042): `app`, `router`,
-  `settings` built at import time and changed by decorators or method
-  calls. Making them outside values would hide changes to analyzed
-  objects (an app with analyzed routes, a settings class of the
-  repository), so they stay UNKNOWN.
-- The text of an object with an attribute that is not known (11, 480):
-  `f"{job}"` of an object of the analyzed code one of whose attributes
-  came from outside. An outside text made from the object would need its
-  attributes to name it.
-- An outside value used as a container in ways the evaluator does not
-  follow: subscripted (7, 231), iterated (4, 242) or given an item (6,
-  179; a `jinja2.Environment`). A loop over an outside value runs with no
-  item or one, so a list built from one has one item at most and
-  unpacking it into arguments is UNKNOWN (195 cases); an outside length
-  would let `zip(*v)`-like code and `[*a, *v]` go on.
-- The iteration order of a set (7, 322) follows hashes, which are not
-  modeled for text.
-- Smaller groups: `id()` (5, 149; fastapi-guard's middleware state),
-  `getattr()` forms outside the subset (4, 123), `json.loads()` of a
-  value that is not text (7, 33), operators between two outside values
-  (4, 179), item assignment into an outside value (6, 189).
+  the two versions (13, 618 and 7, 84).
+- A method of the analyzed code called on an object whose class is not
+  known (12, 394): cashews' `ProxyBackend.get` calls
+  `self._target.get(...)` on a target set elsewhere with no annotation.
+  When every method of that name the call graph knows is unchanged
+  between the versions, a fingerprint of their code could make the call
+  one outside value, the same in both.
+- Comparing an outside value as a dict key, a set item or an item of a
+  container (12, 263), and the iteration order of a set (7, 340), which
+  follows hashes that are not modeled for text.
+- A generated stub value of the wrong kind (14, 68): an attribute looked
+  up on a number or `None` a stubbed call returned. Wiretap's and
+  CloakBrowser's `int / str` give the same error in both versions where a
+  stub of the right kind would run on.
+- Objects whose attributes are not known, in results (7, 208) or made
+  into text (7, 142): `f"{job}"` of an object one of whose attributes
+  came from outside.
+- `dict.update()` or `dict()` given an outside mapping (4, 213 and 3,
+  103; `cfg.update(yaml.safe_load(f))`): the result could be an outside
+  value that keeps the keys written before.
+- A class statement inside a function (3, 314): cashews'
+  `Cache.__init__`, slowapi's `Limiter`. Running it as a class of the
+  analyzed code scoped to the call would let the constructor finish.
+- Explore with many stub dimensions (PIDSMaker's `main_from_config`):
+  the 60 seconds run out before the questions are answered; a budget per
+  question rather than per round would spread them.
+- `pydantic_settings.BaseSettings` classes (2, 140 and 2, 104): fields
+  read from the environment, so their defaults are not constants.
+- Smaller groups: `json.loads()` of a value that is not text (7, 33),
+  the step budget (6, 122), whether an outside value has items (5, 112),
+  slice bounds from outside (5, 64), operators between two outside
+  values (4, 179).
 
 ## From the rerun of the 1667-repository pilot
 

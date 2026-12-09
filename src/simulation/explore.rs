@@ -982,12 +982,24 @@ fn record_fields(
     lits: &Literals,
     envs: &[&dyn SimEnv],
 ) -> Option<(RecordDef, Vec<Vec<Value>>)> {
-    let (env, def) = envs
+    let (env, mut def) = envs
         .iter()
         .find_map(|e| e.enums().record_def(class).map(|d| (*e, d.clone())))?;
     if RECORD_DEPTH.with(|d| d.get()) >= 2 {
         return None;
     }
+    // A field only one version has, with a default (`py_out_param: bool =
+    // False` added by the change): it keeps that default, so both versions
+    // build the same object, as a constructor parameter only one version
+    // takes does.
+    def.fields.retain(|f| {
+        !matches!(f.default, FieldDefault::Literal(_))
+            || envs.iter().all(|e| {
+                e.enums()
+                    .record_def(class)
+                    .is_none_or(|d| d.fields.iter().any(|g| g.name == f.name))
+            })
+    });
     RECORD_DEPTH.with(|d| d.set(d.get() + 1));
     let per: Option<Vec<Vec<Value>>> = def
         .fields
@@ -1644,7 +1656,31 @@ fn ctor_param_is_object(
     init: &StmtFunctionDef,
     param: &str,
 ) -> bool {
+    ctor_param_is_object_at(env, class, init, param, 0)
+}
+
+fn ctor_param_is_object_at(
+    env: &dyn SimEnv,
+    class: &str,
+    init: &StmtFunctionDef,
+    param: &str,
+    depth: u32,
+) -> bool {
     if object_use(init, param).is_object() {
+        return true;
+    }
+    // Handed on unchanged to a constructor the analyzed code shows
+    // (`super().__init__(resolver)`, `Logger(target, options)`) that uses
+    // it as an object.
+    if depth < 3
+        && ctor_param_passed_on(env, class, init, param)
+            .into_iter()
+            .any(|(owner, symbol, name)| {
+                env.function(&symbol).is_some_and(|(d, _, _)| {
+                    ctor_param_is_object_at(env, &owner, d, &name, depth + 1)
+                })
+            })
+    {
         return true;
     }
     let first = |d: &StmtFunctionDef| {
@@ -1680,6 +1716,122 @@ fn ctor_param_is_object(
         };
         first(d).is_some_and(|me| attribute_object_use(d, &me, &attr).is_object())
     })
+}
+
+/// Constructors `init` hands `param` to unchanged, as a whole argument:
+/// `super().__init__(..., param)`, `Base.__init__(self, param)` or
+/// `Other(x, options=param)` for a class the analyzed code shows. Each as
+/// (class owning that `__init__`, its symbol, the parameter name there).
+fn ctor_param_passed_on(
+    env: &dyn SimEnv,
+    class: &str,
+    init: &StmtFunctionDef,
+    param: &str,
+) -> Vec<(String, String, String)> {
+    struct Calls<'a> {
+        param: &'a str,
+        // (call target, positional index or keyword)
+        found: Vec<(&'a Expr, Result<usize, String>)>,
+    }
+    impl<'a> Visitor<'a> for Calls<'a> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            // Nested scopes do not run with the constructor.
+            if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Call(c) = expr {
+                let is_param = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == self.param);
+                let mut positional = true;
+                for (i, a) in c.arguments.args.iter().enumerate() {
+                    if matches!(a, Expr::Starred(_)) {
+                        positional = false;
+                    } else if positional && is_param(a) {
+                        self.found.push((&c.func, Ok(i)));
+                    }
+                }
+                for k in c.arguments.keywords.iter() {
+                    if let Some(name) = &k.arg
+                        && is_param(&k.value)
+                    {
+                        self.found.push((&c.func, Err(name.id.to_string())));
+                    }
+                }
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut calls = Calls {
+        param,
+        found: Vec::new(),
+    };
+    for stmt in &init.body {
+        calls.visit_stmt(stmt);
+    }
+    // The class that defines this `__init__` (`class` may inherit it).
+    let owner = env
+        .enums()
+        .find_method(class, "__init__")
+        .and_then(|(s, _)| s.rsplit_once('.').map(|(o, _)| o.to_owned()))
+        .unwrap_or_else(|| class.to_owned());
+    let module = env.enums().record_def(&owner).map(|r| r.module.clone());
+    let mut out = Vec::new();
+    for (func, at) in calls.found {
+        // (class whose `__init__` runs, whether `self` is an explicit argument)
+        let target = match func {
+            Expr::Attribute(a) if a.attr.id.as_str() == "__init__" => match a.value.as_ref() {
+                Expr::Call(s) if matches!(s.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super") => {
+                    env.enums()
+                        .record_def(&owner)
+                        .and_then(|r| r.bases.first().cloned())
+                        .map(|b| (b, false))
+                }
+                other => dotted(other).and_then(|parts| {
+                    let full = env.enums().resolve(module.as_deref()?, &parts)?;
+                    Some((full, true))
+                }),
+            },
+            other => dotted(other).and_then(|parts| {
+                let full = env.enums().resolve(module.as_deref()?, &parts)?;
+                Some((full, false))
+            }),
+        };
+        let Some((target, explicit_self)) = target else {
+            continue;
+        };
+        if env.enums().record_def(&target).is_none() {
+            continue;
+        }
+        let Some((symbol, _)) = env.enums().find_method(&target, "__init__") else {
+            continue;
+        };
+        let Some((d, _, _)) = env.function(&symbol) else {
+            continue;
+        };
+        let p = &d.parameters;
+        let name = match at {
+            Ok(i) => p
+                .posonlyargs
+                .iter()
+                .chain(p.args.iter())
+                .nth(if explicit_self { i } else { i + 1 })
+                .map(|x| x.parameter.name.id.to_string()),
+            Err(k) => p
+                .posonlyargs
+                .iter()
+                .chain(p.args.iter())
+                .chain(p.kwonlyargs.iter())
+                .find(|x| x.parameter.name.id.as_str() == k)
+                .map(|x| x.parameter.name.id.to_string()),
+        };
+        let Some(name) = name else { continue };
+        let owner = symbol
+            .rsplit_once('.')
+            .map_or(target.clone(), |(o, _)| o.to_owned());
+        out.push((owner, symbol, name));
+    }
+    out
 }
 
 /// The type a constructor parameter stored as `self.attr = param` is used
@@ -3054,6 +3206,17 @@ fn explore_round(
                             .or_else(|| infer_from_usage(d, &pname))
                             .or_else(|| ctor_param_usage(env, class, d, &pname));
                         let default = pd.default.as_deref().and_then(literal_default);
+                        // A default the code builds (`log_options=
+                        // Logger.Options()`) with nothing else to go by, or
+                        // for an object: the parameter keeps that default;
+                        // generated numbers would only raise made-up errors
+                        // in the constructor.
+                        if matches!(pd.default.as_deref(), Some(Expr::Call(_)))
+                            && (object || ty.is_none())
+                            && constructor_parameter_has_default(before, class, &pname)
+                        {
+                            continue;
+                        }
                         let generated = if object {
                             Some(vec![external_input(&pname)])
                         } else {

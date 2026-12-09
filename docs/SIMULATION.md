@@ -138,7 +138,9 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
 - `os.path` (`join`, `split`, `basename`, `dirname`, `splitext`,
   `normpath`, `isabs`), `os.fspath` and `os.sep`, `os.pathsep`,
   `os.linesep` and similar constants, with POSIX semantics: runs assume a
-  POSIX system, the same for both snapshots.
+  POSIX system, the same for both snapshots. The levels of `logging`
+  (`logging.INFO` is 20) and common `errno` codes are the ints CPython has
+  on Linux.
 - An attribute of an object assigned a value the run does not know is
   unknown only where something reads it (also through `getattr`, a call
   of it, or the object's repr, field equality or the run's result);
@@ -146,7 +148,9 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
 - The platform: `os.name` is `"posix"`, `sys.platform` is `"linux"`, the
   interpreter is CPython (module-level `if PYPY:`/`if WINDOWS:` blocks
   built from `hasattr(sys, "pypy_version_info")`, `sys.platform`,
-  `os.name`, `platform.system()` and such checks define nothing),
+  `os.name`, `platform.system()` and such checks define nothing) and not
+  a frozen executable (`getattr(sys, "frozen", False)` and `getattr(sys,
+  "_MEIPASS", None)` give the default),
   `sys.maxsize` is 2**63-1, and the environment starts empty:
   `os.environ` is a dict without keys (what the run stores in it is kept
   for the rest of the run) and `os.getenv(key, default)` reads it.
@@ -174,8 +178,9 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   annotations are not evaluated (unknown). `sys.exc_info()` inside an
   `except` block of the running function, and `(None, None, None)` at the
   entry. `__name__` is the module's name and `__file__` its path under
-  `/checkout`, the same in both versions; `__doc__` is the module's
-  docstring.
+  `/checkout`, the same in both versions; `__package__` is its package
+  (itself for a package's `__init__`, "" at the top level), and `__doc__`
+  the module's docstring.
 - The `six` package as on Python 3: `ensure_binary`, `ensure_str`,
   `ensure_text`, `b`, `u`, `iteritems`/`iterkeys`/`itervalues` and the
   `PY2`/`PY3`/type constants.
@@ -234,7 +239,11 @@ evaluated when the `def` runs; a method's default may name a constant of
 its class body, `prefix=default_prefix`, a default may compute with
 constants, `referer=BASE + "/"`, be `frozenset()` or `tuple()`, or name
 something imported from outside the analyzed code,
-`auth=USE_CLIENT_DEFAULT`, the outside value the body would read);
+`auth=USE_CLIENT_DEFAULT`, the outside value the body would read, or
+call a class of the analyzed code with literal arguments,
+`highlighter=ReprHighlighter()`, one object per run that every call using
+the default shares, as the object the `def` made is, or name a function or
+a class, `key=len`, `factory=dict`, `lock=threading.Lock`);
 call-site unpacking; decorators defined in
 the analyzed code and identity decorators (`functools.wraps`,
 `lru_cache`, ...). An entry's inputs go to its decorators' wrapper as
@@ -309,7 +318,8 @@ converters, `kw_only`, `init=False` and a hand-written `__init__`,
 classes whose `__init__` runs in the evaluator, properties and setters,
 static and class methods, class constants, inheritance,
 `isinstance`, and custom `__eq__`, `__lt__`, `__str__`, `__repr__`,
-`__bool__`, `__len__`, `__getitem__`, `__contains__`, arithmetic dunders
+`__bool__`, `__len__`, `__getitem__` (a slice `obj[a:b]` passes a `slice`
+object), `__contains__`, arithmetic dunders
 (with reflection and `NotImplemented`), `total_ordering`. A class that
 defines `__getattr__` (a proxy, a router that answers any method name)
 calls it for an attribute or method the usual lookup does not find, as
@@ -385,8 +395,20 @@ imports (also through a package that re-exports it), not every name
 spelled the same. A method that only reads a dict, list or set built by
 a literal or comprehension (`TASKS.items()`), any method of an immutable
 value (a compiled pattern, a `pathlib` path, text, numbers, a tuple) and
-the body of `if __name__ == "__main__":` change nothing at import time. The report bundle
-carries the modules those expressions need.
+the body of `if __name__ == "__main__":` change nothing at import time.
+`try: name` / `except NameError: name = {}` binds the name in the handler
+when nothing in the module binds it before (or through `global`,
+`globals()` or `exec`), and a standard-library module imported under a
+version check in `try: ... except ImportError:` (`if sys.version_info >=
+(3, 11): import tomllib`) is a value from outside, since which import runs
+depends on the Python version.
+Building an object of a class of the analyzed code at import time
+(`pool = Pool()`) runs `__new__`, `__init__`, `__post_init__` and the
+methods they use on `self`, so only what those change counts; every method
+counts when a method is called on the object at import time, when the
+object is used then other than through an attribute (`register(pool)`,
+`with pool:`), or when one of those methods passes `self` on. The report
+bundle carries the modules those expressions need.
 
 Modules of the analyzed code are values (`token_module = block_token`,
 `token_module.add_token(t)`, `mod.__name__`); assigning a module
@@ -405,6 +427,12 @@ calling it or one of its methods, is an external value (see below), and
 `isinstance()` on it is a question; no answer is invented. A parameter
 without a type that the code calls, or whose attributes no builtin type
 has, gets such an object even when no attribute can be given a value.
+The object of an instance method is built with its class's constructor,
+each constructor parameter varied the same way; a parameter that
+`__init__` hands on unchanged to `super().__init__` or to another class
+of the analyzed code is typed by how that constructor uses it, and one
+whose default calls something (`options=Options()`) keeps that default
+when nothing else tells its type.
 `isinstance()` of a builtin value against a standard-library class outside
 its hierarchy (`io.TextIOBase`, `pathlib.Path`) is False, and against the
 `numbers` ABCs it follows the numeric tower; such classes are values, so
@@ -468,7 +496,10 @@ the methods of the class it is annotated with (`game.is_complete()` for
 `game: Game`), on the attributes it has; where several classes of the
 analyzed code have that name, only a method they all share. A method
 that ends UNKNOWN on it is still a call Explore may stub in a later
-round.
+round. A method of the analyzed code that the call graph gives as the
+only target of a call on another value from outside (`cpu.mb.setitem(a,
+v)` with `cpu` an input without an annotation) runs on that value the
+same way, reading its attributes from outside.
 A case left UNKNOWN although both runs ended (results not comparable, a
 replaced outside dependency, questions that do not fit together, a stub
 of the wrong kind) says which rule applied in `unknown_reason`. Two
@@ -665,7 +696,10 @@ field with `default_factory=list` or `dict` holds a fresh empty one.
 `__import__("threading")` with the literal name of
 a standard-library module is that module, and a call of a
 standard-library function that the call graph gave no target follows the
-import.
+import. A name the module imports in `try:` and again in `except
+ImportError:` (`from urllib.parse import urlparse` / `from urlparse import
+urlparse`), for which the call graph gives both targets, calls the one the
+import that runs binds.
 `asyncio.to_thread(f, *args)`, `anyio.to_thread.run_sync(f, *args)`,
 `run_in_threadpool(f, ...)` (Starlette, FastAPI) and
 `loop.run_in_executor(None, f, *args)` of the event loop give an

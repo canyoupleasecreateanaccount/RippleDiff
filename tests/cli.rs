@@ -5565,11 +5565,50 @@ fn exploration_types_constructor_parameters_from_attribute_use() {
 }
 
 #[test]
+fn exploration_follows_constructor_parameters_handed_on() {
+    // `resolver` goes to `super().__init__`, which calls `resolver.resolve`;
+    // `log` defaults to `Options()` and goes to `Logger`, which reads
+    // `options.align`. Numbers for either would only make the constructor
+    // raise: Explore passes an outside object and keeps the default.
+    let before = "class Options:\n    def __init__(self, align=1):\n        self.align = align\n\n\nclass Logger:\n    def __init__(self, options):\n        self.width = options.align\n\n\nclass Base:\n    def __init__(self, resolver):\n        self.target = resolver.resolve(self)\n\n\nclass Op(Base):\n    def __init__(self, resolver, log=Options()):\n        super().__init__(resolver)\n        self.log = Logger(log)\n\n    def pad(self, n):\n        return n + self.log.width\n";
+    let after = before.replace("n + self.log.width", "n * self.log.width");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.Op.pad")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert_eq!(ex["counts"]["same_error"], 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}
+
+#[test]
 fn module_name_and_file_are_known() {
-    // `__name__` is the module's name and `__file__` its path under
-    // `/checkout`.
-    let before =
-        "import os\n\n\ndef where(k):\n    return __name__, os.path.basename(__file__), k\n";
+    // `__name__` is the module's name, `__file__` its path under
+    // `/checkout`, and `__package__` its package ("" at the top).
+    let before = "import os\n\n\ndef where(k):\n    return __name__, os.path.basename(__file__), __package__, k\n";
     let after = before.replace(", k\n", ", k + 1\n");
     let repo = scenario_repo(before, &after);
     let out = tempfile::tempdir().unwrap();
@@ -5595,7 +5634,7 @@ fn module_name_and_file_are_known() {
         .find(|e| e["entry"] == "m.where")
         .unwrap();
     assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
-    assert!(text.contains("('m', 'm.py', "), "{ex:#}");
+    assert!(text.contains("('m', 'm.py', '', "), "{ex:#}");
 }
 
 #[test]
@@ -8803,6 +8842,21 @@ fn methods_of_an_unbuilt_self_name_the_constructor_cause() {
     assert!(text.contains("statement ClassDef"), "{entry}");
 }
 
+/// A method of the analyzed code that the call graph found as the one
+/// target of a call on a value from outside (`cpu.mb.setitem(i, v)` with
+/// `cpu` an input and `mb` set from a `Board`) runs on that value.
+#[test]
+fn methods_resolved_on_outside_values_run() {
+    let before = "class Board:\n    def __init__(self):\n        self.cpu = Cpu(self)\n\n    def setitem(self, i, v):\n        if i > 10:\n            return v * 2\n        return v\n\n\nclass Cpu:\n    def __init__(self, mb):\n        self.mb = mb\n\n    def step(self, i: int, v: int):\n        return op(self, i, v)\n\n\ndef op(cpu, i: int, v: int):\n    return cpu.mb.setitem(i, v) + 1\n";
+    let after = before.replace("v * 2", "v * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.op");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+}
+
 /// `isinstance(x, IntEnum)` is true for a member of a class built on
 /// `IntEnum` only, not for an int or a member of an `(int, Enum)` class.
 #[test]
@@ -8937,6 +8991,21 @@ fn getattr_hooks_answer_missing_attributes() {
     }
 }
 
+/// A dataclass field that only the new version has, with a default, is
+/// left at that default in the inputs Explore builds, so both versions
+/// get the same object; it made every case UNKNOWN ("Spec has no field
+/// 'out'").
+#[test]
+fn record_fields_only_one_version_has_keep_their_default() {
+    let before = "from dataclasses import dataclass\n\n\n@dataclass\nclass Spec:\n    name: str\n    n: int = 1\n\n\ndef size(spec: Spec, k: int):\n    return spec.n * k\n";
+    let after = "from dataclasses import dataclass\n\n\n@dataclass\nclass Spec:\n    name: str\n    n: int = 1\n    out: bool = False\n\n\ndef size(spec: Spec, k: int):\n    return 0 if spec.out else spec.n * k + 1\n";
+    let out = explore_ok(before, after);
+    let entry = explored(out.path(), "m.size");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
 /// A module-level dict, list or object changed by top-level statements
 /// of its module after it is bound (`SPECS.update({...})`, `SPECS[k] =
 /// v`, `limiter.reset()` in a `try`) is computed, then changed by them in
@@ -8960,6 +9029,257 @@ fn module_names_changed_at_import_time_are_run() {
         );
         assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
     }
+}
+
+/// An object a class of the standard library makes from a function of the
+/// analyzed code (`threading.Thread(target=self._run)`) is still an object
+/// from outside: `.start()` on it is an outside call, not a method of the
+/// analyzed code the call graph guessed by its name.
+#[test]
+fn objects_standard_library_classes_make_from_functions_are_outside() {
+    let before = "import threading\n\n\nclass Prep:\n    def _run(self, check):\n        self.ok = check\n\n    def start(self, check: int):\n        threading.Thread(target=self._run, args=(check,), daemon=True).start()\n        return check * 2\n";
+    let after = before.replace("check * 2", "check * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.Prep.start");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// `logging.INFO` and the other levels, and common `errno` codes, are
+/// the ints CPython has on Linux, also as defaults.
+#[test]
+fn logging_levels_and_errno_codes_are_ints() {
+    let before = "import errno\nimport logging\n\n\ndef log(message: str, level: int = logging.INFO):\n    if level >= logging.WARNING:\n        return \"warn: \" + message\n    return message\n\n\ndef run(n: int):\n    return log(str(n * 2)), log(\"x\", logging.ERROR), errno.ENOENT\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.run");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!("('{}', 'warn: x', 2)", n * 2);
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// A default that calls a class of the analyzed code
+/// (`highlighter=Highlighter()`) is one object made when the `def` runs,
+/// shared by every call that uses it.
+#[test]
+fn defaults_that_call_a_class_are_one_shared_object() {
+    let before = "class Highlighter:\n    def __init__(self, prefix=\"<\"):\n        self.prefix = prefix\n        self.calls = 0\n\n    def mark(self, text):\n        self.calls += 1\n        return self.prefix + text\n\n\ndef show(text: str, n: int, highlighter=Highlighter()):\n    return highlighter.mark(text * n), highlighter.calls\n\n\ndef twice(n: int):\n    return show(\"a\", n), show(\"b\", n)\n\n\nclass Config:\n    def __init__(self):\n        self.size = 3\n\n\ndef sized(n: int, cfg=Config()):\n    return cfg.size * n\n";
+    let after = before
+        .replace("text * n", "text * (n + 1)")
+        .replace("cfg.size * n", "cfg.size + n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.sized");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let entry = explored(out.path(), "m.twice");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let rep = |t: &str| t.repeat(n.max(0) as usize);
+        let want = format!("(('<{}', 1), ('<{}', 2))", rep("a"), rep("b"));
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// An object built at import time runs its constructor methods only:
+/// another method that changes a module name (`CONFIG.redirects.update`)
+/// does not make that name unknown, unless it is called at import time.
+#[test]
+fn objects_built_at_import_time_run_their_constructors_only() {
+    let before = "class Config:\n    def __init__(self):\n        self.size = 4\n        self.redirects = {2: \"a\"}\n\n\nCONFIG = Config()\n\n\nclass Pool:\n    def __init__(self):\n        self.items = []\n        self._setup()\n\n    def _setup(self):\n        self.items.append(1)\n\n    def get(self, k):\n        CONFIG.redirects.update({k: \"b\"})\n        return CONFIG.redirects.get(k)\n\n\npool = Pool()\n\n\ndef size(n: int):\n    return CONFIG.size * n, len(pool.items)\n";
+    let after = before.replace("CONFIG.size * n", "CONFIG.size + n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.size");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!("({}, 1)", 4 * n);
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+    // `pool.get(3)` at import time may change `CONFIG`, and so may a
+    // function `pool` is passed to then.
+    for line in [
+        "pool.get(3)\n",
+        "\n\ndef register(p):\n    return p.get(4)\n\n\nregister(pool)\n",
+    ] {
+        let called = before.replace("pool = Pool()\n", &format!("pool = Pool()\n{line}"));
+        let after = called.replace("CONFIG.size * n", "CONFIG.size + n");
+        let out = explore_ok(&called, &after);
+        let entry = explored(out.path(), "m.size");
+        assert!(entry["counts"]["unknown"].as_u64().unwrap() > 0, "{entry}");
+    }
+}
+
+/// Module names bound by the handler of `try: name` / `except NameError:`
+/// when nothing binds `name` before, or by a version-guarded standard
+/// library import in `try: ... except ImportError:`, are module values;
+/// `iter` is a builtin function value.
+#[test]
+fn module_names_bound_by_name_error_probes_and_guarded_imports() {
+    let before = "import sys
+
+try:
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+except ImportError:
+    tomllib = None
+
+try:
+    socket_map
+except NameError:
+    socket_map = {}
+
+
+def pick(kind):
+    if kind == 1:
+        return iter
+    return len
+
+
+def run(n: int):
+    f = pick(1)
+    return len(socket_map), tomllib is None, list(f([n, n * 2]))
+";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.run");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    // Which `tomllib` loads depends on the Python version, so `tomllib is
+    // None` is a question about the environment.
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let got = k["before"]["result"]["repr"].as_str().unwrap();
+        assert!(got.starts_with("(0, "), "{k}");
+        assert!(got.ends_with(&format!(", [{}, {}])", n, n * 2)), "{k}");
+    }
+    // A function that may bind the name (`global socket_map`) keeps it
+    // unknown.
+    let bound = before.replace(
+        "def pick(kind):",
+        "def reset():\n    global socket_map\n    socket_map = {1: 2}\n\n\ndef pick(kind):",
+    );
+    let after = bound.replace("n * 2", "n * 3");
+    let out = explore_ok(&bound, &after);
+    let entry = explored(out.path(), "m.run");
+    assert!(entry["counts"]["unknown"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A default that names a function or a class (`key=len`,
+/// `factory=dict`, `parser=parse_line`, `lock=threading.Lock`) is what the
+/// name holds when the `def` runs.
+#[test]
+fn defaults_that_name_functions_and_classes_are_known() {
+    let before = "import threading\n\n\ndef parse_line(s):\n    return s.strip()\n\n\nclass Store:\n    def __init__(self, factory=dict, lock=threading.Lock):\n        self.data = factory()\n        self.lock = lock\n\n    def put(self, k, v):\n        self.data[k] = v\n        return len(self.data)\n\n\ndef apply(items, key=len, parser=parse_line):\n    return sorted((parser(x) for x in items), key=key)\n\n\ndef run(n: int):\n    s = Store()\n    return s.put(\"a\", n * 2), apply([\" bb \", \"a \", \" ccc\"]), n * 2\n";
+    let after = before.replace("n * 2\n", "n * 3\n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.run");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!("(1, ['a', 'bb', 'ccc'], {})", n * 2);
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// A call the call graph gives two targets for, because the module
+/// imports the name in `try:` and again in `except ImportError:`
+/// (`urllib.parse.urlparse` or Python 2's `urlparse.urlparse`), calls the
+/// one the import that runs binds.
+#[test]
+fn calls_through_guarded_imports_take_the_import_that_runs() {
+    let before = "try:\n    from urllib.parse import urlparse\n    from urllib.request import Request\nexcept ImportError:\n    from urlparse import urlparse\n    from urllib2 import Request\n\n\ndef host(url: str, n: int):\n    Request(\"http://example.com/a\")\n    return urlparse(\"http://example.com/a\").netloc, n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.host");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!(
+            "(<external urllib.parse.urlparse('http://example.com/a')#1.netloc>, {})",
+            n * 2
+        );
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// `obj[a:b]` on an object of the analyzed code passes a `slice` to its
+/// `__getitem__`.
+#[test]
+fn slices_reach_getitem_of_analyzed_classes() {
+    let before = "class Buf:\n    def __init__(self, data):\n        self.data = data\n\n    def __getitem__(self, key):\n        if isinstance(key, slice):\n            return Buf(self.data[key])\n        return self.data[key]\n\n    def __len__(self):\n        return len(self.data)\n\n\ndef run(n: int):\n    b = Buf([1, 2, 3, 4, 5])\n    return len(b[1:n]), b[0] * n\n";
+    let after = before.replace("b[0] * n", "b[0] + n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.run");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let stop = if n < 0 { (n + 5).max(0) } else { n.min(5) };
+        let want = format!("({}, {})", (stop - 1).max(0), n);
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// `getattr` on a module: a name of a module of the analyzed code, its
+/// default for a name the module does not bind, and no `sys.frozen` or
+/// `sys._MEIPASS` (runs are not a frozen executable).
+#[test]
+fn getattr_on_modules_reads_their_names() {
+    let repo = Repo::new();
+    repo.write("settings.py", "DEBUG = True\nLIMIT = 3\n");
+    let before = "import sys\n\nimport settings\n\n\ndef run(n: int):\n    frozen = getattr(sys, \"frozen\", False)\n    bundle = getattr(sys, \"_MEIPASS\", None)\n    limit = getattr(settings, \"LIMIT\", 10)\n    port = getattr(settings, \"PORT\", 8080)\n    return frozen, bundle, hasattr(sys, \"frozen\"), limit * n, port\n";
+    repo.write("m.py", before);
+    repo.commit("before");
+    repo.write("m.py", &before.replace("limit * n", "limit + n"));
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let entry = explored(out.path(), "m.run");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!("(False, None, False, {}, 8080)", 3 * n);
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// `kernel[grid](...)` of a function a decorator from outside replaced
+/// (`@triton.jit`) indexes what the decorator made, not the function: no
+/// made-up `TypeError: 'function' object is not subscriptable`.
+#[test]
+fn functions_replaced_by_outside_decorators_are_not_plain_functions() {
+    let before = "import triton\n\n\n@triton.jit\ndef kernel(x):\n    return x\n\n\ndef launch(n: int):\n    kernel[(n,)](n)\n    return n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.launch");
+    let text = entry.to_string();
+    assert!(!text.contains("not subscriptable"), "{entry}");
+    assert_eq!(entry["counts"]["same_error"], 0, "{entry}");
 }
 
 /// Outside text (`str(task_id)`) is a str: never None, never equal to a

@@ -474,7 +474,8 @@ one list for the run. Plain int and bytes constants of `os`, `io`,
 
 A case whose made-up stub value has the wrong kind (a number for a call
 whose result the code uses as an object, so the run raises
-`AttributeError` or `TypeError` about it) runs again with an object
+`AttributeError` or `TypeError` about it, also when a generator the run
+returns raises it after its items) runs again with an object
 placeholder for that stub; only if it still fails that way is it UNKNOWN.
 Iterating, indexing or calling such a number or None, or using it as an
 index (`TypeError: 'int' object is not iterable`, `slice indices must be

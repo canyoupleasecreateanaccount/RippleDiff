@@ -3878,7 +3878,7 @@ fn explore_round(
             wrong_kind_error(r)
                 && used
                     .iter()
-                    .any(|name| match r.reason.as_deref().and_then(wrong_kind_type) {
+                    .any(|name| match side_exception(r).and_then(wrong_kind_type) {
                         Some(ty) => stub_raw.get(name).is_none_or(|v| holds_type(v, ty, 0)),
                         None => true,
                     })
@@ -4020,13 +4020,13 @@ fn explore_round(
 /// An AttributeError for a method a number, a bool, None, a str or a
 /// container lacks: what a made-up stub value of the wrong kind gives.
 fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
-    r.status == RunStatus::Error
-        && r.reason.as_deref().is_some_and(|reason| {
-            let scalar = ["'int'", "'float'", "'bool'", "'NoneType'"];
-            let builtin = ["'str'", "'list'", "'dict'", "'tuple'", "'set'"];
-            builtin.iter().any(|t| {
-                reason.starts_with(&format!("AttributeError: {t} object has no attribute"))
-            }) || scalar.iter().any(|t| {
+    side_exception(r).is_some_and(|reason| {
+        let scalar = ["'int'", "'float'", "'bool'", "'NoneType'"];
+        let builtin = ["'str'", "'list'", "'dict'", "'tuple'", "'set'"];
+        builtin
+            .iter()
+            .any(|t| reason.starts_with(&format!("AttributeError: {t} object has no attribute")))
+            || scalar.iter().any(|t| {
                 reason.starts_with(&format!("AttributeError: {t} object has no attribute"))
                     || [
                         "is not iterable",
@@ -4036,12 +4036,27 @@ fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
                     ]
                     .iter()
                     .any(|tail| reason.starts_with(&format!("TypeError: {t} object {tail}")))
-            }) || reason.starts_with("TypeError: slice indices must be integers")
-                || ["float", "NoneType"].iter().any(|t| {
-                    reason.starts_with("TypeError: ")
-                        && reason.ends_with(&format!("indices must be integers or slices, not {t}"))
-                })
-        })
+            })
+            || reason.starts_with("TypeError: slice indices must be integers")
+            || ["float", "NoneType"].iter().any(|t| {
+                reason.starts_with("TypeError: ")
+                    && reason.ends_with(&format!("indices must be integers or slices, not {t}"))
+            })
+    })
+}
+
+/// The exception a side ended with: its error, or what a generator it
+/// returned raised after its items (`<generator object f> yielding 1, then
+/// raising TypeError: ...`), which is the same error read later.
+fn side_exception(r: &crate::model::SideRun) -> Option<&str> {
+    match r.status {
+        RunStatus::Error => r.reason.as_deref(),
+        RunStatus::Value => {
+            let res = r.result.as_ref().filter(|v| v.ty == "generator")?;
+            res.repr.rsplit_once("raising ").map(|(_, e)| e)
+        }
+        _ => None,
+    }
 }
 
 /// The used stubs (not fixed ones, not answers to questions) whose values
@@ -4057,7 +4072,7 @@ fn wrong_kind_suspects(
         if !wrong_kind_error(r) {
             continue;
         }
-        let ty = r.reason.as_deref().and_then(wrong_kind_type);
+        let ty = side_exception(r).and_then(wrong_kind_type);
         for c in &r.stub_calls {
             if fixed_stubs.contains_key(&c.callee) || c.callee.starts_with('?') {
                 continue;
@@ -4301,6 +4316,42 @@ fn questions_differ(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_generator_that_raises_a_wrong_kind_error_counts_as_one() {
+        use crate::languages::python::value::GenEnd;
+        let side = |end: GenEnd| crate::model::SideRun {
+            status: RunStatus::Value,
+            result: Some(crate::model::TypedValue::of(&Value::generator(
+                "tracks",
+                Vec::new(),
+                end,
+            ))),
+            reason: None,
+            bindings: Vec::new(),
+            cells: Vec::new(),
+            stub_calls: Vec::new(),
+            diagnostics: Vec::new(),
+            unknown_calls: Vec::new(),
+            steps: 0,
+            questions: Vec::new(),
+            facts: Vec::new(),
+        };
+        let raising = side(GenEnd::Raise(
+            "TypeError".into(),
+            "'float' object is not iterable".into(),
+        ));
+        assert!(wrong_kind_error(&raising));
+        assert_eq!(
+            side_exception(&raising).and_then(wrong_kind_type),
+            Some("float")
+        );
+        assert!(!wrong_kind_error(&side(GenEnd::Done)));
+        assert!(!wrong_kind_error(&side(GenEnd::Raise(
+            "ValueError".into(),
+            "bad".into()
+        ))));
+    }
 
     #[test]
     fn combinations_are_complete_when_small_and_cover_every_value_when_large() {

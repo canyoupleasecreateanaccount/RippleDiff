@@ -4,6 +4,36 @@ Ideas and known gaps after v0.6, roughly by priority. Each item says why
 it matters; nothing here is promised. Pilots that found an item are in
 [PILOT.md](PILOT.md).
 
+## Next: a larger pilot base and faster runs
+
+- A base of 10,000 pull-request commits. The pilots now hold 3,491
+  commits of 1,767 repositories, one list with repository, commit,
+  source root and the pilot it came from, so that every build is
+  compared on the same commits. Ten thousand would add kinds of code
+  the base has little of (Django and Flask applications, data pipelines,
+  command-line tools, scientific libraries), keep a fixed sample of
+  about 500 commits for quick checks between rounds, and keep the list
+  in the repository (`research/` or a release asset) rather than in a
+  scratch directory.
+- Faster runs. The full rerun takes about two and a half hours with four
+  runs at a time (median 3.8 s, 90th percentile 43 s, 51 runs cut at
+  150 s), and one run uses a single thread:
+  - Explore runs the cases of a function one after another, and each
+    case runs both versions afresh, so cases (and the two versions of a
+    case) are independent and could run on several threads. Values use
+    `Rc` and per-run state is thread-local, so each thread would build
+    its own values while the parsed snapshots, value flow and class
+    index are shared read-only (`Arc`).
+  - PyCG for the base and head commits, and the indexing of the two
+    snapshots, are independent too; long runs (vllm, astropy) spend most
+    of their time there.
+  - More runs at a time need less memory per run: the static phase peaks
+    at about 7 GB on the largest repositories (see "From the rerun of
+    the 1667-repository pilot" below).
+  - Between rounds only the simulator changes: the pilot driver could
+    keep fetched commits and the static phase (PyCG results, snapshots)
+    and rerun only exploration, and skip commits with no Python change.
+
 ## Usefulness on real pull requests
 
 From an outside review on three pull requests of an ML service (FastAPI,

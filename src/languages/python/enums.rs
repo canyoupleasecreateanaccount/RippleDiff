@@ -334,6 +334,16 @@ pub struct RecordDef {
     pub annotations: BTreeMap<String, String>,
 }
 
+impl RecordDef {
+    /// A dataclass whose body defines `__init__`: `dataclasses` keeps that
+    /// method and generates none, so objects are built by it (and no
+    /// `__post_init__` runs), while `==`, `repr` and `fields()` still
+    /// follow the fields.
+    pub fn own_init(&self) -> bool {
+        self.kind == RecordKind::Dataclass && !self.attrs && self.methods.contains_key("__init__")
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AttrsStyle {
     /// `@attr.s`: fields are `attr.ib()` unless `auto_attribs=True`.

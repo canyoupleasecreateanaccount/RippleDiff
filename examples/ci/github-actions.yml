@@ -33,7 +33,7 @@ jobs:
       - name: Install RippleDiff (pinned)
         # A pinned release from PyPI: the wheel holds the executable and
         # needs neither Rust nor Node. Update the version on purpose.
-        run: pip install ripplediff==0.6.0
+        run: pip install ripplediff==0.7.0
         # Or build an unreleased commit you reviewed:
         # run: cargo install --locked --git https://github.com/canyoupleasecreateanaccount/RippleDiff --rev REVIEWED_COMMIT ripplediff
 

@@ -3146,7 +3146,7 @@ fn explore_round(
             .iter()
             .find_map(|e| e.enums().record_def(class).cloned());
         match def {
-            Some(def) if def.kind != RecordKind::Plain => {
+            Some(def) if def.kind != RecordKind::Plain && !def.own_init() => {
                 let Some((def, per)) = record_fields(class, &lits, &[after, before]) else {
                     return Ok(skipped(format!(
                         "fields of {class} have types outside the simulation subset"

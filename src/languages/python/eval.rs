@@ -10066,7 +10066,7 @@ impl<'s> Interp<'s> {
             // known either: no value-level rule applies.
             custom: self.snap.enums().is_custom(class) || self.outside_base(class).is_some(),
         });
-        if def.kind == RecordKind::Plain {
+        if def.kind == RecordKind::Plain || def.own_init() {
             let init = self
                 .snap
                 .enums()

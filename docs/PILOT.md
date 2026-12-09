@@ -718,3 +718,82 @@ functions in all six builds, the UNKNOWN share went from 26.88% to
 of an earlier round was lost in the last one.
 
 The largest root causes left are in [BACKLOG.md](BACKLOG.md).
+
+## Full rerun for 0.7.0: 1,767 projects, 3,491 commits
+
+Every commit of the pilots, the 3,291 of the rerun above and the 200 of
+the FastAPI and ML pilot, against its parent with `--explore`, 150 s per
+run and four runs at a time. The first column is the rerun above after
+its fixes, the second the build after the FastAPI and ML rounds (it ran
+on all commits first), the third the build with what that run showed
+missing (see the changelog: constructor parameters handed on, call
+defaults kept, generators that raise a wrong-kind error about a stub).
+
+| | Rerun above | After the FastAPI and ML rounds | With the fixes from that run |
+|---|---|---|---|
+| Commits run | 3,290 | 3,491 | 3,491 |
+| Finished (exit code 0) | 3,244 | 3,440 | 3,450 |
+| Timeouts at 150 s | 43 | 51 | 41 |
+| Killed (out of memory) | 3 | 0 | 0 |
+| Median / 90th percentile | 2.4 s / 31 s | 3.8 s / 43 s | 3.8 s / 42 s |
+| Functions explored | 47,414 | 59,992 | 60,335 |
+| Explored cases | 2,422,042 | 3,090,136 | 3,111,484 |
+| UNKNOWN share | 41.4% | 29.9% | 29.5% |
+| Same / same-error cases | 517,610 / 887,547 | 884,622 / 1,259,113 | 903,703 / 1,265,714 |
+| Output / error changed cases | 4,719 / 2,928 | 8,825 / 4,833 | 9,110 / 4,955 |
+| Runs with output or error findings | 274 | 386 | 393 |
+| Runs with changes and no exploration | 641 | 423 | 413 |
+
+On the 3,233 commits that finished in all three runs, UNKNOWN went from
+41.4% to 30.2% and 29.8%, output/error changed cases from 4,716/2,928 to
+7,523/4,683 and 7,805/4,805, and runs with findings from 273 to 363 and
+369. By pilot, the last build leaves 29.5% UNKNOWN on the 959 commits of
+the 500-repository pilot, 33.5% on the 306 of the regression suite,
+30.3% on the 216 of the 110 libraries, 29.0% on the 1,810 of the
+1,000-repository pilot and 23.5% on the 200 FastAPI and ML commits (new
+code counted; the tables of that pilot leave it out). Runs killed for
+memory in a batch of four were rerun alone: two finished, six reached
+the 150 s limit (vLLM, GPTQModel, openmed, graalpython, skylos, lcm-x).
+
+The findings each build added or lost against the one before were
+checked against the code:
+
+- Real changes the FastAPI and ML rounds found in the older pilots:
+  gcsa, WeasyPrint, Byparr, PyStormTracker, Transformers4Rec,
+  build123d-mcp, NanoVNA, BypassAIGC, MisakaNet, WatermarkRemover, and
+  waitress's `HTTPChannel.readable`.
+- Added by the last fixes, all real: lsassy's `write_credentials` and
+  connexion's `example_response` (the input `self` could not be built
+  before), wandb's `api_to_app_url` and `_ces_base_url` (the commit makes
+  CoreWeave Forge the default server, so `api.wandb.ai` maps to
+  `forge.coreweave.com/wandb`), AiSOC's `_alert_status_for_case` (the
+  status table now uses the new case statuses), iPhone-use's
+  `ScreenHub.frame` (adds `pause_reason`), and xiaogpt's
+  `Config.__post_init__`, a regression the commit introduced:
+  `self.api_base.endswith(...)` raises `AttributeError` with the default
+  `api_base=None`.
+- False, and fixed: tcrm's `loadTracksFromFiles`, a generator that
+  raised a wrong-kind `TypeError` about a stub after its items, and rlm's
+  `PrimeREPL.__init__` and `load_context`, where a `@dataclass` with its own `__init__` was
+  built from its fields (`REPLResult(..., rlm_calls=...)` raised a
+  made-up `TypeError`).
+- Lost and right to be: Ombre-Brain's `_normalize_import_metadata` is a
+  real change, but its result is now compared with an input whose
+  attribute an outside call set, which the conservative rule makes
+  UNKNOWN; one of vall-e's ten error changes in `TextTokenizer.__init__`
+  is UNKNOWN, now that `self` keeps its default separator.
+- Of little value: authlib and Blender extensions show changed errors
+  only because Explore gave a number to a field the code uses as an
+  object (see BACKLOG.md).
+
+The dataclass fix came after this run, so the release build was run
+again on 610 of the commits: the 310 with findings in either run and 300
+others picked at random. It loses only rlm's two entries, whose 30 cases
+all came from the made-up `TypeError`, and changes no other finding.
+On the functions explored by both builds the UNKNOWN share goes from
+27.35% to 27.29%: false same errors such as pytest's
+`CallInfo.__init__() got an unexpected keyword argument 'result'` (a
+dataclass with its own `__init__`) are gone, and some of those cases now
+run on and stop at an unknown value. Counted over everything each build
+explored in its 60 s budget the share is 27.3% and 27.4%, since the two
+builds did not explore quite the same functions.

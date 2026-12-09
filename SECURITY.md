@@ -22,4 +22,4 @@ Out of scope: the documented fact that reports contain source code and values fr
 
 ## Supported versions
 
-Before 1.0, fixes go into the next release: only the latest version on PyPI and the latest commit on the default branch are supported. Release files carry a build provenance attestation (`gh attestation verify FILE --repo canyoupleasecreateanaccount/RippleDiff`), from the first release after 0.6.0.
+Before 1.0, fixes go into the next release: only the latest version on PyPI and the latest commit on the default branch are supported. Release files carry a build provenance attestation (`gh attestation verify FILE --repo canyoupleasecreateanaccount/RippleDiff`), from 0.7.0 on.

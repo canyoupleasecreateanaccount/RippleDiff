@@ -309,7 +309,9 @@ ParseError(ValueError)`, matched by `except` through their bases), `@dataclass` 
 `frozen`, `order`, defaults including tuples of literals and a
 `field(default_factory=f)` with `f` of the analyzed code, a
 standard-library function (`time.time`) or a lambda without parameters
-(run in its module), called once per object, `__post_init__`), `attrs` classes
+(run in its module), called once per object, `__post_init__`; a
+dataclass that defines `__init__` is built by that `__init__`, without
+`__post_init__`, as in CPython), `attrs` classes
 (`@define`, `@frozen`, `@mutable`, `@attr.s` with `attr.ib()` or
 `auto_attribs`: defaults, `factory=`/`Factory(...)`, `__attrs_post_init__`,
 `__init__` parameters without the leading underscore, slots; validators,

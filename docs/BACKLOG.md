@@ -1,6 +1,6 @@
 # Backlog
 
-Ideas and known gaps after v0.6, roughly by priority. Each item says why
+Ideas and known gaps after v0.7, roughly by priority. Each item says why
 it matters; nothing here is promised. Pilots that found an item are in
 [PILOT.md](PILOT.md).
 
@@ -33,6 +33,54 @@ it matters; nothing here is promised. Pilots that found an item are in
   - Between rounds only the simulator changes: the pilot driver could
     keep fetched commits and the static phase (PyCG results, snapshots)
     and rerun only exploration, and skip commits with no Python change.
+
+## From the full rerun for 0.7.0
+
+3,491 runs, 3,111,484 explored cases, 29.5% of them UNKNOWN (about
+918,000); the numbers are in [PILOT.md](PILOT.md). The first causes,
+grouped by their text with names and numbers left out (cases, runs):
+
+- A comparison rule, with both versions finished (97,000, 1,170): the
+  versions call different outside functions, so generated stubs do not
+  fit both (23,900); results hold outside values computed from code of
+  the analyzed code (14,900) or made after different outside calls
+  (13,600); the versions ask about different outside values (14,600);
+  results hold functions whose behavior cannot be compared (11,500).
+  Each rule could be narrowed where the other version's calls are known
+  to be pure or unchanged.
+- A name that is neither a local nor a module constant (24,200, 287;
+  GRiD's `_core` in `RobotHandle.__init__`), and a module-level name
+  that may change at import time (19,000, 186).
+- Calls with several possible targets (23,900, 350 counting callees that
+  stopped on them) and unresolved call targets (6,700, 143).
+- A parameter default that is not a literal or a constant (12,800,
+  190).
+- A method called on an object the run does not have ("needs an
+  object", 15,600, 300).
+- Unsupported classes: a custom `__setattr__` (5,700, 34), an
+  unsupported base class (4,500, 33), a custom `__new__` (4,400, 37),
+  `type.__init__` through a metaclass (7,200, 50), `__mro__` (3,000, 8),
+  `__module__` (4,200, 6), a class decorator outside the subset (2,200,
+  20), dataclass `slots=True` (2,100, 18).
+- Decorators outside the subset (11,400, about 100), boundary calls
+  without a stub (11,000, about 240), standard-library names that are not values
+  (7,400, 80), the step budget (3,100, 169).
+- Outside values used as numbers or containers: `range(v)` and other
+  integer uses (6,600, 149), iteration (3,700, 102), comparisons
+  (6,500, 102), dict keys and set items (3,500, 125), `**v` (2,100, 57).
+- An input that cannot be built in one version because its constructor
+  changed (5,200, 16).
+- A number Explore gives to a field the code uses as an object: authlib
+  and Blender extensions show changed errors that only say the field
+  cannot be an `int`. Fields read with attributes (`self.cfg.align`)
+  should get an object, as constructor parameters handed on do now.
+- A real change can become UNKNOWN when a result is compared with an
+  input whose attribute an outside call set (Ombre-Brain's
+  `_normalize_import_metadata`); the rule keeps false changes away but
+  hides that one.
+- Six runs reach 150 s even alone (vLLM, GPTQModel, openmed,
+  graalpython, skylos, lcm-x), and eight were killed for memory with
+  four runs at a time: see "Faster runs" above.
 
 ## Usefulness on real pull requests
 

@@ -11,7 +11,7 @@ pipeline {
         // Make sure the target branch is available for the merge-base.
         sh 'git fetch --no-tags origin "+refs/heads/${CHANGE_TARGET}:refs/remotes/origin/${CHANGE_TARGET}"'
         // Install a pinned release; update the version on purpose.
-        sh 'pip install --user ripplediff==0.6.0'
+        sh 'pip install --user ripplediff==0.7.0'
         sh 'ripplediff analyze --repo . --base "origin/${CHANGE_TARGET}" --head HEAD --out ripplediff-report'
       }
       post {

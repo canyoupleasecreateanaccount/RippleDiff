@@ -217,6 +217,25 @@ impl Interp<'_> {
         kwargs: Vec<(String, Value)>,
         depth: usize,
     ) -> R<Val> {
+        // Text from outside the analyzed code: a value named by the
+        // pattern and the call, like the text of such values.
+        let at = match method {
+            "match" | "search" | "fullmatch" | "findall" | "finditer" | "split" => Some(0),
+            "sub" | "subn" => Some(1),
+            _ => None,
+        };
+        let outside = |v: &Value| matches!(v, Value::Object(o) if value::is_external(&o.class));
+        if let Some(at) = at
+            && kwargs.is_empty()
+            && args.get(at).is_some_and(outside)
+            && args
+                .iter()
+                .all(|a| outside(a) || matches!(a, Value::Str(_) | Value::Int(_)))
+        {
+            let mut pieces = vec![Value::Pattern(re.clone())];
+            pieces.extend(args);
+            return Ok(self.external_text(&format!("re.{method}"), pieces));
+        }
         match method {
             "match" | "search" | "fullmatch" | "findall" | "finditer" => {
                 let a = bind(method, &["string", "pos", "endpos"], 1, args, kwargs)?;

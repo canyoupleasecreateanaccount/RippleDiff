@@ -529,8 +529,10 @@ fn push(list: &mut Vec<Value>, v: Value) {
 }
 
 /// Candidate values for a type tag; `None` when the type is outside the subset.
-/// Text samples tried for every `str` parameter after its literals.
-const GENERIC_STRS: [&str; 2] = ["Ab c", " x1 "];
+/// Text samples tried for every `str` parameter after its literals: mixed
+/// case, inner and outer whitespace, and digits only (`int(s)`,
+/// `s.isdigit()`, a pattern of digits).
+const GENERIC_STRS: [&str; 3] = ["Ab c", " x1 ", "42"];
 
 fn candidates(
     ty: Option<&str>,
@@ -549,8 +551,8 @@ fn candidates(
             push(out, Value::str(s));
         }
         push(out, Value::str(""));
-        // Generic text after the code's own literals: mixed case, inner and
-        // outer whitespace and a digit, so case, strip and split changes show.
+        // Generic text after the code's own literals, so case, strip, split
+        // and parsing changes show.
         for s in GENERIC_STRS {
             push(out, Value::str(s));
         }
@@ -1964,7 +1966,17 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                             }
                             _ => false,
                         };
-                        if text_call {
+                        // `ID_RE.match(p)`, `pattern.sub("", p)`: methods
+                        // of a compiled pattern take the text.
+                        let pattern_call = match a.attr.id.as_str() {
+                            "match" | "search" | "fullmatch" | "findall" | "finditer" => {
+                                c.arguments.args.first().is_some_and(&is_param)
+                            }
+                            "sub" | "subn" => c.arguments.args.get(1).is_some_and(&is_param),
+                            _ => false,
+                        } && !is_param(&a.value)
+                            && module != Some("re");
+                        if text_call || pattern_call {
                             self.str_ += 2;
                         }
                     }
@@ -2182,25 +2194,39 @@ fn explore_unguarded(
     let mut found = Vec::new();
     SPENT.with(|s| s.set(0));
     let mut best = explore_round(before, after, entry, &options, &extra, &mut found)?;
-    // The cases of the rounds left behind, for `carry_changed`.
+    // What held up the cases of the best round so far, and the names a
+    // round already tried.
+    let mut candidates = std::mem::take(&mut found);
+    let mut tried: BTreeSet<String> = BTreeSet::new();
+    // The cases of the rounds replaced or left behind, for `carry_changed`.
     let mut left: Vec<ExploreCase> = Vec::new();
+    // Rounds left behind one after another: after two, or once a quarter
+    // of the steps are spent, the time goes to the other functions.
+    let mut failed = 0;
     for _ in 0..MAX_STUB_ROUNDS {
+        let spent = SPENT.with(|s| s.get());
         if best.skipped.is_some()
             || best.counts.unknown == 0
-            || SPENT.with(|s| s.get()) > MAX_EXPLORE_STEPS / 2
+            || spent > MAX_EXPLORE_STEPS / 2
+            || (failed > 0 && spent > MAX_EXPLORE_STEPS / 4)
+            || failed >= 2
             || past_deadline()
+            || past_round_deadline()
         {
             break;
         }
         let dims: BTreeSet<&str> = best.dimensions.iter().map(|d| d.name.as_str()).collect();
-        let new: Vec<String> = std::mem::take(&mut found)
-            .into_iter()
+        // The names that hold up the most cases first.
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let new: Vec<String> = candidates
+            .iter()
+            .map(|(s, _)| s)
             .filter(|s| {
-                s != entry
+                s.as_str() != entry
                     // `__init__` and other dunders shape objects: a stub
                     // would leave them half-built.
                     && !s.rsplit('.').next().is_some_and(|n| n.starts_with("__"))
-                    && !extra.contains(s)
+                    && !tried.contains(*s)
                     && !dims.contains(s.as_str())
                     // A question about an external value, or a function
                     // the change left alone. A call outside the analyzed
@@ -2208,22 +2234,68 @@ fn explore_unguarded(
                     && (s.starts_with('?') || unchanged(before, after, s))
             })
             .take(MAX_UNKNOWN_STUBS)
+            .cloned()
             .collect();
         if new.is_empty() {
             break;
         }
         let questions = new.iter().all(|s| s.starts_with('?'));
-        extra.extend(new);
-        let next = explore_round(before, after, entry, &options, &extra, &mut found)?;
+        tried.extend(new.iter().cloned());
+        let mut trial = extra.clone();
+        trial.extend(new);
+        let mut next = explore_round(before, after, entry, &options, &trial, &mut found)?;
         // More settled cases (rounds can differ in their number of cases).
         let settled = |e: &Exploration| e.cases.len() - e.counts.unknown as usize;
-        // An answered question often leads to the next one, so its round
-        // is kept when it settles no smaller a share of the cases.
+        // An answered question or a stubbed call often leads to the next
+        // unknown, so a round is kept when it settles no smaller a share
+        // of the cases and is held up by names not seen before.
         let share = |e: &Exploration| settled(e) as f64 / e.cases.len().max(1) as f64;
-        if settled(&next) > settled(&best) || (questions && share(&next) >= share(&best)) {
+        let fresh = |found: &[(String, usize)], tried: &BTreeSet<String>| -> Vec<(String, usize)> {
+            let mut out: Vec<(String, usize)> = found
+                .iter()
+                .filter(|(n, _)| !tried.contains(n) && !candidates.iter().any(|(c, _)| c == n))
+                .cloned()
+                .collect();
+            out.sort_by_key(|a| std::cmp::Reverse(a.1));
+            out
+        };
+        let mut surfaced = fresh(&found, &tried);
+        let better = |next: &Exploration, surfaced: &[(String, usize)]| {
+            settled(next) > settled(&best)
+                || ((questions || !surfaced.is_empty()) && share(next) >= share(&best))
+        };
+        // An answer can move the questions after it: `"verified" in cols`
+        // answered true skips a call, so the next `execute()` has another
+        // number. A round held up by questions it raised gets one more
+        // round with those answered too before it is left behind.
+        if !better(&next, &surfaced) && !past_deadline() && !past_round_deadline() {
+            let follow: Vec<String> = surfaced
+                .iter()
+                .map(|(n, _)| n)
+                .filter(|n| n.starts_with('?'))
+                .take(MAX_UNKNOWN_STUBS)
+                .cloned()
+                .collect();
+            if !follow.is_empty() {
+                tried.extend(follow.iter().cloned());
+                trial.extend(follow);
+                left.extend(next.cases);
+                found.clear();
+                next = explore_round(before, after, entry, &options, &trial, &mut found)?;
+                surfaced = fresh(&found, &tried);
+            }
+        }
+        if better(&next, &surfaced) {
             left.extend(std::mem::replace(&mut best, next).cases);
+            extra = trial;
+            candidates = std::mem::take(&mut found);
+            failed = 0;
         } else {
-            break;
+            // Left behind: the next names that held up the best round
+            // get their turn. A difference it showed still counts.
+            left.extend(next.cases);
+            found.clear();
+            failed += 1;
         }
     }
     carry_changed(&mut best, left);
@@ -2383,6 +2455,32 @@ pub fn past_deadline() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         DEADLINE
+            .with(|d| d.get())
+            .is_some_and(|d| std::time::Instant::now() >= d)
+    }
+}
+
+thread_local! {
+    /// When the function being explored starts no more stub rounds: its
+    /// share of the time left (`set_round_deadline`).
+    static ROUND_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets (or clears) the time after which the function about to be explored
+/// starts no further stub round, so that one function's rounds leave time
+/// for the others.
+pub fn set_round_deadline(deadline: Option<std::time::Instant>) {
+    ROUND_DEADLINE.with(|d| d.set(deadline));
+}
+
+fn past_round_deadline() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ROUND_DEADLINE
             .with(|d| d.get())
             .is_some_and(|d| std::time::Instant::now() >= d)
     }
@@ -2662,7 +2760,7 @@ fn explore_round(
     entry: &str,
     options: &ExploreOptions<'_>,
     unknown_stubs: &BTreeSet<String>,
-    found: &mut Vec<String>,
+    found: &mut Vec<(String, usize)>,
 ) -> Result<Exploration> {
     let &ExploreOptions {
         fixed_stubs,
@@ -3424,14 +3522,18 @@ fn explore_round(
             run = super::run_summary(&current, before, after)?;
             SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
         }
-        for s in run
+        // Counted once per case: the names that hold up the most cases
+        // are tried first.
+        let names: BTreeSet<&String> = run
             .before
             .unknown_calls
             .iter()
             .chain(&run.after.unknown_calls)
-        {
-            if !found.contains(s) {
-                found.push(s.clone());
+            .collect();
+        for s in names {
+            match found.iter_mut().find(|(n, _)| n == s) {
+                Some((_, count)) => *count += 1,
+                None => found.push((s.clone(), 1)),
             }
         }
         let returned =
@@ -4164,7 +4266,8 @@ mod tests {
                 Value::str("admin"),
                 Value::str(""),
                 Value::str("Ab c"),
-                Value::str(" x1 ")
+                Value::str(" x1 "),
+                Value::str("42")
             ]
         );
         let opt = candidates(Some("optional:bool"), &lits, 10, &[]).unwrap();

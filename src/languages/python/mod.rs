@@ -530,6 +530,17 @@ fn import_guard_succeeds(t: &ruff_python_ast::StmtTry) -> bool {
 /// version check: `Some(Some(block))`, `Some(None)` when no branch runs,
 /// `None` when a test is not decidable.
 fn taken_branch<'a>(s: &'a ruff_python_ast::StmtIf, module: &[Stmt]) -> Option<Option<&'a [Stmt]>> {
+    // `if __name__ == "__main__":` does not run when the module is imported.
+    if let Some(main) = main_guard(&s.test) {
+        if !main {
+            return Some(Some(&s.body));
+        }
+        return match s.elif_else_clauses.first() {
+            None => Some(None),
+            Some(c) if c.test.is_none() => Some(Some(&c.body)),
+            Some(_) => None,
+        };
+    }
     if version_truth(&s.test, module, 0)? {
         return Some(Some(&s.body));
     }
@@ -541,6 +552,26 @@ fn taken_branch<'a>(s: &'a ruff_python_ast::StmtIf, module: &[Stmt]) -> Option<O
         }
     }
     Some(None)
+}
+
+/// `Some(true)` for `__name__ == "__main__"`, `Some(false)` for
+/// `__name__ != "__main__"` (either side first), `None` for anything else.
+fn main_guard(e: &ruff_python_ast::Expr) -> Option<bool> {
+    use ruff_python_ast::{CmpOp, Expr};
+    let Expr::Compare(c) = e else { return None };
+    let ([op], [left, right]) = (&*c.ops, &*c.operands) else {
+        return None;
+    };
+    let is_name = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == "__name__");
+    let is_main = |e: &Expr| matches!(e, Expr::StringLiteral(s) if s.value.to_str() == "__main__");
+    if !((is_name(left) && is_main(right)) || (is_main(left) && is_name(right))) {
+        return None;
+    }
+    match op {
+        CmpOp::Eq => Some(true),
+        CmpOp::NotEq => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether `e` is true on Python 3.8 or later, for the version checks

@@ -53,11 +53,11 @@ RippleDiff has been run on about 2,860 merged pull requests from about 1,370 ope
 | Regression suite (rerun after every change) | 153 | 446 | 484,953 | 52.7% → 43.6% |
 | 110 other libraries | 110 | 330 | 387,142 | 44.1% |
 | 1,000 repositories from GitHub search | 948 | 1,852 | 1,204,883 | 48.0%* |
-| FastAPI services and ML projects (rerun after each round of fixes) | 100 | 200 | 163,461 | 47.3% → 39.4% |
+| FastAPI services and ML projects (rerun after each round of fixes) | 100 | 200 | 165,543 | 47.3% → 29.8% |
 
 UNKNOWN is the share of explored cases that the evaluator could not finish on one of the versions. It never turns into a guess: the case is reported as unknown with its reason. \*Measured before the fixes that pilot led to; 200 of its repositories rerun afterwards went from 50.4% to 48.6%. The output and error changes that each rerun adds are checked against the code, and the false ones found so far were fixed ([`scripts/pilot/check.py`](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/scripts/pilot/check.py)).
 
-The evaluator is checked against CPython: 4,125 cases in 62 battery files (about 1,760 Python functions and classes, from arithmetic to generators, objects and `match`; 2,196 of the cases are a table of integer edge values) run in both and must give the same value and exception type, and a differential fuzzer generates random functions and compares them the same way. The Rust test suite has 61 unit, 147 CLI, 11 hardening, 10 resource-limit and 2 report tests plus a browser end-to-end test of the offline report; line coverage is 80.5% (89% of functions; [docs/TEST_PLAN.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/TEST_PLAN.md)).
+The evaluator is checked against CPython: 4,125 cases in 62 battery files (about 1,760 Python functions and classes, from arithmetic to generators, objects and `match`; 2,196 of the cases are a table of integer edge values) run in both and must give the same value and exception type, and a differential fuzzer generates random functions and compares them the same way. The Rust test suite has 61 unit, 164 CLI, 11 hardening, 10 resource-limit and 2 report tests plus a browser end-to-end test of the offline report; line coverage is 80.5% (89% of functions; [docs/TEST_PLAN.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/TEST_PLAN.md)).
 
 ## How it works
 

@@ -217,9 +217,14 @@ changes during its loop raises `RuntimeError` as in Python.
 
 Functions of the snapshot with positional, keyword, `*args`, `**kwargs`,
 keyword-only and default arguments (defaults of nested functions are
-evaluated when the `def` runs); call-site unpacking; decorators defined in
+evaluated when the `def` runs; a method's default may name a constant of
+its class body, `prefix=default_prefix`); call-site unpacking; decorators defined in
 the analyzed code and identity decorators (`functools.wraps`,
-`lru_cache`, ...). An entry's `**kwargs` takes the scenario input of its
+`lru_cache`, ...). An entry's inputs go to its decorators' wrapper as
+a caller passes them, positional parameters by position (`def
+_func(*args, **kwargs)` reads the receiver as `args[0]`), and the
+coroutine a wrapper awaits for the undecorated `async def` runs that
+function, not the decorated one again. An entry's `**kwargs` takes the scenario input of its
 name, or else the inputs no named parameter takes; Explore keeps a
 parameter with a default that only one version has at its default. When
 a parameter with no default is taken by one version only (a renamed
@@ -265,17 +270,23 @@ class decorator of the analyzed code that only gives the class back
 list), or a call that returns such a decorator, leaves the methods
 alone.
 
-Classes: `super()` in classes with single inheritance, explicit
+Classes: `super()` along the method resolution order (C3) of the
+object's class, so a mixin's `super()` reaches the next class of the
+object (`class Store(Mixin, Base)`: from `Mixin` to `Base`); a class
+outside the analyzed code before other bases in that order makes it
+UNKNOWN, since where it goes depends on its own bases. Explicit
 `Base.method(self, ...)`, `metaclass=ABCMeta`, exception classes (`class
 ParseError(ValueError)`, matched by `except` through their bases), `@dataclass` (generated `__init__`, `__eq__`, `__repr__`,
-`frozen`, `order`, defaults, `__post_init__`), `attrs` classes
+`frozen`, `order`, defaults including tuples of literals and a
+`field(default_factory=f)` of the analyzed code, called once per object,
+`__post_init__`), `attrs` classes
 (`@define`, `@frozen`, `@mutable`, `@attr.s` with `attr.ib()` or
 `auto_attribs`: defaults, `factory=`/`Factory(...)`, `__attrs_post_init__`,
 `__init__` parameters without the leading underscore, slots; validators,
 converters, `kw_only`, `init=False` and a hand-written `__init__`,
 `__repr__` or comparison keep instances unknown), `NamedTuple`, plain
 classes whose `__init__` runs in the evaluator, properties and setters,
-static and class methods, class constants, single inheritance,
+static and class methods, class constants, inheritance,
 `isinstance`, and custom `__eq__`, `__lt__`, `__str__`, `__repr__`,
 `__bool__`, `__len__`, `__getitem__`, `__contains__`, arithmetic dunders
 (with reflection and `NotImplemented`), `total_ordering`.
@@ -326,7 +337,13 @@ import time, in any module (`REGISTRY` filled by `@register`, a store or
 method call at module level or in a class body, or in a function or
 class used at import time, such as `setup()` called at module level), is
 not computed or built and stays unknown, as is one whose expression is
-unknown, with the reason (`module-level X: ...`). The report bundle
+unknown, with the reason (`module-level X: ...`). A change belongs to the
+name the changing module means: its own module-level name, or the one it
+imports (also through a package that re-exports it), not every name
+spelled the same. A method that only reads a dict, list or set built by
+a literal or comprehension (`TASKS.items()`), any method of an immutable
+value (a compiled pattern, a `pathlib` path, text, numbers, a tuple) and
+the body of `if __name__ == "__main__":` change nothing at import time. The report bundle
 carries the modules those expressions need.
 
 Modules of the analyzed code are values (`token_module = block_token`,
@@ -506,10 +523,21 @@ their methods, Enums, sentinels, loggers, type aliases, builtin aliases,
 and values computed once at import time from unchanged names and never
 changed in place), and equal captured values for the names it reads
 (arguments of a `partial`, its bound object and attributes included). A
-closure cell counts only when the enclosing function binds the name once
-and nothing declares it `nonlocal`. Anything else, including a function
-that reads `locals()` or `eval`, keeps the result unknown; plain data that
-differs next to such functions is a change.
+closure cell counts only when the enclosing function binds the name once,
+or only before the `def` that makes the closure among its top-level
+statements, and nothing declares it `nonlocal`. Anything else, including a
+function that reads `locals()` or `eval`, keeps the result unknown; plain
+data that differs next to such functions is a change, and so is a function,
+class, module or generator where the other version has plain data or an
+object of the analyzed code, and a list, tuple or dict of another length;
+text the run made from external values (`str(x)`, `sep.join(parts)`) is a
+str, never equal to data of another kind. An object of a class with
+`__call__` where the other version has a function keeps the result
+unknown: a closure made a callable class is called the same way.
+An external value made from an input Explore made up (`np.asarray(w)` for
+`w: np.ndarray`) is the same when the input has the same attributes in
+both runs; one standing for a module-level object the run could not build
+also needs the same source in both versions.
 
 ## Async functions and callable objects
 
@@ -545,7 +573,23 @@ give an *external value*: a placeholder that
 says where the value came from, never a made-up result. It is shown as
 `<external requests.get('https://example.org')#1>`: the call, its
 arguments (a digest when they are long) and how many times that name was
-called in the run so far.
+called in the run so far. A method of a standard-library class
+(`Path.home()`, `Path.cwd()`) is such a call too. A standard-library call
+given a list, dict or object of the analyzed code needs a stub, since the
+library often changes what it is given (`heapq.heappush`), except calls
+known to only read it (`subprocess.run(cmd)`, `random.choice(items)`,
+`urllib.parse`, `shlex`, `hashlib`). A standard-library module named as a
+value (`if fcntl is None:` after a guarded import) is the module, as on
+Linux. The text of an input Explore made up for a class outside the
+analyzed code (`str(task_id)` for `task_id: UUID`) is an outside text,
+and `datetime.fromisoformat()` of an outside text an outside value.
+`asyncio.to_thread(f, *args)`, `anyio.to_thread.run_sync(f, *args)`,
+`run_in_threadpool(f, ...)` (Starlette, FastAPI) and
+`loop.run_in_executor(None, f, *args)` of the event loop give an
+awaitable that calls `f` when awaited, in the run's single thread. A value
+one outside call made from plain data (`diskcache.Cache()`) is not an
+object of the analyzed code: a method the call graph guessed for it in
+the analyzed code is not what runs, and the call goes outside.
 
 A run can carry an external value (assign it, pass it, store it, return
 it) and can
@@ -560,9 +604,25 @@ Its text (`str(v)`, `repr(v)`, an f-string field, `"x" + str(v)`) is an
 external value too, an *outside text* named after how it was made
 (`<external str(<external requests.get('u')#1.status_code>, ' u')>`): the
 same text when made the same way from the same values, a `str` for
-`isinstance()`, and different from a text made another way. Everything
-that needs the real value is UNKNOWN: arithmetic, `len()`, the characters
-of a text, an item under a computed key, and unpacking it into call
+`isinstance()`, and different from a text made another way. Being a
+`str`, it is never `None` and never equal to a number, a bool or a
+tuple, an attribute a `str` lacks raises `AttributeError`, and the `str`
+methods that make text of it and their arguments (`.strip()`,
+`.lower()`, `.replace(a, b)`, `.zfill(n)`) give an outside text again.
+`dict(v)` of an external value is an external value named the same way,
+and the constants of `fastapi.status` and `starlette.status`
+(`HTTP_404_NOT_FOUND`) are the numbers their names start with. An operator
+on it and plain values or other external values (`Path(p) / "data"`,
+`n + 1`, `"%s" % v`), and `int()`, `float()`, `len()`, `abs()` or
+`round()` of it, give an external value named the same way
+(`<external (<external len(<external requests.get('u')#1>)> + 1)>`);
+so do `sep.join()` of such values and text (an outside text),
+`os.path` functions, `os.fspath()` and `re.escape()` of them, and the
+`re` functions and pattern methods that match them (`re.match`,
+`search`, `fullmatch`, `findall`, `finditer`, `split`, `sub`, `subn`
+with a str replacement).
+Everything that needs the real value is UNKNOWN: the characters of a
+text, an item under a computed key, and unpacking it into call
 arguments or a display (`f(*v)`, `[*v]`), whose number of items is not
 known; `zip(*v)` is an external value. An exception the evaluator itself
 would raise about the placeholder's type (`'...' object is not
@@ -570,10 +630,12 @@ iterable`) is not raised and never reaches an `except`: that use is
 UNKNOWN.
 
 A module name bound more than once at import time, each time to a
-literal or a value from outside, and at least once in an `if`, `try` or
-`with` or from outside (`client = None` then `if URL: client =
-create_client(URL)`; `HAS_REDIS = True` in a `try` that imports `redis`
-and `False` in its `except ImportError`), depends on the environment the
+literal, a module constant bound once to a literal or a value from
+outside, and at least once in an `if`, `try` or `with` or from outside
+(`client = None` then `if URL: client = create_client(URL)`; `HAS_REDIS
+= True` in a `try` that imports `redis` and `False` in its `except
+ImportError`; `_FLAVOR = "2"` there and `_FLAVOR = _VERSION_1` in the
+`except`), depends on the environment the
 module is imported in. Read in a function, it is an external value named
 after it (`<external m.HAS_REDIS>`), the same in both versions while the
 top-level statements that bind it, and those that bind the names they
@@ -588,15 +650,31 @@ named after the question answers it (`"?bool(requests.get()#1.ok)": true`;
 the question names the value without its arguments); unanswered, the
 branch is UNKNOWN and the reason names the question. Explore answers each
 question both ways (a stub dimension with two values), for up to six
-rounds, since an answer often leads to the next question. A round is kept
-when it settles more of its own cases than the one before; the cases of
-the rounds left behind that showed a difference are added to the result,
+rounds, since an answer often leads to the next question. Each round takes
+up to four questions and calls, those that held up the most cases first.
+A round is kept when it settles more of its own cases than the one before,
+or no smaller a share of them while something not seen before holds them
+up (the answers led further). A round held up by questions its own
+answers raised (`"verified" in cols` answered true skips a call, so the
+next `execute()` has another number) gets one more round with those
+answered too. Otherwise it is left behind and the next
+names get their turn in the following round. A later call at the same
+place (`get()#2` after `get()#1`, up to the eighth) gets the answer given
+for the earlier one, as if the outside call gave the same each time; a
+loop that asks on each pass still ends. The search stops after two
+rounds in a row are left behind, or after one once a quarter of the steps
+are spent, and a function's rounds get twice its share of the time left
+for Explore, so that one function leaves time for the others. The cases of
+the earlier rounds, replaced or left behind, that showed a difference are
+added to the result,
 since the kept round's sample of combinations may not hold them (one that
 shows the same difference on the same inputs as a kept case is not
 repeated). A loop over an
 external value runs with no item or with one. `x in (200, 204)` (a tuple,
 list or set) asks `x == 200`, then `x == 204`, as Python compares, so it
-asks the same questions as `x == 200` in the other version. `min(v, 8)`
+asks the same questions as `x == 200` in the other version; so does
+`"a" in columns` with a set or list that holds external values, one
+question per such item. `min(v, 8)`
 and `max(0, v)` ask the question `<` or `>` would (`?8 < v`, `?v > 0`).
 
 Explore answers each question on its own, so two questions about one

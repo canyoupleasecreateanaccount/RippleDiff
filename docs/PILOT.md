@@ -443,7 +443,7 @@ CPython's (`argument of type 'int' is not iterable`); fixed.
 
 ### The causes of UNKNOWN
 
-The same 200 commits, six more times, each run after fixing the most
+The same 200 commits, twelve more times, each run after fixing the most
 common root causes of the last one: the first cause of each UNKNOWN case
 (see "When state becomes unknown" in SIMULATION.md), grouped by its text
 with names and numbers left out. On the 197 runs every build finished,
@@ -458,6 +458,12 @@ new code apart:
 | Environment names, methods and declared field kinds of built inputs, unpacking outside values | 45.5% | 704 / 112 |
 | Wrong-kind rule narrowed, attributes builtin types lack, `open()`, `min`/`max` questions | 41.6% | 704 / 114 |
 | Outside reads and pure calls, imports inside functions, asyncio combinators, helpers stopped by outside values stubbed, changed cases of earlier rounds kept | 39.4% | 788 / 114 |
+| Operators, `int()` and `len()` of outside values, `super()` by C3, import-time changes by module name | 36.5% | 1,004 / 115 |
+| Results that hold functions compared by what they capture, the most frequent questions first, rounds that settle nothing left behind | 31.6% | 1,127 / 115 |
+| Twice a function's share of the time for its stub rounds, standard-library methods and calls given lists | 31.1% | 1,097 / 147 |
+| Membership questions on sets of outside values, thread calls awaited, a module registry checked once | 30.2% | 1,081 / 147 |
+| Another round for the questions an answer raises, compatibility flags, decorated functions given their inputs by position | 29.9% | 1,128 / 150 |
+| HTTP status constants, `dict()` of outside values, dataclass defaults, outside text as a `str` | 29.8% | 1,099 / 150 |
 
 The median run took 3.8 s instead of 4.5 s (the 90th percentile 36 s
 instead of 41 s): fewer UNKNOWN cases need fewer stub rounds. Same-error
@@ -547,5 +553,79 @@ round added was checked by hand: caura's `build_field` returns
 `_serve_since`). Prism's `run_scan` adds `rdap` to a domain scan; the
 round this build keeps shows it as a changed branch, not a changed
 output.
+
+The six rounds after that (39.4% to 29.8%):
+
+- Operators on an outside value and plain values (`Path(root) / name`,
+  `arr * 2`), `int()`, `float()` and `len()` of one give an outside
+  value named by how it was made; they raised a made-up `TypeError`.
+  `super()` follows the C3 order (cashews' backends with a mixin before
+  the Redis class, 1,936 cases). What a module changes at import time
+  belongs to that module's name: an Alembic `config.set_main_option()`
+  no longer makes every module-level `config` changed.
+- Results that hold functions (3,147 cases in the round before): a
+  closure is compared by what it captured, and a function where the
+  other version has plain data is a change. Explore tries the questions
+  that hold up the most cases first and leaves a round that settles
+  nothing behind instead of stopping. Those rounds used up the 60 seconds
+  of a run, so 69 fewer functions were explored; a function's rounds get
+  twice its share of the time left now and stop after two rounds that
+  settle nothing, and the next build explored 56 more.
+- `"name" in columns` with a set of outside values asks one question per
+  item, `asyncio.to_thread(f, ...)` and its relatives run `f` when
+  awaited, and a module-level registry (cashews' `_REGISTER = {}`) is
+  checked once for both versions instead of being found unsafe the
+  second time.
+- An answer that moves the questions after it (solvent's `WebhookLog`,
+  where `"verified" in cols` skips an `ALTER TABLE` and renumbers the
+  next `execute()`) gets one more round with the new questions answered
+  too. A compatibility flag set in `try: import ... except ImportError:`
+  to a module constant is a question. Decorated functions get their
+  inputs by position, so a wrapper reading `args[0]` no longer raises a
+  made-up `IndexError`, and the coroutine a wrapper awaits runs the
+  function itself instead of the decorated one again (a made-up
+  `RecursionError`).
+- `status.HTTP_404_NOT_FOUND` is 404, `dict(row)` of an outside row is an
+  outside value, dataclass fields with a tuple default or a
+  `default_factory` of the analyzed code get it, and text made from an
+  outside value is a `str`: `row.device_id` on it raises CPython's
+  `AttributeError`, `is None` is false, `.strip()` gives text again.
+  dddpy's FastAPI routes with `responses={status.HTTP_400_BAD_REQUEST:
+  ...}` (437 cases) run now.
+
+Same-error cases went from 59,050 to 67,293, same cases from 39,091 to
+47,673. The median run took 5.6 s instead of 4.0 s and the 90th
+percentile 58 s instead of 34 s: the later rounds run more stub rounds
+on the cases they can now settle, and these runs shared the machine
+with other work, so timings vary by a few seconds between identical
+builds. Functions skipped because the 60 seconds ran out went from 423
+to 448 in total.
+
+The findings the rounds added were checked by hand, and all are real but
+one:
+
+- caura's `_serve_since` returns `total_capped` in more cases (the change
+  found in the round before).
+- blombooru's `get_tag` returns a `rating` key; PanWatch's
+  `gather_sources` returns `Evidence` objects with a `kind` where it
+  returned `Source` objects, two more of them.
+- basic-memory's `_format_search_markdown` writes another layout for the
+  same results.
+- resin's `load_weights` wraps the `JSONDecodeError` of a bad file in a
+  `ValueError` now.
+- Traviorel's `airport_transfer_search` rejects an airport or destination
+  that starts with `-` (`ValueError: place argument must not start with
+  '-'`), which the commit added against argument injection; 30 changed
+  errors.
+- rubbish's `moderate_topic` and `get_topic_related` return the new
+  `passage` and `has_passage` fields of a topic and the new
+  `content_track` and `content_genre` of a linked work.
+- solvent's `RecursionError` in one commit is real: a handler registered
+  with `on_event` calls the function that dispatches to it.
+- The one false finding: PanWatch's `_saved_task` reads
+  `row.device_id` where `row` is `db.get(Task, str(task_id))` with the
+  `db` Explore made a dict, so `row` is the text default; CPython raises
+  `AttributeError` in both versions, and 27 cases showed a changed
+  result. Attributes a `str` lacks raise now.
 
 The largest root causes left are in [BACKLOG.md](BACKLOG.md).

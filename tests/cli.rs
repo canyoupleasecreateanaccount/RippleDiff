@@ -1205,20 +1205,17 @@ fn a06_missing_stub_keeps_independent_values() {
         "independent value stays valid"
     );
     // The call's result is a value from outside the analyzed code: it has
-    // an identity, but adding to it needs the real value.
+    // an identity, and adding to it gives another one, named by how it was
+    // made. The versions add different numbers: not comparable.
     assert_eq!(
         cell(run, "after", "h:expr:m.f@body[1].value"),
         val("<external requests.get(2)#1>")
     );
-    assert_eq!(run["after"]["status"], "UNKNOWN");
-    assert!(
-        run["after"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("has no stub"),
-        "{}",
-        run["after"]["reason"]
+    assert_eq!(
+        run["after"]["result"]["repr"],
+        "<external (6 + <external requests.get(2)#1>)>"
     );
+    assert_eq!(run["result"]["comparison"], "NOT_COMPARABLE");
     // With a stub, the result is computed and the stub is an assumption.
     let s2 = write_scenario(
         out.path(),
@@ -3875,7 +3872,7 @@ def collect(items, k):
 /// stops early, is not read afterwards as if it were complete.
 #[test]
 fn stale_containers_make_the_result_unknown() {
-    let module = "def fill(out, v):\n    out.append(1)\n    if v.missing:\n        out.append(2)\n\n\ndef via_call(k):\n    out = []\n    fill(out, k)\n    return out\n\n\ndef via_append(k):\n    out = []\n    out.append(int(unknown_source(k)))\n    return out\n\n\ndef unaffected(k):\n    total = k + 1\n    return total\n";
+    let module = "def fill(out, v):\n    out.append(1)\n    if v.missing:\n        out.append(2)\n\n\ndef via_call(k):\n    out = []\n    fill(out, k)\n    return out\n\n\ndef via_append(k):\n    out = []\n    out.extend(unknown_source(k))\n    return out\n\n\ndef unaffected(k):\n    total = k + 1\n    return total\n";
     let repo = scenario_repo(module, &format!("{module}\n# head\n"));
     let out = tempfile::tempdir().unwrap();
     let mut files = Vec::new();
@@ -7190,17 +7187,14 @@ fn external_values_keep_calls_outside_the_code_apart() {
     assert_eq!(repr(5, "before"), "0");
     assert_eq!(run(5)["result"]["comparison"], "SAME");
 
-    // A use that needs the real value is unknown; the TypeError the
-    // evaluator would raise about the placeholder is never caught.
-    assert_eq!(run(6)["after"]["status"], "UNKNOWN");
-    assert!(
-        run(6)["after"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("value from outside the analyzed code"),
-        "{}",
-        run(6)["after"]
+    // `len()` of an external value and arithmetic on it: external values
+    // named by how they were made, the same in both versions. No TypeError
+    // about the placeholder is raised (or caught).
+    assert_eq!(
+        repr(6, "after"),
+        "<external (<external len(<external requests.get('u')#1>)> + 1)>"
     );
+    assert_eq!(run(6)["result"]["comparison"], "SAME");
 
     // A standard-library call without a model that receives a list may
     // change it: no placeholder, the run stops.
@@ -8131,6 +8125,124 @@ fn explore_repo(repo: &Repo) -> tempfile::TempDir {
     out
 }
 
+/// A compatibility flag set in `try: ... except ImportError:` to a literal
+/// or to another module constant (`_FLAVOR = _VERSION_1`) depends on what
+/// is installed: Explore asks about it instead of stopping.
+#[test]
+fn compat_flags_bound_to_module_constants_are_questions() {
+    let repo = Repo::new();
+    repo.write("pkg/__init__.py", "");
+    repo.write(
+        "pkg/compat.py",
+        "_VERSION_1 = \"1\"\ntry:\n    from aioredis import BlockingConnectionPool\n\n    _FLAVOR = \"2\"\nexcept ImportError:\n    from aioredis import create_pool as BlockingConnectionPool\n\n    _FLAVOR = _VERSION_1\n\nIS_VERSION_1 = _FLAVOR == _VERSION_1\n",
+    );
+    let before = "from .compat import IS_VERSION_1\n\n\ndef options(n: int):\n    kwargs = {}\n    if IS_VERSION_1:\n        kwargs[\"maxsize\"] = n\n    else:\n        kwargs[\"max_connections\"] = n\n    return kwargs\n";
+    repo.write("pkg/backend.py", before);
+    repo.commit("before");
+    repo.write(
+        "pkg/backend.py",
+        &before.replace("= n\n    return", "= n + 1\n    return"),
+    );
+    repo.commit("after");
+    let out = explore_repo(&repo);
+    let entry = explored(out.path(), "pkg.backend.options");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A dataclass field whose default is a tuple of literals takes it.
+#[test]
+fn tuple_defaults_of_dataclass_fields_are_values() {
+    let before = "from dataclasses import dataclass\nfrom typing import Tuple\n\n\n@dataclass\nclass Policy:\n    allow: Tuple[str, ...] = (\"a\", \"b\")\n    limit: int = 5\n\n\ndef allowed(vendor: str):\n    return vendor in Policy().allow\n";
+    let after = before.replace("return vendor in", "return vendor not in");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.allowed");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// `field(default_factory=f)` calls `f` for each object: a function of the
+/// analyzed code runs, and `time.time` reads the clock.
+#[test]
+fn dataclass_default_factories_are_called() {
+    let before = "import time\nfrom dataclasses import dataclass, field\n\n\ndef _new_id():\n    return \"id-1\"\n\n\n@dataclass\nclass Entry:\n    amount: int\n    ts: float = field(default_factory=time.time)\n    ident: str = field(default_factory=_new_id)\n\n\ndef make(amount: int):\n    e = Entry(amount)\n    return e.amount * 2, e.ident\n";
+    let after = before.replace("e.amount * 2", "e.amount * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.make");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["inputs"]["amount"]["repr"] == "1")
+        .unwrap_or_else(|| panic!("a case with amount=1: {entry}"));
+    assert_eq!(case["before"]["result"]["repr"], "(2, 'id-1')", "{case}");
+    assert_eq!(case["after"]["result"]["repr"], "(3, 'id-1')", "{case}");
+}
+
+/// `dict(row)` of a value from outside the analyzed code is a value from
+/// outside, the same in both versions when made from the same row.
+#[test]
+fn dict_of_an_outside_value_is_an_outside_value() {
+    let before = "import sqlite3\n\n\ndef get_job(path: str, job_id: str):\n    con = sqlite3.connect(path)\n    row = con.execute(\"SELECT * FROM jobs WHERE id = ?\", (job_id,)).fetchone()\n    if not row:\n        return None\n    return dict(row)\n";
+    let after = before.replace("return None", "return {}");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.get_job");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// Outside text (`str(task_id)`) is a str: never None, never equal to a
+/// number, and without the attributes a str lacks.
+#[test]
+fn outside_text_is_a_str() {
+    let before = "from uuid import UUID\n\n\ndef label(task_id: UUID, n: int):\n    s = str(task_id)\n    if s is None or s == 0:\n        return None\n    if n > 5:\n        return s.device_id\n    return [n * 2, s.upper() is not None]\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.label");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same_error"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let dims = entry["dimensions"].to_string();
+    assert!(!dims.contains("is None"), "{dims}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["before"]["status"] == "ERROR")
+        .unwrap();
+    assert!(
+        case["before"].to_string().contains("AttributeError"),
+        "{case}"
+    );
+}
+
+/// `status.HTTP_404_NOT_FOUND` of FastAPI and Starlette is the number its
+/// name starts with, so a `responses={...}` table keyed by them is built.
+#[test]
+fn http_status_constants_are_their_codes() {
+    let before = "from fastapi import status\nfrom starlette.status import WS_1008_POLICY_VIOLATION\n\n\ndef responses(n: int):\n    r = {\n        status.HTTP_400_BAD_REQUEST: {\"description\": \"bad\"},\n        status.HTTP_404_NOT_FOUND: {\"model\": n},\n    }\n    return sorted(r), WS_1008_POLICY_VIOLATION\n";
+    let after = before.replace("return sorted(r),", "return sorted(r, reverse=True),");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.responses");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = &entry["cases"][0];
+    assert_eq!(
+        case["before"]["result"]["repr"], "([400, 404], 1008)",
+        "{case}"
+    );
+    assert_eq!(
+        case["after"]["result"]["repr"], "([404, 400], 1008)",
+        "{case}"
+    );
+}
+
 /// A module constant imported inside the function (`from .timing import
 /// STRONG`) is the constant, also in a comprehension.
 #[test]
@@ -8247,6 +8359,254 @@ fn helpers_stopped_by_outside_values_are_stubbed() {
     assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
 }
 
+/// What one module changes at import time is its own name, or the name it
+/// imports: `config.set_option()` in `env.py` (an Alembic-style script)
+/// does not change `config` of `settings.py`. Reading methods of a dict
+/// (`LIMITS.items()` in a script) and any method of a compiled pattern
+/// change nothing, and `if __name__ == "__main__":` does not run on import.
+#[test]
+fn import_time_changes_belong_to_their_module() {
+    let repo = Repo::new();
+    repo.write("m/__init__.py", "");
+    let settings = "import re\n\nLIMITS = {\"a\": len(\"x\"), \"b\": 2}\nconfig = dict(debug=False)\nID_RE = re.compile(r\"^[0-9]+$\")\nITEMS = [1, 2]\n\n\ndef debug_level():\n    return 2 if config.get(\"debug\") else 1\n\n\ndef valid(s):\n    return 2 if ID_RE.match(s) else 1\n\n\ndef total():\n    return sum(ITEMS) + LIMITS[\"b\"]\n\n\ndef main():\n    ITEMS.append(3)\n\n\nif __name__ == \"__main__\":\n    main()\n";
+    repo.write("m/settings.py", settings);
+    repo.write(
+        "m/report.py",
+        "from m.settings import LIMITS, ID_RE\n\nfor k, v in LIMITS.items():\n    print(k, v)\nprint(ID_RE.match(\"1\"))\n",
+    );
+    repo.write(
+        "m/env.py",
+        "class Ctx:\n    def set_option(self, k):\n        self.k = k\n\n\nconfig = Ctx()\nconfig.set_option(\"x\")\n",
+    );
+    repo.commit("before");
+    repo.write(
+        "m/settings.py",
+        &settings
+            .replace("return 2 if config", "return 3 if config")
+            .replace("return 2 if ID_RE", "return 3 if ID_RE")
+            .replace("+ LIMITS[\"b\"]", "+ LIMITS[\"b\"] * 2"),
+    );
+    repo.commit("after");
+    let out = explore_repo(&repo);
+    for name in ["debug_level", "valid", "total"] {
+        let entry = explored(out.path(), &format!("m.settings.{name}"));
+        assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    }
+    // `config.get("debug")` is False: both versions return 1.
+    let entry = explored(out.path(), "m.settings.debug_level");
+    assert_eq!(entry["counts"]["same"], 1, "{entry}");
+    // `ITEMS` is [1, 2]: 3 + 2 before, 3 + 4 after.
+    let entry = explored(out.path(), "m.settings.total");
+    assert_eq!(entry["counts"]["output_changed"], 1, "{entry}");
+    // `ID_RE.match(s)` takes text, and digits match.
+    let entry = explored(out.path(), "m.settings.valid");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+/// Operators, `int()` and `len()` on values from outside the analyzed code
+/// give values from outside named by how they were made: the same in both
+/// versions when made alike (`ROOT / "data" / name`), so what depends on
+/// them is compared.
+#[test]
+fn operators_on_outside_values_make_named_outside_values() {
+    let before = "from pathlib import Path\n\nimport requests\n\nROOT = Path(__file__).resolve().parent\n\n\ndef data_file(name):\n    p = ROOT / \"data\" / name\n    if p.exists():\n        return str(p)\n    return None\n\n\ndef size(url: str):\n    blob = requests.get(url)\n    n = len(blob.content) + int(blob.headers[\"n\"]) * 2\n    return n\n";
+    let after = before
+        .replace("return None", "return \"\"")
+        .replace("[\"n\"]) * 2", "[\"n\"]) * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.data_file");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    // `* 2` and `* 3` of the same outside value: different values from
+    // outside, which cannot be compared.
+    let entry = explored(out.path(), "m.size");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert_eq!(entry["counts"]["same"], 0, "{entry}");
+}
+
+/// `sep.join()`, `os.path` functions and `re` matching of text from
+/// outside the analyzed code give values named by the call, and a
+/// question about one is answered both ways.
+#[test]
+fn joins_paths_and_matches_of_outside_text_are_named_outside_values() {
+    let before = "import os\nimport re\n\nimport requests\n\nTAG = re.compile(r\"v(\\d+)\")\n\n\ndef label(url: str):\n    resp = requests.get(url)\n    name = \"-\".join([resp.text, \"x\"])\n    path = os.path.join(\"/tmp\", resp.headers[\"f\"])\n    if TAG.search(name):\n        return os.path.basename(path)\n    return None\n";
+    let after = before.replace("return None", "return \"\"");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.label");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// Results that hold functions: a closure over names its maker binds only
+/// before the `def` is compared by what it captured, a function is never
+/// equal to None, and an outside value made from an input the run made up
+/// is the same when the input is.
+#[test]
+fn functions_and_made_up_inputs_in_results_are_compared() {
+    let before = "import numpy as np\n\n\ndef deco(backend, size=None, rate=1):\n    if size is None:\n        size = rate * 10\n\n    def _decor(func):\n        return (func, size, backend)\n\n    return _decor\n\n\ndef make(n: int):\n    if n > 100:\n        return None\n    return deco(\"b\", None, n)\n\n\ndef norm(w: np.ndarray, n: int):\n    if n > 5:\n        return None\n    return np.asarray(w, dtype=float).copy()\n";
+    let after = before
+        .replace("n > 100:", "n > 1000:")
+        .replace("n > 5:", "n > 50:");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.make");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let entry = explored(out.path(), "m.norm");
+    assert!(entry["counts"]["same"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A closure whose code reaches a module-level registry through a helper
+/// (`_REG = {}` filled by `register`): the registry's source is checked
+/// once for both versions' code.
+#[test]
+fn closures_reaching_a_module_registry_are_compared() {
+    let before = "_REG = {}\n\n\ndef register(name):\n    _REG.setdefault(name, 0)\n\n\ndef deco(prefix: str, n: int):\n    if n > 5:\n        return None\n\n    def _decor(func):\n        register(prefix)\n        return func\n\n    return _decor\n";
+    let after = before.replace("n > 5:", "n > 50:");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.deco");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A closure made an object of a class with `__call__` behaves the same
+/// when called: not a changed output.
+#[test]
+fn a_closure_made_a_callable_object_is_not_a_changed_output() {
+    let before = "from dataclasses import dataclass\n\n\ndef _tuples(cols):\n    def tuples(row):\n        return [row[c] for c in cols]\n\n    return tuples\n\n\ndef reader(cols: tuple):\n    return cols, _tuples(cols)\n";
+    let after = "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass _Tuples:\n    cols: tuple\n\n    def __call__(self, row):\n        return [row[c] for c in self.cols]\n\n\ndef reader(cols: tuple):\n    return cols, _Tuples(cols)\n";
+    let out = explore_ok(before, after);
+    let entry = explored(out.path(), "m.reader");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+}
+
+/// Standard-library reads that were UNKNOWN: `Path.home()`, a list given
+/// to `subprocess.run`, a module behind a guarded import, the text of an
+/// input made up for `uuid.UUID`, and a second call at the same place
+/// that gets the first one's answer.
+#[test]
+fn standard_library_reads_give_outside_values() {
+    let before = "import subprocess\nimport uuid\nfrom pathlib import Path\n\nimport requests\n\ntry:\n    import fcntl\nexcept ImportError:\n    fcntl = None\n\n\ndef home_conf(name: str):\n    if not name:\n        return None\n    return str(Path.home() / \".conf\" / name)\n\n\ndef run(cmd: str):\n    if not cmd:\n        return -1\n    return subprocess.run([\"sh\", \"-c\", cmd], capture_output=True).returncode\n\n\ndef can_lock(n: int):\n    if n > 5:\n        return None\n    return fcntl is not None\n\n\ndef key(task_id: uuid.UUID, n: int):\n    if n > 5:\n        return None\n    return \"task:\" + str(task_id)\n\n\ndef polled(url: str):\n    s = requests.Session()\n    first = s.get(url)\n    second = s.get(url)\n    if first and second:\n        return 1\n    return 0\n";
+    let after = before
+        .replace(
+            "return None\n    return str(",
+            "return \"\"\n    return str(",
+        )
+        .replace("return -1", "return -2")
+        .replace("n > 5:", "n > 50:")
+        .replace("return 1\n", "return 2\n");
+    let out = explore_ok(before, &after);
+    for name in ["home_conf", "run", "can_lock", "key", "polled"] {
+        let entry = explored(out.path(), &format!("m.{name}"));
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
+}
+
+/// Values from outside the analyzed code in more places: `"a" in columns`
+/// with a set of them asks one equality question per item, a date read
+/// from their text is one of them, a method's default can be a constant
+/// of its class body, and `asyncio.to_thread(f, n)`,
+/// `anyio.to_thread.run_sync(f, n)` and `loop.run_in_executor(None, f, n)`
+/// run `f(n)` when awaited.
+#[test]
+fn outside_values_in_membership_dates_defaults_and_threads() {
+    let before = "import asyncio\nfrom datetime import datetime\n\nimport anyio\nimport duckdb\n\n\nclass Cache:\n    default_prefix = \"c\"\n\n    def key(self, name: str, prefix=default_prefix):\n        return prefix + \":\" + name\n\n\ndef column(path: str, n: int):\n    con = duckdb.connect(path)\n    columns = {row[0] for row in con.execute(\"DESCRIBE x\").fetchall()}\n    if n > 5:\n        return \"late\"\n    return \"a\" if \"a\" in columns else \"b\"\n\n\ndef when(path: str, n: int):\n    d = datetime.fromisoformat(duckdb.connect(path).execute(\"x\").fetchone()[0])\n    if n > 5:\n        return \"late\"\n    return d\n\n\ndef keyed(name: str, n: int):\n    if n > 5:\n        return \"late\"\n    return Cache().key(name)\n\n\ndef _work(n):\n    return n * 2\n\n\nasync def threaded(n: int):\n    a = await asyncio.to_thread(_work, n)\n    b = await anyio.to_thread.run_sync(_work, n, abandon_on_cancel=True)\n    loop = asyncio.get_running_loop()\n    c = await loop.run_in_executor(None, _work, n)\n    return a + b + c\n";
+    let after = before
+        .replace("return \"late\"", "return \"later\"")
+        .replace("return a + b + c", "return a + b + c + n");
+    let out = explore_ok(before, &after);
+    for name in ["column", "when", "keyed"] {
+        let entry = explored(out.path(), &format!("m.{name}"));
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
+    let entry = explored(out.path(), "m.threaded");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["inputs"]["n"]["repr"] == "2")
+        .unwrap_or_else(|| panic!("a case with n=2: {entry}"));
+    assert_eq!(case["before"]["result"]["repr"], "12", "{case}");
+    assert_eq!(case["after"]["result"]["repr"], "14", "{case}");
+}
+
+/// Answering `"verified" in cols` true skips a call in `__init__`, so the
+/// `execute()` that `record` makes gets another number and its own
+/// question: the round that raised it gets one more round with it answered.
+#[test]
+fn a_round_gets_another_for_the_questions_its_answers_raise() {
+    let before = "import sqlite3\n\n\nclass Log:\n    def __init__(self, path: str):\n        self._conn = sqlite3.connect(path)\n        self._conn.execute(\"CREATE TABLE IF NOT EXISTS t (id TEXT)\")\n        cols = {r[\"name\"] for r in self._conn.execute(\"PRAGMA table_info(t)\")}\n        if \"verified\" not in cols:\n            self._conn.execute(\"ALTER TABLE t ADD COLUMN verified INTEGER\")\n        self._conn.commit()\n\n    def record(self, event_id: str):\n        cur = self._conn.execute(\"INSERT OR IGNORE INTO t VALUES (?)\", (event_id,))\n        self._conn.commit()\n        return None\n";
+    let after = before.replace("        return None", "        return cur.rowcount == 1");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.Log.record");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A method under a decorator factory (`@call_hook("EXPIRE")`) whose
+/// wrapper reads `args[0]`: the receiver and the inputs are passed by
+/// position, and the coroutine the wrapper awaits is the method itself,
+/// not the decorated one again.
+#[test]
+fn decorated_async_methods_run_through_their_wrapper() {
+    let before = "from functools import wraps\n\n\ndef call_hook(command):\n    def decor(func):\n        @wraps(func)\n        async def _func(*args, **kwargs):\n            self = args[0]\n            if self.disable:\n                return None\n            return await func(*args, **kwargs)\n\n        return _func\n\n    return decor\n\n\nclass Cache:\n    def __init__(self):\n        self.disable = False\n        self.store = {}\n\n    @call_hook(\"EXPIRE\")\n    async def expire(self, key: str, timeout: int):\n        self.store[key] = timeout\n        return timeout\n";
+    let after = before.replace("        return timeout\n", "        return timeout * 2\n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.Cache.expire");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert_eq!(c["same_error"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["inputs"]["timeout"]["repr"] == "2")
+        .unwrap_or_else(|| panic!("a case with timeout=2: {entry}"));
+    // As CPython gives: asyncio.run(Cache().expire(key, 2)) is 2, then 4.
+    assert_eq!(case["before"]["result"]["repr"], "2", "{case}");
+    assert_eq!(case["after"]["result"]["repr"], "4", "{case}");
+}
+
+/// `super()` follows the method resolution order of the object's class:
+/// in `class Store(Mixin, Base)`, `super()` in `Mixin` reaches `Base`.
+#[test]
+fn super_follows_the_method_resolution_order_of_the_object() {
+    let before = "class Base:\n    def __init__(self, n):\n        self.log = [\"base\"]\n        self.n = n\n\n    def describe(self):\n        return f\"base:{self.n}\"\n\n\nclass Mixin:\n    def __init__(self, *args, **kwargs):\n        super().__init__(*args, **kwargs)\n        self.log.append(\"mixin\")\n\n    def describe(self):\n        return \"mixin+\" + super().describe()\n\n\nclass Store(Mixin, Base):\n    pass\n\n\nclass Index(Store):\n    def __init__(self, n):\n        super().__init__(n)\n        self.log.append(\"index\")\n\n    def describe(self):\n        return \"index+\" + super().describe()\n\n\ndef build(n: int):\n    s = Index(n)\n    return s.log, s.describe()\n";
+    let after = before.replace("\"index+\" +", "\"idx+\" +");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.build");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["inputs"]["n"]["repr"] == "0")
+        .unwrap_or_else(|| panic!("a case with n=0: {entry}"));
+    // As CPython gives: (['base', 'mixin', 'index'], 'idx+mixin+base:0').
+    assert_eq!(
+        case["after"]["result"]["repr"], "(['base', 'mixin', 'index'], 'idx+mixin+base:0')",
+        "{case}"
+    );
+}
+
 #[test]
 fn new_functions_run_alone_and_say_what_they_raise() {
     let before = "def total(items):\n    return sum(items)\n";
@@ -8334,8 +8694,9 @@ fn answers_about_one_outside_value_fit_together() {
 
 #[test]
 fn stubs_of_analyzed_functions_have_the_kinds_they_return() {
-    // `_page_count` returns `int(...)` only: never a float or None.
-    let before = "import re\nfrom subprocess import PIPE, Popen\n\n\ndef _page_count(path):\n    proc = Popen(['pdfinfo', path], stdout=PIPE)\n    out, err = proc.communicate()\n    return int(re.search(r'Pages: (\\d+)', out.decode()).group(1))\n\n\ndef pages(path, first, last):\n    count = _page_count(path)\n    threads = min(4, count - first + 1)\n    return list(range(threads))\n";
+    // `_page_count` returns `int(...)` only: never a float or None. It
+    // stops in the loop over the lines of the output.
+    let before = "import re\nfrom subprocess import PIPE, Popen\n\n\ndef _page_count(path):\n    proc = Popen(['pdfinfo', path], stdout=PIPE)\n    out, err = proc.communicate()\n    for line in out.decode().splitlines():\n        if re.match(r'Pages: (\\d+)', line):\n            return int(line.split()[1])\n    return int(err)\n\n\ndef pages(path, first, last):\n    count = _page_count(path)\n    threads = min(4, count - first + 1)\n    return list(range(threads))\n";
     let after = before.replace(
         "    count = _page_count(path)",
         "    if first > last:\n        return []\n    count = _page_count(path)",

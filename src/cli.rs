@@ -936,8 +936,19 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         simulation::explore::set_deadline((args.explore_seconds > 0).then(|| {
             std::time::Instant::now() + std::time::Duration::from_secs(args.explore_seconds)
         }));
-        for entry in replay.order(&entries) {
+        let started = std::time::Instant::now();
+        let budget = std::time::Duration::from_secs(args.explore_seconds);
+        for (done, entry) in replay.order(&entries).into_iter().enumerate() {
             let out_of_time = simulation::explore::past_deadline();
+            // Each function's stub rounds get twice its share of the time
+            // left (at least a second), so that one leaves time for the
+            // others; what quick ones leave goes to those after them.
+            simulation::explore::set_round_deadline((args.explore_seconds > 0).then(|| {
+                let left = budget.saturating_sub(started.elapsed());
+                let share = left * 2
+                    / u32::try_from(entries.len().saturating_sub(done).max(1)).unwrap_or(u32::MAX);
+                std::time::Instant::now() + share.max(std::time::Duration::from_secs(1))
+            }));
             if explored >= max_functions || steps >= MAX_RUN_EXPLORE_STEPS || out_of_time {
                 omitted += 1;
                 explorations.push(model::Exploration::skipped(
@@ -972,6 +983,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             explorations.push(exploration);
         }
         simulation::explore::set_deadline(None);
+        simulation::explore::set_round_deadline(None);
         if omitted > 0 {
             diagnostics.push(Diagnostic {
                 code: "RD501",

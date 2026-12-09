@@ -173,7 +173,7 @@ impl Cx<'_> {
             (Value::Dict(d), Value::Dict(e)) => {
                 let (d, e) = (d.borrow().clone(), e.borrow().clone());
                 if d.len() != e.len() {
-                    return plain(x, y);
+                    return Some(false);
                 }
                 let mut out = true;
                 for ((k1, v1), (k2, v2)) in d.iter().zip(e.iter()) {
@@ -212,6 +212,33 @@ impl Cx<'_> {
                 }
                 Some(true)
             }
+            // An input the run made up (`<input>.Session`): the same input
+            // in both runs while they gave it the same attributes. One that
+            // stands for a module-level object the run could not build is
+            // the same when its source is.
+            (Value::Object(o), Value::Object(p))
+                if value::is_synthesized(&o.class) || value::is_synthesized(&p.class) =>
+            {
+                if o.class != p.class || o.has_unknown() || p.has_unknown() {
+                    return None;
+                }
+                if let Some(full) = value::placeholder_label(&o.class).strip_prefix("module-level ")
+                    && !self.module_source_unchanged(full)
+                {
+                    return None;
+                }
+                let (a, b) = (o.attrs.borrow().clone(), p.attrs.borrow().clone());
+                if a.len() != b.len() {
+                    return None;
+                }
+                for (name, v1) in &a {
+                    let (_, v2) = b.iter().find(|(k, _)| k == name)?;
+                    if !self.same(v1, v2, depth + 1)? {
+                        return None;
+                    }
+                }
+                Some(true)
+            }
             (Value::Object(o), Value::Object(p)) => {
                 if o.class != p.class
                     || o.has_unknown()
@@ -233,18 +260,51 @@ impl Cx<'_> {
                 }
                 Some(out)
             }
+            // A function, a class, a module or a generator is never equal
+            // to plain data or to an object of the analyzed code, unless
+            // its class defines `__call__` (a closure made a callable
+            // class behaves the same when called).
+            _ if ((is_code(x) && is_data(y)) || (is_code(y) && is_data(x)))
+                && !self.callable_object(x)
+                && !self.callable_object(y) =>
+            {
+                Some(false)
+            }
+            // Text the run made (`str(x)`, `sep.join(parts)`) is a str:
+            // never equal to data of another kind.
+            _ if (value::is_external_text(x) && is_data(y) && !matches!(y, Value::Str(_)))
+                || (value::is_external_text(y) && is_data(x) && !matches!(x, Value::Str(_))) =>
+            {
+                Some(false)
+            }
             _ if holds_code(x) || holds_code(y) => None,
             _ => plain(x, y),
         }
     }
 
+    /// An object whose class or a base of it defines `__call__`.
+    fn callable_object(&self, v: &Value) -> bool {
+        let Value::Object(o) = v else {
+            return false;
+        };
+        [self.before, self.after].iter().any(|e| {
+            let enums = e.enums();
+            enums.record_def(&o.class).is_some_and(|r| {
+                std::iter::once(o.class.as_str())
+                    .chain(r.bases.iter().map(String::as_str))
+                    .any(|c| {
+                        enums
+                            .record_def(c)
+                            .is_some_and(|d| d.methods.contains_key("__call__"))
+                    })
+            })
+        })
+    }
+
     fn all(&mut self, l: &[Value], m: &[Value], depth: usize) -> Option<bool> {
+        // Sequences of different lengths differ, whatever their items.
         if l.len() != m.len() {
-            return if l.iter().chain(m).any(holds_code) {
-                None
-            } else {
-                Some(false)
-            };
+            return Some(false);
         }
         let mut out = true;
         for (a, b) in l.iter().zip(m) {
@@ -289,11 +349,17 @@ impl Cx<'_> {
             v
         };
         // A closure cell holds an id, not a value. When the enclosing
-        // function binds the name once and nothing declares it `nonlocal`,
-        // the cell holds the captured value, compared below.
+        // function binds the name once, or only before it makes this
+        // function, and nothing declares it `nonlocal`, the cell holds the
+        // captured value, compared below.
         let container = match &f.lambda {
             Some((c, _, _)) => Some(c.as_str()),
             None => f.symbol.rsplit_once('.').map(|(c, _)| c),
+        };
+        // The function's own name in its container (a lambda has none).
+        let inner = match &f.lambda {
+            Some(_) => None,
+            None => f.symbol.rsplit_once('.').map(|(_, n)| n),
         };
         // Only the names the function reads matter: a closure captures more.
         let reads = function_reads(self.before, f);
@@ -309,9 +375,11 @@ impl Cx<'_> {
                         return false;
                     }
                     let bound_once = container.is_some_and(|c| {
-                        [self.before, self.after]
-                            .iter()
-                            .all(|e| e.function(c).is_some_and(|(d, _, _)| binds_once(d, var)))
+                        [self.before, self.after].iter().all(|e| {
+                            e.function(c).is_some_and(|(d, _, _)| {
+                                binds_once(d, var) || inner.is_some_and(|i| binds_before(d, var, i))
+                            })
+                        })
                     });
                     if !bound_once || !a.iter().any(|(m, _)| m == var) {
                         *cells_ok = false;
@@ -574,6 +642,16 @@ impl Cx<'_> {
         true
     }
 
+    /// A module-level name made by the same source in both versions and
+    /// changed by nothing at import time.
+    fn module_source_unchanged(&self, full: &str) -> bool {
+        let (b, a) = (self.before.enums(), self.after.enums());
+        b.module_objects.get(full) == a.module_objects.get(full)
+            && module_expr_text(self.before, full) == module_expr_text(self.after, full)
+            && !b.module_changed.contains(full)
+            && !a.module_changed.contains(full)
+    }
+
     /// What a module-level name a function reads is, for `code_unchanged`.
     fn module_name(&mut self, full: &str) -> Name {
         let (b, a) = (self.before.enums(), self.after.enums());
@@ -665,13 +743,30 @@ impl Cx<'_> {
         }
         // A value computed once at import time from the same source, never
         // changed in place, from names that are themselves unchanged.
+        let key = format!("expr {full}");
         if let (Some(tb), Some(ta)) = (
             module_expr_text(self.before, full),
             module_expr_text(self.after, full),
         ) && tb == ta
             && !b.module_changed.contains(full)
             && !a.module_changed.contains(full)
-            && self.classes.insert(format!("expr {full}"))
+        {
+            // Seen before (from the other version's code, or in a cycle):
+            // what it was found then.
+            if !self.classes.insert(key.clone()) {
+                return if self.classes_failed.contains(&key) {
+                    Name::Unsafe
+                } else {
+                    Name::Ok
+                };
+            }
+        }
+        if let (Some(tb), Some(ta)) = (
+            module_expr_text(self.before, full),
+            module_expr_text(self.after, full),
+        ) && tb == ta
+            && !b.module_changed.contains(full)
+            && !a.module_changed.contains(full)
             && let Some(parsed) = crate::languages::python::nesting::parse_expression(&tb)
             && let Some((module, _)) = full.rsplit_once('.')
         {
@@ -687,6 +782,9 @@ impl Cx<'_> {
                     Name::Unsafe => false,
                 }
             });
+            if !ok {
+                self.classes_failed.insert(key);
+            }
             return if ok { Name::Ok } else { Name::Unsafe };
         }
         // A plain class of the code: the same source, unchanged methods and
@@ -879,6 +977,35 @@ fn plain(x: &Value, y: &Value) -> Option<bool> {
 
 fn holds_code(v: &Value) -> bool {
     super::holds_function(v)
+}
+
+/// A value whose behavior is code: a function, a class, a module or a
+/// generator.
+fn is_code(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Func(_) | Value::Coro(_) | Value::Module(_) | Value::Gen(_) | Value::Class(_)
+    )
+}
+
+/// Plain data or an object of the analyzed code: never equal to code.
+fn is_data(v: &Value) -> bool {
+    match v {
+        Value::None
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::BigInt(_)
+        | Value::Float(_)
+        | Value::Str(_)
+        | Value::Bytes(_)
+        | Value::Decimal(_)
+        | Value::List(_)
+        | Value::Tuple(_)
+        | Value::Dict(_)
+        | Value::Set(..) => true,
+        Value::Object(o) => !value::is_placeholder(&o.class),
+        _ => false,
+    }
 }
 
 /// Whether the call `label` (`self._cache.set`) calls a method of an
@@ -1090,9 +1217,9 @@ fn builtin_alias(env: &dyn SimEnv, full: &str) -> bool {
 /// The captured-variable key prefix of a closure cell (see the evaluator).
 const CELL_KEY: &str = "\u{0}cell:";
 
-/// `var` is bound at most once in `def` (a parameter or one assignment
-/// outside loops) and no nested function declares it `nonlocal`.
-fn binds_once(def: &ruff_python_ast::StmtFunctionDef, var: &str) -> bool {
+/// How many times `stmts` bind `var` (a binding in a loop counts twice),
+/// and whether they declare it `nonlocal`.
+fn bindings(stmts: &[Stmt], var: &str) -> (usize, bool) {
     struct B<'v> {
         var: &'v str,
         count: usize,
@@ -1137,11 +1264,34 @@ fn binds_once(def: &ruff_python_ast::StmtFunctionDef, var: &str) -> bool {
         loops: 0,
         nonlocal: false,
     };
+    b.visit_body(stmts);
+    (b.count, b.nonlocal)
+}
+
+/// `var` is bound at most once in `def` (a parameter or one assignment
+/// outside loops) and no nested function declares it `nonlocal`.
+fn binds_once(def: &ruff_python_ast::StmtFunctionDef, var: &str) -> bool {
+    let (mut count, nonlocal) = bindings(&def.body, var);
     if def.parameters.iter().any(|p| p.name().as_str() == var) {
-        b.count += 1;
+        count += 1;
     }
-    b.visit_body(&def.body);
-    b.count <= 1 && !b.nonlocal
+    count <= 1 && !nonlocal
+}
+
+/// `def` binds `var` only before the one `def inner` among its top-level
+/// statements, and nothing declares it `nonlocal`: when `inner` is made,
+/// the variable already holds its last value (`index_size = ...` under an
+/// `if`, then `def _decor(func): ...`).
+fn binds_before(def: &ruff_python_ast::StmtFunctionDef, var: &str, inner: &str) -> bool {
+    let mut at = def
+        .body
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s, Stmt::FunctionDef(f) if f.name.as_str() == inner));
+    let (Some((i, _)), None) = (at.next(), at.next()) else {
+        return false;
+    };
+    bindings(&def.body[i + 1..], var).0 == 0 && !bindings(&def.body, var).1
 }
 
 /// The source of a module name's expression.

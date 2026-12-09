@@ -193,6 +193,9 @@ pub struct CoroVal {
     pub kwargs: Vec<(String, Option<Value>)>,
     /// Variables of the enclosing call (a nested `async def`).
     pub captured: Option<Vec<(String, Option<Value>)>>,
+    /// The function itself, not what its decorators made of it (the
+    /// `func` a decorator's wrapper calls).
+    pub raw: bool,
     /// Already awaited (Python refuses a second await).
     pub awaited: std::cell::Cell<bool>,
 }
@@ -2313,9 +2316,12 @@ pub fn is_external(class: &str) -> bool {
 /// An external value that is the text of other external values (see
 /// `Interp::external_text`): a str whose content is not known.
 pub fn is_external_text(v: &Value) -> bool {
+    // Made by the run, so without the `#n` of a call outside the code.
     matches!(v, Value::Object(o) if is_external(&o.class)
-        && (placeholder_label(&o.class).starts_with("str(")
-            || placeholder_label(&o.class).starts_with("repr(")))
+        && placeholder_label(&o.class).ends_with(')')
+        && ["str(", "repr(", "join("]
+            .iter()
+            .any(|p| placeholder_label(&o.class).starts_with(p)))
 }
 
 /// An object whose class is not known: a synthesized input or an external
@@ -2420,7 +2426,8 @@ pub fn described_by_text(v: &Value) -> bool {
             | Value::DateTime(_)
             | Value::TimeDelta(_)
             | Value::BigInt(_)
-            | Value::Bytes(_) => true,
+            | Value::Bytes(_)
+            | Value::Pattern(_) => true,
             Value::List(l) => l.borrow().iter().all(|x| walk(x, depth + 1)),
             Value::Tuple(items) => items.iter().all(|x| walk(x, depth + 1)),
             Value::Set(items, _) => items.borrow().iter().all(|x| walk(x, depth + 1)),

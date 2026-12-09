@@ -76,10 +76,20 @@ numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
 
 ## Root causes of UNKNOWN left in the FastAPI and ML pilot
 
-After six rounds of fixes (47.3% to 39.4% UNKNOWN, see
+After twelve rounds of fixes (47.3% to 29.8% UNKNOWN, see
 [PILOT.md](PILOT.md)), by the runs they affect (runs, cases):
 
-- Results that hold functions (25, 2,373): mostly decorator factories and
+- Comparing an object whose class is not known (26, 1,057): an input
+  Explore made for a parameter it knows nothing about, or an object of a
+  class with a base outside the analyzed code, compared or used as a
+  dict key (reflop's tensors and dtypes, novusai's menu entries,
+  PanWatch's `db.get(Task, str(task_id))` with the `db` Explore took for
+  a dict). The class may define the comparison (a `str` Enum equals its
+  text, a SQLAlchemy column builds an expression), so it stays UNKNOWN.
+  For an input built for a class of the analyzed code that defines no
+  comparison, `==` could be identity; `db` could be left out of the dict
+  inference when `.get` is given a class.
+- Results that hold functions (25, 1,922): mostly decorator factories and
   builders that return nested functions whose code, or code they call,
   the change touched (cashews' decorators over its changed Redis backend,
   cp_measure's tables of changed measurement functions). Many are real
@@ -87,37 +97,39 @@ After six rounds of fixes (47.3% to 39.4% UNKNOWN, see
   (`backend.set`) counts every method of that name the call graph knows;
   picking it by the captured object's class, as is done for `self` of a
   method passed outside, would settle those whose class is unchanged.
-- Results that hold outside values after different outside calls (22,
-  827) or outside values that may differ (16, 539): mostly real
+- Results that hold outside values after different outside calls (21,
+  1,075) or outside values that may differ (20, 762), and different
+  outside functions in the two versions (20, 914): mostly real
   differences in how the versions use a client, which a comparison of
-  values cannot settle.
-- Module names changed at import time (20, 1,188): `app`, `router`,
+  values cannot settle; generated stub values cannot fit both.
+- Methods called on an object whose class is not known (19, 593):
+  cashews' `ProxyBackend.get` calls `self._target.get(...)` on a target
+  that is set elsewhere and has no annotation; the call graph resolves
+  the method into the analyzed code, so it is not an outside call.
+- Different questions, or questions about different outside values, in
+  the two versions (12, 553 and 6, 72), and comparing an outside value
+  with a value that is not a literal (14, 364).
+- Module names changed at import time (11, 997): `app`, `router`,
   `settings` built at import time and changed by decorators or method
   calls. Making them outside values would hide changes to analyzed
   objects (an app with analyzed routes, a settings class of the
   repository), so they stay UNKNOWN.
-- Methods called on an object whose class is not known (19, 762): an
-  outside value or an untyped input whose method the call graph resolves
-  into the analyzed code.
-- Comparing an object whose class is not known (14, 827) and an outside
-  value with a value that is not a literal (10, 218): the class may define
-  the comparison. For an input built for a class of the analyzed code
-  that defines no comparison, `==` could be identity.
-- Different outside functions in the two versions (12, 425): generated
-  stub values cannot fit both.
-- `int()` and `float()` of an outside value (11, 385): could be an
-  outside number asked about as the value is (`json.loads` of an outside
-  value already is). An unchanged helper that does it is stubbed now.
-- `super().__init__` with more than one base class (5, 1,936; cashews'
-  backends, liesel, gators): `super()` would need the C3 method
-  resolution order, which `bases` does not keep (it follows the first
-  base).
-- An operator on an outside value (`pathlib.Path(root) / name`, 6 runs,
-  1,611 cases): it could give an outside value, as a method call does.
-- Loops over an outside value run with no item or one, so a list built
-  from one has at most one item and unpacking it into arguments is
-  UNKNOWN (195 cases): an outside length would let `zip(*v)`-like code
-  and `[*a, *v]` go on.
+- The text of an object with an attribute that is not known (11, 426):
+  `f"{job}"` of an object of the analyzed code one of whose attributes
+  came from outside. An outside text made from the object would need its
+  attributes to name it.
+- An outside value used as a container in ways the evaluator does not
+  follow: subscripted (7, 231), iterated (4, 242) or given an item (6,
+  179; a `jinja2.Environment`). A loop over an outside value runs with no
+  item or one, so a list built from one has one item at most and
+  unpacking it into arguments is UNKNOWN (195 cases); an outside length
+  would let `zip(*v)`-like code and `[*a, *v]` go on.
+- The iteration order of a set (7, 312) follows hashes, which are not
+  modeled for text.
+- Smaller groups: `id()` (5, 149; fastapi-guard's middleware state),
+  `@contextmanager` in a form the evaluator does not follow (4, 149),
+  `getattr()` forms outside the subset, `json.loads()` of a value that
+  is not text (6, 25).
 
 ## From the rerun of the 1667-repository pilot
 
@@ -155,9 +167,9 @@ After six rounds of fixes (47.3% to 39.4% UNKNOWN, see
 - Same-error cases (both versions fail alike) are 36% of all cases: the
   inputs contradict the types (`device='ZH'`, `filename=4096.0`).
   Generate inputs from annotations and from how a parameter is used.
-- Multiple inheritance and method lookup order (MRO), `super()` along it,
-  classes with `__getattr__`/`__setattr__`, metaclasses and `__new__`
-  (about 18,000 functions not explored).
+- Classes with `__getattr__`/`__setattr__`, metaclasses and `__new__`
+  (with multiple inheritance, about 18,000 functions not explored;
+  `super()` follows the method resolution order now).
 - `bytes` methods and a quadratic trace (`s += "x"` 9,000 times records
   the whole value each step).
 - The pilot scripts read `analysis.json` whole; a report of hundreds of

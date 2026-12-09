@@ -400,6 +400,11 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
                 // A bare `dict` (`cfg: dict`): str keys, values of any kind,
                 // and the shapes its reads (`cfg.get("debug")`) show.
                 "dict" | "Dict" | "Mapping" | "MutableMapping" => r#"dict:["str","?"]"#.to_owned(),
+                // A bare `list`, `tuple` or set: items of any kind.
+                "list" | "List" | "Sequence" | "MutableSequence" => "list:?".to_owned(),
+                "tuple" | "Tuple" => "tuples:?".to_owned(),
+                "set" | "Set" | "MutableSet" => "set:?".to_owned(),
+                "frozenset" | "FrozenSet" | "AbstractSet" => "frozenset:?".to_owned(),
                 // Protocols that int/float satisfy.
                 "SupportsInt" | "SupportsIndex" => "int".to_owned(),
                 "SupportsFloat" => "float".to_owned(),
@@ -446,6 +451,25 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
             }) =>
         {
             format!("list:{}", annotation_type(env, module, Some(&s.slice))?)
+        }
+        // `AbstractSet` cannot be changed through, so a frozenset stands
+        // for it.
+        Expr::Subscript(s)
+            if dotted(&s.value).is_some_and(|p| {
+                matches!(
+                    *p.last().unwrap_or(&""),
+                    "set" | "Set" | "MutableSet" | "frozenset" | "FrozenSet" | "AbstractSet"
+                )
+            }) =>
+        {
+            let frozen = dotted(&s.value).is_some_and(|p| {
+                matches!(
+                    *p.last().unwrap_or(&""),
+                    "frozenset" | "FrozenSet" | "AbstractSet"
+                )
+            });
+            let kind = if frozen { "frozenset" } else { "set" };
+            format!("{kind}:{}", annotation_type(env, module, Some(&s.slice))?)
         }
         Expr::Subscript(s)
             if dotted(&s.value).is_some_and(|p| {
@@ -588,6 +612,28 @@ fn candidates(
             }
             shapes.truncate(cap);
             return Some(shapes);
+        }
+    }
+    // Sets: empty, one item and two (whose order only iterating shows).
+    for (prefix, frozen) in [("set:", false), ("frozenset:", true)] {
+        if let Some(inner) = ty.and_then(|t| t.strip_prefix(prefix)) {
+            let e = candidates(Some(inner), lits, 3, envs)?;
+            let mut shapes = vec![Vec::new()];
+            if let Some(a) = e.first() {
+                shapes.push(vec![a.clone()]);
+            }
+            if e.len() >= 2 {
+                shapes.push(vec![e[0].clone(), e[1].clone()]);
+            }
+            let mut sets = Vec::new();
+            for items in shapes {
+                // Unhashable items (a list) make no set.
+                if let Flow::Value(v) = crate::languages::python::value::make_set(items, frozen) {
+                    push(&mut sets, v);
+                }
+            }
+            sets.truncate(cap);
+            return Some(sets);
         }
     }
     if let Some(json) = ty.and_then(|t| t.strip_prefix("tuple:")) {

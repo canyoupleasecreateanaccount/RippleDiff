@@ -76,10 +76,10 @@ numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
 
 ## Root causes of UNKNOWN left in the FastAPI and ML pilot
 
-After twelve rounds of fixes (47.3% to 29.8% UNKNOWN, see
+After fifteen rounds of fixes (47.3% to 27.7% UNKNOWN, see
 [PILOT.md](PILOT.md)), by the runs they affect (runs, cases):
 
-- Comparing an object whose class is not known (26, 1,057): an input
+- Comparing an object whose class is not known (26, 1,253): an input
   Explore made for a parameter it knows nothing about, or an object of a
   class with a base outside the analyzed code, compared or used as a
   dict key (reflop's tensors and dtypes, novusai's menu entries,
@@ -89,7 +89,7 @@ After twelve rounds of fixes (47.3% to 29.8% UNKNOWN, see
   For an input built for a class of the analyzed code that defines no
   comparison, `==` could be identity; `db` could be left out of the dict
   inference when `.get` is given a class.
-- Results that hold functions (25, 1,922): mostly decorator factories and
+- Results that hold functions (25, 1,934): mostly decorator factories and
   builders that return nested functions whose code, or code they call,
   the change touched (cashews' decorators over its changed Redis backend,
   cp_measure's tables of changed measurement functions). Many are real
@@ -97,24 +97,26 @@ After twelve rounds of fixes (47.3% to 29.8% UNKNOWN, see
   (`backend.set`) counts every method of that name the call graph knows;
   picking it by the captured object's class, as is done for `self` of a
   method passed outside, would settle those whose class is unchanged.
-- Results that hold outside values after different outside calls (21,
-  1,075) or outside values that may differ (20, 762), and different
-  outside functions in the two versions (20, 914): mostly real
+- Results that hold outside values after different outside calls (23,
+  1,086) or outside values that may differ (20, 759), and different
+  outside functions in the two versions (20, 962): mostly real
   differences in how the versions use a client, which a comparison of
   values cannot settle; generated stub values cannot fit both.
-- Methods called on an object whose class is not known (19, 593):
+- Methods called on an object whose class is not known (19, 529):
   cashews' `ProxyBackend.get` calls `self._target.get(...)` on a target
   that is set elsewhere and has no annotation; the call graph resolves
   the method into the analyzed code, so it is not an outside call.
 - Different questions, or questions about different outside values, in
-  the two versions (12, 553 and 6, 72), and comparing an outside value
-  with a value that is not a literal (14, 364).
-- Module names changed at import time (11, 997): `app`, `router`,
+  the two versions (13, 616 and 6, 73), and comparing an outside value
+  with a value that is not a literal (15, 358; the build after the last
+  round asks questions for long texts, small containers and `is` with
+  an object of the analyzed code).
+- Module names changed at import time (13, 1,042): `app`, `router`,
   `settings` built at import time and changed by decorators or method
   calls. Making them outside values would hide changes to analyzed
   objects (an app with analyzed routes, a settings class of the
   repository), so they stay UNKNOWN.
-- The text of an object with an attribute that is not known (11, 426):
+- The text of an object with an attribute that is not known (11, 480):
   `f"{job}"` of an object of the analyzed code one of whose attributes
   came from outside. An outside text made from the object would need its
   attributes to name it.
@@ -124,12 +126,12 @@ After twelve rounds of fixes (47.3% to 29.8% UNKNOWN, see
   item or one, so a list built from one has one item at most and
   unpacking it into arguments is UNKNOWN (195 cases); an outside length
   would let `zip(*v)`-like code and `[*a, *v]` go on.
-- The iteration order of a set (7, 312) follows hashes, which are not
+- The iteration order of a set (7, 322) follows hashes, which are not
   modeled for text.
 - Smaller groups: `id()` (5, 149; fastapi-guard's middleware state),
-  `@contextmanager` in a form the evaluator does not follow (4, 149),
-  `getattr()` forms outside the subset, `json.loads()` of a value that
-  is not text (6, 25).
+  `getattr()` forms outside the subset (4, 123), `json.loads()` of a
+  value that is not text (7, 33), operators between two outside values
+  (4, 179), item assignment into an outside value (6, 189).
 
 ## From the rerun of the 1667-repository pilot
 

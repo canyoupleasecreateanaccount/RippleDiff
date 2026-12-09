@@ -117,7 +117,9 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   such as `__copy__` or `__reduce__`).
 - `json.dumps` (`indent`, `separators`, `sort_keys` for str or number
   keys, sorted before conversion as in CPython,
-  `ensure_ascii`, `allow_nan`; CPython's key conversion and errors) and
+  `ensure_ascii`, `allow_nan`, `default=f` called for what the encoder
+  cannot write, with the object's own `__str__` for `default=str`;
+  CPython's key conversion and errors) and
   `json.loads` (errors are `JSONDecodeError`, a `ValueError`; UTF-8 bytes
   too, and of a value from outside the analyzed code, such as
   `resp.text`, it gives a value from outside).
@@ -218,7 +220,11 @@ changes during its loop raises `RuntimeError` as in Python.
 Functions of the snapshot with positional, keyword, `*args`, `**kwargs`,
 keyword-only and default arguments (defaults of nested functions are
 evaluated when the `def` runs; a method's default may name a constant of
-its class body, `prefix=default_prefix`); call-site unpacking; decorators defined in
+its class body, `prefix=default_prefix`, a default may compute with
+constants, `referer=BASE + "/"`, be `frozenset()` or `tuple()`, or name
+something imported from outside the analyzed code,
+`auth=USE_CLIENT_DEFAULT`, the outside value the body would read);
+call-site unpacking; decorators defined in
 the analyzed code and identity decorators (`functools.wraps`,
 `lru_cache`, ...). An entry's inputs go to its decorators' wrapper as
 a caller passes them, positional parameters by position (`def
@@ -250,9 +256,12 @@ followed the same way: FastAPI and Starlette routes and handlers
 `api_route`, `websocket`, `on_event`, `middleware`, `exception_handler`)
 and Flask routes and hooks (`route`, the HTTP-method shortcuts,
 `before_request`, `after_request`, `teardown_request`, `errorhandler`,
-`context_processor`, `before_app_request`, `app_errorhandler`), when the
+`context_processor`, `before_app_request`, `app_errorhandler`), Typer
+commands and MCP tools, resources and prompts (`FastMCP` of the MCP SDK
+and of the `fastmcp` package from 3.x, the SDK's `MCPServer`), when the
 receiver is a module-level `name = FastAPI(...)`, `APIRouter(...)`,
-`Flask(...)` or `Blueprint(...)`. `torch.no_grad`, `torch.inference_mode`,
+`Flask(...)`, `Blueprint(...)`, `Typer(...)`, `FastMCP(...)` or
+`MCPServer(...)`. `torch.no_grad`, `torch.inference_mode`,
 `torch.enable_grad`, `numba.njit` and `numba.jit` count as identity
 decorators (they change how the body runs, not what it computes). A click
 command is not: click replaces the function with a command object.
@@ -278,8 +287,9 @@ UNKNOWN, since where it goes depends on its own bases. Explicit
 `Base.method(self, ...)`, `metaclass=ABCMeta`, exception classes (`class
 ParseError(ValueError)`, matched by `except` through their bases), `@dataclass` (generated `__init__`, `__eq__`, `__repr__`,
 `frozen`, `order`, defaults including tuples of literals and a
-`field(default_factory=f)` of the analyzed code, called once per object,
-`__post_init__`), `attrs` classes
+`field(default_factory=f)` with `f` of the analyzed code, a
+standard-library function (`time.time`) or a lambda without parameters
+(run in its module), called once per object, `__post_init__`), `attrs` classes
 (`@define`, `@frozen`, `@mutable`, `@attr.s` with `attr.ib()` or
 `auto_attribs`: defaults, `factory=`/`Factory(...)`, `__attrs_post_init__`,
 `__init__` parameters without the leading underscore, slots; validators,
@@ -368,7 +378,8 @@ its hierarchy (`io.TextIOBase`, `pathlib.Path`) is False, and against the
 `numbers` ABCs it follows the numeric tower; such classes are values, so
 type tuples kept in module constants work.
 Enum classes (`Enum`, `IntEnum`, `StrEnum`, mixins) are read without
-running them.
+running them; a method an Enum class defines is that method, also on a
+member of a `str` Enum.
 
 Values the repository itself passes come first: literal arguments of calls
 to the explored function anywhere in the after snapshot (tests and scripts
@@ -379,7 +390,10 @@ not mined, since a call site does not say the receiver's class. A
 parameter used as a dict (`p["age"]`, `p.get("name")`, `"k" in p`) gets
 dict shapes with exactly the keys read: all keys present with two value
 sets (a literal the code compares a key with, and its neighbour, come
-first), an empty dict, and dicts each missing one key. The report carries
+first), an empty dict, and dicts each missing one key. A parameter
+annotated with `set[...]`, `frozenset[...]` or `AbstractSet[...]` (a
+frozenset) gets sets with no item, one and two, and a bare `list`,
+`tuple` or `set` containers with items of any kind. The report carries
 the mined values, so exploring in the browser gives the same cases.
 
 `Decimal` follows the default context (28 digits, `ROUND_HALF_EVEN`).
@@ -504,14 +518,20 @@ of the analyzed code, `any()` with a key) is read ahead in full; if that
 raises, the case is UNKNOWN, since the consumer may have stopped before
 the item that raised.
 
-A one-item `with` on a call of a generator function decorated with
+A `with` on a call of a generator function decorated with
 `contextlib.contextmanager` (a function or a method) runs the generator up
 to its `yield`, binds the yielded value, runs the body there, and goes on
 with the generator: an exception from the body is raised at the `yield`,
 so the generator's `try`/`except`/`finally` handle it, a generator that
 finishes after it suppresses it, `return` in the body runs the code after
 the `yield` first, and a generator that does not yield raises
-`RuntimeError`.
+`RuntimeError`. A `with` of several items runs as nested `with`
+statements, as Python does (`with self.lock(), self._conn() as conn:`):
+each item's manager is entered in order and left in reverse. Calling such
+a function outside a `with` gives the manager (`placement = bind(...)`,
+or a helper that returns `locks.hold(key)`); a later `with` on it runs the
+generator then, and entering it a second time raises CPython's
+`AttributeError`.
 
 Python compares functions by identity, so a result holding a function (a
 decorator's wrapper, a closure, a bound method, `functools.partial`) is
@@ -568,7 +588,8 @@ comprehensions); iterating a set where order matters (`for`, `list(s)`,
 A call into a package the repository does not contain
 (`requests.get(url)`), a name imported from one (`peewee`, `redis.Redis`),
 a standard-library name or call without a model (`sys.stdout`), a file
-(`open(path)`, `open(path, "w")`) and a call of a name nothing defines
+(`open(path)`, `open(path, "w")`), `input()` (an outside text) and a
+call of a name nothing defines
 give an *external value*: a placeholder that
 says where the value came from, never a made-up result. It is shown as
 `<external requests.get('https://example.org')#1>`: the call, its
@@ -582,7 +603,24 @@ known to only read it (`subprocess.run(cmd)`, `random.choice(items)`,
 value (`if fcntl is None:` after a guarded import) is the module, as on
 Linux. The text of an input Explore made up for a class outside the
 analyzed code (`str(task_id)` for `task_id: UUID`) is an outside text,
-and `datetime.fromisoformat()` of an outside text an outside value.
+and `datetime.fromisoformat()` of an outside text an outside value, as
+is `dt.astimezone()`, which depends on the machine's time zone. A class
+method that a class of the analyzed code inherits from a base outside it
+(`Out.model_validate(data)` of a pydantic model) is a call outside, named
+`Out.model_validate`. `Model(name=..., n=...)` of a pydantic `BaseModel`
+subclass of the analyzed code sets the fields it is given and the
+constant defaults of the others when pydantic would keep each value as
+it is and cannot fail: every given value has exactly its field's type
+(`str`, `int`, `float`, `bool`, `None` where optional, a `Literal`
+choice, a member of the declared `Enum`, an instance of the declared
+model, any value for `Any`) and meets the field's `ge`, `gt`, `le`, `lt`,
+`min_length` and `max_length`, and every required field is given. A
+class with a validator, `model_config`, `Config`, an alias or a hook,
+another kind of value (pydantic may convert it) or a value out of bounds
+(pydantic raises) leaves the fields unknown. `__import__("threading")` with the literal name of
+a standard-library module is that module, and a call of a
+standard-library function that the call graph gave no target follows the
+import.
 `asyncio.to_thread(f, *args)`, `anyio.to_thread.run_sync(f, *args)`,
 `run_in_threadpool(f, ...)` (Starlette, FastAPI) and
 `loop.run_in_executor(None, f, *args)` of the event loop give an
@@ -676,6 +714,14 @@ asks the same questions as `x == 200` in the other version; so does
 `"a" in columns` with a set or list that holds external values, one
 question per such item. `min(v, 8)`
 and `max(0, v)` ask the question `<` or `>` would (`?8 < v`, `?v > 0`).
+A question names the plain value it compares with: a text longer than 40
+characters by its start and a hash of all of it, a small list, set or
+dict written out, and, for `is` and `is not`, an object of the analyzed
+code by its class (`?ctx.original is <fastapi.routing.APIRoute object>`:
+a framework may hand back in its scope an object it was given). An item
+of an external value under such a key, a float or a tuple of plain
+values, and numpy-style indexes (`a[:, 0]`, `a[..., None, 1:3]`) are
+external values named by the index.
 
 Explore answers each question on its own, so two questions about one
 value can get answers that do not fit together (`x == ""` and `bool(x)`
@@ -901,7 +947,7 @@ first line of the message.
 
 ## Outside the subset
 
-`async for`, `asyncio` beyond `sleep`, `gather`, `wait_for` and `shield`, `@contextmanager` and `@asynccontextmanager` outside a one-item `with` (except as an Explore entry), generators that change earlier containers,
+`async for`, `asyncio` beyond `sleep`, `gather`, `wait_for` and `shield`, `@asynccontextmanager` outside a one-item `async with` (except as an Explore entry), pydantic validation beyond the values a field keeps, generators that change earlier containers,
 metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
 aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration

@@ -53,7 +53,7 @@ RippleDiff has been run on about 2,860 merged pull requests from about 1,370 ope
 | Regression suite (rerun after every change) | 153 | 446 | 484,953 | 52.7% → 43.6% |
 | 110 other libraries | 110 | 330 | 387,142 | 44.1% |
 | 1,000 repositories from GitHub search | 948 | 1,852 | 1,204,883 | 48.0%* |
-| FastAPI services and ML projects (rerun after each round of fixes) | 100 | 200 | 165,543 | 47.3% → 29.8% |
+| FastAPI services and ML projects (rerun after each round of fixes) | 100 | 200 | 167,806 | 47.3% → 27.7% |
 
 UNKNOWN is the share of explored cases that the evaluator could not finish on one of the versions. It never turns into a guess: the case is reported as unknown with its reason. \*Measured before the fixes that pilot led to; 200 of its repositories rerun afterwards went from 50.4% to 48.6%. The output and error changes that each rerun adds are checked against the code, and the false ones found so far were fixed ([`scripts/pilot/check.py`](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/scripts/pilot/check.py)).
 

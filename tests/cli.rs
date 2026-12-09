@@ -8197,6 +8197,276 @@ fn dict_of_an_outside_value_is_an_outside_value() {
     assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
 }
 
+/// A method a `str` Enum defines is that method, not a `str` method
+/// (`action.is_form()` of starlette-admin's `RequestAction`).
+#[test]
+fn methods_of_str_enums_are_their_own() {
+    let before = "from enum import Enum\n\n\nclass Action(str, Enum):\n    LIST = \"LIST\"\n    CREATE = \"CREATE\"\n    EDIT = \"EDIT\"\n\n    def is_form(self) -> bool:\n        return self.value in [self.CREATE, self.EDIT]\n\n\ndef links(action: Action, n: int):\n    if action.is_form():\n        return [\"form\", n]\n    return [n]\n";
+    let after = before.replace("return [n]\n", "return [n, 0]\n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.links");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// An exception class from outside imported in a factory (`from fastapi
+/// import HTTPException` in `create_app`) is raised and caught by its name.
+#[test]
+fn outside_exception_classes_imported_in_a_function_are_raised() {
+    let before = "def create_app():\n    from fastapi import FastAPI, HTTPException\n\n    app = FastAPI()\n\n    @app.get(\"/items/{n}\")\n    def item(n: int):\n        if n < 0:\n            raise HTTPException(status_code=404, detail=\"missing\")\n        try:\n            if n > 5:\n                raise HTTPException(status_code=400, detail=\"big\")\n        except HTTPException:\n            return \"caught\"\n        return n * 2\n\n    return app\n";
+    let after = before.replace("return n * 2", "return n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.create_app.item");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same_error"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// `field(default_factory=lambda: ...)` runs the lambda for each object,
+/// in its module's scope; `default_factory=time.time` reads the clock.
+#[test]
+fn default_factory_lambdas_run_for_each_object() {
+    let before = "import time\nimport uuid\nfrom collections import deque\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Entry:\n    amount: int\n    ts: float = field(default_factory=time.time)\n    id: str = field(default_factory=lambda: \"le_\" + uuid.uuid4().hex[:12])\n    window: deque = field(default_factory=lambda: deque(maxlen=3))\n\n\ndef make(amount: int):\n    e = Entry(amount)\n    e.window.append(amount)\n    return [e.amount * 2, len(e.window)]\n";
+    let after = before.replace("e.amount * 2", "e.amount * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.make");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A parameter default computed from constants (`referer=BASE + "/"`) is
+/// that value, `dt.astimezone()` is a value from outside (the machine's
+/// time zone), and `isinstance(v, (datetime, date, time))` is decided.
+#[test]
+fn constant_defaults_astimezone_and_datetime_classes() {
+    let before = "from datetime import date, datetime, time, timezone\n\nBASE = \"https://x.org\"\n\n\ndef today(n: int, referer: str = BASE + \"/\"):\n    day = datetime.now(timezone.utc).astimezone().date().isoformat()\n    if isinstance(n, (datetime, date, time)):\n        return None\n    if n > 2:\n        return [day, referer]\n    return [n * 2, referer]\n\n\ndef caller(n: int):\n    return today(n)\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.today", "m.caller"] {
+        let entry = explored(out.path(), name);
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
+    let entry = explored(out.path(), "m.caller");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["inputs"]["n"]["repr"] == "1")
+        .unwrap();
+    assert_eq!(
+        case["before"]["result"]["repr"], "[2, 'https://x.org/']",
+        "{case}"
+    );
+}
+
+/// A class method a class of the analyzed code inherits from a base outside
+/// it (`Out.model_validate(data)` of a pydantic model) is a value from
+/// outside named by the call.
+#[test]
+fn inherited_class_methods_of_outside_bases_are_outside_calls() {
+    let before = "from pydantic import BaseModel\n\n\nclass Out(BaseModel):\n    id: int\n    name: str\n\n\ndef respond(n: int):\n    out = Out.model_validate({\"id\": n, \"name\": \"x\"})\n    if n > 3:\n        return out\n    return n * 2\n";
+    let after = before.replace("return n * 2", "return n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.respond");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// `__import__("threading")` with a literal name of a stdlib module is that
+/// module, as `import threading` binds it (`__import__("threading").Lock()`).
+#[test]
+fn dunder_import_of_a_stdlib_module_is_the_module() {
+    let before = "_lock = __import__(\"threading\").Lock()\n_count = {\"n\": 0}\n\n\ndef bump(k: int):\n    with _lock:\n        _count[\"n\"] += k\n        return _count[\"n\"]\n";
+    let after = before.replace("+= k\n", "+= k * 2\n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.bump");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// `json.dumps(v, default=str)` writes what the encoder cannot with
+/// `str()`, the object's own `__str__` included, as CPython does.
+#[test]
+fn json_dumps_default_is_called_for_what_the_encoder_cannot_write() {
+    let before = "import json\nfrom datetime import date\n\n\nclass Job:\n    def __init__(self, n):\n        self.n = n\n\n    def __str__(self):\n        return f\"Job#{self.n}\"\n\n\ndef dump(n: int):\n    data = {\"n\": n, \"when\": date(2024, 1, 2), \"job\": Job(n), \"tags\": {\"a\"}}\n    return json.dumps(data, indent=2, default=str)\n";
+    let after = before.replace("\"n\": n,", "\"n\": n + 1,");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.dump");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["inputs"]["n"]["repr"] == "1")
+        .unwrap();
+    assert_eq!(
+        case["before"]["result"]["repr"],
+        "'{\\n  \"n\": 1,\\n  \"when\": \"2024-01-02\",\\n  \"job\": \"Job#1\",\\n  \"tags\": \"{\\'a\\'}\"\\n}'",
+        "{case}"
+    );
+}
+
+/// `input()` is outside text that Explore asks about; tools registered on
+/// a `fastmcp.FastMCP` or `mcp.server.mcpserver.MCPServer` are the
+/// functions themselves.
+#[test]
+fn input_and_mcp_tool_decorators() {
+    let before = "from fastmcp import FastMCP\nfrom mcp.server.mcpserver import MCPServer\n\nmcp = FastMCP(\"x\")\nsrv = MCPServer(\"y\")\n\n\n@mcp.tool(title=\"Search\", annotations={\"readOnlyHint\": True})\ndef search(n: int):\n    return n * 2\n\n\n@srv.tool(annotations=None)\ndef plan(n: int):\n    return search(n) + 1\n\n\ndef ask(n: int):\n    choice = input(\"> \")\n    if choice == \"y\":\n        return search(n)\n    return [choice.strip(), n]\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.search", "m.plan", "m.ask"] {
+        let entry = explored(out.path(), name);
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
+    let entry = explored(out.path(), "m.ask");
+    assert!(
+        entry["dimensions"].to_string().contains("input()"),
+        "{entry}"
+    );
+}
+
+/// Defaults `frozenset()`, `tuple()` and a name imported from outside
+/// (`auth=USE_CLIENT_DEFAULT`) are known; parameters annotated with a set
+/// type or a bare `list` or `tuple` get containers.
+#[test]
+fn empty_and_outside_defaults_and_container_inputs() {
+    let before = "from typing import AbstractSet\nfrom httpx import USE_CLIENT_DEFAULT\n\n\ndef keys(fields: list, persist: AbstractSet[str] = frozenset(), empty: tuple = tuple(), tags: set[str] = None):\n    return [f for f in fields if f not in persist] + list(empty) + [len(fields) * 2, len(tags or ())]\n\n\ndef call(n: int, auth=USE_CLIENT_DEFAULT):\n    if auth is USE_CLIENT_DEFAULT:\n        return n * 2\n    return None\n";
+    let after = before.replace("* 2", "* 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.keys", "m.call"] {
+        let entry = explored(out.path(), name);
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
+    let entry = explored(out.path(), "m.keys");
+    let cases = entry["cases"].to_string();
+    assert!(cases.contains("frozenset({''})"), "{cases}");
+    assert!(cases.contains("{'"), "{cases}");
+}
+
+/// A pydantic model of the analyzed code built with values its fields
+/// keep (types, `Literal`, Enum, a nested model, `Field` bounds) has
+/// those fields and its constant defaults set. A value out of bounds, a
+/// required field not given or a validator leaves the fields unknown, as
+/// the call may raise or convert.
+#[test]
+fn pydantic_model_fields_kept_by_validation_are_set() {
+    let before = "from enum import Enum\nfrom typing import Literal, Optional\nfrom pydantic import BaseModel, Field, field_validator\n\nMAX = 48\n\n\nclass Kind(str, Enum):\n    TRAIN = \"train\"\n    BUS = \"bus\"\n\n\nclass Leg(BaseModel):\n    stop: str\n\n\nclass Req(BaseModel):\n    origin: str = Field(min_length=1, description=\"Start\")\n    mode: Literal[\"all\", \"train\"] = \"all\"\n    kind: Kind = Kind.TRAIN\n    leg: Optional[Leg] = None\n    max_results: int = Field(default=24, ge=1, le=MAX)\n\n\nclass Checked(BaseModel):\n    n: int\n\n    @field_validator(\"n\")\n    @classmethod\n    def double(cls, v):\n        return v * 2\n\n\ndef trip(origin: str, n: int):\n    req = Req(origin=origin, max_results=n, leg=Leg(stop=\"x\"))\n    return [req.max_results * 2, req.mode, req.kind.value, req.leg.stop, len(req.origin)]\n\n\ndef missing(n: int):\n    req = Req(max_results=n)\n    return req.max_results * 2\n\n\ndef checked(n: int):\n    return Checked(n=n).n * 2\n";
+    let after = before.replace("* 2", "* 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.trip");
+    let cases = entry["cases"].as_array().unwrap();
+    for k in cases {
+        let origin = k["inputs"]["origin"]["repr"].as_str().unwrap();
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let valid = origin != "''" && (1..=48).contains(&n);
+        assert_eq!(k["unknown"] == false, valid, "{k}");
+        if valid {
+            let repr = k["before"]["result"]["repr"].as_str().unwrap();
+            let want = format!("[{}, 'all', 'train', 'x', {}]", n * 2, origin.len() - 2);
+            assert_eq!(repr, want, "{k}");
+            assert!(k["output_changed"] == true, "{k}");
+        }
+    }
+    assert!(cases.iter().any(|k| k["unknown"] == false), "{entry}");
+    for name in ["m.missing", "m.checked"] {
+        let entry = explored(out.path(), name);
+        assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+        assert_eq!(entry["counts"]["same"], 0, "{entry}");
+    }
+}
+
+/// `with a(), b as x, c() as y:` runs as nested `with` statements, so a
+/// `@contextmanager` method among several items runs the rest where it
+/// yields; an exception passes through each manager in reverse order.
+#[test]
+fn with_several_items_including_contextmanagers() {
+    let before = "from contextlib import contextmanager\n\n\nclass Plain:\n    def __init__(self, log):\n        self.log = log\n\n    def __enter__(self):\n        self.log.append(\"enter\")\n        return 7\n\n    def __exit__(self, *a):\n        self.log.append(\"exit\")\n        return False\n\n\nclass Store:\n    def __init__(self):\n        self.depth = 0\n        self.log = []\n\n    @contextmanager\n    def lock(self):\n        self.depth += 1\n        try:\n            yield\n        finally:\n            self.depth -= 1\n\n    @contextmanager\n    def conn(self, n):\n        self.log.append(\"open\")\n        try:\n            yield n * 10\n        finally:\n            self.log.append(\"close\")\n\n\ndef run(n: int):\n    s = Store()\n    try:\n        with s.lock(), Plain(s.log) as p, s.conn(n) as c:\n            inside = s.depth\n            if n > 3:\n                raise ValueError(\"big\")\n            out = c + p * 2 + inside\n    except ValueError:\n        out = -1\n    return [out, s.depth, s.log]\n";
+    let after = before.replace("p * 2", "p * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.run");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let out = if n > 3 { -1 } else { n * 10 + 14 + 1 };
+        let want = format!("[{out}, 0, ['enter', 'open', 'close', 'exit']]");
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// Calling a `@contextmanager` function outside a `with` statement gives
+/// the manager: a later `with` (on a variable, or on what a helper
+/// returned) runs its generator; entering it twice raises, as in Python.
+#[test]
+fn contextmanager_called_before_the_with_statement() {
+    let before = "from contextlib import contextmanager, nullcontext\n\n\nclass Locks:\n    def __init__(self):\n        self.held = []\n\n    @contextmanager\n    def hold(self, key):\n        self.held.append(key)\n        try:\n            yield len(self.held)\n        finally:\n            self.held.remove(key)\n\n\nLOCKS = Locks()\n\n\ndef _lock_for(key):\n    return LOCKS.hold(\"k\" + key)\n\n\n@contextmanager\ndef bind(n):\n    if n < 0:\n        raise ValueError(\"negative\")\n    yield n * 2\n\n\ndef place(n: int, off: bool):\n    placement = nullcontext(\"none\") if off else bind(n)\n    with placement as binding:\n        got = binding\n    with _lock_for(str(n)) as depth:\n        inside = list(LOCKS.held)\n    return [got, depth * 2, inside, list(LOCKS.held)]\n\n\ndef twice(n: int):\n    cm = bind(n)\n    with cm as a:\n        pass\n    with cm as b:\n        pass\n    return a * 2\n";
+    let after = before.replace("* 2", "* 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.place");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let off = k["inputs"]["off"]["repr"] == "True";
+        if !off && n < 0 {
+            assert_eq!(k["before"]["status"], "ERROR", "{k}");
+            assert!(k["before"].to_string().contains("negative"), "{k}");
+            continue;
+        }
+        let got = if off {
+            "'none'".to_string()
+        } else {
+            (n * 2).to_string()
+        };
+        let want = format!("[{got}, 2, ['k{n}'], []]");
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+    let entry = explored(out.path(), "m.twice");
+    let k = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["inputs"]["n"]["repr"] == "1")
+        .unwrap();
+    assert!(k["before"].to_string().contains("AttributeError"), "{k}");
+}
+
+/// A value from outside compared by identity with an object of the
+/// analyzed code (`ctx.original is self`), with a long text or with a
+/// small list is a question; `a[:, 0]` and `a[..., None]` of one, and an
+/// item under a long key, are outside values named by the index.
+#[test]
+fn outside_identity_long_text_and_array_index_questions() {
+    let before = "from starlette.types import Scope\nimport requests\n\n\nclass Router:\n    def matches(self, scope: Scope, n: int):\n        ctx = scope.get(\"ctx\")\n        if ctx is not None and ctx.original is self:\n            return n * 2\n        return -n\n\n\ndef pick(url: str, n: int):\n    data = requests.get(url).json()\n    if data == \"a text that is longer than forty characters, by far\":\n        return n * 2\n    if data == [1, 2]:\n        return -n\n    return [data[:, 0], data[..., None, 1:3], data[\"a key that is longer than forty characters, by far\"], n * 2]\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.Router.matches", "m.pick"] {
+        let entry = explored(out.path(), name);
+        assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+        assert!(
+            entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{entry}"
+        );
+    }
+    let dims = explored(out.path(), "m.Router.matches")["dimensions"].to_string();
+    assert!(dims.contains("is <m.Router object>"), "{dims}");
+    let cases = explored(out.path(), "m.pick")["cases"].to_string();
+    assert!(cases.contains("[:, 0]"), "{cases}");
+    assert!(cases.contains("[..., None, 1:3]"), "{cases}");
+}
+
 /// Outside text (`str(task_id)`) is a str: never None, never equal to a
 /// number, and without the attributes a str lacks.
 #[test]

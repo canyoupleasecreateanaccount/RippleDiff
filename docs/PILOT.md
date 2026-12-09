@@ -443,7 +443,7 @@ CPython's (`argument of type 'int' is not iterable`); fixed.
 
 ### The causes of UNKNOWN
 
-The same 200 commits, twelve more times, each run after fixing the most
+The same 200 commits, fifteen more times, each run after fixing the most
 common root causes of the last one: the first cause of each UNKNOWN case
 (see "When state becomes unknown" in SIMULATION.md), grouped by its text
 with names and numbers left out. On the 197 runs every build finished,
@@ -464,6 +464,9 @@ new code apart:
 | Membership questions on sets of outside values, thread calls awaited, a module registry checked once | 30.2% | 1,081 / 147 |
 | Another round for the questions an answer raises, compatibility flags, decorated functions given their inputs by position | 29.9% | 1,128 / 150 |
 | HTTP status constants, `dict()` of outside values, dataclass defaults, outside text as a `str` | 29.8% | 1,099 / 150 |
+| `default_factory` lambdas and standard-library factories, constant-expression defaults, `str` Enum methods, `astimezone`, inherited class methods | 29.0% | 1,163 / 150 |
+| `json.dumps(default=)`, `input()`, FastMCP and MCPServer tools, `frozenset()` and outside-name defaults, set and bare container inputs | 28.2% | 1,163 / 150 |
+| pydantic model fields, `with` of several items, `@contextmanager` managers made before the `with` | 27.7% | 1,163 / 150 |
 
 The median run took 3.8 s instead of 4.5 s (the 90th percentile 36 s
 instead of 41 s): fewer UNKNOWN cases need fewer stub rounds. Same-error
@@ -627,5 +630,47 @@ one:
   `db` Explore made a dict, so `row` is the text default; CPython raises
   `AttributeError` in both versions, and 27 cases showed a changed
   result. Attributes a `str` lacks raise now.
+
+The three rounds after that (29.8% to 27.7%):
+
+- `field(default_factory=lambda: ...)` runs the lambda once per object,
+  `field(default_factory=deque)` and other standard-library factories
+  run, a default made of constants (`BASE + "/"`) is known, a method a
+  `str` Enum defines runs (starlette-admin's `action.is_form()`, 1,272
+  cases of one run), and `dt.astimezone()`, a class method inherited from
+  an outside base (`Out.model_validate`) and `__import__("threading")`
+  are outside values or the module.
+- `json.dumps(v, default=str)` calls the default for what the encoder
+  cannot write, `input()` is outside text, the tools of FastMCP 2.x and
+  later and of the MCP SDK's `MCPServer` keep their function, defaults
+  `frozenset()`, `tuple()` and `auth=USE_CLIENT_DEFAULT` are known, and
+  parameters annotated with a set type or a bare `list` or `tuple` get
+  containers.
+- `Model(name=..., n=...)` of a pydantic model sets its fields when
+  pydantic would keep the values unchanged and cannot fail (exact types,
+  `Field` bounds met, required fields given). A `with` of several items
+  runs as nested `with` statements (solvent's `with self.lock(),
+  self._conn() as conn:`, both `@contextmanager` methods), and a
+  `@contextmanager` function called before the `with` gives a manager
+  whose generator runs there (resin's `placement = bind(...)`).
+
+The second of these rounds made two runs of basic-memory, two of Difflet
+and one of ResumeForge slower: a config loader now runs further, so
+their 60 seconds ran out 77 times more and 32 fewer functions were
+explored, which alone took 1,880 cases (most of them UNKNOWN) out of the
+count. On the 188 runs that explored the same functions in all four
+builds, the UNKNOWN share went from 28.70% to 27.87%, 27.54% and 26.92%.
+Some cases that were known are UNKNOWN now, rightly: langroid's batch
+helper enters `quiet_mode()`, whose generator reads a module-level
+`settings` the evaluator cannot follow, where the manager was skipped
+before; a pydantic configuration built with no arguments gets its
+defaults in hal0, and its route runs further, into calls it cannot
+follow. Same-error cases went from 67,293 to 70,598, same cases from
+47,673 to 49,356; the median run took 4.7 s and the 90th percentile 47
+s. The finding the rounds added was checked by hand and is real:
+sloptotal's `QueueManager.queue_status` reports another expected wait
+for a queue with no measured latency, since the commit gives each
+endpoint a default latency (`EndpointCapacity(default_latency_ms=...)`,
+30 or 10 seconds instead of 500 ms), 64 changed outputs.
 
 The largest root causes left are in [BACKLOG.md](BACKLOG.md).

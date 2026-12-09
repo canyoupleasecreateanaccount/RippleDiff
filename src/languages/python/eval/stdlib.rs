@@ -170,6 +170,7 @@ impl Interp<'_> {
                 "separators",
                 "ensure_ascii",
                 "allow_nan",
+                "default",
             ],
             "dataclasses.replace" => &["*"],
             "copy.deepcopy" => &[],
@@ -1009,7 +1010,36 @@ impl Interp<'_> {
                     allow_nan: kw("allow_nan").is_none_or(|v| v.truthy()),
                 };
                 let mut out = String::new();
-                match json_encode(v, &opts, 0, &mut out) {
+                let mut done = json_encode(v, &opts, 0, &mut out);
+                // `default=f` is called only for what the encoder cannot
+                // write, so it matters only when encoding without it fails.
+                let failed = match &done {
+                    Err(JsonErr::Raise(exc, msg)) => {
+                        exc == "TypeError" && msg.ends_with("is not JSON serializable")
+                    }
+                    Err(JsonErr::Unknown(_)) => true,
+                    Ok(()) => false,
+                };
+                if let Some(f) = kw("default").filter(|f| failed && !matches!(f, Value::None)) {
+                    // With sorted keys CPython calls `f` in key order; a
+                    // function of the analyzed code may notice the order.
+                    let builtin = match &f {
+                        Value::Func(func) => func.symbol.starts_with("<builtin>."),
+                        Value::Class(c) => !c.contains('.'),
+                        _ => false,
+                    };
+                    if opts.sort_keys && !builtin {
+                        return Ok(self.unknown(
+                            "json.dumps() with sort_keys and a default function is outside the simulation subset",
+                        ));
+                    }
+                    let Some(w) = self.json_default(v, &f, depth, 0)? else {
+                        return Ok(None);
+                    };
+                    out.clear();
+                    done = json_encode(&w, &opts, 0, &mut out);
+                }
+                match done {
                     Ok(()) => Ok(Some(Value::str(&out))),
                     Err(JsonErr::Raise(exc, msg)) => Err(Abort::Raise { exc, msg }),
                     Err(JsonErr::Unknown(r)) => Ok(self.unknown(r)),
@@ -1149,6 +1179,84 @@ impl Interp<'_> {
 
     /// `asdict`/`astuple`: dataclasses become dicts (tuples), recursively
     /// through lists, tuples and dicts; other values are deep-copied.
+    /// `json.dumps(v, default=f)`: `v` with each value the encoder cannot
+    /// write replaced by what `f` gives for it, in the order the encoder
+    /// meets them (dict keys are never given to `f`). An `Enum` member, an
+    /// object whose class is not known or has a base outside the analyzed
+    /// code may be a `str`, `int` or `dict` the encoder writes; they are
+    /// left for the encoder, which does not know them.
+    fn json_default(&mut self, v: &Value, f: &Value, depth: usize, level: usize) -> R<Val> {
+        if level > 50 {
+            return Ok(self.unknown(value::TOO_DEEP));
+        }
+        if !value::visit(1) {
+            return Ok(self.unknown(value::Stop::Items.reason()));
+        }
+        let each = |me: &mut Self, items: Vec<Value>| -> R<Option<Vec<Value>>> {
+            let mut out = Vec::with_capacity(items.len());
+            for x in &items {
+                let Some(y) = me.json_default(x, f, depth, level + 1)? else {
+                    return Ok(None);
+                };
+                out.push(y);
+            }
+            Ok(Some(out))
+        };
+        match v {
+            Value::None
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::Float(_)
+            | Value::Str(_)
+            | Value::Enum(_) => Ok(Some(v.clone())),
+            Value::Object(o)
+                if value::is_placeholder(&o.class)
+                    || (o.kind != ObjectKind::NamedTuple
+                        && self.outside_base(&o.class).is_some()) =>
+            {
+                Ok(Some(v.clone()))
+            }
+            Value::List(l) if l.kind == ListKind::Plain => {
+                let Ok(items) = value::iterate(v) else {
+                    return Ok(self.unknown("unreadable list"));
+                };
+                Ok(each(self, items)?.map(Value::list))
+            }
+            Value::Tuple(t) => Ok(each(self, t.to_vec())?.map(Value::tuple)),
+            Value::Object(o) if o.kind == ObjectKind::NamedTuple => {
+                let Ok(items) = value::iterate(v) else {
+                    return Ok(self.unknown("unreadable tuple"));
+                };
+                Ok(each(self, items)?.map(Value::tuple))
+            }
+            Value::Dict(d) => {
+                let entries: Vec<(Value, Value)> = d.borrow().clone();
+                let (keys, vals): (Vec<Value>, Vec<Value>) = entries.into_iter().unzip();
+                Ok(each(self, vals)?.map(|vals| {
+                    Value::dict_of(d.kind.clone(), keys.into_iter().zip(vals).collect())
+                }))
+            }
+            _ => {
+                // `default=str`: the text `str()` gives, with the object's
+                // own `__str__`.
+                let text = match f {
+                    Value::Class(c) if &**c == "str" => Some(false),
+                    Value::Func(func) if func.symbol == "<builtin>.repr" => Some(true),
+                    _ => None,
+                };
+                let r = match text {
+                    Some(repr) => self.str_of(v, repr)?.map(|s| Value::str(&s)),
+                    None => self.call1(f, vec![v.clone()], depth)?,
+                };
+                let Some(r) = r else {
+                    return Ok(None);
+                };
+                self.json_default(&r, f, depth, level + 1)
+            }
+        }
+    }
+
     fn as_plain(&mut self, v: &Value, dict: bool, level: usize) -> R<Val> {
         if level > 50 {
             return Ok(self.unknown(value::TOO_DEEP));

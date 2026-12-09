@@ -225,6 +225,14 @@ pub enum FieldDefault {
     /// `field(default_factory=time.time)`: the dotted name of the callable,
     /// called with no arguments for each object.
     Factory(String),
+    /// `field(default_factory=lambda: deque(maxlen=20))`: the lambda's
+    /// range in `module`; its body is evaluated in the module's scope for
+    /// each object.
+    Lambda {
+        module: String,
+        start: u32,
+        end: u32,
+    },
     Opaque,
 }
 
@@ -2327,8 +2335,9 @@ impl EnumIndex {
     }
 
     /// The callable of `field(default_factory=f)` with no other option
-    /// that changes the generated methods, by its dotted name.
-    fn field_factory(&self, module: &str, expr: &Expr) -> Option<String> {
+    /// that changes the generated methods: by its dotted name, or a lambda
+    /// with no parameters.
+    fn field_factory(&self, module: &str, expr: &Expr) -> Option<FieldDefault> {
         let Expr::Call(call) = expr else { return None };
         let name = dotted(&call.func)?;
         if (name != ["field"] && name != ["dataclasses", "field"])
@@ -2345,9 +2354,18 @@ impl EnumIndex {
                 _ => return None,
             }
         }
+        let factory = factory?;
+        if let Expr::Lambda(l) = factory {
+            return l.parameters.is_none().then(|| FieldDefault::Lambda {
+                module: module.to_owned(),
+                start: u32::from(l.range.start()),
+                end: u32::from(l.range.end()),
+            });
+        }
         // An import or a `def` or class of this module (builtins such as
         // `set` are not resolved, and stay not known).
-        self.resolve(module, &dotted(factory?)?)
+        self.resolve(module, &dotted(factory)?)
+            .map(FieldDefault::Factory)
     }
 
     /// The default of an attrs field, or why its `__init__` differs from
@@ -2820,7 +2838,7 @@ impl EnumIndex {
                             Some(l) => FieldDefault::Literal(l),
                             None => self
                                 .field_factory(module, v)
-                                .map_or(FieldDefault::Opaque, FieldDefault::Factory),
+                                .unwrap_or(FieldDefault::Opaque),
                         },
                     };
                     def.fields.push(FieldDef {

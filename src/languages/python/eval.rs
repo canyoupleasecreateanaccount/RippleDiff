@@ -844,6 +844,20 @@ impl<'s> Interp<'s> {
                 }
             }
         };
+        let v = match self.run_import_updates(full, v, depth)? {
+            Some(v) => Some(v),
+            None => {
+                let short = full.rsplit('.').next().unwrap_or(full);
+                let why = self
+                    .reason
+                    .take()
+                    .unwrap_or_else(|| "its value is unknown".into());
+                let r = format!("module-level {short}: {why}");
+                self.module_reasons.insert(full.to_owned(), r.clone());
+                self.set_reason(r);
+                None
+            }
+        };
         self.mark_stored(full, &v);
         self.module_state.insert(full.to_owned(), v.clone());
         Ok(Some(v))
@@ -1103,6 +1117,7 @@ impl<'s> Interp<'s> {
             }
             Err(e) => return Err(e),
         };
+        let v = self.run_import_updates(full, v, depth)?;
         if v.is_none() {
             let why = self
                 .reason
@@ -1117,6 +1132,93 @@ impl<'s> Interp<'s> {
         self.mark_stored(full, &v);
         self.module_state.insert(full.to_owned(), v.clone());
         Ok(Some(v))
+    }
+
+    /// Runs the top-level statements of the module of `full` that change
+    /// it after binding it (`SPECS.update({...})`, `limiter.cleanup()`),
+    /// in order, on its value `v` just computed, as the import does. None,
+    /// with the reason set, when one of them cannot be run.
+    fn run_import_updates(&mut self, full: &str, v: Val, depth: usize) -> R<Val> {
+        let snap = self.snap;
+        let Some(ranges) = snap.enums().module_updates.get(full) else {
+            return Ok(v);
+        };
+        if v.is_none() {
+            return Ok(v);
+        }
+        let Some((module_name, _)) = full.rsplit_once('.') else {
+            return Ok(v);
+        };
+        let Some(module) = snap.parsed_module(module_name) else {
+            self.set_reason("its module is not in the slice".into());
+            return Ok(None);
+        };
+        if depth >= self.limits.max_depth || !self.module_init.insert(full.to_owned()) {
+            self.set_reason("it is changed at import time while it is computed".into());
+            return Ok(None);
+        }
+        let body = super::effective_body(&module.ast.body);
+        // The statements read the name: they see the value computed.
+        self.module_state.insert(full.to_owned(), v.clone());
+        let mut frame = Frame {
+            symbol: module_name.to_owned(),
+            root: AnyNodeRef::from(&module.ast),
+            module,
+            module_name: module_name.to_owned(),
+            locals: Default::default(),
+            imports: HashMap::new(),
+            handling: None,
+            env: HashMap::new(),
+            blocked: None,
+            current_stmt: None,
+            globals: Default::default(),
+            cells: HashMap::new(),
+            yields: None,
+            watch: None,
+            cm: None,
+        };
+        let saved = self.reason.take();
+        let mut failed = None;
+        for &[start, end] in ranges {
+            let range = TextRange::new(start.into(), end.into());
+            let Some(stmt) = body.iter().find(|s| s.range() == range) else {
+                failed = Some("a statement that changes it at import time was not found".into());
+                break;
+            };
+            match self.block(&mut frame, std::slice::from_ref(*stmt), depth + 1) {
+                Ok(Ctl::Normal) => {}
+                Ok(Ctl::Blocked(why)) => {
+                    failed = Some(format!("changing it at import time: {why}"));
+                    break;
+                }
+                Ok(_) => {
+                    failed = Some("changing it at import time left the statement".into());
+                    break;
+                }
+                // CPython would fail at import time; the run cannot model it.
+                Err(Abort::Raise { exc, .. }) => {
+                    failed = Some(format!("changing it raised {exc} at import time"));
+                    break;
+                }
+                Err(e) => {
+                    self.module_init.remove(full);
+                    self.module_state.remove(full);
+                    return Err(e);
+                }
+            }
+        }
+        self.module_init.remove(full);
+        self.module_state.remove(full);
+        match failed {
+            Some(why) => {
+                self.set_reason(why);
+                Ok(None)
+            }
+            None => {
+                self.reason = saved;
+                Ok(v)
+            }
+        }
     }
 
     /// The body of a `default_factory` lambda with no parameters at
@@ -1745,6 +1847,23 @@ impl<'s> Interp<'s> {
     fn external_subscript(&mut self, o: &value::Object, key: &Value) -> Val {
         match external_key_text(key) {
             Some(text) => self.external_item(o, &text),
+            // Under a key from outside (`data[name]`, both from outside): an
+            // item named by the key, while the code wrote no item that key
+            // could be equal to.
+            None if let Value::Object(k) = key
+                && value::is_external(&k.class)
+                && !value::assigned_attrs(o)
+                    .iter()
+                    .any(|(n, _)| n.starts_with('[')) =>
+            {
+                let label = value::placeholder_label(&k.class);
+                let text = if label.len() > 60 {
+                    format!("<...#{:08x}>", fnv(label) as u32)
+                } else {
+                    format!("<{label}>")
+                };
+                self.external_item(o, &text)
+            }
             None => {
                 self.unknown("an item of a value from outside the analyzed code under this key")
             }
@@ -2034,37 +2153,48 @@ impl<'s> Interp<'s> {
     }
 
     /// `Model(name=..., n=...)` of a pydantic `BaseModel` subclass of the
-    /// analyzed code whose classes define no validator, `model_config`,
-    /// `Config`, alias or hook. When every field given a value gets one
-    /// pydantic keeps unchanged (exactly `str`, `int`, `float`, `bool`,
-    /// `None` where optional, a `Literal` choice, a member of a declared
-    /// `Enum`, an instance of a declared model, any value for `Any`) that
-    /// meets its `Field` bounds (`ge`, `gt`, `le`, `lt`, `min_length`,
-    /// `max_length`), and every required field is given, those fields and
-    /// the constant defaults of the others are set. Otherwise the call may
-    /// convert a value or raise a validation error, and nothing is set:
-    /// reading a field stays unknown.
-    fn pydantic_fields(&self, obj: &value::Object, class: &str, kwargs: &[(String, Val)]) {
+    /// analyzed code whose classes define no validator but
+    /// `@model_validator(mode="after")` ones, no `model_config`, `Config`,
+    /// alias or hook. When every field given a value gets one pydantic
+    /// keeps unchanged (exactly `str`, `int`, `float`, `bool`, `None` where
+    /// optional, a `Literal` choice, a member of a declared `Enum`, an
+    /// instance of a declared model, any value for `Any`) that meets its
+    /// `Field` bounds (`ge`, `gt`, `le`, `lt`, `min_length`, `max_length`),
+    /// and every required field is given, those fields and the constant
+    /// defaults of the others (a fresh `[]` or `{}` for `default_factory=
+    /// list` or `dict`) are set, and the after-validators to call on the
+    /// object are returned. Otherwise the call may convert a value or raise
+    /// a validation error, and nothing is set: reading a field stays
+    /// unknown.
+    fn pydantic_fields(
+        &mut self,
+        obj: &value::Object,
+        class: &str,
+        kwargs: &[(String, Val)],
+    ) -> Option<Vec<String>> {
         const BASES: &[&str] = &["pydantic.BaseModel", "pydantic.main.BaseModel"];
         let enums = self.snap.enums();
         let outside = self.outside_bases(class);
         if outside.is_empty() || !outside.iter().all(|b| BASES.contains(&b.as_str())) {
-            return;
+            return None;
         }
+        // Methods decorated `@model_validator(mode="after")`, base first,
+        // which pydantic calls on the object once its fields are set.
+        let mut after: Vec<String> = Vec::new();
         // The classes of the analyzed code from `class` up, then their
         // bodies from the base down, so a subclass's field wins.
         let mut chain = Vec::new();
         let mut todo = vec![class.to_owned()];
         while let Some(c) = todo.pop() {
             if chain.len() > 16 {
-                return;
+                return None;
             }
             let Some(def) = enums.record_def(&c) else {
                 continue;
             };
             // Fields from several bases follow the MRO, not modeled here.
             if def.bases.len() > 1 {
-                return;
+                return None;
             }
             todo.extend(def.bases.iter().cloned());
             chain.push((c, def.module.clone()));
@@ -2072,19 +2202,14 @@ impl<'s> Interp<'s> {
         // (annotation, default) by field name, with each one's module.
         let mut fields: Vec<(String, &Expr, Option<&Expr>, String)> = Vec::new();
         for (c, module) in chain.iter().rev() {
-            let Some(m) = self.snap.parsed_module(module) else {
-                return;
-            };
+            let m = self.snap.parsed_module(module)?;
             let short = c.rsplit('.').next().unwrap_or(c);
-            let Some(body) = super::effective_body(&m.ast.body)
+            let body = super::effective_body(&m.ast.body)
                 .into_iter()
                 .find_map(|s| match s {
                     Stmt::ClassDef(cd) if cd.name.as_str() == short => Some(&cd.body),
                     _ => None,
-                })
-            else {
-                return;
-            };
+                })?;
             for st in body {
                 match st {
                     Stmt::FunctionDef(fd) => {
@@ -2099,6 +2224,28 @@ impl<'s> Interp<'s> {
                                 | "__get_pydantic_core_schema__"
                                 | "__pydantic_init_subclass__"
                         );
+                        let after_validator = match fd.decorator_list.as_slice() {
+                            [d] => match &d.expression {
+                                Expr::Call(c) => {
+                                    dotted(&c.func).is_some_and(|p| {
+                                        enums.resolve(module, &p).is_some_and(|f| {
+                                            f.starts_with("pydantic.")
+                                                && f.ends_with(".model_validator")
+                                        })
+                                    }) && c.arguments.args.is_empty()
+                                        && matches!(c.arguments.keywords.as_slice(), [k]
+                                            if k.arg.as_ref().is_some_and(|a| a.as_str() == "mode")
+                                                && matches!(&k.value, Expr::StringLiteral(m) if m.value.to_str() == "after"))
+                                }
+                                _ => false,
+                            },
+                            _ => false,
+                        };
+                        if after_validator {
+                            after.retain(|n| n != fd.name.as_str());
+                            after.push(fd.name.to_string());
+                            continue;
+                        }
                         let validates = fd.decorator_list.iter().any(|d| {
                             let e = match &d.expression {
                                 Expr::Call(c) => c.func.as_ref(),
@@ -2109,16 +2256,16 @@ impl<'s> Interp<'s> {
                                 .is_some_and(|n| n.contains("validator") || n == "model_serializer")
                         });
                         if hook || validates {
-                            return;
+                            return None;
                         }
                     }
-                    Stmt::ClassDef(cd) if cd.name.as_str() == "Config" => return,
+                    Stmt::ClassDef(cd) if cd.name.as_str() == "Config" => return None,
                     Stmt::Assign(a)
                         if a.targets.iter().any(
                             |t| matches!(t, Expr::Name(n) if n.id.as_str() == "model_config"),
                         ) =>
                     {
-                        return;
+                        return None;
                     }
                     Stmt::AnnAssign(a) => {
                         let Expr::Name(n) = a.target.as_ref() else {
@@ -2126,7 +2273,7 @@ impl<'s> Interp<'s> {
                         };
                         let name = n.id.as_str();
                         if name == "model_config" {
-                            return;
+                            return None;
                         }
                         let classvar = match a.annotation.as_ref() {
                             Expr::Subscript(s) => {
@@ -2149,7 +2296,7 @@ impl<'s> Interp<'s> {
                                 })
                             })
                         {
-                            return;
+                            return None;
                         }
                         fields.retain(|f| f.0 != name);
                         fields.push((
@@ -2169,7 +2316,7 @@ impl<'s> Interp<'s> {
             .iter()
             .any(|(k, _)| !fields.iter().any(|f| &f.0 == k))
         {
-            return;
+            return None;
         }
         // A literal, a module constant or an Enum member, as a bound or a
         // default.
@@ -2243,7 +2390,20 @@ impl<'s> Interp<'s> {
                         required = false;
                         default = bound(module, &k.value);
                     }
-                    "default_factory" => required = false,
+                    // A fresh empty container for each object.
+                    "default_factory" => {
+                        required = false;
+                        default = match &k.value {
+                            Expr::Name(n) if enums.resolve(module, &[n.id.as_str()]).is_none() => {
+                                match n.id.as_str() {
+                                    "list" => Some(Value::list(Vec::new())),
+                                    "dict" => Some(Value::dict(Vec::new())),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                    }
                     "description" | "title" | "examples" | "json_schema_extra" | "deprecated"
                     | "repr" | "exclude" => {}
                     "ge" | "gt" | "le" | "lt" | "min_length" | "max_length" => {
@@ -2310,6 +2470,14 @@ impl<'s> Interp<'s> {
                         // Outside text is a `str` (its length is not known,
                         // so a length bound is not met).
                         (["str"], v) if value::is_external_text(v) => true,
+                        // Another value from outside is taken to be of the
+                        // field's plain type (a JSON value, a database
+                        // column), as the run notes.
+                        (["str" | "int" | "float" | "bool"], Value::Object(o))
+                            if value::is_external(&o.class) && !value::is_external_text(v) =>
+                        {
+                            true
+                        }
                         (["str"], Value::Str(_))
                         | (["int"], Value::Int(_) | Value::BigInt(_))
                         | (["float"], Value::Float(_))
@@ -2368,31 +2536,45 @@ impl<'s> Interp<'s> {
         // A value that pydantic would convert, or that fails validation, or
         // a required field not given: the call may raise, so nothing is set.
         let mut set = Vec::new();
+        let mut assumed = false;
         for (name, ann, default, module) in &fields {
             let s = spec(module, *default);
             match kwargs.iter().find(|(k, _)| k == name) {
                 Some((_, Some(v))) => {
                     let Some(checks) = &s.checks else {
-                        return;
+                        return None;
                     };
                     if !kept(self, module, ann, v) || !checks.iter().all(|c| meets(v, c)) {
-                        return;
+                        return None;
                     }
-                    set.push((name, v.clone()));
+                    assumed |= matches!(v, Value::Object(o)
+                        if value::is_external(&o.class) && !value::is_external_text(v));
+                    set.push((name.clone(), v.clone()));
                 }
-                Some((_, None)) => return,
-                None if s.required => return,
+                Some((_, None)) => return None,
+                None if s.required => return None,
                 // pydantic does not check defaults.
                 None => {
                     if let Some(d) = s.default {
-                        set.push((name, d));
+                        set.push((name.clone(), d));
                     }
                 }
             }
         }
-        for (name, v) in set {
-            obj.set(name, v);
+        if assumed {
+            self.notes.insert(
+                "values from outside the analyzed code given to pydantic fields of a plain type are assumed to be of that type".into(),
+            );
         }
+        for (name, v) in set {
+            obj.set(&name, v);
+        }
+        Some(
+            after
+                .iter()
+                .filter_map(|n| enums.find_method(class, n).map(|(s, _)| s))
+                .collect(),
+        )
     }
 
     /// Whether an exception says that an object lacks an attribute or an
@@ -4857,15 +5039,38 @@ impl<'s> Interp<'s> {
                         self.unknown(why.clone());
                         return Ok(Ctl::Blocked(why));
                     }
-                    let Some(old) = o.get(at.attr.id.as_str()) else {
-                        return Err(Abort::Raise {
-                            exc: "AttributeError".into(),
-                            msg: format!(
-                                "'{}' object has no attribute '{}'",
-                                o.class_name(),
-                                at.attr.id
-                            ),
-                        });
+                    // Read as `o.x` reads it: a class attribute, a property
+                    // or what `__getattr__` gives when the object has none.
+                    let old = match o.get(at.attr.id.as_str()) {
+                        Some(v) => v,
+                        None => match self.get_attribute(
+                            &Value::Object(o.clone()),
+                            at.attr.id.as_str(),
+                            depth,
+                        )? {
+                            Some(Some(v)) => v,
+                            Some(None) => {
+                                return Ok(Ctl::Blocked(self.reason.clone().unwrap_or_else(
+                                    || "attribute update with an unknown value".into(),
+                                )));
+                            }
+                            None if self.outside_base(&o.class).is_some() => {
+                                return Ok(Ctl::Blocked(self.outside_base_misuse(&format!(
+                                    "augmented assignment to .{}",
+                                    at.attr.id
+                                ))));
+                            }
+                            None => {
+                                return Err(Abort::Raise {
+                                    exc: "AttributeError".into(),
+                                    msg: format!(
+                                        "'{}' object has no attribute '{}'",
+                                        o.class_name(),
+                                        at.attr.id
+                                    ),
+                                });
+                            }
+                        },
                     };
                     let rhs = self.eval(f, &s.value, depth);
                     let v = rhs.and_then(|r| self.binop(s.op, Some(old), r));
@@ -5871,12 +6076,11 @@ impl<'s> Interp<'s> {
                     }
                     // Another standard-library name as a value: what matters
                     // is the call or attribute that uses it, which names itself.
-                    None if self.resolve_in(f, &[n.id.as_str()])
-                        .is_some_and(|full| is_stdlib_path(self.snap, &full)) =>
+                    None if let Some(full) = self.resolve_in(f, &[n.id.as_str()])
+                        && is_stdlib_path(self.snap, &full) =>
                     {
                         self.set_reason(format!(
-                            "module '{}' of the standard library is not a value in the simulation",
-                            n.id
+                            "{full} of the standard library is not a value in the simulation"
                         ));
                         Ok(None)
                     }
@@ -6379,7 +6583,7 @@ impl<'s> Interp<'s> {
                     if let Some(why) = o.unknown_reason(attr) {
                         return Ok(self.unknown_attr(attr, &why));
                     }
-                    if let Some(base) = value::outside_init_keyword(o, attr) {
+                    if let Some(base) = self.outside_init_shadows(o, attr) {
                         return Ok(self.unknown(outside_init_set(attr, &base)));
                     }
                     let found = self
@@ -6516,6 +6720,9 @@ impl<'s> Interp<'s> {
                             "attribute .{attr} of a {} is outside the simulation subset",
                             o.class
                         )));
+                    }
+                    if let Some(got) = self.getattr_hook(o, attr) {
+                        return got;
                     }
                     // Not in the analyzed code: a base class outside it
                     // may provide the attribute.
@@ -6761,47 +6968,15 @@ impl<'s> Interp<'s> {
                 if let Value::Object(o) = &obj
                     && value::has_outside_items(&o.class)
                     && let Expr::Tuple(t) = s.slice.as_ref()
-                    && t.elts.iter().any(|e| matches!(e, Expr::Slice(_) | Expr::EllipsisLiteral(_)))
+                    && is_numpy_index(t)
                 {
-                    let mut parts = Vec::new();
-                    for e in &t.elts {
-                        let plain = |v: &Value| match v {
-                            Value::None => Some("None".to_owned()),
-                            Value::Int(i) => Some(i.to_string()),
-                            _ => None,
-                        };
-                        let part = match e {
-                            Expr::EllipsisLiteral(_) => Some("...".to_owned()),
-                            Expr::Slice(sl) => {
-                                let mut bounds = Vec::new();
-                                for b in [&sl.lower, &sl.upper, &sl.step] {
-                                    bounds.push(match b {
-                                        None => Some(String::new()),
-                                        Some(b) => match self.eval(f, b, depth)? {
-                                            Some(v) => plain(&v).filter(|_| !matches!(v, Value::None)),
-                                            None => return Ok(None),
-                                        },
-                                    });
-                                }
-                                match bounds.as_slice() {
-                                    [Some(a), Some(b), Some(c)] if c.is_empty() => Some(format!("{a}:{b}")),
-                                    [Some(a), Some(b), Some(c)] => Some(format!("{a}:{b}:{c}")),
-                                    _ => None,
-                                }
-                            }
-                            e => match self.eval(f, e, depth)? {
-                                Some(v) => plain(&v),
-                                None => return Ok(None),
-                            },
-                        };
-                        let Some(part) = part else {
-                            return Ok(self.unknown(
-                                "an item of a value from outside the analyzed code under this key",
-                            ));
-                        };
-                        parts.push(part);
-                    }
-                    return Ok(self.external_item(o, &parts.join(", ")));
+                    return Ok(match self.numpy_index_text(f, t, depth)? {
+                        None => None,
+                        Some(None) => self.unknown(
+                            "an item of a value from outside the analyzed code under this key",
+                        ),
+                        Some(Some(text)) => self.external_item(o, &text),
+                    });
                 }
                 if let Expr::Slice(sl) = s.slice.as_ref() {
                     let mut bound = |e: &Option<Box<Expr>>| -> R<Val> {
@@ -7442,6 +7617,20 @@ impl<'s> Interp<'s> {
             }
             Expr::Subscript(s) => {
                 let obj = self.eval(f, &s.value, depth)?;
+                // `a[:, -1, :] = v` of a value from outside the analyzed
+                // code: an item named by the index, as `a[:, -1, :]` reads it.
+                if let (Some(Value::Object(o)), Some(v)) = (&obj, &v)
+                    && value::has_outside_items(&o.class)
+                    && let Expr::Tuple(t) = s.slice.as_ref()
+                    && is_numpy_index(t)
+                {
+                    return Ok(match self.numpy_index_text(f, t, depth)? {
+                        None => Some(Ctl::Blocked(
+                            "item assignment with an unknown container, key or value".into(),
+                        )),
+                        Some(text) => self.store_outside_item(o, text, v.clone()),
+                    });
+                }
                 let key = self.eval(f, &s.slice, depth)?;
                 match (obj, key, v) {
                     (Some(obj), Some(key), Some(v)) => self.store_item(&obj, key, v),
@@ -7665,6 +7854,64 @@ impl<'s> Interp<'s> {
             },
             depth + 1,
         )
+    }
+
+    /// The base class outside the analyzed code whose constructor was given
+    /// `name` as a keyword, when the class body of the analyzed code also
+    /// has `name` (a field default, a class attribute, a method): what the
+    /// constructor stored hides it, and is not known. Other names read as
+    /// attributes the base gives.
+    fn outside_init_shadows(&self, o: &value::Object, name: &str) -> Option<String> {
+        let base = value::outside_init_keyword(o, name)?;
+        let enums = self.snap.enums();
+        let bases = enums
+            .record_def(&o.class)
+            .map(|r| r.bases.clone())
+            .unwrap_or_default();
+        let in_body = enums.class_attr(&o.class, name).is_some()
+            || enums.class_binds(&o.class, name)
+            || std::iter::once(o.class.as_str())
+                .chain(bases.iter().map(String::as_str))
+                .any(|c| {
+                    enums.record_def(c).is_some_and(|r| {
+                        r.class_exprs.contains_key(name) || r.methods.contains_key(name)
+                    })
+                });
+        in_body.then_some(base)
+    }
+
+    /// `__getattr__(self, name)` of the class of an object of the analyzed
+    /// code, which CPython calls when the usual lookup finds nothing; `None`
+    /// when the class defines none.
+    fn getattr_hook(&mut self, o: &std::rc::Rc<value::Object>, name: &str) -> Option<R<Val>> {
+        if value::is_placeholder(&o.class) {
+            return None;
+        }
+        let (symbol, kind) = self
+            .snap
+            .enums()
+            .find_method(&o.class, "__getattr__")
+            .map(|(s, k)| (s, k.to_owned()))?;
+        if !kind.is_empty() {
+            return Some(Ok(self.unknown(format!(
+                "a {kind} __getattr__ is outside the simulation subset"
+            ))));
+        }
+        if let Some(base) = self.outside_base(&o.class) {
+            return Some(Ok(self.unknown(format!(
+                "attribute .{name} of {} comes from {base}, a base class outside the analyzed code, or from its __getattr__",
+                o.class_name()
+            ))));
+        }
+        let depth = self.depth_now;
+        Some(self.invoke(
+            &symbol,
+            Binding::Call {
+                args: vec![Some(Value::Object(o.clone())), Some(Value::str(name))],
+                kwargs: Vec::new(),
+            },
+            depth + 1,
+        ))
     }
 
     /// The truth of a value, calling `__bool__` or `__len__` of objects.
@@ -8995,37 +9242,40 @@ impl<'s> Interp<'s> {
         };
         let mut all = func.partial.clone();
         all.extend(args);
-        let params: Vec<&ast::ParameterWithDefault> = match &lambda.parameters {
-            Some(p) => {
-                if p.vararg.is_some() || p.kwarg.is_some() {
-                    return Ok(self.unknown(
-                        "lambda with *args or **kwargs is outside the simulation subset",
-                    ));
-                }
-                p.posonlyargs
-                    .iter()
-                    .chain(p.args.iter())
-                    .chain(p.kwonlyargs.iter())
-                    .collect()
-            }
-            None => Vec::new(),
-        };
-        if all.len() > params.len() {
+        let (positional, kwonly, vararg, kwarg): (Vec<&ast::ParameterWithDefault>, Vec<_>, _, _) =
+            match &lambda.parameters {
+                Some(p) => (
+                    p.posonlyargs.iter().chain(p.args.iter()).collect(),
+                    p.kwonlyargs.iter().collect(),
+                    p.vararg.as_ref().map(|a| a.name.id.to_string()),
+                    p.kwarg.as_ref().map(|a| a.name.id.to_string()),
+                ),
+                None => (Vec::new(), Vec::new(), None, None),
+            };
+        if all.len() > positional.len() && vararg.is_none() {
             return Err(Abort::Raise {
                 exc: "TypeError".into(),
                 msg: "<lambda>() takes fewer positional arguments".into(),
             });
         }
-        for (i, pd) in params.iter().enumerate() {
+        let named: Vec<(String, Val)> = kwargs
+            .iter()
+            .chain(func.partial_kwargs.iter())
+            .cloned()
+            .collect();
+        let mut names = Vec::new();
+        for (i, pd) in positional.iter().chain(kwonly.iter()).enumerate() {
             let name = pd.parameter.name.id.to_string();
+            names.push(name.clone());
             frame.locals.insert(name.clone());
-            let v = if let Some(v) = all.get(i) {
+            let by_position = if i < positional.len() {
+                all.get(i)
+            } else {
+                None
+            };
+            let v = if let Some(v) = by_position {
                 v.clone()
-            } else if let Some((_, v)) = kwargs
-                .iter()
-                .chain(func.partial_kwargs.iter())
-                .find(|(k, _)| *k == name)
-            {
+            } else if let Some((_, v)) = named.iter().find(|(k, _)| *k == name) {
                 v.clone()
             } else if let Some(d) = pd.default.as_deref() {
                 let key = format!("{DEFAULT_KEY}{name}");
@@ -9040,6 +9290,27 @@ impl<'s> Interp<'s> {
                 });
             };
             frame.env.insert(name, v);
+        }
+        // `*args`: the other positional arguments; `**kwargs`: the other
+        // keywords.
+        if let Some(name) = vararg {
+            let rest: Option<Vec<Value>> = all
+                .get(positional.len()..)
+                .unwrap_or(&[])
+                .iter()
+                .cloned()
+                .collect();
+            frame.locals.insert(name.clone());
+            frame.env.insert(name, rest.map(Value::tuple));
+        }
+        if let Some(name) = kwarg {
+            let rest: Option<Vec<(Value, Value)>> = named
+                .iter()
+                .filter(|(k, _)| !names.contains(k))
+                .map(|(k, v)| v.clone().map(|v| (Value::str(k), v)))
+                .collect();
+            frame.locals.insert(name.clone());
+            frame.env.insert(name, rest.map(Value::dict));
         }
         self.eval(&mut frame, &lambda.body, depth + 1)
     }
@@ -9206,7 +9477,7 @@ impl<'s> Interp<'s> {
                 if let Some(why) = o.unknown_reason(name) {
                     return Ok(Some(self.unknown_attr(name, &why)));
                 }
-                if let Some(base) = value::outside_init_keyword(o, name) {
+                if let Some(base) = self.outside_init_shadows(o, name) {
                     return Ok(Some(self.unknown(outside_init_set(name, &base))));
                 }
                 if let Some((symbol, kind)) = self
@@ -9271,7 +9542,10 @@ impl<'s> Interp<'s> {
                         "attribute .{name} of an object is outside the simulation subset"
                     ))));
                 }
-                Ok(None)
+                match self.getattr_hook(o, name) {
+                    Some(got) => got.map(Some),
+                    None => Ok(None),
+                }
             }
             Value::Class(c) if !name.starts_with("__") => {
                 // Found as `C.name` would find it; a missing one is not
@@ -9619,13 +9893,50 @@ impl<'s> Interp<'s> {
                 // The constructor comes from a base outside the analyzed code.
                 None if self.outside_base(class).is_some() => {
                     let base = self.outside_base(class).unwrap_or_default();
-                    if args.is_empty() {
-                        self.pydantic_fields(&obj, class, &kwargs);
-                    }
+                    let after = if args.is_empty() {
+                        self.pydantic_fields(&obj, class, &kwargs)
+                    } else {
+                        None
+                    };
                     if self.outside_init(&obj, &base, args, kwargs).is_none() {
                         return Ok(self.unknown(format!(
                             "{short}() is constructed by a base class outside the analyzed code, with an argument that is not known"
                         )));
+                    }
+                    for symbol in after.unwrap_or_default() {
+                        let name = symbol.rsplit('.').next().unwrap_or(&symbol).to_owned();
+                        // The method as written, without its decorator.
+                        self.raw_next = true;
+                        let r = self.invoke(
+                            &symbol,
+                            Binding::Call {
+                                args: vec![Some(Value::Object(obj.clone()))],
+                                kwargs: Vec::new(),
+                            },
+                            depth + 1,
+                        );
+                        self.raw_next = false;
+                        match r {
+                            Ok(Some(Value::Object(o))) if std::rc::Rc::ptr_eq(&o, &obj) => {}
+                            Ok(Some(_)) => {
+                                return Ok(self.unknown(format!(
+                                    "the model validator {short}.{name} returned another value than the object"
+                                )));
+                            }
+                            Ok(None) => return Ok(None),
+                            // pydantic turns these into a ValidationError.
+                            Err(Abort::Raise { exc, .. })
+                                if self.exception_class_matches(&exc, "ValueError")
+                                    == Some(true)
+                                    || self.exception_class_matches(&exc, "AssertionError")
+                                        == Some(true) =>
+                            {
+                                return Ok(self.unknown(format!(
+                                    "the model validator {short}.{name} raised {exc}, which pydantic turns into a ValidationError, which is not modeled"
+                                )));
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
                 None if args.is_empty() && kwargs.is_empty() => {}
@@ -10024,6 +10335,8 @@ impl<'s> Interp<'s> {
                                 | "datetime.timedelta"
                                 | "decimal.Decimal"
                                 | "enum.Enum"
+                                | "enum.IntEnum"
+                                | "enum.StrEnum"
                                 | "re.Pattern"
                                 | "re.Match"
                         )
@@ -10245,6 +10558,14 @@ impl<'s> Interp<'s> {
                     Some(have.is_some_and(|h| h >= need))
                 }
                 "enum.Enum" => Some(matches!(v, Value::Enum(_))),
+                // A member of a class built on `IntEnum` (`StrEnum`), not
+                // one of `(int, Enum)`.
+                "enum.IntEnum" | "enum.StrEnum" => Some(matches!(&v, Value::Enum(m)
+                    if m.kind == if n == "enum.IntEnum" {
+                        value::EnumKind::Int
+                    } else {
+                        value::EnumKind::Str
+                    } && !self.snap.enums().classes.get(&m.class).is_some_and(|d| d.mixin))),
                 "re.Pattern" => Some(matches!(v, Value::Pattern(_))),
                 "re.Match" => Some(matches!(v, Value::Match(_))),
                 _ => None,
@@ -10274,6 +10595,53 @@ impl<'s> Interp<'s> {
             }
         }
         Ok(Some(Some(Value::Bool(any))))
+    }
+
+    /// The text of a numpy-style index (`:, 0`, `..., None`): `None` when a
+    /// part is not known, `Some(None)` when a part is not a plain value.
+    fn numpy_index_text(
+        &mut self,
+        f: &mut Frame<'s>,
+        t: &ast::ExprTuple,
+        depth: usize,
+    ) -> R<Option<Option<String>>> {
+        let plain = |v: &Value| match v {
+            Value::None => Some("None".to_owned()),
+            Value::Int(i) => Some(i.to_string()),
+            _ => None,
+        };
+        let mut parts = Vec::new();
+        for e in &t.elts {
+            let part = match e {
+                Expr::EllipsisLiteral(_) => Some("...".to_owned()),
+                Expr::Slice(sl) => {
+                    let mut bounds = Vec::new();
+                    for b in [&sl.lower, &sl.upper, &sl.step] {
+                        bounds.push(match b {
+                            None => Some(String::new()),
+                            Some(b) => match self.eval(f, b, depth)? {
+                                Some(v) => plain(&v).filter(|_| !matches!(v, Value::None)),
+                                None => return Ok(None),
+                            },
+                        });
+                    }
+                    match bounds.as_slice() {
+                        [Some(a), Some(b), Some(c)] if c.is_empty() => Some(format!("{a}:{b}")),
+                        [Some(a), Some(b), Some(c)] => Some(format!("{a}:{b}:{c}")),
+                        _ => None,
+                    }
+                }
+                e => match self.eval(f, e, depth)? {
+                    Some(v) => plain(&v),
+                    None => return Ok(None),
+                },
+            };
+            let Some(part) = part else {
+                return Ok(Some(None));
+            };
+            parts.push(part);
+        }
+        Ok(Some(Some(parts.join(", "))))
     }
 
     /// `obj[key] = v` for lists and dicts.
@@ -10948,9 +11316,52 @@ impl<'s> Interp<'s> {
                     let attrs = builtin_attr_table(obj).unwrap_or_default();
                     Ok(Some(Value::Bool(attrs.binary_search(&name.as_ref()).is_ok())))
                 }
+                // An attribute named by a value from outside, of a value
+                // from outside or a standard-library module (`getattr(logging,
+                // args.level, logging.ERROR)`): an outside value; whether it
+                // is there (`hasattr`) is a question.
+                ("getattr" | "hasattr", [obj, n @ Value::Object(no)])
+                | ("getattr", [obj, n @ Value::Object(no), _])
+                    if value::is_external(&no.class)
+                        && match obj {
+                            Value::Module(_) => true,
+                            Value::Object(o) => {
+                                value::is_external(&o.class) && !value::is_external_text(obj)
+                            }
+                            _ => false,
+                        } =>
+                {
+                    let mut about = vec![value::placeholder_label(&no.class).to_owned()];
+                    let obj_label = match obj {
+                        Value::Object(o) => {
+                            about.push(value::placeholder_label(&o.class).to_owned());
+                            value::question_label(o)
+                        }
+                        other => other.to_string(),
+                    };
+                    // `getattr` finds it, as `v.x` of a value from outside does.
+                    let present = if builtin == "getattr" {
+                        true
+                    } else {
+                        let question =
+                            format!("hasattr({obj_label}, {})", value::question_label(no));
+                        match self.decide(&about, &question) {
+                            Some(answer) => answer,
+                            None => return Ok(self.unknown(unanswered(&question))),
+                        }
+                    };
+                    if builtin == "hasattr" {
+                        return Ok(Some(Value::Bool(present)));
+                    }
+                    if !present {
+                        return Ok(known.get(2).cloned());
+                    }
+                    Ok(self.external_text("getattr", vec![obj.clone(), n.clone()]))
+                }
                 // An attribute of a value from outside the analyzed code:
-                // `getattr(v, "x")` reads it as `v.x` does; whether it has
-                // one (`hasattr`, `getattr` with a default) is a question.
+                // `getattr(v, "x")` and `getattr(v, "x", default)` read it
+                // as `v.x` does, which takes it to be there; whether it is
+                // (`hasattr`) is a question.
                 ("getattr" | "hasattr", [obj @ Value::Object(o), Value::Str(name)])
                 | ("getattr", [obj @ Value::Object(o), Value::Str(name), _])
                     if value::is_external(&o.class)
@@ -10959,7 +11370,7 @@ impl<'s> Interp<'s> {
                         && o.get(name).is_none()
                         && o.unknown_reason(name).is_none() =>
                 {
-                    let present = if builtin == "getattr" && known.len() == 2 {
+                    let present = if builtin == "getattr" {
                         true
                     } else {
                         let about = [value::placeholder_label(&o.class).to_owned()];
@@ -10991,7 +11402,18 @@ impl<'s> Interp<'s> {
                     })
                 }
                 ("getattr" | "hasattr", [obj, Value::Str(name)]) | ("getattr", [obj, Value::Str(name), _]) => {
-                    let found = self.get_attribute(obj, name, depth)?;
+                    // `hasattr` and `getattr` with a default catch the
+                    // `AttributeError` of a property or a `__getattr__`.
+                    let found = match self.get_attribute(obj, name, depth) {
+                        Err(Abort::Raise { exc, .. })
+                            if (builtin == "hasattr" || known.len() == 3)
+                                && self.exception_class_matches(&exc, "AttributeError")
+                                    == Some(true) =>
+                        {
+                            None
+                        }
+                        r => r?,
+                    };
                     // Not in the analyzed code: the base class outside it
                     // may have the attribute.
                     if found.is_none()
@@ -12706,7 +13128,7 @@ impl<'s> Interp<'s> {
                 return Ok(self.unknown_attr(method, &why));
             }
             if o.get(method).is_none()
-                && let Some(base) = value::outside_init_keyword(o, method)
+                && let Some(base) = self.outside_init_shadows(o, method)
             {
                 return Ok(self.unknown(outside_init_set(method, &base)));
             }
@@ -12862,6 +13284,20 @@ impl<'s> Interp<'s> {
                             unknown: std::cell::RefCell::new(o.unknown_list()),
                             custom: o.custom,
                         }))))
+                    }
+                    // What the class's `__getattr__` gives for the name.
+                    None if !value::is_placeholder(&o.class)
+                        && self
+                            .snap
+                            .enums()
+                            .find_method(&o.class, "__getattr__")
+                            .is_some() =>
+                    {
+                        match self.getattr_hook(o, method) {
+                            Some(Ok(Some(v))) => self.call_value(&v, args, kwargs, depth),
+                            Some(Err(e)) => Err(e),
+                            _ => Ok(None),
+                        }
                     }
                     // A method of a base class outside the analyzed code.
                     None if self.outside_base(&o.class).is_some() => {
@@ -16406,6 +16842,13 @@ fn object_id(i: usize) -> i64 {
 
 /// How the key of `o[key]` names the item of an external value `o`;
 /// `None` for a key whose text does not say what it is.
+/// A tuple index with a slice or `...` (`a[:, 0]`, `a[..., None]`).
+fn is_numpy_index(t: &ast::ExprTuple) -> bool {
+    t.elts
+        .iter()
+        .any(|e| matches!(e, Expr::Slice(_) | Expr::EllipsisLiteral(_)))
+}
+
 fn external_key_text(key: &Value) -> Option<String> {
     match key {
         Value::None | Value::Bool(_) | Value::Int(_) | Value::Float(_) => Some(key.to_string()),
@@ -16720,9 +17163,9 @@ fn assigned_value(body: Vec<&Stmt>, range: TextRange) -> Option<&Expr> {
 }
 
 /// A value an operator with a value from outside the analyzed code may
-/// take as the other operand: a scalar, an external value or a tuple of
-/// these (not a container or object of the analyzed code, whose own
-/// methods may apply).
+/// take as the other operand: a scalar, an external value or a tuple or
+/// set of these (not a list, dict or object of the analyzed code, whose
+/// own methods may apply).
 fn plain_operand(v: &Value) -> bool {
     match v {
         Value::None
@@ -16734,6 +17177,8 @@ fn plain_operand(v: &Value) -> bool {
         | Value::Decimal(_) => true,
         Value::Object(o) => value::is_external(&o.class),
         Value::Tuple(items) => items.iter().all(plain_operand),
+        // `stale & data.keys()` with a set of plain values.
+        Value::Set(items, _) => items.borrow().iter().all(plain_operand),
         _ => false,
     }
 }

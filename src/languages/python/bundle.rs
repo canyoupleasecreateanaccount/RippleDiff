@@ -296,8 +296,23 @@ impl PythonSnapshot {
             .filter(|(k, _)| !k[prefix.len()..].contains('.'))
             .map(|(_, r)| TextRange::new(TextSize::new(r[0]), TextSize::new(r[1])))
             .collect();
+        // Statements that change those names at import time, which a run
+        // repeats (`SPECS.update({...})`).
+        let updates: Vec<TextRange> = self
+            .enums
+            .module_updates
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .filter(|(k, _)| !k[prefix.len()..].contains('.'))
+            .flat_map(|(_, rs)| rs.iter())
+            .map(|r| TextRange::new(TextSize::new(r[0]), TextSize::new(r[1])))
+            .collect();
         let mut names = Names(Vec::new());
         for stmt in super::effective_body(&pm.ast.body) {
+            if updates.contains(&ruff_text_size::Ranged::range(stmt)) {
+                names.visit_stmt(stmt);
+                continue;
+            }
             let value = match stmt {
                 ruff_python_ast::Stmt::Assign(a) => Some(a.value.as_ref()),
                 ruff_python_ast::Stmt::AnnAssign(a) => a.value.as_deref(),

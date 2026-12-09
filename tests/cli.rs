@@ -3574,7 +3574,7 @@ fn exploration_distinguishes_matching_errors_from_matching_returns() {
 
 #[test]
 fn exploration_reports_an_unsupported_changed_method() {
-    let before = "class Opaque:\n    def __getattr__(self, name):\n        return 0\n\n    def changed(self, x: int) -> int:\n        return x + 1\n";
+    let before = "class Opaque:\n    def __getattribute__(self, name):\n        return 0\n\n    def changed(self, x: int) -> int:\n        return x + 1\n";
     let after = before.replace("return x + 1", "return x + 2");
     let repo = scenario_repo(before, &after);
     let out = tempfile::tempdir().unwrap();
@@ -3600,7 +3600,7 @@ fn exploration_reports_an_unsupported_changed_method() {
         .find(|e| e["entry"] == "m.Opaque.changed")
         .expect("changed method must have an explicit Explore entry");
     assert!(
-        ex["skipped"].as_str().unwrap().contains("__getattr__"),
+        ex["skipped"].as_str().unwrap().contains("__getattribute__"),
         "{ex}"
     );
     assert_eq!(ex["cases"].as_array().unwrap().len(), 0);
@@ -8733,8 +8733,8 @@ fn locks_made_through_import_are_locks() {
 }
 
 /// Whether a value from outside the analyzed code has an attribute
-/// (`hasattr`, `getattr` with a default) is a question with both answers;
-/// `getattr(v, "x")` reads it as `v.x` does.
+/// (`hasattr`) is a question with both answers; `getattr(v, "x")` and
+/// `getattr(v, "x", default)` read it as `v.x` does.
 #[test]
 fn hasattr_of_outside_values_is_a_question() {
     let before = "from starlette.requests import Request\n\n\ndef has(scope: dict, n: int):\n    r = Request(scope)\n    if hasattr(r.app, \"state\"):\n        return getattr(r.app, \"state\").x, n * 2\n    return getattr(r.app, \"limit\", 5), n * 2\n\n\ndef plain(scope: dict, n: int):\n    r = Request(scope)\n    return getattr(r.app, \"x\"), n * 2\n";
@@ -8758,7 +8758,7 @@ fn hasattr_of_outside_values_is_a_question() {
                 .to_owned()
         })
         .collect();
-    assert!(results.iter().any(|r| r.starts_with("(5, ")), "{entry}");
+    assert!(results.iter().any(|r| r.contains(".app.limit>")), "{entry}");
     assert!(
         results.iter().any(|r| r.contains(".app.state.x>")),
         "{entry}"
@@ -8801,6 +8801,165 @@ fn methods_of_an_unbuilt_self_name_the_constructor_cause() {
     let text = entry.to_string();
     assert!(!text.contains("needs an object"), "{entry}");
     assert!(text.contains("statement ClassDef"), "{entry}");
+}
+
+/// `isinstance(x, IntEnum)` is true for a member of a class built on
+/// `IntEnum` only, not for an int or a member of an `(int, Enum)` class.
+#[test]
+fn isinstance_of_int_enum() {
+    let before = "from enum import Enum, IntEnum\n\n\nclass Code(IntEnum):\n    OK = 200\n    NOT_FOUND = 404\n\n\nclass Color(int, Enum):\n    RED = 1\n\n\ndef status(code: Code, n: int):\n    return isinstance(code, IntEnum), isinstance(n, IntEnum), isinstance(Color.RED, IntEnum), n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.status");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!("(True, False, False, {})", n * 2);
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// A value from outside the analyzed code given to a pydantic field of a
+/// plain type (`status: str` from a JSON row) is taken to be of that type:
+/// the field holds it.
+#[test]
+fn pydantic_fields_keep_outside_values() {
+    let before = "import requests\nfrom pydantic import BaseModel\n\n\nclass Job(BaseModel):\n    id: int\n    status: str\n    done: bool = False\n\n\ndef job(url: str, n: int):\n    row = requests.get(url).json()\n    j = Job(id=row[\"id\"], status=row[\"status\"])\n    return j.status, j.done, n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.job");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    assert!(
+        entry.to_string().contains("['status']>, False, "),
+        "{entry}"
+    );
+}
+
+/// A pydantic model's `@model_validator(mode="after")` runs on the object
+/// once its fields are set, and `default_factory=list` gives each object
+/// a fresh list; a validator that raises `ValueError` makes the call
+/// unknown (pydantic raises a `ValidationError` then).
+#[test]
+fn pydantic_after_validators_run() {
+    let before = "from pydantic import BaseModel, Field, model_validator\n\n\ndef tag(name: str) -> str:\n    return name if \":\" in name else name + \":latest\"\n\n\nclass Req(BaseModel):\n    model: str\n    fallbacks: list[str] = Field(default_factory=list)\n    stream: bool = True\n\n    @model_validator(mode=\"after\")\n    def _norm(self) -> \"Req\":\n        self.model = tag(self.model)\n        if self.model == \"bad:latest\":\n            raise ValueError(\"bad model\")\n        self.fallbacks = [tag(m) for m in self.fallbacks]\n        return self\n\n\ndef route(n: int):\n    r = Req(model=\"qwen\")\n    r.fallbacks.append(\"llama\")\n    other = Req(model=\"x:1\", stream=False)\n    return r.model, r.fallbacks, other.fallbacks, other.stream, n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.route");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let case = &entry["cases"][0];
+    assert!(
+        case["before"]["result"]["repr"]
+            .as_str()
+            .unwrap()
+            .starts_with("('qwen:latest', ['llama'], [], False, "),
+        "{case}"
+    );
+    let raising = before.replace("Req(model=\"x:1\"", "Req(model=\"bad\"");
+    let after = raising.replace("n * 2", "n * 3");
+    let out = explore_ok(&raising, &after);
+    let entry = explored(out.path(), "m.route");
+    assert!(
+        entry
+            .to_string()
+            .contains("which pydantic turns into a ValidationError"),
+        "{entry}"
+    );
+}
+
+/// An item written into a value from outside the analyzed code under a
+/// numpy-style index (`mask[:, -1, :] = False`) is kept, as one under a
+/// plain key is.
+#[test]
+fn numpy_index_stores_into_outside_values() {
+    let before = "import torch\n\n\ndef masks(m: int, n: int):\n    mask = torch.ones(m, 3, m)\n    for i in range(2):\n        mask[i, -1, i] = False\n    mask[:, -1, :] = False\n    mask[..., 0] = True\n    return n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.masks");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// An item of a value from outside the analyzed code under a key from
+/// outside is an outside value named by the key, the same one for the same
+/// key; a set operator with an outside value (`{"a"} & data.keys()`) is an
+/// outside value too.
+#[test]
+fn outside_items_under_outside_keys() {
+    let before = "import requests\n\n\ndef pick(url: str, n: int):\n    data = requests.get(url).json()\n    name = requests.get(url + \"/k\").text\n    stale = bool({\"a\", \"b\"} & data.keys())\n    return n * 2, data[name], data[name] == data[name], stale\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.pick");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// `getattr` with a name from outside the analyzed code of a module or an
+/// outside value is an outside value; `hasattr` asks whether it is there.
+#[test]
+fn getattr_with_an_outside_name() {
+    let before = "import logging\nimport requests\n\n\ndef level(url: str, n: int):\n    name = requests.get(url).json()[\"level\"]\n    lvl = getattr(logging, name, logging.ERROR)\n    return n * 2, lvl, hasattr(logging, name), getattr(requests.get(url), name)\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.level");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let text = entry.to_string();
+    assert!(text.contains(">, True, <external"), "{entry}");
+    assert!(text.contains(">, False, <external"), "{entry}");
+    assert!(text.contains("getattr("), "{entry}");
+}
+
+/// `__getattr__` of a class of the analyzed code answers the attributes
+/// and methods the usual lookup does not find; `hasattr`, `getattr` with a
+/// default and `except AttributeError` catch what it raises. `self.x += n`
+/// reads a class attribute.
+#[test]
+fn getattr_hooks_answer_missing_attributes() {
+    let before = "class Router:\n    def __init__(self, vendors: dict):\n        self.vendors = vendors\n\n    def get(self, method, *args):\n        fn = self.vendors.get(method)\n        if fn is None:\n            return None\n        return fn(*args)\n\n    def __getattr__(self, attr):\n        if attr.startswith(\"_\"):\n            raise AttributeError(attr)\n        return lambda *args: self.get(attr, *args)\n\n\nclass Cached:\n    def __init__(self, inner):\n        self._inner = inner\n        self.hits = 0\n\n    def __getattr__(self, attr):\n        self.hits += 1\n        return getattr(self._inner, attr)\n\n\nclass Counter:\n    total = 0\n\n    def bump(self, n):\n        self.total += n\n        return self.total\n\n\ndef double(x):\n    return x * 2\n\n\ndef quote(n: int):\n    r = Router({\"double\": double})\n    c = Cached(r)\n    try:\n        r._hidden\n        err = None\n    except AttributeError as e:\n        err = str(e)\n    return (r.double(n), r.missing(n), hasattr(r, \"_x\"), getattr(r, \"_y\", 7),\n            c.double(n), c.hits, Counter().bump(n), err)\n";
+    let after = before.replace("x * 2", "x * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.quote");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!("({}, None, False, 7, {}, 1, {n}, '_hidden')", n * 2, n * 2);
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// A module-level dict, list or object changed by top-level statements
+/// of its module after it is bound (`SPECS.update({...})`, `SPECS[k] =
+/// v`, `limiter.reset()` in a `try`) is computed, then changed by them in
+/// order, as the import does.
+#[test]
+fn module_names_changed_at_import_time_are_run() {
+    let before = "class Limiter:\n    def __init__(self):\n        self.calls = 3\n\n    def reset(self):\n        self.calls = 0\n\n\nSPECS = {f\"m{i}\": i * 10 for i in range(2)}\nSPECS.update({\"big\": 100})\nSPECS[\"huge\"] = 1000\nORDER = []\nORDER.append(\"a\")\nORDER.extend([\"b\", \"c\"])\nlimiter = Limiter()\n\ntry:\n    limiter.reset()\nexcept Exception:\n    pass\n\n\ndef size(n: int):\n    return [SPECS[k] * n for k in SPECS], \", \".join(SPECS), ORDER, limiter.calls\n";
+    let after = before.replace("SPECS[k] * n", "SPECS[k] + n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.size");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!(
+            "([0, {}, {}, {}], 'm0, m1, big, huge', ['a', 'b', 'c'], 0)",
+            10 * n,
+            100 * n,
+            1000 * n
+        );
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
 }
 
 /// Outside text (`str(task_id)`) is a str: never None, never equal to a

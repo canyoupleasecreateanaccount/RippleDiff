@@ -181,6 +181,11 @@ pub struct EnumIndex {
     /// import time (`@registry.add`, `setup()`): not computed.
     #[serde(default)]
     pub module_changed: std::collections::BTreeSet<String>,
+    /// Top-level statements of a module that change, after binding it, a
+    /// name of `module_exprs` or `module_objects` (`SPECS.update({...})`):
+    /// their byte ranges in order, which a run executes after computing it.
+    #[serde(default)]
+    pub module_updates: BTreeMap<String, Vec<[u32; 2]>>,
     /// Module names assigned once whose object only gets attributes stored
     /// on it at import time (`settings.KEY = ...`): built, with those
     /// attributes unknown.
@@ -408,10 +413,12 @@ fn abc_abstract_methods(name: &str) -> Option<&'static [&'static str]> {
 /// Dunder methods whose presence changes behavior the evaluator models
 /// itself (comparison, truthiness, attribute access, arithmetic...).
 fn behavior_dunder(name: &str) -> bool {
-    // Attribute protocol and object creation change what every access means.
+    // Attribute protocol and object creation change what every access means
+    // (`__getattr__` only answers what the usual lookup does not find, and
+    // is called then).
     matches!(
         name,
-        "__getattr__" | "__getattribute__" | "__setattr__" | "__delattr__" | "__new__"
+        "__getattribute__" | "__setattr__" | "__delattr__" | "__new__"
     )
 }
 
@@ -1095,6 +1102,122 @@ fn module_constants_with(
     out
 }
 
+/// The module-level name a top-level statement changes in place in a way
+/// a run can repeat: `X.method(...)`, `X[key] = value`, or a `try` of only
+/// such statements on one name whose handlers only `pass`.
+fn updated_name(stmt: &Stmt) -> Option<&str> {
+    match stmt {
+        Stmt::Expr(e) => match e.value.as_ref() {
+            Expr::Call(c) => match c.func.as_ref() {
+                Expr::Attribute(a) => match a.value.as_ref() {
+                    Expr::Name(n) => Some(n.id.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        },
+        Stmt::Assign(a) => match a.targets.as_slice() {
+            [Expr::Subscript(s)] => match s.value.as_ref() {
+                Expr::Name(n) => Some(n.id.as_str()),
+                _ => None,
+            },
+            _ => None,
+        },
+        Stmt::Try(t)
+            if !t.body.is_empty()
+                && t.orelse.is_empty()
+                && t.finalbody.is_empty()
+                && !t.is_star
+                && t.handlers.iter().all(|h| {
+                    let ast::ExceptHandler::ExceptHandler(h) = h;
+                    h.body.iter().all(|s| matches!(s, Stmt::Pass(_)))
+                }) =>
+        {
+            let names: Vec<&str> = t.body.iter().map(updated_name).collect::<Option<_>>()?;
+            let first = *names.first()?;
+            names.iter().all(|n| *n == first).then_some(first)
+        }
+        _ => None,
+    }
+}
+
+/// Top-level statements of module `m` that change, after binding it, a
+/// name the module binds once to a dict, list or set display, a
+/// comprehension, or an object of a class or factory of the analyzed code
+/// (`SPECS = {...}` then `SPECS.update({...})`; `limiter = Limiter()` then
+/// `limiter.cleanup()`): by name, their byte ranges in order. A run
+/// computes the name, then runs these as the import does (`modules`: the
+/// modules of the analyzed code).
+fn import_updates(
+    m: &ParsedModule,
+    aliases: &BTreeMap<String, String>,
+    modules: &std::collections::BTreeSet<String>,
+) -> BTreeMap<String, Vec<[u32; 2]>> {
+    use ruff_python_ast::visitor::Visitor;
+    let body = super::effective_body(&m.ast.body);
+    let mut stores = Stores::default();
+    for stmt in &body {
+        stores.visit_stmt(stmt);
+    }
+    let analyzed = |target: &str| {
+        let mut t = target;
+        while let Some((prefix, _)) = t.rsplit_once('.') {
+            if modules.contains(prefix) {
+                return true;
+            }
+            t = prefix;
+        }
+        false
+    };
+    let updatable = |value: &Expr| match value {
+        Expr::Dict(_)
+        | Expr::List(_)
+        | Expr::Set(_)
+        | Expr::DictComp(_)
+        | Expr::ListComp(_)
+        | Expr::SetComp(_) => true,
+        Expr::Call(c) => dotted(&c.func).is_some_and(|p| match aliases.get(p[0]) {
+            Some(target) => analyzed(target),
+            None => matches!(p.as_slice(), ["dict" | "list" | "set"]),
+        }),
+        _ => false,
+    };
+    let mut bound = std::collections::BTreeSet::new();
+    let mut out: BTreeMap<String, Vec<[u32; 2]>> = BTreeMap::new();
+    for stmt in body {
+        let binding = match stmt {
+            Stmt::Assign(a) => match a.targets.as_slice() {
+                [Expr::Name(n)] => Some((n.id.as_str(), a.value.as_ref())),
+                _ => None,
+            },
+            Stmt::AnnAssign(a) => match (a.target.as_ref(), &a.value) {
+                (Expr::Name(n), Some(v)) => Some((n.id.as_str(), v.as_ref())),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((name, value)) = binding {
+            if stores.counts.get(name) == Some(&1)
+                && !stores.globals.contains(name)
+                && updatable(value)
+            {
+                bound.insert(name);
+            }
+            continue;
+        }
+        if let Some(name) = updated_name(stmt)
+            && bound.contains(name)
+        {
+            let r = ruff_text_size::Ranged::range(stmt);
+            out.entry(name.to_owned())
+                .or_default()
+                .push([u32::from(r.start()), u32::from(r.end())]);
+        }
+    }
+    out
+}
+
 /// What all modules change at import time (see `changed_names`), with
 /// names re-exported by a module (`from .config import settings` in a
 /// package) followed to where they are bound.
@@ -1163,9 +1286,42 @@ fn changed_names(
     modules: &std::collections::BTreeSet<String>,
 ) -> Vec<(String, Option<String>)> {
     use ruff_python_ast::visitor::Visitor;
+    // Statements a run repeats after computing the name they change: only
+    // what they compute from may change something else.
+    fn visit_update(stores: &mut Stores, stmt: &Stmt) {
+        match stmt {
+            Stmt::Expr(e) => {
+                if let Expr::Call(c) = e.value.as_ref() {
+                    for a in &c.arguments.args {
+                        stores.visit_expr(a);
+                    }
+                    for k in &c.arguments.keywords {
+                        stores.visit_expr(&k.value);
+                    }
+                }
+            }
+            Stmt::Assign(a) => {
+                if let [Expr::Subscript(s)] = a.targets.as_slice() {
+                    stores.visit_expr(&s.slice);
+                }
+                stores.visit_expr(&a.value);
+            }
+            Stmt::Try(t) => t.body.iter().for_each(|s| visit_update(stores, s)),
+            _ => {}
+        }
+    }
+    let updates: std::collections::BTreeSet<[u32; 2]> = import_updates(m, aliases, modules)
+        .into_values()
+        .flatten()
+        .collect();
     let mut stores = Stores::default();
     for stmt in super::effective_body(&m.ast.body) {
-        stores.visit_stmt(stmt);
+        let r = ruff_text_size::Ranged::range(stmt);
+        if updates.contains(&[u32::from(r.start()), u32::from(r.end())]) {
+            visit_update(&mut stores, stmt);
+        } else {
+            stores.visit_stmt(stmt);
+        }
     }
     let mut touches = std::mem::take(&mut stores.changed);
     touches.extend(stores.globals.iter().map(|g| Touch::name(g)));
@@ -2088,6 +2244,9 @@ impl EnumIndex {
             }
             for (k, attrs) in stored {
                 index.module_stored.insert(format!("{name}.{k}"), attrs);
+            }
+            for (k, ranges) in import_updates(m, &aliases, &index.modules) {
+                index.module_updates.insert(format!("{name}.{k}"), ranges);
             }
             for (k, v) in exprs {
                 index.module_exprs.insert(format!("{name}.{k}"), v);
@@ -3156,6 +3315,7 @@ impl EnumIndex {
             global_initials: self.global_initials.clone(),
             module_exprs: self.module_exprs.clone(),
             module_changed: self.module_changed.clone(),
+            module_updates: self.module_updates.clone(),
             module_stored: self.module_stored.clone(),
             module_external: self.module_external.clone(),
             modules: self.modules.clone(),

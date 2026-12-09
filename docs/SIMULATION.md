@@ -310,7 +310,14 @@ classes whose `__init__` runs in the evaluator, properties and setters,
 static and class methods, class constants, inheritance,
 `isinstance`, and custom `__eq__`, `__lt__`, `__str__`, `__repr__`,
 `__bool__`, `__len__`, `__getitem__`, `__contains__`, arithmetic dunders
-(with reflection and `NotImplemented`), `total_ordering`.
+(with reflection and `NotImplemented`), `total_ordering`. A class that
+defines `__getattr__` (a proxy, a router that answers any method name)
+calls it for an attribute or method the usual lookup does not find, as
+Python does; `hasattr`, `getattr` with a default and `except
+AttributeError` catch what it raises, and the dunders the evaluator
+calls itself (`__bool__`, `__len__`, ...) are looked up on the class
+only. With a base class outside the analyzed code such a name is
+UNKNOWN, since the base may have it.
 
 Descriptors of the analyzed code follow Python's protocol. A class
 attribute that holds an object whose class defines `__get__`
@@ -358,7 +365,16 @@ import time, in any module (`REGISTRY` filled by `@register`, a store or
 method call at module level or in a class body, or in a function or
 class used at import time, such as `setup()` called at module level), is
 not computed or built and stays unknown, as is one whose expression is
-unknown, with the reason (`module-level X: ...`). An object that only gets
+unknown, with the reason (`module-level X: ...`). The exception is a
+dict, list or set display or comprehension, or an object of a class or
+factory of the analyzed code, bound once at module level and changed
+only by later top-level statements of its own module that call a method
+on it or store an item into it (`SPECS = {...}`, then
+`SPECS.update({...})` and `SPECS["x"] = ...`; `limiter = Limiter()`,
+then `limiter.cleanup()` in a `try` whose handlers only `pass`): a run
+computes it, then runs those statements in order, as the import does;
+when one of them cannot be run the name is unknown, with the reason. An
+object that only gets
 attributes stored on it at import time (`settings = Settings()`, then
 `settings.KEY = token_hex(32)` under an `if`) is built; only those
 attributes are unknown (`module-level 'settings.KEY' is assigned at import
@@ -633,13 +649,20 @@ it is and cannot fail: every given value has exactly its field's type
 (`str`, `int`, `float`, `bool`, `None` where optional, a `Literal`
 choice, a member of the declared `Enum`, an instance of the declared
 model, any value for `Any`; an outside text is a `str`, whose length is
-not known) and meets the field's `ge`, `gt`, `le`, `lt`,
+not known, and another value from outside given to a `str`, `int`,
+`float` or `bool` field is taken to be of that type, which the run
+notes) and meets the field's `ge`, `gt`, `le`, `lt`,
 `min_length` and `max_length`, and every required field is given. A
-class with a validator, `model_config`, `Config`, an alias or a hook,
+class with another validator, `model_config`, `Config`, an alias or a hook,
 another kind of value (pydantic may convert it) or a value out of bounds
 (pydantic raises) leaves the fields unknown: a field given as a keyword
-is then UNKNOWN, not the class body's default, as is any attribute given
-as a keyword to a constructor outside the analyzed code. `__import__("threading")` with the literal name of
+is then UNKNOWN, not the class body's default, as is any attribute of
+the class body given as a keyword to a constructor outside the analyzed
+code. A `@model_validator(mode="after")` method runs on the object once
+its fields are set (one that raises `ValueError` or `AssertionError`
+makes the call UNKNOWN: pydantic raises a `ValidationError` then), and a
+field with `default_factory=list` or `dict` holds a fresh empty one.
+`__import__("threading")` with the literal name of
 a standard-library module is that module, and a call of a
 standard-library function that the call graph gave no target follows the
 import.
@@ -690,8 +713,8 @@ methods that make text of it and their arguments (`.strip()`,
 `dict(v)` of an external value is an external value named the same way,
 and the constants of `fastapi.status` and `starlette.status`
 (`HTTP_404_NOT_FOUND`) are the numbers their names start with. An operator
-on it and plain values or other external values (`Path(p) / "data"`,
-`n + 1`, `"%s" % v`), and `int()`, `float()`, `len()`, `abs()` or
+on it and plain values, tuples or sets of them, or other external values
+(`Path(p) / "data"`, `n + 1`, `"%s" % v`, `{"a", "b"} & d.keys()`), and `int()`, `float()`, `len()`, `abs()` or
 `round()` of it (also `round(v, 1)`), give an external value named the same way
 (`<external (<external len(<external requests.get('u')#1>)> + 1)>`);
 so do `sep.join()` of such values and text (an outside text),
@@ -763,9 +786,14 @@ each key in order, as the dict compares keys once their hashes match (a
 value equal to a text or a number hashes as it does); when no key is
 equal, `d[v]` raises `KeyError`. Storing under such a key (`d[v] = x`,
 `d[v] += 1`, a dict display or comprehension), or a plain key into a dict
-that holds one, finds the slot by the same questions. `hasattr(v, "x")`
-and `getattr(v, "x", default)` ask `?hasattr(v, 'x')`; `getattr(v, "x")`
-reads the attribute as `v.x` does. `min(v, 8)`
+that holds one, finds the slot by the same questions. An item of an
+external value under a key from outside (`data[name]`) is an external
+value named by the key, until the code writes an item into that value.
+`hasattr(v, "x")` asks `?hasattr(v, 'x')`; `getattr(v, "x")` and
+`getattr(v, "x", default)` read the attribute as `v.x` does, which takes
+it to be there. An attribute named by a value from outside, of an external
+value or a standard-library module (`getattr(logging, level, 10)`), is an
+external value. `min(v, 8)`
 and `max(0, v)` ask the question `<` or `>` would (`?8 < v`, `?v > 0`).
 A question names the plain value it compares with: a text longer than 40
 characters by its start and a hash of all of it, a small list, set or
@@ -1008,7 +1036,7 @@ first line of the message.
 ## Outside the subset
 
 `async for`, `asyncio` beyond `sleep`, `gather`, `wait_for` and `shield`, `@asynccontextmanager` outside a one-item `async with` (except as an Explore entry), pydantic validation beyond the values a field keeps, generators that change earlier containers,
-metaclasses, classes with `__getattr__`/`__setattr__`/`__new__`,
+metaclasses, classes with `__getattribute__`/`__setattr__`/`__new__`,
 aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration
 stubs calls into project code whose result is unknown, including an

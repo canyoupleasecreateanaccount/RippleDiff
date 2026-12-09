@@ -2441,6 +2441,10 @@ pub fn described_by_text(v: &Value) -> bool {
             | Value::BigInt(_)
             | Value::Bytes(_)
             | Value::Pattern(_) => true,
+            // A module of the standard library, named by its name.
+            Value::Module(m) => {
+                super::stdlib_names::STDLIB_MODULES.contains(&m.split('.').next().unwrap_or(m))
+            }
             Value::List(l) => l.borrow().iter().all(|x| walk(x, depth + 1)),
             Value::Tuple(items) => items.iter().all(|x| walk(x, depth + 1)),
             Value::Set(items, _) => items.borrow().iter().all(|x| walk(x, depth + 1)),

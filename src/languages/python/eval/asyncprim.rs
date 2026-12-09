@@ -66,6 +66,70 @@ fn pending(op: &str, target: &Rc<Object>) -> Value {
     obj
 }
 
+const ARGS: &str = "\u{0}args";
+const KWARGS: &str = "\u{0}kwargs";
+
+/// What `asyncio.to_thread(func, *args)` and the like give: `func(*args)`
+/// runs in a thread when it is awaited.
+pub(super) fn deferred_call(func: Value, args: Vec<Value>, kwargs: Vec<(String, Value)>) -> Value {
+    let obj = value::plain_object(AWAITABLE);
+    if let Value::Object(a) = &obj {
+        a.set(OP, Value::str("call"));
+        a.set(TARGET, func);
+        a.set(ARGS, Value::tuple(args));
+        a.set(
+            KWARGS,
+            Value::tuple(
+                kwargs
+                    .into_iter()
+                    .map(|(k, v)| Value::tuple(vec![Value::str(&k), v]))
+                    .collect(),
+            ),
+        );
+    }
+    obj
+}
+
+/// A function with its positional and keyword arguments.
+pub(super) type DeferredCall = (Value, Vec<Val>, Vec<(String, Val)>);
+
+/// The call a deferred awaitable makes when awaited, once: `None` for
+/// another awaitable.
+pub(super) fn take_call(a: &Object) -> Option<Result<DeferredCall, Abort>> {
+    let Some(Value::Str(op)) = a.get(OP) else {
+        return None;
+    };
+    match &*op {
+        "call" => {
+            a.set(OP, Value::str("called"));
+            let func = a.get(TARGET)?;
+            let args = match a.get(ARGS) {
+                Some(Value::Tuple(t)) => t.iter().cloned().map(Some).collect(),
+                _ => Vec::new(),
+            };
+            let kwargs = match a.get(KWARGS) {
+                Some(Value::Tuple(t)) => t
+                    .iter()
+                    .filter_map(|p| match p {
+                        Value::Tuple(kv) => match &kv[..] {
+                            [Value::Str(k), v] => Some((k.to_string(), Some(v.clone()))),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            Some(Ok((func, args, kwargs)))
+        }
+        "called" => Some(Err(raise(
+            "RuntimeError",
+            "cannot reuse already awaited coroutine",
+        ))),
+        _ => None,
+    }
+}
+
 /// A method call on a primitive: `None` when the method is not modeled,
 /// `Some(Ok(None))` when the outcome is not known.
 pub(super) fn call(

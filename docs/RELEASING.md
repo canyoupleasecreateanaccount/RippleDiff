@@ -8,7 +8,18 @@ version in `Cargo.toml`, builds wheels for Linux (x86_64, aarch64), macOS
 publishes to PyPI and creates the GitHub release with the changelog section
 and the files. If the `pypi` environment requires a reviewer, the upload
 waits for that approval. Started by hand (Actions → Release → Run
-workflow), the workflow only builds, unless `publish` is checked.
+workflow), the workflow only builds, unless `publish` is checked; a run
+that publishes must be started on the version tag (choose the tag under
+"Use workflow from"), and passes the same checks as a pushed tag: the tag
+equals the version in `Cargo.toml` and its commit is on `main`.
+
+Before the upload the workflow records a build provenance attestation for
+every wheel and the sdist: a signed statement that the file was built by
+this workflow from the tagged commit. Anyone can check a downloaded file:
+
+```bash
+gh attestation verify ripplediff-*.whl --repo canyoupleasecreateanaccount/RippleDiff
+```
 
 ## One-time setup
 
@@ -29,8 +40,9 @@ workflow), the workflow only builds, unless `publish` is checked.
 1. On `main`, with CI green: set the version in `Cargo.toml` (for example
    `0.6.0`), run `cargo build` (updates `Cargo.lock`), `cd wasm && cargo
    update -p ripplediff`, and `scripts/build-report-assets.sh`.
-2. Give the changelog section the version as its heading (`## 0.6.0`) and
-   update the status line in `README.md`. Merge this into `main`.
+2. Give the changelog section the version as its heading (`## 0.6.0`),
+   update the status line in `README.md` and the pinned version in
+   `examples/ci/`. Merge this into `main`.
 3. Tag and push:
 
    ```bash
@@ -43,17 +55,18 @@ workflow), the workflow only builds, unless `publish` is checked.
 
 4. Approve the `pypi` environment when GitHub asks (if reviewers are set).
 5. Check `pip install ripplediff==0.6.0` and `ripplediff --version`.
-6. Set the next development version (`0.7.0-dev`) and start a new
-   `## Unreleased` changelog section.
+6. The first change after the release starts a new `## Unreleased`
+   changelog section; the version in `Cargo.toml` changes with the next
+   release.
 
 A failed run can be rerun from the Actions page; PyPI never accepts the
 same version twice, so a published version is fixed by releasing the next
 one.
 
-## Before the first release
+## The package
 
-- Name: `ripplediff`, approved 2026-12-01 ([NAMING.md](NAMING.md)).
-- Version: 0.5.0, set in `Cargo.toml`.
+- Name: `ripplediff`, approved 2026-12-01 ([NAMING.md](NAMING.md)); on
+  PyPI since 0.5.0.
 - The README is the PyPI project description: its links are absolute so
   they work there.
 - The wheel is a platform wheel with the `ripplediff` executable

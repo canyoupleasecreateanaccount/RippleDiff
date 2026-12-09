@@ -1,15 +1,295 @@
 # Backlog
 
-Ideas and known gaps for after v0.5, roughly by priority. Each item says
-why it matters; nothing here is promised. Pilots that found an item are in
+Ideas and known gaps after v0.7, roughly by priority. Each item says why
+it matters; nothing here is promised. Pilots that found an item are in
 [PILOT.md](PILOT.md).
 
-## Release
+## Next: a larger pilot base and faster runs
 
-- Smoke-test wheels on macOS and Windows (built by the release workflow,
-  tested so far on Linux x86_64 only).
-- Keep the coverage badge in the README current (it is static), or publish
-  coverage from CI to a badge endpoint.
+- A base of 10,000 pull-request commits. The pilots now hold 3,491
+  commits of 1,767 repositories, one list with repository, commit,
+  source root and the pilot it came from, so that every build is
+  compared on the same commits. Ten thousand would add kinds of code
+  the base has little of (Django and Flask applications, data pipelines,
+  command-line tools, scientific libraries), keep a fixed sample of
+  about 500 commits for quick checks between rounds, and keep the list
+  in the repository (`research/` or a release asset) rather than in a
+  scratch directory.
+- Faster runs. The full rerun takes about two and a half hours with four
+  runs at a time (median 3.8 s, 90th percentile 43 s, 51 runs cut at
+  150 s), and one run uses a single thread:
+  - Explore runs the cases of a function one after another, and each
+    case runs both versions afresh, so cases (and the two versions of a
+    case) are independent and could run on several threads. Values use
+    `Rc` and per-run state is thread-local, so each thread would build
+    its own values while the parsed snapshots, value flow and class
+    index are shared read-only (`Arc`).
+  - PyCG for the base and head commits, and the indexing of the two
+    snapshots, are independent too; long runs (vllm, astropy) spend most
+    of their time there.
+  - More runs at a time need less memory per run: the static phase peaks
+    at about 7 GB on the largest repositories (see "From the rerun of
+    the 1667-repository pilot" below).
+  - Between rounds only the simulator changes: the pilot driver could
+    keep fetched commits and the static phase (PyCG results, snapshots)
+    and rerun only exploration, and skip commits with no Python change.
+
+## From the full rerun for 0.7.0
+
+3,491 runs, 3,111,484 explored cases, 29.5% of them UNKNOWN (about
+918,000); the numbers are in [PILOT.md](PILOT.md). The first causes,
+grouped by their text with names and numbers left out (cases, runs):
+
+- A comparison rule, with both versions finished (97,000, 1,170): the
+  versions call different outside functions, so generated stubs do not
+  fit both (23,900); results hold outside values computed from code of
+  the analyzed code (14,900) or made after different outside calls
+  (13,600); the versions ask about different outside values (14,600);
+  results hold functions whose behavior cannot be compared (11,500).
+  Each rule could be narrowed where the other version's calls are known
+  to be pure or unchanged.
+- A name that is neither a local nor a module constant (24,200, 287;
+  GRiD's `_core` in `RobotHandle.__init__`), and a module-level name
+  that may change at import time (19,000, 186).
+- Calls with several possible targets (23,900, 350 counting callees that
+  stopped on them) and unresolved call targets (6,700, 143).
+- A parameter default that is not a literal or a constant (12,800,
+  190).
+- A method called on an object the run does not have ("needs an
+  object", 15,600, 300).
+- Unsupported classes: a custom `__setattr__` (5,700, 34), an
+  unsupported base class (4,500, 33), a custom `__new__` (4,400, 37),
+  `type.__init__` through a metaclass (7,200, 50), `__mro__` (3,000, 8),
+  `__module__` (4,200, 6), a class decorator outside the subset (2,200,
+  20), dataclass `slots=True` (2,100, 18).
+- Decorators outside the subset (11,400, about 100), boundary calls
+  without a stub (11,000, about 240), standard-library names that are not values
+  (7,400, 80), the step budget (3,100, 169).
+- Outside values used as numbers or containers: `range(v)` and other
+  integer uses (6,600, 149), iteration (3,700, 102), comparisons
+  (6,500, 102), dict keys and set items (3,500, 125), `**v` (2,100, 57).
+- An input that cannot be built in one version because its constructor
+  changed (5,200, 16).
+- A number Explore gives to a field the code uses as an object: authlib
+  and Blender extensions show changed errors that only say the field
+  cannot be an `int`. Fields read with attributes (`self.cfg.align`)
+  should get an object, as constructor parameters handed on do now.
+- A real change can become UNKNOWN when a result is compared with an
+  input whose attribute an outside call set (Ombre-Brain's
+  `_normalize_import_metadata`); the rule keeps false changes away but
+  hides that one.
+- Six runs reach 150 s even alone (vLLM, GPTQModel, openmed,
+  graalpython, skylos, lcm-x), and eight were killed for memory with
+  four runs at a time: see "Faster runs" above.
+
+## Usefulness on real pull requests
+
+From an outside review on three pull requests of an ML service (FastAPI,
+ONNX models, Azure, a DI framework), in order of value.
+
+- Completeness per change set ("complete for A and B, partial for C")
+  instead of one flag for the report; large pull requests with hundreds of
+  unresolved calls are then partial only where they are.
+- Test-only changes: a changed test now lists the checks it removed,
+  added or gave another expected value, `skip`/`xfail` markers and the
+  analyzed functions it calls. Left: weakened checks that keep their
+  subject (`==` to `in`, `assertEqual` to `assertTrue`) are shown as a
+  changed expected value, not named as weaker; fixtures that change the
+  data a test sees are listed only as helpers.
+- Web frameworks: resolve FastAPI `Depends(func)` to a call of `func`,
+  `include_router` and route registration; `getattr(obj, name)` where
+  `name` comes from a finite set of literals. Calls into Azure, database
+  and HTTP clients stay unmodeled, but show them as a boundary with an
+  outside library rather than as unknown.
+- Functions whose results come from an ML runtime (`onnxruntime`,
+  `torch`, `numpy` arrays) are 100% UNKNOWN, and that is by design (no
+  outside code runs). Say so in one reason per function ("depends on
+  onnxruntime.InferenceSession.run") and explore the pre- and
+  post-processing helpers that do not depend on the model on their own.
+- Notebooks (`.ipynb`): parse the code cells as a module. Configuration,
+  infrastructure and documentation changes have nothing to analyze; say
+  so in one line.
+
+## From the FastAPI and ML pilot
+
+100 repositories (51 FastAPI, 28 ML, 21 both), two commits each; the
+numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
+
+- Readers of a changed module or class value are named in the notes,
+  but only explored when they are in scope for another reason. Add them
+  to Explore (a changed constant run through each function that reads
+  it), as callers of a changed function are.
+- Changed values written to an attribute or item (`self.x = changed`):
+  the flow stops there, which makes 108 of the 197 runs partial (49 for
+  this reason alone), the main reason left. Follow the attribute to the
+  methods of the class that read it (`self.x`), and to reads on objects
+  of that class where the receiver's class is known.
+- Names of unresolved calls (`partial` in 76 runs; 26% fewer call sites
+  after narrowing by signature and receiver class): what is left are
+  calls on receivers with no annotation (`self.client.select(...)`,
+  `model.fit(x)`): duck-typed names the analysis cannot tell apart
+  without the types of attributes.
+- More explored functions (new code, framework-typed parameters,
+  factory routes) use more of the Explore budget: it stopped
+  exploration in 11 runs, 7 before. Give new code a share of its own.
+- New code run alone raises mostly on inputs no caller gives (an object
+  with numbers for attributes the code uses as strings). Rank the
+  exceptions by whether a caller in the analyzed code can pass such an
+  input.
+- Class decorators that register the class and return it
+  (`@register_dataset`, `@register_provider`) and unsupported base
+  classes (11 runs) make every method unexplorable; a decorator of the
+  analyzed code that returns its argument is an identity.
+- Module-level names changed at import time beyond loggers (`app`,
+  `settings`, `config`, `STORE`, a compiled `re` pattern): 16 runs. A
+  compiled pattern or a `Path` is not changed by its method calls.
+- The `repr` of a function or generator in a value (11 runs, 1,300
+  cases): find where it comes from (a key built with `f"{func}"`, a
+  default `repr` of an object holding a callback) and use the function's
+  qualified name where Python's output does not depend on the address.
+- Results that are not comparable (49 runs, 3,400 cases): mostly values
+  from outside made by different calls in the two versions.
+- Large monorepos: hertz-ai/HARTOS timed out twice at 150 s and was
+  killed once at 3 GB.
+
+## Root causes of UNKNOWN left in the FastAPI and ML pilot
+
+After twenty rounds of fixes (47.3% to 25.4% UNKNOWN, see
+[PILOT.md](PILOT.md)), by the runs they affect (runs, cases):
+
+- Results that hold outside values after different outside calls (23,
+  1,098), computed from objects of the analyzed code (21, 1,098) or that
+  may differ (21, 768), and different outside functions in the two
+  versions (22, 1,071): mostly real differences in how the versions use a
+  client, which a comparison of values cannot settle; generated stub
+  values cannot fit both.
+- Results that hold functions (12, 1,104): decorator factories and
+  builders that return nested functions whose code, or code they call,
+  the change touched. Many are real differences. A call on an object the
+  function captured (`backend.set`) counts every method of that name the
+  call graph knows; picking it by the captured object's class would
+  settle those whose class is unchanged.
+- Module names changed at import time (13, 886 before the build that
+  runs a module's own top-level updates, which settles resin's
+  `MODEL_SPECS` and job-radar's `_PREVIEWS`, 601 of them): what is left
+  is changed through functions run at import time (blombooru's
+  `settings`), by calls that fetch data at module level (Multi-Agent
+  Finance Assistant's `api_agent.get_market_data(...)`) or by
+  decorators (`app`, `fastapi_app`). Making them outside values would
+  hide changes to analyzed objects, so they stay UNKNOWN.
+- Different questions, or questions about different outside values, in
+  the two versions (13, 618 and 7, 84).
+- A method of the analyzed code called on an object whose class is not
+  known (12, 394): cashews' `ProxyBackend.get` calls
+  `self._target.get(...)` on a target set elsewhere with no annotation.
+  When every method of that name the call graph knows is unchanged
+  between the versions, a fingerprint of their code could make the call
+  one outside value, the same in both.
+- Comparing an outside value as a dict key, a set item or an item of a
+  container (12, 263), and the iteration order of a set (7, 340), which
+  follows hashes that are not modeled for text.
+- A generated stub value of the wrong kind (14, 68): an attribute looked
+  up on a number or `None` a stubbed call returned. Wiretap's and
+  CloakBrowser's `int / str` give the same error in both versions where a
+  stub of the right kind would run on.
+- Objects whose attributes are not known, in results (7, 208) or made
+  into text (7, 142): `f"{job}"` of an object one of whose attributes
+  came from outside.
+- `dict.update()` or `dict()` given an outside mapping (4, 213 and 3,
+  103; `cfg.update(yaml.safe_load(f))`): the result could be an outside
+  value that keeps the keys written before.
+- A class statement inside a function (3, 314): cashews'
+  `Cache.__init__`, slowapi's `Limiter`. Running it as a class of the
+  analyzed code scoped to the call would let the constructor finish.
+- Explore with many stub dimensions (PIDSMaker's `main_from_config`):
+  the 60 seconds run out before the questions are answered; a budget per
+  question rather than per round would spread them.
+- `pydantic_settings.BaseSettings` classes (2, 140 and 2, 104): fields
+  read from the environment, so their defaults are not constants.
+- Smaller groups: `json.loads()` of a value that is not text (7, 33),
+  the step budget (6, 122), whether an outside value has items (5, 112),
+  slice bounds from outside (5, 64), operators between two outside
+  values (4, 179).
+
+## From the rerun of the 1667-repository pilot
+
+3,291 runs of the build after the R1-R3 fixes; the numbers are in
+[PILOT.md](PILOT.md).
+
+- Memory of the static phase on large repositories. On openmed (3,222
+  files, 50 MB of Python) each commit keeps about 0.9 GB of syntax trees,
+  0.7 GB of call graph and 1 GB of value flow for all 63,000 functions,
+  and PyCG needs 4.5 GB more while it runs (at `--pycg-cap 100`, 8 GB at
+  its default 1000); the peak is about 7 GB, and GPTQModel needs as much.
+  Build value flow only for the functions a run uses (scope, bundle,
+  interprocedural neighbours), keep call-graph ids interned, and run
+  both PyCG analyses before the snapshots are indexed. A memory limit
+  with a partial report would keep a pilot slot from being killed.
+- 43 runs still time out at 150 s (vllm, astropy, jedi, timm): most of
+  the time goes to PyCG.
+- Large scopes: a helper with 11,000 transitive callers (GPTQModel) gives
+  a 430 MB `analysis.json` even with the value-flow cap (`node_matches`
+  100 MB, CALLS edges 230 MB). Cap the caller graph kept in the report by
+  distance as the value flow is, and drop the edge `id`s and repeated
+  call-site records (about 40% of a snapshot).
+- The time budget (`--explore-seconds`) cut exploration in 37 runs (3,036
+  to 2,215 functions explored), without losing a finding in this pilot;
+  give the budget to functions by expected value (changed functions with
+  changed outputs first), not by order.
+- Unknown cases by rule, top: a function of the analyzed code inside the
+  result (24,600), different outside functions (14,200). Results that
+  hold functions could be compared by the source of the function.
+- Doubtful findings to check: `re` replaced by the third-party `regex`
+  module (arxiv, 2 findings) changes results only through placeholders;
+  `isinstance` answers about one outside value that do not fit together
+  (pysat); a stub `0` against `True` for the same question (frappe).
+  Each needs a rule for when a stub answer may differ between versions.
+- Same-error cases (both versions fail alike) are 36% of all cases: the
+  inputs contradict the types (`device='ZH'`, `filename=4096.0`).
+  Generate inputs from annotations and from how a parameter is used.
+- Classes with `__getattr__`/`__setattr__`, metaclasses and `__new__`
+  (with multiple inheritance, about 18,000 functions not explored;
+  `super()` follows the method resolution order now).
+- `bytes` methods and a quadratic trace (`s += "x"` 9,000 times records
+  the whole value each step).
+- The pilot scripts read `analysis.json` whole; a report of hundreds of
+  MB needs a streaming reader.
+
+## Robustness and security
+
+Found by the audit after 0.6.0; what it fixed is in the changelog.
+
+- No wall-clock limit in the command line: a file with 30,000 `elif`
+  branches or 20,000 chained functions keeps one run busy for minutes (the
+  browser stops a run after 3 s, Explore after 20 s). Add `--timeout` with
+  a partial report.
+- Code that is slow without being large: some dict shapes take time
+  quadratic in their size within the step limit. Count such work as
+  steps.
+- A chain of about 330,000 nested values (`a = [a]` in a loop) overflows
+  the stack when the evaluator frees it on an 8 MB stack; the command line
+  runs on a 512 MB thread, the browser simulator restarts its worker after
+  the trap. Free such values in a loop.
+- The 200-level limit on source nesting also skips a valid file with one
+  expression of more than 200 chained operators (generated tables); count
+  operator chains by what the parser really needs.
+- An int beyond 64 bits where the evaluator needs a machine int (an index,
+  a `range` argument, `date(2**63, 1, 1)`) is unknown or raises a
+  `TypeError` with a wording CPython does not use; `-Counter()` is not
+  modeled.
+- The hash-based Content-Security-Policy is checked in Chromium only, and
+  the paths of the output-directory checks are not tested on Windows
+  beyond the end-to-end run.
+- Bidirectional and invisible Unicode characters in source and values are
+  shown as they are; mark them, as code review tools do.
+- The macOS arm64 wheel is cross-compiled and checked, not run (GitHub's
+  arm64 runners are often unavailable); the others run `--version` in the
+  release workflow, and CI analyzes a small repository on macOS and
+  Windows.
+- The coverage badge in the README is static; publish the figure from CI
+  to a badge endpoint. CI fails below 75% line coverage.
+- `src/languages/python/eval.rs` (about 12,000 lines) and `tests/cli.rs`
+  (about 6,000) are hard to review; split them by topic.
 
 ## Report and UI
 
@@ -28,23 +308,37 @@ why it matters; nothing here is promised. Pilots that found an item are in
 
 ## Simulation (each item turns UNKNOWN into values)
 
-The fourth pilot (153 repositories, 446 pull requests), rerun after the
-module-state, mutation-analysis, set, closure, generator and async work
-(unknown cases 63.7% -> 53.5%), ranks the first reason a run became
-unknown; the top ones, by explored cases:
+Unknown cases are 43.6% on the regression suite (153 repositories, 446
+pull requests; it was 63.7% at the start), 44.1% on the 110 libraries of
+the fifth pilot and 48.0% on the 1,000 repositories of the sixth; the
+goal is 30%. The sixth pilot ranks the first reason a run became unknown
+(explored cases, repositories):
 
-- Module-level names that are not constants (93k cases, 119 repositories):
-  mostly imported stdlib modules used for environment state (`os`, `sys`,
-  `re`) and module objects built by code that is not a constructor call
-  with constant arguments. Next: stub dimensions for `sys.platform`,
-  `os.name`, `os.environ` in Explore.
-- A callee that stops early and may change a mutable object it received
-  (82k, 98): the mutation analysis is conservative about objects passed to
-  calls it cannot resolve. Only the code after the stop is checked now.
-- Generators that may change state (28k, 56): the same analysis decides;
-  finer tracking of what a generator changes would let more of them run.
-- Methods that need an object receiver (25k, 80) and boundary calls
-  without stubs (26k, 84).
+- Boundary calls without a stub (64k, 352) and names that are neither
+  locals nor module constants (63k, 409; mostly `import torch` inside a
+  function): since the external values of the release after 0.6.0 these
+  no longer stop a run. What is left is every use that needs the real
+  value. Next steps: compare the sequence of outside calls between the
+  versions (an "effects changed" result), and the same treatment for
+  objects of classes the simulation cannot build.
+- Decorators `@X(args)` from outside the analyzed code (39k, 142).
+  Running the function as if undecorated would be wrong for decorators
+  that change behavior (`lru_cache` is harmless, `retry` or `validator`
+  is not): this needs a decision on which decorators count as
+  transparent.
+  Decorators of the analyzed code that give back the function they are
+  given no longer stop a run; a method that does (`@app.command()` on a
+  module-level object) and a decorator with a branch that returns
+  something else still do.
+- Methods that need an object Explore cannot build (29k, 201).
+  `super().__init__` into a base class outside the analyzed code (20k,
+  108) no longer stops a run since the release after 0.6.0.
+- Unresolved (26k, 260) and several possible (15k, 109) call targets.
+- Unknown comparisons (17k, 203) and module-level values that may change
+  at import time (15k, 128).
+- A callee that stops early and may change a mutable object it received:
+  the mutation analysis is conservative about objects passed to calls it
+  cannot resolve.
 - Iterating a set where order matters: CPython's hash order (and string
   hash randomization) would have to be modeled; order-independent set
   operations are simulated.
@@ -59,19 +353,19 @@ unknown; the top ones, by explored cases:
 - Exception objects for the remaining errors the evaluator raises itself
   (those whose wording is not yet checked against CPython), and attributes
   set by custom exception constructors beyond `args`.
-- `await`, `yield` and decorators with arguments defined outside the
-  analyzed code (each 6-8k cases in the fourth pilot).
 - Aware datetimes and `tzinfo` subclasses (dateutil).
 - `getattr` on str and other builtin values, `hasattr` beyond objects.
 - More of the standard library: `ChainMap`, `fractions.Fraction`,
   `urllib.parse`, `pathlib.Path`, `array`; `sort_keys` with keys of mixed
   kinds (CPython's error text depends on its sort's comparison order).
-  (`re`, the pure parts of `os.path`, `namedtuple()`, `map()` over several
-  iterables, `io.StringIO`/`BytesIO` and `inspect.signature` are done.)
 - `asyncio` beyond `sleep` and the primitives of one task (`gather`,
-  tasks), `async for`, `@asynccontextmanager`.
+  tasks), `async for`.
 - Subclasses of builtin types (`class S(str)`), `__mro__`, classes defined
   inside functions, `setattr` on classes, `__getattr__`.
+- Descriptors: `__delete__`, `property(fget)` assigned in a class body
+  (read as an outside value), `obj.__dict__` beyond lookups by name,
+  and a class attribute whose call gives an unknown value (an assignment
+  to it is stored as if it were no descriptor).
 - Explore builds a str for parameters used as `pathlib.Path` or as a
   dict through an attribute (`self.cfg.get(...)` on a stub result):
   `str.get()/exists()/resolve() with these arguments` in the sixth pilot.
@@ -84,15 +378,14 @@ unknown; the top ones, by explored cases:
   objects (click's and flask's `Context`, httpx's `Client`): build them
   recursively. Explore can already generate bounded field-based inputs for
   some plain method receivers with unchanged initialization.
-- Unannotated parameters used as objects (`p.attr`, `with p:`): avoid
-  generating numbers for them.
 - Functions added or removed by the change: show sample outputs of the one
   version instead of skipping them.
 - Add a per-run time budget in the browser. Large grids now sample pairs
   within the existing case budget.
-- PyCG's call graph dominates the time on large repositories (18 of 446
-  runs hit the 4-minute limit in the fourth pilot): cache it per commit or
-  build it only for the modules a change reaches.
+- PyCG's call graph dominates the time on large repositories (3 of 446
+  runs of the regression suite and 49 of 1,852 runs of the sixth pilot hit
+  the time limit): cache it per commit or build it only for the modules a
+  change reaches.
 - Extend caller replay to receiver fields, local aliases, more argument
   expressions, and recursive call groups.
 - Mined inputs: also mine instance-method calls whose receiver class is
@@ -110,5 +403,7 @@ unknown; the top ones, by explored cases:
 - Raise line coverage of the evaluator and exploration with more CPython
   differential cases: add modules to `tests/batteries/` (each lists
   `CASES`; the test compares every case with CPython).
-- Run the pilots (docs/PILOT.md) as a regression suite: same findings, no
-  new false differences, timings.
+- The pilots run as a regression suite by hand (`scripts/pilot/`,
+  docs/PILOT.md); run a small fixed part of it in CI.
+- Resource-limit tests feed the analyzer hostile files by hand-written
+  shapes; fuzz the parser and evaluator entry points (`cargo fuzz`).

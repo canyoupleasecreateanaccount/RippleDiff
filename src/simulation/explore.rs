@@ -210,7 +210,9 @@ impl Literals {
                     self.special.push(v.clone());
                 }
             }
-            Value::Str(s) if !self.strs.iter().any(|x| **x == **s) => {
+            // Long texts (a template, an embedded document) are no useful
+            // sample and may be over the evaluator's string limit.
+            Value::Str(s) if s.len() <= 200 && !self.strs.iter().any(|x| **x == **s) => {
                 // Constants are usually compared against: put them first.
                 self.strs.insert(self.compared, s.to_string());
                 self.compared += 1;
@@ -366,8 +368,7 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
                 let text = env.enums().type_aliases[&full].clone();
                 let alias_module = full.rsplit_once('.').map_or(module, |x| x.0).to_owned();
                 ALIAS_DEPTH.with(|d| d.set(d.get() + 1));
-                let tag = ruff_python_parser::parse_expression(&text)
-                    .ok()
+                let tag = crate::languages::python::nesting::parse_expression(&text)
                     .and_then(|parsed| annotation_type(env, &alias_module, Some(parsed.expr())));
                 ALIAS_DEPTH.with(|d| d.set(d.get() - 1));
                 tag.unwrap_or_else(|| "?".into())
@@ -382,8 +383,7 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
                 };
                 let alias_module = full.rsplit_once('.').map_or(module, |x| x.0).to_owned();
                 ALIAS_DEPTH.with(|d| d.set(d.get() + 1));
-                let tag = ruff_python_parser::parse_expression(text)
-                    .ok()
+                let tag = crate::languages::python::nesting::parse_expression(text)
                     .and_then(|parsed| annotation_type(env, &alias_module, Some(parsed.expr())));
                 ALIAS_DEPTH.with(|d| d.set(d.get() - 1));
                 tag.unwrap_or_else(|| "?".into())
@@ -397,6 +397,14 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
                 format!("record:{full}")
             }
             _ => match *parts.last().unwrap_or(&"?") {
+                // A bare `dict` (`cfg: dict`): str keys, values of any kind,
+                // and the shapes its reads (`cfg.get("debug")`) show.
+                "dict" | "Dict" | "Mapping" | "MutableMapping" => r#"dict:["str","?"]"#.to_owned(),
+                // A bare `list`, `tuple` or set: items of any kind.
+                "list" | "List" | "Sequence" | "MutableSequence" => "list:?".to_owned(),
+                "tuple" | "Tuple" => "tuples:?".to_owned(),
+                "set" | "Set" | "MutableSet" => "set:?".to_owned(),
+                "frozenset" | "FrozenSet" | "AbstractSet" => "frozenset:?".to_owned(),
                 // Protocols that int/float satisfy.
                 "SupportsInt" | "SupportsIndex" => "int".to_owned(),
                 "SupportsFloat" => "float".to_owned(),
@@ -410,12 +418,14 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
             None => "?".into(),
         },
         // A string annotation (`"float | str"`, `"Order"`) is parsed.
-        Expr::StringLiteral(s) => match ruff_python_parser::parse_expression(s.value.to_str()) {
-            Ok(parsed) if !matches!(parsed.expr(), Expr::StringLiteral(_)) => {
-                annotation_type(env, module, Some(parsed.expr()))?
+        Expr::StringLiteral(s) => {
+            match crate::languages::python::nesting::parse_expression(s.value.to_str()) {
+                Some(parsed) if !matches!(parsed.expr(), Expr::StringLiteral(_)) => {
+                    annotation_type(env, module, Some(parsed.expr()))?
+                }
+                _ => "?".into(),
             }
-            _ => "?".into(),
-        },
+        }
         Expr::NoneLiteral(_) => "None".into(),
         Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Literal")) => {
             // `Literal["a", "b"]`: exactly these values (as scenario JSON).
@@ -441,6 +451,25 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
             }) =>
         {
             format!("list:{}", annotation_type(env, module, Some(&s.slice))?)
+        }
+        // `AbstractSet` cannot be changed through, so a frozenset stands
+        // for it.
+        Expr::Subscript(s)
+            if dotted(&s.value).is_some_and(|p| {
+                matches!(
+                    *p.last().unwrap_or(&""),
+                    "set" | "Set" | "MutableSet" | "frozenset" | "FrozenSet" | "AbstractSet"
+                )
+            }) =>
+        {
+            let frozen = dotted(&s.value).is_some_and(|p| {
+                matches!(
+                    *p.last().unwrap_or(&""),
+                    "frozenset" | "FrozenSet" | "AbstractSet"
+                )
+            });
+            let kind = if frozen { "frozenset" } else { "set" };
+            format!("{kind}:{}", annotation_type(env, module, Some(&s.slice))?)
         }
         Expr::Subscript(s)
             if dotted(&s.value).is_some_and(|p| {
@@ -524,8 +553,10 @@ fn push(list: &mut Vec<Value>, v: Value) {
 }
 
 /// Candidate values for a type tag; `None` when the type is outside the subset.
-/// Text samples tried for every `str` parameter after its literals.
-const GENERIC_STRS: [&str; 2] = ["Ab c", " x1 "];
+/// Text samples tried for every `str` parameter after its literals: mixed
+/// case, inner and outer whitespace, and digits only (`int(s)`,
+/// `s.isdigit()`, a pattern of digits).
+const GENERIC_STRS: [&str; 3] = ["Ab c", " x1 ", "42"];
 
 fn candidates(
     ty: Option<&str>,
@@ -544,8 +575,8 @@ fn candidates(
             push(out, Value::str(s));
         }
         push(out, Value::str(""));
-        // Generic text after the code's own literals: mixed case, inner and
-        // outer whitespace and a digit, so case, strip and split changes show.
+        // Generic text after the code's own literals, so case, strip, split
+        // and parsing changes show.
         for s in GENERIC_STRS {
             push(out, Value::str(s));
         }
@@ -581,6 +612,28 @@ fn candidates(
             }
             shapes.truncate(cap);
             return Some(shapes);
+        }
+    }
+    // Sets: empty, one item and two (whose order only iterating shows).
+    for (prefix, frozen) in [("set:", false), ("frozenset:", true)] {
+        if let Some(inner) = ty.and_then(|t| t.strip_prefix(prefix)) {
+            let e = candidates(Some(inner), lits, 3, envs)?;
+            let mut shapes = vec![Vec::new()];
+            if let Some(a) = e.first() {
+                shapes.push(vec![a.clone()]);
+            }
+            if e.len() >= 2 {
+                shapes.push(vec![e[0].clone(), e[1].clone()]);
+            }
+            let mut sets = Vec::new();
+            for items in shapes {
+                // Unhashable items (a list) make no set.
+                if let Flow::Value(v) = crate::languages::python::value::make_set(items, frozen) {
+                    push(&mut sets, v);
+                }
+            }
+            sets.truncate(cap);
+            return Some(sets);
         }
     }
     if let Some(json) = ty.and_then(|t| t.strip_prefix("tuple:")) {
@@ -929,19 +982,31 @@ fn record_fields(
     lits: &Literals,
     envs: &[&dyn SimEnv],
 ) -> Option<(RecordDef, Vec<Vec<Value>>)> {
-    let (env, def) = envs
+    let (env, mut def) = envs
         .iter()
         .find_map(|e| e.enums().record_def(class).map(|d| (*e, d.clone())))?;
     if RECORD_DEPTH.with(|d| d.get()) >= 2 {
         return None;
     }
+    // A field only one version has, with a default (`py_out_param: bool =
+    // False` added by the change): it keeps that default, so both versions
+    // build the same object, as a constructor parameter only one version
+    // takes does.
+    def.fields.retain(|f| {
+        !matches!(f.default, FieldDefault::Literal(_))
+            || envs.iter().all(|e| {
+                e.enums()
+                    .record_def(class)
+                    .is_none_or(|d| d.fields.iter().any(|g| g.name == f.name))
+            })
+    });
     RECORD_DEPTH.with(|d| d.set(d.get() + 1));
     let per: Option<Vec<Vec<Value>>> = def
         .fields
         .iter()
         .map(|f| {
             let tag = f.annotation.as_deref().and_then(|a| {
-                let parsed = ruff_python_parser::parse_expression(a).ok()?;
+                let parsed = crate::languages::python::nesting::parse_expression(a)?;
                 annotation_type(env, &def.module, Some(parsed.expr()))
             });
             let mut values = candidates(tag.as_deref(), lits, 4, envs)?;
@@ -1077,6 +1142,469 @@ fn attribute_reads(def: &StmtFunctionDef, param: &str) -> Option<Vec<String>> {
     (!r.attrs.is_empty() && !r.reassigned).then_some(r.attrs)
 }
 
+/// Method and attribute names of the builtin types exploration generates
+/// (str, bytes, list, tuple, dict, set, numbers, dates): reading one of
+/// them says nothing about the value being an object of another class.
+const BUILTIN_ATTRS: &[&str] = &[
+    "add",
+    "append",
+    "as_integer_ratio",
+    "bit_length",
+    "capitalize",
+    "casefold",
+    "center",
+    "clear",
+    "conjugate",
+    "copy",
+    "count",
+    "date",
+    "day",
+    "days",
+    "decode",
+    "denominator",
+    "difference",
+    "difference_update",
+    "discard",
+    "encode",
+    "endswith",
+    "expandtabs",
+    "extend",
+    "find",
+    "format",
+    "format_map",
+    "fromkeys",
+    "get",
+    "hex",
+    "hour",
+    "imag",
+    "index",
+    "insert",
+    "intersection",
+    "intersection_update",
+    "is_integer",
+    "isalnum",
+    "isalpha",
+    "isascii",
+    "isdecimal",
+    "isdigit",
+    "isdisjoint",
+    "isidentifier",
+    "islower",
+    "isnumeric",
+    "isoformat",
+    "isoweekday",
+    "isprintable",
+    "isspace",
+    "issubset",
+    "issuperset",
+    "istitle",
+    "isupper",
+    "items",
+    "join",
+    "keys",
+    "ljust",
+    "lower",
+    "lstrip",
+    "maketrans",
+    "microsecond",
+    "microseconds",
+    "minute",
+    "month",
+    "numerator",
+    "partition",
+    "pop",
+    "popitem",
+    "real",
+    "remove",
+    "removeprefix",
+    "removesuffix",
+    "replace",
+    "reverse",
+    "rfind",
+    "rindex",
+    "rjust",
+    "rpartition",
+    "rsplit",
+    "rstrip",
+    "second",
+    "seconds",
+    "setdefault",
+    "sort",
+    "split",
+    "splitlines",
+    "startswith",
+    "strftime",
+    "strip",
+    "swapcase",
+    "symmetric_difference",
+    "symmetric_difference_update",
+    "time",
+    "timestamp",
+    "title",
+    "to_bytes",
+    "total_seconds",
+    "translate",
+    "union",
+    "update",
+    "upper",
+    "values",
+    "weekday",
+    "year",
+    "zfill",
+];
+
+/// How a function uses a name whose type nothing declares.
+#[derive(Default)]
+struct ObjectUse {
+    /// The name itself is called or awaited (`callback(x)`).
+    called: bool,
+    /// Attributes read from it that no builtin type has (`session.log`).
+    foreign: Vec<String>,
+    /// Attributes of it that are called or read through (`client.send(x)`,
+    /// `app.config.debug`): objects or methods, not plain values.
+    deep: Vec<String>,
+}
+
+impl ObjectUse {
+    /// The name holds an object of a class the analyzed code does not show.
+    fn is_object(&self) -> bool {
+        self.called || !self.foreign.is_empty()
+    }
+}
+
+fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
+    struct V<'a> {
+        param: &'a str,
+        out: ObjectUse,
+    }
+    impl V<'_> {
+        fn attr_of_param<'e>(&self, e: &'e Expr) -> Option<&'e str> {
+            match e {
+                Expr::Attribute(a) if matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.param) => {
+                    Some(a.attr.id.as_str())
+                }
+                _ => None,
+            }
+        }
+    }
+    impl Visitor<'_> for V<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if matches!(stmt, Stmt::ClassDef(_)) {
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            let is_param = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == self.param);
+            match expr {
+                Expr::Call(c) if is_param(c.func.as_ref()) => self.out.called = true,
+                Expr::Await(a) if is_param(a.value.as_ref()) => self.out.called = true,
+                Expr::Call(c) => {
+                    if let Some(a) = self.attr_of_param(c.func.as_ref())
+                        && !self.out.deep.iter().any(|x| x == a)
+                    {
+                        self.out.deep.push(a.to_owned());
+                    }
+                }
+                Expr::Attribute(outer) => {
+                    if let Some(a) = self.attr_of_param(outer.value.as_ref())
+                        && !self.out.deep.iter().any(|x| x == a)
+                    {
+                        self.out.deep.push(a.to_owned());
+                    }
+                    if let Some(a) = self.attr_of_param(expr)
+                        && !a.starts_with("__")
+                        && !BUILTIN_ATTRS.contains(&a)
+                        && !self.out.foreign.iter().any(|x| x == a)
+                    {
+                        self.out.foreign.push(a.to_owned());
+                    }
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut v = V {
+        param,
+        out: ObjectUse::default(),
+    };
+    v.visit_body(&def.body);
+    v.out
+}
+
+/// Whether `def` uses the result of a call to `callee` (matched by its last
+/// name) as an object: an attribute or a call on the result, on the
+/// variable it is assigned to, or a `with` block over it. A made-up number
+/// or string in its place would only raise an error the real code never
+/// raises.
+fn result_used_as_object(def: &StmtFunctionDef, callee: &str) -> bool {
+    let last = callee.rsplit('.').next().unwrap_or(callee);
+    fn calls(e: &Expr, last: &str) -> bool {
+        match e {
+            Expr::Await(a) => calls(&a.value, last),
+            Expr::Call(c) => match c.func.as_ref() {
+                Expr::Name(n) => n.id.as_str() == last,
+                Expr::Attribute(a) => a.attr.id.as_str() == last,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    struct V<'a> {
+        last: &'a str,
+        names: Vec<String>,
+        object: bool,
+    }
+    impl Visitor<'_> for V<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Assign(a) if calls(&a.value, self.last) => {
+                    if let [Expr::Name(n)] = a.targets.as_slice() {
+                        self.names.push(n.id.to_string());
+                    }
+                }
+                Stmt::AnnAssign(a) if a.value.as_deref().is_some_and(|v| calls(v, self.last)) => {
+                    if let Expr::Name(n) = a.target.as_ref() {
+                        self.names.push(n.id.to_string());
+                    }
+                }
+                Stmt::With(w) if w.items.iter().any(|i| calls(&i.context_expr, self.last)) => {
+                    self.object = true;
+                }
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Attribute(a)
+                    if calls(&a.value, self.last)
+                        && !BUILTIN_ATTRS.contains(&a.attr.id.as_str()) =>
+                {
+                    self.object = true;
+                }
+                Expr::Call(c) if calls(&c.func, self.last) => self.object = true,
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut v = V {
+        last,
+        names: Vec::new(),
+        object: false,
+    };
+    v.visit_body(&def.body);
+    v.object
+        || v.names.iter().any(|n| object_use(def, n).is_object())
+        || used_as_collection(def, &|e| calls(e, last))
+        || v.names
+            .iter()
+            .any(|n| used_as_collection(def, &|e| matches!(e, Expr::Name(x) if x.id.as_str() == n)))
+}
+
+/// Whether `def` loops over, indexes, unpacks, measures or awaits an
+/// expression `is_it` accepts: uses a made-up number cannot stand in for.
+fn used_as_collection(def: &StmtFunctionDef, is_it: &dyn Fn(&Expr) -> bool) -> bool {
+    struct V<'a> {
+        is_it: &'a dyn Fn(&Expr) -> bool,
+        found: bool,
+    }
+    const READERS: &[&str] = &[
+        "len",
+        "iter",
+        "next",
+        "sorted",
+        "list",
+        "tuple",
+        "set",
+        "dict",
+        "enumerate",
+        "zip",
+        "sum",
+        "min",
+        "max",
+        "any",
+        "all",
+        "reversed",
+        "map",
+        "filter",
+    ];
+    impl Visitor<'_> for V<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::For(s) if (self.is_it)(&s.iter) => self.found = true,
+                Stmt::Assign(a)
+                    if (self.is_it)(&a.value)
+                        && a.targets
+                            .iter()
+                            .any(|t| matches!(t, Expr::Tuple(_) | Expr::List(_))) =>
+                {
+                    self.found = true;
+                }
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            let comp = |gens: &[ruff_python_ast::Comprehension]| {
+                gens.iter().any(|g| (self.is_it)(&g.iter))
+            };
+            let hit = match expr {
+                Expr::Subscript(s) => (self.is_it)(&s.value),
+                Expr::Starred(s) => (self.is_it)(&s.value),
+                Expr::Await(a) => (self.is_it)(&a.value),
+                Expr::ListComp(c) => comp(&c.generators),
+                Expr::SetComp(c) => comp(&c.generators),
+                Expr::DictComp(c) => comp(&c.generators),
+                Expr::Generator(c) => comp(&c.generators),
+                Expr::Call(c) => {
+                    matches!(c.func.as_ref(), Expr::Name(n) if READERS.contains(&n.id.as_str()))
+                        && c.arguments.args.iter().any(|a| (self.is_it)(a))
+                }
+                Expr::Compare(c) => c.ops.iter().zip(c.operands[1..].iter()).any(|(op, right)| {
+                    matches!(
+                        op,
+                        ruff_python_ast::CmpOp::In | ruff_python_ast::CmpOp::NotIn
+                    ) && (self.is_it)(right)
+                }),
+                _ => false,
+            };
+            self.found |= hit;
+            walk_expr(self, expr);
+        }
+    }
+    let mut v = V {
+        is_it,
+        found: false,
+    };
+    v.visit_body(&def.body);
+    v.found
+}
+
+/// `object_use` of `param.attr`, like `infer_attribute_usage`.
+fn attribute_object_use(def: &StmtFunctionDef, param: &str, attr: &str) -> ObjectUse {
+    let name = format!("__ripplediff_{param}_{attr}");
+    object_use(&rename_attribute(def, param, attr, &name), &name)
+}
+
+/// A copy of `def` with reads of `param.attr` written as the plain `name`.
+/// The kind that the class annotating parameter `param` of `entry` declares
+/// for its attribute `attr` (a plain class of the analyzed code whose body,
+/// or a base's, has `attr: str`): `Some(None)` when Explore cannot generate
+/// values of that kind.
+fn declared_attribute_type(
+    envs: &[&dyn SimEnv],
+    entry: &str,
+    param: &str,
+    attr: &str,
+    lits: &Literals,
+) -> Option<Option<String>> {
+    for env in envs {
+        let (Some(module), Some((def, _, _))) = (env.module_of(entry), env.function(entry)) else {
+            continue;
+        };
+        let p = &def.parameters;
+        let Some(annotation) = p
+            .posonlyargs
+            .iter()
+            .chain(p.args.iter())
+            .chain(p.kwonlyargs.iter())
+            .find(|pd| pd.parameter.name.id.as_str() == param)
+            .and_then(|pd| pd.parameter.annotation.as_deref())
+        else {
+            continue;
+        };
+        let Some(class) = dotted(annotation).and_then(|parts| env.enums().resolve(module, &parts))
+        else {
+            continue;
+        };
+        let Some(rec) = env.enums().record_def(&class) else {
+            continue;
+        };
+        for c in std::iter::once(class.as_str()).chain(rec.bases.iter().map(String::as_str)) {
+            let Some(r) = env.enums().record_def(c) else {
+                continue;
+            };
+            // Plain classes keep their annotations; dataclasses and
+            // NamedTuples their fields' (`status: Status`).
+            let Some(text) = r.annotations.get(attr).or_else(|| {
+                r.fields
+                    .iter()
+                    .find(|f| f.name == attr)
+                    .and_then(|f| f.annotation.as_ref())
+            }) else {
+                continue;
+            };
+            let tag = crate::languages::python::nesting::parse_expression(text)
+                .and_then(|parsed| annotation_type(*env, &r.module, Some(parsed.expr())));
+            return Some(tag.filter(|t| candidates(Some(t), lits, 1, envs).is_some()));
+        }
+    }
+    None
+}
+
+fn rename_attribute(def: &StmtFunctionDef, param: &str, attr: &str, name: &str) -> StmtFunctionDef {
+    struct Rename<'a> {
+        param: &'a str,
+        attr: &'a str,
+        name: &'a str,
+    }
+    impl ruff_python_ast::visitor::transformer::Transformer for Rename<'_> {
+        fn visit_expr(&self, expr: &mut Expr) {
+            if let Expr::Attribute(a) = expr
+                && a.attr.id.as_str() == self.attr
+                && matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.param)
+            {
+                *expr = Expr::Name(ruff_python_ast::ExprName {
+                    id: self.name.into(),
+                    ctx: a.ctx,
+                    range: a.range,
+                    node_index: Default::default(),
+                });
+                return;
+            }
+            ruff_python_ast::visitor::transformer::walk_expr(self, expr);
+        }
+    }
+    let mut copy = def.clone();
+    let rename = Rename { param, attr, name };
+    for stmt in copy.body.iter_mut() {
+        ruff_python_ast::visitor::transformer::Transformer::visit_stmt(&rename, stmt);
+    }
+    copy
+}
+
+/// An annotation that names a class Explore has no values for (`Request`,
+/// `Optional[AsyncSession]`): whether it may be None, and the class's
+/// short name. Containers, unions and generated kinds are not.
+fn opaque_class(ty: &str) -> Option<(bool, String)> {
+    let (nullable, class) = match ty.strip_prefix("optional:") {
+        Some(c) => (true, c),
+        None => (false, ty),
+    };
+    let plain = !class.is_empty()
+        && !class.contains([':', '[', ']', '"', ',', ' '])
+        && class.split('.').all(|p| {
+            p.chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_')
+        });
+    plain.then(|| {
+        (
+            nullable,
+            class.rsplit('.').next().unwrap_or(class).to_owned(),
+        )
+    })
+}
+
+/// An input whose class the analyzed code does not show: an object that
+/// gives external values for its attributes and calls.
+fn external_input(label: &str) -> Value {
+    crate::languages::python::value::synthesized_object(label, Vec::new())
+}
+
 /// Parameters of resolved callees that receive `param` unchanged from
 /// `entry` (`helper(config)`, `helper(cfg=config)`): their definitions and
 /// parameter names.
@@ -1114,6 +1642,194 @@ fn forwarded_to<'e>(
         if let Some((def, _, _)) = env.function(&target.function) {
             out.push((def, target.label.clone()));
         }
+    }
+    out
+}
+
+/// Whether a constructor parameter holds an object of a class the analyzed
+/// code does not show: `__init__` or, for a parameter stored as
+/// `self.attr = param`, a method of the class calls it or reads attributes
+/// from it that no builtin type has (`self.logger.debug(...)`).
+fn ctor_param_is_object(
+    env: &dyn SimEnv,
+    class: &str,
+    init: &StmtFunctionDef,
+    param: &str,
+) -> bool {
+    ctor_param_is_object_at(env, class, init, param, 0)
+}
+
+fn ctor_param_is_object_at(
+    env: &dyn SimEnv,
+    class: &str,
+    init: &StmtFunctionDef,
+    param: &str,
+    depth: u32,
+) -> bool {
+    if object_use(init, param).is_object() {
+        return true;
+    }
+    // Handed on unchanged to a constructor the analyzed code shows
+    // (`super().__init__(resolver)`, `Logger(target, options)`) that uses
+    // it as an object.
+    if depth < 3
+        && ctor_param_passed_on(env, class, init, param)
+            .into_iter()
+            .any(|(owner, symbol, name)| {
+                env.function(&symbol).is_some_and(|(d, _, _)| {
+                    ctor_param_is_object_at(env, &owner, d, &name, depth + 1)
+                })
+            })
+    {
+        return true;
+    }
+    let first = |d: &StmtFunctionDef| {
+        let p = &d.parameters;
+        p.posonlyargs
+            .iter()
+            .chain(p.args.iter())
+            .next()
+            .map(|x| x.parameter.name.id.to_string())
+    };
+    let Some(me) = first(init) else { return false };
+    let attr = init.body.iter().find_map(|stmt| match stmt {
+        Stmt::Assign(a) => match (a.targets.as_slice(), a.value.as_ref()) {
+            ([Expr::Attribute(t)], Expr::Name(v))
+                if v.id.as_str() == param
+                    && matches!(t.value.as_ref(), Expr::Name(n) if n.id.as_str() == me) =>
+            {
+                Some(t.attr.id.to_string())
+            }
+            _ => None,
+        },
+        _ => None,
+    });
+    let (Some(attr), Some(rec)) = (attr, env.enums().record_def(class)) else {
+        return false;
+    };
+    rec.methods.keys().any(|name| {
+        let Some((symbol, _)) = env.enums().find_method(class, name) else {
+            return false;
+        };
+        let Some((d, _, _)) = env.function(&symbol) else {
+            return false;
+        };
+        first(d).is_some_and(|me| attribute_object_use(d, &me, &attr).is_object())
+    })
+}
+
+/// Constructors `init` hands `param` to unchanged, as a whole argument:
+/// `super().__init__(..., param)`, `Base.__init__(self, param)` or
+/// `Other(x, options=param)` for a class the analyzed code shows. Each as
+/// (class owning that `__init__`, its symbol, the parameter name there).
+fn ctor_param_passed_on(
+    env: &dyn SimEnv,
+    class: &str,
+    init: &StmtFunctionDef,
+    param: &str,
+) -> Vec<(String, String, String)> {
+    struct Calls<'a> {
+        param: &'a str,
+        // (call target, positional index or keyword)
+        found: Vec<(&'a Expr, Result<usize, String>)>,
+    }
+    impl<'a> Visitor<'a> for Calls<'a> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            // Nested scopes do not run with the constructor.
+            if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Call(c) = expr {
+                let is_param = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == self.param);
+                let mut positional = true;
+                for (i, a) in c.arguments.args.iter().enumerate() {
+                    if matches!(a, Expr::Starred(_)) {
+                        positional = false;
+                    } else if positional && is_param(a) {
+                        self.found.push((&c.func, Ok(i)));
+                    }
+                }
+                for k in c.arguments.keywords.iter() {
+                    if let Some(name) = &k.arg
+                        && is_param(&k.value)
+                    {
+                        self.found.push((&c.func, Err(name.id.to_string())));
+                    }
+                }
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut calls = Calls {
+        param,
+        found: Vec::new(),
+    };
+    for stmt in &init.body {
+        calls.visit_stmt(stmt);
+    }
+    // The class that defines this `__init__` (`class` may inherit it).
+    let owner = env
+        .enums()
+        .find_method(class, "__init__")
+        .and_then(|(s, _)| s.rsplit_once('.').map(|(o, _)| o.to_owned()))
+        .unwrap_or_else(|| class.to_owned());
+    let module = env.enums().record_def(&owner).map(|r| r.module.clone());
+    let mut out = Vec::new();
+    for (func, at) in calls.found {
+        // (class whose `__init__` runs, whether `self` is an explicit argument)
+        let target = match func {
+            Expr::Attribute(a) if a.attr.id.as_str() == "__init__" => match a.value.as_ref() {
+                Expr::Call(s) if matches!(s.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super") => {
+                    env.enums()
+                        .record_def(&owner)
+                        .and_then(|r| r.bases.first().cloned())
+                        .map(|b| (b, false))
+                }
+                other => dotted(other).and_then(|parts| {
+                    let full = env.enums().resolve(module.as_deref()?, &parts)?;
+                    Some((full, true))
+                }),
+            },
+            other => dotted(other).and_then(|parts| {
+                let full = env.enums().resolve(module.as_deref()?, &parts)?;
+                Some((full, false))
+            }),
+        };
+        let Some((target, explicit_self)) = target else {
+            continue;
+        };
+        if env.enums().record_def(&target).is_none() {
+            continue;
+        }
+        let Some((symbol, _)) = env.enums().find_method(&target, "__init__") else {
+            continue;
+        };
+        let Some((d, _, _)) = env.function(&symbol) else {
+            continue;
+        };
+        let p = &d.parameters;
+        let name = match at {
+            Ok(i) => p
+                .posonlyargs
+                .iter()
+                .chain(p.args.iter())
+                .nth(if explicit_self { i } else { i + 1 })
+                .map(|x| x.parameter.name.id.to_string()),
+            Err(k) => p
+                .posonlyargs
+                .iter()
+                .chain(p.args.iter())
+                .chain(p.kwonlyargs.iter())
+                .find(|x| x.parameter.name.id.as_str() == k)
+                .map(|x| x.parameter.name.id.to_string()),
+        };
+        let Some(name) = name else { continue };
+        let owner = symbol
+            .rsplit_once('.')
+            .map_or(target.clone(), |(o, _)| o.to_owned());
+        out.push((owner, symbol, name));
     }
     out
 }
@@ -1170,39 +1886,8 @@ fn ctor_param_usage(
 /// The type an attribute `param.attr` is used as, like `infer_from_usage`.
 fn infer_attribute_usage(def: &StmtFunctionDef, param: &str, attr: &str) -> Option<String> {
     // Rewrite `param.attr` reads as a plain name and reuse the name rules.
-    struct Rename<'a> {
-        param: &'a str,
-        attr: &'a str,
-        name: String,
-    }
-    impl ruff_python_ast::visitor::transformer::Transformer for Rename<'_> {
-        fn visit_expr(&self, expr: &mut Expr) {
-            if let Expr::Attribute(a) = expr
-                && a.attr.id.as_str() == self.attr
-                && matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.param)
-            {
-                *expr = Expr::Name(ruff_python_ast::ExprName {
-                    id: self.name.clone().into(),
-                    ctx: a.ctx,
-                    range: a.range,
-                    node_index: Default::default(),
-                });
-                return;
-            }
-            ruff_python_ast::visitor::transformer::walk_expr(self, expr);
-        }
-    }
     let name = format!("__ripplediff_{param}_{attr}");
-    let mut copy = def.clone();
-    let rename = Rename {
-        param,
-        attr,
-        name: name.clone(),
-    };
-    for stmt in copy.body.iter_mut() {
-        ruff_python_ast::visitor::transformer::Transformer::visit_stmt(&rename, stmt);
-    }
-    infer_from_usage(&copy, &name)
+    infer_from_usage(&rename_attribute(def, param, attr, &name), &name)
 }
 
 /// Keys a function reads from a parameter used as a dict, with the type
@@ -1479,7 +2164,17 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                             }
                             _ => false,
                         };
-                        if text_call {
+                        // `ID_RE.match(p)`, `pattern.sub("", p)`: methods
+                        // of a compiled pattern take the text.
+                        let pattern_call = match a.attr.id.as_str() {
+                            "match" | "search" | "fullmatch" | "findall" | "finditer" => {
+                                c.arguments.args.first().is_some_and(&is_param)
+                            }
+                            "sub" | "subn" => c.arguments.args.get(1).is_some_and(&is_param),
+                            _ => false,
+                        } && !is_param(&a.value)
+                            && module != Some("re");
+                        if text_call || pattern_call {
                             self.str_ += 2;
                         }
                     }
@@ -1634,6 +2329,57 @@ pub(crate) fn explore_with_inputs(
     preferred: &[Inputs],
     samples: Option<&BTreeMap<String, Vec<Value>>>,
 ) -> Result<Exploration> {
+    // Each case's runs are guarded on their own; this catches a panic in
+    // choosing the inputs, so one entry point cannot end the analysis.
+    ALIAS_DEPTH.with(|d| d.set(0));
+    RECORD_DEPTH.with(|d| d.set(0));
+    let explored = super::guard::guarded(|| {
+        explore_unguarded(
+            before,
+            after,
+            entry,
+            fixed_stubs,
+            max_cases,
+            preferred,
+            samples,
+        )
+    });
+    match explored {
+        Ok(exploration) => exploration,
+        Err(message) => Ok(Exploration::skipped(
+            entry,
+            super::guard::internal_error(&message),
+        )),
+    }
+}
+
+fn explore_unguarded(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    entry: &str,
+    fixed_stubs: &BTreeMap<String, Value>,
+    max_cases: usize,
+    preferred: &[Inputs],
+    samples: Option<&BTreeMap<String, Vec<Value>>>,
+) -> Result<Exploration> {
+    // New code has no old version: run the new one alone, and say what
+    // it raises rather than how it changed.
+    if before.function(entry).is_none() && after.function(entry).is_some() {
+        let mut exploration = explore_unguarded(
+            after,
+            after,
+            entry,
+            fixed_stubs,
+            max_cases,
+            preferred,
+            samples,
+        )?;
+        if exploration.skipped.is_none() {
+            exploration.new_code = true;
+            exploration.notes = new_code_notes(&exploration);
+        }
+        return Ok(exploration);
+    }
     let options = ExploreOptions {
         fixed_stubs,
         max_cases,
@@ -1646,41 +2392,210 @@ pub(crate) fn explore_with_inputs(
     let mut found = Vec::new();
     SPENT.with(|s| s.set(0));
     let mut best = explore_round(before, after, entry, &options, &extra, &mut found)?;
+    // What held up the cases of the best round so far, and the names a
+    // round already tried.
+    let mut candidates = std::mem::take(&mut found);
+    let mut tried: BTreeSet<String> = BTreeSet::new();
+    // The cases of the rounds replaced or left behind, for `carry_changed`.
+    let mut left: Vec<ExploreCase> = Vec::new();
+    // Rounds left behind one after another: after two, or once a quarter
+    // of the steps are spent, the time goes to the other functions.
+    let mut failed = 0;
     for _ in 0..MAX_STUB_ROUNDS {
+        let spent = SPENT.with(|s| s.get());
         if best.skipped.is_some()
             || best.counts.unknown == 0
-            || SPENT.with(|s| s.get()) > MAX_EXPLORE_STEPS / 2
+            || spent > MAX_EXPLORE_STEPS / 2
+            || (failed > 0 && spent > MAX_EXPLORE_STEPS / 4)
+            || failed >= 2
+            || past_deadline()
+            || past_round_deadline()
         {
             break;
         }
         let dims: BTreeSet<&str> = best.dimensions.iter().map(|d| d.name.as_str()).collect();
-        let new: Vec<String> = std::mem::take(&mut found)
-            .into_iter()
+        // The names that hold up the most cases first.
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let new: Vec<String> = candidates
+            .iter()
+            .map(|(s, _)| s)
             .filter(|s| {
-                s != entry
+                s.as_str() != entry
                     // `__init__` and other dunders shape objects: a stub
                     // would leave them half-built.
                     && !s.rsplit('.').next().is_some_and(|n| n.starts_with("__"))
-                    && !extra.contains(s)
+                    && !tried.contains(*s)
                     && !dims.contains(s.as_str())
-                    && unchanged(before, after, s)
+                    // A question about an external value, or a function
+                    // the change left alone. A call outside the analyzed
+                    // code gets no made-up value: it stays external.
+                    && (s.starts_with('?') || unchanged(before, after, s))
             })
             .take(MAX_UNKNOWN_STUBS)
+            .cloned()
             .collect();
         if new.is_empty() {
             break;
         }
-        extra.extend(new);
-        let next = explore_round(before, after, entry, &options, &extra, &mut found)?;
+        let questions = new.iter().all(|s| s.starts_with('?'));
+        tried.extend(new.iter().cloned());
+        let mut trial = extra.clone();
+        trial.extend(new);
+        let mut next = explore_round(before, after, entry, &options, &trial, &mut found)?;
         // More settled cases (rounds can differ in their number of cases).
         let settled = |e: &Exploration| e.cases.len() - e.counts.unknown as usize;
-        if settled(&next) > settled(&best) {
-            best = next;
+        // An answered question or a stubbed call often leads to the next
+        // unknown, so a round is kept when it settles no smaller a share
+        // of the cases and is held up by names not seen before.
+        let share = |e: &Exploration| settled(e) as f64 / e.cases.len().max(1) as f64;
+        let fresh = |found: &[(String, usize)], tried: &BTreeSet<String>| -> Vec<(String, usize)> {
+            let mut out: Vec<(String, usize)> = found
+                .iter()
+                .filter(|(n, _)| !tried.contains(n) && !candidates.iter().any(|(c, _)| c == n))
+                .cloned()
+                .collect();
+            out.sort_by_key(|a| std::cmp::Reverse(a.1));
+            out
+        };
+        let mut surfaced = fresh(&found, &tried);
+        let better = |next: &Exploration, surfaced: &[(String, usize)]| {
+            settled(next) > settled(&best)
+                || ((questions || !surfaced.is_empty()) && share(next) >= share(&best))
+        };
+        // An answer can move the questions after it: `"verified" in cols`
+        // answered true skips a call, so the next `execute()` has another
+        // number. A round held up by questions it raised gets one more
+        // round with those answered too before it is left behind.
+        if !better(&next, &surfaced) && !past_deadline() && !past_round_deadline() {
+            let follow: Vec<String> = surfaced
+                .iter()
+                .map(|(n, _)| n)
+                .filter(|n| n.starts_with('?'))
+                .take(MAX_UNKNOWN_STUBS)
+                .cloned()
+                .collect();
+            if !follow.is_empty() {
+                tried.extend(follow.iter().cloned());
+                trial.extend(follow);
+                left.extend(next.cases);
+                found.clear();
+                next = explore_round(before, after, entry, &options, &trial, &mut found)?;
+                surfaced = fresh(&found, &tried);
+            }
+        }
+        if better(&next, &surfaced) {
+            left.extend(std::mem::replace(&mut best, next).cases);
+            extra = trial;
+            candidates = std::mem::take(&mut found);
+            failed = 0;
         } else {
-            break;
+            // Left behind: the next names that held up the best round
+            // get their turn. A difference it showed still counts.
+            left.extend(next.cases);
+            found.clear();
+            failed += 1;
         }
     }
+    carry_changed(&mut best, left);
     Ok(best)
+}
+
+/// Cases of an earlier round that showed a difference stay when a later
+/// round settles more cases: each ran on its own inputs and stubs, and the
+/// later round's sample of combinations may not hold them. Rounds are
+/// compared on their own cases, so this is done once at the end; a
+/// difference the kept cases already show on the same inputs is not
+/// repeated.
+fn carry_changed(best: &mut Exploration, earlier: Vec<ExploreCase>) {
+    for case in earlier {
+        if case.unknown || !(case.output_changed || case.error_changed || case.branch_changed) {
+            continue;
+        }
+        if best.cases.iter().any(|c| {
+            c.inputs == case.inputs
+                && c.fields == case.fields
+                && (c.output_changed, c.error_changed, c.branch_changed)
+                    == (case.output_changed, case.error_changed, case.branch_changed)
+        }) {
+            continue;
+        }
+        let counts = &mut best.counts;
+        counts.output_changed += u32::from(case.output_changed);
+        counts.branch_changed += u32::from(case.branch_changed);
+        counts.error_changed += u32::from(case.error_changed);
+        counts.same_error += u32::from(case.same_error);
+        counts.external += u32::from(case.external);
+        best.cases.push(case);
+    }
+}
+
+/// What new code does on the generated inputs: how often it returns and
+/// which exceptions it raises, each with the inputs of its first case.
+fn new_code_notes(e: &Exploration) -> Vec<String> {
+    let mut raised: BTreeMap<String, (u32, String)> = BTreeMap::new();
+    for c in e.cases.iter().filter(|c| c.same_error) {
+        let reason = c.after.reason.as_deref().unwrap_or("an exception");
+        let kind = reason.split(':').next().unwrap_or(reason).trim().to_owned();
+        let entry = raised.entry(kind).or_insert_with(|| {
+            let inputs: Vec<String> = c
+                .inputs
+                .iter()
+                .map(|(k, v)| format!("{k}={}", v.repr))
+                .collect();
+            (0, format!("{reason} with {}", inputs.join(", ")))
+        });
+        entry.0 += 1;
+    }
+    let mut notes = vec![format!(
+        "new code, run alone on {} generated case(s): returns a value in {}, raises in {}, unknown in {}",
+        e.cases.len(),
+        e.counts.same,
+        e.counts.same_error,
+        e.counts.unknown
+    )];
+    for (kind, (count, example)) in raised {
+        let example: String = example.chars().take(300).collect();
+        notes.push(format!(
+            "raises {kind} in {count} case(s), for example {example}"
+        ));
+    }
+    notes
+}
+
+/// A function defined directly in a module-level function that never calls
+/// it by name (a route registered with `@app.get` inside `create_app`, a
+/// tool inside `create_mcp_server`): it is explored on its own, with the
+/// variables its enclosing function gives it, since running the enclosing
+/// function would not run it.
+pub fn runs_inside_factory(env: &dyn SimEnv, symbol: &str) -> bool {
+    let Some((owner, name)) = symbol.rsplit_once('.') else {
+        return false;
+    };
+    let Some((def, _, _)) = env.function(owner) else {
+        return false;
+    };
+    if env.function(symbol).is_none()
+        || env.is_method(owner)
+        || owner
+            .rsplit_once('.')
+            .is_some_and(|(o, _)| env.function(o).is_some())
+    {
+        return false;
+    }
+    struct Calls<'n>(&'n str, bool);
+    impl<'a> Visitor<'a> for Calls<'_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Call(c) = expr
+                && matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == self.0)
+            {
+                self.1 = true;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut calls = Calls(name, false);
+    calls.visit_body(&def.body);
+    !calls.1
 }
 
 /// Functions in tests, examples, docs or benchmarks (by module and name).
@@ -1718,8 +2633,59 @@ pub fn spent_steps() -> u64 {
     SPENT.with(|s| s.get())
 }
 
+thread_local! {
+    /// When exploration must stop (`--explore-seconds`).
+    static DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets (or clears) the time exploration must stop at; a function being
+/// explored then keeps the cases it ran.
+pub fn set_deadline(deadline: Option<std::time::Instant>) {
+    DEADLINE.with(|d| d.set(deadline));
+}
+
+/// The exploration time budget is spent.
+pub fn past_deadline() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        DEADLINE
+            .with(|d| d.get())
+            .is_some_and(|d| std::time::Instant::now() >= d)
+    }
+}
+
+thread_local! {
+    /// When the function being explored starts no more stub rounds: its
+    /// share of the time left (`set_round_deadline`).
+    static ROUND_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets (or clears) the time after which the function about to be explored
+/// starts no further stub round, so that one function's rounds leave time
+/// for the others.
+pub fn set_round_deadline(deadline: Option<std::time::Instant>) {
+    ROUND_DEADLINE.with(|d| d.set(deadline));
+}
+
+fn past_round_deadline() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ROUND_DEADLINE
+            .with(|d| d.get())
+            .is_some_and(|d| std::time::Instant::now() >= d)
+    }
+}
+
 /// Rounds of stubbing calls whose result was unknown.
-const MAX_STUB_ROUNDS: usize = 3;
+const MAX_STUB_ROUNDS: usize = 6;
 /// At most this many unknown calls are stubbed per round.
 const MAX_UNKNOWN_STUBS: usize = 4;
 
@@ -1762,6 +2728,158 @@ fn returned_literals(def: &StmtFunctionDef) -> Vec<Value> {
     let mut r = Returns(Vec::new());
     r.visit_body(&def.body);
     r.0
+}
+
+/// The kinds of value a function can return, read from its `return`
+/// statements: `int(...)`, `len(...)` and int literals are `int`, a
+/// comparison is `bool`, an f-string is `str` and so on. `None` when one of
+/// them is not plain (a name, an outside call, `a or b`) or the function is
+/// a generator: then anything may come back.
+fn return_kinds(def: &StmtFunctionDef) -> Option<BTreeSet<&'static str>> {
+    fn kind(e: &Expr) -> Option<&'static str> {
+        Some(match e {
+            Expr::NoneLiteral(_) => "None",
+            Expr::BooleanLiteral(_) | Expr::Compare(_) => "bool",
+            Expr::UnaryOp(u) if u.op == ruff_python_ast::UnaryOp::Not => "bool",
+            Expr::UnaryOp(u)
+                if matches!(
+                    u.op,
+                    ruff_python_ast::UnaryOp::USub | ruff_python_ast::UnaryOp::UAdd
+                ) && matches!(u.operand.as_ref(), Expr::NumberLiteral(_)) =>
+            {
+                kind(&u.operand)?
+            }
+            Expr::NumberLiteral(n) => match n.value {
+                ruff_python_ast::Number::Int(_) => "int",
+                ruff_python_ast::Number::Float(_) => "float",
+                ruff_python_ast::Number::Complex { .. } => return None,
+            },
+            Expr::StringLiteral(_) | Expr::FString(_) => "str",
+            Expr::List(_) | Expr::ListComp(_) => "list",
+            Expr::Tuple(_) => "tuple",
+            Expr::Dict(_) | Expr::DictComp(_) => "dict",
+            Expr::Call(c) => match c.func.as_ref() {
+                Expr::Name(n) => match n.id.as_str() {
+                    "int" | "len" | "hash" | "ord" => "int",
+                    "float" => "float",
+                    "str" | "repr" | "chr" | "hex" | "oct" | "bin" => "str",
+                    "bool" | "isinstance" | "issubclass" | "callable" | "hasattr" | "any"
+                    | "all" => "bool",
+                    "list" | "sorted" => "list",
+                    "tuple" => "tuple",
+                    "dict" => "dict",
+                    _ => return None,
+                },
+                // `"…".join(...)`, `"…".format(...)`.
+                Expr::Attribute(a)
+                    if matches!(a.value.as_ref(), Expr::StringLiteral(_))
+                        && matches!(a.attr.id.as_str(), "join" | "format") =>
+                {
+                    "str"
+                }
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+    /// Whether the end of `body` cannot be reached (it returns or raises).
+    fn ends(body: &[Stmt]) -> bool {
+        match body.last() {
+            Some(Stmt::Return(_) | Stmt::Raise(_)) => true,
+            Some(Stmt::If(i)) => {
+                ends(&i.body)
+                    && i.elif_else_clauses.last().is_some_and(|c| c.test.is_none())
+                    && i.elif_else_clauses.iter().all(|c| ends(&c.body))
+            }
+            Some(Stmt::While(w)) => {
+                matches!(w.test.as_ref(), Expr::BooleanLiteral(b) if b.value)
+            }
+            _ => false,
+        }
+    }
+    struct Kinds {
+        kinds: BTreeSet<&'static str>,
+        plain: bool,
+    }
+    impl Visitor<'_> for Kinds {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                Stmt::Return(r) => match r.value.as_deref().map_or(Some("None"), kind) {
+                    Some(k) => {
+                        self.kinds.insert(k);
+                    }
+                    None => self.plain = false,
+                },
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Yield(_) | Expr::YieldFrom(_) => self.plain = false,
+                Expr::Lambda(_) => {}
+                _ => ruff_python_ast::visitor::walk_expr(self, expr),
+            }
+        }
+    }
+    if def.is_async {
+        return None;
+    }
+    let mut k = Kinds {
+        kinds: BTreeSet::new(),
+        plain: true,
+    };
+    k.visit_body(&def.body);
+    if !ends(&def.body) {
+        k.kinds.insert("None");
+    }
+    k.plain.then_some(k.kinds)
+}
+
+/// The kind [`return_kinds`] names for a value.
+fn kind_of_value(v: &Value) -> &'static str {
+    match v {
+        Value::None => "None",
+        Value::Bool(_) => "bool",
+        Value::Int(_) | Value::BigInt(_) => "int",
+        Value::Float(_) => "float",
+        Value::Str(_) => "str",
+        Value::List(_) => "list",
+        Value::Tuple(_) => "tuple",
+        Value::Dict(_) => "dict",
+        _ => "?",
+    }
+}
+
+/// Stub values of the kinds a function can return (see [`return_kinds`]).
+fn values_of_kinds(
+    kinds: &BTreeSet<&'static str>,
+    lits: &Literals,
+    envs: &[&dyn SimEnv],
+) -> Vec<Value> {
+    let mut per: Vec<Vec<Value>> = Vec::new();
+    for k in kinds {
+        per.push(match *k {
+            "None" => vec![Value::None],
+            "int" | "float" | "bool" | "str" => {
+                candidates(Some(k), lits, MAX_VALUES_PER_STUB, envs).unwrap_or_default()
+            }
+            "list" => vec![Value::list(Vec::new()), Value::list(vec![Value::Int(0)])],
+            "tuple" => vec![Value::tuple(Vec::new())],
+            "dict" => vec![Value::dict(Vec::new())],
+            _ => Vec::new(),
+        });
+    }
+    // Every kind early.
+    let mut out = Vec::new();
+    for i in 0..MAX_VALUES_PER_STUB {
+        for p in &per {
+            if let Some(v) = p.get(i) {
+                push(&mut out, v.clone());
+            }
+        }
+    }
+    out
 }
 
 struct ExploreOptions<'a> {
@@ -1840,7 +2958,7 @@ fn explore_round(
     entry: &str,
     options: &ExploreOptions<'_>,
     unknown_stubs: &BTreeSet<String>,
-    found: &mut Vec<String>,
+    found: &mut Vec<(String, usize)>,
 ) -> Result<Exploration> {
     let &ExploreOptions {
         fixed_stubs,
@@ -1885,6 +3003,10 @@ fn explore_round(
     }
     // Parameters: union of both versions, annotation from the newer one.
     let mut params: Vec<Parameter> = Vec::new();
+    // Parameters with no default that only one version takes (a renamed
+    // parameter, a table the old version built itself and the new one is
+    // given): no input reaches both versions the same way.
+    let mut one_sided: Vec<String> = Vec::new();
     for env in [after, before] {
         let module = env.module_of(entry).unwrap_or_default().to_owned();
         if let Some((def, _, _)) = env.function(entry) {
@@ -1907,19 +3029,30 @@ fn explore_round(
                 }
                 // A parameter with a default that one version does not take
                 // stays at its default: the other version cannot receive it.
-                if pd.default.is_some()
-                    && [after, before]
-                        .iter()
-                        .any(|e| !function_accepts(*e, entry, &name))
+                if [after, before]
+                    .iter()
+                    .any(|e| !function_accepts(*e, entry, &name))
                 {
+                    if pd.default.is_none() && !one_sided.contains(&name) {
+                        one_sided.push(name.clone());
+                    }
                     continue;
                 }
                 if !params.iter().any(|x| x.0 == name) {
                     let default = pd.default.as_deref().and_then(literal_default);
                     params.push((
                         name.clone(),
-                        annotation_type(env, &module, pd.parameter.annotation.as_deref())
-                            .or_else(|| infer_from_usage(def, &name)),
+                        annotation_type(env, &module, pd.parameter.annotation.as_deref()).or_else(
+                            || {
+                                // Used as an object of a class not shown
+                                // here: no builtin type fits.
+                                if object_use(def, &name).is_object() {
+                                    None
+                                } else {
+                                    infer_from_usage(def, &name)
+                                }
+                            },
+                        ),
                         default,
                     ));
                 }
@@ -1928,6 +3061,14 @@ fn explore_round(
     }
     if before.function(entry).is_none() && after.function(entry).is_none() {
         return Ok(skipped("not a function in either version".into()));
+    }
+    if !one_sided.is_empty() {
+        let names: Vec<String> = one_sided.iter().map(|n| format!("'{n}'")).collect();
+        return Ok(skipped(format!(
+            "the parameters changed: {} with no default {} taken by one version only, so no input reaches both versions alike; its callers are explored",
+            names.join(", "),
+            if names.len() == 1 { "is" } else { "are" }
+        )));
     }
     let mut lits = Literals {
         ints: BTreeSet::new(),
@@ -2005,7 +3146,7 @@ fn explore_round(
             .iter()
             .find_map(|e| e.enums().record_def(class).cloned());
         match def {
-            Some(def) if def.kind != RecordKind::Plain => {
+            Some(def) if def.kind != RecordKind::Plain && !def.own_init() => {
                 let Some((def, per)) = record_fields(class, &lits, &[after, before]) else {
                     return Ok(skipped(format!(
                         "fields of {class} have types outside the simulation subset"
@@ -2048,13 +3189,40 @@ fn explore_round(
                         {
                             continue;
                         }
-                        let ty = annotation_type(env, &module, pd.parameter.annotation.as_deref())
+                        let declared =
+                            annotation_type(env, &module, pd.parameter.annotation.as_deref());
+                        // An object of a class not shown here (a logger, a
+                        // client): numbers would only raise made-up errors.
+                        let object = declared.is_none()
+                            && [after, before].iter().any(|e| {
+                                e.enums()
+                                    .find_method(class, "__init__")
+                                    .and_then(|(symbol, _)| e.function(&symbol))
+                                    .is_some_and(|(d, _, _)| {
+                                        ctor_param_is_object(*e, class, d, &pname)
+                                    })
+                            });
+                        let ty = declared
                             .or_else(|| infer_from_usage(d, &pname))
                             .or_else(|| ctor_param_usage(env, class, d, &pname));
                         let default = pd.default.as_deref().and_then(literal_default);
-                        let Some(mut values) =
+                        // A default the code builds (`log_options=
+                        // Logger.Options()`) with nothing else to go by, or
+                        // for an object: the parameter keeps that default;
+                        // generated numbers would only raise made-up errors
+                        // in the constructor.
+                        if matches!(pd.default.as_deref(), Some(Expr::Call(_)))
+                            && (object || ty.is_none())
+                            && constructor_parameter_has_default(before, class, &pname)
+                        {
+                            continue;
+                        }
+                        let generated = if object {
+                            Some(vec![external_input(&pname)])
+                        } else {
                             candidates(ty.as_deref(), &lits, 4, &[after, before])
-                        else {
+                        };
+                        let Some(mut values) = generated else {
                             if pd.default.is_some()
                                 && constructor_parameter_has_default(before, class, &pname)
                             {
@@ -2133,19 +3301,20 @@ fn explore_round(
         // without a modeled type gets objects with exactly those attributes.
         let modeled =
             ty.is_some() && candidates(ty.as_deref(), &lits, 1, &[after, before]).is_some();
-        let usage_typed = ty.is_none()
-            && entry_defs
-                .iter()
-                .any(|d| infer_from_usage(d, name).is_some());
+        // Reads in the entry, then in callees it passes the parameter to.
+        let mut users: Vec<(&StmtFunctionDef, String)> =
+            entry_defs.iter().map(|d| (*d, name.clone())).collect();
+        for env in [after, before] {
+            users.extend(forwarded_to(env, entry, name));
+        }
+        // Called, or read through attributes no builtin type has: an
+        // object of a class not shown here, whatever else it is used for.
+        let object = ty.is_none() && users.iter().any(|(d, p)| object_use(d, p).is_object());
+        let usage_typed =
+            ty.is_none() && !object && users.iter().any(|(d, p)| infer_from_usage(d, p).is_some());
         // `opts=None` used as `opts.verbose`: None or an object.
         let nullable = matches!(default, Some(Value::None));
         if (default.is_none() || nullable) && !modeled && !usage_typed {
-            // Reads in the entry, then in callees it passes the parameter to.
-            let mut users: Vec<(&StmtFunctionDef, String)> =
-                entry_defs.iter().map(|d| (*d, name.clone())).collect();
-            for env in [after, before] {
-                users.extend(forwarded_to(env, entry, name));
-            }
             let mut attrs: Vec<String> = Vec::new();
             for (d, p) in &users {
                 for a in attribute_reads(d, p).into_iter().flatten() {
@@ -2154,12 +3323,35 @@ fn explore_round(
                     }
                 }
             }
-            if !attrs.is_empty() && attrs.len() <= MAX_SYNTHESIZED_ATTRS {
+            // Attributes that are called or read through are methods or
+            // objects themselves: they get no made-up plain values and
+            // stay values from outside the analyzed code.
+            let plain = |attr: &String| -> Option<Option<String>> {
+                // A kind the parameter's class declares (`email: str` in a
+                // pydantic model) is what the attribute holds, whatever it
+                // is used for.
+                // A declared kind Explore cannot generate (`list[Wallet]`)
+                // gets no made-up value: the attribute stays external.
+                if let Some(declared) =
+                    declared_attribute_type(&[after, before], entry, name, attr, &lits)
+                {
+                    return declared.map(Some);
+                }
+                let tag = users
+                    .iter()
+                    .find_map(|(d, p)| infer_attribute_usage(d, p, attr));
+                let deep = users
+                    .iter()
+                    .any(|(d, p)| object_use(d, p).deep.contains(attr));
+                (tag.is_some() || !deep).then_some(tag)
+            };
+            let valued: Vec<(String, Option<String>)> = attrs
+                .iter()
+                .filter_map(|a| plain(a).map(|tag| (a.clone(), tag)))
+                .collect();
+            if (object || !attrs.is_empty()) && (object || attrs.len() <= MAX_SYNTHESIZED_ATTRS) {
                 let mut idx = Vec::new();
-                for attr in &attrs {
-                    let tag = users
-                        .iter()
-                        .find_map(|(d, p)| infer_attribute_usage(d, p, attr));
+                for (attr, tag) in valued.iter().take(MAX_SYNTHESIZED_ATTRS) {
                     let values =
                         candidates(tag.as_deref(), &lits, MAX_VALUES_PER_STUB, &[after, before])
                             .filter(|v| !v.is_empty())
@@ -2200,10 +3392,17 @@ fn explore_round(
             if let Some(d) = default.as_ref().filter(|d| !matches!(d, Value::None)) {
                 return scalar(d).map(str::to_owned);
             }
-            let first = scalar(seen.first()?)?;
-            seen.iter()
-                .all(|v| scalar(v) == Some(first))
-                .then(|| first.to_owned())
+            let first = seen.first().and_then(scalar);
+            if let Some(first) = first
+                && seen.iter().all(|v| scalar(v) == Some(first))
+            {
+                return Some(first.to_owned());
+            }
+            // How a callee that receives it unchanged uses it.
+            if seen.is_empty() {
+                return users.iter().find_map(|(d, p)| infer_from_usage(d, p));
+            }
+            None
         });
         let mut generated =
             candidates(ty.as_deref(), &lits, MAX_VALUES_PER_INPUT, &[after, before]);
@@ -2218,6 +3417,18 @@ fn explore_round(
             }
         }
         if generated.is_none() && seen.is_empty() {
+            // An object of a class Explore cannot build (`request: Request`,
+            // `db: AsyncSession`, `path: Path`, `x: ndarray`): a value from
+            // outside the analyzed code. Reads and calls on it give further
+            // outside values, so a function that passes it on still runs.
+            if let Some((nullable, label)) = ty.as_deref().and_then(opaque_class) {
+                let mut values = vec![external_input(&label)];
+                if nullable || matches!(default, Some(Value::None)) {
+                    values.push(Value::None);
+                }
+                dims.push((name.clone(), "input", values));
+                continue;
+            }
             return Ok(skipped(format!(
                 "parameter '{name}' has type {} outside the simulation subset",
                 ty.as_deref().map_or("?", |t| t.trim_start_matches("enum:"))
@@ -2244,10 +3455,51 @@ fn explore_round(
     stubs.retain(|s| {
         (before.function(s).is_none() && after.function(s).is_none()) || unchanged(before, after, s)
     });
+    // A call outside the analyzed code whose result is used as an object
+    // gets no made-up value: the run carries it as an external value.
+    stubs.retain(|s| {
+        fixed_stubs.contains_key(s)
+            || before.function(s).is_some()
+            || after.function(s).is_some()
+            || ![before, after].iter().any(|e| {
+                fns.iter().any(|f| {
+                    e.function(f)
+                        .is_some_and(|(d, _, _)| result_used_as_object(d, s))
+                })
+            })
+    });
+    // The kinds of value a function of the analyzed code returns, in
+    // either version (they are the same function: stubs are only for
+    // unchanged ones).
+    let kinds_of = |s: &str| -> Option<BTreeSet<&'static str>> {
+        let mut all = BTreeSet::new();
+        let mut any = false;
+        for e in [after, before] {
+            if let Some((d, _, _)) = e.function(s) {
+                all.extend(return_kinds(d)?);
+                any = true;
+            }
+        }
+        (any && !all.is_empty()).then_some(all)
+    };
     // Calls whose result was unknown in an earlier round: the values they
     // return literally, then values for their return annotation.
     let mut real_call: HashSet<usize> = HashSet::new();
     for s in unknown_stubs {
+        // A question about a value from outside the analyzed code: both
+        // answers.
+        if s.starts_with('?') && !fixed_stubs.contains_key(s) {
+            stubs.remove(s);
+            // The first answer is the one most cases keep: a value that
+            // is there, true and has items leads further into the code.
+            let first = !s.ends_with(" is None");
+            dims.push((
+                s.clone(),
+                "stub",
+                vec![Value::Bool(first), Value::Bool(!first)],
+            ));
+            continue;
+        }
         let mut values = match fixed_stubs.get(s) {
             Some(v) => vec![v.clone()],
             None => {
@@ -2272,7 +3524,17 @@ fn explore_round(
                         push(&mut values, v);
                     }
                 }
-                // Nothing to go on: a few values of different kinds.
+                // No annotation: values of the kinds its `return`
+                // statements give (an `int(...)` is never stubbed with a
+                // float or a string), after the literals it returns.
+                if ret.is_none()
+                    && let Some(kinds) = kinds_of(s)
+                {
+                    values.retain(|v| kinds.contains(kind_of_value(v)));
+                    for v in values_of_kinds(&kinds, &lits, &[after, before]) {
+                        push(&mut values, v);
+                    }
+                }
                 // Nothing to go on: None, then numbers and strings the code
                 // compares against, as for an unannotated parameter.
                 if values.is_empty() {
@@ -2325,13 +3587,14 @@ fn explore_round(
                     let module = e.module_of(&s).unwrap_or_default();
                     Some(annotation_type(*e, module, d.returns.as_deref()))
                 });
-                candidates(
-                    ret.flatten().as_deref(),
-                    &lits,
-                    MAX_VALUES_PER_STUB,
-                    &[after, before],
-                )
-                .unwrap_or_else(|| vec![Value::Float(0.0), Value::Float(1.0)])
+                let ret = ret.flatten();
+                match kinds_of(&s).filter(|_| ret.is_none()) {
+                    Some(kinds) => values_of_kinds(&kinds, &lits, &[after, before]),
+                    None => {
+                        candidates(ret.as_deref(), &lits, MAX_VALUES_PER_STUB, &[after, before])
+                            .unwrap_or_else(|| vec![Value::Float(0.0), Value::Float(1.0)])
+                    }
+                }
             }
         };
         dims.push((s, "stub", values));
@@ -2354,9 +3617,12 @@ fn explore_round(
     for (k, idx) in vectors.take(max_cases.max(1)).enumerate() {
         let mut inputs = BTreeMap::new();
         let mut stub_values = BTreeMap::new();
+        // The generated values themselves, for the wrong-kind check.
+        let mut stub_raw: BTreeMap<String, Value> = BTreeMap::new();
         let mut field_values = BTreeMap::new();
         let mut spec_inputs = BTreeMap::new();
         let mut spec_stubs = BTreeMap::new();
+        let mut scalar_stubs: Vec<String> = Vec::new();
         for (d, ((name, kind, values), &i)) in dims.iter().zip(&idx).enumerate() {
             if i + 1 == values.len() && real_call.contains(&d) {
                 continue;
@@ -2368,8 +3634,21 @@ fn explore_round(
                 inputs.insert(name.clone(), typed(&v));
                 spec_inputs.insert(name.clone(), json(&v));
             } else {
+                // A made-up number or None for a call: it may be of the
+                // wrong kind (see the retry below).
+                if !fixed_stubs.contains_key(name)
+                    && !name.starts_with('?')
+                    && !clocks.contains(name)
+                    && matches!(
+                        v,
+                        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::None
+                    )
+                {
+                    scalar_stubs.push(name.clone());
+                }
                 stub_values.insert(name.clone(), typed(&v));
                 spec_stubs.insert(name.clone(), json(&v));
+                stub_raw.insert(name.clone(), v);
             }
         }
         if let Some((param, class, args)) = &ctor_group {
@@ -2416,19 +3695,54 @@ fn explore_round(
             stubs_after: BTreeMap::new(),
             limits: ScenarioLimits::default(),
         };
-        if SPENT.with(|s| s.get()) > MAX_EXPLORE_STEPS {
+        if SPENT.with(|s| s.get()) > MAX_EXPLORE_STEPS || past_deadline() {
             break;
         }
-        let run = super::run(&spec, before, after)?;
+        let mut run = super::run_summary(&spec, before, after)?;
         SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
-        for s in run
+        // A made-up number or None that the code then used as an object
+        // (`.x()` on what a stubbed call returned): the error says nothing
+        // about the code. Run again with those calls left as values from
+        // outside the analyzed code (or, for a function of the analyzed
+        // code, its real call).
+        let mut current = spec;
+        if !scalar_stubs.is_empty()
+            && (wrong_kind_error(&run.before) || wrong_kind_error(&run.after))
+        {
+            for name in &scalar_stubs {
+                current.stubs.remove(name);
+                stub_values.remove(name);
+                stub_raw.remove(name);
+            }
+            run = super::run_summary(&current, before, after)?;
+            SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
+        }
+        // A wrong-kind error that a used stub's value may still explain
+        // (a made-up text, a clock reading, a stubbed helper's dict of
+        // numbers): run once more without those stubs. An error that stays
+        // came from the inputs and is an error of the code for them.
+        let suspects = wrong_kind_suspects(&run, &stub_raw, fixed_stubs);
+        if !suspects.is_empty() && suspects.iter().all(|n| current.stubs.contains_key(n)) {
+            for name in &suspects {
+                current.stubs.remove(name);
+                stub_values.remove(name);
+                stub_raw.remove(name);
+            }
+            run = super::run_summary(&current, before, after)?;
+            SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
+        }
+        // Counted once per case: the names that hold up the most cases
+        // are tried first.
+        let names: BTreeSet<&String> = run
             .before
             .unknown_calls
             .iter()
             .chain(&run.after.unknown_calls)
-        {
-            if !found.contains(s) {
-                found.push(s.clone());
+            .collect();
+        for s in names {
+            match found.iter_mut().find(|(n, _)| n == s) {
+                Some((_, count)) => *count += 1,
+                None => found.push((s.clone(), 1)),
             }
         }
         let returned =
@@ -2464,6 +3778,81 @@ fn explore_round(
         );
         let (used_before, used_after) = (callees(&run.before), callees(&run.after));
         let unpaired_stubs = used_before != used_after;
+        // Explore answers each question about an outside value on its own,
+        // so the answers to two questions about one value may not fit
+        // together (`x == ''` and `bool(x)` both true). Where the versions
+        // ask different questions about the same value (or a value read
+        // from it), a difference between them may come from such a pair;
+        // where they ask the same ones, both runs share the same
+        // assumptions.
+        let asked = |r: &crate::model::SideRun| -> BTreeMap<String, BTreeSet<String>> {
+            let mut by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (key, about) in &r.questions {
+                if fixed_stubs.contains_key(key) {
+                    continue;
+                }
+                for a in about {
+                    by.entry(a.clone()).or_default().insert(key.clone());
+                }
+            }
+            by
+        };
+        let (asked_before, asked_after) = (asked(&run.before), asked(&run.after));
+        // Plain questions (`x == 200`, `x is None`, `bool(x)`) say what the
+        // value is. Where the answers both versions used fit one value,
+        // the versions may ask different ones (`x == 200` before, `x in
+        // (200, 204)` after): both runs then hold for that value.
+        let (settled, contradicting) =
+            settled_values(&run.before, &run.after, &asked_before, &asked_after);
+        // Only values both versions ask about: a settled value only one
+        // version asks about can still be a dependency the other replaced.
+        let asked_in = |by: &BTreeMap<String, BTreeSet<String>>, value: &str| {
+            by.keys().any(|v| related_values(v, value))
+        };
+        let shared: BTreeSet<&String> = settled
+            .iter()
+            .filter(|v| asked_in(&asked_before, v) && asked_in(&asked_after, v))
+            .collect();
+        let unsettled = |by: &BTreeMap<String, BTreeSet<String>>| {
+            let mut by = by.clone();
+            by.retain(|value, _| !shared.contains(value));
+            by
+        };
+        let (asked_before, asked_after) = (unsettled(&asked_before), unsettled(&asked_after));
+        // Answers no value can give in both versions (`x == 'dev'` in one,
+        // `x == 'prod'` in the other, both true): no input is like that,
+        // so the combination is no case.
+        if contradicting {
+            continue;
+        }
+        // Each version relying on answers the other never asks for: one
+        // outside dependency took the place of another (`search` before,
+        // `finditer` after), and how their answers relate is not known.
+        // A question only one version asks (a new check) still counts.
+        let keys = |by: &BTreeMap<String, BTreeSet<String>>| -> BTreeSet<String> {
+            by.values().flatten().cloned().collect()
+        };
+        let (keys_before, keys_after) = (keys(&asked_before), keys(&asked_after));
+        let replaced = !keys_before.is_subset(&keys_after) && !keys_after.is_subset(&keys_before);
+        // The same question about values of another origin in each version
+        // (`d.get()#1` is `d.get("pid")` before and `d.get("url")` after):
+        // its one answer stands for two different values.
+        let origins = |r: &crate::model::SideRun| -> BTreeMap<String, BTreeSet<String>> {
+            let mut by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (key, about) in &r.questions {
+                by.entry(key.clone())
+                    .or_default()
+                    .extend(about.iter().cloned());
+            }
+            by
+        };
+        let (origins_before, origins_after) = (origins(&run.before), origins(&run.after));
+        let renamed = origins_before.iter().any(|(key, about)| {
+            !fixed_stubs.contains_key(key)
+                && origins_after.get(key).is_some_and(|other| other != about)
+        });
+        let unpaired_questions =
+            replaced || renamed || questions_differ(&asked_before, &asked_after);
         // A side that finished past an unknown value it did not use, where
         // the other side raises: that value may have raised too.
         let assumed = |r: &crate::model::SideRun| {
@@ -2476,8 +3865,30 @@ fn explore_round(
             && [&run.before, &run.after]
                 .iter()
                 .any(|r| r.status != RunStatus::Error && assumed(r));
+        // A made-up stub value of the wrong kind: a method looked up on a
+        // number or None that a stubbed call returned (`QgsPointXY(...)`
+        // stubbed with 0, then `.x()`), or such a value iterated, indexed,
+        // called or used as an index (`text[:m.end()]` with `end` stubbed
+        // with 0.0). The error says nothing about the code.
+        // The wrong kind must be one a used stub's value has (or holds):
+        // `'int' object has no attribute 'begin'` with only `time.monotonic`
+        // stubbed with a float came from a generated input, and is an
+        // error of the code for that input.
+        let wrong_stub = |r: &crate::model::SideRun, used: &BTreeSet<String>| {
+            wrong_kind_error(r)
+                && used
+                    .iter()
+                    .any(|name| match side_exception(r).and_then(wrong_kind_type) {
+                        Some(ty) => stub_raw.get(name).is_none_or(|v| holds_type(v, ty, 0)),
+                        None => true,
+                    })
+        };
+        let stub_guess =
+            wrong_stub(&run.before, &used_before) || wrong_stub(&run.after, &used_after);
         let incomplete = !same_build_error
             && (unpaired_stubs
+                || unpaired_questions
+                || stub_guess
                 || unsure_error
                 || matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
                 || matches!(run.after.status, RunStatus::Unknown | RunStatus::Absent));
@@ -2511,6 +3922,19 @@ fn explore_round(
                 && run.after.status == RunStatus::Error
                 && !error_changed
                 && !incomplete);
+        // The outcome was reached past code outside the repository.
+        let external = !unknown
+            && (stub_values.keys().any(|k| k.starts_with('?'))
+                || [&run.before, &run.after].iter().any(|r| {
+                    r.diagnostics.iter().any(|d| {
+                        d.starts_with("a call outside the analyzed code")
+                            || d.starts_with("calls outside the analyzed code")
+                    }) || r
+                        .result
+                        .as_ref()
+                        .is_some_and(|v| v.repr.contains("<external "))
+                }));
+        counts.external += u32::from(external);
         counts.output_changed += u32::from(output_changed);
         counts.branch_changed += u32::from(branch_changed);
         counts.error_changed += u32::from(error_changed);
@@ -2522,6 +3946,29 @@ fn explore_round(
                 && run.result.comparison == Comparison3::Same
                 && !branch_changed,
         );
+        // The rule that made the case unknown, when neither side's own
+        // reason says it.
+        let side_unknown =
+            |r: &crate::model::SideRun| matches!(r.status, RunStatus::Unknown | RunStatus::Absent);
+        let unknown_reason = (unknown && !side_unknown(&run.before) && !side_unknown(&run.after))
+            .then(|| {
+                if stub_guess {
+                    "a generated stub value of the wrong kind: an attribute was looked up on a number or None that a stubbed call returned"
+                } else if unpaired_stubs {
+                    "the versions call different functions outside the analyzed code, so generated stub values do not fit both"
+                } else if replaced || renamed {
+                    "the versions ask about different values from outside the analyzed code"
+                } else if unpaired_questions {
+                    "the versions ask different questions about a value from outside the analyzed code"
+                } else if unsure_error {
+                    "only one version raises, and the other went past an unknown value that may have raised too"
+                } else {
+                    run.result
+                        .not_comparable
+                        .unwrap_or("the returned values cannot be compared")
+                }
+                .to_owned()
+            });
         cases.push(ExploreCase {
             inputs,
             fields: field_values,
@@ -2533,11 +3980,15 @@ fn explore_round(
             error_changed,
             same_error,
             unknown,
+            unknown_reason,
+            external,
         });
     }
     Ok(Exploration {
         entry: entry.to_owned(),
         skipped: None,
+        new_code: false,
+        notes: Vec::new(),
         dimensions: dims
             .into_iter()
             .enumerate()
@@ -2566,6 +4017,107 @@ fn explore_round(
     })
 }
 
+/// An AttributeError for a method a number, a bool, None, a str or a
+/// container lacks: what a made-up stub value of the wrong kind gives.
+fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
+    side_exception(r).is_some_and(|reason| {
+        let scalar = ["'int'", "'float'", "'bool'", "'NoneType'"];
+        let builtin = ["'str'", "'list'", "'dict'", "'tuple'", "'set'"];
+        builtin
+            .iter()
+            .any(|t| reason.starts_with(&format!("AttributeError: {t} object has no attribute")))
+            || scalar.iter().any(|t| {
+                reason.starts_with(&format!("AttributeError: {t} object has no attribute"))
+                    || [
+                        "is not iterable",
+                        "is not subscriptable",
+                        "is not callable",
+                        "cannot be interpreted as an integer",
+                    ]
+                    .iter()
+                    .any(|tail| reason.starts_with(&format!("TypeError: {t} object {tail}")))
+            })
+            || reason.starts_with("TypeError: slice indices must be integers")
+            || ["float", "NoneType"].iter().any(|t| {
+                reason.starts_with("TypeError: ")
+                    && reason.ends_with(&format!("indices must be integers or slices, not {t}"))
+            })
+    })
+}
+
+/// The exception a side ended with: its error, or what a generator it
+/// returned raised after its items (`<generator object f> yielding 1, then
+/// raising TypeError: ...`), which is the same error read later.
+fn side_exception(r: &crate::model::SideRun) -> Option<&str> {
+    match r.status {
+        RunStatus::Error => r.reason.as_deref(),
+        RunStatus::Value => {
+            let res = r.result.as_ref().filter(|v| v.ty == "generator")?;
+            res.repr.rsplit_once("raising ").map(|(_, e)| e)
+        }
+        _ => None,
+    }
+}
+
+/// The used stubs (not fixed ones, not answers to questions) whose values
+/// hold the type a side's wrong-kind error names, or all of them when the
+/// error names none.
+fn wrong_kind_suspects(
+    run: &crate::model::ScenarioRun,
+    stub_raw: &BTreeMap<String, Value>,
+    fixed_stubs: &BTreeMap<String, Value>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for r in [&run.before, &run.after] {
+        if !wrong_kind_error(r) {
+            continue;
+        }
+        let ty = side_exception(r).and_then(wrong_kind_type);
+        for c in &r.stub_calls {
+            if fixed_stubs.contains_key(&c.callee) || c.callee.starts_with('?') {
+                continue;
+            }
+            if ty.is_none_or(|ty| stub_raw.get(&c.callee).is_none_or(|v| holds_type(v, ty, 0))) {
+                out.insert(c.callee.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The Python type a wrong-kind error names (`'int'` in `AttributeError:
+/// 'int' object has no attribute 'x'`, `float` in `list indices must be
+/// integers or slices, not float`); `None` when it names none.
+fn wrong_kind_type(reason: &str) -> Option<&str> {
+    if let Some((_, ty)) = reason.rsplit_once("indices must be integers or slices, not ") {
+        return Some(ty);
+    }
+    let rest = reason
+        .strip_prefix("AttributeError: '")
+        .or_else(|| reason.strip_prefix("TypeError: '"))?;
+    rest.split_once('\'').map(|(ty, _)| ty)
+}
+
+/// Whether `v` is, or holds among its items, a value of the Python type
+/// `ty`. Objects may hold anything.
+fn holds_type(v: &Value, ty: &str, depth: usize) -> bool {
+    if v.type_name() == ty {
+        return true;
+    }
+    if depth > 8 {
+        return false;
+    }
+    let deeper = |x: &Value| holds_type(x, ty, depth + 1);
+    match v {
+        Value::List(l) => l.borrow().iter().any(deeper),
+        Value::Tuple(items) => items.iter().any(deeper),
+        Value::Set(items, _) => items.borrow().iter().any(deeper),
+        Value::Dict(d) => d.borrow().iter().any(|(k, x)| deeper(k) || deeper(x)),
+        Value::Object(_) | Value::New(_) => true,
+        _ => false,
+    }
+}
+
 fn constructor_parameter_has_default(env: &dyn SimEnv, class: &str, name: &str) -> bool {
     let Some((symbol, _)) = env.enums().find_method(class, "__init__") else {
         return true;
@@ -2590,8 +4142,9 @@ fn function_accepts(env: &dyn SimEnv, entry: &str, name: &str) -> bool {
     };
     let p = &def.parameters;
     p.kwarg.is_some()
-        || p.args
+        || p.posonlyargs
             .iter()
+            .chain(p.args.iter())
             .chain(p.kwonlyargs.iter())
             .any(|param| param.parameter.name.id.as_str() == name)
 }
@@ -2680,9 +4233,125 @@ fn concrete_receiver(class: &str, entry: &str, snaps: &[&dyn SimEnv]) -> Option<
         .map(|(_, n)| n)
 }
 
+/// Whether two outside values are one value or one is read from the other
+/// (`r` and `r.headers['a']`): answers about them may contradict each
+/// other. Other attributes of the same object (`r.ok`, `r.status_code`)
+/// are separate values.
+fn related_values(a: &str, b: &str) -> bool {
+    let within = |outer: &str, inner: &str| {
+        inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+    };
+    within(a, b) || within(b, a)
+}
+
+/// The outside values whose questions in both runs are all plain (see
+/// [`crate::model::QuestionFact`]) and answered so that one value fits
+/// them, with no question about a value read from them that is not; and
+/// whether the answers about some value contradict each other.
+fn settled_values(
+    before: &crate::model::SideRun,
+    after: &crate::model::SideRun,
+    asked_before: &BTreeMap<String, BTreeSet<String>>,
+    asked_after: &BTreeMap<String, BTreeSet<String>>,
+) -> (BTreeSet<String>, bool) {
+    let mut by_value: BTreeMap<&str, Vec<&crate::model::QuestionFact>> = BTreeMap::new();
+    for f in before.facts.iter().chain(&after.facts) {
+        by_value.entry(f.about.as_str()).or_default().push(f);
+    }
+    let mut fits = BTreeSet::new();
+    let mut contradicting = false;
+    for (value, facts) in &by_value {
+        match crate::model::facts_fit(facts) {
+            Some(true) => {
+                fits.insert(value.to_string());
+            }
+            Some(false) => contradicting = true,
+            None => {}
+        }
+    }
+    let plain = |value: &str, keys: &BTreeSet<String>| {
+        keys.iter().all(|k| {
+            by_value
+                .get(value)
+                .is_some_and(|facts| facts.iter().any(|f| f.key == *k))
+        })
+    };
+    let all: BTreeSet<&String> = asked_before.keys().chain(asked_after.keys()).collect();
+    let settled = all
+        .iter()
+        .filter(|value| {
+            all.iter().filter(|v| related_values(v, value)).all(|v| {
+                fits.contains(v.as_str())
+                    && [asked_before, asked_after]
+                        .iter()
+                        .all(|by| by.get(*v).is_none_or(|keys| plain(v, keys)))
+            })
+        })
+        .map(|v| (*v).clone())
+        .collect();
+    (settled, contradicting)
+}
+
+/// Whether the two versions asked different questions about one outside
+/// value or values read from it (see [`related_values`]), where both
+/// asked about it.
+fn questions_differ(
+    before: &BTreeMap<String, BTreeSet<String>>,
+    after: &BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    let about = |side: &BTreeMap<String, BTreeSet<String>>, value: &str| -> BTreeSet<String> {
+        side.iter()
+            .filter(|(v, _)| related_values(v, value))
+            .flat_map(|(_, keys)| keys.iter().cloned())
+            .collect()
+    };
+    before.keys().chain(after.keys()).any(|value| {
+        let (b, a) = (about(before, value), about(after, value));
+        !b.is_empty() && !a.is_empty() && b != a
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_generator_that_raises_a_wrong_kind_error_counts_as_one() {
+        use crate::languages::python::value::GenEnd;
+        let side = |end: GenEnd| crate::model::SideRun {
+            status: RunStatus::Value,
+            result: Some(crate::model::TypedValue::of(&Value::generator(
+                "tracks",
+                Vec::new(),
+                end,
+            ))),
+            reason: None,
+            bindings: Vec::new(),
+            cells: Vec::new(),
+            stub_calls: Vec::new(),
+            diagnostics: Vec::new(),
+            unknown_calls: Vec::new(),
+            steps: 0,
+            questions: Vec::new(),
+            facts: Vec::new(),
+        };
+        let raising = side(GenEnd::Raise(
+            "TypeError".into(),
+            "'float' object is not iterable".into(),
+        ));
+        assert!(wrong_kind_error(&raising));
+        assert_eq!(
+            side_exception(&raising).and_then(wrong_kind_type),
+            Some("float")
+        );
+        assert!(!wrong_kind_error(&side(GenEnd::Done)));
+        assert!(!wrong_kind_error(&side(GenEnd::Raise(
+            "ValueError".into(),
+            "bad".into()
+        ))));
+    }
 
     #[test]
     fn combinations_are_complete_when_small_and_cover_every_value_when_large() {
@@ -2719,6 +4388,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn changed_cases_of_an_earlier_round_are_kept() {
+        let value = |repr: &str| CaseResult {
+            status: RunStatus::Value,
+            result: Some(TypedValue {
+                ty: "int",
+                repr: repr.into(),
+                text: None,
+                symbol: None,
+                json: None,
+            }),
+            reason: None,
+        };
+        let case = |n: &str, changed: bool| ExploreCase {
+            inputs: BTreeMap::from([(
+                "n".into(),
+                TypedValue {
+                    ty: "int",
+                    repr: n.into(),
+                    text: None,
+                    symbol: None,
+                    json: None,
+                },
+            )]),
+            fields: BTreeMap::new(),
+            stubs: BTreeMap::new(),
+            before: value("1"),
+            after: value(if changed { "2" } else { "1" }),
+            output_changed: changed,
+            branch_changed: false,
+            error_changed: false,
+            same_error: false,
+            unknown: false,
+            unknown_reason: None,
+            external: false,
+        };
+        let exploration = |cases: Vec<ExploreCase>| {
+            let mut e = Exploration::skipped("m.f", String::new());
+            e.skipped = None;
+            e.counts.output_changed = cases.iter().filter(|c| c.output_changed).count() as u32;
+            e.counts.same = cases.iter().filter(|c| !c.output_changed).count() as u32;
+            e.cases = cases;
+            e
+        };
+        // "3" shows the same difference in the kept round; "4" does not.
+        let earlier = vec![
+            case("1", true),
+            case("2", false),
+            case("3", true),
+            case("4", true),
+        ];
+        let mut best = exploration(vec![case("3", true), case("4", false)]);
+        carry_changed(&mut best, earlier);
+        let inputs: Vec<&str> = best
+            .cases
+            .iter()
+            .map(|c| c.inputs["n"].repr.as_str())
+            .collect();
+        assert_eq!(inputs, ["3", "4", "1", "4"]);
+        assert_eq!(best.counts.output_changed, 3);
+        assert_eq!(best.counts.same, 1);
     }
 
     #[test]
@@ -2794,7 +4526,8 @@ mod tests {
                 Value::str("admin"),
                 Value::str(""),
                 Value::str("Ab c"),
-                Value::str(" x1 ")
+                Value::str(" x1 "),
+                Value::str("42")
             ]
         );
         let opt = candidates(Some("optional:bool"), &lits, 10, &[]).unwrap();

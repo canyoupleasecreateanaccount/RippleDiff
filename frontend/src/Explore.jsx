@@ -16,6 +16,7 @@ const FLAGS = [
   ['error_changed', 'error changed'],
   ['same_error', 'same exception type'],
   ['unknown', 'unknown'],
+  ['external', 'relies on outside code'],
   ['all', 'all cases'],
 ];
 
@@ -106,8 +107,10 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
       for (const c of i.callees || []) relevant.add(c.symbol);
     }
     // A nested function runs only inside its enclosing call (the CLI
-    // explores the enclosing function instead).
-    const nested = (f) => known.has(f.slice(0, f.lastIndexOf('.')));
+    // explores the enclosing function instead), unless the CLI ran it on
+    // its own (a route registered inside a factory).
+    const ranAlone = new Set((data.report.explorations || []).filter((ex) => !ex.skipped).map((ex) => ex.entry));
+    const nested = (f) => known.has(f.slice(0, f.lastIndexOf('.'))) && !ranAlone.has(f);
     return scope.filter((f) => known.has(f) && relevant.has(f) && !isTestOrExample(f) && !nested(f)).sort();
   }, [data, set]);
   const embedded = useMemo(() => {
@@ -159,7 +162,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
 
   const rows = [...results.values()];
   const skippedCount = rows.filter((ex) => ex.skipped).length;
-  const withChanges = rows.filter((ex) => ex.cases.some(changedCase));
+  const withChanges = rows.filter((ex) => !ex.new_code && ex.cases.some(changedCase));
   const current = selected && results.get(selected);
   const shown = current ? current.cases.map((c, i) => [c, i]).filter(([c]) => matches(filter, c)) : [];
 
@@ -213,7 +216,16 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                   onClick={() => setSelected(ex.entry)} onKeyDown={(e) => e.key === 'Enter' && setSelected(ex.entry)} data-entry={ex.entry}>
                   <td title={ex.entry}>{shortSymbol(ex.entry)}</td>
                   {ex.skipped ? (
-                    <td colSpan={7} className="rd-muted">skipped: {ex.skipped}</td>
+                    <td colSpan={7} className="rd-muted">
+                      skipped: {ex.skipped}
+                      {(ex.notes || []).map((n) => <div key={n} data-testid="explore-note">{n}</div>)}
+                    </td>
+                  ) : ex.new_code ? (
+                    <td colSpan={7} data-testid="explore-new-code">
+                      new code, run alone (nothing to compare): returns a value in {ex.counts.same}, raises in {ex.counts.same_error},
+                      unknown in {ex.counts.unknown} of {ex.cases.length}
+                      {(ex.notes || []).slice(1).map((n) => <div key={n} className="rd-muted">{n}</div>)}
+                    </td>
                   ) : (
                     <>
                       <td title={ex.combinations > ex.cases.length ? `${ex.cases.length} sampled cases out of ${ex.combinations} combinations of the input and stub values` : 'every combination was run'}>
@@ -271,7 +283,20 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                     {c.branch_changed && <span className="rd-badge b-branch">branch</span>}
                     {c.error_changed && <span className="rd-badge b-removed">error</span>}
                     {sameError(c) && <span className="rd-badge b-unknown">same exception type</span>}
-                    {c.unknown && <span className="rd-badge b-unknown">unknown</span>}
+                    {c.unknown && (
+                      <span className="rd-badge b-unknown" title={c.unknown_reason || undefined} data-testid="explore-unknown">
+                        unknown
+                      </span>
+                    )}
+                    {c.unknown_reason && <div className="rd-muted">{c.unknown_reason}</div>}
+                    {c.external && (
+                      <span
+                        className="rd-badge b-unknown"
+                        title="This outcome relies on code outside the analyzed repository: its results are placeholders, not real values."
+                      >
+                        relies on outside code
+                      </span>
+                    )}
                   </td>
                   <td><button onClick={() => open(current, c, i)} data-testid="explore-open">Open</button></td>
                 </tr>

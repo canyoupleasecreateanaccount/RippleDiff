@@ -1,0 +1,614 @@
+//! What can make the analysis of one change incomplete, and what is only
+//! information about the rest of the repository.
+//!
+//! An unresolved call or an unanalyzed file elsewhere in the repository
+//! says nothing about a change unless it may reach it: a call that uses the
+//! name of a changed function or of one of its callers may be a caller the
+//! analysis does not know, a call PyCG lost track of inside a changed
+//! function hides what the change calls, and a changed file that could not
+//! be analyzed hides the change itself. Everything else is a note.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use ruff_python_ast::{Expr, StmtFunctionDef};
+
+use crate::git;
+use crate::languages::python::{ParsedModule, PythonSnapshot};
+use crate::model::{ChangedSymbol, Diagnostic, EdgeKind, Impact, NodeKind, UnresolvedCall};
+
+/// Why the analysis of a change is partial, and notes that do not affect it.
+pub(super) struct Coverage {
+    pub reasons: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// The causes PyCG gives for a call it followed but could not narrow down
+/// (the value holds too many objects, a computed attribute name, or more
+/// possible targets than RippleDiff follows). Calls on values from outside
+/// the analyzed code or with no known value (a parameter a framework fills)
+/// are not among them.
+fn lost_track(cause: &str) -> bool {
+    cause.starts_with("saturated")
+        || cause.starts_with("computed name")
+        || cause.starts_with("PyCG gave")
+}
+
+/// Whether PyCG knows the called value and all of it comes from outside the
+/// analyzed code (`client.get()` with `client = httpx.Client()`): such a
+/// call does not reach a function of the repository by its name.
+fn outside(cause: &str) -> bool {
+    cause.starts_with("outside value")
+}
+
+/// The names a call to `symbol` uses: the last part of the symbol, and the
+/// class for a constructor.
+fn call_names(symbol: &str, out: &mut BTreeSet<String>) {
+    let bare = symbol.split('#').next().unwrap_or(symbol);
+    let mut parts = bare.rsplit('.');
+    if let Some(last) = parts.next() {
+        out.insert(last.to_owned());
+        if matches!(last, "__init__" | "__new__")
+            && let Some(owner) = parts.next()
+        {
+            out.insert(owner.to_owned());
+        }
+    }
+}
+
+/// What a call site passes, read from its source.
+struct Shape {
+    positional: usize,
+    keywords: Vec<String>,
+    /// `*args` or `**kwargs` at the call: the counts say nothing.
+    unpacks: bool,
+    /// `name.method(...)` on a plain name: that name.
+    receiver: Option<String>,
+    /// Called as an attribute (`obj.f(...)`), not by a bare name.
+    attribute: bool,
+}
+
+fn shape(modules: &HashMap<&str, &ParsedModule>, u: &UnresolvedCall) -> Option<Shape> {
+    let span = u.callsite.source.as_ref()?;
+    let text = modules.get(span.path.as_str())?.source_at(span)?;
+    let parsed = ruff_python_parser::parse_expression(&format!("({text})")).ok()?;
+    let Expr::Call(call) = parsed.expr() else {
+        return None;
+    };
+    let receiver = match call.func.as_ref() {
+        Expr::Attribute(a) => match a.value.as_ref() {
+            Expr::Name(n) => Some(n.id.to_string()),
+            _ => None,
+        },
+        _ => None,
+    };
+    Some(Shape {
+        positional: call
+            .arguments
+            .args
+            .iter()
+            .filter(|a| !matches!(a, Expr::Starred(_)))
+            .count(),
+        keywords: call
+            .arguments
+            .keywords
+            .iter()
+            .filter_map(|k| k.arg.as_ref().map(|a| a.id.to_string()))
+            .collect(),
+        unpacks: call
+            .arguments
+            .args
+            .iter()
+            .any(|a| matches!(a, Expr::Starred(_)))
+            || call.arguments.keywords.iter().any(|k| k.arg.is_none()),
+        receiver,
+        attribute: matches!(call.func.as_ref(), Expr::Attribute(_)),
+    })
+}
+
+/// Whether a function with this `def` can take the call (the first
+/// parameter is skipped when the call binds it).
+fn takes(def: &StmtFunctionDef, skip_first: bool, call: &Shape) -> bool {
+    let p = &def.parameters;
+    let positional: Vec<_> = p
+        .posonlyargs
+        .iter()
+        .chain(p.args.iter())
+        .skip(usize::from(skip_first))
+        .collect();
+    if call.unpacks {
+        return true;
+    }
+    if call.positional > positional.len() && p.vararg.is_none() {
+        return false;
+    }
+    let named: Vec<&str> = p
+        .args
+        .iter()
+        .chain(p.kwonlyargs.iter())
+        .map(|a| a.parameter.name.id.as_str())
+        .collect();
+    if p.kwarg.is_none() && call.keywords.iter().any(|k| !named.contains(&k.as_str())) {
+        return false;
+    }
+    // Every parameter without a default gets a value.
+    let missing_positional = positional.iter().enumerate().any(|(i, a)| {
+        a.default.is_none()
+            && i >= call.positional
+            && !call.keywords.contains(&a.parameter.name.id.to_string())
+    });
+    let missing_keyword = p
+        .kwonlyargs
+        .iter()
+        .any(|a| a.default.is_none() && !call.keywords.contains(&a.parameter.name.id.to_string()));
+    !(missing_positional || missing_keyword)
+}
+
+/// Decorators that leave the signature as it is.
+fn plain_decorators(def: &StmtFunctionDef) -> bool {
+    def.decorator_list.iter().all(|d| {
+        let e = match &d.expression {
+            Expr::Call(c) => c.func.as_ref(),
+            e => e,
+        };
+        let name = match e {
+            Expr::Name(n) => n.id.as_str(),
+            Expr::Attribute(a) => a.attr.id.as_str(),
+            _ => "",
+        };
+        matches!(
+            name,
+            "staticmethod" | "classmethod" | "abstractmethod" | "override" | "overload"
+        )
+    })
+}
+
+fn is_static(def: &StmtFunctionDef) -> bool {
+    def.decorator_list
+        .iter()
+        .any(|d| matches!(&d.expression, Expr::Name(n) if n.id.as_str() == "staticmethod"))
+}
+
+/// Builtin types and their typing aliases: a call on a value of one goes
+/// to Python itself.
+const BUILTIN_TYPES: &[&str] = &[
+    "str",
+    "bytes",
+    "bytearray",
+    "int",
+    "float",
+    "bool",
+    "complex",
+    "dict",
+    "list",
+    "set",
+    "frozenset",
+    "tuple",
+    "Dict",
+    "List",
+    "Set",
+    "FrozenSet",
+    "Tuple",
+    "Mapping",
+    "MutableMapping",
+    "Sequence",
+    "MutableSequence",
+    "Iterable",
+    "Iterator",
+    "DefaultDict",
+    "OrderedDict",
+    "Counter",
+    "Deque",
+    "deque",
+    "defaultdict",
+];
+
+/// The class a parameter is annotated with, without `Optional[...]`,
+/// `X | None` or quotes: its dotted parts.
+fn annotated_class(annotation: &Expr) -> Option<Vec<String>> {
+    match annotation {
+        Expr::Name(n) => Some(vec![n.id.to_string()]),
+        Expr::Attribute(_) => {
+            let mut parts = Vec::new();
+            let mut cur = annotation;
+            loop {
+                match cur {
+                    Expr::Attribute(a) => {
+                        parts.push(a.attr.id.to_string());
+                        cur = &a.value;
+                    }
+                    Expr::Name(n) => {
+                        parts.push(n.id.to_string());
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            parts.reverse();
+            Some(parts)
+        }
+        Expr::StringLiteral(s) => {
+            let parsed = ruff_python_parser::parse_expression(s.value.to_str()).ok()?;
+            annotated_class(parsed.expr())
+        }
+        Expr::Subscript(sub) => {
+            let outer = annotated_class(&sub.value)?;
+            let last = outer.last()?.as_str();
+            if last == "Optional" {
+                return annotated_class(&sub.slice);
+            }
+            if last == "Annotated"
+                && let Expr::Tuple(t) = sub.slice.as_ref()
+            {
+                return annotated_class(t.elts.first()?);
+            }
+            // A generic class (`List[int]`, `Repo[T]`): the class itself.
+            if last != "Union" {
+                return Some(outer);
+            }
+            let Expr::Tuple(t) = sub.slice.as_ref() else {
+                return annotated_class(&sub.slice);
+            };
+            let non_none: Vec<&Expr> = t
+                .elts
+                .iter()
+                .filter(|e| !e.is_none_literal_expr())
+                .collect();
+            match non_none.as_slice() {
+                [one] => annotated_class(one),
+                _ => None,
+            }
+        }
+        Expr::BinOp(b) if b.op == ruff_python_ast::Operator::BitOr => {
+            match (
+                b.left.is_none_literal_expr(),
+                b.right.is_none_literal_expr(),
+            ) {
+                (true, false) => annotated_class(&b.right),
+                (false, true) => annotated_class(&b.left),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The class of a call's receiver, when it is a parameter of the calling
+/// function annotated with one.
+enum Receiver {
+    /// A builtin type (`str`, `dict`, `List[...]`).
+    Builtin,
+    /// A class of the analyzed code.
+    Analyzed,
+    /// A class from outside (`fastapi.Request`): its last name.
+    Outside(String),
+}
+
+fn receiver_class(snap: &PythonSnapshot, caller: &str, call: &Shape) -> Option<Receiver> {
+    let receiver = call.receiver.as_ref()?;
+    let (caller_def, _, _) = snap.function(caller)?;
+    let p = &caller_def.parameters;
+    let annotation = p
+        .posonlyargs
+        .iter()
+        .chain(&p.args)
+        .chain(&p.kwonlyargs)
+        .find(|a| a.parameter.name.id.as_str() == receiver)?
+        .parameter
+        .annotation
+        .as_deref()?;
+    let parts = annotated_class(annotation)?;
+    let module = crate::languages::python::eval::SimEnv::module_of(snap, caller)?;
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let is_class = |s: &str| {
+        snap.callables
+            .get(s)
+            .is_some_and(|c| c.kind == NodeKind::Class)
+    };
+    let full = match snap.enums.resolve(module, &refs) {
+        Some(full) => full,
+        None if parts.len() == 1 && BUILTIN_TYPES.contains(&parts[0].as_str()) => {
+            return Some(Receiver::Builtin);
+        }
+        // A class of the same module, or a name not known.
+        None => {
+            let local = format!("{module}.{}", parts.join("."));
+            return is_class(&local).then_some(Receiver::Analyzed);
+        }
+    };
+    if is_class(&full) {
+        return Some(Receiver::Analyzed);
+    }
+    // Something else of the analyzed code (a function, an alias): unknown.
+    if snap.callables.contains_key(&full) || snap.enums.has_module(&full) {
+        return None;
+    }
+    Some(Receiver::Outside(
+        full.rsplit('.').next().unwrap_or(&full).to_owned(),
+    ))
+}
+
+/// Whether a call that uses the name of `candidate` (a changed function or
+/// class, or a caller of one) may be a call of it in `snap`: the call fits
+/// its parameters, and its receiver can be an object with that method.
+fn may_call(
+    snap: &PythonSnapshot,
+    call: &Shape,
+    receiver: Option<&Receiver>,
+    candidate: &str,
+) -> bool {
+    let bare = candidate.split('#').next().unwrap_or(candidate);
+    let (def, skip_first, is_method, owner) = match snap.function(bare) {
+        Some((def, _, _)) => {
+            let is_method = snap.is_method(bare);
+            let owner = bare.rsplit_once('.').map(|(o, _)| o.to_owned());
+            (Some(def), is_method && !is_static(def), is_method, owner)
+        }
+        None => match snap.function(&format!("{bare}.__init__")) {
+            // A class: its constructor binds `self`.
+            Some((def, _, _)) => (Some(def), true, false, None),
+            None => (None, false, false, None),
+        },
+    };
+    if let Some(def) = def
+        && plain_decorators(def)
+        && !takes(def, skip_first && (call.attribute || !is_method), call)
+    {
+        return false;
+    }
+    match receiver {
+        None => true,
+        // A function or a class is not a method of an object.
+        Some(_) if !is_method => false,
+        Some(Receiver::Builtin) => false,
+        Some(Receiver::Analyzed) => true,
+        // A class from outside: only a subclass of it in the analyzed code
+        // has the method.
+        Some(Receiver::Outside(last)) => {
+            owner
+                .and_then(|o| snap.class(&o))
+                .is_some_and(|(class, module)| {
+                    class.arguments.as_ref().is_some_and(|args| {
+                        args.args.iter().any(|b| {
+                            module
+                                .text
+                                .get(std::ops::Range::<usize>::from(
+                                    ruff_text_size::Ranged::range(b),
+                                ))
+                                .is_some_and(|t| t.rsplit('.').next() == Some(last.as_str()))
+                        })
+                    })
+                })
+        }
+    }
+}
+
+/// Up to five names in backticks.
+fn listed(names: &BTreeSet<String>) -> String {
+    let mut text: Vec<String> = names.iter().take(5).map(|n| format!("`{n}`")).collect();
+    if names.len() > 5 {
+        text.push(format!("{} more", names.len() - 5));
+    }
+    text.join(", ")
+}
+
+/// Identifiers in `text` that are in `names`.
+fn mentioned(text: &str, names: &BTreeSet<String>) -> BTreeSet<String> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| names.contains(*w))
+        .map(str::to_owned)
+        .collect()
+}
+
+impl Coverage {
+    pub(super) fn new(
+        changed: &[ChangedSymbol],
+        impacts: &[Impact],
+        before: (&PythonSnapshot, &git::Snapshot),
+        after: (&PythonSnapshot, &git::Snapshot),
+        diagnostics: &[Diagnostic],
+    ) -> Coverage {
+        let mut reasons = Vec::new();
+        let mut notes = Vec::new();
+
+        // Names a call to a changed function or class, or to one of their
+        // callers, would use. Module bodies are not called.
+        let mut names = BTreeSet::new();
+        // Name -> the symbols a call by that name may be.
+        let mut candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut add = |symbol: &str, names: &mut BTreeSet<String>| {
+            let mut found = BTreeSet::new();
+            call_names(symbol, &mut found);
+            for n in found {
+                let target = if n == symbol.rsplit('.').next().unwrap_or(symbol) {
+                    symbol.to_owned()
+                } else {
+                    // `Owner` for `Owner.__init__`: the class.
+                    symbol
+                        .rsplit_once('.')
+                        .map_or(symbol, |(o, _)| o)
+                        .to_owned()
+                };
+                candidates.entry(n.clone()).or_default().insert(target);
+                names.insert(n);
+            }
+        };
+        for c in changed.iter().filter(|c| c.kind != NodeKind::Module) {
+            add(&c.symbol, &mut names);
+        }
+        for i in impacts {
+            for c in &i.callers {
+                add(&c.symbol, &mut names);
+            }
+        }
+        let changed_ids: BTreeSet<&str> = changed
+            .iter()
+            .flat_map(|c| [c.before_id.as_deref(), c.after_id.as_deref()])
+            .flatten()
+            .collect();
+
+        // Unresolved calls, once per call site (ids without the snapshot
+        // prefix, so a site of both snapshots counts once).
+        let site = |id: &str| id.get(2..).unwrap_or(id).to_owned();
+        let mut named: BTreeSet<String> = BTreeSet::new();
+        let mut named_as: BTreeSet<String> = BTreeSet::new();
+        let mut in_changed: BTreeSet<String> = BTreeSet::new();
+        let mut outside_in_changed: BTreeSet<String> = BTreeSet::new();
+        let mut other: BTreeSet<String> = BTreeSet::new();
+        let mut resolved: HashSet<&str> = HashSet::new();
+        for (snap, _) in [before, after] {
+            let modules = snap.modules_by_path();
+            let symbol_of: HashMap<&str, &str> = snap
+                .callables
+                .iter()
+                .map(|(s, c)| (c.id.as_str(), s.as_str()))
+                .collect();
+            for u in &snap.graph.unresolved_calls {
+                let id = site(&u.callsite.id);
+                let name = u
+                    .name
+                    .as_ref()
+                    .filter(|n| names.contains(*n) && !outside(&u.cause))
+                    .filter(|n| {
+                        // Generic names (`get`, `run`) match many calls on
+                        // values a framework fills: keep those that fit.
+                        let Some(call) = shape(&modules, u) else {
+                            return true;
+                        };
+                        let receiver = symbol_of
+                            .get(u.caller.as_str())
+                            .and_then(|caller| receiver_class(snap, caller, &call));
+                        candidates.get(n.as_str()).is_none_or(|all| {
+                            all.iter().any(|c| {
+                                [before.0, after.0].iter().any(|s| {
+                                    s.callables.contains_key(c.split('#').next().unwrap_or(c))
+                                        && may_call(s, &call, receiver.as_ref(), c)
+                                })
+                            })
+                        })
+                    });
+                if let Some(n) = name {
+                    named_as.insert(n.clone());
+                    named.insert(id);
+                } else if changed_ids.contains(u.caller.as_str()) {
+                    if lost_track(&u.cause) {
+                        in_changed.insert(id);
+                    } else {
+                        outside_in_changed.insert(id);
+                    }
+                } else {
+                    other.insert(id);
+                }
+            }
+            for e in snap
+                .graph
+                .edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Calls)
+            {
+                if let Some(c) = &e.callsite {
+                    resolved.insert(c.id.get(2..).unwrap_or(&c.id));
+                }
+            }
+        }
+        for set in [&mut in_changed, &mut outside_in_changed, &mut other] {
+            set.retain(|id| !named.contains(id));
+        }
+        outside_in_changed.retain(|id| !in_changed.contains(id));
+        other.retain(|id| !in_changed.contains(id) && !outside_in_changed.contains(id));
+        if !named.is_empty() {
+            reasons.push(format!(
+                "{} call site(s) with unresolved targets use the name of a changed function or of one of its callers ({}): they may be callers the analysis does not know",
+                named.len(),
+                listed(&named_as)
+            ));
+        }
+        if !in_changed.is_empty() {
+            reasons.push(format!(
+                "{} call site(s) in changed functions have targets PyCG could not narrow down: what they call is not known",
+                in_changed.len()
+            ));
+        }
+        if !outside_in_changed.is_empty() {
+            notes.push(format!(
+                "{} call site(s) in changed functions call values from outside the analyzed code or with no known value (such as parameters a framework fills); they are not followed",
+                outside_in_changed.len()
+            ));
+        }
+        if !other.is_empty() {
+            let unresolved: HashSet<String> = before
+                .0
+                .graph
+                .unresolved_calls
+                .iter()
+                .chain(&after.0.graph.unresolved_calls)
+                .map(|u| site(&u.callsite.id))
+                .collect();
+            let total = resolved.len() + unresolved.len();
+            let share = if total == 0 {
+                100.0
+            } else {
+                100.0 * resolved.len() as f64 / total as f64
+            };
+            notes.push(format!(
+                "{} other call site(s) have unresolved targets ({share:.0}% of call sites are resolved); none of them is in a changed function or uses the name of a changed function or of its callers",
+                other.len()
+            ));
+        }
+
+        // Files that could not be analyzed: changed ones hide the change,
+        // unchanged ones may hold callers when they use one of the names.
+        let mut unanalyzed: BTreeMap<String, Option<&'static str>> = BTreeMap::new();
+        for d in diagnostics
+            .iter()
+            .filter(|d| matches!(d.code, "RD101" | "RD102" | "RD103"))
+        {
+            if let Some(path) = &d.path {
+                unanalyzed.entry(path.clone()).or_insert(d.snapshot);
+            }
+        }
+        for (side, (_, snap)) in [("before", before), ("after", after)] {
+            for (path, _) in &snap.stats.skipped {
+                unanalyzed.entry(path.clone()).or_insert(Some(side));
+            }
+        }
+        let (mut changed_files, mut mentioning, mut unrelated) = (0usize, 0usize, 0usize);
+        let mut mentioned_names: BTreeSet<String> = BTreeSet::new();
+        for (path, side) in &unanalyzed {
+            if before.1.stats.objects.get(path) != after.1.stats.objects.get(path) {
+                changed_files += 1;
+                continue;
+            }
+            let snap = if *side == Some("before") {
+                before.1
+            } else {
+                after.1
+            };
+            let found = std::fs::read(snap.dir.path().join(path))
+                .map(|b| mentioned(&String::from_utf8_lossy(&b), &names))
+                .unwrap_or_default();
+            if found.is_empty() {
+                unrelated += 1;
+            } else {
+                mentioning += 1;
+                mentioned_names.extend(found);
+            }
+        }
+        if changed_files > 0 {
+            reasons.push(format!(
+                "{changed_files} Python file(s) changed by this comparison could not be analyzed (syntax error, encoding, nesting, link, submodule or size): changes in them are not known"
+            ));
+        }
+        if mentioning > 0 {
+            reasons.push(format!(
+                "{mentioning} Python file(s) that could not be analyzed use the name of a changed function or of one of its callers ({}): callers in them are not known",
+                listed(&mentioned_names)
+            ));
+        }
+        if unrelated > 0 {
+            notes.push(format!(
+                "{unrelated} unchanged Python file(s) could not be analyzed; none of them uses the name of a changed function or of its callers"
+            ));
+        }
+        Coverage { reasons, notes }
+    }
+}

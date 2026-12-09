@@ -90,6 +90,13 @@ impl PythonSnapshot {
                 if !closure.insert(f.clone()) {
                     continue;
                 }
+                // A nested entry runs its enclosing function first.
+                if let Some((owner, _)) = f.rsplit_once('.')
+                    && self.function(owner).is_some()
+                    && !closure.contains(owner)
+                {
+                    queue.push_back(owner.to_owned());
+                }
                 for (id, targets) in sites_by_fn.get(f.as_str()).into_iter().flatten() {
                     call_targets.insert((*id).clone(), (*targets).clone());
                     for t in targets.iter() {
@@ -289,8 +296,23 @@ impl PythonSnapshot {
             .filter(|(k, _)| !k[prefix.len()..].contains('.'))
             .map(|(_, r)| TextRange::new(TextSize::new(r[0]), TextSize::new(r[1])))
             .collect();
+        // Statements that change those names at import time, which a run
+        // repeats (`SPECS.update({...})`).
+        let updates: Vec<TextRange> = self
+            .enums
+            .module_updates
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .filter(|(k, _)| !k[prefix.len()..].contains('.'))
+            .flat_map(|(_, rs)| rs.iter())
+            .map(|r| TextRange::new(TextSize::new(r[0]), TextSize::new(r[1])))
+            .collect();
         let mut names = Names(Vec::new());
         for stmt in super::effective_body(&pm.ast.body) {
+            if updates.contains(&ruff_text_size::Ranged::range(stmt)) {
+                names.visit_stmt(stmt);
+                continue;
+            }
             let value = match stmt {
                 ruff_python_ast::Stmt::Assign(a) => Some(a.value.as_ref()),
                 ruff_python_ast::Stmt::AnnAssign(a) => a.value.as_deref(),
@@ -387,6 +409,10 @@ impl PythonSnapshot {
             if let Some(a) = pd.parameter.annotation.as_deref() {
                 names.visit_expr(a);
             }
+            // A default that builds an object (`highlighter=Highlighter()`).
+            if let Some(d) = pd.default.as_deref() {
+                names.visit_expr(d);
+            }
         }
         if let Some(r) = def.returns.as_deref() {
             names.visit_expr(r);
@@ -415,6 +441,7 @@ pub struct SimBundle {
     prefix: &'static str,
     modules: BTreeMap<String, ParsedModule>,
     scopes: Vec<Scope>,
+    scope_index: HashMap<String, usize>,
     call_targets: HashMap<String, Vec<String>>,
     methods: BTreeSet<String>,
     flow: FlowGraph,
@@ -443,6 +470,11 @@ impl SimBundle {
         let mut modules = BTreeMap::new();
         for m in data.modules {
             // A module that no longer parses is skipped: its functions report "no source".
+            // The command line bundles no module beyond the nesting limit; one
+            // from elsewhere must not reach the parser, which recurses.
+            if !super::nesting::within_limit(&m.text) {
+                continue;
+            }
             let Ok(parsed) = ruff_python_parser::parse_module(&m.text) else {
                 continue;
             };
@@ -457,7 +489,7 @@ impl SimBundle {
                 },
             );
         }
-        let scopes = data
+        let scopes: Vec<Scope> = data
             .scopes
             .into_iter()
             .map(|s| Scope {
@@ -477,6 +509,7 @@ impl SimBundle {
         Ok(SimBundle {
             prefix,
             modules,
+            scope_index: super::index_scopes(&scopes),
             scopes,
             call_targets: data.call_targets.into_iter().collect(),
             methods: data.methods.into_iter().collect(),
@@ -493,7 +526,7 @@ impl SimEnv for SimBundle {
     }
 
     fn function(&self, symbol: &str) -> Option<(&StmtFunctionDef, AnyNodeRef<'_>, &ParsedModule)> {
-        let scope = self.scopes.iter().find(|s| s.symbol == symbol)?;
+        let scope = &self.scopes[*self.scope_index.get(symbol)?];
         let module = self.modules.get(&scope.module)?;
         match scope_root(&module.ast, scope)? {
             root @ AnyNodeRef::StmtFunctionDef(def) => Some((def, root, module)),
@@ -518,10 +551,9 @@ impl SimEnv for SimBundle {
     }
 
     fn module_of(&self, symbol: &str) -> Option<&str> {
-        self.scopes
-            .iter()
-            .find(|s| s.symbol == symbol)
-            .map(|s| s.module.as_str())
+        self.scope_index
+            .get(symbol)
+            .map(|&i| self.scopes[i].module.as_str())
     }
 
     fn parsed_module(&self, name: &str) -> Option<&ParsedModule> {

@@ -59,7 +59,7 @@ pub enum Lit {
 
 impl Lit {
     /// A fresh value (containers are new objects on every read).
-    fn value(&self) -> Value {
+    pub fn value(&self) -> Value {
         match self {
             Lit::None => Value::None,
             Lit::Bool(b) => Value::Bool(*b),
@@ -181,6 +181,25 @@ pub struct EnumIndex {
     /// import time (`@registry.add`, `setup()`): not computed.
     #[serde(default)]
     pub module_changed: std::collections::BTreeSet<String>,
+    /// Top-level statements of a module that change, after binding it, a
+    /// name of `module_exprs` or `module_objects` (`SPECS.update({...})`):
+    /// their byte ranges in order, which a run executes after computing it.
+    #[serde(default)]
+    pub module_updates: BTreeMap<String, Vec<[u32; 2]>>,
+    /// Module names assigned once whose object only gets attributes stored
+    /// on it at import time (`settings.KEY = ...`): built, with those
+    /// attributes unknown.
+    #[serde(default)]
+    pub module_stored: BTreeMap<String, Vec<String>>,
+    /// Module names bound more than once at import time, each time to a
+    /// literal or a value from outside the analyzed code (`client = None`,
+    /// then `if URL: client = create_client(URL)`; `try: import redis;
+    /// HAS_REDIS = True` / `except ImportError: HAS_REDIS = False`): which
+    /// binding applies depends on the environment, so the name is a value
+    /// from outside. The digest of the binding statements' text tells two
+    /// versions' values apart when that code differs.
+    #[serde(default)]
+    pub module_external: BTreeMap<String, String>,
     /// Dotted names of the analyzed modules (modules as values).
     #[serde(default)]
     pub modules: std::collections::BTreeSet<String>,
@@ -213,6 +232,17 @@ pub enum RecordKind {
 pub enum FieldDefault {
     Required,
     Literal(Lit),
+    /// `field(default_factory=time.time)`: the dotted name of the callable,
+    /// called with no arguments for each object.
+    Factory(String),
+    /// `field(default_factory=lambda: deque(maxlen=20))`: the lambda's
+    /// range in `module`; its body is evaluated in the module's scope for
+    /// each object.
+    Lambda {
+        module: String,
+        start: u32,
+        end: u32,
+    },
     Opaque,
 }
 
@@ -252,14 +282,21 @@ pub struct RecordDef {
     /// Decorated with `functools.total_ordering`.
     #[serde(default)]
     pub total_ordering: bool,
-    /// More than one base class: `bases` follows only the first, so the
-    /// method resolution order of `super()` is not modeled.
+    /// More than one base class of its own.
     #[serde(default)]
     pub multiple_bases: bool,
+    /// `bases` is the method resolution order (C3) after the class itself;
+    /// when false it follows only the first base of each class.
+    #[serde(default)]
+    pub mro: bool,
     /// A builtin exception base (`class ParseError(ValueError)`), own or
     /// inherited.
     #[serde(default)]
     pub exception_base: Option<String>,
+    /// Class decorators the index does not understand, by name, each with
+    /// whether it is called (`@register("x")`): they may replace methods.
+    #[serde(default)]
+    pub class_decorators: Vec<(String, bool)>,
     /// Class-body aliases of methods (`__radd__ = __add__`).
     #[serde(default)]
     pub method_aliases: BTreeMap<String, String>,
@@ -289,6 +326,22 @@ pub struct RecordDef {
     /// attributes.
     #[serde(default)]
     pub slots: bool,
+    /// Annotations of a plain class body without `ClassVar` (`email: str`
+    /// in a pydantic model): the declared kinds of its attributes, source
+    /// text by name, for exploration and for the fields a pydantic model's
+    /// `__init__` sets.
+    #[serde(default)]
+    pub annotations: BTreeMap<String, String>,
+}
+
+impl RecordDef {
+    /// A dataclass whose body defines `__init__`: `dataclasses` keeps that
+    /// method and generates none, so objects are built by it (and no
+    /// `__post_init__` runs), while `==`, `repr` and `fields()` still
+    /// follow the fields.
+    pub fn own_init(&self) -> bool {
+        self.kind == RecordKind::Dataclass && !self.attrs && self.methods.contains_key("__init__")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -370,10 +423,12 @@ fn abc_abstract_methods(name: &str) -> Option<&'static [&'static str]> {
 /// Dunder methods whose presence changes behavior the evaluator models
 /// itself (comparison, truthiness, attribute access, arithmetic...).
 fn behavior_dunder(name: &str) -> bool {
-    // Attribute protocol and object creation change what every access means.
+    // Attribute protocol and object creation change what every access means
+    // (`__getattr__` only answers what the usual lookup does not find, and
+    // is called then).
     matches!(
         name,
-        "__getattr__" | "__getattribute__" | "__setattr__" | "__delattr__" | "__new__"
+        "__getattribute__" | "__setattr__" | "__delattr__" | "__new__"
     )
 }
 
@@ -390,31 +445,164 @@ struct Stores {
     unsafe_names: std::collections::BTreeSet<String>,
     /// Names some function declares `global`.
     globals: std::collections::BTreeSet<String>,
-    /// Names whose object may change: attribute stores (`app.x = 1`),
-    /// decorators (`@registry.add`) and method calls run at import time.
-    changed: std::collections::BTreeSet<String>,
+    /// What may change objects at import time: attribute stores (`app.x =
+    /// 1`), decorators (`@registry.add`) and method calls run then.
+    changed: Vec<Touch>,
     /// Bare names called at import time (module level, class bodies,
     /// decorators).
     import_calls: std::collections::BTreeSet<String>,
-    /// Names a module-level function calls methods on, by function.
-    fn_receivers: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// What a module-level function may change, by function.
+    fn_receivers: BTreeMap<String, Vec<Touch>>,
     current_fn: Option<String>,
+    /// Module-level classes, with the plain names of their bases.
+    classes: BTreeMap<String, Vec<String>>,
+    /// What a method of a module-level class may change, by
+    /// `Class.method`.
+    method_receivers: BTreeMap<String, Vec<Touch>>,
+    /// Attributes a method uses on its first parameter, by `Class.method`.
+    self_attrs: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Methods that pass their first parameter on (`register(self)`).
+    escapes: std::collections::BTreeSet<String>,
+    /// `Class.method` and the name of its first parameter, in a method.
+    current_method: Option<(String, String)>,
+    /// Module names assigned an object of a module-level class
+    /// (`pool = Pool()`), with that class.
+    instances: BTreeMap<String, String>,
+    /// Reads of a name, and reads of it as the base of an attribute, at
+    /// import time (`None`) or in a module-level function or class: one
+    /// read other than as a base (`register(pool)`, `with pool:`) may run
+    /// any method of the object.
+    reads: BTreeMap<(Option<String>, String), (u32, u32)>,
     depth: u32,
     fn_depth: u32,
 }
 
-impl Stores {
-    /// An attribute or item store into `root`: at import time it changes
-    /// the object; in a function, when that function runs at import time.
-    fn store_root(&mut self, root: &str) {
-        if self.fn_depth == 0 {
-            self.changed.insert(root.to_owned());
-        } else if let Some(f) = &self.current_fn {
-            self.fn_receivers
-                .entry(f.clone())
-                .or_default()
-                .insert(root.to_owned());
+/// A change, or a method call that may be one, to an object reached from
+/// a name: `parts` is the dotted receiver (`["cfg", "settings"]` of
+/// `cfg.settings.x = 1`, only the first name when it is not a plain dotted
+/// chain), `method` the method called on it (`None`: a store, a decorator
+/// or a call on something reached from it), `stored` the attribute stored
+/// into a plain name (`cfg.X = 1`, which rebinds `X` of module `cfg`).
+#[derive(Clone, Debug)]
+struct Touch {
+    parts: Vec<String>,
+    method: Option<String>,
+    stored: Option<String>,
+}
+
+impl Touch {
+    fn of(receiver: &Expr, method: Option<&str>, stored: Option<&str>) -> Option<Touch> {
+        match dotted(receiver) {
+            Some(parts) => Some(Touch {
+                parts: parts.iter().map(|p| (*p).to_owned()).collect(),
+                method: method.map(str::to_owned),
+                stored: stored.map(str::to_owned),
+            }),
+            None => root_name(receiver).map(|r| Touch {
+                parts: vec![r.to_owned()],
+                method: None,
+                stored: None,
+            }),
         }
+    }
+
+    fn name(name: &str) -> Touch {
+        Touch {
+            parts: vec![name.to_owned()],
+            method: None,
+            stored: None,
+        }
+    }
+
+    fn root(&self) -> &str {
+        &self.parts[0]
+    }
+}
+
+impl Stores {
+    /// A change at import time, or in a function, when that function runs
+    /// at import time.
+    fn touch(&mut self, t: Option<Touch>) {
+        let Some(t) = t else { return };
+        if self.fn_depth == 0 {
+            self.changed.push(t);
+        } else if let Some((m, _)) = &self.current_method {
+            self.method_receivers.entry(m.clone()).or_default().push(t);
+        } else if let Some(f) = &self.current_fn {
+            self.fn_receivers.entry(f.clone()).or_default().push(t);
+        }
+    }
+
+    /// The module-level class `class` and its bases defined in the module.
+    fn class_chain(&self, class: &str) -> Vec<String> {
+        let mut chain = vec![class.to_owned()];
+        let mut i = 0;
+        while i < chain.len() {
+            for b in self.classes.get(&chain[i]).into_iter().flatten() {
+                if self.classes.contains_key(b) && !chain.contains(b) {
+                    chain.push(b.clone());
+                }
+            }
+            i += 1;
+        }
+        chain
+    }
+
+    /// What any method of `class` (or of its bases in the module) may
+    /// change.
+    fn all_method_touches(&self, class: &str) -> Vec<Touch> {
+        let mut out = Vec::new();
+        for c in self.class_chain(class) {
+            let prefix = format!("{c}.");
+            for (k, t) in &self.method_receivers {
+                if k.starts_with(&prefix) && !k[prefix.len()..].contains('.') {
+                    out.extend(t.iter().cloned());
+                }
+            }
+            out.extend(self.fn_receivers.get(&c).into_iter().flatten().cloned());
+        }
+        out
+    }
+
+    /// What building an object of `class` may change: its constructor
+    /// methods and the methods they use on `self`, or every method when one
+    /// of those passes `self` on.
+    fn construction_touches(&self, class: &str) -> Vec<Touch> {
+        let chain = self.class_chain(class);
+        let mut todo: Vec<String> = ["__new__", "__init__", "__post_init__"]
+            .map(str::to_owned)
+            .to_vec();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        while let Some(m) = todo.pop() {
+            if !seen.insert(m.clone()) {
+                continue;
+            }
+            for c in &chain {
+                let key = format!("{c}.{m}");
+                if self.escapes.contains(&key) {
+                    return self.all_method_touches(class);
+                }
+                out.extend(
+                    self.method_receivers
+                        .get(&key)
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                );
+                todo.extend(self.self_attrs.get(&key).into_iter().flatten().cloned());
+            }
+        }
+        // Nested classes and other definitions in the class body.
+        for c in &chain {
+            out.extend(self.fn_receivers.get(c).into_iter().flatten().cloned());
+        }
+        out
+    }
+
+    /// Whether something at import time may change what `name` holds.
+    fn changes(&self, name: &str) -> bool {
+        self.changed.iter().any(|t| t.root() == name)
     }
 }
 
@@ -433,6 +621,20 @@ fn root_name(mut e: &Expr) -> Option<&str> {
 
 impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        // `pool = Pool()` at module level.
+        if self.depth == 0 {
+            let bound = match stmt {
+                Stmt::Assign(a) if a.targets.len() == 1 => Some((&a.targets[0], Some(&*a.value))),
+                Stmt::AnnAssign(a) => Some((&*a.target, a.value.as_deref())),
+                _ => None,
+            };
+            if let Some((Expr::Name(t), Some(Expr::Call(c)))) = bound
+                && let Expr::Name(f) = c.func.as_ref()
+                && self.classes.contains_key(f.id.as_str())
+            {
+                self.instances.insert(t.id.to_string(), f.id.to_string());
+            }
+        }
         match stmt {
             Stmt::Global(g) => {
                 self.unsafe_names
@@ -443,7 +645,7 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
             Stmt::Delete(d) => {
                 for t in &d.targets {
                     if let Expr::Name(n) = t {
-                        self.changed.insert(n.id.to_string());
+                        self.changed.push(Touch::name(n.id.as_str()));
                         self.unsafe_names.insert(n.id.to_string());
                     }
                 }
@@ -475,7 +677,12 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
                         e = &c.func;
                     }
                     if let Some(parts) = dotted(e) {
-                        self.changed.insert(parts[0].to_owned());
+                        // `@router.get(...)` registers on `router`.
+                        let receiver = match e {
+                            Expr::Attribute(a) => a.value.as_ref(),
+                            other => other,
+                        };
+                        self.changed.extend(Touch::of(receiver, None, None));
                         if parts.len() == 1 {
                             self.import_calls.insert(parts[0].to_owned());
                         }
@@ -483,15 +690,42 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
                 }
                 let is_fn = matches!(stmt, Stmt::FunctionDef(_));
                 let saved_fn = self.current_fn.clone();
+                let saved_method = self.current_method.clone();
                 if self.depth == 0 {
                     let name = match stmt {
                         Stmt::FunctionDef(f) => f.name.id.to_string(),
                         Stmt::ClassDef(c) => c.name.id.to_string(),
                         _ => unreachable!(),
                     };
+                    if let Stmt::ClassDef(c) = stmt {
+                        let bases = c
+                            .bases()
+                            .iter()
+                            .filter_map(|b| match b {
+                                Expr::Name(n) => Some(n.id.to_string()),
+                                _ => None,
+                            })
+                            .collect();
+                        self.classes.insert(name.clone(), bases);
+                    }
                     // Methods run when the class is used at import time.
                     self.current_fn = Some(name.clone());
                     *self.counts.entry(name).or_default() += 1;
+                } else if self.depth == 1
+                    && self.current_method.is_none()
+                    && let Stmt::FunctionDef(f) = stmt
+                    && let Some(class) = &self.current_fn
+                    && self.classes.contains_key(class)
+                {
+                    // A method of a module-level class, kept apart: building
+                    // an object runs only some of them.
+                    let this = f
+                        .parameters
+                        .iter()
+                        .next()
+                        .map(|p| p.name().to_string())
+                        .unwrap_or_default();
+                    self.current_method = Some((format!("{class}.{}", f.name.id), this));
                 }
                 self.depth += 1;
                 self.fn_depth += u32::from(is_fn);
@@ -499,6 +733,7 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
                 self.fn_depth -= u32::from(is_fn);
                 self.depth -= 1;
                 self.current_fn = saved_fn;
+                self.current_method = saved_method;
                 return;
             }
             _ => {}
@@ -513,21 +748,47 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
         {
             *self.counts.entry(n.id.to_string()).or_default() += 1;
         }
+        // How names are read, for objects built at import time.
+        let context = if self.fn_depth == 0 {
+            None
+        } else {
+            self.current_fn.clone()
+        };
+        match expr {
+            Expr::Name(n) if n.ctx == ast::ExprContext::Load => {
+                self.reads.entry((context, n.id.to_string())).or_default().0 += 1;
+            }
+            Expr::Attribute(a) => {
+                if let Expr::Name(n) = a.value.as_ref() {
+                    self.reads.entry((context, n.id.to_string())).or_default().1 += 1;
+                }
+            }
+            _ => {}
+        }
+        // What a method uses on `self`, and whether it passes `self` on.
+        let mut on_self = false;
+        if let Some((key, this)) = &self.current_method {
+            match expr {
+                Expr::Attribute(a) if matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == this) =>
+                {
+                    on_self = true;
+                    self.self_attrs
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(a.attr.id.to_string());
+                }
+                Expr::Name(n) if n.id.as_str() == this && n.ctx == ast::ExprContext::Load => {
+                    self.escapes.insert(key.clone());
+                }
+                _ => {}
+            }
+        }
         // Method calls run at import time change their receiver; those in
         // a function change it when the function runs at import time.
         if let Expr::Call(c) = expr {
             match c.func.as_ref() {
                 Expr::Attribute(a) => {
-                    if let Some(root) = root_name(&a.value) {
-                        if self.fn_depth == 0 {
-                            self.changed.insert(root.to_owned());
-                        } else if let Some(f) = &self.current_fn {
-                            self.fn_receivers
-                                .entry(f.clone())
-                                .or_default()
-                                .insert(root.to_owned());
-                        }
-                    }
+                    self.touch(Touch::of(&a.value, Some(a.attr.id.as_str()), None));
                 }
                 Expr::Name(n) if self.fn_depth == 0 => {
                     self.import_calls.insert(n.id.to_string());
@@ -538,14 +799,10 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
         // A container changed in place anywhere is not a constant.
         match expr {
             Expr::Attribute(a) if a.ctx != ast::ExprContext::Load => {
-                if let Some(root) = root_name(&a.value) {
-                    self.store_root(root);
-                }
+                self.touch(Touch::of(&a.value, None, Some(a.attr.id.as_str())));
             }
             Expr::Subscript(s) if s.ctx != ast::ExprContext::Load => {
-                if let Some(root) = root_name(&s.value) {
-                    self.store_root(root);
-                }
+                self.touch(Touch::of(&s.value, None, None));
                 if let Expr::Name(n) = s.value.as_ref() {
                     self.unsafe_names.insert(n.id.to_string());
                 }
@@ -574,6 +831,10 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
                 }
             }
             _ => {}
+        }
+        // `self.x`: its only part is `self`, which is not passed on here.
+        if on_self {
+            return;
         }
         ruff_python_ast::visitor::walk_expr(self, expr);
     }
@@ -1020,24 +1281,742 @@ fn module_constants_with(
     out
 }
 
-/// Names some module may change the object of at import time (attribute
-/// and item stores, method calls and decorators run at import time, also
-/// inside functions or classes used then), or rebinds (`global`, `del`): a
-/// name imported elsewhere can be changed there.
-fn changed_names(m: &ParsedModule) -> std::collections::BTreeSet<String> {
+/// The module-level name a top-level statement changes in place in a way
+/// a run can repeat: `X.method(...)`, `X[key] = value`, or a `try` of only
+/// such statements on one name whose handlers only `pass`.
+fn updated_name(stmt: &Stmt) -> Option<&str> {
+    match stmt {
+        Stmt::Expr(e) => match e.value.as_ref() {
+            Expr::Call(c) => match c.func.as_ref() {
+                Expr::Attribute(a) => match a.value.as_ref() {
+                    Expr::Name(n) => Some(n.id.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        },
+        Stmt::Assign(a) => match a.targets.as_slice() {
+            [Expr::Subscript(s)] => match s.value.as_ref() {
+                Expr::Name(n) => Some(n.id.as_str()),
+                _ => None,
+            },
+            _ => None,
+        },
+        Stmt::Try(t)
+            if !t.body.is_empty()
+                && t.orelse.is_empty()
+                && t.finalbody.is_empty()
+                && !t.is_star
+                && t.handlers.iter().all(|h| {
+                    let ast::ExceptHandler::ExceptHandler(h) = h;
+                    h.body.iter().all(|s| matches!(s, Stmt::Pass(_)))
+                }) =>
+        {
+            let names: Vec<&str> = t.body.iter().map(updated_name).collect::<Option<_>>()?;
+            let first = *names.first()?;
+            names.iter().all(|n| *n == first).then_some(first)
+        }
+        _ => None,
+    }
+}
+
+/// Top-level statements of module `m` that change, after binding it, a
+/// name the module binds once to a dict, list or set display, a
+/// comprehension, or an object of a class or factory of the analyzed code
+/// (`SPECS = {...}` then `SPECS.update({...})`; `limiter = Limiter()` then
+/// `limiter.cleanup()`): by name, their byte ranges in order. A run
+/// computes the name, then runs these as the import does (`modules`: the
+/// modules of the analyzed code).
+fn import_updates(
+    m: &ParsedModule,
+    aliases: &BTreeMap<String, String>,
+    modules: &std::collections::BTreeSet<String>,
+) -> BTreeMap<String, Vec<[u32; 2]>> {
     use ruff_python_ast::visitor::Visitor;
+    let body = super::effective_body(&m.ast.body);
     let mut stores = Stores::default();
-    for stmt in super::effective_body(&m.ast.body) {
+    for stmt in &body {
         stores.visit_stmt(stmt);
     }
-    let mut out = stores.changed;
-    out.extend(stores.globals);
-    for f in &stores.import_calls {
-        if let Some(r) = stores.fn_receivers.get(f) {
-            out.extend(r.iter().cloned());
+    let analyzed = |target: &str| {
+        let mut t = target;
+        while let Some((prefix, _)) = t.rsplit_once('.') {
+            if modules.contains(prefix) {
+                return true;
+            }
+            t = prefix;
+        }
+        false
+    };
+    let updatable = |value: &Expr| match value {
+        Expr::Dict(_)
+        | Expr::List(_)
+        | Expr::Set(_)
+        | Expr::DictComp(_)
+        | Expr::ListComp(_)
+        | Expr::SetComp(_) => true,
+        Expr::Call(c) => dotted(&c.func).is_some_and(|p| match aliases.get(p[0]) {
+            Some(target) => analyzed(target),
+            None => matches!(p.as_slice(), ["dict" | "list" | "set"]),
+        }),
+        _ => false,
+    };
+    let mut bound = std::collections::BTreeSet::new();
+    let mut out: BTreeMap<String, Vec<[u32; 2]>> = BTreeMap::new();
+    for stmt in body {
+        let binding = match stmt {
+            Stmt::Assign(a) => match a.targets.as_slice() {
+                [Expr::Name(n)] => Some((n.id.as_str(), a.value.as_ref())),
+                _ => None,
+            },
+            Stmt::AnnAssign(a) => match (a.target.as_ref(), &a.value) {
+                (Expr::Name(n), Some(v)) => Some((n.id.as_str(), v.as_ref())),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((name, value)) = binding {
+            if stores.counts.get(name) == Some(&1)
+                && !stores.globals.contains(name)
+                && updatable(value)
+            {
+                bound.insert(name);
+            }
+            continue;
+        }
+        if let Some(name) = updated_name(stmt)
+            && bound.contains(name)
+        {
+            let r = ruff_text_size::Ranged::range(stmt);
+            out.entry(name.to_owned())
+                .or_default()
+                .push([u32::from(r.start()), u32::from(r.end())]);
         }
     }
     out
+}
+
+/// What all modules change at import time (see `changed_names`), with
+/// names re-exported by a module (`from .config import settings` in a
+/// package) followed to where they are bound.
+fn changed_everywhere(
+    modules: &BTreeMap<String, ParsedModule>,
+    aliases: &BTreeMap<&String, BTreeMap<String, String>>,
+    names: &std::collections::BTreeSet<String>,
+) -> Changed {
+    let mut out: Changed = BTreeMap::new();
+    for (name, m) in modules {
+        let stars: Vec<String> = super::effective_body(&m.ast.body)
+            .into_iter()
+            .filter_map(|stmt| match stmt {
+                Stmt::ImportFrom(f) if f.names.iter().any(|a| a.name.id.as_str() == "*") => {
+                    absolute(
+                        name,
+                        is_package(m),
+                        f.level,
+                        f.module.as_ref().map(|x| x.id.as_str()),
+                    )
+                }
+                _ => None,
+            })
+            .collect();
+        for (mut full, method) in changed_names(name, m, &aliases[name], &stars, names) {
+            for _ in 0..8 {
+                let entry = out
+                    .entry(full.clone())
+                    .or_insert_with(|| Some(Default::default()));
+                match (&method, entry.as_mut()) {
+                    (Some(meth), Some(set)) => {
+                        set.insert(meth.clone());
+                    }
+                    (None, _) => *entry = None,
+                    (Some(_), None) => {}
+                }
+                let Some((module, local)) = full.rsplit_once('.') else {
+                    break;
+                };
+                match modules
+                    .get_key_value(module)
+                    .and_then(|(k, _)| aliases.get(k))
+                    .and_then(|a| a.get(local))
+                {
+                    Some(next) if *next != full => full = next.clone(),
+                    _ => break,
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Module names, by full symbol, whose object module `name` may change at
+/// import time (attribute and item stores, method calls and decorators run
+/// at import time, also inside functions or classes used then), or rebinds
+/// (`global`, `del`). A name imported from another module is changed there
+/// (`aliases`: the module's imports and own names; `stars`: the modules it
+/// imports `*` from). Each maps to the methods called directly on it, or to
+/// `None` when something else may change it.
+fn changed_names(
+    name: &str,
+    m: &ParsedModule,
+    aliases: &BTreeMap<String, String>,
+    stars: &[String],
+    modules: &std::collections::BTreeSet<String>,
+) -> Vec<(String, Option<String>)> {
+    use ruff_python_ast::visitor::Visitor;
+    // Statements a run repeats after computing the name they change: only
+    // what they compute from may change something else.
+    fn visit_update(stores: &mut Stores, stmt: &Stmt) {
+        match stmt {
+            Stmt::Expr(e) => {
+                if let Expr::Call(c) = e.value.as_ref() {
+                    for a in &c.arguments.args {
+                        stores.visit_expr(a);
+                    }
+                    for k in &c.arguments.keywords {
+                        stores.visit_expr(&k.value);
+                    }
+                }
+            }
+            Stmt::Assign(a) => {
+                if let [Expr::Subscript(s)] = a.targets.as_slice() {
+                    stores.visit_expr(&s.slice);
+                }
+                stores.visit_expr(&a.value);
+            }
+            Stmt::Try(t) => t.body.iter().for_each(|s| visit_update(stores, s)),
+            _ => {}
+        }
+    }
+    let updates: std::collections::BTreeSet<[u32; 2]> = import_updates(m, aliases, modules)
+        .into_values()
+        .flatten()
+        .collect();
+    let mut stores = Stores::default();
+    // Names whose methods those statements call.
+    let mut updated = Vec::new();
+    for stmt in super::effective_body(&m.ast.body) {
+        let r = ruff_text_size::Ranged::range(stmt);
+        if updates.contains(&[u32::from(r.start()), u32::from(r.end())]) {
+            visit_update(&mut stores, stmt);
+            updated.extend(updated_name(stmt).map(str::to_owned));
+        } else {
+            stores.visit_stmt(stmt);
+        }
+    }
+    let mut touches = std::mem::take(&mut stores.changed);
+    touches.extend(stores.globals.iter().map(|g| Touch::name(g)));
+    for f in &stores.import_calls {
+        if let Some(r) = stores.fn_receivers.get(f) {
+            touches.extend(r.iter().cloned());
+        }
+        // Building an object runs its constructor methods.
+        if stores.classes.contains_key(f) {
+            touches.extend(stores.construction_touches(f));
+        }
+    }
+    // A method called at import time on a module-level class or on an
+    // object built from one (`pool.start()`): any of its methods may run.
+    let mut used = std::collections::BTreeSet::new();
+    let passed = stores
+        .reads
+        .iter()
+        .filter(|((at, _), (all, bases))| {
+            all > bases && at.as_ref().is_none_or(|f| stores.import_calls.contains(f))
+        })
+        .map(|((_, name), _)| name.clone());
+    let seeds: Vec<String> = updated.into_iter().chain(passed).collect();
+    for name in seeds {
+        if let Some(c) = stores.instances.get(&name).cloned()
+            && used.insert(c.clone())
+        {
+            touches.extend(stores.all_method_touches(&c));
+        }
+    }
+    let mut i = 0;
+    while i < touches.len() {
+        let root = touches[i].root();
+        let class = if stores.classes.contains_key(root) {
+            Some(root.to_owned())
+        } else {
+            stores.instances.get(root).cloned()
+        };
+        if let Some(c) = class
+            && used.insert(c.clone())
+        {
+            touches.extend(stores.all_method_touches(&c));
+        }
+        i += 1;
+    }
+    let mut out = Vec::new();
+    for t in touches {
+        let head = t.root();
+        // A method called on the name itself, or an attribute stored on it
+        // (`settings.KEY = ...`, written `=KEY`).
+        let direct = |rest: usize| match (&t.method, &t.stored) {
+            _ if rest != 0 => None,
+            (Some(m), None) => Some(m.clone()),
+            (None, Some(attr)) => Some(format!("{STORED}{attr}")),
+            _ => None,
+        };
+        match aliases.get(head) {
+            // A module of the analyzed code (`import pkg.config as cfg`):
+            // the name after the longest module prefix.
+            Some(target) if modules.contains(target) => {
+                let mut base = target.clone();
+                let mut i = 1;
+                while i < t.parts.len() && modules.contains(&format!("{base}.{}", t.parts[i])) {
+                    base = format!("{base}.{}", t.parts[i]);
+                    i += 1;
+                }
+                if let Some(n) = t.parts.get(i) {
+                    out.push((format!("{base}.{n}"), direct(t.parts.len() - i - 1)));
+                } else if let Some(n) = &t.stored {
+                    out.push((format!("{base}.{n}"), None));
+                }
+            }
+            alias => {
+                let m = direct(t.parts.len() - 1);
+                if let Some(target) = alias {
+                    out.push((target.clone(), m.clone()));
+                }
+                out.push((format!("{name}.{head}"), m.clone()));
+                if alias.is_none() {
+                    for s in stars {
+                        out.push((format!("{s}.{head}"), m.clone()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Methods of `dict`, `list`, `set` and `frozenset` that do not change
+/// the object they are called on.
+const READING_METHODS: &[&str] = &[
+    "get",
+    "keys",
+    "items",
+    "values",
+    "copy",
+    "count",
+    "index",
+    "union",
+    "intersection",
+    "difference",
+    "symmetric_difference",
+    "issubset",
+    "issuperset",
+    "isdisjoint",
+    "__contains__",
+    "__len__",
+    "__getitem__",
+    "__iter__",
+];
+
+/// Whether calling `methods` on the value of `value` leaves that value as
+/// it was: it is immutable (strings, numbers, tuples, compiled patterns,
+/// paths: `DATA_DIR.mkdir()` changes the disk, not the path), or a dict,
+/// list or set built by a literal or a comprehension and the methods only
+/// read it. `bound` gives the expressions of other names the module
+/// assigns once.
+fn harmless_calls(
+    value: &Expr,
+    methods: &std::collections::BTreeSet<String>,
+    aliases: &BTreeMap<String, String>,
+    bound: &BTreeMap<&str, &Expr>,
+) -> bool {
+    if immutable_value(value, aliases, bound, 0) {
+        return true;
+    }
+    let container = match value {
+        Expr::Dict(_)
+        | Expr::List(_)
+        | Expr::Set(_)
+        | Expr::DictComp(_)
+        | Expr::ListComp(_)
+        | Expr::SetComp(_) => true,
+        Expr::Call(c) => {
+            dotted(&c.func).is_some_and(|p| matches!(p.as_slice(), ["dict" | "list" | "set"]))
+                && !aliases.contains_key("dict")
+                && !aliases.contains_key("list")
+                && !aliases.contains_key("set")
+        }
+        _ => false,
+    };
+    container
+        && methods
+            .iter()
+            .all(|m| READING_METHODS.contains(&m.as_str()))
+}
+
+/// Whether `e` gives an immutable value: a literal, a tuple of such, a
+/// compiled pattern (`re.compile`), a path (`pathlib.Path(...)`, its
+/// `/`, `.parent`, `.resolve()` and the like), or a name the module binds
+/// once to one of these.
+fn immutable_value(
+    e: &Expr,
+    aliases: &BTreeMap<String, String>,
+    bound: &BTreeMap<&str, &Expr>,
+    depth: u8,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let full = |f: &Expr| -> Option<String> {
+        let parts = dotted(f)?;
+        let base = aliases.get(parts[0])?;
+        Some(
+            std::iter::once(base.as_str())
+                .chain(parts[1..].iter().copied())
+                .collect::<Vec<_>>()
+                .join("."),
+        )
+    };
+    let again = |e: &Expr| immutable_value(e, aliases, bound, depth + 1);
+    match e {
+        Expr::StringLiteral(_)
+        | Expr::BytesLiteral(_)
+        | Expr::NumberLiteral(_)
+        | Expr::BooleanLiteral(_)
+        | Expr::NoneLiteral(_)
+        | Expr::FString(_) => true,
+        Expr::Tuple(t) => t.elts.iter().all(again),
+        Expr::Name(n) => match n.id.as_str() {
+            "__file__" | "__name__" => true,
+            id => bound.get(id).is_some_and(|v| again(v)),
+        },
+        Expr::BinOp(b) => {
+            matches!(
+                b.op,
+                ast::Operator::Div | ast::Operator::Add | ast::Operator::Mod | ast::Operator::Mult
+            ) && again(&b.left)
+                && again(&b.right)
+        }
+        Expr::Attribute(a) => {
+            matches!(
+                a.attr.id.as_str(),
+                "parent" | "name" | "stem" | "suffix" | "anchor"
+            ) && again(&a.value)
+        }
+        Expr::Subscript(s) => {
+            matches!(s.value.as_ref(), Expr::Attribute(a) if a.attr.id.as_str() == "parents" && again(&a.value))
+                && matches!(s.slice.as_ref(), Expr::NumberLiteral(_))
+        }
+        Expr::Call(c) => match c.func.as_ref() {
+            Expr::Attribute(a)
+                if matches!(
+                    a.attr.id.as_str(),
+                    "resolve"
+                        | "expanduser"
+                        | "absolute"
+                        | "with_suffix"
+                        | "with_name"
+                        | "with_stem"
+                        | "joinpath"
+                        | "relative_to"
+                        | "lower"
+                        | "upper"
+                        | "strip"
+                        | "lstrip"
+                        | "rstrip"
+                        | "replace"
+                        | "format"
+                ) && again(&a.value) =>
+            {
+                true
+            }
+            f => {
+                full(f).is_some_and(|f| {
+                    matches!(
+                        f.as_str(),
+                        "re.compile"
+                            | "pathlib.Path"
+                            | "pathlib.PurePath"
+                            | "pathlib.PosixPath"
+                            | "pathlib.PurePosixPath"
+                            | "pathlib.WindowsPath"
+                            | "pathlib.PureWindowsPath"
+                    )
+                }) || dotted(f).is_some_and(|p| {
+                    matches!(
+                        p.as_slice(),
+                        ["str" | "int" | "float" | "bool" | "bytes" | "frozenset" | "tuple"]
+                    ) && !aliases.contains_key(p[0])
+                })
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Names bound more than once at module level (also inside `if`, `try`
+/// and `with`), each time to a literal or to a value from outside the
+/// analyzed code, at least once conditionally or from outside, never in a
+/// loop and never declared `global` in a function: which binding applies
+/// depends on the environment. Each maps to the digest of the text of the
+/// top-level statements that bind it and of those that bind the names they
+/// read, transitively, so a change to any of them tells the versions apart.
+fn environment_bindings(
+    m: &ParsedModule,
+    aliases: &BTreeMap<String, String>,
+    modules: &std::collections::BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    use ruff_python_ast::visitor::Visitor;
+    /// Whether `e` is a literal or a value from outside the analyzed code:
+    /// a name, attribute or call (without lambdas) whose dotted head is an
+    /// import of a module outside it, or a boolean, comparison or literal
+    /// subscript of such values.
+    fn plain(
+        e: &Expr,
+        aliases: &BTreeMap<String, String>,
+        modules: &std::collections::BTreeSet<String>,
+        consts: &std::collections::BTreeSet<String>,
+    ) -> (bool, bool) {
+        let leaf = |e: &Expr| -> bool {
+            let head = match e {
+                Expr::Call(c) => {
+                    if c.arguments
+                        .args
+                        .iter()
+                        .chain(c.arguments.keywords.iter().map(|k| &k.value))
+                        .any(|a| matches!(a, Expr::Lambda(_)))
+                    {
+                        return false;
+                    }
+                    c.func.as_ref()
+                }
+                other => other,
+            };
+            let Some(parts) = dotted(head) else {
+                return false;
+            };
+            let Some(target) = aliases.get(parts[0]) else {
+                return false;
+            };
+            !modules.iter().any(|m| {
+                target == m
+                    || target.starts_with(&format!("{m}."))
+                    || m.starts_with(&format!("{target}."))
+            })
+        };
+        match e {
+            Expr::NoneLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NumberLiteral(_)
+            | Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_) => (true, false),
+            // A module constant bound once to a literal
+            // (`_VERSION_1 = "1"`, then `_FLAVOR = _VERSION_1`).
+            Expr::Name(n) if consts.contains(n.id.as_str()) => (true, false),
+            Expr::BoolOp(b) => b.values.iter().fold((true, false), |(ok, out), v| {
+                let (o, x) = plain(v, aliases, modules, consts);
+                (ok && o, out || x)
+            }),
+            Expr::Compare(c) => c.operands.iter().fold((true, false), |(ok, out), v| {
+                let (o, x) = plain(v, aliases, modules, consts);
+                (ok && o, out || x)
+            }),
+            Expr::UnaryOp(u) if u.op == UnaryOp::Not => plain(&u.operand, aliases, modules, consts),
+            Expr::Subscript(sub) if literal(&sub.slice).is_some() => {
+                let (ok, out) = plain(&sub.value, aliases, modules, consts);
+                (ok && out, out)
+            }
+            other => {
+                let ok = leaf(other);
+                (ok, ok)
+            }
+        }
+    }
+    // name -> (bindings, all plain, some conditional or from outside,
+    // top-level statement indices)
+    type Found = (u32, bool, bool, std::collections::BTreeSet<usize>);
+    let mut found: BTreeMap<String, Found> = BTreeMap::new();
+    fn walk<'a>(
+        stmts: &'a [Stmt],
+        top: usize,
+        nested: bool,
+        out: &mut Vec<(usize, bool, &'a Stmt)>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::If(s) => {
+                    walk(&s.body, top, true, out);
+                    for c in &s.elif_else_clauses {
+                        walk(&c.body, top, true, out);
+                    }
+                }
+                Stmt::Try(t) => {
+                    walk(&t.body, top, true, out);
+                    for h in &t.handlers {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
+                        walk(&h.body, top, true, out);
+                    }
+                    walk(&t.orelse, top, true, out);
+                    walk(&t.finalbody, top, true, out);
+                }
+                Stmt::With(w) => walk(&w.body, top, true, out),
+                other => out.push((top, nested, other)),
+            }
+        }
+    }
+    let mut flat = Vec::new();
+    for (i, stmt) in m.ast.body.iter().enumerate() {
+        walk(std::slice::from_ref(stmt), i, false, &mut flat);
+    }
+    // Every store at module level (loops, imports, defs, `with ... as`,
+    // `:=`) counts: a name bound anywhere else than by the assignments
+    // below is not one of these.
+    let mut stores = Stores::default();
+    for stmt in &m.ast.body {
+        stores.visit_stmt(stmt);
+    }
+    let consts: std::collections::BTreeSet<String> = m
+        .ast
+        .body
+        .iter()
+        .filter_map(|stmt| match stmt {
+            Stmt::Assign(a) => match a.targets.as_slice() {
+                [Expr::Name(n)] if literal(&a.value).is_some() => Some(n.id.to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|n| {
+            stores.counts.get(n) == Some(&1)
+                && !stores.globals.contains(n)
+                && !stores.unsafe_names.contains(n)
+                && !stores.changes(n)
+        })
+        .collect();
+    let mut bind = |name: &str, (ok, out): (bool, bool), nested: bool, top: usize| {
+        let e = found
+            .entry(name.to_owned())
+            .or_insert((0, true, false, Default::default()));
+        e.0 += 1;
+        e.1 &= ok;
+        e.2 |= nested || out;
+        e.3.insert(top);
+    };
+    for &(top, nested, stmt) in &flat {
+        match stmt {
+            Stmt::Assign(a) => {
+                for t in &a.targets {
+                    match t {
+                        Expr::Name(n) if a.targets.len() == 1 => {
+                            bind(
+                                n.id.as_str(),
+                                plain(&a.value, aliases, modules, &consts),
+                                nested,
+                                top,
+                            );
+                        }
+                        other => {
+                            let mut names = Vec::new();
+                            target_names(other, &mut names);
+                            for n in names {
+                                bind(&n, (false, false), nested, top);
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                if let (Expr::Name(n), Some(v)) = (a.target.as_ref(), &a.value) {
+                    bind(
+                        n.id.as_str(),
+                        plain(v, aliases, modules, &consts),
+                        nested,
+                        top,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    let names: Vec<(String, std::collections::BTreeSet<usize>)> = found
+        .into_iter()
+        .filter(|(name, (count, ok, either, _))| {
+            *count > 1
+                && *ok
+                && *either
+                && stores.counts.get(name) == Some(count)
+                && !stores.globals.contains(name)
+                && !stores.unsafe_names.contains(name)
+                && !stores.changes(name)
+        })
+        .map(|(name, (_, _, _, tops))| (name, tops))
+        .collect();
+    if names.is_empty() {
+        return BTreeMap::new();
+    }
+    /// Names read anywhere in a statement.
+    #[derive(Default)]
+    struct Reads(std::collections::BTreeSet<String>);
+    impl<'a> Visitor<'a> for Reads {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Name(n) = expr
+                && n.ctx == ast::ExprContext::Load
+            {
+                self.0.insert(n.id.to_string());
+            }
+            ruff_python_ast::visitor::walk_expr(self, expr);
+        }
+    }
+    let body = &m.ast.body;
+    let bound: Vec<std::collections::BTreeSet<String>> = body
+        .iter()
+        .map(|stmt| {
+            let mut st = Stores::default();
+            st.visit_stmt(stmt);
+            st.counts.into_keys().collect()
+        })
+        .collect();
+    let reads: Vec<std::collections::BTreeSet<String>> = body
+        .iter()
+        .map(|stmt| {
+            let mut r = Reads::default();
+            r.visit_stmt(stmt);
+            r.0
+        })
+        .collect();
+    names
+        .into_iter()
+        .map(|(name, mut tops)| {
+            loop {
+                let wanted: std::collections::BTreeSet<&String> =
+                    tops.iter().flat_map(|&i| reads[i].iter()).collect();
+                let more: Vec<usize> = (0..body.len())
+                    .filter(|j| !tops.contains(j) && bound[*j].iter().any(|n| wanted.contains(n)))
+                    .collect();
+                if more.is_empty() {
+                    break;
+                }
+                tops.extend(more);
+            }
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for i in tops {
+                let r = ruff_text_size::Ranged::range(&body[i]);
+                for b in m.text[usize::from(r.start())..usize::from(r.end())].bytes() {
+                    hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            (name, format!("{:08x}", hash as u32))
+        })
+        .collect()
+}
+
+/// The names an assignment target binds (`a`, `a, (b, *c)`).
+fn target_names(target: &Expr, out: &mut Vec<String>) {
+    match target {
+        Expr::Name(n) => out.push(n.id.to_string()),
+        Expr::Tuple(t) => t.elts.iter().for_each(|e| target_names(e, out)),
+        Expr::List(l) => l.elts.iter().for_each(|e| target_names(e, out)),
+        Expr::Starred(s) => target_names(&s.value, out),
+        _ => {}
+    }
 }
 
 type ModuleState = (
@@ -1045,17 +2024,27 @@ type ModuleState = (
     BTreeMap<String, Lit>,
     BTreeMap<String, [u32; 2]>,
     std::collections::BTreeSet<String>,
+    BTreeMap<String, Vec<String>>,
 );
+
+/// What some module may change at import time, by full symbol: the
+/// methods called directly on it, or `None` for any other change.
+type Changed = BTreeMap<String, Option<std::collections::BTreeSet<String>>>;
+
+/// How an attribute stored on a module-level name at import time is
+/// written among the methods called on it in [`Changed`].
+const STORED: char = '=';
 
 /// Module-level objects built by constructor calls with constant arguments,
 /// initial values of names that functions rebind with `global`, and the
 /// expressions of other names assigned once and never changed (`changed`:
-/// names any module changes).
+/// what any module changes).
 fn module_state(
+    module: &str,
     m: &ParsedModule,
     aliases: &BTreeMap<String, String>,
     constants: &BTreeMap<String, Lit>,
-    changed: &std::collections::BTreeSet<String>,
+    changed: &Changed,
 ) -> ModuleState {
     use ruff_python_ast::visitor::Visitor;
     let mut stores = Stores::default();
@@ -1066,11 +2055,28 @@ fn module_state(
     let mut initials = BTreeMap::new();
     let mut exprs = BTreeMap::new();
     let mut skipped = std::collections::BTreeSet::new();
+    let mut stored_attrs = BTreeMap::new();
     let lit = |e: &Expr| {
         const_eval(e, constants, aliases)
             .as_ref()
             .and_then(Lit::from_value)
     };
+    // Names assigned once, with their expressions.
+    let bound: BTreeMap<&str, &Expr> = super::effective_body(&m.ast.body)
+        .into_iter()
+        .filter_map(|stmt| match stmt {
+            Stmt::Assign(a) => match a.targets.as_slice() {
+                [Expr::Name(n)] => Some((n.id.as_str(), a.value.as_ref())),
+                _ => None,
+            },
+            Stmt::AnnAssign(a) => match (a.target.as_ref(), &a.value) {
+                (Expr::Name(n), Some(v)) => Some((n.id.as_str(), v.as_ref())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|(n, _)| stores.counts.get(*n) == Some(&1))
+        .collect();
     for stmt in super::effective_body(&m.ast.body) {
         let (name, value) = match stmt {
             Stmt::Assign(a) => match a.targets.as_slice() {
@@ -1097,12 +2103,34 @@ fn module_state(
         if constants.contains_key(name) {
             continue;
         }
-        let expr_ok = !changed.contains(name) && !matches!(value, Expr::Lambda(_));
+        // Attributes stored on the object at import time do not change
+        // the rest of it: the object is built, and those attributes are
+        // unknown (`settings = Settings()`, then `settings.KEY = ...`).
+        let (is_changed, stored) = match changed.get(&format!("{module}.{name}")) {
+            None => (false, Vec::new()),
+            Some(None) => (true, Vec::new()),
+            Some(Some(methods)) => {
+                let (stored, calls): (std::collections::BTreeSet<String>, _) =
+                    methods.iter().cloned().partition(|m| m.starts_with(STORED));
+                let stored: Vec<String> = stored
+                    .iter()
+                    .map(|m| m[STORED.len_utf8()..].to_owned())
+                    .collect();
+                let changed = !calls.is_empty() && !harmless_calls(value, &calls, aliases, &bound);
+                (changed, stored)
+            }
+        };
+        if !is_changed && !stored.is_empty() {
+            stored_attrs.insert(name.to_owned(), stored);
+        }
+        let expr_ok = !is_changed && !matches!(value, Expr::Lambda(_));
         let r = ruff_text_size::Ranged::range(value);
         let range = [u32::from(r.start()), u32::from(r.end())];
         match module_object(value, aliases, &lit) {
             // An object something changes at import time is not rebuilt.
-            Some(_) if changed.contains(name) => {
+            // A logger configured or used then (`logger.setLevel()`,
+            // `logger.info()`) is still the same opaque logger.
+            Some(o) if is_changed && o.class != "logging.getLogger" => {
                 skipped.insert(name.to_owned());
             }
             Some(o) => {
@@ -1111,13 +2139,13 @@ fn module_state(
             None if expr_ok => {
                 exprs.insert(name.to_owned(), range);
             }
-            None if changed.contains(name) => {
+            None if is_changed => {
                 skipped.insert(name.to_owned());
             }
             None => {}
         }
     }
-    (objects, initials, exprs, skipped)
+    (objects, initials, exprs, skipped, stored_attrs)
 }
 
 /// `X = Class(constants)`, `X = factory(constants)`, `X = object()`.
@@ -1296,6 +2324,17 @@ pub fn dotted(expr: &Expr) -> Option<Vec<&str>> {
 /// `dict`, `tuple`, `str`, `int`, `float`, `bool` or a lambda returning a
 /// literal): a fresh literal value per instance. Options that change the
 /// generated `__init__` (`init`, `kw_only`) stay opaque.
+/// A tuple of literals (`("a", "b")`, nested tuples too): immutable, so
+/// a field default that every object may share.
+fn literal_tuple(expr: &Expr) -> Option<Lit> {
+    let Expr::Tuple(t) = expr else { return None };
+    t.elts
+        .iter()
+        .map(|e| literal(e).or_else(|| literal_tuple(e)))
+        .collect::<Option<Vec<_>>>()
+        .map(Lit::Tuple)
+}
+
 fn field_call_default(expr: &Expr) -> Option<Lit> {
     let Expr::Call(call) = expr else { return None };
     let name = dotted(&call.func)?;
@@ -1354,10 +2393,13 @@ impl EnumIndex {
             modules: modules.keys().cloned().collect(),
             ..EnumIndex::default()
         };
-        let changed: std::collections::BTreeSet<String> =
-            modules.values().flat_map(changed_names).collect();
+        let all_aliases: BTreeMap<&String, BTreeMap<String, String>> = modules
+            .iter()
+            .map(|(name, m)| (name, module_aliases(name, m)))
+            .collect();
+        let changed = changed_everywhere(modules, &all_aliases, &index.modules);
         for (name, m) in modules {
-            let aliases = module_aliases(name, m);
+            let aliases = all_aliases[name].clone();
             let constants = module_constants(m, &aliases);
             for stmt in super::effective_body(&m.ast.body) {
                 let (target, value) = match stmt {
@@ -1411,10 +2453,19 @@ impl EnumIndex {
                         .insert(format!("{name}.{target}"), text_of(name, value));
                 }
             }
-            let (objects, initials, exprs, skipped) =
-                module_state(m, &aliases, &constants, &changed);
+            for (k, digest) in environment_bindings(m, &aliases, &index.modules) {
+                index.module_external.insert(format!("{name}.{k}"), digest);
+            }
+            let (objects, initials, exprs, skipped, stored) =
+                module_state(name, m, &aliases, &constants, &changed);
             for k in skipped {
                 index.module_changed.insert(format!("{name}.{k}"));
+            }
+            for (k, attrs) in stored {
+                index.module_stored.insert(format!("{name}.{k}"), attrs);
+            }
+            for (k, ranges) in import_updates(m, &aliases, &index.modules) {
+                index.module_updates.insert(format!("{name}.{k}"), ranges);
             }
             for (k, v) in exprs {
                 index.module_exprs.insert(format!("{name}.{k}"), v);
@@ -1570,7 +2621,9 @@ impl EnumIndex {
         for s in &symbols {
             // Python's method resolution order (C3) over record bases; the
             // first-base chain when it does not exist.
-            let chain = match c3_mro(s, &direct, 0) {
+            let exact = c3_mro(s, &direct, 0);
+            let mro = exact.is_some();
+            let chain = match exact {
                 Some(mut mro) => {
                     mro.remove(0);
                     mro
@@ -1620,6 +2673,7 @@ impl EnumIndex {
             }
             rec.fields = fields;
             rec.bases = chain;
+            rec.mro = mro;
             rec.opaque = opaque;
             if rec.exception_base.is_none() {
                 rec.exception_base = inherited_exception;
@@ -1693,6 +2747,40 @@ impl EnumIndex {
                 _ => None,
             },
         )
+    }
+
+    /// The callable of `field(default_factory=f)` with no other option
+    /// that changes the generated methods: by its dotted name, or a lambda
+    /// with no parameters.
+    fn field_factory(&self, module: &str, expr: &Expr) -> Option<FieldDefault> {
+        let Expr::Call(call) = expr else { return None };
+        let name = dotted(&call.func)?;
+        if (name != ["field"] && name != ["dataclasses", "field"])
+            || !call.arguments.args.is_empty()
+        {
+            return None;
+        }
+        let mut factory = None;
+        for k in call.arguments.keywords.iter() {
+            match k.arg.as_ref()?.as_str() {
+                "default_factory" => factory = Some(&k.value),
+                "repr" | "compare" if matches!(literal(&k.value), Some(Lit::Bool(true))) => {}
+                "hash" | "metadata" | "doc" => {}
+                _ => return None,
+            }
+        }
+        let factory = factory?;
+        if let Expr::Lambda(l) = factory {
+            return l.parameters.is_none().then(|| FieldDefault::Lambda {
+                module: module.to_owned(),
+                start: u32::from(l.range.start()),
+                end: u32::from(l.range.end()),
+            });
+        }
+        // An import or a `def` or class of this module (builtins such as
+        // `set` are not resolved, and stay not known).
+        self.resolve(module, &dotted(factory)?)
+            .map(FieldDefault::Factory)
     }
 
     /// The default of an attrs field, or why its `__init__` differs from
@@ -1833,15 +2921,18 @@ impl EnumIndex {
             opaque: None,
             total_ordering: false,
             multiple_bases: false,
+            mro: false,
             method_aliases: BTreeMap::new(),
             property_setters: BTreeMap::new(),
             exception_base: None,
+            class_decorators: Vec::new(),
             abc: false,
             abstract_methods: Default::default(),
             body_names: Default::default(),
             abstract_inherited: Default::default(),
             attrs: false,
             slots: false,
+            annotations: BTreeMap::new(),
         })
     }
 
@@ -1860,15 +2951,18 @@ impl EnumIndex {
             opaque: None,
             total_ordering: false,
             multiple_bases: false,
+            mro: false,
             method_aliases: BTreeMap::new(),
             property_setters: BTreeMap::new(),
             exception_base: None,
+            class_decorators: Vec::new(),
             abc: false,
             abstract_methods: Default::default(),
             body_names: Default::default(),
             abstract_inherited: Default::default(),
             attrs: false,
             slots: false,
+            annotations: BTreeMap::new(),
         };
         // `auto_attribs` of an attrs class: `None` guesses from the body.
         let mut attrs_auto: Option<bool> = None;
@@ -1953,6 +3047,8 @@ impl EnumIndex {
                         .unwrap_or_else(|| "?".into())
                 });
                 def.opaque = Some(format!("class decorator @{name}"));
+                def.class_decorators
+                    .push((name, matches!(d.expression, Expr::Call(_))));
             }
         }
         for base in c.bases() {
@@ -2128,6 +3224,9 @@ impl EnumIndex {
                         || a.value
                             .as_deref()
                             .is_some_and(|v| self.is_attr_ib(module, v));
+                    if def.kind == RecordKind::Plain {
+                        def.annotations.insert(n.id.to_string(), ann.clone());
+                    }
                     if def.kind == RecordKind::Plain || (def.attrs && !attrs_field) {
                         if let Some(v) = a
                             .value
@@ -2147,9 +3246,15 @@ impl EnumIndex {
                                 FieldDefault::Opaque
                             }
                         },
-                        Some(v) => literal(v)
+                        Some(v) => match literal(v)
+                            .or_else(|| literal_tuple(v))
                             .or_else(|| field_call_default(v))
-                            .map_or(FieldDefault::Opaque, FieldDefault::Literal),
+                        {
+                            Some(l) => FieldDefault::Literal(l),
+                            None => self
+                                .field_factory(module, v)
+                                .unwrap_or(FieldDefault::Opaque),
+                        },
                     };
                     def.fields.push(FieldDef {
                         name: n.id.to_string(),
@@ -2429,6 +3534,9 @@ impl EnumIndex {
             global_initials: self.global_initials.clone(),
             module_exprs: self.module_exprs.clone(),
             module_changed: self.module_changed.clone(),
+            module_updates: self.module_updates.clone(),
+            module_stored: self.module_stored.clone(),
+            module_external: self.module_external.clone(),
             modules: self.modules.clone(),
         }
     }

@@ -81,6 +81,18 @@ fn round_coef(coef: &BigUint, drop: u64, neg: bool, mode: Rounding) -> BigUint {
     if drop == 0 {
         return coef.clone();
     }
+    // Every digit is dropped and the rest is below one half: zero or one,
+    // decided without building `10**drop` (exponents reach a million).
+    if drop > ndigits(coef) as u64 {
+        let nonzero = !coef.is_zero();
+        let up = match mode {
+            Rounding::Up | Rounding::ZeroFiveUp => nonzero,
+            Rounding::Ceiling => nonzero && !neg,
+            Rounding::Floor => nonzero && neg,
+            _ => false,
+        };
+        return if up { BigUint::one() } else { BigUint::zero() };
+    }
     let p = pow10(drop);
     let (q, r) = coef.div_rem(&p);
     let half = &p / 2u32;
@@ -270,13 +282,34 @@ impl Dec {
             }
             .fix();
         }
-        let (a, b) = (self.scaled(exp), o.scaled(exp));
-        let (neg, coef) = if self.neg == o.neg {
-            (self.neg, a + b)
+        // CPython's `_normalize`: an operand entirely below the digits the
+        // other keeps rounds like one unit just below them, so exponents
+        // far apart do not turn into a huge coefficient.
+        let (hi, lo) = if self.exp >= o.exp {
+            (self, o)
+        } else {
+            (o, self)
+        };
+        let floor = hi.exp + (ndigits(&hi.coef) as i64 - PREC as i64 - 2).min(-1);
+        let unit;
+        let lo = if lo.adjusted() < floor {
+            unit = Dec {
+                neg: lo.neg,
+                coef: BigUint::one(),
+                exp: floor,
+            };
+            &unit
+        } else {
+            lo
+        };
+        let exp = lo.exp;
+        let (a, b) = (hi.scaled(exp), lo.scaled(exp));
+        let (neg, coef) = if hi.neg == lo.neg {
+            (hi.neg, a + b)
         } else {
             match a.cmp(&b) {
-                Ordering::Greater => (self.neg, a - b),
-                Ordering::Less => (o.neg, b - a),
+                Ordering::Greater => (hi.neg, a - b),
+                Ordering::Less => (lo.neg, b - a),
                 Ordering::Equal => (false, BigUint::zero()),
             }
         };
@@ -482,8 +515,14 @@ impl Dec {
                 Ordering::Greater
             };
         }
-        let exp = self.exp.min(o.exp);
-        let mag = self.scaled(exp).cmp(&o.scaled(exp));
+        // Different magnitudes decide without scaling to a common exponent.
+        let mag = match self.adjusted().cmp(&o.adjusted()) {
+            Ordering::Equal => {
+                let exp = self.exp.min(o.exp);
+                self.scaled(exp).cmp(&o.scaled(exp))
+            }
+            other => other,
+        };
         if self.neg { mag.reverse() } else { mag }
     }
 
@@ -495,6 +534,10 @@ impl Dec {
             ));
         }
         let coef = if exp <= self.exp {
+            // More digits than the context holds: invalid, as below.
+            if !self.is_zero() && self.exp - exp > PREC as i64 {
+                return Err(invalid("InvalidOperation"));
+            }
             self.scaled(exp)
         } else {
             round_coef(&self.coef, (exp - self.exp) as u64, self.neg, mode)
@@ -529,6 +572,10 @@ impl Dec {
     /// The integer `round(self)` / `int(self)` give (`None` beyond i64).
     pub fn to_i64(&self, mode: Rounding) -> Option<i64> {
         let c = if self.exp >= 0 {
+            // 10**19 is past i64.
+            if !self.is_zero() && self.adjusted() > 18 {
+                return None;
+            }
             self.scaled(0)
         } else {
             round_coef(&self.coef, (-self.exp) as u64, self.neg, mode)

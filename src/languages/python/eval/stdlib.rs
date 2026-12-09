@@ -170,6 +170,7 @@ impl Interp<'_> {
                 "separators",
                 "ensure_ascii",
                 "allow_nan",
+                "default",
             ],
             "dataclasses.replace" => &["*"],
             "copy.deepcopy" => &[],
@@ -238,7 +239,7 @@ impl Interp<'_> {
                 )));
             };
             if let Value::Object(o) = v
-                && value::is_synthesized(&o.class)
+                && value::is_placeholder(&o.class)
             {
                 return Ok(self.unknown(format!("{name}() of an object whose class is not known")));
             }
@@ -298,13 +299,21 @@ impl Interp<'_> {
                         "functools.update_wrapper() with these arguments is outside the simulation subset",
                     ));
                 };
-                if !matches!(wrapper, Value::Func(_)) {
+                let plain_object = matches!(wrapper, Value::Object(o)
+                    if o.kind == value::ObjectKind::Plain
+                        && !value::is_placeholder(&o.class)
+                        && !o.unresolved);
+                if !matches!(wrapper, Value::Func(_)) && !plain_object {
                     return Ok(self.unknown(format!(
                         "functools.update_wrapper() of a {} is outside the simulation subset",
                         wrapper.type_name()
                     )));
                 }
-                super::update_wrapper(wrapper, wrapped);
+                if plain_object && matches!(wrapped, Value::Func(f) if f.attrs_unknown()) {
+                    return Ok(self.unknown(super::FUNC_ATTRS_WHY));
+                }
+                let (qualname, doc) = (self.qualname_of(wrapped), self.doc_of(wrapped));
+                super::update_wrapper(wrapper, wrapped, qualname, doc);
                 Ok(Some(wrapper.clone()))
             }
             "functools.reduce" => {
@@ -460,6 +469,13 @@ impl Interp<'_> {
                     };
                     pools.push(items);
                 }
+                // The pools are copied `repeat` times before anything else.
+                if repeat.saturating_mul(pools.len().max(1)) > value::MAX_ITEMS {
+                    return Ok(self.unknown(format!(
+                        "containers with more than {} items are outside the subset",
+                        value::MAX_ITEMS
+                    )));
+                }
                 let pools: Vec<Vec<Value>> = (0..repeat).flat_map(|_| pools.clone()).collect();
                 let total = pools
                     .iter()
@@ -518,6 +534,17 @@ impl Interp<'_> {
                     return Err(value_error("r must be non-negative"));
                 }
                 let r = r as usize;
+                // Each result is a tuple of `r` items (and the search below
+                // recurses once per item).
+                if r > MAX_COMBINATIONS
+                    && n > 0
+                    && name == "itertools.combinations_with_replacement"
+                {
+                    return Ok(self.unknown(format!(
+                        "containers with more than {} items are outside the subset",
+                        value::MAX_ITEMS
+                    )));
+                }
                 let mut out: Vec<Vec<usize>> = Vec::new();
                 let mut idx: Vec<usize> = Vec::new();
                 // Index tuples in Python's (lexicographic) order.
@@ -949,6 +976,9 @@ impl Interp<'_> {
                 };
                 let indent = match kw("indent") {
                     None | Some(Value::None) => None,
+                    Some(Value::Int(n)) if n > value::MAX_STR_LEN as i64 => {
+                        return self.flow(value::str_too_long());
+                    }
                     Some(Value::Int(n)) => Some(" ".repeat(n.max(0) as usize)),
                     Some(Value::Str(s)) => Some(s.to_string()),
                     Some(_) => {
@@ -980,18 +1010,67 @@ impl Interp<'_> {
                     allow_nan: kw("allow_nan").is_none_or(|v| v.truthy()),
                 };
                 let mut out = String::new();
-                match json_encode(v, &opts, 0, &mut out) {
+                let mut done = json_encode(v, &opts, 0, &mut out);
+                // `default=f` is called only for what the encoder cannot
+                // write, so it matters only when encoding without it fails.
+                let failed = match &done {
+                    Err(JsonErr::Raise(exc, msg)) => {
+                        exc == "TypeError" && msg.ends_with("is not JSON serializable")
+                    }
+                    Err(JsonErr::Unknown(_)) => true,
+                    Ok(()) => false,
+                };
+                if let Some(f) = kw("default").filter(|f| failed && !matches!(f, Value::None)) {
+                    // With sorted keys CPython calls `f` in key order; a
+                    // function of the analyzed code may notice the order.
+                    let builtin = match &f {
+                        Value::Func(func) => func.symbol.starts_with("<builtin>."),
+                        Value::Class(c) => !c.contains('.'),
+                        _ => false,
+                    };
+                    if opts.sort_keys && !builtin {
+                        return Ok(self.unknown(
+                            "json.dumps() with sort_keys and a default function is outside the simulation subset",
+                        ));
+                    }
+                    let Some(w) = self.json_default(v, &f, depth, 0)? else {
+                        return Ok(None);
+                    };
+                    out.clear();
+                    done = json_encode(&w, &opts, 0, &mut out);
+                }
+                match done {
                     Ok(()) => Ok(Some(Value::str(&out))),
                     Err(JsonErr::Raise(exc, msg)) => Err(Abort::Raise { exc, msg }),
                     Err(JsonErr::Unknown(r)) => Ok(self.unknown(r)),
                 }
             }
             "json.loads" => {
-                let [Value::Str(s)] = args.as_slice() else {
-                    return Ok(
-                        self.unknown("json.loads() of a non-str is outside the simulation subset")
-                    );
+                let text = match args.as_slice() {
+                    [Value::Str(s)] => s.to_string(),
+                    // `json.loads(resp.content)`: UTF-8 bytes without a BOM
+                    // or NULs (which select UTF-16 or UTF-32) parse as text.
+                    [Value::Bytes(b)]
+                        if !b.starts_with(&[0xEF, 0xBB, 0xBF])
+                            && !b.starts_with(&[0xFF, 0xFE])
+                            && !b.starts_with(&[0xFE, 0xFF])
+                            && !b.iter().take(4).any(|&c| c == 0)
+                            && std::str::from_utf8(b).is_ok() =>
+                    {
+                        String::from_utf8_lossy(b).into_owned()
+                    }
+                    // `json.loads(resp.text)` on a value from outside the
+                    // analyzed code: what it holds comes from outside too.
+                    [v @ Value::Object(o)] if value::is_placeholder(&o.class) => {
+                        return Ok(self.external_call("json.loads", &[Some(v.clone())], &[]));
+                    }
+                    _ => {
+                        return Ok(self.unknown(
+                            "json.loads() of a non-str is outside the simulation subset",
+                        ));
+                    }
                 };
+                let s = text.as_str();
                 match JsonParser::new(s).document() {
                     Ok(v) => Ok(Some(v)),
                     Err(msg) if msg.starts_with("a lone surrogate") => Ok(self.unknown(msg)),
@@ -1100,9 +1179,90 @@ impl Interp<'_> {
 
     /// `asdict`/`astuple`: dataclasses become dicts (tuples), recursively
     /// through lists, tuples and dicts; other values are deep-copied.
+    /// `json.dumps(v, default=f)`: `v` with each value the encoder cannot
+    /// write replaced by what `f` gives for it, in the order the encoder
+    /// meets them (dict keys are never given to `f`). An `Enum` member, an
+    /// object whose class is not known or has a base outside the analyzed
+    /// code may be a `str`, `int` or `dict` the encoder writes; they are
+    /// left for the encoder, which does not know them.
+    fn json_default(&mut self, v: &Value, f: &Value, depth: usize, level: usize) -> R<Val> {
+        if level > 50 {
+            return Ok(self.unknown(value::TOO_DEEP));
+        }
+        if !value::visit(1) {
+            return Ok(self.unknown(value::Stop::Items.reason()));
+        }
+        let each = |me: &mut Self, items: Vec<Value>| -> R<Option<Vec<Value>>> {
+            let mut out = Vec::with_capacity(items.len());
+            for x in &items {
+                let Some(y) = me.json_default(x, f, depth, level + 1)? else {
+                    return Ok(None);
+                };
+                out.push(y);
+            }
+            Ok(Some(out))
+        };
+        match v {
+            Value::None
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::Float(_)
+            | Value::Str(_)
+            | Value::Enum(_) => Ok(Some(v.clone())),
+            Value::Object(o)
+                if value::is_placeholder(&o.class)
+                    || (o.kind != ObjectKind::NamedTuple
+                        && self.outside_base(&o.class).is_some()) =>
+            {
+                Ok(Some(v.clone()))
+            }
+            Value::List(l) if l.kind == ListKind::Plain => {
+                let Ok(items) = value::iterate(v) else {
+                    return Ok(self.unknown("unreadable list"));
+                };
+                Ok(each(self, items)?.map(Value::list))
+            }
+            Value::Tuple(t) => Ok(each(self, t.to_vec())?.map(Value::tuple)),
+            Value::Object(o) if o.kind == ObjectKind::NamedTuple => {
+                let Ok(items) = value::iterate(v) else {
+                    return Ok(self.unknown("unreadable tuple"));
+                };
+                Ok(each(self, items)?.map(Value::tuple))
+            }
+            Value::Dict(d) => {
+                let entries: Vec<(Value, Value)> = d.borrow().clone();
+                let (keys, vals): (Vec<Value>, Vec<Value>) = entries.into_iter().unzip();
+                Ok(each(self, vals)?.map(|vals| {
+                    Value::dict_of(d.kind.clone(), keys.into_iter().zip(vals).collect())
+                }))
+            }
+            _ => {
+                // `default=str`: the text `str()` gives, with the object's
+                // own `__str__`.
+                let text = match f {
+                    Value::Class(c) if &**c == "str" => Some(false),
+                    Value::Func(func) if func.symbol == "<builtin>.repr" => Some(true),
+                    _ => None,
+                };
+                let r = match text {
+                    Some(repr) => self.str_of(v, repr)?.map(|s| Value::str(&s)),
+                    None => self.call1(f, vec![v.clone()], depth)?,
+                };
+                let Some(r) = r else {
+                    return Ok(None);
+                };
+                self.json_default(&r, f, depth, level + 1)
+            }
+        }
+    }
+
     fn as_plain(&mut self, v: &Value, dict: bool, level: usize) -> R<Val> {
         if level > 50 {
-            return Ok(self.unknown("nesting too deep for the simulation subset"));
+            return Ok(self.unknown(value::TOO_DEEP));
+        }
+        if !value::visit(1) {
+            return Ok(self.unknown(value::Stop::Items.reason()));
         }
         if let Some(fields) = self.dataclass_fields(v) {
             let Value::Object(o) = v else { unreachable!() };
@@ -1288,10 +1448,32 @@ fn json_float(f: f64, opts: &JsonOpts) -> Result<String, JsonErr> {
 }
 
 fn json_encode(v: &Value, opts: &JsonOpts, level: usize, out: &mut String) -> Result<(), JsonErr> {
+    json_encode_at(v, opts, level, out, &mut Vec::new())
+}
+
+/// `path`: the lists and dicts around `v` (CPython's `markers`).
+fn json_encode_at(
+    v: &Value,
+    opts: &JsonOpts,
+    level: usize,
+    out: &mut String,
+    path: &mut Vec<usize>,
+) -> Result<(), JsonErr> {
+    let mut enter = |key: usize| {
+        if path.contains(&key) {
+            return Err(JsonErr::Raise(
+                "ValueError".into(),
+                "Circular reference detected".into(),
+            ));
+        }
+        path.push(key);
+        Ok(())
+    };
     if level > 100 {
-        return Err(JsonErr::Unknown(
-            "nesting too deep for the simulation subset".into(),
-        ));
+        return Err(JsonErr::Unknown(value::TOO_DEEP.into()));
+    }
+    if !value::visit(1) {
+        return Err(JsonErr::Unknown(value::Stop::Items.reason()));
     }
     let newline = |out: &mut String, level: usize| {
         if let Some(ind) = &opts.indent {
@@ -1320,14 +1502,20 @@ fn json_encode(v: &Value, opts: &JsonOpts, level: usize, out: &mut String) -> Re
                 out.push_str("[]");
                 return Ok(());
             }
+            match v {
+                Value::List(l) => enter(value::address(l))?,
+                Value::Tuple(t) => enter(value::address(t))?,
+                _ => {}
+            }
             out.push('[');
             for (i, x) in items.iter().enumerate() {
                 if i > 0 {
                     out.push_str(&opts.item_sep);
                 }
                 newline(out, level + 1);
-                json_encode(x, opts, level + 1, out)?;
+                json_encode_at(x, opts, level + 1, out, path)?;
             }
+            path.pop();
             newline(out, level);
             out.push(']');
         }
@@ -1404,6 +1592,7 @@ fn json_encode(v: &Value, opts: &JsonOpts, level: usize, out: &mut String) -> Re
                 out.push_str("{}");
                 return Ok(());
             }
+            enter(value::address(d))?;
             out.push('{');
             for (i, (k, x)) in pairs.iter().enumerate() {
                 if i > 0 {
@@ -1412,15 +1601,16 @@ fn json_encode(v: &Value, opts: &JsonOpts, level: usize, out: &mut String) -> Re
                 newline(out, level + 1);
                 json_str(k, opts.ensure_ascii, out);
                 out.push_str(&opts.key_sep);
-                json_encode(x, opts, level + 1, out)?;
+                json_encode_at(x, opts, level + 1, out, path)?;
             }
+            path.pop();
             newline(out, level);
             out.push('}');
         }
         Value::Object(o) if o.kind == ObjectKind::NamedTuple => {
             let items =
                 value::iterate(v).map_err(|_| JsonErr::Unknown("unreadable tuple".into()))?;
-            json_encode(&Value::tuple(items), opts, level, out)?;
+            json_encode_at(&Value::tuple(items), opts, level, out, path)?;
         }
         Value::Object(_) | Value::Enum(_) => {
             return Err(JsonErr::Unknown(format!(
@@ -1820,7 +2010,7 @@ impl Interp<'_> {
             let Some(new) = self.binop(sign, Some(old), Some(n))? else {
                 return Ok(None);
             };
-            self.flow(value::dict_set(d, k, new))?;
+            self.must(value::dict_set(d, k, new))?;
         }
         Ok(Some(Value::None))
     }
@@ -1896,7 +2086,7 @@ impl Interp<'_> {
                 let d = Value::dict_of(DictKind::Ordered, Vec::new());
                 if let Value::Dict(cell) = &d {
                     for (k, v) in pairs {
-                        self.flow(value::dict_set(cell, k, v))?;
+                        self.must(value::dict_set(cell, k, v))?;
                     }
                 }
                 Ok(Some(d))
@@ -1926,7 +2116,7 @@ impl Interp<'_> {
                 let d = Value::dict_of(DictKind::Default(factory), Vec::new());
                 if let Value::Dict(cell) = &d {
                     for (k, v) in pairs {
-                        self.flow(value::dict_set(cell, k, v))?;
+                        self.must(value::dict_set(cell, k, v))?;
                     }
                 }
                 Ok(Some(d))
@@ -1947,7 +2137,7 @@ impl Interp<'_> {
                     && m.kind != DictKind::Counter
                 {
                     for (k, v) in m.borrow().iter() {
-                        self.flow(value::dict_set(cell, k.clone(), v.clone()))?;
+                        self.must(value::dict_set(cell, k.clone(), v.clone()))?;
                     }
                     let Some(_) = self.count_into(cell, None, &kwargs, ast::Operator::Add)? else {
                         return Ok(None);
@@ -2046,7 +2236,7 @@ impl Interp<'_> {
                         other => self.call_value(other, Vec::new(), Vec::new(), depth)?,
                     };
                     let Some(v) = v else { return Ok(None) };
-                    self.flow(value::dict_set(d, key.clone(), v.clone()))?;
+                    self.must(value::dict_set(d, key.clone(), v.clone()))?;
                     Ok(Some(v))
                 })()
             }
@@ -2394,7 +2584,7 @@ impl Interp<'_> {
                 _ => return None,
             };
             for (k, v) in pairs {
-                if let Err(e) = self.flow(value::dict_set(d, k, v)) {
+                if let Err(e) = self.must(value::dict_set(d, k, v)) {
                     return Some(Err(e));
                 }
             }
@@ -2445,7 +2635,7 @@ impl Interp<'_> {
             }
         };
         let set = |this: &mut Self, k: Value, n: i64| -> Result<(), Abort> {
-            this.flow(value::dict_set(d, k, Value::Int(n))).map(|_| ())
+            this.must(value::dict_set(d, k, Value::Int(n))).map(|_| ())
         };
         match op {
             ast::Operator::BitAnd => {
@@ -2537,13 +2727,22 @@ impl Interp<'_> {
                 Value::Bool(x) => *x as i64,
                 _ => 0,
             };
-            let f: fn(i64, i64) -> i64 = match op {
-                ast::Operator::Add => |x, y| x.saturating_add(y),
-                ast::Operator::Sub => |x, y| x.saturating_sub(y),
-                ast::Operator::BitOr => |x, y| x.max(y),
-                ast::Operator::BitAnd => |x, y| x.min(y),
+            let f: fn(i64, i64) -> Option<i64> = match op {
+                ast::Operator::Add => i64::checked_add,
+                ast::Operator::Sub => i64::checked_sub,
+                ast::Operator::BitOr => |x, y| Some(x.max(y)),
+                ast::Operator::BitAnd => |x, y| Some(x.min(y)),
                 _ => return None,
             };
+            // A count past the 64-bit ints is a big int in Python.
+            let fits = a.iter().all(|(k, v)| f(num(v), get(&b, k)).is_some())
+                && b.iter().all(|(_, v)| f(0, num(v)).is_some());
+            if !fits {
+                return Some(Ok(self.unknown(
+                    "integer overflow beyond i64 (CPython has arbitrary precision)",
+                )));
+            }
+            let f = |x, y| f(x, y).unwrap_or(0);
             let mut out = Vec::new();
             for (k, v) in &a {
                 let n = f(num(v), get(&b, k));
@@ -2595,7 +2794,7 @@ impl Interp<'_> {
                         unreachable!()
                     };
                     for (k, v) in y.borrow().clone() {
-                        if let Err(e) = self.flow(value::dict_set(cell, k, v)) {
+                        if let Err(e) = self.must(value::dict_set(cell, k, v)) {
                             return Some(Err(e));
                         }
                     }

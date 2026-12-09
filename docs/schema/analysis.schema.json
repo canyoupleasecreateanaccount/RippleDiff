@@ -1126,6 +1126,7 @@
       "required": [
         "static_status",
         "reasons",
+        "notes",
         "before",
         "after"
       ],
@@ -1137,6 +1138,14 @@
           ]
         },
         "reasons": {
+          "description": "What can make the analysis of this change incomplete; the status is partial when there is any.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notes": {
+          "description": "Gaps elsewhere in the repository (unresolved calls, unanalyzed files, value flow) that cannot reach the change.",
           "type": "array",
           "items": {
             "type": "string"
@@ -1173,6 +1182,17 @@
               "string",
               "null"
             ]
+          },
+          "new_code": {
+            "description": "The entry is new in this change: each case runs the new version alone, so nothing is compared; counts.same are cases that return a value and counts.same_error cases that raise.",
+            "type": "boolean"
+          },
+          "notes": {
+            "description": "What is known about the entry besides its cases: what new code raises, the old and new values of names a module- or class-level change sets and the functions that read them, what a changed test checks differently.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "dimensions": {
             "type": "array",
@@ -1243,6 +1263,11 @@
                 "minimum": 0
               },
               "unknown": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "external": {
+                "description": "Cases that are not unknown and rely on code outside the analyzed repository.",
                 "type": "integer",
                 "minimum": 0
               }
@@ -1361,6 +1386,14 @@
                   "type": "boolean"
                 },
                 "unknown": {
+                  "type": "boolean"
+                },
+                "unknown_reason": {
+                  "description": "Why the case is unknown when neither version's own reason says it: the rule that set unknown.",
+                  "type": "string"
+                },
+                "external": {
+                  "description": "The compared outcome relies on code outside the analyzed repository: a call there gave a placeholder value, or a generated stub answered a question about such a value.",
                   "type": "boolean"
                 },
                 "fields": {

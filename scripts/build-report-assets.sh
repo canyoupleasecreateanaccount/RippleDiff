@@ -15,7 +15,8 @@ cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 # asset is the same on every machine and leaks no local directory names.
 build="/tmp/ripplediff-wasm-build"
 rm -rf "$build"
-mkdir -p "$build"
+# The name is fixed and /tmp is shared: fail if someone else recreates it.
+mkdir -m 700 "$build"
 cp -R "$root/Cargo.toml" "$root/Cargo.lock" "$root/rust-toolchain.toml" "$root/src" "$build/"
 mkdir "$build/wasm"
 cp -R "$root/wasm/Cargo.toml" "$root/wasm/Cargo.lock" "$root/wasm/rust-toolchain.toml" "$root/wasm/src" "$build/wasm/"

@@ -12,6 +12,8 @@ use crate::model::{AnalysisReport, ChangeSet, ImpactKind, StaticStatus, ValueFlo
 
 /// Most callers named per list; the rest are counted.
 const MAX_NAMES: usize = 6;
+/// Notes shown per skipped exploration (all are in `analysis.json`).
+const MAX_NOTES: usize = 3;
 /// Most nodes per Mermaid diagram.
 const MAX_DIAGRAM_NODES: usize = 12;
 
@@ -24,10 +26,15 @@ fn code(text: &str) -> String {
 }
 
 /// Mermaid label: letters, digits and a few punctuation marks only.
+///
+/// Mermaid reads a label as HTML, so angle brackets are left out (`<lambda>`
+/// reads as `lambda`), as are `&` and `#`, which start its character
+/// references.
 fn label(text: &str) -> String {
     text.chars()
+        .filter(|c| !matches!(c, '<' | '>'))
         .map(|c| {
-            if c.is_alphanumeric() || " ._-:<>+?*=".contains(c) {
+            if c.is_alphanumeric() || " ._-:+?*=".contains(c) {
                 c
             } else {
                 '_'
@@ -152,16 +159,24 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
     );
     match report.completeness.static_status {
         StaticStatus::Complete => {
-            let _ = writeln!(out, "Analysis: complete for the supported static model\n");
+            let _ = writeln!(out, "Analysis: complete for the supported static model  ");
         }
         StaticStatus::Partial => {
             let _ = writeln!(
                 out,
-                "Analysis: **partial** ({})\n",
+                "Analysis: **partial** ({})  ",
                 report.completeness.reasons.join("; ")
             );
         }
     }
+    if !report.completeness.notes.is_empty() {
+        let _ = writeln!(
+            out,
+            "Elsewhere, not reaching this change: {}  ",
+            report.completeness.notes.join("; ")
+        );
+    }
+    out.push('\n');
     let status: BTreeMap<&str, String> = report
         .changed_symbols
         .iter()
@@ -267,9 +282,24 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
             );
             for e in explored {
                 let c = &e.counts;
+                if e.new_code {
+                    let _ = writeln!(
+                        out,
+                        "  - {} (new code, run alone): returns a value in {}, raises in {}, unknown {} of {}",
+                        code(&e.entry),
+                        c.same,
+                        c.same_error,
+                        c.unknown,
+                        e.cases.len()
+                    );
+                    for n in e.notes.iter().skip(1).take(MAX_NAMES) {
+                        let _ = writeln!(out, "    - {}", code(n));
+                    }
+                    continue;
+                }
                 let _ = writeln!(
                     out,
-                    "  - {}: output changed in {}, branch changed in {}, errors changed in {}, same exception type in {}, unchanged in {}, unknown {} of {}",
+                    "  - {}: output changed in {}, branch changed in {}, errors changed in {}, same exception type in {}, unchanged in {}, unknown {} of {}{}",
                     code(&e.entry),
                     c.output_changed,
                     c.branch_changed,
@@ -277,7 +307,15 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                     c.same_error,
                     c.same,
                     c.unknown,
-                    e.cases.len()
+                    e.cases.len(),
+                    if c.external > 0 {
+                        format!(
+                            "; {} of the known cases rely on code outside the repository",
+                            c.external
+                        )
+                    } else {
+                        String::new()
+                    }
                 );
             }
         }
@@ -286,6 +324,16 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
             for e in skipped.iter().take(MAX_NAMES) {
                 if let Some(reason) = &e.skipped {
                     let _ = writeln!(out, "  - {} skipped ({})", code(&e.entry), code(reason));
+                }
+                for n in e.notes.iter().take(MAX_NOTES) {
+                    let _ = writeln!(out, "    - {}", code(n));
+                }
+                if e.notes.len() > MAX_NOTES {
+                    let _ = writeln!(
+                        out,
+                        "    - {} more in `analysis.json`",
+                        e.notes.len() - MAX_NOTES
+                    );
                 }
             }
             if skipped.len() > MAX_NAMES {
@@ -335,6 +383,59 @@ mod tests {
             "a___ click n0 _javascript:alert_1__"
         );
         assert_eq!(code("x`y\n"), "`xy`");
+    }
+
+    #[test]
+    fn labels_hold_no_markup() {
+        assert_eq!(label("m.<lambda> *changed*"), "m.lambda *changed*");
+        assert_eq!(
+            label("<img src=x onerror=alert(1)>.f"),
+            "img src=x onerror=alert_1_.f"
+        );
+        // Character references, in HTML's and in Mermaid's own form.
+        assert_eq!(label("&lt;b&gt; #60;b#62;"), "_lt_b_gt_ _60_b_62_");
+        // The cut to 60 characters counts what is kept.
+        assert_eq!(label(&"<a>".repeat(100)), "a".repeat(60));
+    }
+
+    #[test]
+    fn a_diagram_holds_no_angle_brackets_from_names() {
+        use crate::model::{Caller, Impact, Resolution};
+        // A module name is a file name, which can hold any character.
+        let changed = "pkg.<img src=x onerror=alert(1)>.f".to_owned();
+        let (mut report, _, _) = crate::report::html::tests::sample("plain");
+        report.impacts = vec![Impact {
+            changed_symbol: changed.clone(),
+            callers: vec![Caller {
+                symbol: "pkg.<b>.g".to_owned(),
+                kind: ImpactKind::Direct,
+                distance: 1,
+                resolution: Resolution::Resolved,
+                snapshots: vec!["after"],
+                path: Vec::new(),
+                value_flow: ValueFlow::Proven,
+            }],
+            callees: Vec::new(),
+            truncated: false,
+        }];
+        let set = ChangeSet {
+            id: changed.clone(),
+            title: changed.clone(),
+            changed_symbols: vec![changed],
+            scope_functions: Vec::new(),
+            direct_callers: 1,
+            transitive_callers: 2,
+            proven: 1,
+            none: 0,
+            unknown: 0,
+            conditions: 0,
+            scenarios: Vec::new(),
+        };
+        let text = diagram(&report, &set);
+        assert!(text.contains("  n0 --> n1\n"), "{text}");
+        assert!(text.contains("onerror=alert_1_.f *changed*"), "{text}");
+        // The arrow is the only angle bracket left.
+        assert_eq!(text.matches(['<', '>']).count(), 1, "{text}");
     }
 
     #[test]

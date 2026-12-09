@@ -97,7 +97,7 @@ impl std::ops::Deref for ListObj {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Value {
     None,
     Bool(bool),
@@ -193,6 +193,9 @@ pub struct CoroVal {
     pub kwargs: Vec<(String, Option<Value>)>,
     /// Variables of the enclosing call (a nested `async def`).
     pub captured: Option<Vec<(String, Option<Value>)>>,
+    /// The function itself, not what its decorators made of it (the
+    /// `func` a decorator's wrapper calls).
+    pub raw: bool,
     /// Already awaited (Python refuses a second await).
     pub awaited: std::cell::Cell<bool>,
 }
@@ -526,7 +529,21 @@ pub struct FuncVal {
     pub attrs: Tracked<Vec<(String, Value)>>,
 }
 
+/// Hidden attribute of a function whose attributes are not known: a
+/// decorator that gives back the function it is given could not be
+/// followed, and it may have set any of them.
+pub const FUNC_ATTRS_UNKNOWN: &str = "(attributes)";
+
 impl FuncVal {
+    /// Whether code the simulation could not follow may have set
+    /// attributes on the function.
+    pub fn attrs_unknown(&self) -> bool {
+        self.attrs
+            .borrow()
+            .iter()
+            .any(|(k, _)| k == FUNC_ATTRS_UNKNOWN)
+    }
+
     pub fn attr(&self, name: &str) -> Option<Value> {
         self.attrs
             .borrow()
@@ -550,22 +567,73 @@ impl FuncVal {
 impl PartialEq for DictObj {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
-            || (self.kind == other.kind && guarded_eq(|| self.items == other.items))
+            || (self.kind == other.kind
+                && visit(1 + 2 * self.items.quiet().len())
+                && guarded_eq(|| self.items == other.items))
     }
 }
 
 impl PartialEq for ListObj {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
-            || (self.kind == other.kind && guarded_eq(|| self.items == other.items))
+            || (self.kind == other.kind
+                && visit(1 + self.items.quiet().len())
+                && guarded_eq(|| self.items == other.items))
+    }
+}
+
+/// Structural equality, variant by variant (what `derive` would write).
+/// Every container on the way is counted and nested through
+/// [`guarded_eq`]: values that share structure compare as trees, and the
+/// tree can be far larger than the objects in it.
+impl PartialEq for Value {
+    fn eq(&self, other: &Value) -> bool {
+        let items = |a: &[Value], b: &[Value]| {
+            a.len() == b.len() && visit(1 + a.len()) && guarded_eq(|| a == b)
+        };
+        match (self, other) {
+            (Value::None, Value::None) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Enum(a), Value::Enum(b)) => a == b,
+            (Value::List(a), Value::List(b)) => a == b,
+            (Value::Tuple(a), Value::Tuple(b)) => items(a, b),
+            (Value::Dict(a), Value::Dict(b)) => a == b,
+            (Value::Range(a, b, c), Value::Range(x, y, z)) => (a, b, c) == (x, y, z),
+            (Value::View(k, a), Value::View(j, b)) => k == j && items(a, b),
+            (Value::Object(a), Value::Object(b)) => a == b,
+            (Value::Decimal(a), Value::Decimal(b)) => a == b,
+            (Value::Date(a), Value::Date(b)) => a == b,
+            (Value::DateTime(a), Value::DateTime(b)) => a == b,
+            (Value::TimeDelta(a), Value::TimeDelta(b)) => a == b,
+            (Value::Class(a), Value::Class(b)) => a == b,
+            (Value::BigInt(a), Value::BigInt(b)) => a == b,
+            (Value::Func(a), Value::Func(b)) => guarded_eq(|| a == b),
+            (Value::New(a), Value::New(b)) => visit(1 + a.args.len()) && guarded_eq(|| a == b),
+            (Value::Slice(a), Value::Slice(b)) => items(&a[..], &b[..]),
+            (Value::Set(a, f), Value::Set(b, g)) => {
+                f == g && visit(1 + a.quiet().len()) && guarded_eq(|| a == b)
+            }
+            (Value::Gen(a), Value::Gen(b)) => visit(1) && guarded_eq(|| a == b),
+            (Value::Coro(a), Value::Coro(b)) => visit(1) && guarded_eq(|| a == b),
+            (Value::Module(a), Value::Module(b)) => a == b,
+            (Value::Pattern(a), Value::Pattern(b)) => a == b,
+            (Value::Match(a), Value::Match(b)) => a == b,
+            (Value::Bytes(a), Value::Bytes(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
 /// `f()` one level deeper in a nested equality; false past the depth limit
 /// (two different self-containing values; CPython raises RecursionError).
+/// During a run that is not an answer: the run stops as too deep.
 fn guarded_eq(f: impl FnOnce() -> bool) -> bool {
     let depth = EQ_DEPTH.with(|d| d.get());
     if depth > MAX_DEPTH {
+        too_deep();
         return false;
     }
     EQ_DEPTH.with(|d| d.set(depth + 1));
@@ -666,7 +734,9 @@ pub struct Object {
     /// Set by a scenario before the class is looked up in a version.
     pub unresolved: bool,
     /// The class defines comparison, hashing, truthiness or length
-    /// methods, which the evaluator calls; value-level rules do not apply.
+    /// methods, which the evaluator calls, or has a base class outside the
+    /// analyzed code, which may define them; value-level rules do not
+    /// apply.
     pub custom: bool,
     /// Attributes assigned a value the run does not know, with the reason:
     /// reading one is unknown, and so is anything that depends on all of
@@ -685,17 +755,11 @@ impl PartialEq for Object {
         if std::ptr::eq(self, other) {
             return true;
         }
-        let depth = EQ_DEPTH.with(|d| d.get());
-        if depth > MAX_DEPTH {
-            return false;
-        }
-        EQ_DEPTH.with(|d| d.set(depth + 1));
-        let r = self.class == other.class
-            && *self.attrs.borrow() == *other.attrs.borrow()
+        self.class == other.class
+            && visit(1 + self.attrs.quiet().len())
+            && guarded_eq(|| *self.attrs.borrow() == *other.attrs.borrow())
             && !self.has_unknown()
-            && !other.has_unknown();
-        EQ_DEPTH.with(|d| d.set(depth));
-        r
+            && !other.has_unknown()
     }
 }
 
@@ -721,6 +785,40 @@ impl Object {
             Some(slot) => slot.1 = v,
             None => attrs.push((name.to_owned(), v)),
         }
+    }
+
+    /// The external value attribute `name` of a placeholder stands for,
+    /// kept so that every read gives the same object. Not a change of the
+    /// object: nothing is recorded as written.
+    pub fn grow(&self, name: &str) -> Option<Value> {
+        self.grow_as(name, &format!(".{name}"))
+    }
+
+    /// The external value this external value gives for `self[key]`,
+    /// stored under the name `[key]`.
+    pub fn grow_item(&self, key: &str) -> Option<Value> {
+        let name = format!("[{key}]");
+        self.grow_as(&name, &name)
+    }
+
+    fn grow_as(&self, name: &str, suffix: &str) -> Option<Value> {
+        let origin = format!("{}{suffix}", placeholder_label(&self.class));
+        if origin.len() > MAX_EXTERNAL_LABEL {
+            return None;
+        }
+        let child = external_named(&origin, &format!("{}{suffix}", question_label(self)));
+        // What this value was computed from, its parts were computed from.
+        if let (Some(args), Value::Object(c)) = (self.get(OPAQUE_ARGS), &child) {
+            c.attrs.quiet_mut().push((OPAQUE_ARGS.to_owned(), args));
+        }
+        // And what the code wrote into its items before this read.
+        if let (Some(w), Value::Object(c)) = (item_writes(self), &child) {
+            keep_with_args(c, w);
+        }
+        self.attrs
+            .quiet_mut()
+            .push((name.to_owned(), child.clone()));
+        Some(child)
     }
 
     /// Record that attribute `name` now holds a value the run does not know.
@@ -774,6 +872,11 @@ impl Object {
     }
 
     pub fn class_name(&self) -> &str {
+        // The class of an external value is not known. Error texts built
+        // from this name are recognized by `EXTERNAL_TYPE` and never raised.
+        if is_placeholder(&self.class) {
+            return EXTERNAL_TYPE;
+        }
         self.class.rsplit('.').next().unwrap_or(&self.class)
     }
 }
@@ -808,7 +911,7 @@ impl ViewKind {
 /// Most elements a container built by the evaluator may hold.
 pub const MAX_ITEMS: usize = 10_000;
 /// Containers nested deeper than this (or cyclic) are not compared or shown.
-const MAX_DEPTH: usize = 64;
+pub const MAX_DEPTH: usize = 64;
 
 /// Result of evaluating one step: a value, a Python exception, or "the
 /// analyzer cannot say" (unsupported construct, missing input, budget).
@@ -832,6 +935,203 @@ pub fn unknown(reason: impl Into<String>) -> Flow {
 
 /// Longest string the evaluator builds (repetition and concatenation).
 pub const MAX_STR_LEN: usize = 10_000;
+
+/// The reason for a string the evaluator does not build.
+pub fn str_too_long() -> Flow {
+    unknown(format!(
+        "strings longer than {MAX_STR_LEN} bytes are outside the subset"
+    ))
+}
+
+/// Most nested items one run may copy, compare, hash or print, each
+/// counted every time a walk reaches it. Values that share structure
+/// (`a = [a, a]` in a loop) are few objects but grow as a tree: this
+/// bounds the work of every walk over them.
+pub const MAX_WALK: u64 = 2_000_000;
+
+/// The reason for a value nested deeper than the walks over values go.
+pub const TOO_DEEP: &str = "nesting too deep for the simulation subset";
+
+/// Why the walks over values stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// More than [`MAX_WALK`] items (or a caller's own budget).
+    Items,
+    /// Nested deeper than `MAX_DEPTH`.
+    Depth,
+}
+
+impl Stop {
+    pub fn reason(self) -> String {
+        match self {
+            Stop::Items => format!(
+                "copying, comparing or printing more than {MAX_WALK} nested items is outside the subset"
+            ),
+            Stop::Depth => TOO_DEEP.to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Walk {
+    /// A run is counting.
+    on: bool,
+    walked: u64,
+    stop: Option<Stop>,
+}
+
+const IDLE: Walk = Walk {
+    on: false,
+    walked: 0,
+    stop: None,
+};
+
+thread_local! {
+    static WALK: std::cell::Cell<Walk> = const { std::cell::Cell::new(IDLE) };
+    /// The containers being printed, outermost first: one that holds
+    /// itself is shown as CPython shows it (`[...]`).
+    static REPR_PATH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Count the walks of a new run. Also clears what a run that panicked
+/// left behind.
+pub fn begin_run() {
+    WALK.with(|w| w.set(Walk { on: true, ..IDLE }));
+    EQ_DEPTH.with(|d| d.set(0));
+    REPR_PATH.with(|p| p.borrow_mut().clear());
+}
+
+/// Stop counting: the items walked and why the walks stopped, if they did.
+pub fn end_run() -> (u64, Option<Stop>) {
+    let w = WALK.with(|w| w.replace(IDLE));
+    (w.walked, w.stop)
+}
+
+/// Why the run's walks stopped, once they have: values computed after
+/// that are not to be used.
+pub fn stopped() -> Option<Stop> {
+    WALK.with(|w| w.get().stop)
+}
+
+/// Count `n` more items; false once the run walked too many (the walk
+/// then ends early and its result is not used: the run stops).
+pub fn visit(n: usize) -> bool {
+    WALK.with(|w| {
+        let mut m = w.get();
+        if !m.on {
+            return true;
+        }
+        if m.stop.is_none() {
+            m.walked += n as u64;
+            if m.walked > MAX_WALK {
+                m.stop = Some(Stop::Items);
+            }
+            w.set(m);
+        }
+        m.stop.is_none()
+    })
+}
+
+/// A walk met nesting deeper than it goes: the run stops.
+fn too_deep() {
+    WALK.with(|w| {
+        let mut m = w.get();
+        if m.on && m.stop.is_none() {
+            m.stop = Some(Stop::Depth);
+            w.set(m);
+        }
+    });
+}
+
+/// `f()` without counting, for walks bounded another way (a value
+/// [`measure`] accepted).
+pub fn unmetered<T>(f: impl FnOnce() -> T) -> T {
+    let on = WALK.with(|w| {
+        let m = w.get();
+        w.set(Walk { on: false, ..m });
+        m.on
+    });
+    let r = f();
+    WALK.with(|w| {
+        let m = w.get();
+        w.set(Walk { on, ..m });
+    });
+    r
+}
+
+/// The address of a shared container, to recognize it again in a walk.
+pub fn address<T: ?Sized>(rc: &Rc<T>) -> usize {
+    Rc::as_ptr(rc) as *const u8 as usize
+}
+
+/// The size of `v` as its repr, a comparison or its JSON form walk it:
+/// every item counted each time it is reached, a container inside itself
+/// once more. `Err` when that is more than `budget`, or when containers
+/// nest deeper than those walks go.
+pub fn measure(v: &Value, budget: usize) -> Result<usize, Stop> {
+    fn walk(v: &Value, depth: usize, path: &mut Vec<usize>, left: &mut usize) -> Result<(), Stop> {
+        // Long strings and ints weigh as much as the items their text
+        // would be.
+        let own = match v {
+            Value::Str(s) => 1 + s.len() / 4,
+            Value::Bytes(b) => 1 + b.len() / 4,
+            Value::BigInt(b) => 1 + (b.bits() / 16) as usize,
+            Value::Match(m) => 1 + m.string.len() / 4,
+            _ => 1,
+        };
+        if *left < own {
+            return Err(Stop::Items);
+        }
+        *left -= own;
+        let key = match v {
+            Value::List(l) => Some(address(l)),
+            Value::Dict(d) => Some(address(d)),
+            Value::Object(o) => Some(address(o)),
+            Value::Set(items, _) => Some(address(items)),
+            Value::Gen(g) => Some(address(g)),
+            Value::Tuple(_) | Value::View(..) | Value::Slice(_) | Value::New(_) => None,
+            _ => return Ok(()),
+        };
+        if depth >= MAX_DEPTH {
+            return Err(Stop::Depth);
+        }
+        if let Some(k) = key {
+            if path.contains(&k) {
+                return Ok(());
+            }
+            path.push(k);
+        }
+        let mut each = |x: &Value| walk(x, depth + 1, path, left);
+        let r = match v {
+            Value::List(l) => l.quiet().iter().try_for_each(&mut each),
+            Value::Dict(d) => match &d.kind {
+                DictKind::Default(f) => each(f),
+                _ => Ok(()),
+            }
+            .and_then(|()| {
+                d.quiet()
+                    .iter()
+                    .try_for_each(|(k, x)| each(k).and_then(|()| each(x)))
+            }),
+            Value::Object(o) => o.attrs.quiet().iter().try_for_each(|(_, x)| each(x)),
+            Value::Set(items, _) => items.quiet().iter().try_for_each(&mut each),
+            Value::Gen(g) => match g.try_borrow() {
+                Ok(g) => g.rest().iter().try_for_each(&mut each),
+                Err(_) => Ok(()),
+            },
+            Value::Tuple(items) | Value::View(_, items) => items.iter().try_for_each(&mut each),
+            Value::Slice(items) => items.iter().try_for_each(&mut each),
+            Value::New(n) => n.args.iter().try_for_each(|(_, x)| each(x)),
+            _ => Ok(()),
+        };
+        if key.is_some() {
+            path.pop();
+        }
+        r
+    }
+    let mut left = budget;
+    walk(v, 0, &mut Vec::new(), &mut left).map(|()| budget - left)
+}
 
 impl Value {
     pub fn str(s: &str) -> Value {
@@ -869,54 +1169,83 @@ impl Value {
     /// A copy that shares nothing mutable with the original. Containers
     /// and objects that refer to each other (or to themselves) are copied
     /// once each, so cycles and sharing are preserved.
+    ///
+    /// During a run the copy is counted, and nesting deeper than
+    /// `MAX_DEPTH` stops the run; elsewhere the caller copies values
+    /// [`measure`] accepted.
     pub fn deep_copy(&self) -> Value {
-        self.copy_with(&mut std::collections::HashMap::new())
+        self.copy_with(&mut std::collections::HashMap::new(), 0)
     }
 
-    fn copy_with(&self, memo: &mut std::collections::HashMap<usize, Value>) -> Value {
+    fn copy_with(&self, memo: &mut std::collections::HashMap<usize, Value>, depth: usize) -> Value {
+        let key = match self {
+            Value::List(l) => address(l),
+            Value::Dict(d) => address(d),
+            Value::Tuple(items) => address(items),
+            Value::Set(items, _) => address(items),
+            Value::Object(o) => address(o),
+            other => return other.clone(),
+        };
+        if let Some(v) = memo.get(&key) {
+            return v.clone();
+        }
+        if depth > MAX_DEPTH {
+            too_deep();
+            return Value::None;
+        }
+        if !visit(1) {
+            return Value::None;
+        }
+        let depth = depth + 1;
         match self {
             Value::List(l) => {
-                let key = Rc::as_ptr(l) as *const u8 as usize;
-                if let Some(v) = memo.get(&key) {
-                    return v.clone();
-                }
                 let out = Value::list_of(l.kind, Vec::new());
                 memo.insert(key, out.clone());
-                let items: Vec<Value> = l.borrow().iter().map(|v| v.copy_with(memo)).collect();
+                let items: Vec<Value> = l
+                    .borrow()
+                    .iter()
+                    .map(|v| v.copy_with(memo, depth))
+                    .collect();
                 if let Value::List(cell) = &out {
                     *cell.borrow_mut() = items;
                 }
                 out
             }
             Value::Dict(d) => {
-                let key = Rc::as_ptr(d) as *const u8 as usize;
-                if let Some(v) = memo.get(&key) {
-                    return v.clone();
-                }
                 let out = Value::dict_of(d.kind.clone(), Vec::new());
                 memo.insert(key, out.clone());
                 let pairs: Vec<(Value, Value)> = d
                     .borrow()
                     .iter()
-                    .map(|(k, v)| (k.copy_with(memo), v.copy_with(memo)))
+                    .map(|(k, v)| (k.copy_with(memo, depth), v.copy_with(memo, depth)))
                     .collect();
                 if let Value::Dict(cell) = &out {
                     *cell.borrow_mut() = pairs;
                 }
                 out
             }
-            Value::Tuple(items) => Value::tuple(items.iter().map(|v| v.copy_with(memo)).collect()),
-            Value::Set(items, frozen) => Value::Set(
-                Rc::new(Tracked::new(
-                    items.borrow().iter().map(|v| v.copy_with(memo)).collect(),
-                )),
-                *frozen,
-            ),
+            // Shared tuples and sets are copied once too: a tuple of
+            // tuples built in a loop is small, its expansion is not.
+            Value::Tuple(items) => {
+                let out = Value::tuple(items.iter().map(|v| v.copy_with(memo, depth)).collect());
+                memo.insert(key, out.clone());
+                out
+            }
+            Value::Set(items, frozen) => {
+                let out = Value::Set(
+                    Rc::new(Tracked::new(
+                        items
+                            .borrow()
+                            .iter()
+                            .map(|v| v.copy_with(memo, depth))
+                            .collect(),
+                    )),
+                    *frozen,
+                );
+                memo.insert(key, out.clone());
+                out
+            }
             Value::Object(o) => {
-                let key = Rc::as_ptr(o) as *const u8 as usize;
-                if let Some(v) = memo.get(&key) {
-                    return v.clone();
-                }
                 let out = Rc::new(Object {
                     class: o.class.clone(),
                     kind: o.kind,
@@ -934,7 +1263,7 @@ impl Value {
                     .attrs
                     .borrow()
                     .iter()
-                    .map(|(k, v)| (k.clone(), v.copy_with(memo)))
+                    .map(|(k, v)| (k.clone(), v.copy_with(memo, depth)))
                     .collect();
                 *out.attrs.borrow_mut() = attrs;
                 Value::Object(out)
@@ -1081,7 +1410,7 @@ impl Value {
     }
 
     fn same_at(&self, other: &Value, depth: usize, seen: &mut HashSet<(usize, usize)>) -> bool {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || !visit(1) {
             return false;
         }
         let seq = |a: &[Value], b: &[Value], seen: &mut HashSet<(usize, usize)>| {
@@ -1136,12 +1465,50 @@ impl Value {
                 if a.has_unknown() || b.has_unknown() {
                     return false;
                 }
+                // External values are the same when they came from the
+                // same place and the code assigned them the same
+                // attributes; which other attributes a version happened to
+                // read does not matter.
+                if is_placeholder(&a.class) || is_placeholder(&b.class) {
+                    if a.class != b.class {
+                        return false;
+                    }
+                    // A call with an argument the run did not know: two
+                    // runs cannot tell whether they made the same call.
+                    if a.class.contains(UNKNOWN_ARGUMENT) && !Rc::ptr_eq(a, b) {
+                        return false;
+                    }
+                    // A call that was passed code or objects of the
+                    // analyzed code: their text does not say what they do,
+                    // so two runs' results are compared by `same_behavior`.
+                    if (has_opaque_args(a) || has_opaque_args(b)) && !Rc::ptr_eq(a, b) {
+                        return false;
+                    }
+                    let assigned = |o: &Object| -> Vec<(String, Value)> {
+                        o.attrs
+                            .borrow()
+                            .iter()
+                            .filter(|(k, v)| !is_grown_child(o, k, v))
+                            .cloned()
+                            .collect()
+                    };
+                    let (x, y) = (assigned(a), assigned(b));
+                    return x.len() == y.len()
+                        && x.iter().all(|(k, va)| {
+                            y.iter()
+                                .any(|(kb, vb)| k == kb && va.same_at(vb, depth + 1, seen))
+                        });
+                }
+                // Attributes by name: the order they were set in is no
+                // state of the object (`==` of `vars()` ignores it too).
                 let (x, y) = (a.attrs.borrow(), b.attrs.borrow());
                 a.class == b.class
                     && x.len() == y.len()
-                    && x.iter()
-                        .zip(y.iter())
-                        .all(|((ka, va), (kb, vb))| ka == kb && va.same_at(vb, depth + 1, seen))
+                    && x.iter().all(|(ka, va)| {
+                        y.iter()
+                            .find(|(kb, _)| kb == ka)
+                            .is_some_and(|(_, vb)| va.same_at(vb, depth + 1, seen))
+                    })
             }
             (Value::Dict(a), Value::Dict(b)) => {
                 if Rc::ptr_eq(a, b)
@@ -1300,10 +1667,76 @@ pub fn counts_order(items: &[(Value, Value)]) -> Vec<(Value, Value)> {
     out
 }
 
+/// A container on [`REPR_PATH`] while its items are printed.
+struct OnPath;
+
+impl OnPath {
+    /// `None` when the container is already being printed.
+    fn enter(key: usize) -> Option<OnPath> {
+        REPR_PATH.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.contains(&key) {
+                None
+            } else {
+                p.push(key);
+                Some(OnPath)
+            }
+        })
+    }
+}
+
+impl Drop for OnPath {
+    fn drop(&mut self) {
+        REPR_PATH.with(|p| {
+            p.borrow_mut().pop();
+        });
+    }
+}
+
 fn repr_at(v: &Value, depth: usize) -> String {
     if depth > MAX_DEPTH {
+        too_deep();
         return "...".into();
     }
+    let own = match v {
+        Value::Str(s) => 1 + s.len() / 16,
+        Value::Bytes(b) => 1 + b.len() / 16,
+        _ => 1,
+    };
+    if !visit(own) {
+        return String::new();
+    }
+    // A list, tuple, dict, set or dataclass instance that holds itself:
+    // CPython prints a placeholder where it comes up again.
+    let key = match v {
+        Value::List(l) => Some(address(l)),
+        Value::Tuple(items) => Some(address(items)),
+        Value::Dict(d) => Some(address(d)),
+        Value::Set(items, _) => Some(address(items)),
+        Value::Object(o) if o.kind == ObjectKind::Dataclass => Some(address(o)),
+        _ => None,
+    };
+    let _on_path = match key.map(OnPath::enter) {
+        Some(None) => {
+            return match v {
+                Value::List(_) => "[...]".into(),
+                Value::Tuple(_) => "(...)".into(),
+                Value::Set(_, false) => "set(...)".into(),
+                Value::Set(_, true) => "frozenset(...)".into(),
+                Value::Dict(d) => match &d.kind {
+                    DictKind::Plain => "{...}".into(),
+                    DictKind::Default(f) => {
+                        format!("defaultdict({}, {{...}})", repr_at(f, depth + 1))
+                    }
+                    DictKind::Counter => "Counter({...})".into(),
+                    DictKind::Ordered => "...".into(),
+                },
+                _ => "...".into(),
+            };
+        }
+        Some(on) => on,
+        None => None,
+    };
     match v {
         Value::Bytes(b) => super::bytes::repr(b),
         Value::List(l) => match l.kind {
@@ -1421,12 +1854,16 @@ fn repr_at(v: &Value, depth: usize) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Value::Object(o) if is_external(&o.class) => {
+            format!("<external {}>", placeholder_label(&o.class))
+        }
         Value::Object(o) if is_synthesized(&o.class) => format!(
             "<{}: {}>",
             synthesized_label(&o.class),
             o.attrs
                 .borrow()
                 .iter()
+                .filter(|(k, v)| !is_grown_child(o, k, v))
                 .map(|(k, v)| format!("{k}={}", repr_at(v, depth + 1)))
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -1529,25 +1966,55 @@ fn float_repr(x: f64) -> String {
 }
 
 /// A value whose repr includes an object address in CPython (functions,
-/// generators, coroutines, directly or inside containers).
+/// generators, coroutines, directly or inside containers), or holds an
+/// external value, whose text is not known either.
 pub fn shows_address(v: &Value, depth: usize) -> bool {
-    if depth > 20 {
-        return false;
-    }
-    match v {
-        Value::Gen(g) => !matches!(g.borrow().lazy, Some(Lazy::Count { .. } | Lazy::Repeat(_))),
-        Value::Func(_) | Value::Coro(_) | Value::Module(_) => true,
-        Value::List(l) => l.borrow().iter().any(|x| shows_address(x, depth + 1)),
-        Value::Tuple(items) => items.iter().any(|x| shows_address(x, depth + 1)),
-        Value::Set(items, _) => items.borrow().iter().any(|x| shows_address(x, depth + 1)),
-        Value::Dict(d) => {
-            matches!(&d.kind, DictKind::Default(f) if shows_address(f, depth + 1))
-                || d.borrow()
-                    .iter()
-                    .any(|(k, x)| shows_address(k, depth + 1) || shows_address(x, depth + 1))
+    text_hidden(v, depth, true)
+}
+
+/// A value whose text is not known only because it holds external values:
+/// its text is the same whenever it holds the same ones (see
+/// `Interp::external_text`).
+pub fn text_from_external(v: &Value) -> bool {
+    text_hidden(v, 0, true) && !text_hidden(v, 0, false)
+}
+
+fn text_hidden(v: &Value, depth: usize, external: bool) -> bool {
+    // Each container is searched once: one that holds itself, or is
+    // shared, has nothing new the second time.
+    fn walk(v: &Value, depth: usize, external: bool, seen: &mut HashSet<usize>) -> bool {
+        if depth > 20 || !visit(1) {
+            return false;
         }
-        _ => false,
+        let key = match v {
+            Value::Gen(g) => {
+                return !matches!(g.borrow().lazy, Some(Lazy::Count { .. } | Lazy::Repeat(_)));
+            }
+            Value::Func(_) | Value::Coro(_) | Value::Module(_) => return true,
+            // The class of an external value is not known, so neither is its text.
+            Value::Object(o) if is_external(&o.class) => return external,
+            Value::List(l) => address(l),
+            Value::Tuple(items) => address(items),
+            Value::Set(items, _) => address(items),
+            Value::Dict(d) => address(d),
+            _ => return false,
+        };
+        if !seen.insert(key) {
+            return false;
+        }
+        let mut walk = |x: &Value| walk(x, depth + 1, external, seen);
+        match v {
+            Value::List(l) => l.borrow().iter().any(walk),
+            Value::Tuple(items) => items.iter().any(walk),
+            Value::Set(items, _) => items.borrow().iter().any(walk),
+            Value::Dict(d) => {
+                matches!(&d.kind, DictKind::Default(f) if walk(f))
+                    || d.borrow().iter().any(|(k, x)| walk(k) || walk(x))
+            }
+            _ => false,
+        }
     }
+    walk(v, depth, external, &mut HashSet::new())
 }
 
 /// Python `str(v)`; `None` when it depends on something not modeled.
@@ -1756,7 +2223,11 @@ pub fn bitop(op: &str, a: &Value, b: &Value) -> Flow {
 /// Whether a value holds an object with an attribute the run does not know.
 pub fn holds_unknown_attr(v: &Value) -> bool {
     fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> bool {
-        if depth > 32 {
+        if depth > MAX_DEPTH {
+            too_deep();
+            return true;
+        }
+        if !visit(1) {
             return true;
         }
         let mut first = |p: usize| {
@@ -1824,6 +2295,572 @@ pub fn synthesized_object(label: &str, attrs: Vec<(String, Value)>) -> Value {
         unknown: Default::default(),
         custom: false,
     }))
+}
+
+/// Class prefix of values from outside the analyzed code (the result of a
+/// call that has no stub, an attribute of an input whose class is not
+/// known). The rest of the class is where the value came from, written as
+/// an expression (`requests.get()#1.status_code`). Such a value is not
+/// known, but it keeps its identity: it can be stored, passed on and
+/// returned, attributes and calls on it give further external values, and
+/// two versions that return the same external value return the same thing.
+/// Anything that would need its real value (truth, comparison, arithmetic,
+/// text) is unknown.
+pub const EXTERNAL_PREFIX: &str = "<external>.";
+/// What stands for the type of an external value in an error text. Python
+/// never writes it, so an exception whose message holds it was made by
+/// treating an external value as an object without the operation: the
+/// evaluator turns it into an unknown result instead of raising it.
+pub const EXTERNAL_TYPE: &str = "<external>";
+
+pub fn is_external(class: &str) -> bool {
+    class.starts_with(EXTERNAL_PREFIX)
+}
+
+/// An external value that is the text of other external values (see
+/// `Interp::external_text`): a str whose content is not known.
+pub fn is_external_text(v: &Value) -> bool {
+    // Made by the run, so without the `#n` of a call outside the code.
+    matches!(v, Value::Object(o) if is_external(&o.class)
+        && placeholder_label(&o.class).ends_with(')')
+        && ["str(", "repr(", "join("]
+            .iter()
+            .any(|p| placeholder_label(&o.class).starts_with(p)))
+}
+
+/// An object whose class is not known: a synthesized input or an external
+/// value.
+pub fn is_placeholder(class: &str) -> bool {
+    is_synthesized(class) || is_external(class)
+}
+
+/// A placeholder whose items (`o[key]`) are external values, as its
+/// attributes are: a value from outside the analyzed code or an input the
+/// run made up. Not one that stands for a module-level object the run could
+/// not build: its items come from that object's source.
+pub fn has_outside_items(class: &str) -> bool {
+    is_external(class)
+        || (is_synthesized(class) && !placeholder_label(class).starts_with("module-level "))
+}
+
+/// Where a placeholder came from (`<external>.a.b()#1` -> `a.b()#1`).
+pub fn placeholder_label(class: &str) -> &str {
+    class
+        .strip_prefix(EXTERNAL_PREFIX)
+        .or_else(|| class.strip_prefix(SYNTHESIZED_PREFIX))
+        .unwrap_or(class)
+}
+
+/// How an argument the run does not know is written in the origin of an
+/// external call's result.
+pub const UNKNOWN_ARGUMENT: &str = "<unknown>";
+
+/// Longest origin of an external value; a longer chain is unknown.
+pub const MAX_EXTERNAL_LABEL: usize = 200;
+
+/// An external value that came from `origin`.
+pub fn external_object(origin: &str) -> Value {
+    Value::Object(Rc::new(Object {
+        class: format!("{EXTERNAL_PREFIX}{origin}"),
+        kind: ObjectKind::Plain,
+        frozen: false,
+        eq: false,
+        order: false,
+        fields: Vec::new(),
+        attrs: Tracked::new(Vec::new()),
+        unresolved: false,
+        unknown: Default::default(),
+        custom: false,
+    }))
+}
+
+/// The hidden attribute that holds an external value's name in questions.
+const QUESTION_NAME: &str = "(name)";
+
+/// An external value shown as `origin` (with the arguments of the calls
+/// that gave it) and named `name` in questions (without them, so that one
+/// question covers every input of an exploration).
+pub fn external_named(origin: &str, name: &str) -> Value {
+    let v = external_object(origin);
+    if origin != name
+        && let Value::Object(o) = &v
+    {
+        o.attrs
+            .quiet_mut()
+            .push((QUESTION_NAME.to_owned(), Value::str(name)));
+    }
+    v
+}
+
+/// The hidden attribute that holds the arguments of the calls an external
+/// value came from, when their text does not say everything about them (a
+/// function, a bound method, an object of the analyzed code).
+const OPAQUE_ARGS: &str = "(args)";
+
+/// Whether an external value came from a call whose arguments are kept
+/// for comparison (see [`set_opaque_args`]).
+pub fn has_opaque_args(o: &Object) -> bool {
+    is_external(&o.class) && o.get(OPAQUE_ARGS).is_some()
+}
+
+/// The arguments kept by [`set_opaque_args`].
+pub fn opaque_args(o: &Object) -> Option<Value> {
+    o.get(OPAQUE_ARGS)
+}
+
+/// Keeps the arguments of the call that gave the external value `v`.
+pub fn set_opaque_args(v: &Value, args: Vec<Value>) {
+    if let Value::Object(o) = v {
+        o.attrs
+            .quiet_mut()
+            .push((OPAQUE_ARGS.to_owned(), Value::Tuple(args.into())));
+    }
+}
+
+/// Whether the text of `v` in the origin of an external value says
+/// everything about it: plain data, and external values that came from
+/// such data. A function, a class or an object of the analyzed code does
+/// not: the same text can stand for code that changed.
+pub fn described_by_text(v: &Value) -> bool {
+    fn walk(v: &Value, depth: usize) -> bool {
+        if depth > 8 || !visit(1) {
+            return false;
+        }
+        match v {
+            Value::None
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Str(_)
+            | Value::Enum(_)
+            | Value::Range(..)
+            | Value::Decimal(_)
+            | Value::Date(_)
+            | Value::DateTime(_)
+            | Value::TimeDelta(_)
+            | Value::BigInt(_)
+            | Value::Bytes(_)
+            | Value::Pattern(_) => true,
+            // A module of the standard library, named by its name.
+            Value::Module(m) => {
+                super::stdlib_names::STDLIB_MODULES.contains(&m.split('.').next().unwrap_or(m))
+            }
+            Value::List(l) => l.borrow().iter().all(|x| walk(x, depth + 1)),
+            Value::Tuple(items) => items.iter().all(|x| walk(x, depth + 1)),
+            Value::Set(items, _) => items.borrow().iter().all(|x| walk(x, depth + 1)),
+            Value::Dict(d) => d
+                .borrow()
+                .iter()
+                .all(|(k, x)| walk(k, depth + 1) && walk(x, depth + 1)),
+            Value::Slice(parts) => parts.iter().all(|x| walk(x, depth + 1)),
+            // An external value is named by its origin, unless the code
+            // assigned attributes to it or it came from opaque arguments.
+            Value::Object(o) if is_external(&o.class) => o
+                .attrs
+                .borrow()
+                .iter()
+                .all(|(k, x)| k == QUESTION_NAME || is_grown_child(o, k, x)),
+            _ => false,
+        }
+    }
+    walk(v, 0)
+}
+
+/// The attributes of an external value that the code assigned or that
+/// were kept for comparison, without the values it gave for reads.
+pub fn assigned_attrs(o: &Object) -> Vec<(String, Value)> {
+    o.attrs
+        .borrow()
+        .iter()
+        .filter(|(k, v)| !is_grown_child(o, k, v))
+        .cloned()
+        .collect()
+}
+
+/// The hidden attribute of an object of the analyzed code that holds the
+/// arguments given to a constructor outside the analyzed code (a base
+/// class from another package): what the object inherits depends on them.
+const OUTSIDE_INIT: &str = "(init)";
+
+/// Notes that `base.__init__`, which is outside the analyzed code, was
+/// called on `o` with `args`.
+pub fn note_outside_init(o: &Object, base: &str, args: Vec<Value>) {
+    let mut call = vec![Value::str(base)];
+    call.extend(args);
+    let mut kept: Vec<Value> = match o.get(OUTSIDE_INIT) {
+        Some(Value::Tuple(t)) => t.to_vec(),
+        _ => Vec::new(),
+    };
+    kept.push(Value::tuple(call));
+    let mut attrs = o.attrs.quiet_mut();
+    attrs.retain(|(k, _)| k != OUTSIDE_INIT);
+    attrs.push((OUTSIDE_INIT.to_owned(), Value::tuple(kept)));
+}
+
+/// The base class outside the analyzed code whose constructor got keyword
+/// `name` for `o` (`Trip(nights=n)` of a pydantic model): that constructor
+/// sets the attribute, to a value the run does not know unless the
+/// analyzed code's model of it set it already.
+pub fn outside_init_keyword(o: &Object, name: &str) -> Option<String> {
+    let Some(Value::Tuple(calls)) = o.get(OUTSIDE_INIT) else {
+        return None;
+    };
+    calls.iter().find_map(|call| {
+        let Value::Tuple(parts) = call else {
+            return None;
+        };
+        let (Some(Value::Str(base)), rest) = (parts.first(), parts.get(1..).unwrap_or(&[])) else {
+            return None;
+        };
+        rest.iter()
+            .any(|a| matches!(a, Value::Tuple(kv) if matches!(kv.first(), Some(Value::Str(k)) if &**k == name)))
+            .then(|| base.to_string())
+    })
+}
+
+/// How a placeholder is named in a question about it.
+pub fn question_label(o: &Object) -> String {
+    match o.get(QUESTION_NAME) {
+        Some(Value::Str(s)) => s.to_string(),
+        _ => placeholder_label(&o.class).to_owned(),
+    }
+}
+
+/// Whether `v` is the external value its holder `parent` gives for
+/// attribute `name` when nothing was assigned to it, and nothing was
+/// written into it either (`resp.headers["X"] = v` is a change of `resp`).
+fn is_grown_child(parent: &Object, name: &str, v: &Value) -> bool {
+    is_grown(parent, name, v) && matches!(v, Value::Object(c) if untouched(c, 0))
+}
+
+/// Whether `v` is the external value its holder `parent` gives for
+/// attribute `name` (`[key]` for an item), whatever was done to it since.
+pub fn is_grown(parent: &Object, name: &str, v: &Value) -> bool {
+    let label = placeholder_label(&parent.class);
+    let origin = if name.starts_with('[') {
+        format!("{label}{name}")
+    } else {
+        format!("{label}.{name}")
+    };
+    matches!(v, Value::Object(c) if is_external(&c.class)
+        && c.class.strip_prefix(EXTERNAL_PREFIX) == Some(origin.as_str()))
+}
+
+/// Whether nothing was assigned or written into an external value or into
+/// the values it gave for reads.
+fn untouched(o: &Object, depth: usize) -> bool {
+    // Labels are bounded (`MAX_EXTERNAL_LABEL`), and so is this nesting.
+    depth <= 64
+        && o.unknown.borrow().is_empty()
+        && o.attrs.borrow().iter().all(|(k, v)| {
+            k == QUESTION_NAME
+                || k == OPAQUE_ARGS
+                || (is_grown(o, k, v) && matches!(v, Value::Object(c) if untouched(c, depth + 1)))
+        })
+}
+
+/// What the code assigned or wrote into an external value (attributes,
+/// items, and the same in the values it gave for reads), as a tuple of
+/// names and values; `None` when nothing was. Kept with what is computed
+/// from the value later (`d.get(k)` after `d[k] = v`), whose text does not
+/// show it.
+pub fn writes(o: &Object) -> Option<Value> {
+    let mut parts: Vec<Value> = assigned_attrs(o)
+        .into_iter()
+        .filter(|(k, _)| k != QUESTION_NAME && k != OPAQUE_ARGS)
+        .flat_map(|(k, v)| [Value::str(&k), v])
+        .collect();
+    // An attribute assigned a value the run does not know: what is
+    // computed from the object is not comparable.
+    if !o.unknown.borrow().is_empty() {
+        parts.push(external_object(UNKNOWN_ARGUMENT));
+    }
+    (!parts.is_empty()).then(|| Value::tuple(parts))
+}
+
+/// What the code wrote into the items of `o` (`a[1] = n`), an outside
+/// object that is not a plain dict, with what it assigned to it: what `o`
+/// gives for a read afterwards (`a[:, 0]`, `a.T`) may depend on it. `None`
+/// when no item was written.
+pub fn item_writes(o: &Object) -> Option<Value> {
+    if is_outside_dict(o) {
+        return None;
+    }
+    let wrote = assigned_attrs(o).iter().any(|(k, _)| k.starts_with('['));
+    if wrote { writes(o) } else { None }
+}
+
+/// Keeps `more` with the arguments the external value `c` was computed
+/// from: two versions' values are the same only when those are.
+pub fn keep_with_args(c: &Object, more: Value) {
+    let kept = match c.get(OPAQUE_ARGS) {
+        Some(old) => Value::tuple(vec![old, more]),
+        None => more,
+    };
+    let mut attrs = c.attrs.quiet_mut();
+    attrs.retain(|(k, _)| k != OPAQUE_ARGS);
+    attrs.push((OPAQUE_ARGS.to_owned(), kept));
+}
+
+/// Forgets the values an outside object gave for reads before an item was
+/// written into it: a read afterwards may give another one. What was
+/// assigned or written into them stays.
+pub fn forget_reads(o: &Object) {
+    let stale: Vec<String> = o
+        .attrs
+        .borrow()
+        .iter()
+        .filter(|(k, v)| is_grown_child(o, k, v))
+        .map(|(k, _)| k.clone())
+        .collect();
+    if !stale.is_empty() {
+        o.attrs.quiet_mut().retain(|(k, _)| !stale.contains(k));
+    }
+}
+
+/// `json.loads` or `json.load` gave (an item written into it with a key
+/// is read back as written; a `pandas.DataFrame` or a `numpy` array
+/// converts what is written).
+pub fn is_outside_dict(o: &Object) -> bool {
+    let label = placeholder_label(&o.class);
+    // The whole label is one call: what follows the parenthesis that
+    // closes the first one is nothing or the call number.
+    let one_call = |prefix: &str| {
+        let Some(rest) = label.strip_prefix(prefix) else {
+            return false;
+        };
+        let mut depth = 1usize;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let tail = &rest[i + 1..];
+                        return tail.is_empty()
+                            || tail.strip_prefix('#').is_some_and(|n| {
+                                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                            });
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+    one_call("dict(") || one_call("json.loads(") || one_call("json.load(")
+}
+
+/// Whether a value is or holds an external value.
+pub fn holds_external(v: &Value) -> bool {
+    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        let mut first = |p: usize| {
+            if seen.contains(&p) {
+                false
+            } else {
+                seen.push(p);
+                true
+            }
+        };
+        match v {
+            Value::Object(o) => {
+                is_external(&o.class)
+                    || (first(Rc::as_ptr(o) as *const u8 as usize)
+                        && o.attrs
+                            .borrow()
+                            .iter()
+                            .any(|(_, x)| walk(x, depth + 1, seen)))
+            }
+            Value::List(l) => {
+                first(Rc::as_ptr(l) as *const u8 as usize)
+                    && l.borrow().iter().any(|x| walk(x, depth + 1, seen))
+            }
+            Value::Dict(d) => {
+                first(Rc::as_ptr(d) as *const u8 as usize)
+                    && d.borrow()
+                        .iter()
+                        .any(|(k, x)| walk(k, depth + 1, seen) || walk(x, depth + 1, seen))
+            }
+            Value::Tuple(items) | Value::View(_, items) => {
+                items.iter().any(|x| walk(x, depth + 1, seen))
+            }
+            Value::Set(items, _) => items.borrow().iter().any(|x| walk(x, depth + 1, seen)),
+            Value::Gen(g) => g.borrow().items.iter().any(|x| walk(x, depth + 1, seen)),
+            _ => false,
+        }
+    }
+    walk(v, 0, &mut Vec::new())
+}
+
+/// How two results that may hold external values compare: `Some(true)`
+/// when they are the same, `Some(false)` when a part both versions know
+/// differs, `None` when they differ only in external values, which may or
+/// may not be equal (`resp.text` against `resp.content`, or an external
+/// value against a known one).
+pub fn same_known_parts(a: &Value, b: &Value) -> Option<bool> {
+    // (a known part differs, an external part differs)
+    fn walk(a: &Value, b: &Value, depth: usize, out: &mut (bool, bool)) {
+        let external = |v: &Value| matches!(v, Value::Object(o) if is_external(&o.class));
+        // The same outside dict (`dict(row)`) with items written into it:
+        // what both versions wrote under one key is known and compared as
+        // known; the rest may or may not be equal.
+        if let (Value::Object(x), Value::Object(y)) = (a, b)
+            && x.class == y.class
+            && is_outside_dict(x)
+            && !x.has_unknown()
+            && !y.has_unknown()
+            && depth <= 32
+        {
+            let (wx, wy) = (assigned_attrs(x), assigned_attrs(y));
+            let written = |k: &str| k.starts_with('[');
+            for (k, va) in &wx {
+                match wy.iter().find(|(kb, _)| kb == k) {
+                    Some((_, vb)) if written(k) => walk(va, vb, depth + 1, out),
+                    Some((_, vb)) => {
+                        if !va.same(vb) {
+                            out.1 = true;
+                        }
+                    }
+                    None => out.1 = true,
+                }
+            }
+            if wy.iter().any(|(k, _)| !wx.iter().any(|(kb, _)| kb == k)) {
+                out.1 = true;
+            }
+            return;
+        }
+        if external(a) || external(b) {
+            if !a.same(b) {
+                out.1 = true;
+            }
+            return;
+        }
+        if depth > 32 || !(holds_external(a) || holds_external(b)) {
+            if !a.same(b) {
+                out.0 = true;
+            }
+            return;
+        }
+        let mut seq = |x: &[Value], y: &[Value]| {
+            if x.len() != y.len() {
+                out.0 = true;
+                return;
+            }
+            for (p, q) in x.iter().zip(y) {
+                walk(p, q, depth + 1, out);
+            }
+        };
+        match (a, b) {
+            (Value::List(x), Value::List(y)) if x.kind == y.kind => seq(&x.borrow(), &y.borrow()),
+            (Value::Tuple(x), Value::Tuple(y)) => seq(x, y),
+            (Value::Dict(x), Value::Dict(y)) => {
+                let (x, y) = (x.borrow(), y.borrow());
+                if x.len() != y.len() {
+                    out.0 = true;
+                    return;
+                }
+                for ((ka, va), (kb, vb)) in x.iter().zip(y.iter()) {
+                    walk(ka, kb, depth + 1, out);
+                    walk(va, vb, depth + 1, out);
+                }
+            }
+            (Value::Object(x), Value::Object(y)) if x.class == y.class => {
+                let (x, y) = (x.attrs.borrow(), y.attrs.borrow());
+                if x.len() != y.len() {
+                    out.0 = true;
+                    return;
+                }
+                // By name: the order attributes were set in does not matter.
+                for (ka, va) in x.iter() {
+                    match y.iter().find(|(kb, _)| kb == ka) {
+                        Some((_, vb)) => walk(va, vb, depth + 1, out),
+                        None => {
+                            out.0 = true;
+                            return;
+                        }
+                    }
+                }
+            }
+            // Other holders of external values (sets, views, generators).
+            _ => {
+                if !a.same(b) {
+                    out.1 = true;
+                }
+            }
+        }
+    }
+    let mut out = (false, false);
+    walk(a, b, 0, &mut out);
+    match out {
+        (true, _) => Some(false),
+        (false, true) => None,
+        (false, false) => Some(true),
+    }
+}
+
+/// Whether `after` equals `before` except for attributes that only `after`
+/// sets on objects of the same class (a new `__init__` that adds
+/// `self._extra`). Code of the old version cannot read such attributes, so
+/// they are not a change of the value; an attribute only `before` has
+/// still is. Values from outside the analyzed code compare as in
+/// `same_known_parts`: `None` when the rest is equal but such a value may
+/// differ.
+pub fn same_but_added_attrs(before: &Value, after: &Value) -> Option<bool> {
+    fn all(items: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+        let mut out = Some(true);
+        for r in items {
+            match r {
+                Some(false) => return Some(false),
+                None => out = None,
+                Some(true) => {}
+            }
+        }
+        out
+    }
+    fn walk(b: &Value, a: &Value, depth: usize) -> Option<bool> {
+        if depth > 32 {
+            return same_known_parts(b, a);
+        }
+        let seq = |x: &[Value], y: &[Value]| {
+            if x.len() != y.len() {
+                return Some(false);
+            }
+            all(x.iter().zip(y).map(|(p, q)| walk(p, q, depth + 1)))
+        };
+        match (b, a) {
+            (Value::Object(x), Value::Object(y))
+                if x.class == y.class && !is_external(&x.class) =>
+            {
+                let (xa, ya) = (x.attrs.borrow(), y.attrs.borrow());
+                all(xa.iter().map(|(k, v)| {
+                    ya.iter()
+                        .find(|(k2, _)| k2 == k)
+                        .map_or(Some(false), |(_, w)| walk(v, w, depth + 1))
+                }))
+            }
+            (Value::List(x), Value::List(y)) if x.kind == y.kind => seq(&x.borrow(), &y.borrow()),
+            (Value::Tuple(x), Value::Tuple(y)) => seq(x, y),
+            (Value::Dict(x), Value::Dict(y)) => {
+                let (x, y) = (x.borrow(), y.borrow());
+                if x.len() != y.len()
+                    || x.iter()
+                        .zip(y.iter())
+                        .any(|((ka, _), (kb, _))| !ka.same(kb))
+                {
+                    return Some(false);
+                }
+                all(x
+                    .iter()
+                    .zip(y.iter())
+                    .map(|((_, va), (_, vb))| walk(va, vb, depth + 1)))
+            }
+            _ => same_known_parts(b, a),
+        }
+    }
+    walk(before, after, 0)
 }
 
 /// Class prefix of builtin exception instances (`except ValueError as e`).
@@ -1935,7 +2972,8 @@ fn as_float(v: &Value) -> Result<f64, Flow> {
         Value::Float(f) => Ok(*f),
         Value::BigInt(_) => Err(unknown("int too large for exact float conversion")),
         _ => match as_int(v) {
-            Some(i) if i.abs() <= EXACT_F64_INT => Ok(i as f64),
+            // -2**63 has no i64 absolute value, and is a power of two.
+            Some(i) if i == i64::MIN || i.abs() <= EXACT_F64_INT => Ok(i as f64),
             Some(_) => Err(unknown("int too large for exact float conversion")),
             None => Err(raise(
                 "TypeError",
@@ -2350,6 +3388,15 @@ pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
 /// `bool` and Enum members are singletons; values of different types are
 /// never identical. Two equal ints, floats or strs may or may not be.
 pub fn identical(a: &Value, b: &Value) -> Flow {
+    let external = |v: &Value| matches!(v, Value::Object(o) if is_external(&o.class));
+    if external(a) || external(b) {
+        return match (a, b) {
+            (Value::Object(x), Value::Object(y)) if Rc::ptr_eq(x, y) => {
+                Flow::Value(Value::Bool(true))
+            }
+            _ => unknown("identity of a value from outside the analyzed code is not known"),
+        };
+    }
     match (a, b) {
         (Value::None, Value::None) => Flow::Value(Value::Bool(true)),
         (Value::Bool(x), Value::Bool(y)) => Flow::Value(Value::Bool(x == y)),
@@ -2452,6 +3499,13 @@ pub fn is_py_space(c: char) -> bool {
 }
 
 /// str methods with exact CPython results (case mappings ASCII only).
+/// Length of `s` after replacing at most `count` occurrences of `a` (not
+/// empty) with `b`, without building the string.
+fn replaced_len(s: &str, a: &str, b: &str, count: usize) -> usize {
+    let hits = s.matches(a).take(count).count();
+    (s.len() - hits * a.len()).saturating_add(hits.saturating_mul(b.len()))
+}
+
 pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
     let ascii = s.is_ascii();
     match (method, args) {
@@ -2488,19 +3542,23 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                     done += 1;
                 }
                 out.push(c);
+                if out.len() > MAX_STR_LEN {
+                    return str_too_long();
+                }
             }
             if done < limit {
                 out.push_str(b);
             }
             if out.len() > MAX_STR_LEN {
-                return unknown(format!(
-                    "strings longer than {MAX_STR_LEN} bytes are outside the subset"
-                ));
+                return str_too_long();
             }
             Flow::Value(Value::str(&out))
         }
         ("replace", [a, b]) => match (as_str(a), as_str(b)) {
             (Some(a), Some(b)) if !a.is_empty() => {
+                if replaced_len(s, a, b, usize::MAX) > MAX_STR_LEN {
+                    return str_too_long();
+                }
                 let out = s.replace(a, b);
                 if out.len() > MAX_STR_LEN {
                     unknown(format!(
@@ -2514,10 +3572,14 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
         },
         ("replace", [a, b, Value::Int(n)]) => match (as_str(a), as_str(b)) {
             (Some(a), Some(b)) if !a.is_empty() => {
+                let count = usize::try_from(*n).unwrap_or(usize::MAX);
+                if replaced_len(s, a, b, count) > MAX_STR_LEN {
+                    return str_too_long();
+                }
                 let out = if *n < 0 {
                     s.replace(a, b)
                 } else {
-                    s.replacen(a, b, *n as usize)
+                    s.replacen(a, b, count)
                 };
                 if out.len() > MAX_STR_LEN {
                     unknown(format!(
@@ -2569,7 +3631,9 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                     &format!("must be str, not {}", sub.type_name()),
                 );
             };
-            if start > end {
+            // A start past the end finds nothing, not even the empty string.
+            let past_end = matches!(rest.first().and_then(slice_int), Some(i) if i > n);
+            if start > end || past_end {
                 return match method {
                     "count" => Flow::Value(Value::Int(0)),
                     "find" | "rfind" => Flow::Value(Value::Int(-1)),
@@ -2764,11 +3828,9 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                 _ => unreachable!(),
             };
             let len = s.chars().count() as i64;
-            let pad = (*w - len).max(0) as usize;
+            let pad = w.saturating_sub(len).max(0) as usize;
             if pad > MAX_STR_LEN {
-                return unknown(format!(
-                    "strings longer than {MAX_STR_LEN} bytes are outside the subset"
-                ));
+                return str_too_long();
             }
             let fills = |n: usize| std::iter::repeat_n(fill, n).collect::<String>();
             let out = match method {
@@ -2939,6 +4001,10 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
         }
         ("expandtabs", [] | [Value::Int(_)] | [Value::Bool(_)]) => {
             let size = args.first().and_then(as_int).unwrap_or(8);
+            // The tab size is a C int in CPython.
+            if i32::try_from(size).is_err() {
+                return raise("OverflowError", "Python int too large to convert to C int");
+            }
             let mut out = String::new();
             let mut column: i64 = 0;
             for c in s.chars() {
@@ -2946,6 +4012,9 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                     '\t' => {
                         if size > 0 {
                             let n = size - column % size;
+                            if n as usize > MAX_STR_LEN {
+                                return str_too_long();
+                            }
                             out.extend(std::iter::repeat_n(' ', n as usize));
                             column += n;
                         }
@@ -2960,7 +4029,7 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                     }
                 }
                 if out.len() > MAX_STR_LEN {
-                    return unknown("strings longer than the limit are outside the subset");
+                    return str_too_long();
                 }
             }
             Flow::Value(Value::str(&out))
@@ -2983,6 +4052,10 @@ pub fn format_value(v: &Value, spec: &str) -> Flow {
             && let Ok(n) = digits.parse::<usize>()
             && n <= 50
         {
+            // Every digit before the point is written out.
+            if d.adjusted() > MAX_STR_LEN as i64 {
+                return str_too_long();
+            }
             return Flow::Value(Value::str(&d.format_fixed(n)));
         }
         if !spec.is_empty() {
@@ -3693,7 +4766,7 @@ fn is_container(v: &Value) -> bool {
     )
 }
 
-fn too_long() -> Flow {
+pub fn too_long() -> Flow {
     unknown(format!(
         "containers with more than {MAX_ITEMS} items are outside the subset"
     ))
@@ -3706,7 +4779,12 @@ fn container_binop(op: BinOp, a: &Value, b: &Value) -> Option<Flow> {
         return None;
     }
     let repeat = |items: Vec<Value>, n: i64, tuple: bool| -> Flow {
-        let n = n.max(0) as usize;
+        // Nothing times anything is nothing: no loop over a huge count.
+        let n = if items.is_empty() {
+            0
+        } else {
+            n.max(0) as usize
+        };
         match items.len().checked_mul(n) {
             Some(len) if len <= MAX_ITEMS => {
                 let mut out = Vec::with_capacity(len);
@@ -3763,6 +4841,16 @@ fn container_binop(op: BinOp, a: &Value, b: &Value) -> Option<Flow> {
     })
 }
 
+/// `a // b` as Python rounds it: toward negative infinity.
+fn floor_div(a: i128, b: i128) -> i128 {
+    let q = a / b;
+    if a % b != 0 && (a < 0) != (b < 0) {
+        q - 1
+    } else {
+        q
+    }
+}
+
 fn compare_containers(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
     let ordering = matches!(op, CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE);
     let result =
@@ -3770,9 +4858,18 @@ fn compare_containers(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
     if depth > MAX_DEPTH {
         return unknown("containers nested too deeply (or cyclic) to compare");
     }
+    if !visit(1) {
+        return unknown(Stop::Items.reason());
+    }
+    // One count per 8 items compared: the scalars of long containers are
+    // work too, and shared containers are compared once per place.
+    let tick = |i: usize| i % 8 != 7 || visit(1);
     let seq_cmp = |x: &[Value], y: &[Value]| -> Flow {
         // Python: find the first pair that is not equal, then compare it.
-        for (p, q) in x.iter().zip(y) {
+        for (i, (p, q)) in x.iter().zip(y).enumerate() {
+            if !tick(i) {
+                return unknown(Stop::Items.reason());
+            }
             match equals_at(p, q, depth + 1) {
                 Ok(true) => continue,
                 Ok(false) => {
@@ -3827,7 +4924,10 @@ fn compare_containers(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
             if x.len() != y.len() {
                 return result(false);
             }
-            for ((kx, vx), (ky, vy)) in x.iter().zip(&y) {
+            for (i, ((kx, vx), (ky, vy))) in x.iter().zip(&y).enumerate() {
+                if !tick(i) {
+                    return unknown(Stop::Items.reason());
+                }
                 for (p, q) in [(kx, ky), (vx, vy)] {
                     match equals_at(p, q, depth + 1) {
                         Ok(true) => {}
@@ -3865,8 +4965,21 @@ fn compare_containers(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
             if x.len() != y.len() {
                 return result(false);
             }
-            for (k, v) in &x {
-                match dict_find(&y, k) {
+            for (n, (k, v)) in x.iter().enumerate() {
+                if !tick(n) {
+                    return unknown(Stop::Items.reason());
+                }
+                // Equal dicts mostly hold their keys in the same order:
+                // look there first, then search (and count the search).
+                let plain = matches!(k, Value::Int(_) | Value::Str(_) | Value::None);
+                let found = match y.get(n) {
+                    Some((ky, _)) if plain && ky == k => Ok(Some(n)),
+                    _ => dict_find(&y, k),
+                };
+                if !matches!(found, Ok(Some(i)) if i == n) && !visit(y.len() / 16) {
+                    return unknown(Stop::Items.reason());
+                }
+                match found {
                     Ok(Some(i)) => match equals_at(v, &y[i].1, depth + 1) {
                         Ok(true) => {}
                         Ok(false) => return result(false),
@@ -3933,6 +5046,19 @@ fn equals_at(a: &Value, b: &Value, depth: usize) -> Result<bool, Flow> {
 
 /// Whether `v` can be a dict key.
 fn check_hashable(v: &Value) -> Result<(), Flow> {
+    hashable_at(v, 0)
+}
+
+fn hashable_at(v: &Value, depth: usize) -> Result<(), Flow> {
+    let check_hashable = |x: &Value| hashable_at(x, depth + 1);
+    if matches!(v, Value::Tuple(_) | Value::Set(..) | Value::Object(_)) {
+        if depth > MAX_DEPTH {
+            return Err(unknown(TOO_DEEP));
+        }
+        if !visit(1) {
+            return Err(unknown(Stop::Items.reason()));
+        }
+    }
     match v {
         Value::List(_) | Value::Dict(_) | Value::View(..) | Value::Set(_, false) => Err(raise(
             "TypeError",
@@ -4073,23 +5199,32 @@ pub fn dict_set(d: &Rc<DictObj>, key: Value, value: Value) -> Flow {
     Flow::Value(Value::None)
 }
 
-fn range_len(v: &Value) -> i64 {
-    match v {
-        Value::Range(a, b, s) if *s > 0 && b > a => (b - a - 1) / s + 1,
-        Value::Range(a, b, s) if *s < 0 && a > b => (a - b - 1) / (-s) + 1,
-        _ => 0,
+/// Items of a range. The bounds are any i64, so the count (up to 2**64)
+/// and the arithmetic on the way are done in i128.
+fn range_len(v: &Value) -> i128 {
+    let Value::Range(a, b, s) = v else { return 0 };
+    let (a, b, s) = (*a as i128, *b as i128, *s as i128);
+    if s > 0 && b > a {
+        (b - a - 1) / s + 1
+    } else if s < 0 && a > b {
+        (a - b - 1) / (-s) + 1
+    } else {
+        0
     }
 }
 
+/// Item `i` of a range (`0 <= i < len`), which is always an i64.
+fn range_item(v: &Value, i: i128) -> i64 {
+    let Value::Range(a, _, s) = v else { return 0 };
+    (*a as i128 + i * *s as i128) as i64
+}
+
 fn range_items(v: &Value) -> Result<Vec<i64>, Flow> {
-    let Value::Range(a, _, s) = v else {
-        return Ok(Vec::new());
-    };
     let n = range_len(v);
-    if n as usize > MAX_ITEMS * 10 {
+    if n > (MAX_ITEMS * 10) as i128 {
         return Err(too_long());
     }
-    Ok((0..n).map(|i| a + i * s).collect())
+    Ok((0..n).map(|i| range_item(v, i)).collect())
 }
 
 /// `range(...)` from 1 to 3 int arguments.
@@ -4192,7 +5327,15 @@ pub fn length(v: &Value) -> Flow {
         Value::Tuple(items) => items.len() as i64,
         Value::Dict(d) => d.borrow().len() as i64,
         Value::Set(items, _) => items.borrow().len() as i64,
-        Value::Range(..) => range_len(v),
+        Value::Range(..) => match i64::try_from(range_len(v)) {
+            Ok(n) => n,
+            Err(_) => {
+                return raise(
+                    "OverflowError",
+                    "Python int too large to convert to C ssize_t",
+                );
+            }
+        },
         Value::View(k @ (ViewKind::Keys | ViewKind::Values | ViewKind::Items), items) => {
             let _ = k;
             items.len() as i64
@@ -4242,10 +5385,24 @@ pub fn contains(x: &Value, container: &Value) -> Flow {
         } else {
             i <= *a && i > *b
         };
-        return Flow::Value(Value::Bool(inside && (i - a) % s == 0));
+        // The distance from the start does not always fit an i64.
+        let on_step = (i as i128 - *a as i128) % *s as i128 == 0;
+        return Flow::Value(Value::Bool(inside && on_step));
     }
     let items = match iterate(c) {
         Ok(items) => items,
+        // CPython words `in` on a number or None its own way.
+        Err(_)
+            if matches!(
+                c,
+                Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::None
+            ) =>
+        {
+            return raise(
+                "TypeError",
+                &format!("argument of type '{}' is not iterable", c.type_name()),
+            );
+        }
         Err(e) => return e,
     };
     for item in &items {
@@ -4326,15 +5483,21 @@ pub fn index(v: &Value, key: &Value) -> Flow {
             Err(e) => e,
         },
         Value::Range(..) => {
-            let n = range_len(v) as usize;
-            match seq_index(n, "range object") {
-                Ok(i) => {
-                    let Value::Range(a, _, s) = v else {
-                        unreachable!()
-                    };
-                    Flow::Value(Value::Int(a + i as i64 * s))
+            // A range can be longer than any list: index it in i128.
+            let n = range_len(v);
+            match as_int(key) {
+                Some(i) => {
+                    let j = if i < 0 { i as i128 + n } else { i as i128 };
+                    if (0..n).contains(&j) {
+                        Flow::Value(Value::Int(range_item(v, j)))
+                    } else {
+                        raise("IndexError", "range object index out of range")
+                    }
                 }
-                Err(e) => e,
+                None => match seq_index(0, "range object") {
+                    Ok(_) => unreachable!(),
+                    Err(e) => e,
+                },
             }
         }
         Value::Dict(d) => {
@@ -4390,14 +5553,14 @@ pub fn slice(v: &Value, lo: &Value, hi: &Value, step: &Value) -> Flow {
             let mut i = a;
             while i < b {
                 out.push(i as usize);
-                i += step;
+                i = i.saturating_add(step);
             }
         } else {
             let (a, b) = (fix(lo, len - 1, -1, len - 1), fix(hi, -1, -1, len - 1));
             let mut i = a;
             while i > b {
                 out.push(i as usize);
-                i += step;
+                i = i.saturating_add(step);
             }
         }
         out
@@ -4406,21 +5569,25 @@ pub fn slice(v: &Value, lo: &Value, hi: &Value, step: &Value) -> Flow {
         // range(a, b, s)[i:j:k] is a range: CPython's slice.indices rule.
         Value::Range(start, _, rstep) => {
             let len = range_len(v);
-            let fix = |b: Option<i64>, default: i64, low: i64, high: i64| match b {
+            let fix = |b: Option<i64>, default: i128, low: i128, high: i128| match b {
                 None => default,
-                Some(x) if x < 0 => (x + len).max(low).min(high),
-                Some(x) => x.max(low).min(high),
+                Some(x) if x < 0 => (x as i128 + len).max(low).min(high),
+                Some(x) => (x as i128).max(low).min(high),
             };
             let (a, b) = if step > 0 {
                 (fix(lo, 0, 0, len), fix(hi, len, 0, len))
             } else {
                 (fix(lo, len - 1, -1, len - 1), fix(hi, -1, -1, len - 1))
             };
-            let (Some(x), Some(y), Some(z)) = (
-                rstep.checked_mul(a).and_then(|o| start.checked_add(o)),
-                rstep.checked_mul(b).and_then(|o| start.checked_add(o)),
-                rstep.checked_mul(step),
-            ) else {
+            // The new bounds are ints of any size in Python; here they
+            // have to fit an i64.
+            let at = |i: i128| {
+                (*rstep as i128)
+                    .checked_mul(i)
+                    .and_then(|o| o.checked_add(*start as i128))
+                    .and_then(|x| i64::try_from(x).ok())
+            };
+            let (Some(x), Some(y), Some(z)) = (at(a), at(b), rstep.checked_mul(step)) else {
                 return unknown("range slice beyond i64");
             };
             Flow::Value(Value::Range(x, y, z))
@@ -4612,10 +5779,10 @@ pub fn sorted(mut items: Vec<Value>) -> Flow {
 
 /// `sep.join(items)`.
 pub fn join(sep: &str, items: &[Value]) -> Flow {
-    let mut parts = Vec::new();
+    let mut parts: Vec<&str> = Vec::new();
     for (i, item) in items.iter().enumerate() {
         match as_str(item) {
-            Some(s) => parts.push(s.to_owned()),
+            Some(s) => parts.push(s),
             None => {
                 return raise(
                     "TypeError",
@@ -4627,13 +5794,15 @@ pub fn join(sep: &str, items: &[Value]) -> Flow {
             }
         }
     }
-    let out = parts.join(sep);
-    if out.len() > MAX_STR_LEN {
-        return unknown(format!(
-            "strings longer than {MAX_STR_LEN} bytes are outside the subset"
-        ));
+    // The length is known before the string is built.
+    let len = parts.iter().map(|p| p.len()).fold(
+        sep.len().saturating_mul(parts.len().saturating_sub(1)),
+        |n, l| n.saturating_add(l),
+    );
+    if len > MAX_STR_LEN {
+        return str_too_long();
     }
-    Flow::Value(Value::str(&out))
+    Flow::Value(Value::str(&parts.join(sep)))
 }
 
 /// Fields of a NamedTuple instance, which behaves as a tuple.
@@ -4647,8 +5816,17 @@ fn named_tuple_items(v: &Value) -> Option<Vec<Value>> {
 fn compare_objects(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
     // The class of a synthesized or opaque object is not known: it may
     // define comparison methods.
-    if matches!(a, Value::Object(o) if is_synthesized(&o.class))
-        || matches!(b, Value::Object(o) if is_synthesized(&o.class))
+    if matches!(a, Value::Object(o) if is_external(&o.class))
+        || matches!(b, Value::Object(o) if is_external(&o.class))
+    {
+        // A comparison written in the code is a question (see
+        // `Interp::external_compare`); this one is made by a container.
+        return unknown(
+            "comparing a value from outside the analyzed code as a dict key, a set item or an item of a container is not known",
+        );
+    }
+    if matches!(a, Value::Object(o) if is_placeholder(&o.class))
+        || matches!(b, Value::Object(o) if is_placeholder(&o.class))
     {
         return unknown("comparing an object whose class is not known");
     }
@@ -4864,12 +6042,12 @@ fn special_binop(op: BinOp, a: &Value, b: &Value) -> Option<Flow> {
         (BinOp::FloorDiv, Value::TimeDelta(x), n) if as_int(n).is_some() => {
             match as_int(n).unwrap_or(0) {
                 0 => raise("ZeroDivisionError", "integer division or modulo by zero"),
-                k => td_flow(x.total_us().div_euclid(k as i128)),
+                k => td_flow(floor_div(x.total_us(), k as i128)),
             }
         }
         (BinOp::FloorDiv, Value::TimeDelta(x), Value::TimeDelta(y)) => match y.total_us() {
             0 => raise("ZeroDivisionError", "integer division or modulo by zero"),
-            q => match i64::try_from(x.total_us().div_euclid(q)) {
+            q => match i64::try_from(floor_div(x.total_us(), q)) {
                 Ok(v) => Flow::Value(Value::Int(v)),
                 Err(_) => unknown("integer overflow beyond i64"),
             },
@@ -5014,7 +6192,12 @@ pub fn percent_format(fmt: &str, args: &Value) -> Flow {
                     break;
                 }
             }
-            precision = Some(p.parse().unwrap_or(0));
+            // `%.f` is precision 0; digits that do not fit are too many.
+            precision = Some(match p.parse() {
+                Ok(n) => n,
+                Err(_) if p.is_empty() => 0,
+                Err(_) => return str_too_long(),
+            });
         }
         while matches!(chars.peek(), Some('h' | 'l' | 'L')) {
             chars.next();
@@ -5034,7 +6217,17 @@ pub fn percent_format(fmt: &str, args: &Value) -> Flow {
             return raise("TypeError", "not enough arguments for format string");
         };
         used += 1;
-        let width: usize = width.parse().unwrap_or(0);
+        // The padding and the digits a precision asks for are built in
+        // full: refuse sizes past the string limit before allocating.
+        let width: usize = match width.parse() {
+            Ok(n) => n,
+            Err(_) if width.is_empty() => 0,
+            Err(_) => return str_too_long(),
+        };
+        let truncates = matches!(conv, 's' | 'r' | 'a');
+        if width > MAX_STR_LEN || (!truncates && precision.is_some_and(|p| p > MAX_STR_LEN)) {
+            return str_too_long();
+        }
         let left = flags.contains('-');
         let numeric = matches!(conv, 'd' | 'i' | 'u' | 'f' | 'F' | 'x' | 'X' | 'o');
         let (sign, body): (String, String) = match conv {

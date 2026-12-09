@@ -600,7 +600,14 @@ fn symlinks_are_skipped_not_followed() {
             .iter()
             .any(|d| d["code"] == "RD001" && d["path"] == "link.py")
     );
-    assert_eq!(r["completeness"]["static_status"], "partial");
+    // The link is unchanged and holds no caller of `f`: a note, not a gap
+    // in the analysis of this change.
+    assert_eq!(r["completeness"]["static_status"], "complete");
+    let notes = r["completeness"]["notes"].to_string();
+    assert!(
+        notes.contains("1 unchanged Python file(s) could not be analyzed"),
+        "{notes}"
+    );
 }
 
 #[test]
@@ -1197,16 +1204,18 @@ fn a06_missing_stub_keeps_independent_values() {
         val("6"),
         "independent value stays valid"
     );
-    assert_eq!(cell(run, "after", "h:expr:m.f@body[1].value").0, "UNKNOWN");
-    assert_eq!(run["after"]["status"], "UNKNOWN");
-    assert!(
-        run["after"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("has no stub"),
-        "{}",
-        run["after"]["reason"]
+    // The call's result is a value from outside the analyzed code: it has
+    // an identity, and adding to it gives another one, named by how it was
+    // made. The versions add different numbers: not comparable.
+    assert_eq!(
+        cell(run, "after", "h:expr:m.f@body[1].value"),
+        val("<external requests.get(2)#1>")
     );
+    assert_eq!(
+        run["after"]["result"]["repr"],
+        "<external (6 + <external requests.get(2)#1>)>"
+    );
+    assert_eq!(run["result"]["comparison"], "NOT_COMPARABLE");
     // With a stub, the result is computed and the stub is an assumption.
     let s2 = write_scenario(
         out.path(),
@@ -1991,6 +2000,38 @@ def splits(s):
 def bad_key(d):
     d[[1]] = 2
     return d
+
+
+def member(xs):
+    return "a" in xs
+
+
+def lookup(xs):
+    return xs.get("a")
+
+
+def zipped(a, b):
+    return list(zip(a, b, strict=True))
+
+
+def numbered(xs):
+    return list(enumerate(xs, start=1))
+
+
+def first_even(xs):
+    return next((x for x in xs if x % 2 == 0), None)
+
+
+def first_double(xs):
+    return next(x * 2 for x in xs)
+
+
+def _take_all(it):
+    return [v for v in it]
+
+
+def consumed(xs):
+    return _take_all(x + 1 for x in xs)
 "#;
     let cases: Vec<(&str, Value)> = vec![
         (
@@ -2041,6 +2082,23 @@ def bad_key(d):
         ),
         ("splits", serde_json::json!([" a,b  c "])),
         ("bad_key", serde_json::json!([{}])),
+        ("member", serde_json::json!([0])),
+        ("member", serde_json::json!([1.5])),
+        ("member", serde_json::json!([null])),
+        ("member", serde_json::json!([true])),
+        ("lookup", serde_json::json!(["abc"])),
+        ("lookup", serde_json::json!([[1, 2]])),
+        ("lookup", serde_json::json!([{"tuple": [1]}])),
+        ("lookup", serde_json::json!([{"a": 3}])),
+        ("zipped", serde_json::json!([[1, 2], [3]])),
+        ("zipped", serde_json::json!([[1], [3, 4]])),
+        ("zipped", serde_json::json!([[1, 2], [3, 4]])),
+        ("numbered", serde_json::json!([["a", "b"]])),
+        ("first_even", serde_json::json!([[1, 2, "a"]])),
+        ("first_even", serde_json::json!([[1, 3]])),
+        ("first_double", serde_json::json!([[4, 5]])),
+        ("first_double", serde_json::json!([[]])),
+        ("consumed", serde_json::json!([[1, 2]])),
     ];
     let params = |entry: &str| -> Vec<&'static str> {
         match entry {
@@ -2048,7 +2106,7 @@ def bad_key(d):
             "tier_of" => vec!["amount"],
             "index_by" => vec!["rows"],
             "counts" | "joined" => vec!["words"],
-            "pairs" | "lexi" => vec!["a", "b"],
+            "pairs" | "lexi" | "zipped" => vec!["a", "b"],
             "unpack" => vec!["t"],
             "slices" | "splits" => vec!["s"],
             "missing" | "nested" | "keys_list" | "bad_key" => vec!["d"],
@@ -3516,7 +3574,7 @@ fn exploration_distinguishes_matching_errors_from_matching_returns() {
 
 #[test]
 fn exploration_reports_an_unsupported_changed_method() {
-    let before = "class Opaque:\n    def __getattr__(self, name):\n        return 0\n\n    def changed(self, x: int) -> int:\n        return x + 1\n";
+    let before = "class Opaque:\n    def __getattribute__(self, name):\n        return 0\n\n    def changed(self, x: int) -> int:\n        return x + 1\n";
     let after = before.replace("return x + 1", "return x + 2");
     let repo = scenario_repo(before, &after);
     let out = tempfile::tempdir().unwrap();
@@ -3542,7 +3600,7 @@ fn exploration_reports_an_unsupported_changed_method() {
         .find(|e| e["entry"] == "m.Opaque.changed")
         .expect("changed method must have an explicit Explore entry");
     assert!(
-        ex["skipped"].as_str().unwrap().contains("__getattr__"),
+        ex["skipped"].as_str().unwrap().contains("__getattribute__"),
         "{ex}"
     );
     assert_eq!(ex["cases"].as_array().unwrap().len(), 0);
@@ -3814,7 +3872,7 @@ def collect(items, k):
 /// stops early, is not read afterwards as if it were complete.
 #[test]
 fn stale_containers_make_the_result_unknown() {
-    let module = "def fill(out, v):\n    out.append(1)\n    if v.missing:\n        out.append(2)\n\n\ndef via_call(k):\n    out = []\n    fill(out, k)\n    return out\n\n\ndef via_append(k):\n    out = []\n    out.append(unknown_source(k))\n    return out\n\n\ndef unaffected(k):\n    total = k + 1\n    return total\n";
+    let module = "def fill(out, v):\n    out.append(1)\n    if v.missing:\n        out.append(2)\n\n\ndef via_call(k):\n    out = []\n    fill(out, k)\n    return out\n\n\ndef via_append(k):\n    out = []\n    out.extend(unknown_source(k))\n    return out\n\n\ndef unaffected(k):\n    total = k + 1\n    return total\n";
     let repo = scenario_repo(module, &format!("{module}\n# head\n"));
     let out = tempfile::tempdir().unwrap();
     let mut files = Vec::new();
@@ -4514,7 +4572,9 @@ fn explore_does_not_stub_over_a_new_project_function() {
     let cases = entry["cases"].as_array().unwrap();
     assert!(
         cases.iter().any(|case| {
-            case["after"]["result"]["text"] == "local" && case["before"]["status"] == "UNKNOWN"
+            case["after"]["result"]["text"] == "local"
+                && case["before"]["result"]["symbol"] == "<external>.inspect.cleandoc('hello')#1"
+                && case["unknown"] == true
         }),
         "{entry}"
     );
@@ -5505,11 +5565,50 @@ fn exploration_types_constructor_parameters_from_attribute_use() {
 }
 
 #[test]
+fn exploration_follows_constructor_parameters_handed_on() {
+    // `resolver` goes to `super().__init__`, which calls `resolver.resolve`;
+    // `log` defaults to `Options()` and goes to `Logger`, which reads
+    // `options.align`. Numbers for either would only make the constructor
+    // raise: Explore passes an outside object and keeps the default.
+    let before = "class Options:\n    def __init__(self, align=1):\n        self.align = align\n\n\nclass Logger:\n    def __init__(self, options):\n        self.width = options.align\n\n\nclass Base:\n    def __init__(self, resolver):\n        self.target = resolver.resolve(self)\n\n\nclass Op(Base):\n    def __init__(self, resolver, log=Options()):\n        super().__init__(resolver)\n        self.log = Logger(log)\n\n    def pad(self, n):\n        return n + self.log.width\n";
+    let after = before.replace("n + self.log.width", "n * self.log.width");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("r"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("r/analysis.json")).unwrap())
+            .unwrap();
+    let ex = r["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.Op.pad")
+        .unwrap();
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert_eq!(ex["counts"]["same_error"], 0, "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+}
+
+#[test]
 fn module_name_and_file_are_known() {
-    // `__name__` is the module's name and `__file__` its path under
-    // `/checkout`.
-    let before =
-        "import os\n\n\ndef where(k):\n    return __name__, os.path.basename(__file__), k\n";
+    // `__name__` is the module's name, `__file__` its path under
+    // `/checkout`, and `__package__` its package ("" at the top).
+    let before = "import os\n\n\ndef where(k):\n    return __name__, os.path.basename(__file__), __package__, k\n";
     let after = before.replace(", k\n", ", k + 1\n");
     let repo = scenario_repo(before, &after);
     let out = tempfile::tempdir().unwrap();
@@ -5535,7 +5634,7 @@ fn module_name_and_file_are_known() {
         .find(|e| e["entry"] == "m.where")
         .unwrap();
     assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
-    assert!(text.contains("('m', 'm.py', "), "{ex:#}");
+    assert!(text.contains("('m', 'm.py', '', "), "{ex:#}");
 }
 
 #[test]
@@ -5951,4 +6050,4592 @@ fn exploration_keeps_new_parameters_at_their_default() {
         .find(|e| e["entry"] == "m.parse")
         .unwrap();
     assert_eq!(ex["counts"]["error_changed"], 0, "{ex:#}");
+}
+
+const OUTSIDE_MODULE: &str = r#"import bisect
+import peewee
+import requests
+
+
+def f(url, n):
+    resp = requests.get(url)
+    data = resp.json()
+    return {"n": n * 2, "code": resp.status_code, "first": data["items"][0]}
+
+
+def g(url):
+    return requests.get(url)
+
+
+def h(url):
+    return requests.get(url, timeout=5)
+
+
+def ok(url, n):
+    resp = requests.get(url)
+    if resp.ok:
+        return n + 1
+    return 0
+
+
+def total(url):
+    try:
+        return len(requests.get(url)) + 1
+    except TypeError:
+        return -1
+
+
+def push(x):
+    out = []
+    bisect.insort_right(out, x)
+    return out
+
+
+def count(url):
+    items = requests.get(url).json()
+    seen = 0
+    for item in items:
+        seen += 1
+    return seen
+
+
+def resolve(db, limit):
+    if isinstance(db, peewee.Proxy):
+        db = db.obj
+    if db is None:
+        return 0
+    return limit + 1
+
+
+def plain(n):
+    return n + 1
+"#;
+
+fn outside_repo() -> Repo {
+    let after = OUTSIDE_MODULE
+        .replace("n * 2", "n * 3")
+        .replace(
+            "    return requests.get(url)\n",
+            "    return requests.get(url + \"/v2\")\n",
+        )
+        .replace("n + 1", "n + 2")
+        .replace("seen += 1", "seen += 2")
+        .replace("limit + 1", "limit + 2");
+    scenario_repo(OUTSIDE_MODULE, &after)
+}
+
+const OUTSIDE_CODE_ARGS: &str = r#"import pool
+
+
+class Job:
+    def __init__(self, n):
+        self.n = n
+
+    def cost(self):
+        return self.n + 1
+
+
+def changed(x):
+    return x + 1
+
+
+def kept(x):
+    return x * 3
+
+
+def by_changed(n):
+    return [n, pool.submit(changed, n).value]
+
+
+def by_kept(n):
+    return [n, pool.submit(kept, n).value]
+
+
+def by_lambda(n):
+    return [n, pool.submit(lambda x: x + 1, n).value]
+
+
+def by_object(n):
+    return [n, pool.add(Job(n)).value]
+"#;
+
+/// A function or an object of the analyzed code passed to a call outside
+/// it: the text of the argument is the same in both versions, the code
+/// behind it may not be. The results are the same only when it is.
+#[test]
+fn external_values_follow_the_code_passed_to_outside_calls() {
+    let after = OUTSIDE_CODE_ARGS
+        .replace("return x + 1", "return x + 2")
+        .replace("lambda x: x + 1", "lambda x: x + 2")
+        .replace("return self.n + 1", "return self.n + 2");
+    let repo = scenario_repo(OUTSIDE_CODE_ARGS, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = ["by_changed", "by_kept", "by_lambda", "by_object"];
+    let files: Vec<PathBuf> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let spec = serde_json::json!({
+                "scenario_version": "0.1",
+                "id": format!("s{i}"),
+                "entry": format!("m.{entry}"),
+                "inputs": {"n": 2},
+            });
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    for side in ["before", "after"] {
+        assert_eq!(
+            run(0)[side]["result"]["repr"],
+            "[2, <external pool.submit(<function m.changed>, 2)#1.value>]",
+            "{}",
+            run(0)
+        );
+    }
+    let comparisons: Vec<&str> = (0..entries.len())
+        .map(|i| run(i)["result"]["comparison"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        comparisons,
+        ["NOT_COMPARABLE", "SAME", "NOT_COMPARABLE", "NOT_COMPARABLE"],
+        "{}",
+        r["scenario_runs"]
+    );
+}
+
+const OUTSIDE_STATE: &str = r#"import queuelib
+
+
+def put_then_return(n):
+    q = queuelib.Queue()
+    q.put(1)
+    return [n, q]
+
+
+def read_order(n):
+    s = queuelib.Session()
+    s.incr()
+    c = s.count
+    return [n, c]
+
+
+def same_calls(n):
+    q = queuelib.Queue()
+    q.put(n)
+    return [n + 1 - 1, q.get().value]
+
+
+def known_result(n):
+    q = queuelib.Queue()
+    q.put(1)
+    return n + 1 - 1
+"#;
+
+/// An object outside the analyzed code has state: what it gives depends
+/// on the calls made on it before. Results that hold external values are
+/// the same only when both versions made the same outside calls and reads
+/// in the same order.
+#[test]
+fn external_values_depend_on_the_outside_calls_before_them() {
+    let after = OUTSIDE_STATE
+        .replace("q.put(1)\n    return [n, q]", "q.put(2)\n    return [n, q]")
+        .replace(
+            "    s.incr()\n    c = s.count\n",
+            "    c = s.count\n    s.incr()\n",
+        )
+        .replace("n + 1 - 1", "n + 0")
+        .replace("q.put(1)\n    return n", "q.put(2)\n    return n");
+    assert_ne!(after, OUTSIDE_STATE);
+    let repo = scenario_repo(OUTSIDE_STATE, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = [
+        "put_then_return",
+        "read_order",
+        "same_calls",
+        "known_result",
+    ];
+    let files: Vec<PathBuf> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let spec = serde_json::json!({
+                "scenario_version": "0.1",
+                "id": format!("s{i}"),
+                "entry": format!("m.{entry}"),
+                "inputs": {"n": 2},
+            });
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    // The same text on both sides, after different calls on the queue.
+    for side in ["before", "after"] {
+        assert_eq!(
+            run(0)[side]["result"]["repr"],
+            "[2, <external queuelib.Queue()#1>]",
+            "{}",
+            run(0)
+        );
+    }
+    let comparisons: Vec<&str> = (0..entries.len())
+        .map(|i| run(i)["result"]["comparison"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        comparisons,
+        ["NOT_COMPARABLE", "NOT_COMPARABLE", "SAME", "SAME"],
+        "{}",
+        r["scenario_runs"]
+    );
+}
+
+const OUTSIDE_BASE: &str = r#"import webkit
+
+
+class Panel(webkit.BaseView):
+    def __init__(self, name, n):
+        super().__init__(name)
+        self.n = n
+
+    def total(self):
+        return self.n + 1
+
+
+class Plain(webkit.BaseView):
+    def size(self, n):
+        return n + 1
+
+
+class Other(webkit.BaseView):
+    def __init__(self, n):
+        self.n = n
+
+
+def built_through_super(n):
+    return Panel("p", n).total()
+
+
+def built_by_the_base(n):
+    return Plain("p").size(n)
+
+
+def inherited_attribute(n):
+    return [n + 1, Other(n).endpoint]
+
+
+def inherited_method(n):
+    return [n + 1, Other(n).render("x.html")]
+
+
+def inherited_protocol(n):
+    return [n + 1, len(Other(n))]
+
+
+def base_arguments(n):
+    return Panel("p", 1)
+
+
+def same_object(n):
+    v = Other(n)
+    return [n + 1, v == v]
+
+
+def other_object(n):
+    return Other(n) == Other(n)
+
+
+def has_inherited(n):
+    return hasattr(Other(n), "endpoint")
+
+
+def truth(n):
+    if Other(n):
+        return n + 1
+    return 0
+"#;
+
+const DESCRIPTORS: &str = r#"
+import functools
+
+from extlib import Column
+
+
+class lazy:
+    def __init__(self, func):
+        self.func = func
+
+    def __get__(self, obj, cls):
+        if obj is None:
+            return self
+        value = obj.__dict__[self.func.__name__] = self.func(obj)
+        return value
+
+
+class binder:
+    def __init__(self, func):
+        self.func = func
+
+    def __get__(self, obj, cls):
+        return functools.partial(self.func, obj)
+
+
+class Upload:
+    def __init__(self, raw):
+        self.raw = raw
+
+    @lazy
+    def filename(self):
+        return self.raw + 1
+
+    @binder
+    def run(self):
+        return self.raw
+
+
+class Row:
+    ident = Column(int)
+
+    def __init__(self, raw):
+        self.raw = raw
+
+
+def row_same(n):
+    return Row(n).ident
+
+
+def row_state(n):
+    return Row(n + 1).ident
+
+
+def row_store(n):
+    r = Row(n)
+    r.ident = n
+    return r.ident
+"#;
+
+/// A method that a class of the analyzed code decorates is read through
+/// `__get__`, also as the entry of a run; a class attribute that holds a
+/// value from outside may be a descriptor, so what an object reads there
+/// depends on the object.
+#[test]
+fn descriptors_are_read_through_their_protocol() {
+    let after = DESCRIPTORS
+        .replace("self.raw + 1", "self.raw + 2")
+        .replace("Row(n + 1)", "Row(n + 3)");
+    assert_ne!(after, DESCRIPTORS);
+    let repo = scenario_repo(DESCRIPTORS, &after);
+    let out = tempfile::tempdir().unwrap();
+    let object = serde_json::json!({"new": "m.Upload", "args": {"raw": 2}});
+    let specs = [
+        ("Upload.filename", serde_json::json!({"self": object})),
+        ("Upload.run", serde_json::json!({"self": object})),
+        ("row_same", serde_json::json!({"n": 2})),
+        ("row_state", serde_json::json!({"n": 2})),
+        ("row_store", serde_json::json!({"n": 2})),
+    ];
+    let files: Vec<PathBuf> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, (entry, inputs))| {
+            let spec = serde_json::json!({
+                "scenario_version": "0.1",
+                "id": format!("s{i}"),
+                "entry": format!("m.{entry}"),
+                "inputs": inputs,
+            });
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    let repr = |i: usize, side: &str| run(i)[side]["result"]["repr"].as_str().unwrap().to_owned();
+
+    // The entry is the decorated method: its value, not a `TypeError`
+    // about an object that is not callable.
+    assert_eq!(
+        (repr(0, "before"), repr(0, "after")),
+        ("3".into(), "4".into()),
+        "{}",
+        run(0)
+    );
+    // Reading it gives a callable: a call is not certain.
+    assert_eq!(run(1)["after"]["status"], "UNKNOWN", "{}", run(1));
+    assert!(
+        run(1)["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("whether it is then called is not known"),
+        "{}",
+        run(1)
+    );
+
+    // An outside value held by the class: read on an object, it is a value
+    // that depends on that object.
+    assert_eq!(repr(2, "after"), "<external m.Row object.ident>");
+    assert_eq!(run(2)["result"]["comparison"], "SAME", "{}", run(2));
+    assert_eq!(repr(3, "after"), "<external m.Row object.ident>");
+    assert_eq!(
+        run(3)["result"]["comparison"],
+        "NOT_COMPARABLE",
+        "{}",
+        run(3)
+    );
+    // Assigning it is assumed to store the value, and the run says so.
+    assert_eq!(repr(4, "after"), "2");
+    assert!(
+        run(4)["after"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d
+                .as_str()
+                .unwrap()
+                .contains("is assumed to store the value")),
+        "{}",
+        run(4)["after"]
+    );
+}
+
+const OWN_HASH: &str = r#"
+from extlib import Base
+
+
+class Eq:
+    def __init__(self, n):
+        self.n = n
+
+    def __eq__(self, other):
+        return self.n == other.n
+
+    def __hash__(self):
+        return hash(self.n)
+
+
+class Thing(Base):
+    def __init__(self, n):
+        super().__init__(n)
+        self.n = n
+
+
+def display(n):
+    d = {Eq(n): 1, Eq(n): 2}
+    return [len(d), n + 1]
+
+
+def store(n):
+    d = {}
+    d[Eq(n)] = 1
+    return [len(d), n + 1]
+
+
+def outside_key(n):
+    d = {}
+    d[Thing(n)] = 1
+    return [len(d), n + 1]
+
+
+def outside_member(n):
+    return Thing(n) in [Thing(n), 3]
+
+
+def outside_instance(n):
+    return isinstance(Thing(n), str)
+
+
+def outside_base_instance(n):
+    return isinstance(Thing(n), Base)
+
+
+def outside_index(n):
+    return [1, 2, 3][Thing(n)]
+"#;
+
+/// A dict key with its own `__hash__` is not hashed by the evaluator: the
+/// store must not be skipped (it left the dict empty and the result
+/// "known"). An object whose class has a base class outside the analyzed
+/// code is such a key too, and what else that base may define (`__eq__`,
+/// `__index__`, other base classes) is not known either.
+#[test]
+fn keys_with_their_own_hash_do_not_vanish() {
+    let after = OWN_HASH.replace("n + 1", "n + 2");
+    let repo = scenario_repo(OWN_HASH, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = [
+        ("display", "hashing an object"),
+        ("store", "hashing an object"),
+        ("outside_key", "hashing an object"),
+        ("outside_member", "comparing objects"),
+        (
+            "outside_instance",
+            "isinstance() of an object whose class has a base class outside",
+        ),
+        ("outside_index", "list indices must be integers"),
+    ];
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (i, entry) in entries
+        .iter()
+        .map(|(e, _)| *e)
+        .chain(["outside_base_instance"])
+        .enumerate()
+    {
+        let spec = serde_json::json!({
+            "scenario_version": "0.1",
+            "id": format!("s{i}"),
+            "entry": format!("m.{entry}"),
+            "inputs": {"n": 2},
+        });
+        files.push(write_scenario(out.path(), &format!("s{i}.json"), &spec));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    for (i, (entry, part)) in entries.iter().enumerate() {
+        let side = &r["scenario_runs"][i]["after"];
+        assert_eq!(side["status"], "UNKNOWN", "{entry}: {side}");
+        assert!(
+            side["reason"].as_str().unwrap().contains(part),
+            "{entry}: {side}"
+        );
+    }
+    // The base class the object is built from is known.
+    let direct = &r["scenario_runs"][entries.len()]["after"];
+    assert_eq!(direct["result"]["repr"], "True", "{direct}");
+}
+
+const OVERLOADS: &str = r#"
+import typing
+from typing import overload
+
+
+class Loader:
+    @overload
+    @classmethod
+    def open(cls, name: str, paths=..., *, transformer: int, **options) -> int: ...
+
+    @overload
+    @classmethod
+    def open(cls, name: str, paths=..., **options) -> str: ...
+
+    @classmethod
+    def open(cls, name, paths="", **options):
+        if not name:
+            raise IOError("Cannot find grammar in given paths")
+        return (name, len(paths), sorted(options))
+
+
+@typing.overload
+def pick(value: int) -> int: ...
+
+
+@typing.overload
+def pick(value: int, flag: bool) -> str: ...
+
+
+def pick(value, flag=False):
+    if flag:
+        return str(value)
+    return value + 1
+
+
+def use(n):
+    return (pick(n), Loader.open("g", n=n))
+"#;
+
+/// `@typing.overload` stubs are declarations for type checkers: the
+/// definition after them is the function. Adding the stubs does not
+/// change what the function does, and the function is one definition,
+/// not several possible ones.
+#[test]
+fn overload_stubs_are_not_definitions() {
+    let stubs = regex_lite_strip_overloads(OVERLOADS);
+    assert!(!stubs.contains("@overload") && !stubs.contains("@typing.overload"));
+    let after = OVERLOADS.replace("value + 1", "value + 2");
+    let repo = scenario_repo(&stubs, &after);
+    let out = tempfile::tempdir().unwrap();
+    let specs = [
+        ("m.pick", serde_json::json!({"value": 2})),
+        ("m.Loader.open", serde_json::json!({"name": "g"})),
+        ("m.Loader.open", serde_json::json!({"name": ""})),
+        ("m.use", serde_json::json!({"n": 2})),
+    ];
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (i, (entry, inputs)) in specs.iter().enumerate() {
+        let spec = serde_json::json!({
+            "scenario_version": "0.1",
+            "id": format!("s{i}"),
+            "entry": entry,
+            "inputs": inputs,
+        });
+        files.push(write_scenario(out.path(), &format!("s{i}.json"), &spec));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let runs = &r["scenario_runs"];
+    assert_eq!(runs[0]["before"]["result"]["repr"], "3", "{}", runs[0]);
+    assert_eq!(runs[0]["after"]["result"]["repr"], "4", "{}", runs[0]);
+    for side in ["before", "after"] {
+        assert_eq!(
+            runs[1][side]["result"]["repr"], "('g', 0, [])",
+            "{}",
+            runs[1]
+        );
+        assert!(
+            runs[2][side]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Cannot find grammar"),
+            "{}",
+            runs[2]
+        );
+    }
+    assert_eq!(
+        runs[3]["after"]["result"]["repr"], "(4, ('g', 0, ['n']))",
+        "{}",
+        runs[3]
+    );
+    assert!(
+        !r["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "RD201"),
+        "{}",
+        r["diagnostics"]
+    );
+}
+
+/// The module without its `@overload` stubs (a stub is a decorated `def`
+/// whose body is `...` on the same line).
+fn regex_lite_strip_overloads(source: &str) -> String {
+    let mut out = Vec::new();
+    let mut skip = false;
+    for line in source.lines() {
+        let t = line.trim_start();
+        if t == "@overload" || t == "@typing.overload" {
+            skip = true;
+            continue;
+        }
+        if skip {
+            if t.starts_with("def ") {
+                skip = false;
+            }
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n") + "\n"
+}
+
+const REGISTERING: &str = r#"
+_modes = {}
+
+
+def wrap_mode(function):
+    _modes[function.__name__.upper()] = function
+    return function
+
+
+def named(name, kind=None):
+    def deco(f):
+        _modes[name] = (f, kind)
+        return f
+    return deco
+
+
+def sometimes(f):
+    if _modes:
+        return None
+    return f
+
+
+def rebinds(f):
+    _modes["x"] = f
+    f = len
+    return f
+
+
+@wrap_mode
+def grid(n):
+    return n + 1
+
+
+@named("vertical", kind=dict)
+def vertical(n):
+    return n + 1
+
+
+@sometimes
+def maybe(n):
+    return n + 1
+
+
+@rebinds
+def other(n):
+    return n + 1
+
+
+def passes(f):
+    def inner(*args, **kwargs):
+        return f(*args, **kwargs)
+    return inner
+
+
+@wrap_mode
+def keyed(n, **options):
+    return (n + 1, options["k"])
+
+
+@passes
+def passed(n, **options):
+    return (n + 1, options["k"])
+
+
+def name_of(n):
+    return (grid.__name__, n + 1)
+
+
+def has_flag(n):
+    return (hasattr(vertical, "flag"), n + 1)
+"#;
+
+/// A decorator of the analyzed code that gives back the function it is
+/// given on every path (`return f`), or a call that returns such a
+/// decorator, does not stop a run when the rest of its body cannot be
+/// followed: the function is the same one. Its attributes are then not
+/// known, and a decorator that may return something else still stops
+/// the run.
+#[test]
+fn decorators_that_give_back_the_function_do_not_stop_a_run() {
+    let after = REGISTERING.replace("n + 1", "n + 2");
+    let repo = scenario_repo(REGISTERING, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = [
+        ("grid", Ok("4")),
+        ("vertical", Ok("4")),
+        ("maybe", Err("decorator @sometimes could not be applied")),
+        ("other", Err("decorator @rebinds could not be applied")),
+        ("name_of", Err("the attributes of a function are not known")),
+        (
+            "has_flag",
+            Err("the attributes of a function are not known"),
+        ),
+    ];
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (i, (entry, _)) in entries.iter().enumerate() {
+        let spec = serde_json::json!({
+            "scenario_version": "0.1",
+            "id": format!("s{i}"),
+            "entry": format!("m.{entry}"),
+            "inputs": {"n": 2},
+        });
+        files.push(write_scenario(out.path(), &format!("s{i}.json"), &spec));
+    }
+    // The items of `**options` are keyword arguments of their own, also
+    // when the function is called through what its decorators made.
+    for entry in ["keyed", "passed"] {
+        let spec = serde_json::json!({
+            "scenario_version": "0.1",
+            "id": entry,
+            "entry": format!("m.{entry}"),
+            "inputs": {"n": 2, "options": {"k": 5}},
+        });
+        files.push(write_scenario(out.path(), &format!("{entry}.json"), &spec));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    for i in [entries.len(), entries.len() + 1] {
+        let side = &r["scenario_runs"][i]["after"];
+        assert_eq!(side["result"]["repr"], "(4, 5)", "{side}");
+    }
+    for (i, (entry, expected)) in entries.iter().enumerate() {
+        let side = &r["scenario_runs"][i]["after"];
+        match expected {
+            Ok(repr) => {
+                assert_eq!(side["result"]["repr"], *repr, "{entry}: {side}");
+                // The run says what it did not follow.
+                assert!(
+                    side["diagnostics"].as_array().unwrap().iter().any(|d| d
+                        .as_str()
+                        .unwrap()
+                        .contains("gives back the function it is given")),
+                    "{entry}: {side}"
+                );
+            }
+            Err(part) => {
+                assert_eq!(side["status"], "UNKNOWN", "{entry}: {side}");
+                assert!(
+                    side["reason"].as_str().unwrap().contains(part),
+                    "{entry}: {side}"
+                );
+            }
+        }
+    }
+}
+
+/// A class of the analyzed code with a base class outside it: the base's
+/// constructor does not stop the run, and what the object inherits is a
+/// value from outside, never an `AttributeError` the evaluator made up.
+#[test]
+fn objects_inherit_from_a_base_class_outside_the_code() {
+    let after = OUTSIDE_BASE
+        .replace("n + 1", "n + 2")
+        .replace("return Panel(\"p\", 1)", "return Panel(\"q\", 1)");
+    assert_ne!(after, OUTSIDE_BASE);
+    let repo = scenario_repo(OUTSIDE_BASE, &after);
+    let out = tempfile::tempdir().unwrap();
+    let entries = [
+        "built_through_super",
+        "built_by_the_base",
+        "inherited_attribute",
+        "inherited_method",
+        "inherited_protocol",
+        "base_arguments",
+        "same_object",
+        "other_object",
+        "has_inherited",
+        "truth",
+    ];
+    let files: Vec<PathBuf> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let spec = serde_json::json!({
+                "scenario_version": "0.1",
+                "id": format!("s{i}"),
+                "entry": format!("m.{entry}"),
+                "inputs": {"n": 2},
+            });
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    let repr = |i: usize, side: &str| run(i)[side]["result"]["repr"].as_str().unwrap().to_owned();
+
+    // The constructor of the base class is outside: the object is built.
+    assert_eq!(
+        (repr(0, "before"), repr(0, "after")),
+        ("3".into(), "4".into())
+    );
+    assert_eq!(
+        (repr(1, "before"), repr(1, "after")),
+        ("3".into(), "4".into())
+    );
+    assert!(
+        run(0)["after"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d
+                .as_str()
+                .unwrap()
+                .starts_with("a call outside the analyzed code")),
+        "{}",
+        run(0)["after"]
+    );
+
+    // Inherited from the base: a value from outside. The known part of
+    // the result differs, so the results differ.
+    assert_eq!(repr(2, "before"), "[3, <external m.Other object.endpoint>]");
+    assert_eq!(run(2)["result"]["comparison"], "DIFFERENT");
+    assert_eq!(
+        repr(3, "after"),
+        "[4, <external m.Other object.render('x.html')#1>]"
+    );
+
+    // An operation the analyzed class does not define may come from the
+    // base: unknown, not a TypeError.
+    assert_eq!(run(4)["after"]["status"], "UNKNOWN");
+    assert!(
+        run(4)["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("a base class outside the analyzed code"),
+        "{}",
+        run(4)["after"]
+    );
+
+    // The arguments of the base's constructor are part of the object.
+    assert_eq!(repr(5, "before"), repr(5, "after"));
+    assert_eq!(run(5)["result"]["comparison"], "DIFFERENT");
+
+    // The base may define `__eq__`, attributes and `__bool__`: only the
+    // object compared with itself is known.
+    assert_eq!(repr(6, "before"), "[3, True]");
+    for (i, part) in [
+        (7, "may define __eq__"),
+        (8, "whether the object has an attribute 'endpoint'"),
+        (9, "a stub named '?bool(m.Other object)'"),
+    ] {
+        assert_eq!(run(i)["after"]["status"], "UNKNOWN", "{}", run(i)["after"]);
+        assert!(
+            run(i)["after"]["reason"].as_str().unwrap().contains(part),
+            "{}",
+            run(i)["after"]
+        );
+    }
+}
+
+const OUTSIDE_TEXT: &str = r#"import requests
+
+
+def line(url):
+    r = requests.get(url)
+    return f"{r.status_code} {url}"
+
+
+def lines(url, n):
+    r = requests.get(url)
+    seen = []
+    seen.append(f"{r.status_code}: ok")
+    seen.append(str(r.reason) + "!")
+    seen.append(repr(r.headers))
+    return [n * 2, seen, isinstance(seen[0], str)]
+
+
+def message(url):
+    r = requests.get(url)
+    return f"{r.status_code} A"
+
+
+def fails(url):
+    r = requests.get(url)
+    raise ValueError(f"bad status {r.status_code}")
+"#;
+
+/// The text of a value from outside the analyzed code is not known, but it
+/// is the same text whenever it is made the same way from the same value:
+/// formatting a status code into a log line no longer makes the run
+/// unknown.
+#[test]
+fn text_of_external_values_keeps_its_identity() {
+    let after = OUTSIDE_TEXT
+        .replace("n * 2", "n * 3")
+        .replace("{r.status_code} A", "{r.status_code} B");
+    let repo = scenario_repo(OUTSIDE_TEXT, &after);
+    let out = tempfile::tempdir().unwrap();
+    let specs = [
+        serde_json::json!({"entry": "m.line", "inputs": {"url": "u"}}),
+        serde_json::json!({"entry": "m.lines", "inputs": {"url": "u", "n": 1}}),
+        serde_json::json!({"entry": "m.message", "inputs": {"url": "u"}}),
+        serde_json::json!({"entry": "m.fails", "inputs": {"url": "u"}}),
+    ];
+    let files: Vec<PathBuf> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            let mut spec = spec.clone();
+            spec["scenario_version"] = "0.1".into();
+            spec["id"] = format!("s{i}").into();
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    let repr = |i: usize, side: &str| run(i)[side]["result"]["repr"].as_str().unwrap().to_owned();
+
+    assert_eq!(
+        repr(0, "before"),
+        "<external str(<external requests.get('u')#1.status_code>, ' u')>"
+    );
+    assert_eq!(run(0)["result"]["comparison"], "SAME", "{}", run(0));
+
+    // Known parts next to texts are compared; a text is a str.
+    assert_eq!(
+        repr(1, "before"),
+        "[2, [<external str(<external requests.get('u')#1.status_code>, ': ok')>, \
+         <external str(<external str(<external requests.get('u')#1.reason>)>, '!')>, \
+         <external repr(<external requests.get('u')#1.headers>)>], True]"
+    );
+    assert!(repr(1, "after").starts_with("[3, "), "{}", run(1)["after"]);
+    assert_eq!(run(1)["result"]["comparison"], "DIFFERENT");
+
+    // Other text around the same value: not known to be the same.
+    assert_eq!(run(2)["result"]["comparison"], "NOT_COMPARABLE");
+
+    // An exception with such a message is still raised.
+    assert_eq!(run(3)["before"]["status"], "ERROR", "{}", run(3)["before"]);
+}
+
+const ENVIRONMENT_NAMES: &str = r#"import os
+from supa import create_client
+
+URL = os.environ.get("URL")
+client = None
+if URL:
+    client = create_client(URL)
+
+try:
+    import redis
+    HAS_REDIS = True
+except ImportError:
+    HAS_REDIS = False
+
+LEVEL = 1
+LEVEL = 2
+
+
+def flags(n):
+    return [n * 2, HAS_REDIS]
+
+
+def same(n):
+    return [n, client]
+
+
+def level():
+    return LEVEL
+"#;
+
+/// A module name bound more than once at import time to literals or to
+/// values from outside (`client = None` / `if URL: client = ...`) depends on
+/// the environment: it is a value from outside named by the module name,
+/// the same in both versions while its binding code is the same.
+#[test]
+fn names_bound_by_the_environment_are_values_from_outside() {
+    let after = ENVIRONMENT_NAMES
+        .replace("n * 2", "n * 3")
+        .replace("    HAS_REDIS = False", "    HAS_REDIS = None");
+    let repo = scenario_repo(ENVIRONMENT_NAMES, &after);
+    let out = tempfile::tempdir().unwrap();
+    let specs = [
+        serde_json::json!({"entry": "m.flags", "inputs": {"n": 1}}),
+        serde_json::json!({"entry": "m.same", "inputs": {"n": 1}}),
+        serde_json::json!({"entry": "m.level", "inputs": {}}),
+    ];
+    let files: Vec<PathBuf> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            let mut spec = spec.clone();
+            spec["scenario_version"] = "0.1".into();
+            spec["id"] = format!("s{i}").into();
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    let repr = |i: usize, side: &str| run(i)[side]["result"]["repr"].as_str().unwrap().to_owned();
+
+    assert_eq!(
+        repr(0, "before"),
+        "[2, <external m.HAS_REDIS>]",
+        "{}",
+        run(0)
+    );
+    assert_eq!(
+        repr(0, "after"),
+        "[3, <external m.HAS_REDIS>]",
+        "{}",
+        run(0)
+    );
+    // The binding code differs: not known to be the same value.
+    assert_ne!(run(0)["result"]["comparison"], "SAME", "{}", run(0));
+
+    assert_eq!(repr(1, "before"), "[1, <external m.client>]", "{}", run(1));
+    assert_eq!(run(1)["result"]["comparison"], "SAME", "{}", run(1));
+
+    // Rebound to literals only, with no outside value: still not known.
+    assert_eq!(
+        run(2)["before"]["status"],
+        "UNKNOWN",
+        "{}",
+        run(2)["before"]
+    );
+}
+
+/// A call into a package outside the repository gives a placeholder with
+/// an identity: the run goes on, known parts are compared, and the same
+/// call with other arguments is another value.
+#[test]
+fn external_values_keep_calls_outside_the_code_apart() {
+    let repo = outside_repo();
+    let out = tempfile::tempdir().unwrap();
+    let specs = [
+        serde_json::json!({"entry": "m.f", "inputs": {"url": "u", "n": 2}}),
+        serde_json::json!({"entry": "m.g", "inputs": {"url": "u"}}),
+        serde_json::json!({"entry": "m.h", "inputs": {"url": "u"}}),
+        serde_json::json!({"entry": "m.ok", "inputs": {"url": "u", "n": 2}}),
+        serde_json::json!({"entry": "m.ok", "inputs": {"url": "u", "n": 2},
+            "stubs": {"?bool(requests.get()#1.ok)": true}}),
+        serde_json::json!({"entry": "m.ok", "inputs": {"url": "u", "n": 2},
+            "stubs": {"?bool(requests.get()#1.ok)": false}}),
+        serde_json::json!({"entry": "m.total", "inputs": {"url": "u"}}),
+        serde_json::json!({"entry": "m.push", "inputs": {"x": 1}}),
+    ];
+    let files: Vec<PathBuf> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            let mut spec = spec.clone();
+            spec["scenario_version"] = "0.1".into();
+            spec["id"] = format!("s{i}").into();
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    let repr = |i: usize, side: &str| run(i)[side]["result"]["repr"].as_str().unwrap().to_owned();
+
+    // Known parts next to external ones: the known part decides.
+    assert_eq!(
+        repr(0, "before"),
+        "{'n': 4, 'code': <external requests.get('u')#1.status_code>, 'first': <external requests.get('u')#1.json()#1['items'][0]>}"
+    );
+    assert!(
+        repr(0, "after").starts_with("{'n': 6, "),
+        "{}",
+        run(0)["after"]
+    );
+    assert_eq!(run(0)["result"]["comparison"], "DIFFERENT");
+    assert!(
+        run(0)["after"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d
+                .as_str()
+                .unwrap()
+                .starts_with("a call outside the analyzed code")),
+        "{}",
+        run(0)["after"]
+    );
+
+    // Other arguments: another value, so the results cannot be compared.
+    assert_eq!(repr(1, "before"), "<external requests.get('u')#1>");
+    assert_eq!(repr(1, "after"), "<external requests.get('u/v2')#1>");
+    assert_eq!(run(1)["result"]["comparison"], "NOT_COMPARABLE");
+
+    // The same call in both versions: the same value.
+    assert_eq!(
+        repr(2, "after"),
+        "<external requests.get('u', timeout=5)#1>"
+    );
+    assert_eq!(run(2)["result"]["comparison"], "SAME");
+
+    // A decision about an external value is a question a stub answers.
+    assert_eq!(run(3)["after"]["status"], "UNKNOWN");
+    assert!(
+        run(3)["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("a stub named '?bool(requests.get()#1.ok)'"),
+        "{}",
+        run(3)["after"]
+    );
+    assert_eq!(repr(4, "before"), "3");
+    assert_eq!(repr(4, "after"), "4");
+    assert_eq!(repr(5, "before"), "0");
+    assert_eq!(run(5)["result"]["comparison"], "SAME");
+
+    // `len()` of an external value and arithmetic on it: external values
+    // named by how they were made, the same in both versions. No TypeError
+    // about the placeholder is raised (or caught).
+    assert_eq!(
+        repr(6, "after"),
+        "<external (<external len(<external requests.get('u')#1>)> + 1)>"
+    );
+    assert_eq!(run(6)["result"]["comparison"], "SAME");
+
+    // A standard-library call without a model that receives a list may
+    // change it: no placeholder, the run stops.
+    assert_eq!(run(7)["after"]["status"], "UNKNOWN");
+    assert!(
+        run(7)["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("boundary call to bisect.insort_right has no stub"),
+        "{}",
+        run(7)["after"]
+    );
+}
+
+const REWORDED_QUESTION: &str = r#"
+import re
+from urllib.parse import urlparse
+
+import requests
+
+
+def is_url(string):
+    result = urlparse(string)
+    return result.scheme != "" and result.netloc != ""
+
+
+def checked(url):
+    import requests
+    r = requests.get(url)
+    if r.ok:
+        return 1
+    return 2
+
+
+def enabled(url):
+    r = requests.get(url)
+    value = r.headers.get("x")
+    return "true" in value
+
+
+def status(url):
+    r = requests.get(url)
+    if r.ok:
+        return 1
+    return 5
+
+
+def alive(url):
+    meta = requests.get(url).headers
+    if meta.get("pid"):
+        return 1
+    return 0
+
+
+_PEMS = {b"CERTIFICATE", b"PRIVATE KEY"}
+_PEM_RE = re.compile(b"----[- ]BEGIN (" + b"|".join(_PEMS) + b")[- ]----")
+_MARK_RE = re.compile(b"(?=(----[- ](BEGIN|END) (" + b"|".join(_PEMS) + b")[- ]----))")
+
+
+def is_pem(key):
+    return bool(_PEM_RE.search(key))
+"#;
+
+/// Explore answers each question about an outside value on its own, so
+/// two questions about one value can get answers that do not fit together
+/// (`x != ""` false and `bool(x)` true). When the versions ask different
+/// questions about the same value, a difference between them is evidence
+/// only where the answers fit one value of the literal's type; other cases
+/// are UNKNOWN. The same question in both versions keeps its cases.
+#[test]
+fn reworded_questions_about_one_value_are_not_a_change() {
+    let after = REWORDED_QUESTION
+        .replace(
+            r#"return result.scheme != "" and result.netloc != """#,
+            "return bool(result.scheme and result.netloc)",
+        )
+        .replace("return 2", "return 3")
+        .replace(
+            r#"return "true" in value"#,
+            r#"return value.strip().lower() == "true""#,
+        )
+        .replace(
+            "    if r.ok:\n        return 1\n    return 5\n\n\ndef alive",
+            "    if r.ok:\n        if r.status_code == 200:\n            return 1\n        return 4\n    return 5\n\n\ndef alive",
+        )
+        .replace(
+            r#"    if meta.get("pid"):"#,
+            r#"    if meta.get("url") and meta.get("pid"):"#,
+        )
+        .replace(
+            "    return bool(_PEM_RE.search(key))",
+            "    for marker in _MARK_RE.finditer(key):\n        return True\n    return False",
+        );
+    assert!(after.contains("return 4") && after.contains("finditer"));
+    let repo = scenario_repo(REWORDED_QUESTION, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored"))
+            .clone()
+    };
+    let is_url = entry("m.is_url");
+    assert_eq!(is_url["counts"]["output_changed"], 0, "{is_url}");
+    // Answers that fit one string (`x == ""` and `not x`) are compared;
+    // a false value that is not `""` would need another type: UNKNOWN.
+    for case in is_url["cases"].as_array().unwrap() {
+        if case["before"]["result"] != case["after"]["result"] {
+            assert_eq!(case["unknown"], true, "{case}");
+        }
+    }
+    assert!(is_url["counts"]["same"].as_u64().unwrap() > 0, "{is_url}");
+    // A question about a value read from the outside value is about it
+    // too: `"true" in v` and `v.strip().lower() == "true"`.
+    let enabled = entry("m.enabled");
+    assert!(
+        !enabled["cases"].as_array().unwrap().is_empty(),
+        "{enabled}"
+    );
+    assert_eq!(enabled["counts"]["output_changed"], 0, "{enabled}");
+    assert_eq!(
+        enabled["counts"]["unknown"].as_u64().unwrap() as usize,
+        enabled["cases"].as_array().unwrap().len(),
+        "{enabled}"
+    );
+    // One outside dependency in place of another (`search` before,
+    // `finditer` after): how their answers relate is not known.
+    let is_pem = entry("m.is_pem");
+    assert!(!is_pem["cases"].as_array().unwrap().is_empty(), "{is_pem}");
+    assert_eq!(is_pem["counts"]["output_changed"], 0, "{is_pem}");
+    assert_eq!(
+        is_pem["counts"]["unknown"].as_u64().unwrap() as usize,
+        is_pem["cases"].as_array().unwrap().len(),
+        "{is_pem}"
+    );
+    // One question names another call in each version: `bool(get()#1)`
+    // is about `get("pid")` before and about `get("url")` after.
+    let alive = entry("m.alive");
+    assert!(!alive["cases"].as_array().unwrap().is_empty(), "{alive}");
+    assert_eq!(alive["counts"]["output_changed"], 0, "{alive}");
+    assert_eq!(
+        alive["counts"]["unknown"].as_u64().unwrap() as usize,
+        alive["cases"].as_array().unwrap().len(),
+        "{alive}"
+    );
+    // A check only the new version makes is a change.
+    let status = entry("m.status");
+    assert_eq!(status["counts"]["unknown"], 0, "{status}");
+    assert!(
+        status["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{status}"
+    );
+    let checked = entry("m.checked");
+    assert_eq!(checked["counts"]["unknown"], 0, "{checked}");
+    assert!(
+        checked["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{checked}"
+    );
+}
+
+/// Explore answers the questions about external values both ways, marks
+/// the cases that rely on outside code, and makes up no value for an
+/// outside result the code uses as an object or a collection.
+#[test]
+fn explore_follows_external_values_with_questions() {
+    let repo = outside_repo();
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored"))
+            .clone()
+    };
+    let dims = |e: &Value| -> Vec<String> {
+        e["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let ok = entry("m.ok");
+    assert!(
+        dims(&ok).contains(&"?bool(requests.get()#1.ok)".to_owned()),
+        "{ok}"
+    );
+    assert_eq!(ok["counts"]["unknown"], 0, "{ok}");
+    assert!(ok["counts"]["output_changed"].as_u64().unwrap() > 0, "{ok}");
+    assert!(ok["counts"]["same"].as_u64().unwrap() > 0, "{ok}");
+    // Every case went past the outside call.
+    assert_eq!(
+        ok["counts"]["external"].as_u64().unwrap() as usize,
+        ok["cases"].as_array().unwrap().len(),
+        "{ok}"
+    );
+    assert!(
+        ok["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["external"] == true)
+    );
+
+    // A loop over an outside result: no item or one item, no made-up number.
+    let count = entry("m.count");
+    assert_eq!(
+        dims(&count),
+        ["url", "?requests.get()#1.json()#1 has items"],
+        "{count}"
+    );
+    assert_eq!(count["counts"]["same_error"], 0, "{count}");
+    assert_eq!(count["counts"]["unknown"], 0, "{count}");
+    assert!(
+        count["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{count}"
+    );
+
+    // A class from a third-party package in isinstance(): a question.
+    let resolve = entry("m.resolve");
+    assert!(
+        dims(&resolve)
+            .iter()
+            .any(|d| d.starts_with("?isinstance(") && d.ends_with("peewee.Proxy)")),
+        "{resolve}"
+    );
+    assert_eq!(resolve["counts"]["unknown"], 0, "{resolve}");
+    assert!(
+        resolve["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{resolve}"
+    );
+
+    // Without an outside call nothing is marked.
+    let plain = entry("m.plain");
+    assert_eq!(plain["counts"]["external"], 0, "{plain}");
+    assert!(
+        plain["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["external"] == false)
+    );
+
+    let summary = std::fs::read_to_string(out.path().join("summary.md")).unwrap();
+    assert!(
+        summary.contains("of the known cases rely on code outside the repository"),
+        "{summary}"
+    );
+}
+
+/// `object()` in a function body is a local sentinel with its own identity.
+#[test]
+fn object_call_gives_a_local_sentinel() {
+    let src = "def pick(d, key, n):\n    missing = object()\n    v = d.get(key, missing)\n    if v is missing:\n        return n + 1\n    return v\n";
+    let repo = scenario_repo(src, &src.replace("n + 1", "n + 2"));
+    let out = tempfile::tempdir().unwrap();
+    let files = [
+        write_scenario(
+            out.path(),
+            "absent.json",
+            &serde_json::json!({"scenario_version": "0.1", "id": "absent", "entry": "m.pick",
+                "inputs": {"d": {"a": 5}, "key": "b", "n": 1}}),
+        ),
+        write_scenario(
+            out.path(),
+            "present.json",
+            &serde_json::json!({"scenario_version": "0.1", "id": "present", "entry": "m.pick",
+                "inputs": {"d": {"a": 5}, "key": "a", "n": 1}}),
+        ),
+    ];
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    assert_eq!(
+        run(0)["before"]["result"]["repr"],
+        "2",
+        "{}",
+        run(0)["before"]
+    );
+    assert_eq!(run(0)["after"]["result"]["repr"], "3");
+    assert_eq!(run(1)["after"]["result"]["repr"], "5");
+    assert_eq!(run(1)["result"]["comparison"], "SAME");
+}
+
+/// A module constant longer than the evaluator's string limit (an embedded
+/// template) is no Explore sample: it once ended the whole analysis with
+/// "strings longer than 10000 bytes are not supported".
+#[test]
+fn long_constants_are_not_explore_samples() {
+    let before = format!(
+        "BODY = \"{}\"\n\n\ndef same(body):\n    if body == BODY:\n        return 1\n    return 2\n",
+        "a".repeat(10_050)
+    );
+    let after = before.replace("return 2", "return 3");
+    let repo = scenario_repo(&before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.same")
+        .expect("m.same is explored")
+        .clone();
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+const CLASS_DECORATORS: &str = r#"
+REGISTRY = {}
+
+
+def guard(f):
+    def wrapper(*args):
+        return None
+    return wrapper
+
+
+def wrap_all(decorator):
+    def apply(cls):
+        for k, v in list(cls.__dict__.items()):
+            if callable(v):
+                setattr(cls, k, decorator(v))
+        return cls
+    return apply
+
+
+def register(cls):
+    REGISTRY[cls.__name__] = cls
+    return cls
+
+
+@wrap_all(guard)
+class Wrapped:
+    @staticmethod
+    def get(x):
+        return x + 1
+
+
+@register
+class Registered:
+    @staticmethod
+    def get(x):
+        return x + 1
+
+
+def wrapped(x: int):
+    return Wrapped.get(x)
+
+
+def registered(x: int):
+    return Registered.get(x)
+"#;
+
+/// A class decorator may replace the methods of its class (`setattr(cls,
+/// k, wrap(v))` for each of them): a method of such a class is UNKNOWN,
+/// not its undecorated body. A decorator that only registers the class
+/// leaves its methods alone.
+#[test]
+fn class_decorators_that_may_replace_methods_are_unknown() {
+    let after = CLASS_DECORATORS.replace("return x + 1", "return x + 2");
+    let repo = scenario_repo(CLASS_DECORATORS, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored"))
+            .clone()
+    };
+    let wrapped = entry("m.wrapped");
+    assert!(
+        !wrapped["cases"].as_array().unwrap().is_empty(),
+        "{wrapped}"
+    );
+    assert_eq!(wrapped["counts"]["output_changed"], 0, "{wrapped}");
+    assert_eq!(
+        wrapped["counts"]["unknown"].as_u64().unwrap() as usize,
+        wrapped["cases"].as_array().unwrap().len(),
+        "{wrapped}"
+    );
+    assert!(
+        wrapped.to_string().contains("class decorator @m.wrap_all"),
+        "{wrapped}"
+    );
+    let registered = entry("m.registered");
+    assert_eq!(registered["counts"]["unknown"], 0, "{registered}");
+    assert!(
+        registered["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{registered}"
+    );
+}
+
+const PILOT_FALSE_CHANGES: &str = r#"
+from typing import Generic, TypeVar
+
+T = TypeVar("T")
+
+
+class InputError(Exception):
+    pass
+
+
+class Box(Generic[T]):
+    def __init__(self, v):
+        self.v = v
+
+
+class Point:
+    pass
+
+
+def renamed(uid: str, n: int):
+    return uid + str(n)
+
+
+def table(i: int):
+    t = {}
+    return t[i]
+
+
+def raising(d: int):
+    if d > 0:
+        raise InputError("t")
+    return 1
+
+
+def boxed(x: int):
+    return Box(x).v
+
+
+def _key(d):
+    return d.split(".")
+
+
+def unused(d: int):
+    k = _key(d)
+    return 1
+
+
+def point(x: int):
+    p = Point()
+    p.a = x
+    p.b = 1
+    return p
+"#;
+
+/// False changes the pilot on 500 new repositories found: parameters
+/// renamed or given in place of a table the old version built; the class
+/// held in `error_type` named as the exception; `Box[int]` of a
+/// `Generic[T]` class raising; a str method called on an int going on;
+/// attributes set in another order counting as another object.
+#[test]
+fn pilot_false_changes_are_gone() {
+    let after = PILOT_FALSE_CHANGES
+        .replace(
+            "def renamed(uid: str, n: int):\n    return uid + str(n)",
+            "def renamed(output_file: str, n: int):\n    return output_file + str(n)",
+        )
+        .replace(
+            "def table(i: int):\n    t = {}\n    return t[i]",
+            "def table(i: int, t: dict):\n    return t[i]",
+        )
+        .replace(
+            "def raising(d: int):\n    if d > 0:\n        raise InputError(\"t\")",
+            "def raising(d: int, *, error_type=InputError):\n    if d > 0:\n        raise error_type(\"t\")",
+        )
+        .replace("return Box(x).v", "return Box[int](x).v")
+        .replace("    k = _key(d)\n    return 1", "    k = _key(d)\n    return 2")
+        .replace(
+            "    p.a = x\n    p.b = 1",
+            "    p.b = 1\n    p.a = x",
+        );
+    assert!(after.contains("output_file") && after.contains("p.b = 1\n    p.a = x"));
+    let repo = scenario_repo(PILOT_FALSE_CHANGES, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored"))
+            .clone()
+    };
+    for name in ["m.renamed", "m.table"] {
+        let e = entry(name);
+        assert!(
+            e["skipped"]
+                .as_str()
+                .is_some_and(|s| s.contains("taken by one version only")),
+            "{e}"
+        );
+    }
+    for name in ["m.raising", "m.boxed", "m.point"] {
+        let e = entry(name);
+        assert_eq!(e["counts"]["output_changed"], 0, "{e}");
+        assert_eq!(e["counts"]["error_changed"], 0, "{e}");
+    }
+    // `1 .split(".")` raises in both versions.
+    let unused = entry("m.unused");
+    assert_eq!(unused["counts"]["output_changed"], 0, "{unused}");
+    assert!(
+        unused["counts"]["same_error"].as_u64().unwrap() > 0,
+        "{unused}"
+    );
+    assert!(
+        unused
+            .to_string()
+            .contains("AttributeError: 'int' object has no attribute 'split'"),
+        "{unused}"
+    );
+    let point = entry("m.point");
+    assert!(point["counts"]["same"].as_u64().unwrap() > 0, "{point}");
+}
+
+/// A made-up stub value of the wrong kind (a number for a call whose
+/// result the code uses as an object) makes a method lookup raise
+/// `AttributeError`; that error says nothing about the code, so the case
+/// runs again with an object placeholder for the stub, and is never an
+/// error change or a shared error on the made-up value.
+#[test]
+fn attribute_errors_on_stub_values_are_unknown() {
+    let before = "class Client:\n    def __init__(self):\n        self.sock = open_socket()\n\n    def get(self, path):\n        return self.sock.recv(path)\n\n\ndef fetch(path):\n    with Client() as c:\n        return c.get(path)\n\n\ndef label(path):\n    code = fetch(path)\n    if code is None:\n        return None[0]\n    return code.upper()\n";
+    let after = before.replace("return None[0]", "return \"none\"");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let ex = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.label")
+        .expect("m.label is explored")
+        .clone();
+    let cases = ex["cases"].as_array().unwrap();
+    let on_stub: Vec<&serde_json::Value> = cases
+        .iter()
+        .filter(|c| {
+            ["before", "after"].iter().any(|s| {
+                c[s]["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.starts_with("AttributeError: 'int' object"))
+            })
+        })
+        .collect();
+    assert!(on_stub.iter().all(|c| c["unknown"] == true), "{ex:#}");
+    // The retried cases (object placeholder for `fetch`) are UNKNOWN, not
+    // errors about the made-up number.
+    assert!(ex["counts"]["unknown"].as_u64().unwrap() > 0, "{ex:#}");
+    assert_eq!(ex["counts"]["same_error"], 0, "{ex:#}");
+}
+
+#[test]
+fn the_verify_prompt_lists_findings_and_code_of_both_versions() {
+    let before = "import requests\n\n\ndef ratio(a, b):\n    if b == 0:\n        return 0\n    return a / b\n\n\ndef label(s):\n    return s.strip()\n\n\ndef rate(country):\n    resp = requests.get('https://rates.example/' + country)\n    if resp.status_code != 200:\n        return 15.0\n    return resp.json()['rate']\n";
+    let after = "import requests\n\n\ndef ratio(a, b):\n    return a / b\n\n\ndef label(s):\n    return s.strip() + ' ```'\n\n\ndef rate(country):\n    resp = requests.get('https://rates.example/' + country.lower())\n    if resp.status_code != 200:\n        return 15.0\n    return resp.json()['rate']\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("verify-prompt.md"));
+    let prompt = std::fs::read_to_string(out.path().join("verify-prompt.md")).unwrap();
+    for part in [
+        "## Your task",
+        "- `m.ratio` (function, modified)",
+        "### 1. `m.ratio`: errors changed in",
+        "inputs: a=`0`, b=`0`",
+        "   - before: returns `0`",
+        "   - after: raises `ZeroDivisionError: division by zero`",
+        "### `m.ratio` — before (`m.py`, line 4)",
+        "    if b == 0:",
+        "### `m.ratio` — after (`m.py`, line 4)",
+        // Outside calls with different arguments: unknown, but listed.
+        "## Results RippleDiff could not compare",
+        "### `m.rate`:",
+        "not comparable — inputs: country=",
+        // A backtick fence in the code gets a longer fence around it.
+        "````python\ndef label(s):\n    return s.strip() + ' ```'\n````",
+    ] {
+        assert!(prompt.contains(part), "missing {part:?} in\n{prompt}");
+    }
+    // The output directory can be reused: the prompt is one of its files.
+    let again = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(again.status.success());
+}
+
+fn explored(dir: &std::path::Path, entry: &str) -> serde_json::Value {
+    let data = report(dir);
+    data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == entry)
+        .unwrap_or_else(|| panic!("{entry} is explored"))
+        .clone()
+}
+
+fn explore_ok(before: &str, after: &str) -> tempfile::TempDir {
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    out
+}
+
+#[test]
+fn parameters_of_framework_classes_are_values_from_outside() {
+    let before = "from pathlib import Path\n\nfrom fastapi import Request\nfrom sqlalchemy.ext.asyncio import AsyncSession\n\n\ndef audit(request, db, path):\n    return None\n\n\ndef route(request: Request, db: AsyncSession, path: Path, n: int):\n    audit(request, db, path)\n    return n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.route");
+    assert!(entry["skipped"].is_null(), "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    let names: Vec<&str> = entry["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"request") && names.contains(&"db"),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn routes_registered_inside_a_factory_run_with_its_variables() {
+    let before = "from fastapi import FastAPI\n\n\ndef create_app(title='svc'):\n    app = FastAPI()\n    name = title.upper()\n\n    @app.get('/')\n    def index(n: int):\n        return {'name': name, 'n': n * 2}\n\n    return app\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.create_app.index");
+    assert!(entry["skipped"].is_null(), "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["output_changed"] == true)
+        .unwrap();
+    assert!(
+        case["after"]["result"]["repr"]
+            .as_str()
+            .unwrap()
+            .contains("'SVC'"),
+        "{case}"
+    );
+}
+
+/// A factory parameter annotated with a class of the analyzed code gets an
+/// object of that class made with no arguments, so methods called on it
+/// run instead of needing a stub.
+#[test]
+fn factory_parameters_of_analyzed_classes_are_built_with_no_arguments() {
+    let before = "class Ctx:\n    def __init__(self, name: str = 'synthetic'):\n        self.name = name\n\n    def provider(self):\n        return self.name.upper()\n\n\ndef build(ctx: Ctx):\n    def tool(n: int):\n        return ctx.provider() + str(n * 2)\n\n    return [tool]\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.build.tool");
+    assert!(entry["skipped"].is_null(), "{entry}");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["output_changed"] == true)
+        .unwrap_or_else(|| panic!("{entry}"));
+    assert!(
+        case["after"]["result"]["repr"]
+            .as_str()
+            .unwrap()
+            .starts_with("'SYNTHETIC"),
+        "{case}"
+    );
+}
+
+/// A synthesized input named after an analyzed class (`game: Game` whose
+/// other fields Explore cannot build) runs that class's methods on itself,
+/// and its fields get the kinds the dataclass declares (Enum members).
+#[test]
+fn methods_of_synthesized_inputs_run_on_declared_field_kinds() {
+    let before = "from dataclasses import dataclass\nfrom enum import Enum\n\n\nclass Status(Enum):\n    started = 'started'\n    complete = 'complete'\n\n\nclass Player:\n    def __init__(self, conn, name):\n        self.conn = conn\n        self.name = name\n\n\n@dataclass\nclass Game:\n    id: int\n    author: Player\n    status: Status\n\n    def is_complete(self):\n        return self.status == Status.complete\n\n\ndef results(game: Game, n: int):\n    if not game.is_complete():\n        raise ValueError('not finished')\n    return n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.results");
+    assert!(entry["skipped"].is_null(), "{entry}");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let dims = entry["dimensions"].as_array().unwrap();
+    let status = dims
+        .iter()
+        .find(|d| d["name"] == "game.status")
+        .unwrap_or_else(|| panic!("{entry}"));
+    let reprs: Vec<&str> = status["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["repr"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reprs,
+        [
+            "<Status.started: 'started'>",
+            "<Status.complete: 'complete'>"
+        ],
+        "{entry}"
+    );
+    // The method runs: no stub stands in for it.
+    assert!(
+        !dims.iter().any(|d| d["name"] == "m.Game.is_complete"),
+        "{entry}"
+    );
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    assert!(
+        entry["counts"]["same_error"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+/// Unpacking a value from outside into call arguments or a display makes
+/// a number of items not known: `zip(*np.where(m))` is another value from
+/// outside, other calls are unknown instead of getting one argument.
+#[test]
+fn values_from_outside_unpacked_into_arguments_have_no_made_up_length() {
+    let before = "import numpy as np\n\n\ndef edges(adj, k):\n    out = []\n    for a, b in zip(*np.where(adj)):\n        out.append((a, b))\n    return [k * 2, len(out)]\n\n\ndef spread(adj, k):\n    return [k * 2, max(*np.where(adj))]\n\n\ndef listed(adj, k):\n    return [k * 2, [*np.where(adj)]]\n";
+    let after = before.replace("k * 2", "k * 3");
+    let out = explore_ok(before, &after);
+    let edges = explored(out.path(), "m.edges");
+    assert_eq!(edges["counts"]["unknown"], 0, "{edges}");
+    assert!(
+        edges["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{edges}"
+    );
+    for name in ["m.spread", "m.listed"] {
+        let entry = explored(out.path(), name);
+        assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+        let reason = entry["cases"][0]["before"]["reason"].to_string();
+        assert!(
+            reason.contains("unpacked from a value from outside"),
+            "{entry}"
+        );
+    }
+}
+
+/// A wrong-kind error is put down to a stub only when a used stub's value
+/// has that kind: an `int` input used as an object, with only the clock
+/// stubbed with a float, is an error of the code for that input.
+#[test]
+fn wrong_kind_errors_of_inputs_are_not_put_down_to_stubs() {
+    let before = "import time\n\n\ndef elapsed(count: int, n: int):\n    start = time.monotonic()\n    if n > 1:\n        return count.total\n    return [n * 2, start]\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.elapsed");
+    assert!(entry["skipped"].is_null(), "{entry}");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["same_error"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+/// `min`/`max` of a value from outside the analyzed code and a plain value
+/// ask the same question `<`/`>` would, instead of stopping the run.
+#[test]
+fn min_and_max_with_a_value_from_outside_ask_a_question() {
+    let before = "import requests\n\n\ndef capped(url, n: int):\n    r = requests.get(url)\n    return [n * 2, min(r.status_code, 300), max(0, r.status_code)]\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.capped");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let names: Vec<&str> = entry["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    // `min(a, b)` is `b if b < a else a`; `max(a, b)` is `b if b > a else a`.
+    assert!(
+        names.contains(&"?300 < requests.get()#1.status_code"),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"?requests.get()#1.status_code > 0"),
+        "{names:?}"
+    );
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+/// A file is outside the analyzed code: `open()` gives a value from outside,
+/// read through its methods, so the run goes on.
+#[test]
+fn files_opened_by_the_code_are_values_from_outside() {
+    let before = "def load(path, n: int):\n    with open(path, encoding='utf-8') as f:\n        text = f.read()\n    return [n * 2, text]\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.load");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["output_changed"] == true)
+        .unwrap_or_else(|| panic!("{entry}"));
+    let repr = case["after"]["result"]["repr"].as_str().unwrap();
+    assert!(repr.contains("<external open("), "{repr}");
+}
+
+fn explore_repo(repo: &Repo) -> tempfile::TempDir {
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    out
+}
+
+/// A compatibility flag set in `try: ... except ImportError:` to a literal
+/// or to another module constant (`_FLAVOR = _VERSION_1`) depends on what
+/// is installed: Explore asks about it instead of stopping.
+#[test]
+fn compat_flags_bound_to_module_constants_are_questions() {
+    let repo = Repo::new();
+    repo.write("pkg/__init__.py", "");
+    repo.write(
+        "pkg/compat.py",
+        "_VERSION_1 = \"1\"\ntry:\n    from aioredis import BlockingConnectionPool\n\n    _FLAVOR = \"2\"\nexcept ImportError:\n    from aioredis import create_pool as BlockingConnectionPool\n\n    _FLAVOR = _VERSION_1\n\nIS_VERSION_1 = _FLAVOR == _VERSION_1\n",
+    );
+    let before = "from .compat import IS_VERSION_1\n\n\ndef options(n: int):\n    kwargs = {}\n    if IS_VERSION_1:\n        kwargs[\"maxsize\"] = n\n    else:\n        kwargs[\"max_connections\"] = n\n    return kwargs\n";
+    repo.write("pkg/backend.py", before);
+    repo.commit("before");
+    repo.write(
+        "pkg/backend.py",
+        &before.replace("= n\n    return", "= n + 1\n    return"),
+    );
+    repo.commit("after");
+    let out = explore_repo(&repo);
+    let entry = explored(out.path(), "pkg.backend.options");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A dataclass field whose default is a tuple of literals takes it.
+#[test]
+fn tuple_defaults_of_dataclass_fields_are_values() {
+    let before = "from dataclasses import dataclass\nfrom typing import Tuple\n\n\n@dataclass\nclass Policy:\n    allow: Tuple[str, ...] = (\"a\", \"b\")\n    limit: int = 5\n\n\ndef allowed(vendor: str):\n    return vendor in Policy().allow\n";
+    let after = before.replace("return vendor in", "return vendor not in");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.allowed");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// `field(default_factory=f)` calls `f` for each object: a function of the
+/// analyzed code runs, and `time.time` reads the clock.
+#[test]
+fn dataclass_default_factories_are_called() {
+    let before = "import time\nfrom dataclasses import dataclass, field\n\n\ndef _new_id():\n    return \"id-1\"\n\n\n@dataclass\nclass Entry:\n    amount: int\n    ts: float = field(default_factory=time.time)\n    ident: str = field(default_factory=_new_id)\n\n\ndef make(amount: int):\n    e = Entry(amount)\n    return e.amount * 2, e.ident\n";
+    let after = before.replace("e.amount * 2", "e.amount * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.make");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["inputs"]["amount"]["repr"] == "1")
+        .unwrap_or_else(|| panic!("a case with amount=1: {entry}"));
+    assert_eq!(case["before"]["result"]["repr"], "(2, 'id-1')", "{case}");
+    assert_eq!(case["after"]["result"]["repr"], "(3, 'id-1')", "{case}");
+}
+
+/// `dict(row)` of a value from outside the analyzed code is a value from
+/// outside, the same in both versions when made from the same row.
+#[test]
+fn dict_of_an_outside_value_is_an_outside_value() {
+    let before = "import sqlite3\n\n\ndef get_job(path: str, job_id: str):\n    con = sqlite3.connect(path)\n    row = con.execute(\"SELECT * FROM jobs WHERE id = ?\", (job_id,)).fetchone()\n    if not row:\n        return None\n    return dict(row)\n";
+    let after = before.replace("return None", "return {}");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.get_job");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A method a `str` Enum defines is that method, not a `str` method
+/// (`action.is_form()` of starlette-admin's `RequestAction`).
+#[test]
+fn methods_of_str_enums_are_their_own() {
+    let before = "from enum import Enum\n\n\nclass Action(str, Enum):\n    LIST = \"LIST\"\n    CREATE = \"CREATE\"\n    EDIT = \"EDIT\"\n\n    def is_form(self) -> bool:\n        return self.value in [self.CREATE, self.EDIT]\n\n\ndef links(action: Action, n: int):\n    if action.is_form():\n        return [\"form\", n]\n    return [n]\n";
+    let after = before.replace("return [n]\n", "return [n, 0]\n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.links");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// An exception class from outside imported in a factory (`from fastapi
+/// import HTTPException` in `create_app`) is raised and caught by its name.
+#[test]
+fn outside_exception_classes_imported_in_a_function_are_raised() {
+    let before = "def create_app():\n    from fastapi import FastAPI, HTTPException\n\n    app = FastAPI()\n\n    @app.get(\"/items/{n}\")\n    def item(n: int):\n        if n < 0:\n            raise HTTPException(status_code=404, detail=\"missing\")\n        try:\n            if n > 5:\n                raise HTTPException(status_code=400, detail=\"big\")\n        except HTTPException:\n            return \"caught\"\n        return n * 2\n\n    return app\n";
+    let after = before.replace("return n * 2", "return n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.create_app.item");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same_error"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// `field(default_factory=lambda: ...)` runs the lambda for each object,
+/// in its module's scope; `default_factory=time.time` reads the clock.
+#[test]
+fn default_factory_lambdas_run_for_each_object() {
+    let before = "import time\nimport uuid\nfrom collections import deque\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Entry:\n    amount: int\n    ts: float = field(default_factory=time.time)\n    id: str = field(default_factory=lambda: \"le_\" + uuid.uuid4().hex[:12])\n    window: deque = field(default_factory=lambda: deque(maxlen=3))\n\n\ndef make(amount: int):\n    e = Entry(amount)\n    e.window.append(amount)\n    return [e.amount * 2, len(e.window)]\n";
+    let after = before.replace("e.amount * 2", "e.amount * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.make");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A parameter default computed from constants (`referer=BASE + "/"`) is
+/// that value, `dt.astimezone()` is a value from outside (the machine's
+/// time zone), and `isinstance(v, (datetime, date, time))` is decided.
+#[test]
+fn constant_defaults_astimezone_and_datetime_classes() {
+    let before = "from datetime import date, datetime, time, timezone\n\nBASE = \"https://x.org\"\n\n\ndef today(n: int, referer: str = BASE + \"/\"):\n    day = datetime.now(timezone.utc).astimezone().date().isoformat()\n    if isinstance(n, (datetime, date, time)):\n        return None\n    if n > 2:\n        return [day, referer]\n    return [n * 2, referer]\n\n\ndef caller(n: int):\n    return today(n)\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.today", "m.caller"] {
+        let entry = explored(out.path(), name);
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
+    let entry = explored(out.path(), "m.caller");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["inputs"]["n"]["repr"] == "1")
+        .unwrap();
+    assert_eq!(
+        case["before"]["result"]["repr"], "[2, 'https://x.org/']",
+        "{case}"
+    );
+}
+
+/// A class method a class of the analyzed code inherits from a base outside
+/// it (`Out.model_validate(data)` of a pydantic model) is a value from
+/// outside named by the call.
+#[test]
+fn inherited_class_methods_of_outside_bases_are_outside_calls() {
+    let before = "from pydantic import BaseModel\n\n\nclass Out(BaseModel):\n    id: int\n    name: str\n\n\ndef respond(n: int):\n    out = Out.model_validate({\"id\": n, \"name\": \"x\"})\n    if n > 3:\n        return out\n    return n * 2\n";
+    let after = before.replace("return n * 2", "return n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.respond");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// `__import__("threading")` with a literal name of a stdlib module is that
+/// module, as `import threading` binds it (`__import__("threading").Lock()`).
+#[test]
+fn dunder_import_of_a_stdlib_module_is_the_module() {
+    let before = "_lock = __import__(\"threading\").Lock()\n_count = {\"n\": 0}\n\n\ndef bump(k: int):\n    with _lock:\n        _count[\"n\"] += k\n        return _count[\"n\"]\n";
+    let after = before.replace("+= k\n", "+= k * 2\n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.bump");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// `json.dumps(v, default=str)` writes what the encoder cannot with
+/// `str()`, the object's own `__str__` included, as CPython does.
+#[test]
+fn json_dumps_default_is_called_for_what_the_encoder_cannot_write() {
+    let before = "import json\nfrom datetime import date\n\n\nclass Job:\n    def __init__(self, n):\n        self.n = n\n\n    def __str__(self):\n        return f\"Job#{self.n}\"\n\n\ndef dump(n: int):\n    data = {\"n\": n, \"when\": date(2024, 1, 2), \"job\": Job(n), \"tags\": {\"a\"}}\n    return json.dumps(data, indent=2, default=str)\n";
+    let after = before.replace("\"n\": n,", "\"n\": n + 1,");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.dump");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["inputs"]["n"]["repr"] == "1")
+        .unwrap();
+    assert_eq!(
+        case["before"]["result"]["repr"],
+        "'{\\n  \"n\": 1,\\n  \"when\": \"2024-01-02\",\\n  \"job\": \"Job#1\",\\n  \"tags\": \"{\\'a\\'}\"\\n}'",
+        "{case}"
+    );
+}
+
+/// `input()` is outside text that Explore asks about; tools registered on
+/// a `fastmcp.FastMCP` or `mcp.server.mcpserver.MCPServer` are the
+/// functions themselves.
+#[test]
+fn input_and_mcp_tool_decorators() {
+    let before = "from fastmcp import FastMCP\nfrom mcp.server.mcpserver import MCPServer\n\nmcp = FastMCP(\"x\")\nsrv = MCPServer(\"y\")\n\n\n@mcp.tool(title=\"Search\", annotations={\"readOnlyHint\": True})\ndef search(n: int):\n    return n * 2\n\n\n@srv.tool(annotations=None)\ndef plan(n: int):\n    return search(n) + 1\n\n\ndef ask(n: int):\n    choice = input(\"> \")\n    if choice == \"y\":\n        return search(n)\n    return [choice.strip(), n]\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.search", "m.plan", "m.ask"] {
+        let entry = explored(out.path(), name);
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
+    let entry = explored(out.path(), "m.ask");
+    assert!(
+        entry["dimensions"].to_string().contains("input()"),
+        "{entry}"
+    );
+}
+
+/// Defaults `frozenset()`, `tuple()` and a name imported from outside
+/// (`auth=USE_CLIENT_DEFAULT`) are known; parameters annotated with a set
+/// type or a bare `list` or `tuple` get containers.
+#[test]
+fn empty_and_outside_defaults_and_container_inputs() {
+    let before = "from typing import AbstractSet\nfrom httpx import USE_CLIENT_DEFAULT\n\n\ndef keys(fields: list, persist: AbstractSet[str] = frozenset(), empty: tuple = tuple(), tags: set[str] = None):\n    return [f for f in fields if f not in persist] + list(empty) + [len(fields) * 2, len(tags or ())]\n\n\ndef call(n: int, auth=USE_CLIENT_DEFAULT):\n    if auth is USE_CLIENT_DEFAULT:\n        return n * 2\n    return None\n";
+    let after = before.replace("* 2", "* 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.keys", "m.call"] {
+        let entry = explored(out.path(), name);
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
+    let entry = explored(out.path(), "m.keys");
+    let cases = entry["cases"].to_string();
+    assert!(cases.contains("frozenset({''})"), "{cases}");
+    assert!(cases.contains("{'"), "{cases}");
+}
+
+/// A pydantic model of the analyzed code built with values its fields
+/// keep (types, `Literal`, Enum, a nested model, `Field` bounds) has
+/// those fields and its constant defaults set. A value out of bounds, a
+/// required field not given or a validator leaves the fields unknown, as
+/// the call may raise or convert.
+#[test]
+fn pydantic_model_fields_kept_by_validation_are_set() {
+    let before = "from enum import Enum\nfrom typing import Literal, Optional\nfrom pydantic import BaseModel, Field, field_validator\n\nMAX = 48\n\n\nclass Kind(str, Enum):\n    TRAIN = \"train\"\n    BUS = \"bus\"\n\n\nclass Leg(BaseModel):\n    stop: str\n\n\nclass Req(BaseModel):\n    origin: str = Field(min_length=1, description=\"Start\")\n    mode: Literal[\"all\", \"train\"] = \"all\"\n    kind: Kind = Kind.TRAIN\n    leg: Optional[Leg] = None\n    max_results: int = Field(default=24, ge=1, le=MAX)\n\n\nclass Checked(BaseModel):\n    n: int\n\n    @field_validator(\"n\")\n    @classmethod\n    def double(cls, v):\n        return v * 2\n\n\ndef trip(origin: str, n: int):\n    req = Req(origin=origin, max_results=n, leg=Leg(stop=\"x\"))\n    return [req.max_results * 2, req.mode, req.kind.value, req.leg.stop, len(req.origin)]\n\n\ndef missing(n: int):\n    req = Req(max_results=n)\n    return req.max_results * 2\n\n\ndef checked(n: int):\n    return Checked(n=n).n * 2\n";
+    let after = before.replace("* 2", "* 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.trip");
+    let cases = entry["cases"].as_array().unwrap();
+    for k in cases {
+        let origin = k["inputs"]["origin"]["repr"].as_str().unwrap();
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let valid = origin != "''" && (1..=48).contains(&n);
+        assert_eq!(k["unknown"] == false, valid, "{k}");
+        if valid {
+            let repr = k["before"]["result"]["repr"].as_str().unwrap();
+            let want = format!("[{}, 'all', 'train', 'x', {}]", n * 2, origin.len() - 2);
+            assert_eq!(repr, want, "{k}");
+            assert!(k["output_changed"] == true, "{k}");
+        }
+    }
+    assert!(cases.iter().any(|k| k["unknown"] == false), "{entry}");
+    for name in ["m.missing", "m.checked"] {
+        let entry = explored(out.path(), name);
+        assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+        assert_eq!(entry["counts"]["same"], 0, "{entry}");
+    }
+}
+
+/// Outside text (`str(v)`, a slice of it) given to a `str` field with no
+/// length bound is kept by pydantic, so the model's fields are set; with a
+/// length bound it may fail, and they stay unknown: a field given as a
+/// keyword is then not the class body's default (`nights=n` is not 7).
+#[test]
+fn pydantic_str_fields_keep_outside_text() {
+    let before = "import requests\nfrom pydantic import BaseModel, Field\n\n\nclass Trip(BaseModel):\n    origin: str = Field(max_length=40)\n    date: str = Field(description=\"day\")\n    nights: int = 7\n\n\ndef plan(url: str, n: int):\n    when = str(requests.get(url).json()[\"departure\"])\n    trip = Trip(origin=\"Kyiv\", date=when[:10])\n    return trip.date, trip.origin, trip.nights, n * 2\n\n\ndef bounded(url: str, n: int):\n    name = str(requests.get(url).json()[\"origin\"])\n    trip = Trip(origin=name, date=\"x\", nights=n)\n    return trip.nights, n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.plan");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let entry = explored(out.path(), "m.bounded");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert!(
+        entry.to_string().contains(
+            "attribute .nights is set by the constructor of pydantic.BaseModel, which is outside the analyzed code"
+        ),
+        "{entry}"
+    );
+}
+
+/// `with a(), b as x, c() as y:` runs as nested `with` statements, so a
+/// `@contextmanager` method among several items runs the rest where it
+/// yields; an exception passes through each manager in reverse order.
+#[test]
+fn with_several_items_including_contextmanagers() {
+    let before = "from contextlib import contextmanager\n\n\nclass Plain:\n    def __init__(self, log):\n        self.log = log\n\n    def __enter__(self):\n        self.log.append(\"enter\")\n        return 7\n\n    def __exit__(self, *a):\n        self.log.append(\"exit\")\n        return False\n\n\nclass Store:\n    def __init__(self):\n        self.depth = 0\n        self.log = []\n\n    @contextmanager\n    def lock(self):\n        self.depth += 1\n        try:\n            yield\n        finally:\n            self.depth -= 1\n\n    @contextmanager\n    def conn(self, n):\n        self.log.append(\"open\")\n        try:\n            yield n * 10\n        finally:\n            self.log.append(\"close\")\n\n\ndef run(n: int):\n    s = Store()\n    try:\n        with s.lock(), Plain(s.log) as p, s.conn(n) as c:\n            inside = s.depth\n            if n > 3:\n                raise ValueError(\"big\")\n            out = c + p * 2 + inside\n    except ValueError:\n        out = -1\n    return [out, s.depth, s.log]\n";
+    let after = before.replace("p * 2", "p * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.run");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let out = if n > 3 { -1 } else { n * 10 + 14 + 1 };
+        let want = format!("[{out}, 0, ['enter', 'open', 'close', 'exit']]");
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// Calling a `@contextmanager` function outside a `with` statement gives
+/// the manager: a later `with` (on a variable, or on what a helper
+/// returned) runs its generator; entering it twice raises, as in Python.
+#[test]
+fn contextmanager_called_before_the_with_statement() {
+    let before = "from contextlib import contextmanager, nullcontext\n\n\nclass Locks:\n    def __init__(self):\n        self.held = []\n\n    @contextmanager\n    def hold(self, key):\n        self.held.append(key)\n        try:\n            yield len(self.held)\n        finally:\n            self.held.remove(key)\n\n\nLOCKS = Locks()\n\n\ndef _lock_for(key):\n    return LOCKS.hold(\"k\" + key)\n\n\n@contextmanager\ndef bind(n):\n    if n < 0:\n        raise ValueError(\"negative\")\n    yield n * 2\n\n\ndef place(n: int, off: bool):\n    placement = nullcontext(\"none\") if off else bind(n)\n    with placement as binding:\n        got = binding\n    with _lock_for(str(n)) as depth:\n        inside = list(LOCKS.held)\n    return [got, depth * 2, inside, list(LOCKS.held)]\n\n\ndef twice(n: int):\n    cm = bind(n)\n    with cm as a:\n        pass\n    with cm as b:\n        pass\n    return a * 2\n";
+    let after = before.replace("* 2", "* 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.place");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let off = k["inputs"]["off"]["repr"] == "True";
+        if !off && n < 0 {
+            assert_eq!(k["before"]["status"], "ERROR", "{k}");
+            assert!(k["before"].to_string().contains("negative"), "{k}");
+            continue;
+        }
+        let got = if off {
+            "'none'".to_string()
+        } else {
+            (n * 2).to_string()
+        };
+        let want = format!("[{got}, 2, ['k{n}'], []]");
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+    let entry = explored(out.path(), "m.twice");
+    let k = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["inputs"]["n"]["repr"] == "1")
+        .unwrap();
+    assert!(k["before"].to_string().contains("AttributeError"), "{k}");
+}
+
+/// A value from outside compared by identity with an object of the
+/// analyzed code (`ctx.original is self`), with a long text or with a
+/// small list is a question; `a[:, 0]` and `a[..., None]` of one, and an
+/// item under a long key, are outside values named by the index.
+#[test]
+fn outside_identity_long_text_and_array_index_questions() {
+    let before = "from starlette.types import Scope\nimport requests\n\n\nclass Router:\n    def matches(self, scope: Scope, n: int):\n        ctx = scope.get(\"ctx\")\n        if ctx is not None and ctx.original is self:\n            return n * 2\n        return -n\n\n\ndef pick(url: str, n: int):\n    data = requests.get(url).json()\n    if data == \"a text that is longer than forty characters, by far\":\n        return n * 2\n    if data == [1, 2]:\n        return -n\n    return [data[:, 0], data[..., None, 1:3], data[\"a key that is longer than forty characters, by far\"], n * 2]\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.Router.matches", "m.pick"] {
+        let entry = explored(out.path(), name);
+        assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+        assert!(
+            entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{entry}"
+        );
+    }
+    let dims = explored(out.path(), "m.Router.matches")["dimensions"].to_string();
+    assert!(dims.contains("is <m.Router object>"), "{dims}");
+    let cases = explored(out.path(), "m.pick")["cases"].to_string();
+    assert!(cases.contains("[:, 0]"), "{cases}");
+    assert!(cases.contains("[..., None, 1:3]"), "{cases}");
+}
+
+/// An input Explore made up for a class it cannot build (`adj:
+/// np.ndarray`) compared with a value is a question about that input, as
+/// for a value from outside; its identity is known.
+#[test]
+fn comparisons_of_made_up_inputs_are_questions() {
+    let before = "import numpy as np\n\n\ndef level(adj: np.ndarray, n: int):\n    if adj is None:\n        return None\n    if adj > 0:\n        return n * 2\n    if adj == [1, 2]:\n        return -n\n    return n\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.level");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    let dims = entry["dimensions"].to_string();
+    assert!(dims.contains("ndarray > 0"), "{dims}");
+    assert!(!dims.contains("is None"), "{dims}");
+}
+
+/// A method called on an attribute of an input Explore made up runs when
+/// the input's class declares that attribute as one class of the analyzed
+/// code (`origin: Station | None` in a pydantic model).
+#[test]
+fn methods_of_declared_attributes_of_made_up_inputs_run() {
+    let before = "from pydantic import BaseModel\n\n\nclass Station(BaseModel):\n    ids: dict\n\n    def id_for(self, provider: str):\n        return self.ids.get(provider)\n\n\nclass Request(BaseModel):\n    origin: Station | None = None\n\n\ndef pick(request: Request, n: int):\n    sid = request.origin.id_for(\"db\") if request.origin else None\n    if sid == \"x\":\n        return n * 2\n    return -n\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.pick");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    // The method's body ran on the attribute.
+    let dims = entry["dimensions"].to_string();
+    assert!(dims.contains("Request.origin.ids.get()#1 == 'x'"), "{dims}");
+}
+
+/// The text of an `AttributeError` for a method a builtin type lacks is
+/// CPython's (a JSON body that is a number, then `data.get(...)`), also when
+/// the code catches it and keeps `str(e)`.
+#[test]
+fn caught_attribute_errors_of_builtin_types_have_their_text() {
+    let before = "import requests\n\n\ndef fetch(url: str, n: int):\n    result = {\"error\": None}\n    try:\n        data = requests.get(url).json()\n        result[\"v\"] = data.get(\"v\")\n    except Exception as e:\n        result[\"error\"] = str(e)\n    return result, n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.fetch");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let cases = entry["cases"].to_string();
+    assert!(cases.contains("object has no attribute 'get'"), "{cases}");
+}
+
+/// Items written into a dict made from an outside value (`dict(row)`)
+/// are kept and read back as written; what both versions wrote under one
+/// key compares as known.
+#[test]
+fn items_written_into_outside_dicts_are_kept() {
+    let before = "import sqlite3\n\n\ndef hydrate(path: str, n: int):\n    row = sqlite3.connect(path).execute(\"SELECT * FROM p\").fetchone()\n    profile = dict(row)\n    profile[\"tags\"] = [n * 2]\n    profile[\"first\"] = profile[\"tags\"][0] + 1\n    return profile\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.hydrate");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// An item written into another outside value (`df["k"] = v`) is kept
+/// with what is computed from it later, and reading it back is not known:
+/// the object may convert it.
+#[test]
+fn items_written_into_outside_objects_are_kept() {
+    let before = "import pandas as pd\n\n\ndef frame(path: str, n: int):\n    df = pd.read_csv(path)\n    df[\"k\"] = n * 2\n    total = df.sum()\n    return total, n > 3\n\n\ndef column(path: str, n: int):\n    df = pd.read_csv(path)\n    df[\"k\"] = [n]\n    return df[\"k\"], n > 3\n";
+    let after = before.replace("n > 3", "n >= 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.frame");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let entry = explored(out.path(), "m.column");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert!(
+        entry.to_string().contains("reading back an item written"),
+        "{entry}"
+    );
+    // What two versions wrote differently into an outside object that
+    // is not a dict, even into one it gave (`s.headers`), is not the
+    // same object.
+    let before = "import requests\n\n\ndef session(token: str, n: int):\n    s = requests.Session()\n    s.headers[\"Authorization\"] = token\n    s.headers[\"X-N\"] = str(n)\n    return s\n";
+    let after = before.replace("str(n)", "str(n + 1)");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.session");
+    assert_eq!(entry["counts"]["same"], 0, "{entry}");
+    assert!(entry.to_string().contains("may differ"), "{entry}");
+}
+
+/// A dict of the analyzed code looked up with a value from outside it
+/// (`{"premarket": "A"}[snap.phase]`, `.get`, `in`): one `==` question per
+/// key, answered as the same questions elsewhere.
+#[test]
+fn dict_lookups_of_outside_keys_are_questions() {
+    let before = "import requests\n\n\ndef phase_label(url: str, zh: bool):\n    snap = requests.get(url).json()\n    phase = snap[\"phase\"]\n    n = 1 if phase == \"premarket\" else 2\n    label = {\"premarket\": \"A\", \"intraday\": \"B\"}[phase] if zh else phase\n    extra = {\"x\": 1}.get(phase, 0)\n    return label, n, extra, phase in {\"intraday\": 1}\n";
+    let after = before.replace("\"B\"}", "\"C\"}");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.phase_label");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["same_error"].as_u64().unwrap() > 0, "{entry}");
+    let cases = entry["cases"].as_array().unwrap();
+    assert!(
+        cases
+            .iter()
+            .any(|k| k["before"]["result"]["repr"] == "('B', 2, 0, True)"
+                && k["after"]["result"]["repr"] == "('C', 2, 0, True)"),
+        "{entry}"
+    );
+}
+
+/// A module-level object that only gets attributes stored on it at import
+/// time (`settings.KEY = ...`) is built; only those attributes are unknown.
+#[test]
+fn attributes_stored_at_import_time_are_the_only_unknown_ones() {
+    let repo = Repo::new();
+    repo.write("pkg/__init__.py", "");
+    repo.write("pkg/config.py", "class Settings:\n    def __init__(self):\n        self.KEY = \"\"\n        self.ENABLED = True\n\n\nsettings = Settings()\nif not settings.KEY:\n    settings.KEY = \"generated\"\n");
+    let before = "from .config import settings\n\n\ndef scale(n: int):\n    if settings.ENABLED:\n        return n * 2\n    return 0\n\n\ndef key(n: int):\n    return settings.KEY, n * 2\n";
+    repo.write("pkg/app.py", before);
+    repo.commit("before");
+    repo.write("pkg/app.py", &before.replace("n * 2", "n * 3"));
+    repo.commit("after");
+    let out = explore_repo(&repo);
+    let entry = explored(out.path(), "pkg.app.scale");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    let entry = explored(out.path(), "pkg.app.key");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert!(
+        entry
+            .to_string()
+            .contains("'settings.KEY' is assigned at import time"),
+        "{entry}"
+    );
+}
+
+/// An item of an input the run made up (`adj[0]` of an `np.ndarray`) is
+/// an external value, as its attributes are; an item written into it is
+/// kept with it, and reading it back is not known.
+#[test]
+fn items_of_made_up_inputs_are_external_values() {
+    let before = "import numpy as np\n\n\ndef first(adj: np.ndarray, n: int):\n    row = adj[0]\n    adj[1] = n\n    adj[2:4] = 0\n    return row, adj[0, :], n * 2\n\n\ndef back(adj: np.ndarray, n: int):\n    adj[1] = n\n    return adj[1], n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.first");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let entry = explored(out.path(), "m.back");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert!(
+        entry.to_string().contains("reading back an item written"),
+        "{entry}"
+    );
+    // What an array gives after the versions wrote different items into
+    // it (`adj[:, 0]` shares `adj[1]`) is not the same.
+    let before = "import numpy as np\n\n\ndef column(adj: np.ndarray, n: int):\n    head = adj[0]\n    adj[1] = n\n    return head, adj[:, 0], adj[0], adj.T\n";
+    let after = before.replace("adj[1] = n", "adj[1] = n + 1");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.column");
+    assert_eq!(entry["counts"]["same"], 0, "{entry}");
+}
+
+/// `id(x)` as an identity key (`_REG[(id(config), id(other))]`): the same
+/// number for the same object, different ones for different objects.
+/// Not for an int, which the interpreter may share.
+#[test]
+fn ids_of_objects_are_identity_keys() {
+    let before = "class Config:\n    def __init__(self, name: str = \"a\"):\n        self.name = name\n\n\n_REG = {}\n\n\ndef lookup(config: Config, n: int):\n    other = Config()\n    _REG[(id(config), id(other))] = n * 2\n    return _REG.get((id(config), id(other))), _REG.get((id(other), id(config))), id(config) == id(config)\n\n\ndef raw(n: int):\n    return id(n) == id(n + 0), n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.lookup");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let cases = entry["cases"].as_array().unwrap();
+    assert!(
+        cases.iter().any(|k| k["before"]["result"]["repr"]
+            .as_str()
+            .is_some_and(|r| r.ends_with(", None, True)"))),
+        "{entry}"
+    );
+    let entry = explored(out.path(), "m.raw");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert!(
+        entry
+            .to_string()
+            .contains("id() of this value is not known"),
+        "{entry}"
+    );
+}
+
+/// `isinstance(v, Awaitable)`: known for a coroutine object and builtin
+/// values, a question for a value from outside the analyzed code.
+#[test]
+fn awaitable_is_a_known_abc() {
+    let before = "from typing import Awaitable\nimport redis\n\n\nasync def job(n):\n    return n\n\n\ndef check(key: str, n: int):\n    counter = redis.Redis().get(key)\n    assert not isinstance(counter, Awaitable)\n    return n * 2\n\n\ndef kind(n: int):\n    c = job(n)\n    return isinstance(c, Awaitable), isinstance(n, Awaitable), n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.check", "m.kind"] {
+        let entry = explored(out.path(), name);
+        assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+        assert!(
+            entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{entry}"
+        );
+    }
+    let entry = explored(out.path(), "m.kind");
+    let repr = entry["cases"][0]["before"]["result"]["repr"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(repr.starts_with("(True, False, "), "{entry}");
+}
+
+/// A lock class reached through `__import__("threading")` is built as
+/// `threading.Lock()` is, and entering it has no effect.
+#[test]
+fn locks_made_through_import_are_locks() {
+    let before = "_lock = __import__(\"threading\").Lock()\n\n\ndef save(n: int):\n    with _lock:\n        return n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.save");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+/// Whether a value from outside the analyzed code has an attribute
+/// (`hasattr`) is a question with both answers; `getattr(v, "x")` and
+/// `getattr(v, "x", default)` read it as `v.x` does.
+#[test]
+fn hasattr_of_outside_values_is_a_question() {
+    let before = "from starlette.requests import Request\n\n\ndef has(scope: dict, n: int):\n    r = Request(scope)\n    if hasattr(r.app, \"state\"):\n        return getattr(r.app, \"state\").x, n * 2\n    return getattr(r.app, \"limit\", 5), n * 2\n\n\ndef plain(scope: dict, n: int):\n    r = Request(scope)\n    return getattr(r.app, \"x\"), n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.has", "m.plain"] {
+        let entry = explored(out.path(), name);
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
+    let entry = explored(out.path(), "m.has");
+    let results: Vec<String> = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| {
+            k["before"]["result"]["repr"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        })
+        .collect();
+    assert!(results.iter().any(|r| r.contains(".app.limit>")), "{entry}");
+    assert!(
+        results.iter().any(|r| r.contains(".app.state.x>")),
+        "{entry}"
+    );
+}
+
+/// An item stored under a key from outside the analyzed code, or a plain
+/// key stored next to one, finds its slot by `==` questions, as a lookup
+/// does: `counts[kind] = v` replaces the item equal to `kind`.
+#[test]
+fn items_stored_under_outside_keys() {
+    let before = "import requests\n\n\ndef tally(url: str, n: int):\n    kind = requests.get(url).json()[\"kind\"]\n    counts = {\"a\": 0, \"b\": 0}\n    counts[kind] = n * 2\n    counts[\"c\"] = 1\n    return counts\n\n\ndef keyed(url: str, n: int):\n    kind = requests.get(url).json()[\"kind\"]\n    d = {}\n    d[kind] = n * 2\n    d[\"a\"] = 1\n    d[\"a\"] += n * 2\n    return d\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.tally", "m.keyed"] {
+        let entry = explored(out.path(), name);
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
+    let entry = explored(out.path(), "m.tally");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let is_a = k["stubs"]["?requests.get()#1.json()#1['kind'] == 'a'"]["repr"] == "True";
+        if is_a {
+            let want = format!("{{'a': {}, 'b': 0, 'c': 1}}", n * 2);
+            assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+        }
+    }
+}
+
+/// A method called on `self` whose constructor stopped names why the
+/// constructor stopped, not the method.
+#[test]
+fn methods_of_an_unbuilt_self_name_the_constructor_cause() {
+    let before = "import logging\n\n\nclass Limiter:\n    def __init__(self, key: str):\n        self.key = key\n\n        class Quiet(logging.Handler):\n            def emit(self, record):\n                return None\n\n        self.setup(Quiet)\n\n    def setup(self, handler):\n        self.handler = handler\n        self.key = self.key.strip()\n\n    def _deco(self, value: str):\n        return self.key + value\n\n    def limit(self, value: str):\n        return self._deco(value + \"!\")\n";
+    let after = before.replace("value + \"!\"", "value + \"?\"");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.Limiter.limit");
+    let text = entry.to_string();
+    assert!(!text.contains("needs an object"), "{entry}");
+    assert!(text.contains("statement ClassDef"), "{entry}");
+}
+
+/// A method of the analyzed code that the call graph found as the one
+/// target of a call on a value from outside (`cpu.mb.setitem(i, v)` with
+/// `cpu` an input and `mb` set from a `Board`) runs on that value.
+#[test]
+fn methods_resolved_on_outside_values_run() {
+    let before = "class Board:\n    def __init__(self):\n        self.cpu = Cpu(self)\n\n    def setitem(self, i, v):\n        if i > 10:\n            return v * 2\n        return v\n\n\nclass Cpu:\n    def __init__(self, mb):\n        self.mb = mb\n\n    def step(self, i: int, v: int):\n        return op(self, i, v)\n\n\ndef op(cpu, i: int, v: int):\n    return cpu.mb.setitem(i, v) + 1\n";
+    let after = before.replace("v * 2", "v * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.op");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// `isinstance(x, IntEnum)` is true for a member of a class built on
+/// `IntEnum` only, not for an int or a member of an `(int, Enum)` class.
+#[test]
+fn isinstance_of_int_enum() {
+    let before = "from enum import Enum, IntEnum\n\n\nclass Code(IntEnum):\n    OK = 200\n    NOT_FOUND = 404\n\n\nclass Color(int, Enum):\n    RED = 1\n\n\ndef status(code: Code, n: int):\n    return isinstance(code, IntEnum), isinstance(n, IntEnum), isinstance(Color.RED, IntEnum), n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.status");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!("(True, False, False, {})", n * 2);
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// A value from outside the analyzed code given to a pydantic field of a
+/// plain type (`status: str` from a JSON row) is taken to be of that type:
+/// the field holds it.
+#[test]
+fn pydantic_fields_keep_outside_values() {
+    let before = "import requests\nfrom pydantic import BaseModel\n\n\nclass Job(BaseModel):\n    id: int\n    status: str\n    done: bool = False\n\n\ndef job(url: str, n: int):\n    row = requests.get(url).json()\n    j = Job(id=row[\"id\"], status=row[\"status\"])\n    return j.status, j.done, n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.job");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    assert!(
+        entry.to_string().contains("['status']>, False, "),
+        "{entry}"
+    );
+}
+
+/// A pydantic model's `@model_validator(mode="after")` runs on the object
+/// once its fields are set, and `default_factory=list` gives each object
+/// a fresh list; a validator that raises `ValueError` makes the call
+/// unknown (pydantic raises a `ValidationError` then).
+#[test]
+fn pydantic_after_validators_run() {
+    let before = "from pydantic import BaseModel, Field, model_validator\n\n\ndef tag(name: str) -> str:\n    return name if \":\" in name else name + \":latest\"\n\n\nclass Req(BaseModel):\n    model: str\n    fallbacks: list[str] = Field(default_factory=list)\n    stream: bool = True\n\n    @model_validator(mode=\"after\")\n    def _norm(self) -> \"Req\":\n        self.model = tag(self.model)\n        if self.model == \"bad:latest\":\n            raise ValueError(\"bad model\")\n        self.fallbacks = [tag(m) for m in self.fallbacks]\n        return self\n\n\ndef route(n: int):\n    r = Req(model=\"qwen\")\n    r.fallbacks.append(\"llama\")\n    other = Req(model=\"x:1\", stream=False)\n    return r.model, r.fallbacks, other.fallbacks, other.stream, n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.route");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let case = &entry["cases"][0];
+    assert!(
+        case["before"]["result"]["repr"]
+            .as_str()
+            .unwrap()
+            .starts_with("('qwen:latest', ['llama'], [], False, "),
+        "{case}"
+    );
+    let raising = before.replace("Req(model=\"x:1\"", "Req(model=\"bad\"");
+    let after = raising.replace("n * 2", "n * 3");
+    let out = explore_ok(&raising, &after);
+    let entry = explored(out.path(), "m.route");
+    assert!(
+        entry
+            .to_string()
+            .contains("which pydantic turns into a ValidationError"),
+        "{entry}"
+    );
+}
+
+/// An item written into a value from outside the analyzed code under a
+/// numpy-style index (`mask[:, -1, :] = False`) is kept, as one under a
+/// plain key is.
+#[test]
+fn numpy_index_stores_into_outside_values() {
+    let before = "import torch\n\n\ndef masks(m: int, n: int):\n    mask = torch.ones(m, 3, m)\n    for i in range(2):\n        mask[i, -1, i] = False\n    mask[:, -1, :] = False\n    mask[..., 0] = True\n    return n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.masks");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// An item of a value from outside the analyzed code under a key from
+/// outside is an outside value named by the key, the same one for the same
+/// key; a set operator with an outside value (`{"a"} & data.keys()`) is an
+/// outside value too.
+#[test]
+fn outside_items_under_outside_keys() {
+    let before = "import requests\n\n\ndef pick(url: str, n: int):\n    data = requests.get(url).json()\n    name = requests.get(url + \"/k\").text\n    stale = bool({\"a\", \"b\"} & data.keys())\n    return n * 2, data[name], data[name] == data[name], stale\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.pick");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// `getattr` with a name from outside the analyzed code of a module or an
+/// outside value is an outside value; `hasattr` asks whether it is there.
+#[test]
+fn getattr_with_an_outside_name() {
+    let before = "import logging\nimport requests\n\n\ndef level(url: str, n: int):\n    name = requests.get(url).json()[\"level\"]\n    lvl = getattr(logging, name, logging.ERROR)\n    return n * 2, lvl, hasattr(logging, name), getattr(requests.get(url), name)\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.level");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let text = entry.to_string();
+    assert!(text.contains(">, True, <external"), "{entry}");
+    assert!(text.contains(">, False, <external"), "{entry}");
+    assert!(text.contains("getattr("), "{entry}");
+}
+
+/// `__getattr__` of a class of the analyzed code answers the attributes
+/// and methods the usual lookup does not find; `hasattr`, `getattr` with a
+/// default and `except AttributeError` catch what it raises. `self.x += n`
+/// reads a class attribute.
+#[test]
+fn getattr_hooks_answer_missing_attributes() {
+    let before = "class Router:\n    def __init__(self, vendors: dict):\n        self.vendors = vendors\n\n    def get(self, method, *args):\n        fn = self.vendors.get(method)\n        if fn is None:\n            return None\n        return fn(*args)\n\n    def __getattr__(self, attr):\n        if attr.startswith(\"_\"):\n            raise AttributeError(attr)\n        return lambda *args: self.get(attr, *args)\n\n\nclass Cached:\n    def __init__(self, inner):\n        self._inner = inner\n        self.hits = 0\n\n    def __getattr__(self, attr):\n        self.hits += 1\n        return getattr(self._inner, attr)\n\n\nclass Counter:\n    total = 0\n\n    def bump(self, n):\n        self.total += n\n        return self.total\n\n\ndef double(x):\n    return x * 2\n\n\ndef quote(n: int):\n    r = Router({\"double\": double})\n    c = Cached(r)\n    try:\n        r._hidden\n        err = None\n    except AttributeError as e:\n        err = str(e)\n    return (r.double(n), r.missing(n), hasattr(r, \"_x\"), getattr(r, \"_y\", 7),\n            c.double(n), c.hits, Counter().bump(n), err)\n";
+    let after = before.replace("x * 2", "x * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.quote");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!("({}, None, False, 7, {}, 1, {n}, '_hidden')", n * 2, n * 2);
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// A dataclass field that only the new version has, with a default, is
+/// left at that default in the inputs Explore builds, so both versions
+/// get the same object; it made every case UNKNOWN ("Spec has no field
+/// 'out'").
+#[test]
+fn record_fields_only_one_version_has_keep_their_default() {
+    let before = "from dataclasses import dataclass\n\n\n@dataclass\nclass Spec:\n    name: str\n    n: int = 1\n\n\ndef size(spec: Spec, k: int):\n    return spec.n * k\n";
+    let after = "from dataclasses import dataclass\n\n\n@dataclass\nclass Spec:\n    name: str\n    n: int = 1\n    out: bool = False\n\n\ndef size(spec: Spec, k: int):\n    return 0 if spec.out else spec.n * k + 1\n";
+    let out = explore_ok(before, after);
+    let entry = explored(out.path(), "m.size");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A module-level dict, list or object changed by top-level statements
+/// of its module after it is bound (`SPECS.update({...})`, `SPECS[k] =
+/// v`, `limiter.reset()` in a `try`) is computed, then changed by them in
+/// order, as the import does.
+#[test]
+fn module_names_changed_at_import_time_are_run() {
+    let before = "class Limiter:\n    def __init__(self):\n        self.calls = 3\n\n    def reset(self):\n        self.calls = 0\n\n\nSPECS = {f\"m{i}\": i * 10 for i in range(2)}\nSPECS.update({\"big\": 100})\nSPECS[\"huge\"] = 1000\nORDER = []\nORDER.append(\"a\")\nORDER.extend([\"b\", \"c\"])\nlimiter = Limiter()\n\ntry:\n    limiter.reset()\nexcept Exception:\n    pass\n\n\ndef size(n: int):\n    return [SPECS[k] * n for k in SPECS], \", \".join(SPECS), ORDER, limiter.calls\n";
+    let after = before.replace("SPECS[k] * n", "SPECS[k] + n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.size");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!(
+            "([0, {}, {}, {}], 'm0, m1, big, huge', ['a', 'b', 'c'], 0)",
+            10 * n,
+            100 * n,
+            1000 * n
+        );
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// An object a class of the standard library makes from a function of the
+/// analyzed code (`threading.Thread(target=self._run)`) is still an object
+/// from outside: `.start()` on it is an outside call, not a method of the
+/// analyzed code the call graph guessed by its name.
+#[test]
+fn objects_standard_library_classes_make_from_functions_are_outside() {
+    let before = "import threading\n\n\nclass Prep:\n    def _run(self, check):\n        self.ok = check\n\n    def start(self, check: int):\n        threading.Thread(target=self._run, args=(check,), daemon=True).start()\n        return check * 2\n";
+    let after = before.replace("check * 2", "check * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.Prep.start");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// `logging.INFO` and the other levels, and common `errno` codes, are
+/// the ints CPython has on Linux, also as defaults.
+#[test]
+fn logging_levels_and_errno_codes_are_ints() {
+    let before = "import errno\nimport logging\n\n\ndef log(message: str, level: int = logging.INFO):\n    if level >= logging.WARNING:\n        return \"warn: \" + message\n    return message\n\n\ndef run(n: int):\n    return log(str(n * 2)), log(\"x\", logging.ERROR), errno.ENOENT\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.run");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!("('{}', 'warn: x', 2)", n * 2);
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// A default that calls a class of the analyzed code
+/// (`highlighter=Highlighter()`) is one object made when the `def` runs,
+/// shared by every call that uses it.
+#[test]
+fn defaults_that_call_a_class_are_one_shared_object() {
+    let before = "class Highlighter:\n    def __init__(self, prefix=\"<\"):\n        self.prefix = prefix\n        self.calls = 0\n\n    def mark(self, text):\n        self.calls += 1\n        return self.prefix + text\n\n\ndef show(text: str, n: int, highlighter=Highlighter()):\n    return highlighter.mark(text * n), highlighter.calls\n\n\ndef twice(n: int):\n    return show(\"a\", n), show(\"b\", n)\n\n\nclass Config:\n    def __init__(self):\n        self.size = 3\n\n\ndef sized(n: int, cfg=Config()):\n    return cfg.size * n\n";
+    let after = before
+        .replace("text * n", "text * (n + 1)")
+        .replace("cfg.size * n", "cfg.size + n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.sized");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let entry = explored(out.path(), "m.twice");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let rep = |t: &str| t.repeat(n.max(0) as usize);
+        let want = format!("(('<{}', 1), ('<{}', 2))", rep("a"), rep("b"));
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// An object built at import time runs its constructor methods only:
+/// another method that changes a module name (`CONFIG.redirects.update`)
+/// does not make that name unknown, unless it is called at import time.
+#[test]
+fn objects_built_at_import_time_run_their_constructors_only() {
+    let before = "class Config:\n    def __init__(self):\n        self.size = 4\n        self.redirects = {2: \"a\"}\n\n\nCONFIG = Config()\n\n\nclass Pool:\n    def __init__(self):\n        self.items = []\n        self._setup()\n\n    def _setup(self):\n        self.items.append(1)\n\n    def get(self, k):\n        CONFIG.redirects.update({k: \"b\"})\n        return CONFIG.redirects.get(k)\n\n\npool = Pool()\n\n\ndef size(n: int):\n    return CONFIG.size * n, len(pool.items)\n";
+    let after = before.replace("CONFIG.size * n", "CONFIG.size + n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.size");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!("({}, 1)", 4 * n);
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+    // `pool.get(3)` at import time may change `CONFIG`, and so may a
+    // function `pool` is passed to then.
+    for line in [
+        "pool.get(3)\n",
+        "\n\ndef register(p):\n    return p.get(4)\n\n\nregister(pool)\n",
+    ] {
+        let called = before.replace("pool = Pool()\n", &format!("pool = Pool()\n{line}"));
+        let after = called.replace("CONFIG.size * n", "CONFIG.size + n");
+        let out = explore_ok(&called, &after);
+        let entry = explored(out.path(), "m.size");
+        assert!(entry["counts"]["unknown"].as_u64().unwrap() > 0, "{entry}");
+    }
+}
+
+/// Module names bound by the handler of `try: name` / `except NameError:`
+/// when nothing binds `name` before, or by a version-guarded standard
+/// library import in `try: ... except ImportError:`, are module values;
+/// `iter` is a builtin function value.
+#[test]
+fn module_names_bound_by_name_error_probes_and_guarded_imports() {
+    let before = "import sys
+
+try:
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+except ImportError:
+    tomllib = None
+
+try:
+    socket_map
+except NameError:
+    socket_map = {}
+
+
+def pick(kind):
+    if kind == 1:
+        return iter
+    return len
+
+
+def run(n: int):
+    f = pick(1)
+    return len(socket_map), tomllib is None, list(f([n, n * 2]))
+";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.run");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    // Which `tomllib` loads depends on the Python version, so `tomllib is
+    // None` is a question about the environment.
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let got = k["before"]["result"]["repr"].as_str().unwrap();
+        assert!(got.starts_with("(0, "), "{k}");
+        assert!(got.ends_with(&format!(", [{}, {}])", n, n * 2)), "{k}");
+    }
+    // A function that may bind the name (`global socket_map`) keeps it
+    // unknown.
+    let bound = before.replace(
+        "def pick(kind):",
+        "def reset():\n    global socket_map\n    socket_map = {1: 2}\n\n\ndef pick(kind):",
+    );
+    let after = bound.replace("n * 2", "n * 3");
+    let out = explore_ok(&bound, &after);
+    let entry = explored(out.path(), "m.run");
+    assert!(entry["counts"]["unknown"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A default that names a function or a class (`key=len`,
+/// `factory=dict`, `parser=parse_line`, `lock=threading.Lock`) is what the
+/// name holds when the `def` runs.
+#[test]
+fn defaults_that_name_functions_and_classes_are_known() {
+    let before = "import threading\n\n\ndef parse_line(s):\n    return s.strip()\n\n\nclass Store:\n    def __init__(self, factory=dict, lock=threading.Lock):\n        self.data = factory()\n        self.lock = lock\n\n    def put(self, k, v):\n        self.data[k] = v\n        return len(self.data)\n\n\ndef apply(items, key=len, parser=parse_line):\n    return sorted((parser(x) for x in items), key=key)\n\n\ndef run(n: int):\n    s = Store()\n    return s.put(\"a\", n * 2), apply([\" bb \", \"a \", \" ccc\"]), n * 2\n";
+    let after = before.replace("n * 2\n", "n * 3\n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.run");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!("(1, ['a', 'bb', 'ccc'], {})", n * 2);
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// A call the call graph gives two targets for, because the module
+/// imports the name in `try:` and again in `except ImportError:`
+/// (`urllib.parse.urlparse` or Python 2's `urlparse.urlparse`), calls the
+/// one the import that runs binds.
+#[test]
+fn calls_through_guarded_imports_take_the_import_that_runs() {
+    let before = "try:\n    from urllib.parse import urlparse\n    from urllib.request import Request\nexcept ImportError:\n    from urlparse import urlparse\n    from urllib2 import Request\n\n\ndef host(url: str, n: int):\n    Request(\"http://example.com/a\")\n    return urlparse(\"http://example.com/a\").netloc, n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.host");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!(
+            "(<external urllib.parse.urlparse('http://example.com/a')#1.netloc>, {})",
+            n * 2
+        );
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// `obj[a:b]` on an object of the analyzed code passes a `slice` to its
+/// `__getitem__`.
+#[test]
+fn slices_reach_getitem_of_analyzed_classes() {
+    let before = "class Buf:\n    def __init__(self, data):\n        self.data = data\n\n    def __getitem__(self, key):\n        if isinstance(key, slice):\n            return Buf(self.data[key])\n        return self.data[key]\n\n    def __len__(self):\n        return len(self.data)\n\n\ndef run(n: int):\n    b = Buf([1, 2, 3, 4, 5])\n    return len(b[1:n]), b[0] * n\n";
+    let after = before.replace("b[0] * n", "b[0] + n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.run");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let stop = if n < 0 { (n + 5).max(0) } else { n.min(5) };
+        let want = format!("({}, {})", (stop - 1).max(0), n);
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// `getattr` on a module: a name of a module of the analyzed code, its
+/// default for a name the module does not bind, and no `sys.frozen` or
+/// `sys._MEIPASS` (runs are not a frozen executable).
+#[test]
+fn getattr_on_modules_reads_their_names() {
+    let repo = Repo::new();
+    repo.write("settings.py", "DEBUG = True\nLIMIT = 3\n");
+    let before = "import sys\n\nimport settings\n\n\ndef run(n: int):\n    frozen = getattr(sys, \"frozen\", False)\n    bundle = getattr(sys, \"_MEIPASS\", None)\n    limit = getattr(settings, \"LIMIT\", 10)\n    port = getattr(settings, \"PORT\", 8080)\n    return frozen, bundle, hasattr(sys, \"frozen\"), limit * n, port\n";
+    repo.write("m.py", before);
+    repo.commit("before");
+    repo.write("m.py", &before.replace("limit * n", "limit + n"));
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let entry = explored(out.path(), "m.run");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let want = format!("(False, None, False, {}, 8080)", 3 * n);
+        assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+    }
+}
+
+/// `kernel[grid](...)` of a function a decorator from outside replaced
+/// (`@triton.jit`) indexes what the decorator made, not the function: no
+/// made-up `TypeError: 'function' object is not subscriptable`.
+#[test]
+fn functions_replaced_by_outside_decorators_are_not_plain_functions() {
+    let before = "import triton\n\n\n@triton.jit\ndef kernel(x):\n    return x\n\n\ndef launch(n: int):\n    kernel[(n,)](n)\n    return n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.launch");
+    let text = entry.to_string();
+    assert!(!text.contains("not subscriptable"), "{entry}");
+    assert_eq!(entry["counts"]["same_error"], 0, "{entry}");
+}
+
+/// Outside text (`str(task_id)`) is a str: never None, never equal to a
+/// number, and without the attributes a str lacks.
+#[test]
+fn outside_text_is_a_str() {
+    let before = "from uuid import UUID\n\n\ndef label(task_id: UUID, n: int):\n    s = str(task_id)\n    if s is None or s == 0:\n        return None\n    if n > 5:\n        return s.device_id\n    return [n * 2, s.upper() is not None]\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.label");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same_error"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let dims = entry["dimensions"].to_string();
+    assert!(!dims.contains("is None"), "{dims}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["before"]["status"] == "ERROR")
+        .unwrap();
+    assert!(
+        case["before"].to_string().contains("AttributeError"),
+        "{case}"
+    );
+}
+
+/// `status.HTTP_404_NOT_FOUND` of FastAPI and Starlette is the number its
+/// name starts with, so a `responses={...}` table keyed by them is built.
+#[test]
+fn http_status_constants_are_their_codes() {
+    let before = "from fastapi import status\nfrom starlette.status import WS_1008_POLICY_VIOLATION\n\n\ndef responses(n: int):\n    r = {\n        status.HTTP_400_BAD_REQUEST: {\"description\": \"bad\"},\n        status.HTTP_404_NOT_FOUND: {\"model\": n},\n    }\n    return sorted(r), WS_1008_POLICY_VIOLATION\n";
+    let after = before.replace("return sorted(r),", "return sorted(r, reverse=True),");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.responses");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = &entry["cases"][0];
+    assert_eq!(
+        case["before"]["result"]["repr"], "([400, 404], 1008)",
+        "{case}"
+    );
+    assert_eq!(
+        case["after"]["result"]["repr"], "([404, 400], 1008)",
+        "{case}"
+    );
+}
+
+/// A module constant imported inside the function (`from .timing import
+/// STRONG`) is the constant, also in a comprehension.
+#[test]
+fn constants_imported_inside_a_function_are_their_values() {
+    let repo = Repo::new();
+    repo.write("pkg/__init__.py", "");
+    repo.write("pkg/timing.py", "STRONG = 0.5\n");
+    let before = "def select(tilts: dict):\n    from .timing import STRONG\n    liked = [c for c, t in tilts.items() if t >= STRONG]\n    if STRONG > 0.1:\n        return liked\n    return []\n";
+    repo.write("pkg/advisor.py", before);
+    repo.commit("before");
+    repo.write("pkg/advisor.py", &before.replace("return []", "return [0]"));
+    repo.commit("after");
+    let out = explore_repo(&repo);
+    let entry = explored(out.path(), "pkg.advisor.select");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(entry["counts"]["same"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A made-up stub value that still explains a wrong-kind error (a clock
+/// reading, when the input is a float too) is left out and the case runs
+/// again: an error that stays came from the input.
+#[test]
+fn wrong_kind_errors_are_rerun_without_the_stubs_they_name() {
+    let before = "import time\n\n\ndef elapsed(job: float, n: int):\n    start = time.monotonic()\n    if n > 1:\n        return job.begin\n    return [n * 2, start]\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.elapsed");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["same_error"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+/// `await asyncio.gather(...)`, `asyncio.wait_for(...)` and
+/// `asyncio.shield(...)` run the analyzed coroutines they are given.
+#[test]
+fn awaited_asyncio_combinators_run_the_coroutines() {
+    let before = "import asyncio\n\n\nasync def fetch(x):\n    return x + 1\n\n\nasync def collect(n: int):\n    pair = await asyncio.gather(fetch(n), fetch(2))\n    one = await asyncio.wait_for(fetch(n), timeout=5)\n    two = await asyncio.shield(fetch(3))\n    return [pair, one, two]\n";
+    let after = before.replace("return x + 1", "return x + 2");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.collect");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["inputs"]["n"]["repr"] == "1")
+        .unwrap_or_else(|| panic!("{entry}"));
+    assert_eq!(case["before"]["result"]["repr"], "[[2, 3], 2, 4]", "{case}");
+    assert_eq!(case["after"]["result"]["repr"], "[[3, 4], 3, 5]", "{case}");
+}
+
+/// What decides whether two results holding outside values are the same
+/// is the calls that may change outside state: reading an attribute of an
+/// outside value or computing a path does not, and a coroutine of
+/// unchanged code passed outside is the same argument.
+#[test]
+fn reads_and_pure_calls_outside_do_not_make_results_incomparable() {
+    let before = "import asyncio\nimport pathlib\nimport requests\n\n\nasync def ping(x):\n    return x\n\n\nasync def fetch(url: str, n: int):\n    r = requests.get(url)\n    r.raise_for_status()\n    t = asyncio.create_task(ping(url))\n    t.cancel()\n    return [n * 2, r]\n";
+    let after = "import asyncio\nimport pathlib\nimport requests\n\n\nasync def ping(x):\n    return x\n\n\nasync def fetch(url: str, n: int):\n    stem = pathlib.Path(url).stem\n    r = requests.get(url)\n    r.raise_for_status()\n    code = r.status_code\n    t = asyncio.create_task(ping(url))\n    t.cancel()\n    return [n * 2 if n < 5 else n * 3, r]\n";
+    let out = explore_ok(before, after);
+    let entry = explored(out.path(), "m.fetch");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(entry["counts"]["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+/// A method passed outside (`run_in_executor(None, self._set, key)`) is the
+/// same in both versions when its code and its object's data are: a call
+/// on an attribute of the object that holds an outside value goes outside,
+/// whatever the call graph guessed for its name (`self._cache.set` and a
+/// changed `Redis.set`), and the object's other methods (the changed
+/// `put` itself) are not what is passed.
+#[test]
+fn methods_passed_outside_call_outside_through_their_object() {
+    let before = "import asyncio\nimport diskcache\n\n\nclass Redis:\n    def set(self, key):\n        return key + 1\n\n\nclass Disk:\n    def __init__(self):\n        self._cache = diskcache.Cache()\n\n    def _set(self, key):\n        return self._cache.set(key)\n\n    async def put(self, key: int):\n        loop = asyncio.get_running_loop()\n        out = await loop.run_in_executor(None, self._set, key)\n        return [key * 2, out]\n\n\ndef swap():\n    d = Disk()\n    d._cache = Redis()\n    return d\n";
+    let after = "import asyncio\nimport diskcache\n\n\nclass Redis:\n    def set(self, key):\n        return key + 2\n\n\nclass Disk:\n    def __init__(self):\n        self._cache = diskcache.Cache()\n\n    def _set(self, key):\n        return self._cache.set(key)\n\n    async def put(self, key: int):\n        loop = asyncio.get_running_loop()\n        out = await loop.run_in_executor(None, self._set, key)\n        return [key * 2 if key < 5 else key * 3, out]\n\n\ndef swap():\n    d = Disk()\n    d._cache = Redis()\n    return d\n";
+    let out = explore_ok(before, after);
+    let entry = explored(out.path(), "m.Disk.put");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(entry["counts"]["same"].as_u64().unwrap() > 0, "{entry}");
+    // A changed method passed outside may behave differently.
+    let changed = "import asyncio\nimport diskcache\n\n\nclass Redis:\n    def set(self, key):\n        return key + 1\n\n\nclass Disk:\n    def __init__(self):\n        self._cache = diskcache.Cache()\n\n    def _set(self, key):\n        return self._cache.set(key + 1)\n\n    async def put(self, key: int):\n        loop = asyncio.get_running_loop()\n        out = await loop.run_in_executor(None, self._set, key)\n        return [key * 2 if key < 5 else key * 3, out]\n\n\ndef swap():\n    d = Disk()\n    d._cache = Redis()\n    return d\n";
+    let out = explore_ok(before, changed);
+    let entry = explored(out.path(), "m.Disk.put");
+    assert_eq!(entry["counts"]["same"], 0, "{entry}");
+    assert!(entry["counts"]["unknown"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// An unchanged helper of the analyzed code that stops on an outside
+/// value it was given (`int(seg)` of a version string read from a reply)
+/// is a place a stub fills, even when it may have changed what it got.
+#[test]
+fn helpers_stopped_by_outside_values_are_stubbed() {
+    let before = "import json\nimport urllib.request\n\n\ndef _parse(v: str) -> tuple:\n    parts = []\n    for seg in v.strip().split('.'):\n        try:\n            parts.append(int(seg))\n        except ValueError:\n            parts.append(0)\n    return tuple(parts)\n\n\ndef latest():\n    with urllib.request.urlopen('https://example.org/x.json') as r:\n        return json.loads(r.read())['version']\n\n\ndef check(quiet: bool):\n    new = latest()\n    ok = _parse('0.1.0') >= _parse(new)\n    if not quiet:\n        print(f'up to date: {ok}')\n    return ok\n";
+    let after = before.replace("print(f'up to date: {ok}')", "print('up to date:', ok)");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.check");
+    let stubbed = entry["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["name"] == "m._parse");
+    assert!(stubbed, "{entry}");
+    assert!(entry["counts"]["same"].as_u64().unwrap() > 0, "{entry}");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+}
+
+/// What one module changes at import time is its own name, or the name it
+/// imports: `config.set_option()` in `env.py` (an Alembic-style script)
+/// does not change `config` of `settings.py`. Reading methods of a dict
+/// (`LIMITS.items()` in a script) and any method of a compiled pattern
+/// change nothing, and `if __name__ == "__main__":` does not run on import.
+#[test]
+fn import_time_changes_belong_to_their_module() {
+    let repo = Repo::new();
+    repo.write("m/__init__.py", "");
+    let settings = "import re\n\nLIMITS = {\"a\": len(\"x\"), \"b\": 2}\nconfig = dict(debug=False)\nID_RE = re.compile(r\"^[0-9]+$\")\nITEMS = [1, 2]\n\n\ndef debug_level():\n    return 2 if config.get(\"debug\") else 1\n\n\ndef valid(s):\n    return 2 if ID_RE.match(s) else 1\n\n\ndef total():\n    return sum(ITEMS) + LIMITS[\"b\"]\n\n\ndef main():\n    ITEMS.append(3)\n\n\nif __name__ == \"__main__\":\n    main()\n";
+    repo.write("m/settings.py", settings);
+    repo.write(
+        "m/report.py",
+        "from m.settings import LIMITS, ID_RE\n\nfor k, v in LIMITS.items():\n    print(k, v)\nprint(ID_RE.match(\"1\"))\n",
+    );
+    repo.write(
+        "m/env.py",
+        "class Ctx:\n    def set_option(self, k):\n        self.k = k\n\n\nconfig = Ctx()\nconfig.set_option(\"x\")\n",
+    );
+    repo.commit("before");
+    repo.write(
+        "m/settings.py",
+        &settings
+            .replace("return 2 if config", "return 3 if config")
+            .replace("return 2 if ID_RE", "return 3 if ID_RE")
+            .replace("+ LIMITS[\"b\"]", "+ LIMITS[\"b\"] * 2"),
+    );
+    repo.commit("after");
+    let out = explore_repo(&repo);
+    for name in ["debug_level", "valid", "total"] {
+        let entry = explored(out.path(), &format!("m.settings.{name}"));
+        assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    }
+    // `config.get("debug")` is False: both versions return 1.
+    let entry = explored(out.path(), "m.settings.debug_level");
+    assert_eq!(entry["counts"]["same"], 1, "{entry}");
+    // `ITEMS` is [1, 2]: 3 + 2 before, 3 + 4 after.
+    let entry = explored(out.path(), "m.settings.total");
+    assert_eq!(entry["counts"]["output_changed"], 1, "{entry}");
+    // `ID_RE.match(s)` takes text, and digits match.
+    let entry = explored(out.path(), "m.settings.valid");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+/// Operators, `int()` and `len()` on values from outside the analyzed code
+/// give values from outside named by how they were made: the same in both
+/// versions when made alike (`ROOT / "data" / name`), so what depends on
+/// them is compared.
+#[test]
+fn operators_on_outside_values_make_named_outside_values() {
+    let before = "from pathlib import Path\n\nimport requests\n\nROOT = Path(__file__).resolve().parent\n\n\ndef data_file(name):\n    p = ROOT / \"data\" / name\n    if p.exists():\n        return str(p)\n    return None\n\n\ndef size(url: str):\n    blob = requests.get(url)\n    n = len(blob.content) + int(blob.headers[\"n\"]) * 2\n    return n\n";
+    let after = before
+        .replace("return None", "return \"\"")
+        .replace("[\"n\"]) * 2", "[\"n\"]) * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.data_file");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    // `* 2` and `* 3` of the same outside value: different values from
+    // outside, which cannot be compared.
+    let entry = explored(out.path(), "m.size");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert_eq!(entry["counts"]["same"], 0, "{entry}");
+}
+
+/// `sep.join()`, `os.path` functions and `re` matching of text from
+/// outside the analyzed code give values named by the call, and a
+/// question about one is answered both ways.
+#[test]
+fn joins_paths_and_matches_of_outside_text_are_named_outside_values() {
+    let before = "import os\nimport re\n\nimport requests\n\nTAG = re.compile(r\"v(\\d+)\")\n\n\ndef label(url: str):\n    resp = requests.get(url)\n    name = \"-\".join([resp.text, \"x\"])\n    path = os.path.join(\"/tmp\", resp.headers[\"f\"])\n    if TAG.search(name):\n        return os.path.basename(path)\n    return None\n";
+    let after = before.replace("return None", "return \"\"");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.label");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// Results that hold functions: a closure over names its maker binds only
+/// before the `def` is compared by what it captured, a function is never
+/// equal to None, and an outside value made from an input the run made up
+/// is the same when the input is.
+#[test]
+fn functions_and_made_up_inputs_in_results_are_compared() {
+    let before = "import numpy as np\n\n\ndef deco(backend, size=None, rate=1):\n    if size is None:\n        size = rate * 10\n\n    def _decor(func):\n        return (func, size, backend)\n\n    return _decor\n\n\ndef make(n: int):\n    if n > 100:\n        return None\n    return deco(\"b\", None, n)\n\n\ndef norm(w: np.ndarray, n: int):\n    if n > 5:\n        return None\n    return np.asarray(w, dtype=float).copy()\n";
+    let after = before
+        .replace("n > 100:", "n > 1000:")
+        .replace("n > 5:", "n > 50:");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.make");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let entry = explored(out.path(), "m.norm");
+    assert!(entry["counts"]["same"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A closure whose code reaches a module-level registry through a helper
+/// (`_REG = {}` filled by `register`): the registry's source is checked
+/// once for both versions' code.
+#[test]
+fn closures_reaching_a_module_registry_are_compared() {
+    let before = "_REG = {}\n\n\ndef register(name):\n    _REG.setdefault(name, 0)\n\n\ndef deco(prefix: str, n: int):\n    if n > 5:\n        return None\n\n    def _decor(func):\n        register(prefix)\n        return func\n\n    return _decor\n";
+    let after = before.replace("n > 5:", "n > 50:");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.deco");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A closure made an object of a class with `__call__` behaves the same
+/// when called: not a changed output.
+#[test]
+fn a_closure_made_a_callable_object_is_not_a_changed_output() {
+    let before = "from dataclasses import dataclass\n\n\ndef _tuples(cols):\n    def tuples(row):\n        return [row[c] for c in cols]\n\n    return tuples\n\n\ndef reader(cols: tuple):\n    return cols, _tuples(cols)\n";
+    let after = "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass _Tuples:\n    cols: tuple\n\n    def __call__(self, row):\n        return [row[c] for c in self.cols]\n\n\ndef reader(cols: tuple):\n    return cols, _Tuples(cols)\n";
+    let out = explore_ok(before, after);
+    let entry = explored(out.path(), "m.reader");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+}
+
+/// Standard-library reads that were UNKNOWN: `Path.home()`, a list given
+/// to `subprocess.run`, a module behind a guarded import, the text of an
+/// input made up for `uuid.UUID`, and a second call at the same place
+/// that gets the first one's answer.
+#[test]
+fn standard_library_reads_give_outside_values() {
+    let before = "import subprocess\nimport uuid\nfrom pathlib import Path\n\nimport requests\n\ntry:\n    import fcntl\nexcept ImportError:\n    fcntl = None\n\n\ndef home_conf(name: str):\n    if not name:\n        return None\n    return str(Path.home() / \".conf\" / name)\n\n\ndef run(cmd: str):\n    if not cmd:\n        return -1\n    return subprocess.run([\"sh\", \"-c\", cmd], capture_output=True).returncode\n\n\ndef can_lock(n: int):\n    if n > 5:\n        return None\n    return fcntl is not None\n\n\ndef key(task_id: uuid.UUID, n: int):\n    if n > 5:\n        return None\n    return \"task:\" + str(task_id)\n\n\ndef polled(url: str):\n    s = requests.Session()\n    first = s.get(url)\n    second = s.get(url)\n    if first and second:\n        return 1\n    return 0\n";
+    let after = before
+        .replace(
+            "return None\n    return str(",
+            "return \"\"\n    return str(",
+        )
+        .replace("return -1", "return -2")
+        .replace("n > 5:", "n > 50:")
+        .replace("return 1\n", "return 2\n");
+    let out = explore_ok(before, &after);
+    for name in ["home_conf", "run", "can_lock", "key", "polled"] {
+        let entry = explored(out.path(), &format!("m.{name}"));
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
+}
+
+/// Values from outside the analyzed code in more places: `"a" in columns`
+/// with a set of them asks one equality question per item, a date read
+/// from their text is one of them, a method's default can be a constant
+/// of its class body, and `asyncio.to_thread(f, n)`,
+/// `anyio.to_thread.run_sync(f, n)` and `loop.run_in_executor(None, f, n)`
+/// run `f(n)` when awaited.
+#[test]
+fn outside_values_in_membership_dates_defaults_and_threads() {
+    let before = "import asyncio\nfrom datetime import datetime\n\nimport anyio\nimport duckdb\n\n\nclass Cache:\n    default_prefix = \"c\"\n\n    def key(self, name: str, prefix=default_prefix):\n        return prefix + \":\" + name\n\n\ndef column(path: str, n: int):\n    con = duckdb.connect(path)\n    columns = {row[0] for row in con.execute(\"DESCRIBE x\").fetchall()}\n    if n > 5:\n        return \"late\"\n    return \"a\" if \"a\" in columns else \"b\"\n\n\ndef when(path: str, n: int):\n    d = datetime.fromisoformat(duckdb.connect(path).execute(\"x\").fetchone()[0])\n    if n > 5:\n        return \"late\"\n    return d\n\n\ndef keyed(name: str, n: int):\n    if n > 5:\n        return \"late\"\n    return Cache().key(name)\n\n\ndef _work(n):\n    return n * 2\n\n\nasync def threaded(n: int):\n    a = await asyncio.to_thread(_work, n)\n    b = await anyio.to_thread.run_sync(_work, n, abandon_on_cancel=True)\n    loop = asyncio.get_running_loop()\n    c = await loop.run_in_executor(None, _work, n)\n    return a + b + c\n";
+    let after = before
+        .replace("return \"late\"", "return \"later\"")
+        .replace("return a + b + c", "return a + b + c + n");
+    let out = explore_ok(before, &after);
+    for name in ["column", "when", "keyed"] {
+        let entry = explored(out.path(), &format!("m.{name}"));
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
+    let entry = explored(out.path(), "m.threaded");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["inputs"]["n"]["repr"] == "2")
+        .unwrap_or_else(|| panic!("a case with n=2: {entry}"));
+    assert_eq!(case["before"]["result"]["repr"], "12", "{case}");
+    assert_eq!(case["after"]["result"]["repr"], "14", "{case}");
+}
+
+/// Answering `"verified" in cols` true skips a call in `__init__`, so the
+/// `execute()` that `record` makes gets another number and its own
+/// question: the round that raised it gets one more round with it answered.
+#[test]
+fn a_round_gets_another_for_the_questions_its_answers_raise() {
+    let before = "import sqlite3\n\n\nclass Log:\n    def __init__(self, path: str):\n        self._conn = sqlite3.connect(path)\n        self._conn.execute(\"CREATE TABLE IF NOT EXISTS t (id TEXT)\")\n        cols = {r[\"name\"] for r in self._conn.execute(\"PRAGMA table_info(t)\")}\n        if \"verified\" not in cols:\n            self._conn.execute(\"ALTER TABLE t ADD COLUMN verified INTEGER\")\n        self._conn.commit()\n\n    def record(self, event_id: str):\n        cur = self._conn.execute(\"INSERT OR IGNORE INTO t VALUES (?)\", (event_id,))\n        self._conn.commit()\n        return None\n";
+    let after = before.replace("        return None", "        return cur.rowcount == 1");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.Log.record");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// A method under a decorator factory (`@call_hook("EXPIRE")`) whose
+/// wrapper reads `args[0]`: the receiver and the inputs are passed by
+/// position, and the coroutine the wrapper awaits is the method itself,
+/// not the decorated one again.
+#[test]
+fn decorated_async_methods_run_through_their_wrapper() {
+    let before = "from functools import wraps\n\n\ndef call_hook(command):\n    def decor(func):\n        @wraps(func)\n        async def _func(*args, **kwargs):\n            self = args[0]\n            if self.disable:\n                return None\n            return await func(*args, **kwargs)\n\n        return _func\n\n    return decor\n\n\nclass Cache:\n    def __init__(self):\n        self.disable = False\n        self.store = {}\n\n    @call_hook(\"EXPIRE\")\n    async def expire(self, key: str, timeout: int):\n        self.store[key] = timeout\n        return timeout\n";
+    let after = before.replace("        return timeout\n", "        return timeout * 2\n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.Cache.expire");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert_eq!(c["same_error"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["inputs"]["timeout"]["repr"] == "2")
+        .unwrap_or_else(|| panic!("a case with timeout=2: {entry}"));
+    // As CPython gives: asyncio.run(Cache().expire(key, 2)) is 2, then 4.
+    assert_eq!(case["before"]["result"]["repr"], "2", "{case}");
+    assert_eq!(case["after"]["result"]["repr"], "4", "{case}");
+}
+
+/// `super()` follows the method resolution order of the object's class:
+/// in `class Store(Mixin, Base)`, `super()` in `Mixin` reaches `Base`.
+#[test]
+fn super_follows_the_method_resolution_order_of_the_object() {
+    let before = "class Base:\n    def __init__(self, n):\n        self.log = [\"base\"]\n        self.n = n\n\n    def describe(self):\n        return f\"base:{self.n}\"\n\n\nclass Mixin:\n    def __init__(self, *args, **kwargs):\n        super().__init__(*args, **kwargs)\n        self.log.append(\"mixin\")\n\n    def describe(self):\n        return \"mixin+\" + super().describe()\n\n\nclass Store(Mixin, Base):\n    pass\n\n\nclass Index(Store):\n    def __init__(self, n):\n        super().__init__(n)\n        self.log.append(\"index\")\n\n    def describe(self):\n        return \"index+\" + super().describe()\n\n\ndef build(n: int):\n    s = Index(n)\n    return s.log, s.describe()\n";
+    let after = before.replace("\"index+\" +", "\"idx+\" +");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.build");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["inputs"]["n"]["repr"] == "0")
+        .unwrap_or_else(|| panic!("a case with n=0: {entry}"));
+    // As CPython gives: (['base', 'mixin', 'index'], 'idx+mixin+base:0').
+    assert_eq!(
+        case["after"]["result"]["repr"], "(['base', 'mixin', 'index'], 'idx+mixin+base:0')",
+        "{case}"
+    );
+}
+
+#[test]
+fn new_functions_run_alone_and_say_what_they_raise() {
+    let before = "def total(items):\n    return sum(items)\n";
+    let after = "def total(items):\n    return sum(items)\n\n\ndef load(meta: dict):\n    kind = meta['model']['type']\n    if kind != 'w2v':\n        raise ValueError(kind)\n    return kind\n";
+    let out = explore_ok(before, after);
+    let entry = explored(out.path(), "m.load");
+    assert!(entry["skipped"].is_null(), "{entry}");
+    assert_eq!(entry["new_code"], true, "{entry}");
+    let c = &entry["counts"];
+    assert_eq!(c["output_changed"], 0, "{entry}");
+    assert_eq!(c["error_changed"], 0, "{entry}");
+    assert!(c["same_error"].as_u64().unwrap() > 0, "{entry}");
+    let notes = entry["notes"].to_string();
+    assert!(notes.contains("new code, run alone"), "{notes}");
+    assert!(notes.contains("raises KeyError"), "{notes}");
+    // Not a finding: summary.md says it is new code.
+    let summary = std::fs::read_to_string(out.path().join("summary.md")).unwrap();
+    assert!(summary.contains("(new code, run alone)"), "{summary}");
+}
+
+#[test]
+fn membership_of_an_outside_value_asks_one_equality_per_item() {
+    let before = "import requests\n\n\ndef status(url):\n    resp = requests.get(url)\n    if resp.status_code == 200:\n        return 'ok'\n    return 'down'\n";
+    let after = before.replace("== 200", "in (200, 204)");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.status");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let names: Vec<&str> = entry["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"?requests.get()#1.status_code == 204"),
+        "{names:?}"
+    );
+    // 204 is the one status the change lets through.
+    let changed: Vec<&serde_json::Value> = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["output_changed"] == true)
+        .collect();
+    assert!(!changed.is_empty(), "{entry}");
+    for c in changed {
+        assert_eq!(
+            c["stubs"]["?requests.get()#1.status_code == 200"]["repr"],
+            "False"
+        );
+        assert_eq!(
+            c["stubs"]["?requests.get()#1.status_code == 204"]["repr"],
+            "True"
+        );
+        assert_eq!(c["before"]["result"]["repr"], "'down'");
+        assert_eq!(c["after"]["result"]["repr"], "'ok'");
+    }
+}
+
+#[test]
+fn answers_about_one_outside_value_fit_together() {
+    // The same checks in another order: no input changes the result. Both
+    // answers true (`mode == 'dev'` and `mode == 'prod'`) is no input, nor
+    // `bool(mode)` false with `mode == 'dev'` true.
+    let before = "import somelib\n\n\ndef mode():\n    m = somelib.load().mode\n    if m == 'dev':\n        return 1\n    if m == 'prod':\n        return 2\n    if not m:\n        return 0\n    return 3\n";
+    let after = "import somelib\n\n\ndef mode():\n    m = somelib.load().mode\n    if not m:\n        return 0\n    if m == 'prod':\n        return 2\n    if m == 'dev':\n        return 1\n    return 3\n";
+    let out = explore_ok(before, after);
+    let entry = explored(out.path(), "m.mode");
+    let counts = &entry["counts"];
+    assert_eq!(counts["output_changed"], 0, "{entry}");
+    assert_eq!(counts["error_changed"], 0, "{entry}");
+    assert_eq!(counts["unknown"], 0, "{entry}");
+    let results: std::collections::BTreeSet<String> = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["after"]["result"]["repr"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        results,
+        ["0", "1", "2", "3"].map(String::from).into(),
+        "{entry}"
+    );
+}
+
+#[test]
+fn stubs_of_analyzed_functions_have_the_kinds_they_return() {
+    // `_page_count` returns `int(...)` only: never a float or None. It
+    // stops in the loop over the lines of the output.
+    let before = "import re\nfrom subprocess import PIPE, Popen\n\n\ndef _page_count(path):\n    proc = Popen(['pdfinfo', path], stdout=PIPE)\n    out, err = proc.communicate()\n    for line in out.decode().splitlines():\n        if re.match(r'Pages: (\\d+)', line):\n            return int(line.split()[1])\n    return int(err)\n\n\ndef pages(path, first, last):\n    count = _page_count(path)\n    threads = min(4, count - first + 1)\n    return list(range(threads))\n";
+    let after = before.replace(
+        "    count = _page_count(path)",
+        "    if first > last:\n        return []\n    count = _page_count(path)",
+    );
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.pages");
+    let dim = entry["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "m._page_count")
+        .unwrap_or_else(|| panic!("a stub for _page_count: {entry}"));
+    let values = dim["values"].as_array().unwrap();
+    // The last value runs the real call.
+    for v in &values[..values.len() - 1] {
+        assert_eq!(v["type"], "int", "{dim}");
+    }
+    assert_eq!(entry["counts"]["error_changed"], 0, "{entry}");
+}
+
+const PILOT8_FIXES: &str = r#"class Ctx:
+    def __init__(self, name):
+        self.name = name
+        self.token = None
+
+    def enter(self):
+        self.token = self.name
+        return self
+
+
+class Gone:
+    def __init__(self, a):
+        self.a = a
+        self.b = 1
+
+    def get(self):
+        return self
+
+
+class Validator:
+    def _missing(self, fn):
+        return NotImplementedError("Missing implementation: " + fn)
+
+    def secret(self, key):
+        raise NotImplementedError("Subclasses must implement this function.")
+"#;
+
+/// Found by the eighth pilot: attributes only a new `__init__` sets are
+/// not a change of a returned object (one the new version drops is), and
+/// `raise self._missing(...)` raises the exception the helper returns.
+#[test]
+fn added_attributes_and_raised_helpers_are_compared_by_value() {
+    let after = PILOT8_FIXES
+        .replace(
+            "        self.token = None\n",
+            "        self.token = None\n        self._exited = False\n",
+        )
+        .replace("        self.b = 1\n", "")
+        .replace(
+            "        self.token = self.name\n",
+            "        token = self.name\n        self.token = token\n",
+        )
+        .replace(
+            "    def get(self):\n        return self\n",
+            "    def get(self):\n        found = self\n        return found\n",
+        )
+        .replace(
+            r#"        raise NotImplementedError("Subclasses must implement this function.")"#,
+            r#"        raise self._missing("secret")"#,
+        );
+    assert!(after.contains("_exited") && after.contains("raise self._missing"));
+    assert!(after.contains("self.token = token") && after.contains("return found"));
+    let repo = scenario_repo(PILOT8_FIXES, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored: {}", data["explorations"]))
+            .clone()
+    };
+    let enter = entry("m.Ctx.enter");
+    assert_eq!(enter["counts"]["output_changed"], 0, "{enter}");
+    assert!(enter["counts"]["same"].as_u64().unwrap() > 0, "{enter}");
+    let get = entry("m.Gone.get");
+    assert!(
+        get["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{get}"
+    );
+    let secret = entry("m.Validator.secret");
+    assert_eq!(secret["counts"]["error_changed"], 0, "{secret}");
+    assert!(
+        secret["counts"]["same_error"].as_u64().unwrap() > 0,
+        "{secret}"
+    );
+}
+
+const WRONG_KIND_STUB: &str = r#"import thirdparty
+import zlib
+import gzip
+
+
+def area(p):
+    return p.x()
+
+
+def compute(name):
+    pt = thirdparty.make_point(name)
+    return area(pt)
+
+
+def unpack(data):
+    return zlib.adler32(data) + 1
+"#;
+
+/// A made-up number for a call whose result another function uses as an
+/// object raises AttributeError: the case runs again with the call left
+/// as a value from outside. A case still unknown by a rule says which.
+#[test]
+fn wrong_kind_stubs_run_again_and_unknown_cases_say_why() {
+    let after = WRONG_KIND_STUB
+        .replace("    return area(pt)\n", "    a = area(pt)\n    return a\n")
+        .replace("zlib.adler32(data)", "zlib.crc32(data)");
+    assert!(after.contains("a = area(pt)") && after.contains("zlib.crc32"));
+    let repo = scenario_repo(WRONG_KIND_STUB, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored: {}", data["explorations"]))
+            .clone()
+    };
+    let compute = entry("m.compute");
+    let cases = compute["cases"].as_array().unwrap();
+    assert!(!cases.is_empty(), "{compute}");
+    for case in cases {
+        let side = |s: &str| case[s]["reason"].as_str().unwrap_or("").to_owned();
+        assert!(
+            !side("before").starts_with("AttributeError")
+                && !side("after").starts_with("AttributeError"),
+            "{case}"
+        );
+    }
+    assert_eq!(compute["counts"]["unknown"], 0, "{compute}");
+    let unpack = entry("m.unpack");
+    let reasons: Vec<&str> = unpack["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["unknown"] == true)
+        .filter_map(|c| c["unknown_reason"].as_str())
+        .collect();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("call different functions outside")),
+        "{unpack}"
+    );
+}
+
+const FRAMEWORK_DECORATORS: &str = r#"import click
+import numba
+import torch
+from fastapi import APIRouter, FastAPI
+
+app = FastAPI()
+router = APIRouter()
+
+
+@app.get("/items")
+def items(limit):
+    return limit * 2
+
+
+@router.post("/add")
+def add(a, b):
+    return a + b
+
+
+@torch.no_grad()
+def scale(x):
+    return x * 3
+
+
+@numba.njit
+def square(x):
+    return x * x
+
+
+@click.command()
+@click.option("--n")
+def cli(n):
+    return n + 1
+"#;
+
+/// Found by the eighth pilot: route decorators of a FastAPI app or router
+/// give the function back, and `torch.no_grad` / `numba.njit` only wrap
+/// it; a click command is another object and stays outside the subset.
+#[test]
+fn framework_route_decorators_give_the_function_back() {
+    let after = FRAMEWORK_DECORATORS
+        .replace("return limit * 2", "return limit * 3")
+        .replace("return a + b", "return a - b")
+        .replace("return x * 3", "return x * 4")
+        .replace("return x * x", "return x * x * x")
+        .replace("return n + 1", "return n + 2");
+    let repo = scenario_repo(FRAMEWORK_DECORATORS, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored: {}", data["explorations"]))
+            .clone()
+    };
+    for name in ["m.items", "m.add", "m.scale", "m.square"] {
+        let e = entry(name);
+        assert!(
+            e["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{name}: {e}"
+        );
+    }
+    let cli = entry("m.cli");
+    assert_eq!(cli["counts"]["output_changed"], 0, "{cli}");
+    assert!(cli["counts"]["unknown"].as_u64().unwrap() > 0, "{cli}");
+}
+
+/// Found by the eighth pilot: a change to a class or module body alone
+/// (attributes, a migration) left Explore empty without a word; each such
+/// symbol now has a skipped exploration that says why.
+#[test]
+fn class_and_module_body_changes_say_why_they_are_not_explored() {
+    let before = "LIMIT = 3\n\n\nclass Config:\n    size = 1\n";
+    let after = "LIMIT = 4\n\n\nclass Config:\n    size = 2\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let skipped: Vec<String> = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| {
+            e["skipped"]
+                .as_str()
+                .map(|s| format!("{}: {s}", e["entry"]))
+        })
+        .collect();
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s.contains("m.Config") && s.contains("a class-level change")),
+        "{skipped:?}"
+    );
+    assert!(
+        skipped.iter().any(|s| s.contains("a module-level change")),
+        "{skipped:?}"
+    );
+}
+
+/// Found by the rerun of the 1667-repository pilot: a parameter annotated
+/// with a model class (`req: RegisterRequest` where the class body says
+/// `email: str`, base outside the analyzed code) got numbers for its
+/// attributes, and `req.email.strip()` raised a made-up `AttributeError`.
+/// The declared kinds are used; a kind Explore cannot generate
+/// (`list[Wallet]`) gets no made-up value.
+#[test]
+fn declared_attribute_kinds_of_model_classes_are_used() {
+    let before = "from pydantic import BaseModel\n\n\nclass Wallet:\n    pass\n\n\nclass RegisterRequest(BaseModel):\n    email: str\n    wallets: list[Wallet]\n\n\ndef register(req: RegisterRequest):\n    return req.email.lower()\n\n\ndef count(req: RegisterRequest):\n    return len(req.wallets)\n";
+    let after = before
+        .replace(
+            "return req.email.lower()",
+            "return req.email.strip().lower()",
+        )
+        .replace("return len(req.wallets)", "return [w for w in req.wallets]");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored: {}", data["explorations"]))
+            .clone()
+    };
+    let register = entry("m.register");
+    let email = register["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "req.email")
+        .unwrap_or_else(|| panic!("req.email is a dimension: {register}"))
+        .clone();
+    assert!(
+        email["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["type"] == "str"),
+        "{email}"
+    );
+    assert!(
+        !register.to_string().contains("object has no attribute"),
+        "{register}"
+    );
+    let count = entry("m.count");
+    assert!(!count.to_string().contains("is not iterable"), "{count}");
+    assert_eq!(count["counts"]["error_changed"], 0, "{count}");
+}
+
+/// A made-up number used as a slice index (`t[:find_end(t)]` with the call
+/// stubbed with 0.5) raises `TypeError: slice indices must be integers`;
+/// like a method looked up on a number, that error says nothing about the
+/// code, so the case runs again with the call left as an outside value.
+#[test]
+fn type_errors_on_stub_values_are_not_changes() {
+    let before = "def cut(t: str):\n    return t[:find_end(t)]\n";
+    let after = "def cut(t: str):\n    if not t:\n        return ''\n    return t[:find_end(t)]\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let ex = data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == "m.cut")
+        .expect("m.cut is explored")
+        .clone();
+    for c in ex["cases"].as_array().unwrap() {
+        let on_stub = ["before", "after"].iter().any(|s| {
+            c[s]["reason"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("TypeError: slice indices"))
+        });
+        assert!(!on_stub || c["unknown"] == true, "{c:#}");
+    }
+}
+
+/// Found on datalad: PyCG gave 858 possible targets for every call through a
+/// decorator factory, which made a million CALLS edges and a 2.3 GB report.
+/// A call with more than 32 possible targets is listed as unresolved.
+#[test]
+fn calls_with_too_many_possible_targets_are_unresolved() {
+    let mut src = String::new();
+    for i in 0..40 {
+        src.push_str(&format!("def f{i}():\n    return {i}\n\n\n"));
+    }
+    let names: Vec<String> = (0..40).map(|i| format!("f{i}")).collect();
+    let body = |n: i32| {
+        format!(
+            "def run_all():\n    total = {n}\n    for fn in [{}]:\n        total += fn()\n    return total\n",
+            names.join(", ")
+        )
+    };
+    let repo = scenario_repo(&format!("{src}{}", body(0)), &format!("{src}{}", body(1)));
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let after = &data["snapshots"]["after"];
+    let calls_from_run_all = after["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "CALLS" && e["from"] == "a:fn:m.run_all")
+        .count();
+    assert_eq!(calls_from_run_all, 0, "{after}");
+    let causes: Vec<&str> = after["unresolved_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u["cause"].as_str())
+        .collect();
+    assert!(
+        causes
+            .iter()
+            .any(|c| c.contains("PyCG gave 40 possible targets")),
+        "{causes:?}"
+    );
+}
+
+/// `--pycg-cap`: PyCG's object cap is a positive number or `auto`; a low
+/// cap leaves calls through a value with more objects unresolved.
+#[test]
+fn pycg_cap_option() {
+    let repo = scenario_repo(
+        "def a():\n    return 1\n\n\ndef b():\n    return 2\n\n\ndef run(flag):\n    f = a if flag else b\n    return f()\n",
+        "def a():\n    return 1\n\n\ndef b():\n    return 3\n\n\ndef run(flag):\n    f = a if flag else b\n    return f()\n",
+    );
+    let out = tempfile::tempdir().unwrap();
+    let bad = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--no-html", "--pycg-cap", "0"],
+    );
+    assert_eq!(
+        bad.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    let callers_of_b = |cap: &str| {
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(
+            &repo,
+            out.path(),
+            &["--base", "HEAD~1", "--no-html", "--pycg-cap", cap],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        callers(&report(out.path()), "m.b", "DIRECT")
+    };
+    assert_eq!(callers_of_b("auto"), vec!["m.run".to_owned()]);
+    assert_eq!(callers_of_b("1"), Vec::<String>::new());
+}
+
+/// From an outside review: `partial` was set by unresolved calls anywhere in
+/// the repository, so almost every report was partial. An unresolved call
+/// counts only when it may reach the change: here `model.predict(n)` may
+/// call the changed `predict`, and `x.transform()` cannot.
+#[test]
+fn only_unresolved_calls_that_may_reach_the_change_make_it_partial() {
+    let other = "def other(x):\n    return x.transform()\n";
+    let serve = "def serve(model, n):\n    return model.predict(n)\n";
+    let src = |k: i32, extra: &str| format!("def predict(n):\n    return n + {k}\n\n\n{extra}");
+    let completeness = |extra: &str| {
+        let repo = scenario_repo(&src(1, extra), &src(2, extra));
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())["completeness"].clone()
+    };
+    let c = completeness(other);
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(
+        c["notes"]
+            .to_string()
+            .contains("1 other call site(s) have unresolved targets"),
+        "{c}"
+    );
+    // A call on a value from outside the analyzed code does not reach
+    // `predict` of the repository, whatever its name.
+    let outside = "import sklearn\n\n\ndef load(n):\n    model = sklearn.load()\n    return model.predict(n)\n";
+    let c = completeness(outside);
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(
+        c["notes"]
+            .to_string()
+            .contains("1 other call site(s) have unresolved targets"),
+        "{c}"
+    );
+    let c = completeness(&format!("{other}\n\n{serve}"));
+    assert_eq!(c["static_status"], "partial", "{c}");
+    let reasons = c["reasons"].to_string();
+    assert!(
+        reasons.contains("1 call site(s) with unresolved targets use the name of a changed function or of one of its callers (`predict`)"),
+        "{c}"
+    );
+    assert!(!reasons.contains("transform"), "{c}");
+}
+
+#[test]
+fn unresolved_calls_by_a_generic_name_count_only_when_they_fit() {
+    let src = |k: i32, extra: &str| {
+        format!("def get(key, default=None):\n    return key + {k}\n\n\n{extra}")
+    };
+    let completeness = |extra: &str| {
+        let repo = scenario_repo(&src(1, extra), &src(2, extra));
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())["completeness"].clone()
+    };
+    // A method call on a parameter annotated with an outside class, on a
+    // builtin type, or with arguments `get` does not take: not a call of
+    // the module function `get`.
+    let c = completeness(
+        "from fastapi import Request\n\n\ndef route(request: Request, data: dict, store):\n    a = request.get('x')\n    b = data.get('y', 1)\n    c = store.get(1, 2, 3)\n    d = store.get(1, limit=2)\n    return a, b, c, d\n",
+    );
+    assert_eq!(c["static_status"], "complete", "{c}");
+    // A call that fits stays a possible caller.
+    let c = completeness("def route(store):\n    return store.get('x', default=2)\n");
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(c["reasons"].to_string().contains("(`get`)"), "{c}");
+}
+
+#[test]
+fn only_attribute_writes_of_changed_values_make_flow_partial() {
+    let src = |k: i32, extra: &str| format!("def predict(n):\n    return n + {k}\n\n\n{extra}");
+    let completeness = |extra: &str| {
+        let repo = scenario_repo(&src(1, extra), &src(2, extra));
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())["completeness"].clone()
+    };
+    // A reached function writes another value to an attribute; a function
+    // the change does not reach (outside the scope) is not counted.
+    let c = completeness(
+        "class Holder:\n    flag = 0\n\n\ndef keep(n, holder: Holder):\n    y = predict(n)\n    holder.flag = 1\n    return y\n\n\ndef other(xs):\n    return [x * 2 for x in xs]\n",
+    );
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(
+        c["notes"]
+            .to_string()
+            .contains("value flow approximated or not fully modeled in 1 function(s)"),
+        "{c}"
+    );
+    // The changed value itself is written to an attribute.
+    let c = completeness(
+        "class Holder:\n    value = 0\n\n\ndef store(n, holder: Holder):\n    holder.value = predict(n)\n    return 0\n",
+    );
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(
+        c["reasons"]
+            .to_string()
+            .contains("changed values are written to an attribute, an item or a global name at 1 place(s) in 1 function(s) (m.store)"),
+        "{c}"
+    );
+}
+
+#[test]
+fn a_logger_configured_at_import_time_is_still_a_logger() {
+    // The logger is configured and used at import time; the real unknown
+    // is `REG.ready`, assigned at import time, and the reason must name it.
+    let before = "import logging\n\nlogging.basicConfig(level=logging.INFO)\nlogger = logging.getLogger(__name__)\nlogger.setLevel(logging.INFO)\nlogger.propagate = False\nlogger.info('loaded')\n\n\nclass Registry:\n    ready = False\n\n\nREG = Registry()\nREG.ready = True\n\n\ndef label(n: int):\n    logger.info('label %s', n)\n    if n > 5 and REG.ready:\n        return 'ready'\n    if n > 1:\n        return 'many'\n    return 'one'\n";
+    let after = before.replace("n > 1", "n > 2");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.label");
+    let reasons: Vec<&str> = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["unknown"] == true)
+        .filter_map(|c| c["before"]["reason"].as_str())
+        .collect();
+    let reasons = reasons.join("; ");
+    assert!(reasons.contains("'REG.ready'"), "{entry}");
+    assert!(!reasons.contains("'logger'"), "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+#[test]
+fn async_with_runs_asynccontextmanager_functions_and_outside_managers() {
+    // An `@asynccontextmanager` function of the analyzed code runs up to
+    // its `yield`, as `@contextmanager` does.
+    let before = "import contextlib\n\n\n@contextlib.asynccontextmanager\nasync def scaled(k):\n    yield k * 2\n\n\nasync def total(n: int):\n    async with scaled(n) as v:\n        return v + 1\n";
+    let out = explore_ok(before, &before.replace("k * 2", "k * 3"));
+    for name in ["m.total", "m.scaled"] {
+        let entry = explored(out.path(), name);
+        assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+        assert_eq!(entry["counts"]["same_error"], 0, "{entry}");
+        assert!(
+            entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{entry}"
+        );
+    }
+    // A manager from outside the analyzed code gives an external value.
+    let before = "import httpx\n\n\nasync def fetch(url: str, retries: int):\n    async with httpx.AsyncClient() as client:\n        await client.get(url)\n    if retries > 2:\n        return 'many'\n    return 'few'\n";
+    let out = explore_ok(before, &before.replace("retries > 2", "retries > 3"));
+    let entry = explored(out.path(), "m.fetch");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+#[test]
+fn json_loads_of_bytes_and_of_outside_values() {
+    // Bytes parse as UTF-8 text; the text of a response from outside the
+    // analyzed code gives a value from outside, which Explore asks about.
+    let before = "import json\nimport requests\n\n\ndef status(url: str, limit: int):\n    data = json.loads(requests.get(url).text)\n    base = json.loads(b'{\"a\": 1}')['a']\n    if data.get('ok') and limit > 2:\n        return base + 1\n    return base\n";
+    let out = explore_ok(before, &before.replace("limit > 2", "limit > 3"));
+    let entry = explored(out.path(), "m.status");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+#[test]
+fn a_bare_dict_annotation_is_explored_with_the_keys_it_reads() {
+    let before = "def total(cfg: dict, n: int):\n    if cfg.get('debug'):\n        return n * 2\n    return n\n";
+    let out = explore_ok(before, &before.replace("n * 2", "n * 3"));
+    let entry = explored(out.path(), "m.total");
+    assert!(entry["skipped"].is_null(), "{entry}");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+#[test]
+fn assignment_expressions_and_item_deletes_keep_the_flow_complete() {
+    let src = |k: i32| {
+        format!(
+            "def predict(n):\n    return n + {k}\n\n\ndef use(n, cache):\n    del cache['old']\n    if (y := predict(n)) > 3:\n        return y\n    return 0\n"
+        )
+    };
+    let repo = scenario_repo(&src(1), &src(2));
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let r = report(out.path());
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    assert_eq!(value_flow(&r, "m.predict", "m.use"), "PROVEN");
+}
+
+#[test]
+fn match_global_and_nonlocal_keep_the_flow_complete() {
+    let src = |k: i32, store: &str| {
+        format!(
+            "COUNT = 0\n\n\ndef predict(n):\n    return n + {k}\n\n\ndef use(n):\n    global COUNT\n    COUNT = {store}\n    match predict(n):\n        case 0:\n            return 'zero'\n        case int(x) if x > 3:\n            return x\n        case _:\n            pass\n    return 0\n\n\ndef counter(n):\n    total = predict(n)\n\n    def add(v):\n        nonlocal total\n        total += v\n        return total\n\n    return add\n"
+        )
+    };
+    let repo = scenario_repo(&src(1, "1"), &src(2, "1"));
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let r = report(out.path());
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    assert_eq!(value_flow(&r, "m.predict", "m.use"), "PROVEN");
+    // A changed value stored in a global leaves the function.
+    let repo = scenario_repo(&src(1, "predict(n)"), &src(2, "predict(n)"));
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(result.status.success());
+    let r = report(out.path());
+    let reasons = r["completeness"]["reasons"].to_string();
+    assert!(
+        reasons.contains("written to an attribute, an item or a global name"),
+        "{reasons}"
+    );
+}
+
+#[test]
+fn a_nested_object_that_only_gained_an_attribute_next_to_outside_values_is_the_same() {
+    let before = "import requests\n\n\nclass Box:\n    def __init__(self, url):\n        self.session = requests.Session()\n        self.url = url\n\n\ndef make(url: str):\n    return (Box(url), 'x')\n";
+    let after = before.replace(
+        "        self.url = url\n",
+        "        self.url = url\n        self.extra = False\n",
+    );
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.make");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert!(entry["counts"]["same"].as_u64().unwrap() > 0, "{entry}");
+    // An outside value made with an argument the evaluator does not know
+    // may differ between the versions: not comparable, and no change.
+    let before = before
+        .replace(
+            "class Box:",
+            "class Reg:\n    pass\n\n\nREG = Reg()\nREG.path = 'm'\n\n\nclass Box:",
+        )
+        .replace("requests.Session()", "requests.Session(REG.path)");
+    let after = before.replace(
+        "        self.url = url\n",
+        "        self.url = url\n        self.extra = False\n",
+    );
+    let out = explore_ok(&before, &after);
+    let entry = explored(out.path(), "m.make");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+}
+
+#[test]
+fn module_and_class_level_changes_say_what_changed_and_who_reads_it() {
+    let before = "LIMIT = 3\nTAGS = ['a']\n\n\nclass Item:\n    name: str\n    size: int = 1\n\n    def big(self):\n        return self.size > 1\n\n\ndef check(n):\n    return n < LIMIT\n\n\ndef label(item):\n    return item.name\n";
+    let after = "LIMIT = 5\n\n\nclass Item:\n    name: str\n    size: int = 2\n    kind: str = 'x'\n\n    def big(self):\n        return self.size > 1\n\n\ndef check(n):\n    return n < LIMIT\n\n\ndef label(item):\n    return item.name\n\n\nclass Extra(Item):\n    tag = 'e'\n";
+    let out = explore_ok(before, after);
+    let module = explored(out.path(), "m");
+    let notes = module["notes"].to_string();
+    assert!(notes.contains("`LIMIT`: 3 → 5; read by m.check"), "{notes}");
+    assert!(
+        notes.contains("`TAGS`: removed (was ['a']); no function reads it in the old version"),
+        "{notes}"
+    );
+    let class = explored(out.path(), "m.Item");
+    let notes = class["notes"].to_string();
+    assert!(
+        notes.contains("`size`: int = 1 → int = 2; read by m.Item.big"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("`kind`: added (str = 'x'); no function reads it"),
+        "{notes}"
+    );
+    // Unchanged fields are not listed.
+    assert!(!notes.contains("`name`"), "{notes}");
+    // A class of one version only is said to be new, not listed as an
+    // added header.
+    let extra = explored(out.path(), "m.Extra")["notes"].to_string();
+    assert!(extra.contains("new class: class Extra(Item)"), "{extra}");
+    assert!(extra.contains("`tag`: added ('e')"), "{extra}");
+    assert!(!extra.contains("added: class"), "{extra}");
+    // The class body is the class's own change, not the module's.
+    assert!(
+        !module["notes"].to_string().contains("class Item"),
+        "{module}"
+    );
+    let summary = std::fs::read_to_string(out.path().join("summary.md")).unwrap();
+    assert!(summary.contains("3 → 5"), "{summary}");
+    let prompt = std::fs::read_to_string(out.path().join("verify-prompt.md")).unwrap();
+    assert!(
+        prompt.contains("## Changes Explore does not run"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("`LIMIT`: 3 → 5"), "{prompt}");
+}
+
+#[test]
+fn changed_tests_say_which_checks_changed() {
+    let before = "import pytest\n\n\ndef total(items):\n    return sum(items)\n\n\ndef test_total():\n    assert total([1, 2]) == 3\n    assert total([]) == 0\n\n\ndef test_empty():\n    with pytest.raises(TypeError):\n        total(None)\n";
+    let after = "import pytest\n\n\ndef total(items):\n    return sum(items) + 1\n\n\n@pytest.mark.skip(reason='flaky')\ndef test_total():\n    assert total([1, 2]) == 4\n\n\ndef test_empty():\n    total(None)\n\n\ndef test_one():\n    assert total([5]) == 6\n";
+    let out = explore_ok(before, after);
+    let notes = explored(out.path(), "m.test_total")["notes"].to_string();
+    assert!(
+        notes.contains("test changed: 2 check(s) → 1; calls m.total (changed)"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains(
+            "expected value changed: assert total([1, 2]) == 3 → assert total([1, 2]) == 4"
+        ),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("check removed: assert total([]) == 0"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("now skipped or expected to fail: @pytest.mark.skip(reason='flaky')"),
+        "{notes}"
+    );
+    // An expected exception that is no longer checked.
+    let notes = explored(out.path(), "m.test_empty")["notes"].to_string();
+    assert!(
+        notes.contains("check removed: pytest.raises(TypeError)"),
+        "{notes}"
+    );
+    let notes = explored(out.path(), "m.test_one")["notes"].to_string();
+    assert!(
+        notes.contains("new test with 1 check(s); calls m.total (changed)"),
+        "{notes}"
+    );
+    assert!(notes.contains("checks: assert total([5]) == 6"), "{notes}");
 }

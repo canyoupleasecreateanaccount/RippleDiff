@@ -12,7 +12,7 @@ use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::languages::python::eval::SimEnv;
-use crate::languages::python::value::{FuncVal, Value};
+use crate::languages::python::value::{self, FuncVal, Value};
 use crate::model::NodeKind;
 
 /// Whether `x` (a before result) and `y` (an after result) behave the same:
@@ -28,8 +28,91 @@ pub fn same_behavior(
         after,
         checked: BTreeSet::new(),
         classes: BTreeSet::new(),
+        classes_failed: BTreeSet::new(),
     };
     cx.same(x, y, 0)
+}
+
+/// Whether two runs got the same values from outside the analyzed code in
+/// the same order (`None`: a run got more than it keeps).
+pub fn same_outside_accesses(
+    b: Option<&[Value]>,
+    a: Option<&[Value]>,
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+) -> bool {
+    let (Some(b), Some(a)) = (b, a) else {
+        return false;
+    };
+    let mut cx = Cx {
+        before,
+        after,
+        checked: BTreeSet::new(),
+        classes: BTreeSet::new(),
+        classes_failed: BTreeSet::new(),
+    };
+    let (b, a): (Vec<&Value>, Vec<&Value>) = (
+        b.iter().filter(|v| changes_outside(v)).collect(),
+        a.iter().filter(|v| changes_outside(v)).collect(),
+    );
+    b.len() == a.len()
+        && b.iter()
+            .zip(&a)
+            .all(|(x, y)| cx.same(x, y, 0) == Some(true))
+}
+
+/// Whether getting this value from outside may have changed what later
+/// outside values are: a call or an `await`. Attribute and item reads do
+/// not, nor do calls of standard-library functions that only compute
+/// (`hashlib.sha256(data)`, `pathlib.Path(p)`); what they give is
+/// compared where it is used.
+fn changes_outside(v: &Value) -> bool {
+    let Value::Object(o) = v else {
+        return true;
+    };
+    let Some(name) = value::assigned_attrs(o)
+        .into_iter()
+        .find(|(k, _)| k == "(name)")
+        .and_then(|(_, v)| match v {
+            Value::Str(s) => Some(s.to_string()),
+            _ => None,
+        })
+    else {
+        return true;
+    };
+    if name.starts_with("(await ") {
+        return true;
+    }
+    let Some(head) = name
+        .rsplit_once('#')
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|(h, _)| h.strip_suffix("()"))
+    else {
+        // Not a call: an attribute or an item read from an outside value.
+        return false;
+    };
+    const PURE: [&str; 14] = [
+        "hashlib.",
+        "base64.",
+        "binascii.",
+        "pathlib.Path",
+        "pathlib.PurePath",
+        "pathlib.PurePosixPath",
+        "uuid.UUID",
+        "json.dumps",
+        "json.loads",
+        "re.compile",
+        "re.escape",
+        "urllib.parse.",
+        "shlex.quote",
+        "html.escape",
+    ];
+    let module_function = !head.contains(['(', ')', '[', '#']);
+    !(module_function
+        && PURE.iter().any(|p| {
+            head.strip_prefix(p)
+                .is_some_and(|rest| (p.ends_with('.') && !rest.contains('.')) || rest.is_empty())
+        }))
 }
 
 struct Cx<'a> {
@@ -39,17 +122,49 @@ struct Cx<'a> {
     checked: BTreeSet<String>,
     /// Classes being checked (their methods may name them again).
     classes: BTreeSet<String>,
+    /// Classes found changed (without a receiver).
+    classes_failed: BTreeSet<String>,
 }
 
 const MAX_DEPTH: usize = 24;
 
 impl Cx<'_> {
     fn same(&mut self, x: &Value, y: &Value, depth: usize) -> Option<bool> {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || !crate::languages::python::value::visit(1) {
             return None;
         }
         match (x, y) {
             (Value::Func(f), Value::Func(g)) => self.same_func(f, g, depth).then_some(true),
+            // A coroutine object not yet awaited (`asyncio.gather(fetch(a))`):
+            // the same unchanged function called with the same arguments.
+            (Value::Coro(c), Value::Coro(d)) => {
+                if c.symbol != d.symbol
+                    || c.awaited.get() != d.awaited.get()
+                    || c.captured.is_some()
+                    || d.captured.is_some()
+                    || c.args.len() != d.args.len()
+                    || c.kwargs.len() != d.kwargs.len()
+                    || !self.code_unchanged(&c.symbol)
+                {
+                    return None;
+                }
+                let kwargs = c.kwargs.iter().zip(&d.kwargs);
+                if kwargs.clone().any(|((n, _), (m, _))| n != m) {
+                    return None;
+                }
+                let pairs = c
+                    .args
+                    .iter()
+                    .zip(&d.args)
+                    .chain(kwargs.map(|((_, a), (_, b))| (a, b)));
+                for (a, b) in pairs {
+                    match (a, b) {
+                        (Some(a), Some(b)) if self.same(a, b, depth + 1) == Some(true) => {}
+                        _ => return None,
+                    }
+                }
+                Some(true)
+            }
             (Value::List(l), Value::List(m)) => {
                 let (l, m) = (l.borrow().clone(), m.borrow().clone());
                 self.all(&l, &m, depth)
@@ -58,7 +173,7 @@ impl Cx<'_> {
             (Value::Dict(d), Value::Dict(e)) => {
                 let (d, e) = (d.borrow().clone(), e.borrow().clone());
                 if d.len() != e.len() {
-                    return plain(x, y);
+                    return Some(false);
                 }
                 let mut out = true;
                 for ((k1, v1), (k2, v2)) in d.iter().zip(e.iter()) {
@@ -72,11 +187,63 @@ impl Cx<'_> {
                 }
                 Some(out)
             }
+            // External values: the same origin (which names the plain
+            // arguments), and kept arguments that behave the same. Other
+            // arguments may or may not give another value.
+            (Value::Object(o), Value::Object(p))
+                if value::is_external(&o.class) || value::is_external(&p.class) =>
+            {
+                if o.class != p.class
+                    || o.class.contains(value::UNKNOWN_ARGUMENT)
+                    || o.has_unknown()
+                    || p.has_unknown()
+                {
+                    return None;
+                }
+                let (a, b) = (value::assigned_attrs(o), value::assigned_attrs(p));
+                if a.len() != b.len() {
+                    return None;
+                }
+                for (name, v1) in &a {
+                    let (_, v2) = b.iter().find(|(k, _)| k == name)?;
+                    if !self.same(v1, v2, depth + 1)? {
+                        return None;
+                    }
+                }
+                Some(true)
+            }
+            // An input the run made up (`<input>.Session`): the same input
+            // in both runs while they gave it the same attributes. One that
+            // stands for a module-level object the run could not build is
+            // the same when its source is.
+            (Value::Object(o), Value::Object(p))
+                if value::is_synthesized(&o.class) || value::is_synthesized(&p.class) =>
+            {
+                if o.class != p.class || o.has_unknown() || p.has_unknown() {
+                    return None;
+                }
+                if let Some(full) = value::placeholder_label(&o.class).strip_prefix("module-level ")
+                    && !self.module_source_unchanged(full)
+                {
+                    return None;
+                }
+                let (a, b) = (o.attrs.borrow().clone(), p.attrs.borrow().clone());
+                if a.len() != b.len() {
+                    return None;
+                }
+                for (name, v1) in &a {
+                    let (_, v2) = b.iter().find(|(k, _)| k == name)?;
+                    if !self.same(v1, v2, depth + 1)? {
+                        return None;
+                    }
+                }
+                Some(true)
+            }
             (Value::Object(o), Value::Object(p)) => {
                 if o.class != p.class
                     || o.has_unknown()
                     || p.has_unknown()
-                    || !self.class_unchanged(&o.class)
+                    || !self.class_unchanged_on(&o.class, Some((o, p)))
                 {
                     return None;
                 }
@@ -93,18 +260,51 @@ impl Cx<'_> {
                 }
                 Some(out)
             }
+            // A function, a class, a module or a generator is never equal
+            // to plain data or to an object of the analyzed code, unless
+            // its class defines `__call__` (a closure made a callable
+            // class behaves the same when called).
+            _ if ((is_code(x) && is_data(y)) || (is_code(y) && is_data(x)))
+                && !self.callable_object(x)
+                && !self.callable_object(y) =>
+            {
+                Some(false)
+            }
+            // Text the run made (`str(x)`, `sep.join(parts)`) is a str:
+            // never equal to data of another kind.
+            _ if (value::is_external_text(x) && is_data(y) && !matches!(y, Value::Str(_)))
+                || (value::is_external_text(y) && is_data(x) && !matches!(x, Value::Str(_))) =>
+            {
+                Some(false)
+            }
             _ if holds_code(x) || holds_code(y) => None,
             _ => plain(x, y),
         }
     }
 
+    /// An object whose class or a base of it defines `__call__`.
+    fn callable_object(&self, v: &Value) -> bool {
+        let Value::Object(o) = v else {
+            return false;
+        };
+        [self.before, self.after].iter().any(|e| {
+            let enums = e.enums();
+            enums.record_def(&o.class).is_some_and(|r| {
+                std::iter::once(o.class.as_str())
+                    .chain(r.bases.iter().map(String::as_str))
+                    .any(|c| {
+                        enums
+                            .record_def(c)
+                            .is_some_and(|d| d.methods.contains_key("__call__"))
+                    })
+            })
+        })
+    }
+
     fn all(&mut self, l: &[Value], m: &[Value], depth: usize) -> Option<bool> {
+        // Sequences of different lengths differ, whatever their items.
         if l.len() != m.len() {
-            return if l.iter().chain(m).any(holds_code) {
-                None
-            } else {
-                Some(false)
-            };
+            return Some(false);
         }
         let mut out = true;
         for (a, b) in l.iter().zip(m) {
@@ -122,7 +322,12 @@ impl Cx<'_> {
             f.lambda.is_none() && g.lambda.is_none()
         } else {
             match (&f.lambda, &g.lambda) {
-                (None, None) => self.code_unchanged(&f.symbol),
+                (None, None) => match (&f.bound, &g.bound) {
+                    (Some(Value::Object(o)), Some(Value::Object(p))) => {
+                        self.code_unchanged_on(&f.symbol, Some((o, p)))
+                    }
+                    _ => self.code_unchanged(&f.symbol),
+                },
                 (Some((c1, s1, e1)), Some((c2, s2, e2))) => {
                     let text = lambda_text(self.before, c1, *s1, *e1);
                     c1 == c2
@@ -144,11 +349,17 @@ impl Cx<'_> {
             v
         };
         // A closure cell holds an id, not a value. When the enclosing
-        // function binds the name once and nothing declares it `nonlocal`,
-        // the cell holds the captured value, compared below.
+        // function binds the name once, or only before it makes this
+        // function, and nothing declares it `nonlocal`, the cell holds the
+        // captured value, compared below.
         let container = match &f.lambda {
             Some((c, _, _)) => Some(c.as_str()),
             None => f.symbol.rsplit_once('.').map(|(c, _)| c),
+        };
+        // The function's own name in its container (a lambda has none).
+        let inner = match &f.lambda {
+            Some(_) => None,
+            None => f.symbol.rsplit_once('.').map(|(_, n)| n),
         };
         // Only the names the function reads matter: a closure captures more.
         let reads = function_reads(self.before, f);
@@ -164,9 +375,11 @@ impl Cx<'_> {
                         return false;
                     }
                     let bound_once = container.is_some_and(|c| {
-                        [self.before, self.after]
-                            .iter()
-                            .all(|e| e.function(c).is_some_and(|(d, _, _)| binds_once(d, var)))
+                        [self.before, self.after].iter().all(|e| {
+                            e.function(c).is_some_and(|(d, _, _)| {
+                                binds_once(d, var) || inner.is_some_and(|i| binds_before(d, var, i))
+                            })
+                        })
                     });
                     if !bound_once || !a.iter().any(|(m, _)| m == var) {
                         *cells_ok = false;
@@ -211,6 +424,17 @@ impl Cx<'_> {
             })
             .chain(match (&f.bound, &g.bound) {
                 (None, None) => Vec::new(),
+                // The object of a method passed on: what the method reads
+                // of it. Its other methods are not what is passed; the ones
+                // this method calls are in its code checked above.
+                (Some(Value::Object(o)), Some(Value::Object(p)))
+                    if !value::is_external(&o.class) && !value::is_external(&p.class) =>
+                {
+                    if !self.receiver_same(o, p, depth) {
+                        return false;
+                    }
+                    Vec::new()
+                }
                 (a, b) => vec![(a.clone(), b.clone())],
             })
             .collect::<Vec<_>>();
@@ -229,11 +453,38 @@ impl Cx<'_> {
                 .all(|((n1, v1), (n2, v2))| n1 == n2 && self.same(v1, v2, depth + 1) == Some(true))
     }
 
+    /// The receivers of a method passed on: the same class with the same
+    /// definition (class attributes, fields, bases) and equal attributes.
+    fn receiver_same(&mut self, o: &value::Object, p: &value::Object, depth: usize) -> bool {
+        let (b, a) = (self.before.enums(), self.after.enums());
+        let defined_same = |class: &str| matches!((b.record_def(class), a.record_def(class)), (Some(x), Some(y)) if x == y);
+        if o.class != p.class
+            || o.has_unknown()
+            || p.has_unknown()
+            || !defined_same(&o.class)
+            || !b
+                .record_def(&o.class)
+                .is_some_and(|r| r.bases.iter().all(|c| defined_same(c)))
+        {
+            return false;
+        }
+        let sorted = |o: &value::Object| {
+            let mut v = value::assigned_attrs(o);
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+        let (x, y) = (sorted(o), sorted(p));
+        x.len() == y.len()
+            && x.iter()
+                .zip(&y)
+                .all(|((n1, v1), (n2, v2))| n1 == n2 && self.same(v1, v2, depth + 1) == Some(true))
+    }
+
     /// A lambda with the same source in `container` (both versions): the
     /// module names its body reads are unchanged. Names the container binds
     /// are captured values, compared as values.
     fn lambda_unchanged(&mut self, container: &str, text: &str) -> bool {
-        let Ok(parsed) = ruff_python_parser::parse_expression(text) else {
+        let Some(parsed) = crate::languages::python::nesting::parse_expression(text) else {
             return false;
         };
         let mut names = Names::default();
@@ -279,8 +530,22 @@ impl Cx<'_> {
     /// module names those read have the same source in both versions, and
     /// none of those names is module state a run can change.
     fn code_unchanged(&mut self, symbol: &str) -> bool {
+        self.code_unchanged_on(symbol, None)
+    }
+
+    /// `code_unchanged` for a method bound to `receivers` (the before and
+    /// the after object): a call of a method of an attribute of its
+    /// receiver that holds a value from outside the analyzed code
+    /// (`self._cache.set(...)` with `_cache` a `diskcache.Cache(...)`) goes
+    /// outside, whatever the call graph guessed for `.set`.
+    fn code_unchanged_on(
+        &mut self,
+        symbol: &str,
+        receivers: Option<(&value::Object, &value::Object)>,
+    ) -> bool {
         let mut todo = vec![symbol.to_owned()];
         let mut seen = BTreeSet::new();
+        let mut by_receiver = false;
         while let Some(s) = todo.pop() {
             if self.checked.contains(&s) || !seen.insert(s.clone()) {
                 continue;
@@ -288,7 +553,7 @@ impl Cx<'_> {
             if !unchanged_text(self.before, self.after, &s) {
                 return false;
             }
-            for env in [self.before, self.after] {
+            for (side, env) in [self.before, self.after].into_iter().enumerate() {
                 let Some((def, _, _)) = env.function(&s) else {
                     return false;
                 };
@@ -298,6 +563,28 @@ impl Cx<'_> {
                     names.1.insert(p.name().to_string());
                 }
                 names.visit_body(&def.body);
+                let receiver = receivers
+                    .filter(|_| s == symbol)
+                    .map(|(b, a)| if side == 0 { b } else { a })
+                    .zip(
+                        def.parameters
+                            .iter()
+                            .next()
+                            .map(|p| p.name().to_string())
+                            .filter(|n| n == "self"),
+                    );
+                // Methods and properties of the receiver's class it uses
+                // through `self.x` (calls the call graph may have missed,
+                // properties read, methods passed on): their code counts.
+                if let Some((obj, this)) = &receiver {
+                    let mut attrs = SelfAttrs(this.clone(), BTreeSet::new());
+                    attrs.visit_body(&def.body);
+                    for a in attrs.1 {
+                        if let Some((m, _)) = env.enums().find_method(&obj.class, &a) {
+                            todo.push(m);
+                        }
+                    }
+                }
                 // Call targets of its call sites (methods included). A call
                 // of a parameter, local or captured name runs the value it
                 // holds, compared as a value; the call graph's guesses for
@@ -310,6 +597,12 @@ impl Cx<'_> {
                         && (names.1.contains(&n.label)
                             || env.enums().resolve(&module, &[n.label.as_str()]).is_none());
                     if local_callee {
+                        continue;
+                    }
+                    if let Some((obj, this)) = &receiver
+                        && outside_attribute_call(&n.label, this, obj)
+                    {
+                        by_receiver = true;
                         continue;
                     }
                     for t in env.call_targets(id).into_iter().flatten() {
@@ -342,8 +635,21 @@ impl Cx<'_> {
                 }
             }
         }
+        if by_receiver {
+            seen.remove(symbol);
+        }
         self.checked.extend(seen);
         true
+    }
+
+    /// A module-level name made by the same source in both versions and
+    /// changed by nothing at import time.
+    fn module_source_unchanged(&self, full: &str) -> bool {
+        let (b, a) = (self.before.enums(), self.after.enums());
+        b.module_objects.get(full) == a.module_objects.get(full)
+            && module_expr_text(self.before, full) == module_expr_text(self.after, full)
+            && !changed_at_import(b, full)
+            && !changed_at_import(a, full)
     }
 
     /// What a module-level name a function reads is, for `code_unchanged`.
@@ -417,8 +723,8 @@ impl Cx<'_> {
                 )
             })
             && r.class_exprs.is_empty()
-            && !b.module_changed.contains(full)
-            && !a.module_changed.contains(full)
+            && !changed_at_import(b, full)
+            && !changed_at_import(a, full)
             && self.class_unchanged(&x.class.clone())
         {
             return Name::Ok;
@@ -430,21 +736,38 @@ impl Cx<'_> {
             module_expr_text(self.after, full),
         ) && tb == ta
             && immutable_expr(&tb)
-            && !b.module_changed.contains(full)
-            && !a.module_changed.contains(full)
+            && !changed_at_import(b, full)
+            && !changed_at_import(a, full)
         {
             return Name::Ok;
         }
         // A value computed once at import time from the same source, never
         // changed in place, from names that are themselves unchanged.
+        let key = format!("expr {full}");
         if let (Some(tb), Some(ta)) = (
             module_expr_text(self.before, full),
             module_expr_text(self.after, full),
         ) && tb == ta
-            && !b.module_changed.contains(full)
-            && !a.module_changed.contains(full)
-            && self.classes.insert(format!("expr {full}"))
-            && let Ok(parsed) = ruff_python_parser::parse_expression(&tb)
+            && !changed_at_import(b, full)
+            && !changed_at_import(a, full)
+        {
+            // Seen before (from the other version's code, or in a cycle):
+            // what it was found then.
+            if !self.classes.insert(key.clone()) {
+                return if self.classes_failed.contains(&key) {
+                    Name::Unsafe
+                } else {
+                    Name::Ok
+                };
+            }
+        }
+        if let (Some(tb), Some(ta)) = (
+            module_expr_text(self.before, full),
+            module_expr_text(self.after, full),
+        ) && tb == ta
+            && !changed_at_import(b, full)
+            && !changed_at_import(a, full)
+            && let Some(parsed) = crate::languages::python::nesting::parse_expression(&tb)
             && let Some((module, _)) = full.rsplit_once('.')
         {
             let mut names = Names::default();
@@ -459,6 +782,9 @@ impl Cx<'_> {
                     Name::Unsafe => false,
                 }
             });
+            if !ok {
+                self.classes_failed.insert(key);
+            }
             return if ok { Name::Ok } else { Name::Unsafe };
         }
         // A plain class of the code: the same source, unchanged methods and
@@ -567,9 +893,42 @@ impl Cx<'_> {
 
     /// A class of the code with the same definition and unchanged methods.
     fn class_unchanged(&mut self, class: &str) -> bool {
+        self.class_unchanged_on(class, None)
+    }
+
+    /// `class_unchanged` for the class of `receivers` (the before and the
+    /// after object), whose methods' calls on its outside attributes go
+    /// outside (see `code_unchanged_on`).
+    fn class_unchanged_on(
+        &mut self,
+        class: &str,
+        receivers: Option<(&value::Object, &value::Object)>,
+    ) -> bool {
+        if self.classes_failed.contains(class) {
+            if receivers.is_none() {
+                return false;
+            }
+            self.classes.remove(class);
+        }
         if !self.classes.insert(class.to_owned()) {
             return true;
         }
+        let same = self.class_methods_unchanged(class, receivers);
+        // What holds for this receiver need not hold for another object.
+        if receivers.is_some() {
+            self.classes.remove(class);
+        }
+        if !same && receivers.is_none() {
+            self.classes_failed.insert(class.to_owned());
+        }
+        same
+    }
+
+    fn class_methods_unchanged(
+        &mut self,
+        class: &str,
+        receivers: Option<(&value::Object, &value::Object)>,
+    ) -> bool {
         let (b, a) = (self.before.enums(), self.after.enums());
         let (Some(rb), Some(ra)) = (b.record_def(class), a.record_def(class)) else {
             return false;
@@ -592,7 +951,7 @@ impl Cx<'_> {
             .collect();
         methods.iter().all(|m| {
             self.before.function(m).is_none() && self.after.function(m).is_none()
-                || self.code_unchanged(m)
+                || self.code_unchanged_on(m, receivers)
         })
     }
 }
@@ -618,6 +977,52 @@ fn plain(x: &Value, y: &Value) -> Option<bool> {
 
 fn holds_code(v: &Value) -> bool {
     super::holds_function(v)
+}
+
+/// A value whose behavior is code: a function, a class, a module or a
+/// generator.
+fn is_code(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Func(_) | Value::Coro(_) | Value::Module(_) | Value::Gen(_) | Value::Class(_)
+    )
+}
+
+/// Plain data or an object of the analyzed code: never equal to code.
+fn is_data(v: &Value) -> bool {
+    match v {
+        Value::None
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::BigInt(_)
+        | Value::Float(_)
+        | Value::Str(_)
+        | Value::Bytes(_)
+        | Value::Decimal(_)
+        | Value::List(_)
+        | Value::Tuple(_)
+        | Value::Dict(_)
+        | Value::Set(..) => true,
+        Value::Object(o) => !value::is_placeholder(&o.class),
+        _ => false,
+    }
+}
+
+/// Whether the call `label` (`self._cache.set`) calls a method of an
+/// attribute of the receiver `this` that holds a value from outside the
+/// analyzed code in `obj`.
+fn outside_attribute_call(label: &str, this: &str, obj: &value::Object) -> bool {
+    let mut parts = label.split('.');
+    if parts.next() != Some(this) {
+        return false;
+    }
+    let (Some(attr), Some(_)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    is_identifier(attr)
+        && obj.attrs.borrow().iter().any(|(k, v)| {
+            k == attr && matches!(v, Value::Object(o) if value::is_external(&o.class))
+        })
 }
 
 /// The same `def` source in both versions.
@@ -679,6 +1084,20 @@ fn lambda_text(env: &dyn SimEnv, container: &str, start: u32, end: u32) -> Optio
 #[derive(Default)]
 struct Names(BTreeSet<String>, BTreeSet<String>);
 
+/// Attributes read through the receiver name (`self.x`).
+struct SelfAttrs(String, BTreeSet<String>);
+
+impl<'a> Visitor<'a> for SelfAttrs {
+    fn visit_expr(&mut self, e: &'a Expr) {
+        if let Expr::Attribute(a) = e
+            && matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.0)
+        {
+            self.1.insert(a.attr.to_string());
+        }
+        walk_expr(self, e);
+    }
+}
+
 impl<'a> Visitor<'a> for Names {
     fn visit_expr(&mut self, e: &'a Expr) {
         if let Expr::Name(n) = e {
@@ -711,7 +1130,7 @@ fn function_reads(env: &dyn SimEnv, f: &FuncVal) -> Option<BTreeSet<String>> {
     match &f.lambda {
         Some((c, s, e)) => {
             let text = lambda_text(env, c, *s, *e)?;
-            let parsed = ruff_python_parser::parse_expression(&text).ok()?;
+            let parsed = crate::languages::python::nesting::parse_expression(&text)?;
             names.visit_expr(parsed.expr());
         }
         None => {
@@ -798,9 +1217,9 @@ fn builtin_alias(env: &dyn SimEnv, full: &str) -> bool {
 /// The captured-variable key prefix of a closure cell (see the evaluator).
 const CELL_KEY: &str = "\u{0}cell:";
 
-/// `var` is bound at most once in `def` (a parameter or one assignment
-/// outside loops) and no nested function declares it `nonlocal`.
-fn binds_once(def: &ruff_python_ast::StmtFunctionDef, var: &str) -> bool {
+/// How many times `stmts` bind `var` (a binding in a loop counts twice),
+/// and whether they declare it `nonlocal`.
+fn bindings(stmts: &[Stmt], var: &str) -> (usize, bool) {
     struct B<'v> {
         var: &'v str,
         count: usize,
@@ -845,11 +1264,34 @@ fn binds_once(def: &ruff_python_ast::StmtFunctionDef, var: &str) -> bool {
         loops: 0,
         nonlocal: false,
     };
+    b.visit_body(stmts);
+    (b.count, b.nonlocal)
+}
+
+/// `var` is bound at most once in `def` (a parameter or one assignment
+/// outside loops) and no nested function declares it `nonlocal`.
+fn binds_once(def: &ruff_python_ast::StmtFunctionDef, var: &str) -> bool {
+    let (mut count, nonlocal) = bindings(&def.body, var);
     if def.parameters.iter().any(|p| p.name().as_str() == var) {
-        b.count += 1;
+        count += 1;
     }
-    b.visit_body(&def.body);
-    b.count <= 1 && !b.nonlocal
+    count <= 1 && !nonlocal
+}
+
+/// `def` binds `var` only before the one `def inner` among its top-level
+/// statements, and nothing declares it `nonlocal`: when `inner` is made,
+/// the variable already holds its last value (`index_size = ...` under an
+/// `if`, then `def _decor(func): ...`).
+fn binds_before(def: &ruff_python_ast::StmtFunctionDef, var: &str, inner: &str) -> bool {
+    let mut at = def
+        .body
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s, Stmt::FunctionDef(f) if f.name.as_str() == inner));
+    let (Some((i, _)), None) = (at.next(), at.next()) else {
+        return false;
+    };
+    bindings(&def.body[i + 1..], var).0 == 0 && !bindings(&def.body, var).1
 }
 
 /// The source of a module name's expression.
@@ -863,7 +1305,7 @@ fn module_expr_text(env: &dyn SimEnv, full: &str) -> Option<String> {
 /// An expression whose value nothing can change: a call of `type`,
 /// `object`, `frozenset` or `re.compile`, or a tuple of literals.
 fn immutable_expr(text: &str) -> bool {
-    let Ok(parsed) = ruff_python_parser::parse_expression(text) else {
+    let Some(parsed) = crate::languages::python::nesting::parse_expression(text) else {
         return false;
     };
     fn literal(e: &Expr) -> bool {
@@ -945,4 +1387,11 @@ fn is_identifier(s: &str) -> bool {
     !s.is_empty()
         && s.chars().all(|c| c.is_alphanumeric() || c == '_')
         && !s.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Whether something at import time changes module-level name `full`
+/// (also only attributes stored on it, which the two versions may store
+/// differently).
+fn changed_at_import(e: &crate::languages::python::enums::EnumIndex, full: &str) -> bool {
+    e.module_changed.contains(full) || e.module_stored.contains_key(full)
 }

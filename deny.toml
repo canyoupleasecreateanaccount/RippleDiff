@@ -29,3 +29,20 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # PyCG 2.0 is pinned to an exact commit (ADR 0001).
 allow-git = ["https://github.com/vitsalis/PyCG"]
+
+# `cargo deny check advisories` runs in the Audit workflow, not in CI.
+[advisories]
+yanked = "deny"
+# serde_json 1.0.154 is pinned (`=1.0.154`) by pycg-stubs, a dependency of
+# pycg-analysis at a fixed revision. The first two advisories are in code
+# that only exists with serde_json's `raw_value` feature, which nothing here
+# enables; drop them once PyCG allows serde_json 1.0.157 or later.
+# RUSTSEC-2026-0659 needs JSON text deserialized straight into a map with
+# `bool` keys; neither RippleDiff nor its dependents on serde_json
+# (pycg-stubs, jsonschema, referencing) have such a map, and no fixed
+# version exists yet.
+ignore = [
+    { id = "RUSTSEC-2026-0649", reason = "RawValue only: the raw_value feature is not enabled" },
+    { id = "RUSTSEC-2026-0650", reason = "RawValue only: the raw_value feature is not enabled" },
+    { id = "RUSTSEC-2026-0659", reason = "maps with bool keys only: no such map is deserialized here" },
+]

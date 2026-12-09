@@ -368,6 +368,7 @@ ripplediff-report/
   analysis.json     # canonical model
   report.html       # interactive offline report
   summary.md        # compact Markdown + Mermaid
+  verify-prompt.md  # findings and code as a prompt for a second check by an LLM
 ```
 
 Output directory must not overwrite unrelated files without explicit permission. Exact SHAs, tool versions and completeness recorded in all relevant artifacts. No server or database. JSON may carry necessary slice/source payload only for selected scopes; document size/privacy trade-offs.

@@ -16,6 +16,7 @@ pub mod decimal;
 pub mod enums;
 pub mod eval;
 pub mod flow;
+pub mod level;
 pub mod mutation;
 pub mod paths;
 pub mod regex;
@@ -87,6 +88,8 @@ pub struct PythonSnapshot {
     pub flow: FlowGraph,
     pub(crate) modules: BTreeMap<String, ParsedModule>,
     pub(crate) scopes: Vec<Scope>,
+    /// Symbol -> index of its first scope in `scopes`.
+    pub(crate) scope_index: HashMap<String, usize>,
     pub(crate) enums: enums::EnumIndex,
     /// Callsite id -> symbols of its CALLS targets (functions, classes or
     /// external names such as `<builtin>.min`).
@@ -184,6 +187,9 @@ fn index_defs(
     for (i, stmt) in body.iter().enumerate() {
         path.push(i);
         match stmt {
+            // A declaration for type checkers: the implementation after
+            // it is the function.
+            Stmt::FunctionDef(f) if is_overload_stub(f, &module.ast.body) => {}
             Stmt::FunctionDef(f) => {
                 let base = format!("{scope}.{}", f.name.id);
                 let symbol = unique(&base, seen);
@@ -416,7 +422,14 @@ pub fn effective_body(body: &[Stmt]) -> Vec<&Stmt> {
                     walk(&h.body, module, out);
                     walk(&t.finalbody, module, out);
                 }
-                Stmt::Try(t) if import_guard_succeeds(t) => {
+                // `try: socket_map` / `except NameError: socket_map = {}`:
+                // nothing before binds the name, so the handler runs.
+                Stmt::Try(t) if unbound_name_probe(t, out, module) => {
+                    let ruff_python_ast::ExceptHandler::ExceptHandler(h) = &t.handlers[0];
+                    walk(&h.body, module, out);
+                    walk(&t.finalbody, module, out);
+                }
+                Stmt::Try(t) if import_guard_succeeds(t, module) => {
                     walk(&t.body, module, out);
                     walk(&t.orelse, module, out);
                     walk(&t.finalbody, module, out);
@@ -448,7 +461,7 @@ const PY2_ONLY_NAMES: &[&str] = &[
 /// NameError` (or a bare `except`/`except Exception`): Python 3 runs the
 /// first handler, and nothing after the failing statement.
 fn py2_name_guard(t: &ruff_python_ast::StmtTry) -> bool {
-    use ruff_python_ast::{ExceptHandler, Expr};
+    use ruff_python_ast::Expr;
     if t.handlers.is_empty() || t.is_star || t.body.is_empty() {
         return false;
     }
@@ -464,8 +477,15 @@ fn py2_name_guard(t: &ruff_python_ast::StmtTry) -> bool {
         Stmt::Assign(a) => py2(&a.value),
         _ => false,
     };
+    fails && catches_name_error(t)
+}
+
+/// The first handler of `t` catches `NameError` (or is bare, or catches
+/// `Exception`/`BaseException`).
+fn catches_name_error(t: &ruff_python_ast::StmtTry) -> bool {
+    use ruff_python_ast::{ExceptHandler, Expr};
     let ExceptHandler::ExceptHandler(h) = &t.handlers[0];
-    let catches = match h.type_.as_deref() {
+    match h.type_.as_deref() {
         None => true,
         Some(Expr::Name(n)) => matches!(n.id.as_str(), "NameError" | "Exception" | "BaseException"),
         Some(Expr::Tuple(tu)) => tu
@@ -473,13 +493,131 @@ fn py2_name_guard(t: &ruff_python_ast::StmtTry) -> bool {
             .iter()
             .any(|e| matches!(e, Expr::Name(n) if n.id.as_str() == "NameError")),
         _ => false,
+    }
+}
+
+/// `try: name` (the whole body) with a first handler that catches
+/// `NameError`, where `name` is no builtin, no statement run before
+/// (`before`) binds it, and nothing in the module binds it otherwise
+/// (`global name`, `globals()`, `exec`, a star import): reading it raises
+/// `NameError`, so the handler runs.
+fn unbound_name_probe(t: &ruff_python_ast::StmtTry, before: &[&Stmt], module: &[Stmt]) -> bool {
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    use ruff_python_ast::{Expr, ExprContext};
+    if t.handlers.is_empty() || t.is_star || !t.orelse.is_empty() {
+        return false;
+    }
+    let [Stmt::Expr(e)] = t.body.as_slice() else {
+        return false;
     };
-    fails && catches
+    let Expr::Name(n) = &*e.value else {
+        return false;
+    };
+    let name = n.id.as_str();
+    if eval::PY_BUILTIN_NAMES.contains(&name)
+        || (name.starts_with("__") && name.ends_with("__"))
+        || !catches_name_error(t)
+    {
+        return false;
+    }
+    // Anything that may bind the name at import time.
+    struct Binds<'n> {
+        name: &'n str,
+        nested: bool,
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for Binds<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Global(g) if g.names.iter().any(|n| n.id.as_str() == self.name) => {
+                    self.found = true;
+                }
+                Stmt::Import(i) => {
+                    self.found |= !self.nested
+                        && i.names.iter().any(|a| {
+                            a.asname.as_ref().map_or_else(
+                                || a.name.id.split('.').next().unwrap_or(""),
+                                |n| n.id.as_str(),
+                            ) == self.name
+                        });
+                }
+                Stmt::ImportFrom(f) => {
+                    self.found |= f.names.iter().any(|a| {
+                        a.name.id.as_str() == "*"
+                            || (!self.nested
+                                && a.asname.as_ref().unwrap_or(&a.name).id.as_str() == self.name)
+                    });
+                }
+                Stmt::FunctionDef(f) => {
+                    self.found |= !self.nested && f.name.id.as_str() == self.name;
+                    // Only `global name` counts inside a function.
+                    let outer = std::mem::replace(&mut self.nested, true);
+                    walk_stmt(self, stmt);
+                    self.nested = outer;
+                    return;
+                }
+                Stmt::ClassDef(c) => {
+                    self.found |= !self.nested && c.name.id.as_str() == self.name;
+                    let outer = std::mem::replace(&mut self.nested, true);
+                    walk_stmt(self, stmt);
+                    self.nested = outer;
+                    return;
+                }
+                Stmt::Try(t) if !self.nested => {
+                    for h in &t.handlers {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
+                        self.found |= h.name.as_ref().is_some_and(|n| n.id.as_str() == self.name);
+                    }
+                }
+                Stmt::Match(_) if !self.nested => self.found = true,
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Name(n)
+                    if !self.nested
+                        && n.ctx == ExprContext::Store
+                        && n.id.as_str() == self.name =>
+                {
+                    self.found = true;
+                }
+                Expr::Call(c)
+                    if matches!(&*c.func, Expr::Name(f)
+                        if matches!(f.id.as_str(), "globals" | "vars" | "locals" | "exec" | "eval" | "setattr")) =>
+                {
+                    self.found = true;
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    // Bindings anywhere in the module: `global name` in a function, or a
+    // dynamic binding.
+    let mut v = Binds {
+        name,
+        nested: true,
+        found: false,
+    };
+    for st in module {
+        v.visit_stmt(st);
+    }
+    if v.found {
+        return false;
+    }
+    // Module-level bindings run before the probe.
+    v.nested = false;
+    for st in before {
+        v.visit_stmt(st);
+    }
+    !v.found
 }
 
 /// `try:` with only imports and simple assignments, handled by `except
 /// ImportError` (or `ModuleNotFoundError`), whose imports cannot fail.
-fn import_guard_succeeds(t: &ruff_python_ast::StmtTry) -> bool {
+fn import_guard_succeeds(t: &ruff_python_ast::StmtTry, module: &[Stmt]) -> bool {
     use ruff_python_ast::{ExceptHandler, Expr};
     if t.handlers.is_empty() || t.is_star {
         return false;
@@ -497,33 +635,64 @@ fn import_guard_succeeds(t: &ruff_python_ast::StmtTry) -> bool {
         let top = name.split('.').next().unwrap_or(name);
         stdlib_names::STDLIB_MODULES.contains(&top)
     };
-    let mut any_import = false;
-    for st in &t.body {
-        match st {
-            Stmt::Import(i) => {
-                any_import = true;
-                if !i.names.iter().all(|a| stdlib(a.name.id.as_str())) {
-                    return false;
+    // Statements whose imports cannot fail, with the version checks among
+    // them decided (`if sys.version_info >= (3, 11): import tomllib`).
+    fn sure(
+        stmts: &[Stmt],
+        module: &[Stmt],
+        stdlib: &dyn Fn(&str) -> bool,
+        any_import: &mut bool,
+    ) -> bool {
+        for st in stmts {
+            match st {
+                Stmt::Import(i) => {
+                    *any_import = true;
+                    if !i.names.iter().all(|a| stdlib(a.name.id.as_str())) {
+                        return false;
+                    }
                 }
-            }
-            Stmt::ImportFrom(f) => {
-                any_import = true;
-                let ok = f.level > 0 || f.module.as_ref().is_some_and(|m| stdlib(m.id.as_str()));
-                if !ok || f.names.iter().any(|a| a.name.id.as_str() == "*") {
-                    return false;
+                Stmt::ImportFrom(f) => {
+                    *any_import = true;
+                    let ok =
+                        f.level > 0 || f.module.as_ref().is_some_and(|m| stdlib(m.id.as_str()));
+                    if !ok || f.names.iter().any(|a| a.name.id.as_str() == "*") {
+                        return false;
+                    }
                 }
+                Stmt::If(s) => match taken_branch(s, module) {
+                    Some(Some(b)) => {
+                        if !sure(b, module, stdlib, any_import) {
+                            return false;
+                        }
+                    }
+                    Some(None) => {}
+                    None => return false,
+                },
+                Stmt::Assign(_) | Stmt::AnnAssign(_) | Stmt::Pass(_) => {}
+                _ => return false,
             }
-            Stmt::Assign(_) | Stmt::AnnAssign(_) | Stmt::Pass(_) => {}
-            _ => return false,
         }
+        true
     }
-    handles_import && any_import
+    let mut any_import = false;
+    handles_import && sure(&t.body, module, &stdlib, &mut any_import) && any_import
 }
 
 /// The block of `s` that Python 3 runs when every test up to it is a
 /// version check: `Some(Some(block))`, `Some(None)` when no branch runs,
 /// `None` when a test is not decidable.
 fn taken_branch<'a>(s: &'a ruff_python_ast::StmtIf, module: &[Stmt]) -> Option<Option<&'a [Stmt]>> {
+    // `if __name__ == "__main__":` does not run when the module is imported.
+    if let Some(main) = main_guard(&s.test) {
+        if !main {
+            return Some(Some(&s.body));
+        }
+        return match s.elif_else_clauses.first() {
+            None => Some(None),
+            Some(c) if c.test.is_none() => Some(Some(&c.body)),
+            Some(_) => None,
+        };
+    }
     if version_truth(&s.test, module, 0)? {
         return Some(Some(&s.body));
     }
@@ -535,6 +704,26 @@ fn taken_branch<'a>(s: &'a ruff_python_ast::StmtIf, module: &[Stmt]) -> Option<O
         }
     }
     Some(None)
+}
+
+/// `Some(true)` for `__name__ == "__main__"`, `Some(false)` for
+/// `__name__ != "__main__"` (either side first), `None` for anything else.
+fn main_guard(e: &ruff_python_ast::Expr) -> Option<bool> {
+    use ruff_python_ast::{CmpOp, Expr};
+    let Expr::Compare(c) = e else { return None };
+    let ([op], [left, right]) = (&*c.ops, &*c.operands) else {
+        return None;
+    };
+    let is_name = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == "__name__");
+    let is_main = |e: &Expr| matches!(e, Expr::StringLiteral(s) if s.value.to_str() == "__main__");
+    if !((is_name(left) && is_main(right)) || (is_main(left) && is_name(right))) {
+        return None;
+    }
+    match op {
+        CmpOp::Eq => Some(true),
+        CmpOp::NotEq => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether `e` is true on Python 3.8 or later, for the version checks
@@ -764,6 +953,58 @@ pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u
         }
         _ => None,
     }
+}
+
+/// Whether `def` is a `typing.overload` stub: `@overload` or
+/// `@typing.overload` where the module imports that name from `typing` or
+/// `typing_extensions`. Python replaces such a declaration by the
+/// definition that follows it, and calling one that has no implementation
+/// raises `NotImplementedError`.
+fn is_overload_stub(def: &ruff_python_ast::StmtFunctionDef, module_body: &[Stmt]) -> bool {
+    use ruff_python_ast::Expr;
+    fn imported(body: &[Stmt], found: &dyn Fn(&Stmt) -> bool) -> bool {
+        body.iter().any(|s| match s {
+            Stmt::Import(_) | Stmt::ImportFrom(_) => found(s),
+            Stmt::If(i) => {
+                imported(&i.body, found)
+                    || i.elif_else_clauses.iter().any(|c| imported(&c.body, found))
+            }
+            Stmt::Try(t) => {
+                imported(&t.body, found)
+                    || imported(&t.orelse, found)
+                    || imported(&t.finalbody, found)
+                    || t.handlers.iter().any(|h| {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
+                        imported(&h.body, found)
+                    })
+            }
+            _ => false,
+        })
+    }
+    let typing = |m: &str| matches!(m, "typing" | "typing_extensions");
+    def.decorator_list.iter().any(|d| match &d.expression {
+        Expr::Name(n) if n.id.as_str() == "overload" => imported(module_body, &|s| {
+            matches!(s, Stmt::ImportFrom(i)
+            if i.level == 0
+                && i.module.as_ref().is_some_and(|m| typing(m.id.as_str()))
+                && i.names.iter().any(|a| {
+                    a.name.id.as_str() == "overload"
+                        && a.asname.as_ref().is_none_or(|n| n.id.as_str() == "overload")
+                }))
+        }),
+        Expr::Attribute(a) if a.attr.id.as_str() == "overload" => match a.value.as_ref() {
+            Expr::Name(m) => imported(module_body, &|s| {
+                matches!(s, Stmt::Import(i)
+                if i.names.iter().any(|a| {
+                    typing(a.name.id.as_str())
+                        && a.asname.as_ref().map_or(a.name.id.as_str(), |n| n.id.as_str())
+                            == m.id.as_str()
+                }))
+            }),
+            _ => false,
+        },
+        _ => false,
+    })
 }
 
 fn unique(base: &str, seen: &mut HashMap<String, u32>) -> String {
@@ -1020,19 +1261,527 @@ fn diag(
     }
 }
 
+/// A nesting limit checked on source text before it is parsed.
+///
+/// The parser recurses per nested bracket and prefix operator, and every
+/// pass after it (cloning statements for fingerprints, the flow, enum and
+/// mutation visitors, the evaluator, dropping the tree) recurses per level
+/// of the syntax tree. A file under the size limit can nest hundreds of
+/// thousands of levels (`((((x))))`, `x + x + ...`, `x.a.a.a`, `----x`),
+/// which overflowed the stack and aborted the whole run. The check reads the
+/// token stream in a loop, so it needs no stack itself and also covers text
+/// that the parser would reject while recursing.
+pub mod nesting {
+    use ruff_python_ast::token::TokenKind;
+    use ruff_python_parser::{Mode, lexer};
+
+    /// Deepest nesting accepted, counted as described at [`within_limit`].
+    ///
+    /// CPython itself refuses more than 200 nested brackets ("too many
+    /// nested parentheses") and more than 100 indentation levels, so no
+    /// program that runs is refused for its brackets or blocks. Operator
+    /// chains count against the same limit; CPython accepts a few thousand
+    /// there, so a source with more than 200 chained operators in one
+    /// expression is skipped although Python would run it.
+    ///
+    /// The number is bounded by the evaluator, which needs about 4 KB of
+    /// stack per level and repeats that for every active simulated call (up
+    /// to 200 with a scenario's `max_depth`): measured, 199 nested calls of
+    /// a function that recurses 200 deep need 155 MB, a third of the
+    /// analysis thread's stack. The parser and the static passes need under
+    /// 2 KB per level.
+    pub const MAX_NESTING: u32 = 200;
+
+    /// One bracket pair, or the statement outside all brackets.
+    #[derive(Default)]
+    struct Group {
+        /// Nesting tokens in the current comma-separated element.
+        ops: u32,
+        /// Nesting tokens whose operand runs past commas (`yield a, b`).
+        kept: u32,
+        /// Deepest content of a bracket closed in the current element.
+        inner: u32,
+        /// Deepest element finished so far.
+        deepest: u32,
+        /// `lambda` parameter lists still open. Until its `:` a lambda is
+        /// not over at a comma, and the parser goes on to its body even
+        /// past a `;` or the end of the line when the `:` is missing.
+        lambda_params: u32,
+    }
+
+    impl Group {
+        /// Ends the current element; returns what it added to the path.
+        fn end_element(&mut self) -> u32 {
+            self.deepest = self.deepest.max(self.kept + self.ops + self.inner);
+            self.inner = 0;
+            std::mem::take(&mut self.ops)
+        }
+    }
+
+    /// Whether `source` nests at most [`MAX_NESTING`] levels.
+    ///
+    /// The count is an upper bound of the depth of the syntax tree, up to a
+    /// small constant factor: one level per enclosing block, per enclosing
+    /// bracket, and per operator or prefix keyword in the same
+    /// comma-separated element of each enclosing bracket (a chain such as
+    /// `a + b + c` or `a.b.c` nests once per operator). Elements of a list,
+    /// call or tuple are siblings, so the count restarts at each comma.
+    /// `and`, `or` and comparisons are not counted: their chains are flat in
+    /// the tree and the parser reads them in a loop.
+    pub fn within_limit(source: &str) -> bool {
+        !exceeds(source, MAX_NESTING)
+    }
+
+    /// Parses `text` as one expression; `None` when it is not one or nests
+    /// more than [`MAX_NESTING`] levels.
+    ///
+    /// Text that the repository controls (a string annotation, the text of a
+    /// default value, a decorator argument) is parsed this way, so a deeply
+    /// nested string is skipped like a deeply nested file.
+    pub fn parse_expression(
+        text: &str,
+    ) -> Option<ruff_python_parser::Parsed<ruff_python_ast::ModExpression>> {
+        if !within_limit(text) {
+            return None;
+        }
+        ruff_python_parser::parse_expression(text).ok()
+    }
+
+    fn exceeds(source: &str, max: u32) -> bool {
+        let mut lexer = lexer::lex(source, Mode::Module);
+        let mut groups = vec![Group::default()];
+        let mut indent = 0u32;
+        // Indentation plus the nesting tokens of every open element.
+        let mut path = 0u32;
+        // Tokens are at least one byte, except a dedent or the newline the
+        // lexer adds at the end, which are fewer than the bytes. The bound
+        // only guards against a lexer that stops making progress.
+        for _ in 0..source.len().saturating_mul(2).saturating_add(16) {
+            let kind = lexer.next_token();
+            let open = groups.len() - 1;
+            let statement_lambda_params = groups[0].lambda_params;
+            let top = &mut groups[open];
+            match kind {
+                TokenKind::EndOfFile => return false,
+                TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => {
+                    // A bracket nests its content one level below the
+                    // element it is in (a call, a subscript, a display).
+                    top.ops += 1;
+                    path += 1;
+                    groups.push(Group::default());
+                }
+                TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace if open > 0 => {
+                    path -= top.end_element() + top.kept;
+                    let deepest = top.deepest;
+                    groups.pop();
+                    let outer = &mut groups[open - 1];
+                    outer.inner = outer.inner.max(deepest);
+                }
+                TokenKind::Comma if top.lambda_params == 0 => path -= top.end_element(),
+                // A statement ends: nothing but blocks spans it. (The lexer
+                // gives a newline inside brackets another kind.)
+                TokenKind::Newline if statement_lambda_params == 0 => {
+                    groups.truncate(1);
+                    groups[0] = Group::default();
+                    path = indent;
+                }
+                TokenKind::Semi if open == 0 && top.lambda_params == 0 => {
+                    *top = Group::default();
+                    path = indent;
+                }
+                TokenKind::Indent => {
+                    indent += 1;
+                    path += 1;
+                }
+                TokenKind::Dedent if indent > 0 => {
+                    indent -= 1;
+                    path = path.saturating_sub(1);
+                }
+                TokenKind::Colon => top.lambda_params = top.lambda_params.saturating_sub(1),
+                TokenKind::Lambda => {
+                    top.lambda_params += 1;
+                    top.ops += 1;
+                    path += 1;
+                }
+                TokenKind::Yield => {
+                    top.kept += 1;
+                    path += 1;
+                }
+                // Operators and keywords that nest their operand: binary and
+                // unary operators, attribute access, and the prefixes the
+                // parser follows by recursion (also in text it rejects, such
+                // as `async async async`).
+                TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::DoubleSlash
+                | TokenKind::Percent
+                | TokenKind::At
+                | TokenKind::DoubleStar
+                | TokenKind::LeftShift
+                | TokenKind::RightShift
+                | TokenKind::Amper
+                | TokenKind::Vbar
+                | TokenKind::CircumFlex
+                | TokenKind::Tilde
+                | TokenKind::Dot
+                | TokenKind::ColonEqual
+                | TokenKind::Not
+                | TokenKind::Await
+                | TokenKind::Async
+                | TokenKind::If => {
+                    top.ops += 1;
+                    path += 1;
+                }
+                _ => {}
+            }
+            if path + groups[groups.len() - 1].inner > max {
+                return true;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The count for a source: the smallest limit it passes.
+        fn nesting(source: &str) -> u32 {
+            let (mut refused, mut passed) = (0, 100_000);
+            assert!(!exceeds(source, passed));
+            if !exceeds(source, 0) {
+                return 0;
+            }
+            while passed - refused > 1 {
+                let middle = refused + (passed - refused) / 2;
+                if exceeds(source, middle) {
+                    refused = middle;
+                } else {
+                    passed = middle;
+                }
+            }
+            passed
+        }
+
+        #[test]
+        fn ordinary_code_is_shallow() {
+            assert_eq!(nesting("x = 1\n"), 0);
+            assert_eq!(nesting("x = a + b\n"), 1);
+            assert_eq!(nesting("x = f(a, b)\n"), 1);
+            assert_eq!(nesting("x = f(a.b, c.d, e.f.g)\n"), 3);
+            // A block, a call and an operator in an argument.
+            assert_eq!(nesting("def f(x):\n    return g(x + 1, 2)\n"), 3);
+            // Two blocks and a call; the count starts again after them.
+            let nested = "def f():\n    if x:\n        return g(1)\n";
+            assert_eq!(nesting(nested), 3);
+            assert_eq!(nesting(&format!("{nested}y = [0]\n{nested}")), 3);
+        }
+
+        #[test]
+        fn siblings_do_not_add_up() {
+            let list = format!("x = [{}]\n", "a.b, ".repeat(5_000));
+            assert_eq!(nesting(&list), 2);
+            let lines = "x = a.b + c\n".repeat(5_000);
+            assert_eq!(nesting(&lines), 2);
+            let statements = format!("x = a.b + c{}\n", "; x = a.b + c".repeat(5_000));
+            assert_eq!(nesting(&statements), 2);
+            let calls = format!("x = [{}]\n", "f(a)(b)[c], ".repeat(5_000));
+            assert_eq!(nesting(&calls), 4);
+            // Flat in the tree, and read by the parser in a loop.
+            assert_eq!(nesting(&format!("x = {}a\n", "a or ".repeat(5_000))), 0);
+            assert_eq!(nesting(&format!("x = {}a\n", "a < ".repeat(5_000))), 0);
+            assert_eq!(nesting(&format!("x = ({}'a')\n", "'a' ".repeat(5_000))), 1);
+            let elifs = format!("if a:\n    pass\n{}", "elif a:\n    pass\n".repeat(5_000));
+            assert_eq!(nesting(&elifs), 1);
+        }
+
+        #[test]
+        fn every_deep_shape_is_counted() {
+            let n = 1_000;
+            let shapes = [
+                format!("x = {}a{}\n", "(".repeat(n), ")".repeat(n)),
+                format!("x = {}a{}\n", "[".repeat(n), "]".repeat(n)),
+                format!("x = {}a{}\n", "{".repeat(n), "}".repeat(n)),
+                format!("x = {}a{}\n", "f(".repeat(n), ")".repeat(n)),
+                format!("x = a{}\n", "[0]".repeat(n)),
+                format!("x = a{}\n", "()".repeat(n)),
+                format!("x = a{}\n", ".b".repeat(n)),
+                format!("x = {}1\n", "a + ".repeat(n)),
+                format!("x = {}1\n", "a ** ".repeat(n)),
+                format!("x = {}a\n", "-".repeat(n)),
+                format!("x = {}a\n", "not ".repeat(n)),
+                format!("x = {}a\n", "await ".repeat(n)),
+                format!("x = {}a\n", "lambda: ".repeat(n)),
+                format!("x = {}a\n", "lambda b, c: ".repeat(n)),
+                format!("x = {}a\n", "lambda b=1, *c: ".repeat(n)),
+                format!("x = {}1\n", "a if b else ".repeat(n)),
+                format!("x = [{}a{}]\n", "*[".repeat(n), "]".repeat(n)),
+                format!("x = {}a{}\n", "f\"{".repeat(n), "}\"".repeat(n)),
+                format!("x = {}0{}\n", "(0, ".repeat(n), ")".repeat(n)),
+                format!("{}def f(): pass\n", "async ".repeat(n)),
+                // Text the parser rejects still makes it recurse.
+                format!("x = {}a\n", "(".repeat(n)),
+                format!("x = {}\n", "[-".repeat(n)),
+            ];
+            for source in &shapes {
+                let head: String = source.chars().take(24).collect();
+                assert!(nesting(source) >= n as u32, "{head}");
+                assert!(!within_limit(source), "{head}");
+            }
+            let mut blocks = String::new();
+            for depth in 0..n {
+                blocks.push_str(&format!("{}if a:\n", " ".repeat(depth)));
+            }
+            blocks.push_str(&format!("{}pass\n", " ".repeat(n)));
+            assert_eq!(nesting(&blocks), n as u32);
+        }
+
+        #[test]
+        fn depth_adds_across_brackets() {
+            // 100 brackets, each holding a chain of 4 operators before the
+            // next bracket: the inner brackets are below those operators.
+            let source = format!(
+                "x = {}a{}\n",
+                "(a + a + a + a + ".repeat(100),
+                ")".repeat(100)
+            );
+            assert_eq!(nesting(&source), 500);
+            // The same operators after each bracket closes: still above it.
+            let source = format!(
+                "x = {}a{}\n",
+                "(".repeat(100),
+                " + a + a + a + a)".repeat(100)
+            );
+            assert_eq!(nesting(&source), 500);
+        }
+
+        #[test]
+        fn the_limit_is_inclusive() {
+            let parens = |n: usize| format!("x = {}a{}\n", "(".repeat(n), ")".repeat(n));
+            assert!(within_limit(&parens(MAX_NESTING as usize)));
+            assert!(!within_limit(&parens(MAX_NESTING as usize + 1)));
+        }
+
+        #[test]
+        fn broken_text_is_checked_without_a_panic() {
+            for source in [
+                "",
+                ")))]]]}}}",
+                "x = (\n",
+                "x = '''unterminated",
+                "x = f'{a",
+                "\tif x:\n  y\n z\n",
+                "lambda lambda lambda , , , : : :",
+                "\u{0}\u{feff}$?`",
+            ] {
+                assert!(within_limit(source), "{source:?}");
+            }
+        }
+
+        /// Depth of the tree the parser builds, counted in nodes.
+        fn tree_depth(source: &str) -> usize {
+            use ruff_python_ast::AnyNodeRef;
+            use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
+            #[derive(Default)]
+            struct Depth {
+                now: usize,
+                deepest: usize,
+            }
+            impl<'a> SourceOrderVisitor<'a> for Depth {
+                fn enter_node(&mut self, _: AnyNodeRef<'a>) -> TraversalSignal {
+                    self.now += 1;
+                    self.deepest = self.deepest.max(self.now);
+                    TraversalSignal::Traverse
+                }
+                fn leave_node(&mut self, _: AnyNodeRef<'a>) {
+                    self.now -= 1;
+                }
+            }
+            let parsed = ruff_python_parser::parse_unchecked(
+                source,
+                ruff_python_parser::ParseOptions::from(Mode::Module),
+            );
+            let mut depth = Depth::default();
+            AnyNodeRef::from(parsed.syntax()).visit_source_order(&mut depth);
+            depth.deepest
+        }
+
+        /// The count is taken from tokens, the stack is used per tree node,
+        /// and the parser also builds trees from text it rejects (a lambda
+        /// without `:` takes the following lines as its parameters). So
+        /// repeat every single token and every pair of tokens 1500 times in
+        /// several places: whatever the limit accepts must give a shallow
+        /// tree. This fails when a token that nests is not counted, or when
+        /// the count restarts at a separator that the parser reads past.
+        #[test]
+        fn accepted_token_chains_give_shallow_trees() {
+            const WORDS: &[&str] = &[
+                "x",
+                "1",
+                ",",
+                ";",
+                ":",
+                "=",
+                ".",
+                "\n",
+                "\n    ",
+                "\\\n",
+                "+",
+                "-",
+                "*",
+                "**",
+                "@",
+                "|",
+                "<",
+                "->",
+                ":=",
+                "and",
+                "or",
+                "not",
+                "in",
+                "is",
+                "if",
+                "else",
+                "elif",
+                "for",
+                "lambda",
+                "yield",
+                "yield from",
+                "await",
+                "async",
+                "with",
+                "as",
+                "import",
+                "from",
+                "def",
+                "class",
+                "del",
+                "return",
+                "match",
+                "case",
+                "type",
+                "f'{x",
+                "x,",
+                "x:",
+                "x =",
+            ];
+            let contexts = |chain: &str| {
+                [
+                    format!("{chain}\n"),
+                    format!("x = {chain} x\n"),
+                    format!("x = [{chain} x]\n"),
+                    format!("def f(x):\n    return {chain} x\n"),
+                    format!("x = lambda {chain} x: 0\n"),
+                    format!("match x:\n    case {chain} x:\n        pass\n"),
+                ]
+            };
+            let check = move || {
+                let mut chains: Vec<String> = Vec::new();
+                for first in WORDS {
+                    chains.push(format!("{first} ").repeat(1_500));
+                    for second in WORDS {
+                        chains.push(format!("{first} {second} ").repeat(1_500));
+                    }
+                }
+                let mut accepted = 0;
+                for chain in &chains {
+                    // A newline followed by a space would start a block.
+                    let chain = chain.replace("\n ", "\n");
+                    for source in contexts(&chain) {
+                        if !within_limit(&source) {
+                            continue;
+                        }
+                        accepted += 1;
+                        let depth = tree_depth(&source);
+                        let head: String = chain.chars().take(40).collect();
+                        // A level of the count is at most a few nodes (a
+                        // call is `Call`, `Arguments`, `Keyword`).
+                        assert!(
+                            depth <= 4 * MAX_NESTING as usize,
+                            "tree depth {depth} for {head:?}"
+                        );
+                    }
+                }
+                // Most chains are flat (`x, x, x`) or short enough to pass.
+                assert!(accepted > 1_000, "{accepted}");
+            };
+            // The parser recurses on what the limit wrongly accepts; give
+            // it room so that the assertion fails, not the stack.
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn(check)
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+}
+
+/// `text` without the directory `dir` in front of the paths it names.
+///
+/// `/` and `\` count as the same separator: on Windows a path can be
+/// written with either, also with both.
+#[cfg(feature = "cli")]
+fn without_dir(text: &str, dir: &str) -> String {
+    // Both separators are one byte, so offsets are the same in `text`.
+    let flat = |s: &str| s.replace('\\', "/");
+    let dir = flat(dir);
+    let dir = dir.trim_end_matches('/');
+    if dir.is_empty() {
+        return text.to_owned();
+    }
+    let prefix = format!("{dir}/");
+    let flat_text = flat(text);
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    while let Some(at) = flat_text[from..].find(&prefix) {
+        out.push_str(&text[from..from + at]);
+        from += at + prefix.len();
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+/// The repository-relative prefix of the files under `source_root`.
+#[cfg(feature = "cli")]
+fn root_prefix(source_root: &str) -> String {
+    match source_root.trim_matches('/') {
+        "" | "." => String::new(),
+        r => format!("{r}/"),
+    }
+}
+
+/// The snapshot files that a later pass may parse itself: under
+/// `source_root` those that [`analyze`] kept (it removes a file it refuses
+/// for its nesting), elsewhere those within the nesting limit.
+#[cfg(feature = "cli")]
+pub fn parseable_files(dir: &Path, files: &[String], source_root: &str) -> Vec<String> {
+    let root_prefix = root_prefix(source_root);
+    files
+        .iter()
+        .filter(|rel| {
+            rel.starts_with(&root_prefix)
+                || std::fs::read_to_string(dir.join(rel))
+                    .is_ok_and(|text| nesting::within_limit(&text))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Analyze one exported snapshot. `files` are repository-relative `.py`
-/// paths; only those under `source_root` are analyzed.
+/// paths; only those under `source_root` are analyzed. A file refused for
+/// its nesting is removed from `dir`, the snapshot's private copy.
 #[cfg(feature = "cli")]
 pub fn analyze(
     dir: &Path,
     files: &[String],
     source_root: &str,
     side: Side,
+    cap: u32,
 ) -> Result<PythonSnapshot> {
-    let root_prefix = match source_root.trim_matches('/') {
-        "" | "." => String::new(),
-        r => format!("{r}/"),
-    };
+    let root_prefix = root_prefix(source_root);
     let mut diagnostics = Vec::new();
     let mut counts = Counts::default();
     let mut modules: BTreeMap<String, ParsedModule> = BTreeMap::new();
@@ -1057,6 +1806,23 @@ pub fn analyze(
                 continue;
             }
         };
+        if !nesting::within_limit(&text) {
+            counts.parse_failures += 1;
+            diagnostics.push(diag(
+                "RD103",
+                Severity::Warning,
+                format!(
+                    "expressions or blocks nested deeper than {} levels; file skipped",
+                    nesting::MAX_NESTING
+                ),
+                side,
+                Some(rel.clone()),
+            ));
+            // PyCG and the sample mining read the snapshot themselves and
+            // follow imports: without the file they cannot parse it either.
+            let _ = std::fs::remove_file(dir.join(rel));
+            continue;
+        }
         match ruff_python_parser::parse_module(&text) {
             Ok(parsed) => {
                 entry_points.push(OsString::from(inside));
@@ -1133,182 +1899,229 @@ pub fn analyze(
     let cwd = dir.join(source_root);
     let mut graph = SnapshotGraph::default();
     if !entry_points.is_empty() {
-        let request = Request {
-            entry_points,
-            package: Some(OsString::from(".")),
-            cap: Cap::Objects(pycg_analysis::CAP_DEFAULT_OBJECTS.into()),
-            order: Order::Canonical,
-        };
-        let mut warnings = Vec::new();
-        // An internal assertion of PyCG on unusual code is an analysis error,
-        // not a crash of the whole run.
-        let analysed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            analyse(&request, &cwd, &mut |w| {
-                warnings.push(w.to_string_lossy().into_owned())
-            })
-        }))
-        .map_err(|p| {
-            let msg = p
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-                .unwrap_or_default();
-            let first = msg.lines().next().unwrap_or("").to_owned();
-            anyhow!(
-                "call graph analysis failed ({}): PyCG stopped on an internal error: {first}",
-                side.name()
-            )
-        })?
-        .map_err(|e| anyhow!("call graph analysis failed ({}): {e}", side.name()))?;
-        // Paths relative to the snapshot, not its temporary checkout.
-        let prefix = format!("{}/", dir.display());
-        for w in warnings {
-            let w = w.replace(&prefix, "");
-            diagnostics.push(diag(
-                "RD301",
-                Severity::Warning,
-                format!("PyCG: {w}"),
-                side,
-                None,
-            ));
-        }
-        let results = analysed.results;
-        let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
-        for (symbol, c) in &callables {
-            nodes.insert(
-                c.id.clone(),
-                Node {
-                    id: c.id.clone(),
-                    kind: c.kind,
-                    language: "python",
-                    symbol: symbol.clone(),
-                    source: c.span.clone(),
-                    function: None,
-                    label: None,
-                    expression: None,
-                },
-            );
-        }
-        let mut edges: BTreeMap<String, Edge> = BTreeMap::new();
-        // Callsite id -> the PyCG site that owns it.
-        let mut callsite_ids: HashMap<String, String> = HashMap::new();
-        let mut unresolved = Vec::new();
-
-        // Resolve a PyCG site to (caller id, callsite).
-        let locate = |site: &str, construct: &Construct| -> Option<(String, Callsite)> {
-            let (module_name, start, end) = parse_site(site)?;
-            let module = modules.get(&module_name)?;
-            let range = TextRange::new(
-                module.offset(start.0, start.1)?,
-                module.offset(end.0, end.1)?,
-            );
-            let scope = scopes
-                .iter()
-                .filter(|s| s.module == module_name && s.body.contains_range(range))
-                .min_by_key(|s| s.body.len());
-            let (caller_symbol, root) = match scope {
-                Some(s) => (s.symbol.clone(), scope_root(&module.ast, s)?),
-                None => (module_name.clone(), AnyNodeRef::from(&module.ast)),
+        'pycg: {
+            let request = Request {
+                entry_points,
+                package: Some(OsString::from(".")),
+                cap: Cap::Objects(cap.into()),
+                order: Order::Canonical,
             };
-            let is_call = matches!(construct, Construct::Call);
-            let path = paths::find_path(root, range, &|n| {
-                !is_call || matches!(n, AnyNodeRef::ExprCall(_))
+            let mut warnings = Vec::new();
+            // An internal assertion of PyCG on unusual code is an analysis error,
+            // not a crash of the whole run.
+            let analysed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                analyse(&request, &cwd, &mut |w| {
+                    warnings.push(w.to_string_lossy().into_owned())
+                })
+            }))
+            .map_err(|p| {
+                let msg = p
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                    .unwrap_or_default();
+                let first = msg.lines().next().unwrap_or("").to_owned();
+                anyhow!(
+                    "call graph analysis failed ({}): PyCG stopped on an internal error: {first}",
+                    side.name()
+                )
             })
-            .unwrap_or_else(|| "?".into());
-            let kind = construct_name(construct);
-            let mut id = format!("{}:call:{caller_symbol}@{path}", side.prefix());
-            if let Some(role) = kind.strip_prefix("implicit:") {
-                id.push_str(&format!("#implicit:{role}"));
-            }
-            let caller_id = callables.get(&caller_symbol).map(|c| c.id.clone())?;
-            Some((
-                caller_id,
-                Callsite {
-                    id,
-                    source: Some(module.span(range)),
-                    construct: kind,
-                },
-            ))
-        };
-
-        for edge in &results.site_edges {
-            let Some((caller_id, mut callsite)) = locate(&edge.site, &edge.construct) else {
+            .and_then(|r| {
+                r.map_err(|e| anyhow!("call graph analysis failed ({}): {e}", side.name()))
+            });
+            // PyCG stopped on an internal error: the snapshot goes on without
+            // call relations, and the analysis says it is partial.
+            let analysed = match analysed {
+                Ok(a) => a,
+                Err(e) => {
+                    diagnostics.push(diag(
+                        "RD303",
+                        Severity::Warning,
+                        format!("{e}; call relations of this snapshot are not known"),
+                        side,
+                        None,
+                    ));
+                    counts.call_graph_failed = true;
+                    break 'pycg;
+                }
+            };
+            // Paths relative to the snapshot, not its temporary checkout.
+            let checkout = dir.display().to_string();
+            for w in warnings {
+                let w = without_dir(&w, &checkout);
                 diagnostics.push(diag(
-                    "RD302",
+                    "RD301",
                     Severity::Warning,
-                    format!("call site {} could not be mapped to source", edge.site),
+                    format!("PyCG: {w}"),
                     side,
                     None,
                 ));
-                continue;
-            };
-            callsite.id = claim(&mut callsite_ids, callsite.id, &edge.site);
-            let mut targets: Vec<String> = Vec::new();
-            for callee in &edge.callees {
-                match groups.get(callee) {
-                    Some(defs) => targets.extend(defs.iter().map(|s| callables[s].id.clone())),
-                    None => {
-                        let id = format!("{}:ext:{callee}", side.prefix());
-                        nodes.entry(id.clone()).or_insert_with(|| Node {
-                            id: id.clone(),
-                            kind: NodeKind::External,
-                            language: "python",
-                            symbol: callee.clone(),
-                            source: None,
-                            function: None,
-                            label: None,
-                            expression: None,
-                        });
-                        targets.push(id);
-                    }
-                }
             }
-            let resolution = if targets.len() == 1 {
-                Resolution::Resolved
-            } else {
-                Resolution::Possible
-            };
-            for to in targets {
-                let id = format!("{}->{to}", callsite.id);
-                edges.insert(
-                    id.clone(),
-                    Edge {
-                        id,
-                        kind: EdgeKind::Calls,
-                        from: caller_id.clone(),
-                        to,
-                        resolution,
-                        callsite: Some(callsite.clone()),
-                        slot: None,
+            let results = analysed.results;
+            let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
+            for (symbol, c) in &callables {
+                nodes.insert(
+                    c.id.clone(),
+                    Node {
+                        id: c.id.clone(),
+                        kind: c.kind,
+                        language: "python",
+                        symbol: symbol.clone(),
+                        source: c.span.clone(),
+                        function: None,
+                        label: None,
+                        expression: None,
                     },
                 );
             }
-        }
-        for u in &results.unresolved {
-            match locate(&u.site, &Construct::Call) {
-                Some((caller, mut callsite)) => {
-                    callsite.id = claim(&mut callsite_ids, callsite.id, &u.site);
-                    unresolved.push(UnresolvedCall {
-                        caller,
-                        callsite,
-                        cause: u.cause.clone(),
-                    });
-                }
-                None => diagnostics.push(diag(
-                    "RD302",
-                    Severity::Warning,
-                    format!("unresolved site {} could not be mapped to source", u.site),
-                    side,
-                    None,
-                )),
+            let mut edges: BTreeMap<String, Edge> = BTreeMap::new();
+            // Callsite id -> the PyCG site that owns it.
+            let mut callsite_ids: HashMap<String, String> = HashMap::new();
+            let mut unresolved = Vec::new();
+
+            let by_path: HashMap<&str, &ParsedModule> =
+                modules.values().map(|m| (m.path.as_str(), m)).collect();
+            // Scopes by module: a large repository has hundreds of thousands
+            // of call sites and tens of thousands of scopes.
+            let mut scopes_of: HashMap<&str, Vec<&Scope>> = HashMap::new();
+            for s in &scopes {
+                scopes_of.entry(s.module.as_str()).or_default().push(s);
             }
+            // Resolve a PyCG site to (caller id, callsite).
+            let locate = |site: &str, construct: &Construct| -> Option<(String, Callsite)> {
+                let (module_name, start, end) = parse_site(site)?;
+                let module = modules.get(&module_name)?;
+                let range = TextRange::new(
+                    module.offset(start.0, start.1)?,
+                    module.offset(end.0, end.1)?,
+                );
+                let scope = scopes_of
+                    .get(module_name.as_str())
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| s.body.contains_range(range))
+                    .min_by_key(|s| s.body.len());
+                let (caller_symbol, root) = match scope {
+                    Some(s) => (s.symbol.clone(), scope_root(&module.ast, s)?),
+                    None => (module_name.clone(), AnyNodeRef::from(&module.ast)),
+                };
+                let is_call = matches!(construct, Construct::Call);
+                let path = paths::find_path(root, range, &|n| {
+                    !is_call || matches!(n, AnyNodeRef::ExprCall(_))
+                })
+                .unwrap_or_else(|| "?".into());
+                let kind = construct_name(construct);
+                let mut id = format!("{}:call:{caller_symbol}@{path}", side.prefix());
+                if let Some(role) = kind.strip_prefix("implicit:") {
+                    id.push_str(&format!("#implicit:{role}"));
+                }
+                let caller_id = callables.get(&caller_symbol).map(|c| c.id.clone())?;
+                Some((
+                    caller_id,
+                    Callsite {
+                        id,
+                        source: Some(module.span(range)),
+                        construct: kind,
+                    },
+                ))
+            };
+
+            for edge in &results.site_edges {
+                let Some((caller_id, mut callsite)) = locate(&edge.site, &edge.construct) else {
+                    diagnostics.push(diag(
+                        "RD302",
+                        Severity::Warning,
+                        format!("call site {} could not be mapped to source", edge.site),
+                        side,
+                        None,
+                    ));
+                    continue;
+                };
+                callsite.id = claim(&mut callsite_ids, callsite.id, &edge.site);
+                let mut targets: Vec<String> = Vec::new();
+                for callee in &edge.callees {
+                    match groups.get(callee) {
+                        Some(defs) => targets.extend(defs.iter().map(|s| callables[s].id.clone())),
+                        None => {
+                            let id = format!("{}:ext:{callee}", side.prefix());
+                            nodes.entry(id.clone()).or_insert_with(|| Node {
+                                id: id.clone(),
+                                kind: NodeKind::External,
+                                language: "python",
+                                symbol: callee.clone(),
+                                source: None,
+                                function: None,
+                                label: None,
+                                expression: None,
+                            });
+                            targets.push(id);
+                        }
+                    }
+                }
+                // PyCG's points-to sets can grow to hundreds of targets for
+                // one call (a decorator factory in datalad gave 858 for every
+                // decorated test): that says nothing about what is called and
+                // made most of the graph. Such a call counts as unresolved.
+                if targets.len() > MAX_CALL_TARGETS {
+                    unresolved.push(UnresolvedCall {
+                        name: called_name(&by_path, &callsite),
+                        caller: caller_id,
+                        cause: format!(
+                            "PyCG gave {} possible targets (more than {MAX_CALL_TARGETS}): too imprecise to follow",
+                            targets.len()
+                        ),
+                        callsite,
+                    });
+                    continue;
+                }
+                let resolution = if targets.len() == 1 {
+                    Resolution::Resolved
+                } else {
+                    Resolution::Possible
+                };
+                for to in targets {
+                    let id = format!("{}->{to}", callsite.id);
+                    edges.insert(
+                        id.clone(),
+                        Edge {
+                            id,
+                            kind: EdgeKind::Calls,
+                            from: caller_id.clone(),
+                            to,
+                            resolution,
+                            callsite: Some(callsite.clone()),
+                            slot: None,
+                        },
+                    );
+                }
+            }
+            for u in &results.unresolved {
+                match locate(&u.site, &Construct::Call) {
+                    Some((caller, mut callsite)) => {
+                        callsite.id = claim(&mut callsite_ids, callsite.id, &u.site);
+                        unresolved.push(UnresolvedCall {
+                            name: called_name(&by_path, &callsite),
+                            caller,
+                            callsite,
+                            cause: u.cause.clone(),
+                        });
+                    }
+                    None => diagnostics.push(diag(
+                        "RD302",
+                        Severity::Warning,
+                        format!("unresolved site {} could not be mapped to source", u.site),
+                        side,
+                        None,
+                    )),
+                }
+            }
+            unresolved.sort_by(|a, b| a.callsite.id.cmp(&b.callsite.id));
+            counts.call_edges = edges.len() as u64;
+            counts.unresolved_calls = unresolved.len() as u64;
+            graph.nodes = nodes.into_values().collect();
+            graph.edges = edges.into_values().collect();
+            graph.unresolved_calls = unresolved;
         }
-        unresolved.sort_by(|a, b| a.callsite.id.cmp(&b.callsite.id));
-        counts.call_edges = edges.len() as u64;
-        counts.unresolved_calls = unresolved.len() as u64;
-        graph.nodes = nodes.into_values().collect();
-        graph.edges = edges.into_values().collect();
-        graph.unresolved_calls = unresolved;
     }
     counts.callables = callables
         .values()
@@ -1339,12 +2152,55 @@ pub fn analyze(
         flow,
         enums,
         modules,
+        scope_index: index_scopes(&scopes),
         scopes,
         call_targets,
         callables,
         diagnostics,
         counts,
     })
+}
+
+/// Most targets one call site may have in the call graph; a site PyCG
+/// resolves to more is reported as unresolved.
+/// The name a call ends in: `predict` for `self.model.predict(x)`, `Foo` for
+/// `Foo()`; none for `fns[i]()` or `(a or b)()`, or a site that is not a call.
+fn called_name(by_path: &HashMap<&str, &ParsedModule>, callsite: &Callsite) -> Option<String> {
+    let span = callsite.source.as_ref()?;
+    let text = by_path.get(span.path.as_str())?.source_at(span)?;
+    let mut depth = 0usize;
+    let mut end = None;
+    for (i, c) in text.char_indices() {
+        match c {
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            '(' if depth == 0 => {
+                end = Some(i);
+                break;
+            }
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let func = text[..end?].trim_end();
+    let name = func.rsplit('.').next()?.trim();
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    ((first.is_alphabetic() || first == '_') && chars.all(|c| c.is_alphanumeric() || c == '_'))
+        .then(|| name.to_owned())
+}
+
+const MAX_CALL_TARGETS: usize = 32;
+
+/// Symbol -> index of its first scope (a lookup per name the evaluator
+/// reads: a scan of every scope was most of the time on large projects).
+pub(crate) fn index_scopes(scopes: &[Scope]) -> HashMap<String, usize> {
+    let mut index = HashMap::with_capacity(scopes.len());
+    for (i, s) in scopes.iter().enumerate() {
+        index.entry(s.symbol.clone()).or_insert(i);
+    }
+    index
 }
 
 impl eval::SimEnv for PythonSnapshot {
@@ -1374,10 +2230,9 @@ impl eval::SimEnv for PythonSnapshot {
         &self.enums
     }
     fn module_of(&self, symbol: &str) -> Option<&str> {
-        self.scopes
-            .iter()
-            .find(|s| s.symbol == symbol)
-            .map(|s| s.module.as_str())
+        self.scope_index
+            .get(symbol)
+            .map(|&i| self.scopes[i].module.as_str())
     }
     fn parsed_module(&self, name: &str) -> Option<&ParsedModule> {
         self.modules.get(name)
@@ -1394,7 +2249,7 @@ impl PythonSnapshot {
         AnyNodeRef<'_>,
         &ParsedModule,
     )> {
-        let scope = self.scopes.iter().find(|s| s.symbol == symbol)?;
+        let scope = &self.scopes[*self.scope_index.get(symbol)?];
         let module = self.modules.get(&scope.module)?;
         let root = scope_root(&module.ast, scope)?;
         match root {
@@ -1404,6 +2259,27 @@ impl PythonSnapshot {
     }
 
     /// Whether a function symbol is defined directly in a class body.
+    /// The `class` statement of a class symbol and its module.
+    pub(crate) fn class(
+        &self,
+        symbol: &str,
+    ) -> Option<(&ruff_python_ast::StmtClassDef, &ParsedModule)> {
+        let scope = &self.scopes[*self.scope_index.get(symbol)?];
+        let module = self.modules.get(&scope.module)?;
+        match scope_root(&module.ast, scope)? {
+            AnyNodeRef::StmtClassDef(c) => Some((c, module)),
+            _ => None,
+        }
+    }
+
+    /// Parsed modules by file path.
+    pub(crate) fn modules_by_path(&self) -> HashMap<&str, &ParsedModule> {
+        self.modules
+            .values()
+            .map(|m| (m.path.as_str(), m))
+            .collect()
+    }
+
     pub(crate) fn is_method(&self, symbol: &str) -> bool {
         let base = symbol.split('#').next().unwrap_or(symbol);
         base.rsplit_once('.')
@@ -1451,6 +2327,7 @@ fn build_flow(
             g.incomplete
                 .insert(scope.symbol.clone(), f.incomplete.clone());
         }
+        g.escapes.extend(f.escapes.iter().cloned());
         let decorator_names: Vec<String> = def
             .decorator_list
             .iter()
@@ -1697,6 +2574,42 @@ fn build_flow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn the_checkout_directory_is_removed_with_either_separator() {
+        let windows = r"C:\Users\ci\AppData\Local\Temp\ripplediff-Ab12";
+        for (text, expected) in [
+            (
+                r"cannot read C:\Users\ci\AppData\Local\Temp\ripplediff-Ab12\pkg\m.py",
+                r"cannot read pkg\m.py",
+            ),
+            (
+                "C:/Users/ci/AppData/Local/Temp/ripplediff-Ab12/pkg/m.py: skipped",
+                "pkg/m.py: skipped",
+            ),
+            (
+                r"C:\Users\ci\AppData\Local\Temp\ripplediff-Ab12/pkg/m.py",
+                "pkg/m.py",
+            ),
+            // Another directory that starts the same way.
+            (
+                r"C:\Users\ci\AppData\Local\Temp\ripplediff-Ab12x\m.py",
+                r"C:\Users\ci\AppData\Local\Temp\ripplediff-Ab12x\m.py",
+            ),
+        ] {
+            assert_eq!(without_dir(text, windows), expected);
+        }
+        assert_eq!(
+            without_dir(
+                "/tmp/ripplediff-Ab12/a.py imports /tmp/ripplediff-Ab12/b/é.py",
+                "/tmp/ripplediff-Ab12/"
+            ),
+            "a.py imports b/é.py"
+        );
+        assert_eq!(without_dir("é: /tmp/d", "/tmp/d"), "é: /tmp/d");
+        assert_eq!(without_dir("a/b", ""), "a/b");
+    }
 
     #[test]
     fn module_names() {

@@ -279,3 +279,521 @@ output and error changes (Qwen-MM-Plugins backends, a new `StealthMode`
 field in Twitch-Channel-Points-Miner's `BetSettings`, UFO's shell receiver)
 are real.
 
+
+## Rerun of all pilots: 1,667 projects, 3,291 commits
+
+Every repository of the earlier pilots, one or two pull-request commits
+each, against the parent commit with `--explore`, 150 s per run. The
+first run found the problems fixed in the changelog under "found by a
+pilot on 1667 repositories"; the second ran the fixed build on the same
+commits.
+
+| | First run | After the fixes |
+|---|---|---|
+| Finished (exit code 0) | 3,204 | 3,244 |
+| Timeouts at 150 s | 78 | 43 |
+| PyCG internal error (exit code 3) | 3 | 0 |
+| Killed (out of memory) | 6 | 3 |
+| UNKNOWN share | 43.0% | 41.2% |
+| UNKNOWN with results that hold outside values | 67.5% | 67.0% |
+| Runs with changes and no exploration | 681 | 641 |
+| Output / error changed cases | 4,770 / 4,114 | 4,731 / 2,741 |
+| Runs with output or error findings | 274 | 269 |
+
+The error changes fell by a third, almost all of it oauthlib's
+`raise self._must_implement(...)`, a false difference. Checked by hand
+after the fixes: lsassy, detect-secrets, youtu, AutoCVE and
+gaussian-splatting show real changes; FinRobot, lnbits and an arxiv slice
+were false and are fixed. The remaining problems (memory of the static
+phase, timeouts, the time budget, doubtful findings) are in
+[BACKLOG.md](BACKLOG.md).
+
+Three runs needed more memory than the pilot gave: datalad, where PyCG
+gave 858 possible targets for every decorated test and the report was
+2.3 GB (88 MB after the target cap), and openmed and GPTQModel (about
+50 MB of Python each), which needed 7.5 to 12.8 GB: PyCG and the
+indexed commits themselves. With `--pycg-cap auto` and a faster mapping
+of call sites both finish in under four minutes in about 7 GB.
+
+## Seventh pilot: 100 FastAPI and ML projects, 200 commits
+
+An outside review said RippleDiff fits FastAPI services and ML code
+poorly: framework dependencies and `getattr` make every report partial,
+and inference code ends in UNKNOWN. 100 repositories from GitHub search
+(51 FastAPI services, 28 ML projects, 21 both), two merged pull-request
+commits each, run against the parent commit with `--explore`, 150 s per
+run. The first run used the build before the "partial only for what
+concerns the change" work; the second ran the fixed build on the same
+commits.
+
+| | First run | After the fixes |
+|---|---|---|
+| Finished (exit code 0) | 196 | 196 |
+| Timeouts at 150 s / killed (out of memory) | 3 / 1 | 4 / 0 |
+| Static analysis complete | 13.5% | 30.0% |
+| Explored functions of those in scope | 28.3% | 29.4% |
+| UNKNOWN share | 44.8% | 42.3% |
+| UNKNOWN with results that hold outside values | 76.3% | 75.7% |
+| Runs with changes and no exploration | 48 | 48 |
+| Output / error changed cases | 510 / 7 | 574 / 71 |
+| Runs with output or error findings | 10 | 11 |
+| Median run time | 4.7 s | 4.3 s |
+
+By group after the fixes, FastAPI runs are complete in 31.4% (UNKNOWN
+43.8%), ML runs in 25.0% (41.6%), runs that are both in 33.3% (39.7%).
+What made a run partial (runs; a run can have several reasons):
+
+| Reason | First run | After the fixes |
+|---|---|---|
+| value flow not fully modeled in a function the changed values reach | 168 | 46 (match, `global`, `nonlocal`, loops without a fixpoint) and 107 (a changed value written to an attribute or item) |
+| unresolved call sites that use the name of a changed function or a caller | 107 | 81 |
+| call sites in changed functions PyCG could not narrow down | 10 | 11 |
+
+Most of the first column were attribute writes, `:=` and `del obj[k]`
+anywhere in a reached function, and unresolved calls on values from
+outside the analyzed code whose method name happened to match a changed
+function or a caller. The flow now follows `:=` and `del`, an attribute
+write makes the report partial only when it stores a changed value, and
+calls on outside values are notes. A partial report names the functions
+and call sites that make it partial.
+
+All 12 runs with findings in either run were checked by hand. Real:
+basic-memory messages, Telegram-Stremio chunk size, lean-explore
+`ApiClient(api_key=None)` no longer raising, the snntorch device,
+Facial-Emotion `strip`, a new `rdap` key in Prism-platform's scan result,
+`passage` and `has_passage` added to rubbish's `TopicOut` response,
+PanWatch `Source` to `Evidence` objects, solvent `WebhookLog.record`
+returning `False` instead of `None`, cp_measure's featurizer config that
+now records `{"precision": "input"}`, and modelstore's
+`GensimManager.load`, which raised `NotImplementedError` and now reads
+`meta_data["model"]` (the explored `{}` makes that a `KeyError`). False
+and fixed: ollama-herd, where a result object that only gained an
+attribute next to an outside `ort.InferenceSession(path)` was an output
+change. PanWatch's `gather_sources`, cp_measure and modelstore are
+functions only the fixed build explores.
+
+Fixed after the first run: `async with` on `@asynccontextmanager`
+functions and on outside objects, `json.loads` of bytes and outside
+values, a logger configured at import time, bare `dict` parameters
+explored with the keys the function reads, and nested objects that only
+gained an attribute next to outside values. What the pilot showed was still
+missing (new code with no old version, module- and class-level changes,
+changed tests, framework types passed on, factory-nested routes) is the
+next section. An earlier version of this section gave 13 runs for
+attribute writes: the count grouped reasons by their text, which names
+the functions, and kept the 15 most common texts only.
+
+### Rerun with what the pilot found missing
+
+The same 200 commits with the build that runs new code alone, describes
+module-, class-level and test changes, gives framework-typed parameters
+outside values, runs factory-nested routes with the factory's variables,
+narrows names of unresolved calls by signature and receiver class and
+follows `match`, `global` and `nonlocal` in the value flow. Explorations
+of new code are counted apart: their cases have nothing to compare.
+
+| | Before | After |
+|---|---|---|
+| Finished (exit code 0) | 196 | 197 |
+| Timeouts at 150 s / killed (out of memory) | 4 / 0 | 2 / 1 (HARTOS, as in the first run) |
+| Static analysis complete | 30.0% | 34.5% |
+| Explored functions of those in scope (new code apart) | 29.4% | 37.8% |
+| UNKNOWN share (new code apart) | 42.3% | 47.2% |
+| Runs with changes and no exploration (new code counts) | 48 | 29 |
+| Output / error changed cases | 574 / 71 | 677 / 103 |
+| Runs with output or error findings | 11 | 13 |
+| Median / 90th percentile run time | 4.3 s / 42 s | 4.6 s / 46 s |
+
+On the 196 runs both builds finished:
+
+- `partial` for constructs the flow does not model: 46 runs, now none.
+  Unresolved calls that use the name of a changed function or caller:
+  82 runs, now 76, with 26% fewer such call sites. What is left are
+  calls on receivers without an annotation (`self.client.select(...)`,
+  `model.fit(x)`). Attribute writes of changed values: 107 runs, now
+  108, the main reason left (49 runs are partial for it alone).
+- New code: 592 new functions in 102 runs ran alone on 21,959 cases;
+  11,092 return a value, 5,665 raise (in 154 functions: `TypeError` 40,
+  `ValueError` and `AttributeError` 22, `KeyError` 15, `HTTPException`
+  12), 5,202 are UNKNOWN.
+- Module and class bodies: 589 skipped explorations in 134 runs list the
+  changed names with old and new values; 235 name the functions that
+  read them.
+- Tests: 1,673 changed tests and helpers in 111 runs describe their
+  checks; 152 call a function the same commit changes, 16 removed a
+  check, 10 changed an expected value.
+- Functions skipped as "nested, explored through" the enclosing
+  function: 869, now 426; parameters of framework types (`Request`,
+  `ForumTopic`) no longer skip a function.
+- More explored functions use more of the budget: the 60-second time
+  budget or the 100-function limit stopped exploration in 11 runs (7
+  before).
+
+The three new findings were checked by hand, all real: rubbish's
+`_topic_out` now returns `TopicOut` with `has_passage=False` (it takes a
+`ForumTopic`, skipped before); alphadesk's `api_data_vendors(request)`
+adds `'official': True` to each vendor (a `Request` parameter, skipped
+before); creatorhub's `fetch_videos.on_response`, a callback nested in
+`fetch_videos` and run with its variables now, moved the URL checks and
+`data.get(...)` out of a `try: ... except Exception: pass`, so an error
+there now propagates. The input that shows it (`resp.url` a number) is
+not one Playwright gives, but the narrowed `try` is real. The run also
+found that `"x" in 0` raised `TypeError` with another message than
+CPython's (`argument of type 'int' is not iterable`); fixed.
+
+### The causes of UNKNOWN
+
+The same 200 commits, fifteen more times, each run after fixing the most
+common root causes of the last one: the first cause of each UNKNOWN case
+(see "When state becomes unknown" in SIMULATION.md), grouped by its text
+with names and numbers left out. On the 197 runs every build finished,
+new code apart:
+
+| Build | UNKNOWN share | Output / error changed cases |
+|---|---|---|
+| After the rerun above | 47.3% | 677 / 103 |
+| The first cause kept through callees and module values | 46.9% | 677 / 106 |
+| Text of outside values, factory parameters built with no arguments | 46.5% | 684 / 110 |
+| Methods builtin types lack, `next(genexp)`, builtin keywords | 45.2% | 704 / 124 |
+| Environment names, methods and declared field kinds of built inputs, unpacking outside values | 45.5% | 704 / 112 |
+| Wrong-kind rule narrowed, attributes builtin types lack, `open()`, `min`/`max` questions | 41.6% | 704 / 114 |
+| Outside reads and pure calls, imports inside functions, asyncio combinators, helpers stopped by outside values stubbed, changed cases of earlier rounds kept | 39.4% | 788 / 114 |
+| Operators, `int()` and `len()` of outside values, `super()` by C3, import-time changes by module name | 36.5% | 1,004 / 115 |
+| Results that hold functions compared by what they capture, the most frequent questions first, rounds that settle nothing left behind | 31.6% | 1,127 / 115 |
+| Twice a function's share of the time for its stub rounds, standard-library methods and calls given lists | 31.1% | 1,097 / 147 |
+| Membership questions on sets of outside values, thread calls awaited, a module registry checked once | 30.2% | 1,081 / 147 |
+| Another round for the questions an answer raises, compatibility flags, decorated functions given their inputs by position | 29.9% | 1,128 / 150 |
+| HTTP status constants, `dict()` of outside values, dataclass defaults, outside text as a `str` | 29.8% | 1,099 / 150 |
+| `default_factory` lambdas and standard-library factories, constant-expression defaults, `str` Enum methods, `astimezone`, inherited class methods | 29.0% | 1,163 / 150 |
+| `json.dumps(default=)`, `input()`, FastMCP and MCPServer tools, `frozenset()` and outside-name defaults, set and bare container inputs | 28.2% | 1,163 / 150 |
+| pydantic model fields, `with` of several items, `@contextmanager` managers made before the `with` | 27.7% | 1,163 / 150 |
+| Made-up inputs of outside classes compared by questions, items written into outside values, dict lookups by outside keys, objects with attributes stored at import time | 27.2% | 1,172 / 150 |
+| `id()`, `round()` and slices of outside values, `isinstance` of `Awaitable`, a lock class reached through `__import__` | 26.6% | 1,256 / 150 |
+| Items stored under outside keys | 26.4% | 1,260 / 150 |
+| `hasattr` of outside values a question, why a method's object is unknown, keyword attributes of outside constructors not read from the class body | 26.2% | 1,238 / 150 |
+| `getattr` of outside values read as attributes, classes with `__getattr__`, `lambda *args`, numpy-index stores, `self.total += n` on class attributes | 25.4% | 1,254 / 150 |
+
+The median run took 3.8 s instead of 4.5 s (the 90th percentile 36 s
+instead of 41 s): fewer UNKNOWN cases need fewer stub rounds. Same-error
+cases went from 48,976 to 58,908: an input of the wrong kind that the
+code uses as an object (an `int` where it reads `.begin`) raised what
+CPython raises, where it was UNKNOWN for a made-up stub that had nothing
+to do with it, or for an attribute the evaluator did not know a builtin
+type lacks.
+
+What the root causes were and what was done (runs, cases):
+
+- `name 'client' is not a local or a module constant` (13, 1,349): a
+  module name bound to `None` and then, under `if URL:`, to an outside
+  client, or a flag set in `try: import redis` and its `except`. Such a
+  name is a value from outside now, the same in both versions while its
+  binding code is.
+- `method ... needs an object` (23, 1,043): `game.is_complete()` on the
+  input Explore built for `game: Game`. The method runs on that input;
+  one that still ends UNKNOWN is stubbed in a later round if that
+  settles more cases. Its fields got numbers where the dataclass
+  declares an `Enum`; they get the members now.
+- A made-up stub of the wrong kind (28, 1,017): the rule counted any
+  `AttributeError` on a number while any stub was used. It counts now
+  only when a used stub's value has the type the error names.
+- The text of an outside value (`f"{r.status_code} {url}"`, `str(row.id)`)
+  and `str.get()`-style calls on builtin types (Explore's wrong-kind
+  inputs) were the largest groups of the first rounds.
+- Generator expressions passed to `next()` or to a call of the analyzed
+  code, `enumerate(start=)`, `zip(strict=)` and `open(..., encoding=)`
+  were outside the subset; `open()` and `min`/`max` of outside values
+  stopped runs.
+
+Unpacking an outside value into call arguments counted it as one item,
+since a loop over an outside value runs with at most one: visualtorch's
+`for a, b in zip(*np.where(adj))` raised a `ValueError` CPython does not
+raise there, and 12 changed errors were shown. `zip(*v)` is an outside
+value now and other such unpacking is UNKNOWN; that adds 195 UNKNOWN
+cases. The five findings the builds added were checked by hand, all
+real: caura's `_assemble_field` and `_serve_since` add `total_capped` to
+their result, WebVideo2NAS's `get_job` adds `download_bytes` and
+`download_seconds` (found once `str(row.id)` was an outside text),
+creatorhub's `on_response` raises where the old version swallowed the
+error (seven more inputs show it), and reflop's `embedding_bag_runtime`
+reads `a["weight"]` before `a["offsets"]` now, so an input without both
+raises another error.
+
+An earlier count in the section above said 1,673 changed tests describe
+their checks: that build still wrote "new test with 0 check(s)" for
+helpers; the final one writes a note only for helpers that call
+analyzed functions, so 1,147 of the 1,673 skipped tests have notes.
+
+The last round (41.6% to 39.4%):
+
+- Results that hold outside values after different outside calls (29
+  runs, 1,138 cases): the log of outside calls counted reads of an
+  outside value's attributes and calls of standard-library functions that
+  only compute (`pathlib.Path(url).stem`, `r.status_code`); only calls
+  that may change outside state count now. A coroutine or method of
+  unchanged code passed outside (`create_task(ping(url))`,
+  `run_in_executor(None, self._set, key)`) is the same argument in both
+  versions, and a call on an attribute that holds an outside value
+  (`self._cache.set`) goes outside, whatever the call graph guessed for
+  `.set` (a changed `Redis.set` elsewhere made the method "changed").
+- A wrong-kind error that a made-up text, a clock reading or a stubbed
+  helper's value still explains runs again without those stubs; only
+  numbers and `None` did.
+- A constant imported inside a function (`from .timing import STRONG`)
+  and `asyncio.gather`, `wait_for` and `shield` of analyzed coroutines.
+- An unchanged helper that stops on an outside value it was given
+  (solvent-agent's `_parse_version` running `int(seg)` on the version
+  PyPI returned) is stubbed in the next round; it stopped the whole run
+  before, since it might have changed what it was given.
+- A later round that settles more cases replaced the earlier one whole,
+  so a difference only the earlier round's sample showed was lost
+  (rubbish's `moderate_topic` lost its five changed results once its
+  helpers were stubbed). Those cases are kept now, which adds 83 changed
+  outputs to the count.
+
+Some cases that were the same are UNKNOWN now, and rightly: cp_measure's
+`get_correlation_measurements` returns a table of the measurement
+functions the commit changed, which a stub of `_dispatch` hid while the
+imports inside it did not resolve; basic-memory's `_query` imports
+`search_notes` in its body, which now resolves to the analyzed tool
+behind `@mcp.tool(...)`, a decorator outside the subset. The finding the
+round added was checked by hand: caura's `build_field` returns
+`total_capped` in 25 more cases (the change already found in
+`_serve_since`). Prism's `run_scan` adds `rdap` to a domain scan; the
+round this build keeps shows it as a changed branch, not a changed
+output.
+
+The six rounds after that (39.4% to 29.8%):
+
+- Operators on an outside value and plain values (`Path(root) / name`,
+  `arr * 2`), `int()`, `float()` and `len()` of one give an outside
+  value named by how it was made; they raised a made-up `TypeError`.
+  `super()` follows the C3 order (cashews' backends with a mixin before
+  the Redis class, 1,936 cases). What a module changes at import time
+  belongs to that module's name: an Alembic `config.set_main_option()`
+  no longer makes every module-level `config` changed.
+- Results that hold functions (3,147 cases in the round before): a
+  closure is compared by what it captured, and a function where the
+  other version has plain data is a change. Explore tries the questions
+  that hold up the most cases first and leaves a round that settles
+  nothing behind instead of stopping. Those rounds used up the 60 seconds
+  of a run, so 69 fewer functions were explored; a function's rounds get
+  twice its share of the time left now and stop after two rounds that
+  settle nothing, and the next build explored 56 more.
+- `"name" in columns` with a set of outside values asks one question per
+  item, `asyncio.to_thread(f, ...)` and its relatives run `f` when
+  awaited, and a module-level registry (cashews' `_REGISTER = {}`) is
+  checked once for both versions instead of being found unsafe the
+  second time.
+- An answer that moves the questions after it (solvent's `WebhookLog`,
+  where `"verified" in cols` skips an `ALTER TABLE` and renumbers the
+  next `execute()`) gets one more round with the new questions answered
+  too. A compatibility flag set in `try: import ... except ImportError:`
+  to a module constant is a question. Decorated functions get their
+  inputs by position, so a wrapper reading `args[0]` no longer raises a
+  made-up `IndexError`, and the coroutine a wrapper awaits runs the
+  function itself instead of the decorated one again (a made-up
+  `RecursionError`).
+- `status.HTTP_404_NOT_FOUND` is 404, `dict(row)` of an outside row is an
+  outside value, dataclass fields with a tuple default or a
+  `default_factory` of the analyzed code get it, and text made from an
+  outside value is a `str`: `row.device_id` on it raises CPython's
+  `AttributeError`, `is None` is false, `.strip()` gives text again.
+  dddpy's FastAPI routes with `responses={status.HTTP_400_BAD_REQUEST:
+  ...}` (437 cases) run now.
+
+Same-error cases went from 59,050 to 67,293, same cases from 39,091 to
+47,673. The median run took 5.6 s instead of 4.0 s and the 90th
+percentile 58 s instead of 34 s: the later rounds run more stub rounds
+on the cases they can now settle, and these runs shared the machine
+with other work, so timings vary by a few seconds between identical
+builds. Functions skipped because the 60 seconds ran out went from 423
+to 448 in total.
+
+The findings the rounds added were checked by hand, and all are real but
+one:
+
+- caura's `_serve_since` returns `total_capped` in more cases (the change
+  found in the round before).
+- blombooru's `get_tag` returns a `rating` key; PanWatch's
+  `gather_sources` returns `Evidence` objects with a `kind` where it
+  returned `Source` objects, two more of them.
+- basic-memory's `_format_search_markdown` writes another layout for the
+  same results.
+- resin's `load_weights` wraps the `JSONDecodeError` of a bad file in a
+  `ValueError` now.
+- Traviorel's `airport_transfer_search` rejects an airport or destination
+  that starts with `-` (`ValueError: place argument must not start with
+  '-'`), which the commit added against argument injection; 30 changed
+  errors.
+- rubbish's `moderate_topic` and `get_topic_related` return the new
+  `passage` and `has_passage` fields of a topic and the new
+  `content_track` and `content_genre` of a linked work.
+- solvent's `RecursionError` in one commit is real: a handler registered
+  with `on_event` calls the function that dispatches to it.
+- The one false finding: PanWatch's `_saved_task` reads
+  `row.device_id` where `row` is `db.get(Task, str(task_id))` with the
+  `db` Explore made a dict, so `row` is the text default; CPython raises
+  `AttributeError` in both versions, and 27 cases showed a changed
+  result. Attributes a `str` lacks raise now.
+
+The three rounds after that (29.8% to 27.7%):
+
+- `field(default_factory=lambda: ...)` runs the lambda once per object,
+  `field(default_factory=deque)` and other standard-library factories
+  run, a default made of constants (`BASE + "/"`) is known, a method a
+  `str` Enum defines runs (starlette-admin's `action.is_form()`, 1,272
+  cases of one run), and `dt.astimezone()`, a class method inherited from
+  an outside base (`Out.model_validate`) and `__import__("threading")`
+  are outside values or the module.
+- `json.dumps(v, default=str)` calls the default for what the encoder
+  cannot write, `input()` is outside text, the tools of FastMCP 2.x and
+  later and of the MCP SDK's `MCPServer` keep their function, defaults
+  `frozenset()`, `tuple()` and `auth=USE_CLIENT_DEFAULT` are known, and
+  parameters annotated with a set type or a bare `list` or `tuple` get
+  containers.
+- `Model(name=..., n=...)` of a pydantic model sets its fields when
+  pydantic would keep the values unchanged and cannot fail (exact types,
+  `Field` bounds met, required fields given). A `with` of several items
+  runs as nested `with` statements (solvent's `with self.lock(),
+  self._conn() as conn:`, both `@contextmanager` methods), and a
+  `@contextmanager` function called before the `with` gives a manager
+  whose generator runs there (resin's `placement = bind(...)`).
+
+The second of these rounds made two runs of basic-memory, two of Difflet
+and one of ResumeForge slower: a config loader now runs further, so
+their 60 seconds ran out 77 times more and 32 fewer functions were
+explored, which alone took 1,880 cases (most of them UNKNOWN) out of the
+count. On the 188 runs that explored the same functions in all four
+builds, the UNKNOWN share went from 28.70% to 27.87%, 27.54% and 26.92%.
+Some cases that were known are UNKNOWN now, rightly: langroid's batch
+helper enters `quiet_mode()`, whose generator reads a module-level
+`settings` the evaluator cannot follow, where the manager was skipped
+before; a pydantic configuration built with no arguments gets its
+defaults in hal0, and its route runs further, into calls it cannot
+follow. Same-error cases went from 67,293 to 70,598, same cases from
+47,673 to 49,356; the median run took 4.7 s and the 90th percentile 47
+s. The finding the rounds added was checked by hand and is real:
+sloptotal's `QueueManager.queue_status` reports another expected wait
+for a queue with no measured latency, since the commit gives each
+endpoint a default latency (`EndpointCapacity(default_latency_ms=...)`,
+30 or 10 seconds instead of 500 ms), 64 changed outputs.
+
+The five rounds after that (27.7% to 25.4%):
+
+- An input Explore made up for a class outside the analyzed code
+  (`adj: np.ndarray`) compared with a plain value is a question, as an
+  outside value is. Items written into an outside value (`profile =
+  dict(row)`, then `profile["tags"] = [...]`) are kept on it, and a dict
+  of the analyzed code looked up with an outside key asks `==` for each
+  key in order, also when the item is stored there. An object that only
+  gets attributes stored at import time (ComparIA's `settings`) is built.
+- `id(x)` numbers the objects of a run (fastapi-guard's
+  `_STATE_REGISTRY[(id(config), id(decorator))]`), `round()` and slices
+  of outside values are outside values, `isinstance(v, Awaitable)` is
+  known or a question, and `__import__("threading").Lock()` is a lock.
+- `hasattr(v, "x")` of an outside value is a question with both answers,
+  `getattr(v, "x")` and `getattr(v, "x", default)` read `v.x`, and an
+  attribute named by an outside value is one too. A class of the analyzed
+  code that defines `__getattr__` runs it for what the usual lookup does
+  not find (AutoMaintainer's GitHub client proxy, alphadesk's
+  `DataRouter`, 663 cases of five runs), and a lambda takes `*args` and
+  `**kwargs`. Items written under a numpy index (`mask[:, -1, :] =
+  False`) are kept.
+
+The fourth round asked `hasattr` also for `getattr(v, "x", default)`,
+which split cases of rubbish's `moderate_topic` and WebVideo2NAS's
+`get_job` into more questions than their time allowed, and their changed
+outputs (13 and 3) were lost; the fifth reads the attribute there, and
+both findings are back. Checking those cases found a wrong result:
+`self.total += n` where `total` is a class attribute raised a made-up
+`AttributeError` in both versions, so a change in that method showed as
+the same error; fixed. The fourth round also stopped reading an
+attribute given as a keyword to an outside constructor from the class
+body, a false default, but made it UNKNOWN also where the class body
+does not have it (`self.routes` of fastapi's `APIRouter(routes=...)`);
+such a name reads as an attribute the outside base gives again. On the 187 runs that explored the same
+functions in all six builds, the UNKNOWN share went from 26.88% to
+26.28%, 25.59%, 25.36%, 25.21% and 24.92%; same-error cases went from
+55,081 to 55,698, same cases from 43,079 to 45,239, and no changed output
+of an earlier round was lost in the last one.
+
+The largest root causes left are in [BACKLOG.md](BACKLOG.md).
+
+## Full rerun for 0.7.0: 1,767 projects, 3,491 commits
+
+Every commit of the pilots, the 3,291 of the rerun above and the 200 of
+the FastAPI and ML pilot, against its parent with `--explore`, 150 s per
+run and four runs at a time. The first column is the rerun above after
+its fixes, the second the build after the FastAPI and ML rounds (it ran
+on all commits first), the third the build with what that run showed
+missing (see the changelog: constructor parameters handed on, call
+defaults kept, generators that raise a wrong-kind error about a stub).
+
+| | Rerun above | After the FastAPI and ML rounds | With the fixes from that run |
+|---|---|---|---|
+| Commits run | 3,290 | 3,491 | 3,491 |
+| Finished (exit code 0) | 3,244 | 3,440 | 3,450 |
+| Timeouts at 150 s | 43 | 51 | 41 |
+| Killed (out of memory) | 3 | 0 | 0 |
+| Median / 90th percentile | 2.4 s / 31 s | 3.8 s / 43 s | 3.8 s / 42 s |
+| Functions explored | 47,414 | 59,992 | 60,335 |
+| Explored cases | 2,422,042 | 3,090,136 | 3,111,484 |
+| UNKNOWN share | 41.4% | 29.9% | 29.5% |
+| Same / same-error cases | 517,610 / 887,547 | 884,622 / 1,259,113 | 903,703 / 1,265,714 |
+| Output / error changed cases | 4,719 / 2,928 | 8,825 / 4,833 | 9,110 / 4,955 |
+| Runs with output or error findings | 274 | 386 | 393 |
+| Runs with changes and no exploration | 641 | 423 | 413 |
+
+On the 3,233 commits that finished in all three runs, UNKNOWN went from
+41.4% to 30.2% and 29.8%, output/error changed cases from 4,716/2,928 to
+7,523/4,683 and 7,805/4,805, and runs with findings from 273 to 363 and
+369. By pilot, the last build leaves 29.5% UNKNOWN on the 959 commits of
+the 500-repository pilot, 33.5% on the 306 of the regression suite,
+30.3% on the 216 of the 110 libraries, 29.0% on the 1,810 of the
+1,000-repository pilot and 23.5% on the 200 FastAPI and ML commits (new
+code counted; the tables of that pilot leave it out). Runs killed for
+memory in a batch of four were rerun alone: two finished, six reached
+the 150 s limit (vLLM, GPTQModel, openmed, graalpython, skylos, lcm-x).
+
+The findings each build added or lost against the one before were
+checked against the code:
+
+- Real changes the FastAPI and ML rounds found in the older pilots:
+  gcsa, WeasyPrint, Byparr, PyStormTracker, Transformers4Rec,
+  build123d-mcp, NanoVNA, BypassAIGC, MisakaNet, WatermarkRemover, and
+  waitress's `HTTPChannel.readable`.
+- Added by the last fixes, all real: lsassy's `write_credentials` and
+  connexion's `example_response` (the input `self` could not be built
+  before), wandb's `api_to_app_url` and `_ces_base_url` (the commit makes
+  CoreWeave Forge the default server, so `api.wandb.ai` maps to
+  `forge.coreweave.com/wandb`), AiSOC's `_alert_status_for_case` (the
+  status table now uses the new case statuses), iPhone-use's
+  `ScreenHub.frame` (adds `pause_reason`), and xiaogpt's
+  `Config.__post_init__`, a regression the commit introduced:
+  `self.api_base.endswith(...)` raises `AttributeError` with the default
+  `api_base=None`.
+- False, and fixed: tcrm's `loadTracksFromFiles`, a generator that
+  raised a wrong-kind `TypeError` about a stub after its items, and rlm's
+  `PrimeREPL.__init__` and `load_context`, where a `@dataclass` with its own `__init__` was
+  built from its fields (`REPLResult(..., rlm_calls=...)` raised a
+  made-up `TypeError`).
+- Lost and right to be: Ombre-Brain's `_normalize_import_metadata` is a
+  real change, but its result is now compared with an input whose
+  attribute an outside call set, which the conservative rule makes
+  UNKNOWN; one of vall-e's ten error changes in `TextTokenizer.__init__`
+  is UNKNOWN, now that `self` keeps its default separator.
+- Of little value: authlib and Blender extensions show changed errors
+  only because Explore gave a number to a field the code uses as an
+  object (see BACKLOG.md).
+
+The dataclass fix came after this run, so the release build was run
+again on 610 of the commits: the 310 with findings in either run and 300
+others picked at random. It loses only rlm's two entries, whose 30 cases
+all came from the made-up `TypeError`, and changes no other finding.
+On the functions explored by both builds the UNKNOWN share goes from
+27.35% to 27.29%: false same errors such as pytest's
+`CallInfo.__init__() got an unexpected keyword argument 'result'` (a
+dataclass with its own `__init__`) are gone, and some of those cases now
+run on and stop at an unknown value. Counted over everything each build
+explored in its 60 s budget the share is 27.3% and 27.4%, since the two
+builds did not explore quite the same functions.

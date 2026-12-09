@@ -53,8 +53,19 @@ base), `float`, `str`, `bool`, `repr`, `list`, `tuple`, `dict`, `range`,
 `map(str.strip, xs)`). `enumerate(start=)` and `zip(strict=True)` (with
 CPython's `ValueError` when the lengths differ) take their keywords. A
 method or attribute that a builtin type does not have (`text.get(...)` on
-a `str`, `.key` of an `int`) raises CPython's `AttributeError`; one it has
-but the evaluator does not model is UNKNOWN.
+a `str`, `.key` of an `int`) raises CPython's `AttributeError`, whose
+text a handler can read (`except Exception as e: str(e)` gives `'str'
+object has no attribute 'get'`); one it has but the evaluator does not
+model is UNKNOWN.
+
+`id(x)` gives each object a number, in the order the run first asks for
+it: the same number for the same object and different numbers for
+different objects while the run lasts, so it works as an identity key
+(`_registry[(id(config), id(app))]`). Two versions give the same numbers
+when they ask about their objects in the same order, and the run says so
+in its notes. Where `is` is not known it is UNKNOWN: for an int, a
+float, a str or a tuple, which the interpreter may share, and for a value
+from outside the analyzed code.
 
 str methods: case conversion, `strip` family, `split`/`rsplit`,
 `partition`, `replace`, `find`/`index`/`count`, `startswith`/`endswith`
@@ -347,7 +358,12 @@ import time, in any module (`REGISTRY` filled by `@register`, a store or
 method call at module level or in a class body, or in a function or
 class used at import time, such as `setup()` called at module level), is
 not computed or built and stays unknown, as is one whose expression is
-unknown, with the reason (`module-level X: ...`). A change belongs to the
+unknown, with the reason (`module-level X: ...`). An object that only gets
+attributes stored on it at import time (`settings = Settings()`, then
+`settings.KEY = token_hex(32)` under an `if`) is built; only those
+attributes are unknown (`module-level 'settings.KEY' is assigned at import
+time`), and the object counts as changed at import time when two
+versions' functions that read it are compared. A change belongs to the
 name the changing module means: its own module-level name, or the one it
 imports (also through a package that re-exports it), not every name
 spelled the same. A method that only reads a dict, list or set built by
@@ -376,7 +392,10 @@ has, gets such an object even when no attribute can be given a value.
 `isinstance()` of a builtin value against a standard-library class outside
 its hierarchy (`io.TextIOBase`, `pathlib.Path`) is False, and against the
 `numbers` ABCs it follows the numeric tower; such classes are values, so
-type tuples kept in module constants work.
+type tuples kept in module constants work. Against the `collections.abc`
+and `typing` ABCs (`Mapping`, `Sequence`, `Iterable`, `Hashable`,
+`Callable`, `Awaitable`, `Coroutine` and the like) a builtin value, a
+generator, a function or a coroutine object gives CPython's answer.
 Enum classes (`Enum`, `IntEnum`, `StrEnum`, mixins) are read without
 running them; a method an Enum class defines is that method, also on a
 member of a `str` Enum.
@@ -613,11 +632,14 @@ constant defaults of the others when pydantic would keep each value as
 it is and cannot fail: every given value has exactly its field's type
 (`str`, `int`, `float`, `bool`, `None` where optional, a `Literal`
 choice, a member of the declared `Enum`, an instance of the declared
-model, any value for `Any`) and meets the field's `ge`, `gt`, `le`, `lt`,
+model, any value for `Any`; an outside text is a `str`, whose length is
+not known) and meets the field's `ge`, `gt`, `le`, `lt`,
 `min_length` and `max_length`, and every required field is given. A
 class with a validator, `model_config`, `Config`, an alias or a hook,
 another kind of value (pydantic may convert it) or a value out of bounds
-(pydantic raises) leaves the fields unknown. `__import__("threading")` with the literal name of
+(pydantic raises) leaves the fields unknown: a field given as a keyword
+is then UNKNOWN, not the class body's default, as is any attribute given
+as a keyword to a constructor outside the analyzed code. `__import__("threading")` with the literal name of
 a standard-library module is that module, and a call of a
 standard-library function that the call graph gave no target follows the
 import.
@@ -636,7 +658,25 @@ it) and can
   (`resp.status`, `info["role"]`, `argv[1:]`): another external value named
   after its parent, the same one each time until the code assigns it;
 - call it or one of its methods, `await` it, or enter it in `with`:
-  another external value.
+  another external value;
+- write an item under such a key or slice (`profile["tags"] = [...]`,
+  `a[1:3] = 0`): the item is kept on the value, as an assigned attribute
+  is. Reading it back gives what was written for a plain dict, which
+  `dict(v)`, `json.loads()` and `json.load()` give; for any other outside
+  object it is UNKNOWN (a `pandas.DataFrame` or a `numpy` array converts
+  what is written). What is computed from the value later (`d.get(k)`,
+  `len(d)`, `frame.sum()`) carries what was written, and so does what an
+  object other than a plain dict gives for a read afterwards (`a[:, 0]`,
+  `a.T`: other items may share what was written), so two versions'
+  results are the same only when they wrote the same; an item written
+  into an outside dict that the versions wrote differently is a known
+  difference of the result, and an outside object that was written into,
+  also through a value it gave (`session.headers["X"] = v`), differs
+  where they wrote differently.
+
+An input the run made up for a parameter whose class the analyzed code
+does not show (`adj: np.ndarray`) gives its items the same way, except
+one that stands for a module-level object the run could not build.
 
 Its text (`str(v)`, `repr(v)`, an f-string field, `"x" + str(v)`) is an
 external value too, an *outside text* named after how it was made
@@ -652,10 +692,11 @@ and the constants of `fastapi.status` and `starlette.status`
 (`HTTP_404_NOT_FOUND`) are the numbers their names start with. An operator
 on it and plain values or other external values (`Path(p) / "data"`,
 `n + 1`, `"%s" % v`), and `int()`, `float()`, `len()`, `abs()` or
-`round()` of it, give an external value named the same way
+`round()` of it (also `round(v, 1)`), give an external value named the same way
 (`<external (<external len(<external requests.get('u')#1>)> + 1)>`);
 so do `sep.join()` of such values and text (an outside text),
-`os.path` functions, `os.fspath()` and `re.escape()` of them, and the
+`os.path` functions, `os.fspath()` and `re.escape()` of them, a plain
+slice of an outside text (another outside text), and the
 `re` functions and pattern methods that match them (`re.match`,
 `search`, `fullmatch`, `findall`, `finditer`, `split`, `sub`, `subn`
 with a str replacement).
@@ -708,11 +749,23 @@ added to the result,
 since the kept round's sample of combinations may not hold them (one that
 shows the same difference on the same inputs as a kept case is not
 repeated). A loop over an
-external value runs with no item or with one. `x in (200, 204)` (a tuple,
+external value runs with no item or with one. A comparison of an input
+Explore made up for a class outside the analyzed code with a plain value
+(`adj > 0`, `adj == [1, 2]` for `adj: np.ndarray`) is a question too;
+`adj is None` is not, the input being an object. `x in (200, 204)` (a tuple,
 list or set) asks `x == 200`, then `x == 204`, as Python compares, so it
 asks the same questions as `x == 200` in the other version; so does
 `"a" in columns` with a set or list that holds external values, one
-question per such item. `min(v, 8)`
+question per such item. A dict of the analyzed code looked up with an
+external value (`{"premarket": "A", "intraday": "B"}[snap.phase]`,
+`.get(v)`, `.pop(v)`, `.setdefault(v)`, `v in d`) asks `v == key` for
+each key in order, as the dict compares keys once their hashes match (a
+value equal to a text or a number hashes as it does); when no key is
+equal, `d[v]` raises `KeyError`. Storing under such a key (`d[v] = x`,
+`d[v] += 1`, a dict display or comprehension), or a plain key into a dict
+that holds one, finds the slot by the same questions. `hasattr(v, "x")`
+and `getattr(v, "x", default)` ask `?hasattr(v, 'x')`; `getattr(v, "x")`
+reads the attribute as `v.x` does. `min(v, 8)`
 and `max(0, v)` ask the question `<` or `>` would (`?8 < v`, `?v > 0`).
 A question names the plain value it compares with: a text longer than 40
 characters by its start and a hash of all of it, a small list, set or
@@ -798,7 +851,11 @@ What this assumes, and each run's diagnostics say so when it applies:
   external value, or an input Explore built for an untyped parameter) is
   outside the analyzed code. Where the call graph resolves such a call
   into the analyzed code, the run stops instead: that method could have
-  changed.
+  changed. An external value read from an attribute that a class of the
+  analyzed code declares as one class of the analyzed code (`origin:
+  Station | None` on the class of an input `req: Request`) is taken to be
+  of that class: `req.origin.id_for(n)` runs `Station.id_for` with the
+  external value as `self`.
 
 A class of the analyzed code can have a base class outside it
 (`class Panel(flask_admin.BaseView)`). Its objects are built and their
@@ -849,7 +906,10 @@ Two results that hold external values are the same when their known parts
 are equal and their external parts came from the same calls with the same
 arguments; they differ when a known part differs; when only the external
 parts differ they are not comparable (UNKNOWN), since the two values
-cannot be told apart or alike.
+cannot be told apart or alike. An external value computed from code or
+objects of the analyzed code, or from what the code wrote into an outside
+object, is the same only when those are (as above); the reason of such a
+case says so, apart from the reason for results that hold functions.
 
 Every Explore case whose outcome relies on this carries `external: true`
 (a call outside the code was made, a question was answered, or the result

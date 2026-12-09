@@ -181,6 +181,11 @@ pub struct EnumIndex {
     /// import time (`@registry.add`, `setup()`): not computed.
     #[serde(default)]
     pub module_changed: std::collections::BTreeSet<String>,
+    /// Module names assigned once whose object only gets attributes stored
+    /// on it at import time (`settings.KEY = ...`): built, with those
+    /// attributes unknown.
+    #[serde(default)]
+    pub module_stored: BTreeMap<String, Vec<String>>,
     /// Module names bound more than once at import time, each time to a
     /// literal or a value from outside the analyzed code (`client = None`,
     /// then `if URL: client = create_client(URL)`; `try: import redis;
@@ -318,7 +323,8 @@ pub struct RecordDef {
     pub slots: bool,
     /// Annotations of a plain class body without `ClassVar` (`email: str`
     /// in a pydantic model): the declared kinds of its attributes, source
-    /// text by name, for exploration only.
+    /// text by name, for exploration and for the fields a pydantic model's
+    /// `__init__` sets.
     #[serde(default)]
     pub annotations: BTreeMap<String, String>,
 }
@@ -1171,7 +1177,14 @@ fn changed_names(
     let mut out = Vec::new();
     for t in touches {
         let head = t.root();
-        let direct = |rest: usize| t.method.clone().filter(|_| rest == 0 && t.stored.is_none());
+        // A method called on the name itself, or an attribute stored on it
+        // (`settings.KEY = ...`, written `=KEY`).
+        let direct = |rest: usize| match (&t.method, &t.stored) {
+            _ if rest != 0 => None,
+            (Some(m), None) => Some(m.clone()),
+            (None, Some(attr)) => Some(format!("{STORED}{attr}")),
+            _ => None,
+        };
         match aliases.get(head) {
             // A module of the analyzed code (`import pkg.config as cfg`):
             // the name after the longest module prefix.
@@ -1636,11 +1649,16 @@ type ModuleState = (
     BTreeMap<String, Lit>,
     BTreeMap<String, [u32; 2]>,
     std::collections::BTreeSet<String>,
+    BTreeMap<String, Vec<String>>,
 );
 
 /// What some module may change at import time, by full symbol: the
 /// methods called directly on it, or `None` for any other change.
 type Changed = BTreeMap<String, Option<std::collections::BTreeSet<String>>>;
+
+/// How an attribute stored on a module-level name at import time is
+/// written among the methods called on it in [`Changed`].
+const STORED: char = '=';
 
 /// Module-level objects built by constructor calls with constant arguments,
 /// initial values of names that functions rebind with `global`, and the
@@ -1662,6 +1680,7 @@ fn module_state(
     let mut initials = BTreeMap::new();
     let mut exprs = BTreeMap::new();
     let mut skipped = std::collections::BTreeSet::new();
+    let mut stored_attrs = BTreeMap::new();
     let lit = |e: &Expr| {
         const_eval(e, constants, aliases)
             .as_ref()
@@ -1709,11 +1728,26 @@ fn module_state(
         if constants.contains_key(name) {
             continue;
         }
-        let is_changed = match changed.get(&format!("{module}.{name}")) {
-            None => false,
-            Some(None) => true,
-            Some(Some(methods)) => !harmless_calls(value, methods, aliases, &bound),
+        // Attributes stored on the object at import time do not change
+        // the rest of it: the object is built, and those attributes are
+        // unknown (`settings = Settings()`, then `settings.KEY = ...`).
+        let (is_changed, stored) = match changed.get(&format!("{module}.{name}")) {
+            None => (false, Vec::new()),
+            Some(None) => (true, Vec::new()),
+            Some(Some(methods)) => {
+                let (stored, calls): (std::collections::BTreeSet<String>, _) =
+                    methods.iter().cloned().partition(|m| m.starts_with(STORED));
+                let stored: Vec<String> = stored
+                    .iter()
+                    .map(|m| m[STORED.len_utf8()..].to_owned())
+                    .collect();
+                let changed = !calls.is_empty() && !harmless_calls(value, &calls, aliases, &bound);
+                (changed, stored)
+            }
         };
+        if !is_changed && !stored.is_empty() {
+            stored_attrs.insert(name.to_owned(), stored);
+        }
         let expr_ok = !is_changed && !matches!(value, Expr::Lambda(_));
         let r = ruff_text_size::Ranged::range(value);
         let range = [u32::from(r.start()), u32::from(r.end())];
@@ -1736,7 +1770,7 @@ fn module_state(
             None => {}
         }
     }
-    (objects, initials, exprs, skipped)
+    (objects, initials, exprs, skipped, stored_attrs)
 }
 
 /// `X = Class(constants)`, `X = factory(constants)`, `X = object()`.
@@ -2047,10 +2081,13 @@ impl EnumIndex {
             for (k, digest) in environment_bindings(m, &aliases, &index.modules) {
                 index.module_external.insert(format!("{name}.{k}"), digest);
             }
-            let (objects, initials, exprs, skipped) =
+            let (objects, initials, exprs, skipped, stored) =
                 module_state(name, m, &aliases, &constants, &changed);
             for k in skipped {
                 index.module_changed.insert(format!("{name}.{k}"));
+            }
+            for (k, attrs) in stored {
+                index.module_stored.insert(format!("{name}.{k}"), attrs);
             }
             for (k, v) in exprs {
                 index.module_exprs.insert(format!("{name}.{k}"), v);
@@ -3119,6 +3156,7 @@ impl EnumIndex {
             global_initials: self.global_initials.clone(),
             module_exprs: self.module_exprs.clone(),
             module_changed: self.module_changed.clone(),
+            module_stored: self.module_stored.clone(),
             module_external: self.module_external.clone(),
             modules: self.modules.clone(),
         }

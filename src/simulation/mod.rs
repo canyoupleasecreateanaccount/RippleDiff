@@ -1041,7 +1041,14 @@ fn state_of(
 /// Python, so the two versions' are never equal: such values are not
 /// compared.
 pub(crate) fn holds_function(v: &Value) -> bool {
-    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> bool {
+    holds_code(v, true)
+}
+
+/// `holds_function`, where an external value computed from code or objects
+/// of the analyzed code (or from what it wrote into them) counts only when
+/// `opaque` is set.
+fn holds_code(v: &Value, opaque: bool) -> bool {
+    fn walk(v: &Value, opaque: bool, depth: usize, seen: &mut Vec<usize>) -> bool {
         if depth > crate::languages::python::value::MAX_DEPTH
             || !crate::languages::python::value::visit(1)
         {
@@ -1065,36 +1072,39 @@ pub(crate) fn holds_function(v: &Value) -> bool {
                     || matches!(g.end, crate::languages::python::value::GenEnd::Unknown(_))
                     || g.items[g.pos.min(g.items.len())..]
                         .iter()
-                        .any(|x| walk(x, depth + 1, seen))
+                        .any(|x| walk(x, opaque, depth + 1, seen))
             }
             Value::List(l) => {
                 key(Rc::as_ptr(l) as *const u8 as usize)
-                    && l.borrow().iter().any(|x| walk(x, depth + 1, seen))
+                    && l.borrow().iter().any(|x| walk(x, opaque, depth + 1, seen))
             }
             Value::Tuple(items) | Value::View(_, items) => {
-                items.iter().any(|x| walk(x, depth + 1, seen))
+                items.iter().any(|x| walk(x, opaque, depth + 1, seen))
             }
-            Value::Set(items, _) => items.borrow().iter().any(|x| walk(x, depth + 1, seen)),
+            Value::Set(items, _) => items
+                .borrow()
+                .iter()
+                .any(|x| walk(x, opaque, depth + 1, seen)),
             Value::Dict(d) => {
                 key(Rc::as_ptr(d) as *const u8 as usize)
-                    && d.borrow()
-                        .iter()
-                        .any(|(k, x)| walk(k, depth + 1, seen) || walk(x, depth + 1, seen))
+                    && d.borrow().iter().any(|(k, x)| {
+                        walk(k, opaque, depth + 1, seen) || walk(x, opaque, depth + 1, seen)
+                    })
             }
             // An external value that came from a call with code or objects
             // of the analyzed code is compared like a function.
-            Value::Object(o) if crate::languages::python::value::has_opaque_args(o) => true,
+            Value::Object(o) if crate::languages::python::value::has_opaque_args(o) => opaque,
             Value::Object(o) => {
                 key(Rc::as_ptr(o) as *const u8 as usize)
                     && o.attrs
                         .borrow()
                         .iter()
-                        .any(|(_, x)| walk(x, depth + 1, seen))
+                        .any(|(_, x)| walk(x, opaque, depth + 1, seen))
             }
             _ => false,
         }
     }
-    walk(v, 0, &mut Vec::new())
+    walk(v, opaque, 0, &mut Vec::new())
 }
 
 fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Comparison3, bool) {
@@ -1379,8 +1389,10 @@ fn paired(
         && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
     {
         use crate::languages::python::value as v;
-        not_comparable = Some(if holds_function(x) || holds_function(y) {
+        not_comparable = Some(if holds_code(x, false) || holds_code(y, false) {
             "the returned values hold functions whose behavior cannot be compared"
+        } else if holds_function(x) || holds_function(y) {
+            "the returned values hold values from outside the analyzed code computed from code or objects of the analyzed code, or from what it wrote into them, which cannot be shown to be the same"
         } else if v::holds_unknown_attr(x) || v::holds_unknown_attr(y) {
             "the returned objects have attributes whose values are not known"
         } else {

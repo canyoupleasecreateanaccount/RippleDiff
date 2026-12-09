@@ -648,8 +648,8 @@ impl Cx<'_> {
         let (b, a) = (self.before.enums(), self.after.enums());
         b.module_objects.get(full) == a.module_objects.get(full)
             && module_expr_text(self.before, full) == module_expr_text(self.after, full)
-            && !b.module_changed.contains(full)
-            && !a.module_changed.contains(full)
+            && !changed_at_import(b, full)
+            && !changed_at_import(a, full)
     }
 
     /// What a module-level name a function reads is, for `code_unchanged`.
@@ -723,8 +723,8 @@ impl Cx<'_> {
                 )
             })
             && r.class_exprs.is_empty()
-            && !b.module_changed.contains(full)
-            && !a.module_changed.contains(full)
+            && !changed_at_import(b, full)
+            && !changed_at_import(a, full)
             && self.class_unchanged(&x.class.clone())
         {
             return Name::Ok;
@@ -736,8 +736,8 @@ impl Cx<'_> {
             module_expr_text(self.after, full),
         ) && tb == ta
             && immutable_expr(&tb)
-            && !b.module_changed.contains(full)
-            && !a.module_changed.contains(full)
+            && !changed_at_import(b, full)
+            && !changed_at_import(a, full)
         {
             return Name::Ok;
         }
@@ -748,8 +748,8 @@ impl Cx<'_> {
             module_expr_text(self.before, full),
             module_expr_text(self.after, full),
         ) && tb == ta
-            && !b.module_changed.contains(full)
-            && !a.module_changed.contains(full)
+            && !changed_at_import(b, full)
+            && !changed_at_import(a, full)
         {
             // Seen before (from the other version's code, or in a cycle):
             // what it was found then.
@@ -765,8 +765,8 @@ impl Cx<'_> {
             module_expr_text(self.before, full),
             module_expr_text(self.after, full),
         ) && tb == ta
-            && !b.module_changed.contains(full)
-            && !a.module_changed.contains(full)
+            && !changed_at_import(b, full)
+            && !changed_at_import(a, full)
             && let Some(parsed) = crate::languages::python::nesting::parse_expression(&tb)
             && let Some((module, _)) = full.rsplit_once('.')
         {
@@ -1387,4 +1387,11 @@ fn is_identifier(s: &str) -> bool {
     !s.is_empty()
         && s.chars().all(|c| c.is_alphanumeric() || c == '_')
         && !s.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Whether something at import time changes module-level name `full`
+/// (also only attributes stored on it, which the two versions may store
+/// differently).
+fn changed_at_import(e: &crate::languages::python::enums::EnumIndex, full: &str) -> bool {
+    e.module_changed.contains(full) || e.module_stored.contains_key(full)
 }

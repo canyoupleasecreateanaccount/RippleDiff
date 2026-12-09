@@ -811,6 +811,10 @@ impl Object {
         if let (Some(args), Value::Object(c)) = (self.get(OPAQUE_ARGS), &child) {
             c.attrs.quiet_mut().push((OPAQUE_ARGS.to_owned(), args));
         }
+        // And what the code wrote into its items before this read.
+        if let (Some(w), Value::Object(c)) = (item_writes(self), &child) {
+            keep_with_args(c, w);
+        }
         self.attrs
             .quiet_mut()
             .push((name.to_owned(), child.clone()));
@@ -2330,6 +2334,15 @@ pub fn is_placeholder(class: &str) -> bool {
     is_synthesized(class) || is_external(class)
 }
 
+/// A placeholder whose items (`o[key]`) are external values, as its
+/// attributes are: a value from outside the analyzed code or an input the
+/// run made up. Not one that stands for a module-level object the run could
+/// not build: its items come from that object's source.
+pub fn has_outside_items(class: &str) -> bool {
+    is_external(class)
+        || (is_synthesized(class) && !placeholder_label(class).starts_with("module-level "))
+}
+
 /// Where a placeholder came from (`<external>.a.b()#1` -> `a.b()#1`).
 pub fn placeholder_label(class: &str) -> &str {
     class
@@ -2480,6 +2493,27 @@ pub fn note_outside_init(o: &Object, base: &str, args: Vec<Value>) {
     attrs.push((OUTSIDE_INIT.to_owned(), Value::tuple(kept)));
 }
 
+/// The base class outside the analyzed code whose constructor got keyword
+/// `name` for `o` (`Trip(nights=n)` of a pydantic model): that constructor
+/// sets the attribute, to a value the run does not know unless the
+/// analyzed code's model of it set it already.
+pub fn outside_init_keyword(o: &Object, name: &str) -> Option<String> {
+    let Some(Value::Tuple(calls)) = o.get(OUTSIDE_INIT) else {
+        return None;
+    };
+    calls.iter().find_map(|call| {
+        let Value::Tuple(parts) = call else {
+            return None;
+        };
+        let (Some(Value::Str(base)), rest) = (parts.first(), parts.get(1..).unwrap_or(&[])) else {
+            return None;
+        };
+        rest.iter()
+            .any(|a| matches!(a, Value::Tuple(kv) if matches!(kv.first(), Some(Value::Str(k)) if &**k == name)))
+            .then(|| base.to_string())
+    })
+}
+
 /// How a placeholder is named in a question about it.
 pub fn question_label(o: &Object) -> String {
     match o.get(QUESTION_NAME) {
@@ -2489,8 +2523,15 @@ pub fn question_label(o: &Object) -> String {
 }
 
 /// Whether `v` is the external value its holder `parent` gives for
-/// attribute `name` when nothing was assigned to it.
+/// attribute `name` when nothing was assigned to it, and nothing was
+/// written into it either (`resp.headers["X"] = v` is a change of `resp`).
 fn is_grown_child(parent: &Object, name: &str, v: &Value) -> bool {
+    is_grown(parent, name, v) && matches!(v, Value::Object(c) if untouched(c, 0))
+}
+
+/// Whether `v` is the external value its holder `parent` gives for
+/// attribute `name` (`[key]` for an item), whatever was done to it since.
+pub fn is_grown(parent: &Object, name: &str, v: &Value) -> bool {
     let label = placeholder_label(&parent.class);
     let origin = if name.starts_with('[') {
         format!("{label}{name}")
@@ -2499,6 +2540,111 @@ fn is_grown_child(parent: &Object, name: &str, v: &Value) -> bool {
     };
     matches!(v, Value::Object(c) if is_external(&c.class)
         && c.class.strip_prefix(EXTERNAL_PREFIX) == Some(origin.as_str()))
+}
+
+/// Whether nothing was assigned or written into an external value or into
+/// the values it gave for reads.
+fn untouched(o: &Object, depth: usize) -> bool {
+    // Labels are bounded (`MAX_EXTERNAL_LABEL`), and so is this nesting.
+    depth <= 64
+        && o.unknown.borrow().is_empty()
+        && o.attrs.borrow().iter().all(|(k, v)| {
+            k == QUESTION_NAME
+                || k == OPAQUE_ARGS
+                || (is_grown(o, k, v) && matches!(v, Value::Object(c) if untouched(c, depth + 1)))
+        })
+}
+
+/// What the code assigned or wrote into an external value (attributes,
+/// items, and the same in the values it gave for reads), as a tuple of
+/// names and values; `None` when nothing was. Kept with what is computed
+/// from the value later (`d.get(k)` after `d[k] = v`), whose text does not
+/// show it.
+pub fn writes(o: &Object) -> Option<Value> {
+    let mut parts: Vec<Value> = assigned_attrs(o)
+        .into_iter()
+        .filter(|(k, _)| k != QUESTION_NAME && k != OPAQUE_ARGS)
+        .flat_map(|(k, v)| [Value::str(&k), v])
+        .collect();
+    // An attribute assigned a value the run does not know: what is
+    // computed from the object is not comparable.
+    if !o.unknown.borrow().is_empty() {
+        parts.push(external_object(UNKNOWN_ARGUMENT));
+    }
+    (!parts.is_empty()).then(|| Value::tuple(parts))
+}
+
+/// What the code wrote into the items of `o` (`a[1] = n`), an outside
+/// object that is not a plain dict, with what it assigned to it: what `o`
+/// gives for a read afterwards (`a[:, 0]`, `a.T`) may depend on it. `None`
+/// when no item was written.
+pub fn item_writes(o: &Object) -> Option<Value> {
+    if is_outside_dict(o) {
+        return None;
+    }
+    let wrote = assigned_attrs(o).iter().any(|(k, _)| k.starts_with('['));
+    if wrote { writes(o) } else { None }
+}
+
+/// Keeps `more` with the arguments the external value `c` was computed
+/// from: two versions' values are the same only when those are.
+pub fn keep_with_args(c: &Object, more: Value) {
+    let kept = match c.get(OPAQUE_ARGS) {
+        Some(old) => Value::tuple(vec![old, more]),
+        None => more,
+    };
+    let mut attrs = c.attrs.quiet_mut();
+    attrs.retain(|(k, _)| k != OPAQUE_ARGS);
+    attrs.push((OPAQUE_ARGS.to_owned(), kept));
+}
+
+/// Forgets the values an outside object gave for reads before an item was
+/// written into it: a read afterwards may give another one. What was
+/// assigned or written into them stays.
+pub fn forget_reads(o: &Object) {
+    let stale: Vec<String> = o
+        .attrs
+        .borrow()
+        .iter()
+        .filter(|(k, v)| is_grown_child(o, k, v))
+        .map(|(k, _)| k.clone())
+        .collect();
+    if !stale.is_empty() {
+        o.attrs.quiet_mut().retain(|(k, _)| !stale.contains(k));
+    }
+}
+
+/// `json.loads` or `json.load` gave (an item written into it with a key
+/// is read back as written; a `pandas.DataFrame` or a `numpy` array
+/// converts what is written).
+pub fn is_outside_dict(o: &Object) -> bool {
+    let label = placeholder_label(&o.class);
+    // The whole label is one call: what follows the parenthesis that
+    // closes the first one is nothing or the call number.
+    let one_call = |prefix: &str| {
+        let Some(rest) = label.strip_prefix(prefix) else {
+            return false;
+        };
+        let mut depth = 1usize;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let tail = &rest[i + 1..];
+                        return tail.is_empty()
+                            || tail.strip_prefix('#').is_some_and(|n| {
+                                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                            });
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+    one_call("dict(") || one_call("json.loads(") || one_call("json.load(")
 }
 
 /// Whether a value is or holds an external value.
@@ -2554,6 +2700,34 @@ pub fn same_known_parts(a: &Value, b: &Value) -> Option<bool> {
     // (a known part differs, an external part differs)
     fn walk(a: &Value, b: &Value, depth: usize, out: &mut (bool, bool)) {
         let external = |v: &Value| matches!(v, Value::Object(o) if is_external(&o.class));
+        // The same outside dict (`dict(row)`) with items written into it:
+        // what both versions wrote under one key is known and compared as
+        // known; the rest may or may not be equal.
+        if let (Value::Object(x), Value::Object(y)) = (a, b)
+            && x.class == y.class
+            && is_outside_dict(x)
+            && !x.has_unknown()
+            && !y.has_unknown()
+            && depth <= 32
+        {
+            let (wx, wy) = (assigned_attrs(x), assigned_attrs(y));
+            let written = |k: &str| k.starts_with('[');
+            for (k, va) in &wx {
+                match wy.iter().find(|(kb, _)| kb == k) {
+                    Some((_, vb)) if written(k) => walk(va, vb, depth + 1, out),
+                    Some((_, vb)) => {
+                        if !va.same(vb) {
+                            out.1 = true;
+                        }
+                    }
+                    None => out.1 = true,
+                }
+            }
+            if wy.iter().any(|(k, _)| !wx.iter().any(|(kb, _)| kb == k)) {
+                out.1 = true;
+            }
+            return;
+        }
         if external(a) || external(b) {
             if !a.same(b) {
                 out.1 = true;
@@ -4588,7 +4762,7 @@ fn is_container(v: &Value) -> bool {
     )
 }
 
-fn too_long() -> Flow {
+pub fn too_long() -> Flow {
     unknown(format!(
         "containers with more than {MAX_ITEMS} items are outside the subset"
     ))
@@ -5638,6 +5812,15 @@ fn named_tuple_items(v: &Value) -> Option<Vec<Value>> {
 fn compare_objects(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
     // The class of a synthesized or opaque object is not known: it may
     // define comparison methods.
+    if matches!(a, Value::Object(o) if is_external(&o.class))
+        || matches!(b, Value::Object(o) if is_external(&o.class))
+    {
+        // A comparison written in the code is a question (see
+        // `Interp::external_compare`); this one is made by a container.
+        return unknown(
+            "comparing a value from outside the analyzed code as a dict key, a set item or an item of a container is not known",
+        );
+    }
     if matches!(a, Value::Object(o) if is_placeholder(&o.class))
         || matches!(b, Value::Object(o) if is_placeholder(&o.class))
     {

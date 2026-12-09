@@ -8389,6 +8389,29 @@ fn pydantic_model_fields_kept_by_validation_are_set() {
     }
 }
 
+/// Outside text (`str(v)`, a slice of it) given to a `str` field with no
+/// length bound is kept by pydantic, so the model's fields are set; with a
+/// length bound it may fail, and they stay unknown: a field given as a
+/// keyword is then not the class body's default (`nights=n` is not 7).
+#[test]
+fn pydantic_str_fields_keep_outside_text() {
+    let before = "import requests\nfrom pydantic import BaseModel, Field\n\n\nclass Trip(BaseModel):\n    origin: str = Field(max_length=40)\n    date: str = Field(description=\"day\")\n    nights: int = 7\n\n\ndef plan(url: str, n: int):\n    when = str(requests.get(url).json()[\"departure\"])\n    trip = Trip(origin=\"Kyiv\", date=when[:10])\n    return trip.date, trip.origin, trip.nights, n * 2\n\n\ndef bounded(url: str, n: int):\n    name = str(requests.get(url).json()[\"origin\"])\n    trip = Trip(origin=name, date=\"x\", nights=n)\n    return trip.nights, n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.plan");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let entry = explored(out.path(), "m.bounded");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert!(
+        entry.to_string().contains(
+            "attribute .nights is set by the constructor of pydantic.BaseModel, which is outside the analyzed code"
+        ),
+        "{entry}"
+    );
+}
+
 /// `with a(), b as x, c() as y:` runs as nested `with` statements, so a
 /// `@contextmanager` method among several items runs the rest where it
 /// yields; an exception passes through each manager in reverse order.
@@ -8465,6 +8488,319 @@ fn outside_identity_long_text_and_array_index_questions() {
     let cases = explored(out.path(), "m.pick")["cases"].to_string();
     assert!(cases.contains("[:, 0]"), "{cases}");
     assert!(cases.contains("[..., None, 1:3]"), "{cases}");
+}
+
+/// An input Explore made up for a class it cannot build (`adj:
+/// np.ndarray`) compared with a value is a question about that input, as
+/// for a value from outside; its identity is known.
+#[test]
+fn comparisons_of_made_up_inputs_are_questions() {
+    let before = "import numpy as np\n\n\ndef level(adj: np.ndarray, n: int):\n    if adj is None:\n        return None\n    if adj > 0:\n        return n * 2\n    if adj == [1, 2]:\n        return -n\n    return n\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.level");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    let dims = entry["dimensions"].to_string();
+    assert!(dims.contains("ndarray > 0"), "{dims}");
+    assert!(!dims.contains("is None"), "{dims}");
+}
+
+/// A method called on an attribute of an input Explore made up runs when
+/// the input's class declares that attribute as one class of the analyzed
+/// code (`origin: Station | None` in a pydantic model).
+#[test]
+fn methods_of_declared_attributes_of_made_up_inputs_run() {
+    let before = "from pydantic import BaseModel\n\n\nclass Station(BaseModel):\n    ids: dict\n\n    def id_for(self, provider: str):\n        return self.ids.get(provider)\n\n\nclass Request(BaseModel):\n    origin: Station | None = None\n\n\ndef pick(request: Request, n: int):\n    sid = request.origin.id_for(\"db\") if request.origin else None\n    if sid == \"x\":\n        return n * 2\n    return -n\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.pick");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    // The method's body ran on the attribute.
+    let dims = entry["dimensions"].to_string();
+    assert!(dims.contains("Request.origin.ids.get()#1 == 'x'"), "{dims}");
+}
+
+/// The text of an `AttributeError` for a method a builtin type lacks is
+/// CPython's (a JSON body that is a number, then `data.get(...)`), also when
+/// the code catches it and keeps `str(e)`.
+#[test]
+fn caught_attribute_errors_of_builtin_types_have_their_text() {
+    let before = "import requests\n\n\ndef fetch(url: str, n: int):\n    result = {\"error\": None}\n    try:\n        data = requests.get(url).json()\n        result[\"v\"] = data.get(\"v\")\n    except Exception as e:\n        result[\"error\"] = str(e)\n    return result, n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.fetch");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let cases = entry["cases"].to_string();
+    assert!(cases.contains("object has no attribute 'get'"), "{cases}");
+}
+
+/// Items written into a dict made from an outside value (`dict(row)`)
+/// are kept and read back as written; what both versions wrote under one
+/// key compares as known.
+#[test]
+fn items_written_into_outside_dicts_are_kept() {
+    let before = "import sqlite3\n\n\ndef hydrate(path: str, n: int):\n    row = sqlite3.connect(path).execute(\"SELECT * FROM p\").fetchone()\n    profile = dict(row)\n    profile[\"tags\"] = [n * 2]\n    profile[\"first\"] = profile[\"tags\"][0] + 1\n    return profile\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.hydrate");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// An item written into another outside value (`df["k"] = v`) is kept
+/// with what is computed from it later, and reading it back is not known:
+/// the object may convert it.
+#[test]
+fn items_written_into_outside_objects_are_kept() {
+    let before = "import pandas as pd\n\n\ndef frame(path: str, n: int):\n    df = pd.read_csv(path)\n    df[\"k\"] = n * 2\n    total = df.sum()\n    return total, n > 3\n\n\ndef column(path: str, n: int):\n    df = pd.read_csv(path)\n    df[\"k\"] = [n]\n    return df[\"k\"], n > 3\n";
+    let after = before.replace("n > 3", "n >= 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.frame");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let entry = explored(out.path(), "m.column");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert!(
+        entry.to_string().contains("reading back an item written"),
+        "{entry}"
+    );
+    // What two versions wrote differently into an outside object that
+    // is not a dict, even into one it gave (`s.headers`), is not the
+    // same object.
+    let before = "import requests\n\n\ndef session(token: str, n: int):\n    s = requests.Session()\n    s.headers[\"Authorization\"] = token\n    s.headers[\"X-N\"] = str(n)\n    return s\n";
+    let after = before.replace("str(n)", "str(n + 1)");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.session");
+    assert_eq!(entry["counts"]["same"], 0, "{entry}");
+    assert!(entry.to_string().contains("may differ"), "{entry}");
+}
+
+/// A dict of the analyzed code looked up with a value from outside it
+/// (`{"premarket": "A"}[snap.phase]`, `.get`, `in`): one `==` question per
+/// key, answered as the same questions elsewhere.
+#[test]
+fn dict_lookups_of_outside_keys_are_questions() {
+    let before = "import requests\n\n\ndef phase_label(url: str, zh: bool):\n    snap = requests.get(url).json()\n    phase = snap[\"phase\"]\n    n = 1 if phase == \"premarket\" else 2\n    label = {\"premarket\": \"A\", \"intraday\": \"B\"}[phase] if zh else phase\n    extra = {\"x\": 1}.get(phase, 0)\n    return label, n, extra, phase in {\"intraday\": 1}\n";
+    let after = before.replace("\"B\"}", "\"C\"}");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.phase_label");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    assert!(c["same_error"].as_u64().unwrap() > 0, "{entry}");
+    let cases = entry["cases"].as_array().unwrap();
+    assert!(
+        cases
+            .iter()
+            .any(|k| k["before"]["result"]["repr"] == "('B', 2, 0, True)"
+                && k["after"]["result"]["repr"] == "('C', 2, 0, True)"),
+        "{entry}"
+    );
+}
+
+/// A module-level object that only gets attributes stored on it at import
+/// time (`settings.KEY = ...`) is built; only those attributes are unknown.
+#[test]
+fn attributes_stored_at_import_time_are_the_only_unknown_ones() {
+    let repo = Repo::new();
+    repo.write("pkg/__init__.py", "");
+    repo.write("pkg/config.py", "class Settings:\n    def __init__(self):\n        self.KEY = \"\"\n        self.ENABLED = True\n\n\nsettings = Settings()\nif not settings.KEY:\n    settings.KEY = \"generated\"\n");
+    let before = "from .config import settings\n\n\ndef scale(n: int):\n    if settings.ENABLED:\n        return n * 2\n    return 0\n\n\ndef key(n: int):\n    return settings.KEY, n * 2\n";
+    repo.write("pkg/app.py", before);
+    repo.commit("before");
+    repo.write("pkg/app.py", &before.replace("n * 2", "n * 3"));
+    repo.commit("after");
+    let out = explore_repo(&repo);
+    let entry = explored(out.path(), "pkg.app.scale");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    let entry = explored(out.path(), "pkg.app.key");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert!(
+        entry
+            .to_string()
+            .contains("'settings.KEY' is assigned at import time"),
+        "{entry}"
+    );
+}
+
+/// An item of an input the run made up (`adj[0]` of an `np.ndarray`) is
+/// an external value, as its attributes are; an item written into it is
+/// kept with it, and reading it back is not known.
+#[test]
+fn items_of_made_up_inputs_are_external_values() {
+    let before = "import numpy as np\n\n\ndef first(adj: np.ndarray, n: int):\n    row = adj[0]\n    adj[1] = n\n    adj[2:4] = 0\n    return row, adj[0, :], n * 2\n\n\ndef back(adj: np.ndarray, n: int):\n    adj[1] = n\n    return adj[1], n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.first");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let entry = explored(out.path(), "m.back");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert!(
+        entry.to_string().contains("reading back an item written"),
+        "{entry}"
+    );
+    // What an array gives after the versions wrote different items into
+    // it (`adj[:, 0]` shares `adj[1]`) is not the same.
+    let before = "import numpy as np\n\n\ndef column(adj: np.ndarray, n: int):\n    head = adj[0]\n    adj[1] = n\n    return head, adj[:, 0], adj[0], adj.T\n";
+    let after = before.replace("adj[1] = n", "adj[1] = n + 1");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.column");
+    assert_eq!(entry["counts"]["same"], 0, "{entry}");
+}
+
+/// `id(x)` as an identity key (`_REG[(id(config), id(other))]`): the same
+/// number for the same object, different ones for different objects.
+/// Not for an int, which the interpreter may share.
+#[test]
+fn ids_of_objects_are_identity_keys() {
+    let before = "class Config:\n    def __init__(self, name: str = \"a\"):\n        self.name = name\n\n\n_REG = {}\n\n\ndef lookup(config: Config, n: int):\n    other = Config()\n    _REG[(id(config), id(other))] = n * 2\n    return _REG.get((id(config), id(other))), _REG.get((id(other), id(config))), id(config) == id(config)\n\n\ndef raw(n: int):\n    return id(n) == id(n + 0), n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.lookup");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let cases = entry["cases"].as_array().unwrap();
+    assert!(
+        cases.iter().any(|k| k["before"]["result"]["repr"]
+            .as_str()
+            .is_some_and(|r| r.ends_with(", None, True)"))),
+        "{entry}"
+    );
+    let entry = explored(out.path(), "m.raw");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert!(
+        entry
+            .to_string()
+            .contains("id() of this value is not known"),
+        "{entry}"
+    );
+}
+
+/// `isinstance(v, Awaitable)`: known for a coroutine object and builtin
+/// values, a question for a value from outside the analyzed code.
+#[test]
+fn awaitable_is_a_known_abc() {
+    let before = "from typing import Awaitable\nimport redis\n\n\nasync def job(n):\n    return n\n\n\ndef check(key: str, n: int):\n    counter = redis.Redis().get(key)\n    assert not isinstance(counter, Awaitable)\n    return n * 2\n\n\ndef kind(n: int):\n    c = job(n)\n    return isinstance(c, Awaitable), isinstance(n, Awaitable), n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.check", "m.kind"] {
+        let entry = explored(out.path(), name);
+        assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+        assert!(
+            entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{entry}"
+        );
+    }
+    let entry = explored(out.path(), "m.kind");
+    let repr = entry["cases"][0]["before"]["result"]["repr"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(repr.starts_with("(True, False, "), "{entry}");
+}
+
+/// A lock class reached through `__import__("threading")` is built as
+/// `threading.Lock()` is, and entering it has no effect.
+#[test]
+fn locks_made_through_import_are_locks() {
+    let before = "_lock = __import__(\"threading\").Lock()\n\n\ndef save(n: int):\n    with _lock:\n        return n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.save");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+/// Whether a value from outside the analyzed code has an attribute
+/// (`hasattr`, `getattr` with a default) is a question with both answers;
+/// `getattr(v, "x")` reads it as `v.x` does.
+#[test]
+fn hasattr_of_outside_values_is_a_question() {
+    let before = "from starlette.requests import Request\n\n\ndef has(scope: dict, n: int):\n    r = Request(scope)\n    if hasattr(r.app, \"state\"):\n        return getattr(r.app, \"state\").x, n * 2\n    return getattr(r.app, \"limit\", 5), n * 2\n\n\ndef plain(scope: dict, n: int):\n    r = Request(scope)\n    return getattr(r.app, \"x\"), n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.has", "m.plain"] {
+        let entry = explored(out.path(), name);
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
+    let entry = explored(out.path(), "m.has");
+    let results: Vec<String> = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| {
+            k["before"]["result"]["repr"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        })
+        .collect();
+    assert!(results.iter().any(|r| r.starts_with("(5, ")), "{entry}");
+    assert!(
+        results.iter().any(|r| r.contains(".app.state.x>")),
+        "{entry}"
+    );
+}
+
+/// An item stored under a key from outside the analyzed code, or a plain
+/// key stored next to one, finds its slot by `==` questions, as a lookup
+/// does: `counts[kind] = v` replaces the item equal to `kind`.
+#[test]
+fn items_stored_under_outside_keys() {
+    let before = "import requests\n\n\ndef tally(url: str, n: int):\n    kind = requests.get(url).json()[\"kind\"]\n    counts = {\"a\": 0, \"b\": 0}\n    counts[kind] = n * 2\n    counts[\"c\"] = 1\n    return counts\n\n\ndef keyed(url: str, n: int):\n    kind = requests.get(url).json()[\"kind\"]\n    d = {}\n    d[kind] = n * 2\n    d[\"a\"] = 1\n    d[\"a\"] += n * 2\n    return d\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.tally", "m.keyed"] {
+        let entry = explored(out.path(), name);
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
+    let entry = explored(out.path(), "m.tally");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        let is_a = k["stubs"]["?requests.get()#1.json()#1['kind'] == 'a'"]["repr"] == "True";
+        if is_a {
+            let want = format!("{{'a': {}, 'b': 0, 'c': 1}}", n * 2);
+            assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+        }
+    }
+}
+
+/// A method called on `self` whose constructor stopped names why the
+/// constructor stopped, not the method.
+#[test]
+fn methods_of_an_unbuilt_self_name_the_constructor_cause() {
+    let before = "import logging\n\n\nclass Limiter:\n    def __init__(self, key: str):\n        self.key = key\n\n        class Quiet(logging.Handler):\n            def emit(self, record):\n                return None\n\n        self.setup(Quiet)\n\n    def setup(self, handler):\n        self.handler = handler\n        self.key = self.key.strip()\n\n    def _deco(self, value: str):\n        return self.key + value\n\n    def limit(self, value: str):\n        return self._deco(value + \"!\")\n";
+    let after = before.replace("value + \"!\"", "value + \"?\"");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.Limiter.limit");
+    let text = entry.to_string();
+    assert!(!text.contains("needs an object"), "{entry}");
+    assert!(text.contains("statement ClassDef"), "{entry}");
 }
 
 /// Outside text (`str(task_id)`) is a str: never None, never equal to a
@@ -9581,7 +9917,7 @@ fn only_attribute_writes_of_changed_values_make_flow_partial() {
 #[test]
 fn a_logger_configured_at_import_time_is_still_a_logger() {
     // The logger is configured and used at import time; the real unknown
-    // is `REG`, changed at import time, and the reason must name it.
+    // is `REG.ready`, assigned at import time, and the reason must name it.
     let before = "import logging\n\nlogging.basicConfig(level=logging.INFO)\nlogger = logging.getLogger(__name__)\nlogger.setLevel(logging.INFO)\nlogger.propagate = False\nlogger.info('loaded')\n\n\nclass Registry:\n    ready = False\n\n\nREG = Registry()\nREG.ready = True\n\n\ndef label(n: int):\n    logger.info('label %s', n)\n    if n > 5 and REG.ready:\n        return 'ready'\n    if n > 1:\n        return 'many'\n    return 'one'\n";
     let after = before.replace("n > 1", "n > 2");
     let out = explore_ok(before, &after);
@@ -9594,7 +9930,7 @@ fn a_logger_configured_at_import_time_is_still_a_logger() {
         .filter_map(|c| c["before"]["reason"].as_str())
         .collect();
     let reasons = reasons.join("; ");
-    assert!(reasons.contains("'REG'"), "{entry}");
+    assert!(reasons.contains("'REG.ready'"), "{entry}");
     assert!(!reasons.contains("'logger'"), "{entry}");
     assert!(
         entry["counts"]["output_changed"].as_u64().unwrap() > 0,

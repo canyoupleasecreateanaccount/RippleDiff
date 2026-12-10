@@ -7210,6 +7210,57 @@ if __name__ == "__main__":
     args = json.loads("{}")
 "#;
 
+/// `bytes % args` is outside the subset (unknown); with a tuple of
+/// arguments it raised a made-up `TypeError` about the tuple.
+#[test]
+fn bytes_percent_formatting_is_not_an_error() {
+    let before = "def line(method: bytes, target: bytes):
+    return b'%s %s HTTP/1.1' % (method, target)
+";
+    let after = before.replace("HTTP/1.1", "HTTP/1.0");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.line");
+    let c = &entry["counts"];
+    assert_eq!(c["same_error"], 0, "{entry}");
+    assert_eq!(c["error_changed"], 0, "{entry}");
+    assert!(
+        !entry.to_string().contains("unsupported operand"),
+        "{entry}"
+    );
+}
+
+/// `itertools.islice` with a value from outside as an index or step is
+/// not known: it may be an int. It raised a made-up `ValueError` for an
+/// MPI communicator's size bound by a function through `global`.
+#[test]
+fn islice_of_values_from_outside_is_not_an_error() {
+    let before = "import itertools
+
+
+def setup(mpi):
+    global MPI
+    MPI = mpi
+
+
+def balanced(it):
+    P, p = MPI.COMM_WORLD.size, MPI.COMM_WORLD.rank
+    return itertools.islice(it, p, None, P)
+
+
+def first(files: list):
+    return list(balanced(files))
+";
+    let after = before.replace("list(balanced(files))", "list(balanced(files)) + []");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.first");
+    let c = &entry["counts"];
+    assert_eq!(c["same_error"], 0, "{entry}");
+    assert_eq!(c["error_changed"], 0, "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        assert!(!k.to_string().contains("islice()"), "{k}");
+    }
+}
+
 /// Module names bound by code a run does not cover (a function through
 /// `global`, a tuple target, the `__main__` block) and names from an
 /// `import *` of a package outside are values from outside, the same in
@@ -9272,6 +9323,69 @@ fn objects_built_at_import_time_run_their_constructors_only() {
         let out = explore_ok(&called, &after);
         let entry = explored(out.path(), "m.size");
         assert!(entry["counts"]["unknown"].as_u64().unwrap() > 0, "{entry}");
+    }
+}
+
+/// Version checks through a module alias (`py = sys.version_info`,
+/// `from sys import version_info as vi`), with the version on the right or
+/// in a chain, are decided for Python 3: the names they bind are values and
+/// Explore asks nothing about the Python version.
+#[test]
+fn version_checks_through_aliases_are_decided() {
+    let before = "import sys
+from sys import version_info as vi
+
+py = sys.version_info
+py3k = py.major > 2
+PY2 = vi < (3,)
+
+if py3k:
+    unicode = str
+else:
+    unicode = unicode
+
+
+def tob(s: str):
+    if isinstance(s, unicode):
+        return s.encode('utf8')
+    return bytes(s)
+
+
+def old(v: int):
+    if (2, 6) <= sys.version_info < (3, 0):
+        return 'py2'
+    if (3,) > sys.version_info or PY2:
+        return 'py2 too'
+    return v
+
+
+def flag(v: int):
+    if py3k:
+        return v
+    return -v
+";
+    let after = before
+        .replace("s.encode('utf8')", "s.encode('utf-8')")
+        .replace(
+            "    return v\n\n\ndef flag",
+            "    return v * 1\n\n\ndef flag",
+        )
+        .replace(
+            "        return v\n    return -v",
+            "        return v + 0\n    return -v",
+        );
+    assert_ne!(before, after);
+    let out = explore_ok(before, &after);
+    for name in ["m.tob", "m.old", "m.flag"] {
+        let entry = explored(out.path(), name);
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert_eq!(c["output_changed"], 0, "{entry}");
+        assert_eq!(c["error_changed"], 0, "{entry}");
+        assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
+        for k in entry["cases"].as_array().unwrap() {
+            assert!(k["stubs"].as_object().unwrap().is_empty(), "{k}");
+        }
     }
 }
 

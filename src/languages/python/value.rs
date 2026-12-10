@@ -4778,7 +4778,7 @@ pub fn too_long() -> Flow {
 
 fn container_binop(op: BinOp, a: &Value, b: &Value) -> Option<Flow> {
     if (!is_container(a) && !is_container(b))
-        || (matches!(op, BinOp::Mod) && matches!(a, Value::Str(_)))
+        || (matches!(op, BinOp::Mod) && matches!(a, Value::Str(_) | Value::Bytes(_)))
     {
         return None;
     }

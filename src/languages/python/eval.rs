@@ -6503,7 +6503,7 @@ impl<'s> Interp<'s> {
             // `sys.version_info >= (3, 8)` in a function: decided for
             // Python 3 as at module level (docs/SIMULATION.md).
             Expr::Compare(c)
-                if mentions_version_info(&c.operands[0])
+                if c.operands.iter().any(mentions_version_info)
                     && !shadowed(f, "sys")
                     && let Some(b) = super::version_truth(expr, &f.module.ast.body, 0) =>
             {

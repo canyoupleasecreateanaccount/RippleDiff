@@ -384,6 +384,11 @@ impl Interp<'_> {
                         Value::None => Ok(None),
                         Value::Int(i) if *i >= 0 => Ok(Some(*i)),
                         Value::Bool(b) => Ok(Some(*b as i64)),
+                        // A value from outside may be an int: not known.
+                        _ if v.type_name() == value::EXTERNAL_TYPE => Err(type_error(format!(
+                            "'{}' object cannot be interpreted as an integer",
+                            v.type_name()
+                        ))),
                         _ => Err(value_error(format!(
                             "{what} argument for islice() must be None or an integer: 0 <= x <= sys.maxsize."
                         ))),

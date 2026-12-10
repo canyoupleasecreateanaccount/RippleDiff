@@ -50,7 +50,10 @@ grouped by their text with names and numbers left out (cases, runs):
   to be pure or unchanged.
 - A name that is neither a local nor a module constant (24,200, 287;
   GRiD's `_core` in `RobotHandle.__init__`), and a module-level name
-  that may change at import time (19,000, 186).
+  that may change at import time (19,000, 186). Names bound by code a run
+  does not cover are values from outside now; about half of the first
+  kind is left (11,500 cases in 149 runs in the next full rerun:
+  getwvkeys' `config`, CudaText's `APP_DIR_SETTINGS`).
 - Calls with several possible targets (23,900, 350 counting callees that
   stopped on them) and unresolved call targets (6,700, 143).
 - A parameter default that is not a literal or a constant (12,800,
@@ -114,6 +117,24 @@ ONNX models, Azure, a DI framework), in order of value.
 - Notebooks (`.ipynb`): parse the code cells as a module. Configuration,
   infrastructure and documentation changes have nothing to analyze; say
   so in one line.
+
+From a second outside review (64 Explore runs on the pull requests of
+one service), whose main risks were outside the Python code:
+
+- Run from a patch file (`--patch change.diff` against a checkout of the
+  base commit), for bots and reviews that have a diff but no head
+  commit.
+- Secrets in the change: flag added lines that look like keys, tokens or
+  passwords (known prefixes, private-key blocks, long random strings) in
+  any file, not only in Python.
+- YAML and Helm: compare Kubernetes manifests and chart values (resource
+  requests and limits, timeouts, replicas, probes, environment
+  variables) and say what changed and by how much; a lowered limit or a
+  removed timeout were the main risks there.
+- Stub types from typeshed: Explore's stubs return the declared type for
+  common standard-library calls now (`Path.read_text` is a `str`,
+  `Path.is_file` a `bool`); typeshed would give the return types of the
+  whole standard library and of typed packages.
 
 ## From the FastAPI and ML pilot
 

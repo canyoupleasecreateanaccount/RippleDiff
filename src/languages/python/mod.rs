@@ -733,14 +733,42 @@ pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u
     if depth > 4 {
         return None;
     }
-    // `sys.version_info` (or `version_info` imported from sys) and its parts.
-    fn is_version_info(e: &Expr) -> bool {
-        match e {
-            Expr::Attribute(a) => {
-                a.attr.as_str() == "version_info"
-                    && matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "sys")
+    // The value a module-level name is bound to by its only assignment.
+    fn bound_once<'m>(module: &'m [Stmt], name: &str) -> Option<&'m Expr> {
+        let mut found = None;
+        for st in module {
+            if let Stmt::Assign(a) = st
+                && let [Expr::Name(t)] = a.targets.as_slice()
+                && t.id.as_str() == name
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(&*a.value);
             }
-            _ => false,
+        }
+        found
+    }
+    // `sys.version_info`, `version_info` imported from sys, or a module
+    // name bound once to it (`py = sys.version_info`).
+    fn is_version_info(e: &Expr, module: &[Stmt]) -> bool {
+        fn direct(e: &Expr) -> bool {
+            matches!(e, Expr::Attribute(a) if a.attr.as_str() == "version_info"
+                && matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "sys"))
+        }
+        match e {
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                bound_once(module, name).is_some_and(direct)
+                    || module.iter().any(|st| {
+                        matches!(st, Stmt::ImportFrom(f)
+                            if f.level == 0
+                                && f.module.as_ref().is_some_and(|m| m.id.as_str() == "sys")
+                                && f.names.iter().any(|a| a.name.id.as_str() == "version_info"
+                                    && a.asname.as_ref().unwrap_or(&a.name).id.as_str() == name))
+                    })
+            }
+            _ => direct(e),
         }
     }
     fn small_int(e: &Expr) -> Option<i64> {
@@ -752,7 +780,7 @@ pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u
             _ => None,
         }
     }
-    // The left side as a version: major only, or a (major, minor) tuple.
+    // How a version check reads the version: major only, or a tuple.
     enum Side {
         Major,
         Tuple,
@@ -797,7 +825,7 @@ pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u
             _ => None,
         }
     }
-    match e {
+    let truth = match e {
         Expr::UnaryOp(u) if u.op == UnaryOp::Not => {
             version_truth(&u.operand, module, depth + 1).map(|b| !b)
         }
@@ -881,78 +909,95 @@ pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u
                 _ => None,
             }
         }
-        Expr::Name(n) => {
-            // A module constant bound once to a version check.
-            let mut found = None;
-            for st in module {
-                if let Stmt::Assign(a) = st
-                    && let [Expr::Name(t)] = a.targets.as_slice()
-                    && t.id == n.id
-                {
-                    if found.is_some() {
-                        return None;
-                    }
-                    found = Some(&*a.value);
-                }
+        // A module constant bound once to a version check.
+        Expr::Name(n) => version_truth(bound_once(module, n.id.as_str())?, module, depth + 1),
+        // `sys.version_info >= (3, 8)`, with the version on either side,
+        // or chained (`(2, 6) <= sys.version_info < (3,)`): every link
+        // decided.
+        Expr::Compare(c) => {
+            let mut all = true;
+            for (i, op) in c.ops.iter().enumerate() {
+                let (left, right) = (&c.operands[i], &c.operands[i + 1]);
+                all &= match version_side(left, module) {
+                    Some(side) => version_compare(side, *op, right)?,
+                    None => version_compare(version_side(right, module)?, flipped(*op)?, left)?,
+                };
             }
-            version_truth(found?, module, depth + 1)
-        }
-        Expr::Compare(c) if c.ops.len() == 1 => {
-            let side = match &c.operands[0] {
-                l if is_version_info(l) => Side::Tuple,
-                // `sys.version_info[:2]`
-                Expr::Subscript(s)
-                    if is_version_info(&s.value) && matches!(&*s.slice, Expr::Slice(_)) =>
-                {
-                    Side::Tuple
-                }
-                Expr::Subscript(s)
-                    if is_version_info(&s.value) && small_int(&s.slice) == Some(0) =>
-                {
-                    Side::Major
-                }
-                Expr::Attribute(a) if a.attr.as_str() == "major" && is_version_info(&a.value) => {
-                    Side::Major
-                }
-                _ => return None,
-            };
-            let right = &c.operands[1];
-            let ord = match side {
-                Side::Major => 3i64.cmp(&small_int(right)?),
-                Side::Tuple => {
-                    let Expr::Tuple(t) = right else { return None };
-                    let parts: Option<Vec<i64>> = t.elts.iter().map(small_int).collect();
-                    match parts?.as_slice() {
-                        // (3, x, ...) is greater than (3,).
-                        [3] => std::cmp::Ordering::Greater,
-                        [major] => 3.cmp(major),
-                        [3, minor] if *minor <= 8 => {
-                            // 3.8+ against (3, m): greater, or equal only
-                            // at 3.m itself, which a tuple prefix never is.
-                            if *minor < 8 {
-                                std::cmp::Ordering::Greater
-                            } else {
-                                return None;
-                            }
-                        }
-                        [major, _] if *major != 3 => 3.cmp(major),
-                        _ => return None,
-                    }
-                }
-            };
-            use std::cmp::Ordering::*;
-            Some(match (c.ops[0], ord) {
-                (CmpOp::Eq, o) => o == Equal,
-                (CmpOp::NotEq, o) => o != Equal,
-                (CmpOp::Lt, o) => o == Less,
-                (CmpOp::LtE, o) => o != Greater,
-                (CmpOp::Gt, o) => o == Greater,
-                (CmpOp::GtE, o) => o != Less,
-                _ => return None,
-            })
+            Some(all)
         }
         _ => None,
+    };
+    // The version `e` reads, if it reads one.
+    fn version_side(e: &Expr, module: &[Stmt]) -> Option<Side> {
+        Some(match e {
+            l if is_version_info(l, module) => Side::Tuple,
+            // `sys.version_info[:2]`
+            Expr::Subscript(s)
+                if is_version_info(&s.value, module) && matches!(&*s.slice, Expr::Slice(_)) =>
+            {
+                Side::Tuple
+            }
+            Expr::Subscript(s)
+                if is_version_info(&s.value, module) && small_int(&s.slice) == Some(0) =>
+            {
+                Side::Major
+            }
+            Expr::Attribute(a)
+                if a.attr.as_str() == "major" && is_version_info(&a.value, module) =>
+            {
+                Side::Major
+            }
+            _ => return None,
+        })
     }
+    // `a < b` as `b > a`.
+    fn flipped(op: CmpOp) -> Option<CmpOp> {
+        Some(match op {
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::LtE => CmpOp::GtE,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::GtE => CmpOp::LtE,
+            CmpOp::Eq | CmpOp::NotEq => op,
+            _ => return None,
+        })
+    }
+    // The version of Python 3.8 or later against `right`.
+    fn version_compare(side: Side, op: CmpOp, right: &Expr) -> Option<bool> {
+        let ord = match side {
+            Side::Major => 3i64.cmp(&small_int(right)?),
+            Side::Tuple => {
+                let Expr::Tuple(t) = right else { return None };
+                let parts: Option<Vec<i64>> = t.elts.iter().map(small_int).collect();
+                match parts?.as_slice() {
+                    // (3, x, ...) is greater than (3,).
+                    [3] => std::cmp::Ordering::Greater,
+                    [major] => 3.cmp(major),
+                    [3, minor] if *minor <= 8 => {
+                        // 3.8+ against (3, m): greater, or equal only
+                        // at 3.m itself, which a tuple prefix never is.
+                        if *minor < 8 {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            return None;
+                        }
+                    }
+                    [major, _] if *major != 3 => 3.cmp(major),
+                    _ => return None,
+                }
+            }
+        };
+        use std::cmp::Ordering::*;
+        Some(match (op, ord) {
+            (CmpOp::Eq, o) => o == Equal,
+            (CmpOp::NotEq, o) => o != Equal,
+            (CmpOp::Lt, o) => o == Less,
+            (CmpOp::LtE, o) => o != Greater,
+            (CmpOp::Gt, o) => o == Greater,
+            (CmpOp::GtE, o) => o != Less,
+            _ => return None,
+        })
+    }
+    truth
 }
 
 /// Whether `def` is a `typing.overload` stub: `@overload` or

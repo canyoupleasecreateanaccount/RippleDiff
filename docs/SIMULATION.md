@@ -184,6 +184,14 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
 - The `six` package as on Python 3: `ensure_binary`, `ensure_str`,
   `ensure_text`, `b`, `u`, `iteritems`/`iterkeys`/`itervalues` and the
   `PY2`/`PY3`/type constants.
+- Version checks are decided for Python 3.8 or later: `sys.version_info`
+  against a tuple or its major version (`[0]`, `.major`), also through a
+  module name bound to it (`py = sys.version_info`, `from sys import
+  version_info`), with the version on either side or in a chain
+  (`(2, 6) <= sys.version_info < (3,)`), and module constants bound to
+  such a check (`py3k = py.major > 2`). Only the branch Python 3 takes
+  binds names at module level. A check of a later minor version
+  (`>= (3, 11)`) is a question about the environment.
 - In-memory streams: `io.StringIO` and `io.BytesIO` (`write`,
   `writelines`, `getvalue`, `read`, `readline`, `readlines`, `seek`,
   `tell`, `truncate`, `close`, `with`), with CPython's errors.

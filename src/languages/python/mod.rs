@@ -1753,6 +1753,97 @@ fn root_prefix(source_root: &str) -> String {
     }
 }
 
+/// Imports that name modules under the source root with the root's own
+/// directory name in front (`from src.pkg.util import f` with `--source-root
+/// src`, where that module is `pkg.util`): they resolve to nothing, so the
+/// calls through them are not followed. A warning with the count and the
+/// first such import, unless a package of that name is under the root.
+fn root_prefix_imports(
+    modules: &BTreeMap<String, ParsedModule>,
+    source_root: &str,
+    side: Side,
+) -> Option<Diagnostic> {
+    let root = source_root.trim_matches('/');
+    let top = root
+        .rsplit('/')
+        .next()
+        .filter(|t| !t.is_empty() && *t != ".")?;
+    if modules
+        .keys()
+        .any(|m| m == top || m.starts_with(&format!("{top}.")))
+    {
+        return None;
+    }
+    let known = |rest: &str| {
+        let first = rest.split('.').next().unwrap_or(rest);
+        modules
+            .keys()
+            .any(|m| m == first || m.starts_with(&format!("{first}.")))
+    };
+    struct Imports<'a> {
+        top: &'a str,
+        found: Vec<(TextRange, String)>,
+    }
+    impl<'a> ruff_python_ast::visitor::Visitor<'a> for Imports<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            let prefixed = |name: &str| {
+                name.strip_prefix(self.top)
+                    .and_then(|r| r.strip_prefix('.'))
+                    .map(str::to_owned)
+            };
+            match stmt {
+                Stmt::Import(i) => {
+                    for a in &i.names {
+                        if let Some(rest) = prefixed(a.name.as_str()) {
+                            self.found.push((stmt.range(), rest));
+                        }
+                    }
+                }
+                Stmt::ImportFrom(i) if i.level == 0 => {
+                    if let Some(rest) = i.module.as_ref().and_then(|m| prefixed(m.as_str())) {
+                        self.found.push((stmt.range(), rest));
+                    }
+                }
+                _ => {}
+            }
+            ruff_python_ast::visitor::walk_stmt(self, stmt);
+        }
+    }
+    let mut count = 0usize;
+    let mut first: Option<(String, String)> = None;
+    for module in modules.values() {
+        let mut v = Imports {
+            top,
+            found: Vec::new(),
+        };
+        ruff_python_ast::visitor::Visitor::visit_body(&mut v, &module.ast.body);
+        for (range, rest) in v.found {
+            if !known(&rest) {
+                continue;
+            }
+            count += 1;
+            if first.is_none() {
+                let text: String = module.text[range].chars().take(100).collect();
+                first = Some((module.path.clone(), text));
+            }
+        }
+    }
+    let (path, text) = first?;
+    let parent = match root.rsplit_once('/') {
+        Some((p, _)) => p,
+        None => ".",
+    };
+    Some(diag(
+        "RD105",
+        Severity::Warning,
+        format!(
+            "{count} import(s) name modules under the source root '{root}' with '{top}.' in front (first: `{text}`), but under that root their names start without it: these imports resolve to nothing and calls through them are not followed; analyze with --source-root {parent}"
+        ),
+        side,
+        Some(path),
+    ))
+}
+
 /// The snapshot files that a later pass may parse itself: under
 /// `source_root` those that [`analyze`] kept (it removes a file it refuses
 /// for its nesting), elsewhere those within the nesting limit.
@@ -1848,6 +1939,10 @@ pub fn analyze(
                 ));
             }
         }
+    }
+
+    if let Some(d) = root_prefix_imports(&modules, source_root, side) {
+        diagnostics.push(d);
     }
 
     // Index callables and scopes.
@@ -2843,6 +2938,8 @@ struct AttributeSites<'m> {
     /// Attributes some code stores something other than a container made
     /// there or a literal into (class bodies included).
     shared: std::collections::HashSet<&'m str>,
+    /// Attributes some code stores anything into (class bodies included).
+    stored: std::collections::HashSet<&'m str>,
     /// `vars(x)` or `x.__dict__` on an object that may be any instance:
     /// any attribute may be read.
     dynamic_all: bool,
@@ -2852,6 +2949,12 @@ struct AttributeSites<'m> {
     /// `getattr(x, name)` or `attrgetter(name)` with a computed name on an
     /// object that may be any instance.
     dynamic_named: bool,
+    /// (module path, offset) of every read by computed name on an object
+    /// that may be an instance: `vars(x)`, `x.__dict__`, `getattr(x, name)`.
+    dynamic_sites: std::collections::HashSet<(&'m str, u32)>,
+    /// `attrgetter(name)` with a computed name: the read happens where the
+    /// getter is called, which is not known.
+    dynamic_untracked: bool,
 }
 
 /// An object that is a class or a module, not an instance: `Config`,
@@ -2899,6 +3002,7 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                     if !fresh {
                         self.sites.shared.insert(a.attr.as_str());
                     }
+                    self.sites.stored.insert(a.attr.as_str());
                     self.visit_expr(&a.value);
                 }
                 Expr::Tuple(t) => t.elts.iter().for_each(|e| self.store(e, false)),
@@ -2908,10 +3012,11 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
             }
         }
         /// A read of attributes by computed name on `object`.
-        fn dynamic(&mut self, object: &Expr, all: bool) {
+        fn dynamic(&mut self, object: &Expr, all: bool, at: TextSize) {
             if not_an_instance(object) {
                 return;
             }
+            self.sites.dynamic_sites.insert((self.path, at.to_u32()));
             if let (Expr::Name(n), Some((class, first))) = (object, &self.method_self)
                 && n.id.as_str() == *first
             {
@@ -2959,11 +3064,12 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                             Stmt::AnnAssign(a) => (vec![&a.target], a.value.as_deref()),
                             _ => continue,
                         };
-                        if value.is_some_and(|v| !fresh(v)) {
-                            for t in targets {
-                                if let Expr::Name(n) = t {
+                        for t in targets {
+                            if let Expr::Name(n) = t {
+                                if value.is_some_and(|v| !fresh(v)) {
                                     self.sites.shared.insert(n.id.as_str());
                                 }
+                                self.sites.stored.insert(n.id.as_str());
                             }
                         }
                     }
@@ -3004,7 +3110,7 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                 Expr::Attribute(a) => match a.ctx {
                     ExprContext::Load => {
                         if a.attr.as_str() == "__dict__" {
-                            self.dynamic(&a.value, true);
+                            self.dynamic(&a.value, true, a.range().start());
                         }
                         self.load(a.attr.as_str(), a.range().start());
                     }
@@ -3021,12 +3127,12 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                     };
                     let args = &c.arguments.args;
                     match (name, args.first()) {
-                        ("vars", Some(object)) => self.dynamic(object, true),
+                        ("vars", Some(object)) => self.dynamic(object, true, expr.range().start()),
                         ("getattr", Some(object)) => match args.get(1) {
                             Some(Expr::StringLiteral(s)) => {
                                 self.load(s.value.to_str(), expr.range().start())
                             }
-                            Some(_) => self.dynamic(object, false),
+                            Some(_) => self.dynamic(object, false, expr.range().start()),
                             None => {}
                         },
                         ("attrgetter", _) => {
@@ -3036,7 +3142,10 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                                         let first = s.value.to_str().split('.').next();
                                         self.load(first.unwrap_or(""), expr.range().start());
                                     }
-                                    _ => self.sites.dynamic_named = true,
+                                    _ => {
+                                        self.sites.dynamic_named = true;
+                                        self.sites.dynamic_untracked = true;
+                                    }
                                 }
                             }
                         }
@@ -3069,6 +3178,11 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
 /// like `name` or `data`) leaves the write an escape.
 const MAX_OTHER_READS: usize = 20;
 
+/// Most reads by computed name (`vars(x)`, `getattr(x, name)`) that the
+/// writes of every attribute are linked to; more leave such reads stopping
+/// the writes of public attributes.
+const MAX_DYNAMIC_READS: usize = 10;
+
 /// The classes whose instances a method's `self` may be: the class, its
 /// bases and every subclass of them in the analyzed code.
 struct Family<'r> {
@@ -3079,6 +3193,10 @@ struct Family<'r> {
     closed: bool,
     /// Names of properties and property setters of the classes.
     properties: std::collections::HashSet<&'r str>,
+    /// No class of the family has a custom `__setattr__`,
+    /// `__getattribute__` or `__delattr__`, or reads attributes of `self`
+    /// by computed name: an attribute written is one read by its name.
+    by_name: bool,
 }
 
 /// Follow writes into attributes of `self` (`self.total = v`,
@@ -3090,9 +3208,19 @@ struct Family<'r> {
 /// other objects than `self` in the family's methods are few (at most
 /// `MAX_OTHER_READS`) and all in functions. A write into the attribute's
 /// object also needs every value stored to the attribute to be a container
-/// made there or a literal, so no code elsewhere holds the object. A value
-/// assigned to an attribute it does not follow stays an escape (see
-/// `FlowGraph::escapes`).
+/// made there or a literal, so no code elsewhere holds the object.
+///
+/// A write into an attribute of another object (`state.total = v`,
+/// `cfg.items[k] = v`, the first parameter of a function), or of `self`
+/// in a family only code from elsewhere may also read (a base class from
+/// elsewhere, a dataclass, an exception, a class decorator, `self` handed
+/// to code from elsewhere), is followed by the attribute's name to every
+/// read of an attribute of that name (see `FlowGraph::by_name`), on the
+/// same conditions, when no class of the analyzed code has a property of
+/// that name and, for `self`, no class of the family has a custom
+/// `__setattr__`, `__getattribute__` or `__delattr__` or reads its
+/// attributes by computed name. A value assigned to an attribute it does
+/// not follow stays an escape (see `FlowGraph::escapes`).
 fn self_attributes(
     g: &mut FlowGraph,
     selves: &[MethodSelf],
@@ -3123,6 +3251,25 @@ fn self_attributes(
             reads_of.entry(r.attr.as_str()).or_default().push((m, r));
         }
     }
+    // Reads by computed name (`vars(x)`, `x.__dict__`, `getattr(x, name)`)
+    // on objects that may be instances read any attribute: when they are
+    // few and all in functions, they are readers of every attribute
+    // written, and do not stop the writes from being followed.
+    let mut dynamic_reads: Vec<&flow::AttrRead> = Vec::new();
+    let mut dynamic_covered: HashSet<(&str, u32)> = HashSet::new();
+    for (reader, r) in [flow::ANY_ATTRIBUTE, "__dict__"]
+        .iter()
+        .flat_map(|a| reads_of.get(a).into_iter().flatten())
+    {
+        let at = (reader.path.as_str(), r.offset);
+        if sites.dynamic_sites.contains(&at) {
+            dynamic_reads.push(r);
+            dynamic_covered.insert(at);
+        }
+    }
+    let dynamic_followed = !sites.dynamic_untracked
+        && dynamic_covered.len() <= MAX_DYNAMIC_READS
+        && dynamic_covered.len() == sites.dynamic_sites.len();
     // Base -> the classes it is a base of (`bases` is the whole chain).
     let mut subclasses: HashMap<&str, Vec<&str>> = HashMap::new();
     for (s, r) in records {
@@ -3141,11 +3288,17 @@ fn self_attributes(
         }
         let mut properties = HashSet::new();
         let mut closed = true;
+        let mut by_name = true;
         for c in &classes {
             let Some((c, r)) = records.get_key_value(*c) else {
                 closed = false;
                 continue;
             };
+            let dynamic = !dynamic_followed && sites.dynamic_classes.contains(c);
+            by_name &= !dynamic
+                && ["__getattribute__", "__setattr__", "__delattr__"]
+                    .iter()
+                    .all(|m| !r.methods.contains_key(*m));
             properties.extend(
                 r.methods
                     .iter()
@@ -3153,7 +3306,7 @@ fn self_attributes(
                     .map(|(n, _)| n.as_str())
                     .chain(r.property_setters.keys().map(String::as_str)),
             );
-            closed &= !sites.dynamic_classes.contains(c)
+            closed &= !dynamic
                 && r.kind == enums::RecordKind::Plain
                 && r.opaque.is_none()
                 && r.class_decorators.is_empty()
@@ -3182,6 +3335,7 @@ fn self_attributes(
             classes,
             closed,
             properties,
+            by_name,
         }
     };
     let mut families: HashMap<&str, Family> = HashMap::new();
@@ -3190,6 +3344,18 @@ fn self_attributes(
             families.entry(c.as_str()).or_insert_with(|| family(c));
         }
     }
+    // Properties and property setters of any class: a write by that name
+    // may run code, and a read may compute.
+    let all_properties: HashSet<&str> = records
+        .values()
+        .flat_map(|r| {
+            r.methods
+                .iter()
+                .filter(|(_, d)| *d == "property")
+                .map(|(n, _)| n.as_str())
+                .chain(r.property_setters.keys().map(String::as_str))
+        })
+        .collect();
     // Whether every read of the attribute by name is one of the reads
     // recorded in functions.
     let mut covered: HashMap<&str, bool> = HashMap::new();
@@ -3202,38 +3368,57 @@ fn self_attributes(
             let dunder = attr.starts_with("__") && attr.ends_with("__");
             let private = attr.starts_with('_') && !dunder;
             let reads = reads_of.get(attr).map_or(&[][..], Vec::as_slice);
-            let followed = fam.is_some_and(|fam| {
-                fam.closed
-                    && w.into != flow::WriteInto::Nested
-                    && !dunder
-                    && !sites.dynamic_all
-                    && (private || !sites.dynamic_named)
-                    && !fam.properties.contains(attr)
-                    && (w.into == flow::WriteInto::Attribute || !sites.shared.contains(attr))
-                    && reads
+            // The family of the written object's class, when it is `self`.
+            let fam = fam.filter(|_| w.via_self);
+            // Reads through other objects than `self` in the family's
+            // methods (all reads when the class is not known).
+            let other_reads = reads
+                .iter()
+                .filter(|(reader, r)| {
+                    !(r.via_self
+                        && fam.is_some_and(|fam| {
+                            reader
+                                .class
+                                .as_deref()
+                                .is_some_and(|c| fam.classes.contains(c))
+                        }))
+                })
+                .count();
+            let common = w.into != flow::WriteInto::Nested
+                && !dunder
+                && (dynamic_followed || (!sites.dynamic_all && (private || !sites.dynamic_named)))
+                && (w.into == flow::WriteInto::Attribute || !sites.shared.contains(attr))
+                && other_reads <= MAX_OTHER_READS
+                && *covered.entry(attr).or_insert_with(|| {
+                    let at: HashSet<(&str, u32)> = reads
                         .iter()
-                        .filter(|(reader, r)| {
-                            !(r.via_self
-                                && reader
-                                    .class
-                                    .as_deref()
-                                    .is_some_and(|c| fam.classes.contains(c)))
-                        })
-                        .nth(MAX_OTHER_READS)
-                        .is_none()
-                    && *covered.entry(attr).or_insert_with(|| {
-                        let at: HashSet<(&str, u32)> = reads
-                            .iter()
-                            .map(|(reader, r)| (reader.path.as_str(), r.offset))
-                            .collect();
-                        sites
-                            .loads
-                            .get(attr)
-                            .is_none_or(|all| all.iter().all(|l| at.contains(l)))
-                    })
-            });
-            if followed {
-                for (_, r) in reads {
+                        .map(|(reader, r)| (reader.path.as_str(), r.offset))
+                        .collect();
+                    sites
+                        .loads
+                        .get(attr)
+                        .is_none_or(|all| all.iter().all(|l| at.contains(l)))
+                });
+            let closed =
+                common && fam.is_some_and(|fam| fam.closed && !fam.properties.contains(attr));
+            // Otherwise by the attribute's name: the class is not known (an
+            // object other than `self`, the first parameter of a function),
+            // or only code outside the analyzed code may read the attribute
+            // too (a base class from elsewhere, a dataclass's generated
+            // methods, `self` handed to code from elsewhere).
+            // The object an attribute holds was made by the analyzed code
+            // (see `common`), not handed in from elsewhere.
+            let by_name = !closed
+                && common
+                && !all_properties.contains(attr)
+                && (w.into == flow::WriteInto::Attribute || sites.stored.contains(attr))
+                && fam.is_none_or(|fam| fam.by_name);
+            if closed || by_name {
+                if by_name {
+                    g.by_name.insert(w.node.clone());
+                }
+                let dynamic = dynamic_reads.iter().filter(|_| dynamic_followed);
+                for r in reads.iter().map(|(_, r)| *r).chain(dynamic.copied()) {
                     if let Some(c) = &r.consumer {
                         new_links.push(FlowLink {
                             from: w.node.clone(),

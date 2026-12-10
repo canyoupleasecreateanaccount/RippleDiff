@@ -120,6 +120,10 @@ pub struct SelfWrite {
     /// an escape unless the attribute's reads are all followed; a method
     /// call (`self.items.append(v)`) never counted as one.
     pub assigned: bool,
+    /// Written through the first parameter. Otherwise through another
+    /// object (`state.total = v`, `cfg.items[k] = v`), whose class is not
+    /// known: only reads of the attribute by name can be its readers.
+    pub via_self: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,6 +137,10 @@ pub struct AttrRead {
     pub consumer: Option<String>,
     pub slot: Option<String>,
 }
+
+/// The attribute of a read by computed name (`vars(x)`, `getattr(x, name)`):
+/// any attribute.
+pub const ANY_ATTRIBUTE: &str = "*";
 
 /// Reason for a write into an attribute or item; where it matters is told
 /// by `FunctionFlow::escapes`.
@@ -308,10 +316,15 @@ pub(super) fn fresh_kind(e: &Expr) -> Option<Fresh> {
         {
             Some(Fresh::Builtin)
         }
+        // `{...} if c else {}`: new in either case.
+        Expr::If(i) => match (fresh_kind(&i.body)?, fresh_kind(&i.orelse)?) {
+            (Fresh::Builtin, Fresh::Builtin) => Some(Fresh::Builtin),
+            _ => Some(Fresh::Array),
+        },
         Expr::Call(c) => match c.func.as_ref() {
             Expr::Name(n) => match n.id.as_str() {
                 "dict" | "list" | "set" | "defaultdict" | "OrderedDict" | "Counter" | "deque"
-                | "bytearray" | "sorted" => Some(Fresh::Builtin),
+                | "bytearray" | "sorted" | "asdict" => Some(Fresh::Builtin),
                 "deepcopy" => Some(Fresh::Array),
                 _ => None,
             },
@@ -323,15 +336,32 @@ pub(super) fn fresh_kind(e: &Expr) -> Option<Fresh> {
                 };
                 match (module, method) {
                     ("collections", "defaultdict" | "OrderedDict" | "Counter" | "deque")
-                    | ("json", "loads" | "load") => Some(Fresh::Builtin),
+                    | ("json", "loads" | "load")
+                    | ("yaml", "safe_load" | "full_load")
+                    | ("tomllib" | "tomli" | "toml", "loads" | "load")
+                    | ("dataclasses", "asdict") => Some(Fresh::Builtin),
+                    (
+                        "pd" | "pandas",
+                        "DataFrame" | "Series" | "concat" | "read_csv" | "read_json"
+                        | "read_parquet" | "read_excel" | "read_pickle",
+                    ) => Some(Fresh::Array),
                     ("copy", "copy" | "deepcopy")
+                    | ("pickle", "loads" | "load")
                     | (
                         "np" | "numpy" | "torch",
                         "zeros" | "ones" | "empty" | "full" | "zeros_like" | "ones_like"
                         | "empty_like" | "full_like" | "array" | "tensor" | "arange" | "linspace"
-                        | "eye" | "identity",
+                        | "eye" | "identity" | "stack" | "concatenate" | "cat" | "vstack"
+                        | "hstack" | "copy" | "clone" | "rand" | "randn" | "randint",
                     ) => Some(Fresh::Array),
-                    (_, "copy") if c.arguments.is_empty() => Some(Fresh::Array),
+                    (_, "copy" | "clone") if c.arguments.is_empty() => Some(Fresh::Array),
+                    // A new tensor of another shape on the same device.
+                    (_, "new_zeros" | "new_ones" | "new_empty" | "new_full" | "new_tensor") => {
+                        Some(Fresh::Array)
+                    }
+                    // A copy unless `copy=False` is given.
+                    (_, "astype") if c.arguments.keywords.is_empty() => Some(Fresh::Array),
+                    (_, "tolist") if c.arguments.is_empty() => Some(Fresh::Builtin),
                     _ => None,
                 }
             }
@@ -875,6 +905,25 @@ impl<'a> Builder<'a> {
                     }
                     f => self.uses(f, Some(&id), Some("func".into()), state),
                 }
+                // A read by computed name (`vars(x)`, `getattr(x, name)`)
+                // may read any attribute (see `self_attributes` in the
+                // adapter).
+                if let Expr::Name(f) = call.func.as_ref() {
+                    let computed = match (f.id.as_str(), call.arguments.args.get(1)) {
+                        ("vars", _) => !call.arguments.args.is_empty(),
+                        ("getattr", Some(name)) => !matches!(name, Expr::StringLiteral(_)),
+                        _ => false,
+                    };
+                    if computed {
+                        self.flow.attr_reads.insert(AttrRead {
+                            attr: ANY_ATTRIBUTE.into(),
+                            via_self: false,
+                            offset: expr.range().start().to_u32(),
+                            consumer: Some(id.clone()),
+                            slot: None,
+                        });
+                    }
+                }
                 for (i, a) in call.arguments.args.iter().enumerate() {
                     match a {
                         Expr::Starred(s) => {
@@ -1019,6 +1068,7 @@ impl<'a> Builder<'a> {
                         node: node.to_owned(),
                         into,
                         assigned: true,
+                        via_self: true,
                     });
                     return;
                 }
@@ -1030,8 +1080,32 @@ impl<'a> Builder<'a> {
                 let values = [node.to_owned()];
                 let reads: Vec<&Expr> = key.into_iter().collect();
                 if !self.container_write(target, object, &values, &reads, state) {
-                    self.flow.incomplete.insert(ATTRIBUTE_WRITE.into());
-                    self.flow.escapes.insert(node.to_owned());
+                    // An attribute of another object (`state.total = v`), or
+                    // the object one holds (`cfg.items[k] = v`): whether the
+                    // reads of the attribute by name are all its readers is
+                    // decided with the whole code (see `self_attributes` in
+                    // the adapter).
+                    let named = match target {
+                        Expr::Attribute(a) => Some((a.attr.to_string(), WriteInto::Attribute)),
+                        Expr::Subscript(s) => match s.value.as_ref() {
+                            Expr::Attribute(a) => Some((a.attr.to_string(), WriteInto::Object)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match named {
+                        Some((attr, into)) => self.flow.self_writes.push(SelfWrite {
+                            attr,
+                            node: node.to_owned(),
+                            into,
+                            assigned: true,
+                            via_self: false,
+                        }),
+                        None => {
+                            self.flow.incomplete.insert(ATTRIBUTE_WRITE.into());
+                            self.flow.escapes.insert(node.to_owned());
+                        }
+                    }
                 }
             }
             _ => {
@@ -1275,6 +1349,21 @@ impl<'a> Builder<'a> {
                     {
                         self.containers.insert(id.clone(), k);
                     }
+                    // `a, b = {}, []`: one new container for each name.
+                    if let ([Expr::Tuple(t)], Expr::Tuple(v)) =
+                        (a.targets.as_slice(), a.value.as_ref())
+                        && t.elts.len() == v.elts.len()
+                        && t.elts.iter().all(|e| matches!(e, Expr::Name(_)))
+                        && let Some(kinds) =
+                            v.elts.iter().map(fresh_kind).collect::<Option<Vec<_>>>()
+                    {
+                        let k = if kinds.iter().all(|k| *k == Fresh::Builtin) {
+                            Fresh::Builtin
+                        } else {
+                            Fresh::Array
+                        };
+                        self.containers.insert(id.clone(), k);
+                    }
                     self.uses(&a.value, Some(&id), None, &s);
                     for t in &a.targets {
                         self.bind(t, &id, &mut s);
@@ -1351,6 +1440,7 @@ impl<'a> Builder<'a> {
                                 node: w,
                                 into,
                                 assigned: false,
+                                via_self: true,
                             });
                         } else {
                             self.container_write(&e.value, &a.value, &[], &reads, &mut s);
@@ -1908,12 +1998,32 @@ mod tests {
 
     #[test]
     fn unsupported_writes_are_incomplete() {
-        let f = flow_of("def f(x):\n    CONFIG.total = x\n    return x\n");
+        let f = flow_of("def f(x):\n    CONFIG[0] = x\n    return x\n");
         assert!(
             f.incomplete
                 .iter()
                 .any(|r| r.contains("attribute or subscript write"))
         );
+        assert_eq!(f.escapes.len(), 1, "{:?}", f.escapes);
+        // An attribute of another object, or the object one holds: left to
+        // the adapter, which follows it by name or makes it an escape.
+        let f = flow_of(
+            "def f(x, n):\n    CONFIG.total = x\n    n.items[0] = x\n    n.a.b[0] = x\n    return x\n",
+        );
+        let writes: Vec<(&str, WriteInto, bool)> = f
+            .self_writes
+            .iter()
+            .map(|w| (w.attr.as_str(), w.into, w.via_self))
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                ("total", WriteInto::Attribute, false),
+                ("items", WriteInto::Object, false),
+                ("b", WriteInto::Object, false),
+            ]
+        );
+        assert!(f.escapes.is_empty(), "{:?}", f.escapes);
         // Writes through the first parameter are left to the adapter, which
         // knows the class.
         let f = flow_of(

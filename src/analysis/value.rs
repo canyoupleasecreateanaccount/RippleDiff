@@ -51,6 +51,11 @@ pub struct FlowGraph {
     /// Value nodes written to an attribute or item (see `FunctionFlow`).
     #[serde(skip)]
     pub escapes: BTreeSet<String>,
+    /// Value nodes written to an attribute that are followed to every read
+    /// of an attribute of that name: the object's class is not known, or
+    /// code outside the analyzed code may read the attribute too.
+    #[serde(skip)]
+    pub by_name: BTreeSet<String>,
     /// Node ids by function, built on first use once the graph is complete.
     #[serde(skip)]
     by_function: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>>,

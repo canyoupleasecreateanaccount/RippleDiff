@@ -5972,7 +5972,18 @@ impl<'s> Interp<'s> {
                                     .filter(|full| self.snap.enums().records.contains_key(full))
                                     .unwrap_or(text)
                             });
+                            // `HTTPException(404, detail=...)` (FastAPI,
+                            // Starlette) reads as `404: detail`, as its
+                            // str() does.
+                            let http = name
+                                .rsplit('.')
+                                .next()
+                                .is_some_and(|n| n.ends_with("HTTPException"));
                             let msg = match c.arguments.args.first() {
+                                _ if http => {
+                                    msg_known = false;
+                                    self.http_exception_text(f, c, depth)?
+                                }
                                 Some(Expr::StringLiteral(s)) => s.value.to_str().to_owned(),
                                 // The message only shows in reasons and str(e).
                                 Some(e) => match self.eval(f, e, depth)? {
@@ -5980,11 +5991,14 @@ impl<'s> Interp<'s> {
                                     // repr(e) would differ for a non-str argument.
                                     Some(v) => {
                                         msg_known = false;
-                                        value::to_str(&v).unwrap_or_default()
+                                        match value::to_str(&v) {
+                                            Some(t) if !is_placeholder_value(&v) => t,
+                                            _ => self.message_shown(f, e),
+                                        }
                                     }
                                     None => {
                                         msg_known = false;
-                                        String::new()
+                                        self.message_shown(f, e)
                                     }
                                 },
                                 None => String::new(),
@@ -6197,12 +6211,18 @@ impl<'s> Interp<'s> {
             }
             Expr::Name(n) if f.globals.contains(n.id.as_str()) => {
                 let Some(full) = self.snap.enums().resolve(&f.module_name, &[n.id.as_str()]) else {
+                    if let Some((full, digest)) = self.bound_elsewhere(f, n.id.as_str()) {
+                        return Ok(self.environment_name(&full, &digest));
+                    }
                     return Ok(
                         self.unknown(format!("global '{}' is not defined at module level", n.id))
                     );
                 };
                 match self.module_value(&full, depth)? {
                     Some(v) => Ok(v),
+                    None if let Some((full, digest)) = self.bound_elsewhere(f, n.id.as_str()) => {
+                        Ok(self.environment_name(&full, &digest))
+                    }
                     None => Ok(self.unknown(format!("global '{}' has no known value", n.id))),
                 }
             }
@@ -6367,6 +6387,16 @@ impl<'s> Interp<'s> {
                     }) =>
                     {
                         Ok(self.environment_name(&full, &digest))
+                    }
+                    // Bound by code this run does not cover (another
+                    // binding at import time, `global` in a function).
+                    None if let Some((full, digest)) = self.bound_elsewhere(f, n.id.as_str()) => {
+                        Ok(self.environment_name(&full, &digest))
+                    }
+                    // `from colorama import *`: a name bound nowhere in the
+                    // module comes from the one module outside it.
+                    None if let Some(full) = self.star_name(f, n.id.as_str()) => {
+                        Ok(stdlib_constant(&full).or_else(|| self.external_name(&full)))
                     }
                     None => Ok(self.unknown(format!(
                         "name '{}' is not a local of {} or a module constant",
@@ -8514,6 +8544,115 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// The text of an exception message whose value is not known: an
+    /// f-string with values from outside the analyzed code keeps its text,
+    /// with the plain local names it holds filled in and every other field
+    /// written as in the source (`bad id -1 from {resp.url}`); any other
+    /// expression is written as in the source, in braces.
+    fn message_shown(&self, f: &Frame<'s>, e: &Expr) -> String {
+        let Expr::FString(fs) = e else {
+            return format!("{{{}}}", &f.module.text[e.range()]);
+        };
+        let mut out = String::new();
+        for part in fs.value.iter() {
+            let elements = match part {
+                ast::FStringPartRef::Literal(l) => {
+                    out.push_str(l.value.as_ref());
+                    continue;
+                }
+                ast::FStringPartRef::FString(x) => &x.elements,
+            };
+            for el in elements {
+                match el {
+                    ast::InterpolatedStringElement::Literal(l) => out.push_str(&l.value),
+                    ast::InterpolatedStringElement::Interpolation(i) => {
+                        let plain = match i.expression.as_ref() {
+                            Expr::Name(n)
+                                if i.conversion == ast::ConversionFlag::None
+                                    && i.format_spec.is_none()
+                                    && i.debug_text.is_none() =>
+                            {
+                                match f.env.get(n.id.as_str()) {
+                                    Some(Some(
+                                        v @ (Value::Str(_)
+                                        | Value::Int(_)
+                                        | Value::BigInt(_)
+                                        | Value::Float(_)
+                                        | Value::Bool(_)
+                                        | Value::None),
+                                    )) => value::to_str(v),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        match plain {
+                            Some(t) => out.push_str(&t),
+                            None => out.push_str(&f.module.text[i.range()]),
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The message of `HTTPException(status_code, detail)` as its str()
+    /// gives it (`404: Not Found`): the status code (also read from a
+    /// `status.HTTP_404_NOT_FOUND` name) and the detail, or the code's
+    /// standard phrase without one. Each argument is evaluated once, as
+    /// the call would.
+    fn http_exception_text(
+        &mut self,
+        f: &mut Frame<'s>,
+        c: &ast::ExprCall,
+        depth: usize,
+    ) -> R<String> {
+        let arg = |i: usize, kw: &str| -> Option<&Expr> {
+            c.arguments.args.get(i).or_else(|| {
+                c.arguments
+                    .keywords
+                    .iter()
+                    .find(|k| k.arg.as_ref().is_some_and(|a| a.as_str() == kw))
+                    .map(|k| &k.value)
+            })
+        };
+        let Some(code) = arg(0, "status_code") else {
+            return Ok(String::new());
+        };
+        let named = match code {
+            Expr::Attribute(a) => Some(a.attr.id.as_str()),
+            Expr::Name(n) => Some(n.id.as_str()),
+            _ => None,
+        }
+        .and_then(|n| n.strip_prefix("HTTP_"))
+        .and_then(|rest| rest.get(..3))
+        .and_then(|digits| digits.parse::<u16>().ok());
+        let status = match named {
+            Some(n) => n.to_string(),
+            None => match self.eval(f, code, depth)? {
+                Some(v @ (Value::Int(_) | Value::Str(_))) => value::to_str(&v).unwrap_or_default(),
+                _ => self.message_shown(f, code),
+            },
+        };
+        let detail = match arg(1, "detail") {
+            Some(e) => match self.eval(f, e, depth)? {
+                Some(Value::Str(s)) => s.to_string(),
+                Some(v) if !is_placeholder_value(&v) => {
+                    value::to_str(&v).unwrap_or_else(|| self.message_shown(f, e))
+                }
+                _ => self.message_shown(f, e),
+            },
+            None => status
+                .parse::<u16>()
+                .ok()
+                .and_then(http_phrase)
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        Ok(format!("{status}: {detail}"))
+    }
+
     /// `raise C(...)` where `C` is an exception class of the analyzed code or
     /// a builtin exception with known arguments: the raised object.
     /// `raise helper(...)` where `helper` is a function of the analyzed code
@@ -8926,6 +9065,39 @@ impl<'s> Interp<'s> {
     /// A name read in a module-level function or method that neither the
     /// module nor the builtins define, in a module that binds no names
     /// dynamically: Python raises `NameError`.
+    /// A module name of `f`'s module bound by code the run does not cover,
+    /// with the digest of that code (see `EnumIndex::module_bound`).
+    fn bound_elsewhere(&self, f: &Frame<'s>, name: &str) -> Option<(String, String)> {
+        if f.module_name.is_empty() {
+            return None;
+        }
+        let full = format!("{}.{name}", f.module_name);
+        let digest = self.snap.enums().module_bound.get(&full)?;
+        Some((full, digest.clone()))
+    }
+
+    /// `name` from the one module outside the analyzed code that `f`'s
+    /// module imports with `*`, when the module binds it nowhere else.
+    fn star_name(&self, f: &Frame<'s>, name: &str) -> Option<String> {
+        if PY_BUILTIN_NAMES.contains(&name) || f.locals.contains(name) {
+            return None;
+        }
+        let [base] = self
+            .snap
+            .enums()
+            .star_outside
+            .get(&f.module_name)?
+            .as_slice()
+        else {
+            return None;
+        };
+        let module = self.snap.parsed_module(&f.module_name)?;
+        if module_binds(module, name) {
+            return None;
+        }
+        Some(format!("{base}.{name}"))
+    }
+
     fn undefined_global(&mut self, f: &Frame<'s>, name: &str) -> bool {
         // A name the function binds itself (an import inside the body,
         // `global`) is not an undefined module name.
@@ -15123,9 +15295,17 @@ pub(crate) const PY_BUILTIN_NAMES: &[&str] = &[
 /// `for` and `with` blocks), or None when it may bind names in ways the
 /// source does not show (`import *`, `globals()`, `exec`, builtins edits).
 fn module_bindings(module: &ParsedModule) -> Option<std::collections::HashSet<String>> {
-    use ruff_python_ast::visitor::{Visitor, walk_except_handler, walk_expr, walk_stmt};
-    let text = &module.text;
-    if [
+    if binds_dynamically(module) {
+        return None;
+    }
+    let (names, dynamic) = module_names(module);
+    (!dynamic).then_some(names)
+}
+
+/// Whether the module may bind names in ways its statements do not show
+/// (`globals()`, `exec`, builtins edits).
+fn binds_dynamically(module: &ParsedModule) -> bool {
+    [
         "globals()",
         "exec(",
         "__builtins__",
@@ -15135,10 +15315,18 @@ fn module_bindings(module: &ParsedModule) -> Option<std::collections::HashSet<St
         "locals()",
     ]
     .iter()
-    .any(|t| text.contains(t))
-    {
-        return None;
-    }
+    .any(|t| module.text.contains(t))
+}
+
+/// Whether the module may bind `name` (see `module_names`).
+fn module_binds(module: &ParsedModule, name: &str) -> bool {
+    binds_dynamically(module) || module_names(module).0.contains(name)
+}
+
+/// Names a module binds by its statements, and whether it also has an
+/// `import *`, a `match` or a `type` statement.
+fn module_names(module: &ParsedModule) -> (std::collections::HashSet<String>, bool) {
+    use ruff_python_ast::visitor::{Visitor, walk_except_handler, walk_expr, walk_stmt};
     struct V {
         names: std::collections::HashSet<String>,
         dynamic: bool,
@@ -15212,7 +15400,7 @@ fn module_bindings(module: &ParsedModule) -> Option<std::collections::HashSet<St
         dynamic: false,
     };
     v.visit_body(&module.ast.body);
-    (!v.dynamic).then_some(v.names)
+    (v.names, v.dynamic)
 }
 
 /// Names bound by an assignment target.
@@ -15785,6 +15973,8 @@ fn made_outside(o: &value::Object) -> bool {
     level == 1
 }
 
+/// Standard-library calls that do not change the containers given to them
+/// (they may read them or keep references to them).
 fn keeps_arguments(callee: &str) -> bool {
     const CALLS: &[&str] = &[
         "subprocess.run",
@@ -15802,7 +15992,74 @@ fn keeps_arguments(callee: &str) -> bool {
         "pathlib.PurePosixPath",
         "threading.Event",
         "json.dumps",
+        "json.dump",
+        "json.load",
+        "json.loads",
+        "pickle.dump",
+        "pickle.dumps",
+        "pickle.load",
+        "pickle.loads",
         "html.escape",
+        "os.replace",
+        "os.rename",
+        "os.renames",
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "os.mkdir",
+        "os.makedirs",
+        "os.stat",
+        "os.lstat",
+        "os.chmod",
+        "os.chown",
+        "os.utime",
+        "os.symlink",
+        "os.link",
+        "os.listdir",
+        "os.scandir",
+        "os.walk",
+        "os.execv",
+        "os.execve",
+        "os.execvp",
+        "os.execvpe",
+        "shutil.copy",
+        "shutil.copy2",
+        "shutil.copyfile",
+        "shutil.copytree",
+        "shutil.move",
+        "shutil.rmtree",
+        "shutil.which",
+        "concurrent.futures.as_completed",
+        "concurrent.futures.wait",
+        "getopt.getopt",
+        "getopt.gnu_getopt",
+        "bisect.bisect",
+        "bisect.bisect_left",
+        "bisect.bisect_right",
+        "select.select",
+        "argparse.Namespace",
+        "urllib.request.Request",
+        "urllib.request.ProxyHandler",
+        "logging.StreamHandler",
+        "logging.FileHandler",
+        "logging.LoggerAdapter",
+        "weakref.ref",
+        "weakref.proxy",
+        "zipfile.ZipFile",
+        "tarfile.open",
+        "csv.reader",
+        "csv.writer",
+        "csv.DictReader",
+        "csv.DictWriter",
+        "copy.copy",
+        "copy.deepcopy",
+        "ast.literal_eval",
+        "ast.parse",
+        "ast.walk",
+        "yaml.safe_load",
+        "yaml.safe_load_all",
+        "yaml.safe_dump",
+        "yaml.dump",
     ];
     const MODULES: &[&str] = &[
         "urllib.parse.",
@@ -15810,6 +16067,13 @@ fn keeps_arguments(callee: &str) -> bool {
         "hashlib.",
         "base64.",
         "textwrap.",
+        "os.path.",
+        "itertools.",
+        "difflib.",
+        "struct.",
+        "fnmatch.",
+        "zlib.",
+        "unicodedata.",
     ];
     CALLS.contains(&callee) || MODULES.iter().any(|m| callee.starts_with(m))
 }
@@ -15939,6 +16203,37 @@ fn number_method(v: &Value, method: &str) -> Option<Flow> {
 
 /// Messages of exceptions the evaluator raises itself that are verified to
 /// match CPython's wording, so a handler can bind the exception object.
+/// An object that stands for a value the run does not know (from outside
+/// the analyzed code, or an input made up from the attributes read).
+fn is_placeholder_value(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if value::is_placeholder(&o.class))
+}
+
+/// The standard phrase of an HTTP status code, where it is the same in
+/// every Python version.
+fn http_phrase(code: u16) -> Option<&'static str> {
+    Some(match code {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => return None,
+    })
+}
+
 fn trusted_message(exc: &str, msg: &str) -> bool {
     matches!(
         (exc, msg),

@@ -200,6 +200,21 @@ pub struct EnumIndex {
     /// versions' values apart when that code differs.
     #[serde(default)]
     pub module_external: BTreeMap<String, String>,
+    /// Module names that functions read and that are bound by code the
+    /// simulation does not run for them: at import time in ways the
+    /// indexes above do not model (`CACHE_PATH = ROOT / "cache"` with a
+    /// rebinding elsewhere, `QAS, DOCS = read(path)`, under `if __name__ ==
+    /// "__main__":`), or by functions through `global`. Such a name is a
+    /// value from outside the run. The digest covers the binding
+    /// statements and, transitively, the top-level statements of the
+    /// analyzed modules they read names of, so two versions share the
+    /// value only when none of that code differs.
+    #[serde(default)]
+    pub module_bound: BTreeMap<String, String>,
+    /// Modules outside the analyzed code imported with `from mod import *`,
+    /// by importing module: a name found nowhere else comes from there.
+    #[serde(default)]
+    pub star_outside: BTreeMap<String, Vec<String>>,
     /// Dotted names of the analyzed modules (modules as values).
     #[serde(default)]
     pub modules: std::collections::BTreeSet<String>,
@@ -2008,6 +2023,250 @@ fn environment_bindings(
         .collect()
 }
 
+/// The most top-level statements one digest of `module_bound` may cover:
+/// a name whose binding reaches more code stays unknown.
+const MAX_BOUND_STATEMENTS: usize = 400;
+
+/// See `EnumIndex::module_bound`.
+fn module_bound(
+    modules: &BTreeMap<String, ParsedModule>,
+    all_aliases: &BTreeMap<&String, BTreeMap<String, String>>,
+    analyzed: &std::collections::BTreeSet<String>,
+    known: &dyn Fn(&str) -> bool,
+) -> BTreeMap<String, String> {
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    use std::collections::{BTreeSet, HashSet};
+    /// What one top-level statement binds and reads. `values`: names bound
+    /// to a computed value (assignments, loop and `with` targets, `:=`, and
+    /// names its functions assign through `global`); `bound`: those and
+    /// the names of defs, classes and imports; `reads`: names and dotted
+    /// pairs (`mod.name`) read anywhere in it; `fn_reads`: names read
+    /// inside its functions.
+    #[derive(Default)]
+    struct Top {
+        values: HashSet<String>,
+        bound: HashSet<String>,
+        reads: HashSet<String>,
+        fn_reads: HashSet<String>,
+    }
+    struct V<'t> {
+        top: &'t mut Top,
+        depth: u32,
+        /// Inside a comprehension, whose targets are its own.
+        comprehension: u32,
+    }
+    /// Names a function body assigns, with the names it declares `global`.
+    #[derive(Default)]
+    struct Assigned {
+        stores: HashSet<String>,
+        globals: HashSet<String>,
+    }
+    impl<'a> Visitor<'a> for Assigned {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                Stmt::Global(g) => self
+                    .globals
+                    .extend(g.names.iter().map(|n| n.id.to_string())),
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Name(n) = expr
+                && n.ctx == ast::ExprContext::Store
+            {
+                self.stores.insert(n.id.to_string());
+            }
+            walk_expr(self, expr);
+        }
+    }
+    impl<'a> Visitor<'a> for V<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::FunctionDef(f) => {
+                    if self.depth == 0 {
+                        self.top.bound.insert(f.name.id.to_string());
+                    }
+                    let mut a = Assigned::default();
+                    for s in &f.body {
+                        a.visit_stmt(s);
+                    }
+                    for g in a.globals.intersection(&a.stores) {
+                        self.top.values.insert(g.clone());
+                        self.top.bound.insert(g.clone());
+                    }
+                    self.depth += 1;
+                    walk_stmt(self, stmt);
+                    self.depth -= 1;
+                }
+                Stmt::ClassDef(c) => {
+                    if self.depth == 0 {
+                        self.top.bound.insert(c.name.id.to_string());
+                    }
+                    self.depth += 1;
+                    walk_stmt(self, stmt);
+                    self.depth -= 1;
+                }
+                Stmt::Import(i) if self.depth == 0 => {
+                    for a in &i.names {
+                        self.top.bound.insert(a.asname.as_ref().map_or_else(
+                            || a.name.id.split('.').next().unwrap_or("").to_owned(),
+                            |n| n.id.to_string(),
+                        ));
+                    }
+                }
+                Stmt::ImportFrom(f) if self.depth == 0 => {
+                    for a in &f.names {
+                        self.top
+                            .bound
+                            .insert(a.asname.as_ref().unwrap_or(&a.name).id.to_string());
+                    }
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Name(n) if n.ctx == ast::ExprContext::Load => {
+                    self.top.reads.insert(n.id.to_string());
+                    if self.depth > 0 {
+                        self.top.fn_reads.insert(n.id.to_string());
+                    }
+                }
+                Expr::Name(n) if self.depth == 0 && self.comprehension == 0 => {
+                    self.top.values.insert(n.id.to_string());
+                    self.top.bound.insert(n.id.to_string());
+                }
+                Expr::Attribute(a) => {
+                    if let Expr::Name(n) = a.value.as_ref() {
+                        self.top.reads.insert(format!("{}.{}", n.id, a.attr.id));
+                    }
+                }
+                Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
+                    self.comprehension += 1;
+                    walk_expr(self, expr);
+                    self.comprehension -= 1;
+                    return;
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let tops: BTreeMap<&str, Vec<Top>> = modules
+        .iter()
+        .map(|(name, m)| {
+            let all = m
+                .ast
+                .body
+                .iter()
+                .map(|stmt| {
+                    let mut top = Top::default();
+                    V {
+                        top: &mut top,
+                        depth: 0,
+                        comprehension: 0,
+                    }
+                    .visit_stmt(stmt);
+                    top
+                })
+                .collect();
+            (name.as_str(), all)
+        })
+        .collect();
+    // name -> top-level statements binding it, by module.
+    let binders: BTreeMap<&str, HashMap<&str, Vec<usize>>> = tops
+        .iter()
+        .map(|(m, all)| {
+            let mut by: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (i, t) in all.iter().enumerate() {
+                for n in &t.bound {
+                    by.entry(n.as_str()).or_default().push(i);
+                }
+            }
+            (*m, by)
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    for (module, all) in &tops {
+        let read_in_functions: HashSet<&str> = all
+            .iter()
+            .flat_map(|t| t.fn_reads.iter().map(String::as_str))
+            .collect();
+        let candidates: BTreeSet<&str> = all
+            .iter()
+            .flat_map(|t| t.values.iter().map(String::as_str))
+            .filter(|n| read_in_functions.contains(n) && !known(&format!("{module}.{n}")))
+            .collect();
+        let empty = BTreeMap::new();
+        let aliases_of = |m: &str| -> &BTreeMap<String, String> {
+            all_aliases
+                .iter()
+                .find(|(k, _)| k.as_str() == m)
+                .map_or(&empty, |(_, a)| a)
+        };
+        'names: for name in candidates {
+            let mut seen: BTreeSet<(&str, usize)> = BTreeSet::new();
+            let mut work: Vec<(&str, usize)> = binders[module][name]
+                .iter()
+                .map(|&i| (*module, i))
+                .collect();
+            while let Some((m, i)) = work.pop() {
+                if !seen.insert((m, i)) {
+                    continue;
+                }
+                if seen.len() > MAX_BOUND_STATEMENTS {
+                    continue 'names;
+                }
+                let aliases = aliases_of(m);
+                for r in &tops[m][i].reads {
+                    let mut add = |owner: &str, n: &str| {
+                        if let Some((key, by)) = binders.get_key_value(owner)
+                            && let Some(js) = by.get(n)
+                        {
+                            work.extend(js.iter().map(|&j| (*key, j)));
+                        }
+                    };
+                    let (head, attr) = match r.split_once('.') {
+                        Some((h, a)) => (h, Some(a)),
+                        None => (r.as_str(), None),
+                    };
+                    if attr.is_none() {
+                        add(m, head);
+                    }
+                    let Some(full) = aliases.get(head) else {
+                        continue;
+                    };
+                    match attr {
+                        Some(a) if analyzed.contains(full) => add(full, a),
+                        Some(_) => {}
+                        None => {
+                            if let Some((owner, n)) = full.rsplit_once('.')
+                                && analyzed.contains(owner)
+                            {
+                                add(owner, n);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for (m, i) in &seen {
+                let module = &modules[*m];
+                let r = ruff_text_size::Ranged::range(&module.ast.body[*i]);
+                for b in m
+                    .bytes()
+                    .chain(module.text[usize::from(r.start())..usize::from(r.end())].bytes())
+                {
+                    hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            out.insert(format!("{module}.{name}"), format!("{:08x}", hash as u32));
+        }
+    }
+    out
+}
+
 /// The names an assignment target binds (`a`, `a, (b, *c)`).
 fn target_names(target: &Expr, out: &mut Vec<String>) {
     match target {
@@ -2504,6 +2763,29 @@ impl EnumIndex {
                     })
             })
             .collect();
+        for (name, base) in &stars {
+            let inside = index.modules.iter().any(|m| {
+                m == base
+                    || m.starts_with(&format!("{base}."))
+                    || base.starts_with(&format!("{m}."))
+            });
+            if !inside {
+                index
+                    .star_outside
+                    .entry(name.clone())
+                    .or_default()
+                    .push(base.clone());
+            }
+        }
+        let known = |full: &str| {
+            index.constants.contains_key(full)
+                || index.module_objects.contains_key(full)
+                || index.global_initials.contains_key(full)
+                || index.module_exprs.contains_key(full)
+                || index.module_external.contains_key(full)
+        };
+        let bound = module_bound(modules, &all_aliases, &index.modules, &known);
+        index.module_bound = bound;
         for _ in 0..3 {
             for (name, base) in &stars {
                 let Some(source) = index.aliases.get(base).cloned() else {
@@ -3537,6 +3819,8 @@ impl EnumIndex {
             module_updates: self.module_updates.clone(),
             module_stored: self.module_stored.clone(),
             module_external: self.module_external.clone(),
+            module_bound: self.module_bound.clone(),
+            star_outside: self.star_outside.clone(),
             modules: self.modules.clone(),
         }
     }

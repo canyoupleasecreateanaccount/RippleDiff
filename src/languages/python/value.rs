@@ -1857,17 +1857,21 @@ fn repr_at(v: &Value, depth: usize) -> String {
         Value::Object(o) if is_external(&o.class) => {
             format!("<external {}>", placeholder_label(&o.class))
         }
-        Value::Object(o) if is_synthesized(&o.class) => format!(
-            "<{}: {}>",
-            synthesized_label(&o.class),
-            o.attrs
+        Value::Object(o) if is_synthesized(&o.class) => {
+            let attrs = o
+                .attrs
                 .borrow()
                 .iter()
                 .filter(|(k, v)| !is_grown_child(o, k, v))
                 .map(|(k, v)| format!("{k}={}", repr_at(v, depth + 1)))
                 .collect::<Vec<_>>()
-                .join(", ")
-        ),
+                .join(", ");
+            if attrs.is_empty() {
+                format!("<{}>", synthesized_label(&o.class))
+            } else {
+                format!("<{}: {attrs}>", synthesized_label(&o.class))
+            }
+        }
         Value::Object(o) if o.class.starts_with(EXCEPTION_PREFIX) => match o.get("args") {
             Some(Value::Tuple(args)) if args.len() == 1 => {
                 format!("{}({})", o.class_name(), repr_at(&args[0], depth + 1))

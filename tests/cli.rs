@@ -887,7 +887,7 @@ fn values_follow_the_bound_argument_only() {
 #[test]
 fn methods_bind_self_and_unknown_flow_is_reported() {
     let repo = Repo::new();
-    let src = "COUNT = 0\n\n\nclass Cart:\n    def subtotal(self, n):\n        return n * 10\n\n    def total(self, n):\n        s = self.subtotal(n)\n        return s + 1\n\n    def store(self, n):\n        self.cached = self.subtotal(n)\n\n\ndef ignore():\n    cart = Cart()\n    cart.subtotal(1)\n    return 0\n\n\ndef ignore_global():\n    global COUNT\n    cart = Cart()\n    cart.subtotal(1)\n    COUNT = COUNT + 1\n\n\ndef peek(cart, name):\n    return getattr(cart, name)\n";
+    let src = "import operator\n\nCOUNT = 0\n\n\nclass Cart:\n    def subtotal(self, n):\n        return n * 10\n\n    def total(self, n):\n        s = self.subtotal(n)\n        return s + 1\n\n    def store(self, n):\n        self.cached = self.subtotal(n)\n\n\ndef ignore():\n    cart = Cart()\n    cart.subtotal(1)\n    return 0\n\n\ndef ignore_global():\n    global COUNT\n    cart = Cart()\n    cart.subtotal(1)\n    COUNT = COUNT + 1\n\n\ndef peek(cart, name):\n    return operator.attrgetter(name)(cart)\n";
     repo.write("m.py", src);
     repo.commit("before");
     repo.write("m.py", &src.replace("n * 10", "n * 20"));
@@ -902,7 +902,7 @@ fn methods_bind_self_and_unknown_flow_is_reported() {
     assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.Cart.total"), "PROVEN");
     // store writes the value to an attribute: the value is used (PROVEN), and the
     // write itself is a possible effect that is not tracked further (RD401):
-    // `peek` reads attributes by a computed name.
+    // `peek` reads attributes by a computed name through `attrgetter`.
     assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.Cart.store"), "PROVEN");
     assert!(
         r["diagnostics"].as_array().unwrap().iter().any(
@@ -1786,7 +1786,11 @@ def shadow(x):
                 "{run}"
             );
         } else {
-            assert_eq!(run["after"]["status"], "UNKNOWN", "{}", run["scenario_id"]);
+            // Bound twice at import time: a value from outside the run.
+            assert_eq!(
+                run["after"]["result"]["repr"], "<external m.TWICE>",
+                "{run}"
+            );
         }
     }
 }
@@ -7134,12 +7138,129 @@ fn names_bound_by_the_environment_are_values_from_outside() {
     assert_eq!(repr(1, "before"), "[1, <external m.client>]", "{}", run(1));
     assert_eq!(run(1)["result"]["comparison"], "SAME", "{}", run(1));
 
-    // Rebound to literals only, with no outside value: still not known.
-    assert_eq!(
-        run(2)["before"]["status"],
-        "UNKNOWN",
-        "{}",
-        run(2)["before"]
+    // Rebound to literals only: a value from outside the run too, the same
+    // in both versions while its binding code is the same.
+    assert_eq!(repr(2, "before"), "<external m.LEVEL>", "{}", run(2));
+    assert_eq!(run(2)["result"]["comparison"], "SAME", "{}", run(2));
+}
+
+/// `json.dump(data, f)`, `os.replace(a, b)` and the like do not change the
+/// containers they are given: the run goes on after them.
+#[test]
+fn standard_calls_that_keep_their_arguments_do_not_stop_runs() {
+    let before = r#"import json
+import os
+
+
+def save(n, path):
+    data = {"n": n, "items": [n]}
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+    return data["n"] * 2
+"#;
+    let after = before.replace("* 2", "* 3");
+    let dir = explore_ok(before, &after);
+    let entry = explored(dir.path(), "m.save");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+const BOUND_ELSEWHERE: &str = r#"import json
+from colorama import *
+
+ROOT = "/data"
+
+
+def configure(p):
+    global ROOT
+    ROOT = p
+
+
+QAS, DOCS = json.loads("[[1], [2]]")
+
+
+def path(name):
+    if ROOT.endswith("/"):
+        return ROOT + name
+    return ROOT + "/" + name
+
+
+def pick(i):
+    if i < len(QAS):
+        return QAS[i]
+    return None
+
+
+def color(text):
+    return Fore.RED + text
+
+
+def verbose(n):
+    if args.verbose:
+        return n * 2
+    return n
+
+
+if __name__ == "__main__":
+    args = json.loads("{}")
+"#;
+
+/// Module names bound by code a run does not cover (a function through
+/// `global`, a tuple target, the `__main__` block) and names from an
+/// `import *` of a package outside are values from outside, the same in
+/// both versions while the code binding them is the same.
+#[test]
+fn names_bound_elsewhere_are_values_from_outside() {
+    let after = BOUND_ELSEWHERE
+        .replace("ROOT + \"/\" + name", "ROOT + \"/\" + name.strip()")
+        .replace("Fore.RED + text", "Fore.RED + text.upper()")
+        .replace("n * 2", "n * 3")
+        .replace("[[1], [2]]", "[[3], [4]]")
+        .replace("return QAS[i]", "return QAS[i] or 0");
+    let dir = explore_ok(BOUND_ELSEWHERE, &after);
+    let statuses = |entry: &str| -> Vec<String> {
+        explored(dir.path(), entry)["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|c| [&c["before"]["status"], &c["after"]["status"]])
+            .map(|s| s.as_str().unwrap().to_owned())
+            .collect()
+    };
+    for entry in ["m.path", "m.color", "m.verbose"] {
+        let s = statuses(entry);
+        assert!(
+            !s.is_empty() && s.iter().all(|s| s == "VALUE"),
+            "{entry}: {s:?}"
+        );
+    }
+    let cases = explored(dir.path(), "m.verbose")["cases"].clone();
+    assert!(
+        cases
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["output_changed"] == true),
+        "{cases}"
+    );
+    // The binding of QAS differs: a value read from it is not known to
+    // be the same in both versions.
+    let cases = explored(dir.path(), "m.pick")["cases"].clone();
+    assert!(
+        cases
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["before"]["result"]["repr"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("<external m.QAS["))
+                && c["unknown"] == true),
+        "{cases}"
     );
 }
 
@@ -9200,8 +9321,8 @@ def run(n: int):
         assert!(got.starts_with("(0, "), "{k}");
         assert!(got.ends_with(&format!(", [{}, {}])", n, n * 2)), "{k}");
     }
-    // A function that may bind the name (`global socket_map`) keeps it
-    // unknown.
+    // A function that may bind the name (`global socket_map`) makes it a
+    // value from outside the run.
     let bound = before.replace(
         "def pick(kind):",
         "def reset():\n    global socket_map\n    socket_map = {1: 2}\n\n\ndef pick(kind):",
@@ -9209,7 +9330,15 @@ def run(n: int):
     let after = bound.replace("n * 2", "n * 3");
     let out = explore_ok(&bound, &after);
     let entry = explored(out.path(), "m.run");
-    assert!(entry["counts"]["unknown"].as_u64().unwrap() > 0, "{entry}");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let first = &entry["cases"][0]["before"]["result"]["repr"];
+    assert!(
+        first
+            .as_str()
+            .unwrap()
+            .starts_with("(<external len(<external m.socket_map>)>, "),
+        "{first}"
+    );
 }
 
 /// A default that names a function or a class (`key=len`,
@@ -10406,7 +10535,7 @@ fn only_attribute_writes_of_changed_values_make_flow_partial() {
     // A reached function writes another value to an attribute; a function
     // the change does not reach (outside the scope) is not counted.
     let c = completeness(
-        "class Holder:\n    flag = 0\n\n\ndef keep(n, holder: Holder):\n    y = predict(n)\n    holder.flag = 1\n    return y\n\n\ndef other(xs):\n    return [x * 2 for x in xs]\n",
+        "def keep(n, holder: dict):\n    y = predict(n)\n    holder['flag'] = 1\n    return y\n\n\ndef other(xs):\n    return [x * 2 for x in xs]\n",
     );
     assert_eq!(c["static_status"], "complete", "{c}");
     assert!(
@@ -10415,10 +10544,8 @@ fn only_attribute_writes_of_changed_values_make_flow_partial() {
             .contains("value flow approximated or not fully modeled in 1 function(s)"),
         "{c}"
     );
-    // The changed value itself is written to an attribute.
-    let c = completeness(
-        "class Holder:\n    value = 0\n\n\ndef store(n, holder: Holder):\n    holder.value = predict(n)\n    return 0\n",
-    );
+    // The changed value itself is written into an object from elsewhere.
+    let c = completeness("def store(n, cache: dict):\n    cache[n] = predict(n)\n    return 0\n");
     assert_eq!(c["static_status"], "partial", "{c}");
     assert!(
         c["reasons"]
@@ -10493,7 +10620,7 @@ fn writes_in_added_functions_make_a_change_partial() {
     repo.commit("before");
     repo.write(
         "m.py",
-        "def predict(n):\n    return n + 2\n\n\ndef keep(store, n):\n    store.last = predict(n)\n",
+        "def predict(n):\n    return n + 2\n\n\ndef keep(store, n):\n    store[n] = predict(n)\n",
     );
     repo.commit("after");
     let out = tempfile::tempdir().unwrap();
@@ -10613,6 +10740,16 @@ fn writes_into_new_containers_and_self_attributes_are_followed() {
         r["completeness"]
     );
     assert_eq!(value_flow(&r, "m.predict", "m.build"), "PROVEN");
+    // New containers made by a tuple assignment, a conditional expression
+    // or a known constructor.
+    let r = run(
+        "import pandas as pd\n\n\ndef build(n, wide):\n    a, b = {}, []\n    c = {'w': 1} if wide else {}\n    df = pd.DataFrame()\n    a['v'] = predict(n)\n    c['v'] = predict(n)\n    df['v'] = predict(n)\n    return a, b, c, df\n",
+    );
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
     // An attribute of `self` read only by the methods of its class.
     let counter = "class Counter:\n    def __init__(self):\n        self._last = 0\n        self._seen = []\n\n    def record(self, n):\n        self._last = predict(n)\n        self._seen.append(predict(n))\n        return 0\n\n    def last(self):\n        return self._last\n\n    def seen(self):\n        return len(self._seen)\n\n\nclass Child(Counter):\n    def doubled(self):\n        return self._last * 2\n";
     let r = run(counter);
@@ -10656,36 +10793,53 @@ fn writes_into_new_containers_and_self_attributes_are_followed() {
             .iter()
             .any(|f| f == "m.peek")
     );
-    // Read by `getattr` or through `vars`, or the class has a base from
-    // elsewhere: the write stays an escape.
-    for extra in [
-        "\n\ndef peek(c):\n    return getattr(c, '_last')\n",
-        "\n\ndef dump(c):\n    return vars(c)\n",
+    // Read by `getattr` with a literal name the flow does not follow: the
+    // write stays an escape.
+    let r = run(&format!(
+        "{counter}\n\ndef peek(c):\n    return getattr(c, '_last')\n"
+    ));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(c["reasons"].to_string().contains("m.Counter.record"), "{c}");
+    // A read through `vars` in a function reads every attribute: the
+    // writes are followed to it too.
+    let r = run(&format!("{counter}\n\ndef dump(c):\n    return vars(c)\n"));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(
+        reached_functions(&r, "m.predict")
+            .iter()
+            .any(|f| f == "m.dump"),
+        "{c}"
+    );
+    // A base class from elsewhere, or `self` handed to code from
+    // elsewhere: only code outside may read the attributes too, so the
+    // writes are followed by name, with a note.
+    for r in [
+        run(&counter.replace(
+            "class Counter:",
+            "import threading\n\n\nclass Counter(threading.Thread):",
+        )),
+        run(&counter.replace(
+            "        return self._last\n",
+            "        print(self)\n        json.dump(self, open('f'))\n        return self._last\n",
+        )),
     ] {
-        let r = run(&format!("{counter}{extra}"));
         let c = &r["completeness"];
-        assert_eq!(c["static_status"], "partial", "{extra}: {c}");
-        assert!(c["reasons"].to_string().contains("m.Counter.record"), "{c}");
+        assert_eq!(c["static_status"], "complete", "{c}");
+        assert!(
+            c["notes"]
+                .to_string()
+                .contains("followed to every read of an attribute of that name"),
+            "{c}"
+        );
+        assert!(
+            reached_functions(&r, "m.predict")
+                .iter()
+                .any(|f| f == "m.Counter.last"),
+            "{c}"
+        );
     }
-    let r = run(&counter.replace(
-        "class Counter:",
-        "import threading\n\n\nclass Counter(threading.Thread):",
-    ));
-    assert_eq!(
-        r["completeness"]["static_status"], "partial",
-        "{}",
-        r["completeness"]
-    );
-    // `self` handed to code from elsewhere.
-    let r = run(&counter.replace(
-        "        return self._last\n",
-        "        print(self)\n        json.dump(self, open('f'))\n        return self._last\n",
-    ));
-    assert_eq!(
-        r["completeness"]["static_status"], "partial",
-        "{}",
-        r["completeness"]
-    );
     // An item written into an attribute that holds an object from elsewhere.
     let r = run(&counter
         .replace("self._seen = []", "self._seen = list_from_elsewhere")
@@ -10954,4 +11108,361 @@ fn changed_tests_say_which_checks_changed() {
         "{notes}"
     );
     assert!(notes.contains("checks: assert total([5]) == 6"), "{notes}");
+}
+
+/// A stub for a function of the analyzed code whose result is unpacked
+/// (`a, b = load_pair(name)`) is a tuple of that size, with items of the
+/// kinds the function's own `return left, len(name)` gives and values from
+/// outside for the rest; a result the code measures gets lists. No case
+/// fails on an unpacking or `len()` of a made-up value.
+#[test]
+fn stubs_of_unpacked_and_measured_results_have_their_shape() {
+    let before = "def load_pair(name):\n    left = eval(name)\n    return left, len(name)\n\n\ndef read_lines(path):\n    return eval(path).splitlines()\n\n\ndef use(name, k: int):\n    a, b = load_pair(name)\n    if k > 1:\n        return b + k\n    return k\n\n\ndef count(path, k: int):\n    lines = read_lines(path)\n    return len(lines) + k\n";
+    let after = before
+        .replace("    return k\n", "    return k * 2\n")
+        .replace("len(lines) + k", "len(lines) + k * 2");
+    let out = explore_ok(before, &after);
+    for (entry, stub) in [("m.use", "m.load_pair"), ("m.count", "m.read_lines")] {
+        let e = explored(out.path(), entry);
+        let text = e.to_string();
+        assert!(!text.contains("values to unpack"), "{e}");
+        assert!(!text.contains("cannot unpack"), "{e}");
+        assert!(!text.contains("has no len()"), "{e}");
+        assert!(e["counts"]["output_changed"].as_u64().unwrap() > 0, "{e}");
+        let values: Vec<String> = e["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == stub)
+            .unwrap_or_else(|| panic!("a stub of {stub}: {e}"))["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["repr"].as_str().unwrap().to_owned())
+            .collect();
+        if stub == "m.load_pair" {
+            assert!(
+                values.contains(&"(<load_pair()[0]>, 0)".to_owned()),
+                "{values:?}"
+            );
+            assert!(
+                values
+                    .iter()
+                    .all(|v| v == "real call" || v.starts_with("(<load_pair()[0]>, ")),
+                "{values:?}"
+            );
+        } else {
+            assert_eq!(values[..2], ["[]", "[<read_lines()[0]>]"], "{values:?}");
+        }
+    }
+}
+
+/// An exception message built from an f-string with values from outside
+/// keeps its text, with the fields it cannot fill written as in the source;
+/// `HTTPException` reads `status: detail`, with the standard phrase when no
+/// detail is given, and its class gets no made-up stub.
+#[test]
+fn exception_messages_keep_their_text_and_http_details() {
+    let before = "import requests\nfrom fastapi import HTTPException\n\n\ndef get_user(uid: int):\n    resp = requests.get(\"http://x/users\")\n    if uid < 0:\n        raise ValueError(f\"bad id {uid} from {resp.url}\")\n    if uid > 100:\n        raise HTTPException(status_code=404, detail=f\"user {uid} not found\")\n    if uid == 50:\n        raise HTTPException(403)\n    return uid\n";
+    let after = before.replace("    return uid\n", "    return uid + 1\n");
+    let out = explore_ok(before, &after);
+    let e = explored(out.path(), "m.get_user");
+    let reasons: Vec<String> = e["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["after"]["reason"].as_str().map(str::to_owned))
+        .collect();
+    for want in [
+        "ValueError: bad id -1 from {resp.url}",
+        "HTTPException: 404: user 101 not found",
+        "HTTPException: 403: Forbidden",
+    ] {
+        assert!(reasons.iter().any(|r| r == want), "{want} in {reasons:?}");
+    }
+    assert!(
+        !e["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "fastapi.HTTPException"),
+        "{e}"
+    );
+}
+
+/// Standard-library calls Explore stubs get values of their return types
+/// (`Path.read_text` a str, `Path.is_file` a bool); a parameter given to
+/// `Path()` is text, one checked with `isinstance` gets values of each type
+/// checked, and an example of what new code raises names the stubs it ran
+/// on when it has no arguments.
+#[test]
+fn stdlib_stubs_and_inputs_have_the_types_the_code_expects() {
+    let before = "from pathlib import Path\n\n\ndef read_config(path):\n    p = Path(path)\n    if p.is_file():\n        return len(p.read_text().strip()) + 1\n    return 0\n\n\ndef norm(x):\n    if isinstance(x, str):\n        return [x]\n    if isinstance(x, (list, tuple)):\n        return list(x)\n    raise TypeError(\"bad\")\n";
+    let after = before
+        .replace("strip()) + 1", "strip()) + 2")
+        .replace("return [x]", "return [x, x]")
+        + "\n\ndef boot():\n    if Path(\"/etc/app.cfg\").is_file():\n        raise RuntimeError(\"found\")\n    return 1\n";
+    let out = explore_ok(before, &after);
+    let types = |e: &Value, dim: &str| -> Vec<String> {
+        e["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == dim)
+            .unwrap_or_else(|| panic!("{dim}: {e}"))["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["type"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let e = explored(out.path(), "m.read_config");
+    assert_eq!(e["counts"]["unknown"], 0, "{e}");
+    assert!(e["counts"]["output_changed"].as_u64().unwrap() > 0, "{e}");
+    assert!(types(&e, "path").iter().all(|t| t == "str"), "{e}");
+    assert!(
+        types(&e, "pathlib.Path.read_text")
+            .iter()
+            .all(|t| t == "str"),
+        "{e}"
+    );
+    assert!(
+        types(&e, "pathlib.Path.is_file")
+            .iter()
+            .all(|t| t == "bool"),
+        "{e}"
+    );
+    let e = explored(out.path(), "m.norm");
+    let x = types(&e, "x");
+    assert!(
+        x.contains(&"str".to_owned()) && x.contains(&"list".to_owned()),
+        "{x:?}"
+    );
+    assert!(e["counts"]["output_changed"].as_u64().unwrap() > 0, "{e}");
+    let e = explored(out.path(), "m.boot");
+    let notes = e["notes"].to_string();
+    assert!(
+        notes.contains("for example RuntimeError: found with stubs pathlib.Path.is_file -> True"),
+        "{notes}"
+    );
+}
+
+/// A case lists the answers the runs used to questions about an outside
+/// value: two equality questions about one value are never both true, and
+/// the combination that only differs by an answer no run could use is the
+/// same case, counted once.
+#[test]
+fn cases_list_the_answers_the_runs_used() {
+    let before = "from somelib import settings\n\n\ndef pick():\n    if settings.MODE == \"auto\":\n        x = 1\n    elif settings.MODE == \"multinomial\":\n        x = 2\n    else:\n        x = 3\n    return x\n";
+    let after = before.replace("return x\n", "return x * 2\n");
+    let out = explore_ok(before, &after);
+    let e = explored(out.path(), "m.pick");
+    let cases = e["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3, "{e}");
+    for c in cases {
+        let yes = c["stubs"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, v)| k.starts_with('?') && v["repr"] == "True")
+            .count();
+        assert!(yes <= 1, "{c}");
+    }
+    let results: std::collections::BTreeSet<String> = cases
+        .iter()
+        .map(|c| c["before"]["result"]["repr"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(results, ["1", "2", "3"].map(String::from).into(), "{e}");
+}
+
+/// Imports written with the source root's directory name in front (`from
+/// src.pkg.util import scale` with `--source-root src`) resolve to nothing:
+/// a warning names them and the analysis is partial; from the directory
+/// above, the caller is found.
+#[test]
+fn imports_that_miss_the_source_root_make_the_analysis_partial() {
+    let repo = Repo::new();
+    repo.write("src/__init__.py", "");
+    repo.write("src/pkg/__init__.py", "");
+    repo.write("src/pkg/util.py", "def scale(x):\n    return x * 2\n");
+    repo.write(
+        "src/pkg/api.py",
+        "from src.pkg.util import scale\n\n\ndef handler(x):\n    return scale(x) + 1\n",
+    );
+    repo.commit("before");
+    repo.write("src/pkg/util.py", "def scale(x):\n    return x * 3\n");
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        &out.path().join("src"),
+        &["--base", "HEAD~1", "--source-root", "src", "--no-html"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r = report(&out.path().join("src"));
+    let d = r["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "RD105")
+        .unwrap_or_else(|| panic!("RD105 in {}", r["diagnostics"]));
+    assert!(
+        d["message"]
+            .as_str()
+            .unwrap()
+            .contains("first: `from src.pkg.util import scale`"),
+        "{d}"
+    );
+    assert!(
+        d["message"].as_str().unwrap().contains("--source-root ."),
+        "{d}"
+    );
+    let summary = std::fs::read_to_string(out.path().join("src/summary.md")).unwrap();
+    assert!(
+        summary.contains("Analysis: **partial** (the source root does not match the imports"),
+        "{summary}"
+    );
+    let o = analyze(
+        &repo,
+        &out.path().join("dot"),
+        &["--base", "HEAD~1", "--source-root", ".", "--no-html"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r = report(&out.path().join("dot"));
+    assert!(
+        !r["diagnostics"].to_string().contains("RD105"),
+        "{}",
+        r["diagnostics"]
+    );
+    assert_eq!(
+        callers(&r, "src.pkg.util.scale", "DIRECT"),
+        ["src.pkg.api.handler"]
+    );
+}
+
+/// A changed value written to an attribute of an object whose class is not
+/// known (a parameter, the first parameter of a function) is followed to
+/// every read of an attribute of that name; a property of that name, a
+/// read by computed name or a custom `__setattr__` keeps it an escape.
+#[test]
+fn writes_to_attributes_of_other_objects_are_followed_by_name() {
+    let src = |k: i32, extra: &str| format!("def predict(n):\n    return n + {k}\n\n\n{extra}");
+    let run = |extra: &str| {
+        let repo = scenario_repo(&src(1, extra), &src(2, extra));
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())
+    };
+    let base = "def update(state, n):\n    state.total = predict(n)\n\n\ndef keep(n, holder):\n    holder.limit = predict(n)\n    holder.seen = []\n\n\ndef report(state):\n    return state.total * 2\n\n\ndef check(h, v):\n    return v > h.limit\n";
+    let r = run(base);
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(
+        c["notes"].to_string().contains(
+            "changed values are written to an attribute at 2 place(s) of an object whose class is not known"
+        ),
+        "{c}"
+    );
+    let reached = reached_functions(&r, "m.predict");
+    for f in ["m.report", "m.check"] {
+        assert!(reached.iter().any(|r| r == f), "{f}: {reached:?}");
+    }
+    // A model with a base class from elsewhere reads its own attribute.
+    let r = run(
+        "import torch.nn as nn\n\n\nclass Model(nn.Module):\n    def set_scale(self, n):\n        self.scale = predict(n)\n\n    def forward(self, x):\n        return x * self.scale\n",
+    );
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    assert!(
+        reached_functions(&r, "m.predict")
+            .iter()
+            .any(|f| f == "m.Model.forward")
+    );
+    // A read by computed name in a function reads every attribute: linked.
+    let r = run(&format!(
+        "{base}\n\ndef dump(obj, name):\n    return getattr(obj, name)\n"
+    ));
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    assert!(
+        reached_functions(&r, "m.predict")
+            .iter()
+            .any(|f| f == "m.dump")
+    );
+    for extra in [
+        // A property of that name runs code.
+        "\n\nclass Account:\n    @property\n    def total(self):\n        return 0\n",
+        // A getter by computed name reads where it is called.
+        "\n\nimport operator\n\n\ndef getter(name):\n    return operator.attrgetter(name)\n",
+    ] {
+        let r = run(&format!("{base}{extra}"));
+        let c = &r["completeness"];
+        assert_eq!(c["static_status"], "partial", "{extra}: {c}");
+        assert!(c["reasons"].to_string().contains("m.update"), "{c}");
+    }
+    // A class with a custom `__setattr__` may store the value elsewhere.
+    let r = run(
+        "class Record:\n    def __setattr__(self, k, v):\n        object.__setattr__(self, k, [v])\n\n    def put(self, n):\n        self.v = predict(n)\n\n    def get(self):\n        return self.v\n",
+    );
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(c["reasons"].to_string().contains("m.Record.put"), "{c}");
+}
+
+/// `self.save()` that PyCG left unresolved runs a method of the class, its
+/// bases or its subclasses: a changed `save` of an unrelated class is not
+/// what it calls. A subclass that also derives from that class makes it a
+/// caller; an attribute stored by that name keeps it a possible caller.
+#[test]
+fn calls_through_self_reach_only_the_class_family() {
+    let base = "import threading\n\n\nclass Store:\n    def save(self, n):\n        return n + 1\n\n\nclass Report(threading.Thread):\n    def go(self, n):\n        return self.save(n)\n";
+    let run = |src: &str| {
+        let repo = scenario_repo(src, &src.replace("n + 1", "n + 2"));
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())
+    };
+    let r = run(base);
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    assert!(callers(&r, "m.Store.save", "DIRECT").is_empty());
+    let r = run(&format!("{base}\n\nclass Both(Report, Store):\n    pass\n"));
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    assert_eq!(callers(&r, "m.Store.save", "DIRECT"), ["m.Report.go"]);
+    let r = run(&format!("{base}\n\ndef wire(r, s):\n    r.save = s.save\n"));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(c["reasons"].to_string().contains("(`save`)"), "{c}");
+    // A parameter annotated with a class of the analyzed code holds an
+    // instance of that class or of a subclass.
+    let cache = "\n\nclass Cache:\n    def save(self, n):\n        return n\n\n\ndef flush(c: Cache, n):\n    return c.save(n)\n";
+    let r = run(&format!("{base}{cache}"));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let r = run(&format!("{base}{}", cache.replace("c: Cache", "c")));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "partial", "{c}");
 }

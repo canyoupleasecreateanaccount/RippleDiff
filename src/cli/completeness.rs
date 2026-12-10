@@ -278,8 +278,8 @@ fn annotated_class(annotation: &Expr) -> Option<Vec<String>> {
 enum Receiver {
     /// A builtin type (`str`, `dict`, `List[...]`).
     Builtin,
-    /// A class of the analyzed code.
-    Analyzed,
+    /// A class of the analyzed code, by full symbol.
+    Analyzed(String),
     /// A class from outside (`fastapi.Request`): its last name.
     Outside(String),
 }
@@ -313,11 +313,11 @@ fn receiver_class(snap: &PythonSnapshot, caller: &str, call: &Shape) -> Option<R
         // A class of the same module, or a name not known.
         None => {
             let local = format!("{module}.{}", parts.join("."));
-            return is_class(&local).then_some(Receiver::Analyzed);
+            return is_class(&local).then_some(Receiver::Analyzed(local));
         }
     };
     if is_class(&full) {
-        return Some(Receiver::Analyzed);
+        return Some(Receiver::Analyzed(full));
     }
     // Something else of the analyzed code (a function, an alias): unknown.
     if snap.callables.contains_key(&full) || snap.enums.has_module(&full) {
@@ -328,13 +328,106 @@ fn receiver_class(snap: &PythonSnapshot, caller: &str, call: &Shape) -> Option<R
     ))
 }
 
+/// The classes whose methods a call through the first parameter of a
+/// method of `class` may run (`self.save()`): `self` is an instance of the
+/// class or of a subclass, so the class, its bases, its subclasses and
+/// their bases. `None` when a class of them has a decorator that may
+/// replace methods, or bases the index does not order.
+fn self_classes(snap: &PythonSnapshot, class: &str) -> Option<HashSet<String>> {
+    let records = &snap.enums.records;
+    let plain = |r: &crate::languages::python::enums::RecordDef| {
+        r.class_decorators.is_empty() && (r.mro || !r.multiple_bases)
+    };
+    let r = records.get(class).filter(|r| plain(r))?;
+    let mut out: HashSet<String> = HashSet::from([class.to_owned()]);
+    out.extend(r.bases.iter().cloned());
+    for (sub, sr) in records {
+        if sr.bases.iter().any(|b| b == class) {
+            if !plain(sr) {
+                return None;
+            }
+            out.insert(sub.clone());
+            out.extend(sr.bases.iter().cloned());
+        }
+    }
+    Some(out)
+}
+
+/// Attribute names the analyzed code stores on objects or in class bodies
+/// (`x.save = ...`, `setattr(x, "save", ...)`, `save = other.save` in a
+/// class): an object may hold a function by that name. `None` when it
+/// stores attributes by computed name.
+fn stored_attributes(snap: &PythonSnapshot) -> Option<HashSet<String>> {
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    use ruff_python_ast::{ExprContext, Stmt};
+    #[derive(Default)]
+    struct Stores {
+        names: HashSet<String>,
+        computed: bool,
+    }
+    impl<'a> Visitor<'a> for Stores {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if let Stmt::ClassDef(c) = stmt {
+                for b in &c.body {
+                    let targets: Vec<&Expr> = match b {
+                        Stmt::Assign(a) => a.targets.iter().collect(),
+                        Stmt::AnnAssign(a) => vec![a.target.as_ref()],
+                        _ => continue,
+                    };
+                    for t in targets {
+                        if let Expr::Name(n) = t {
+                            self.names.insert(n.id.to_string());
+                        }
+                    }
+                }
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Attribute(a) if a.ctx == ExprContext::Store => {
+                    self.names.insert(a.attr.to_string());
+                }
+                Expr::Call(c) => {
+                    let setattr = match c.func.as_ref() {
+                        Expr::Name(n) => n.id.as_str() == "setattr",
+                        Expr::Attribute(a) => a.attr.as_str() == "__setattr__",
+                        _ => false,
+                    };
+                    if setattr {
+                        match c.arguments.args.get(1) {
+                            Some(Expr::StringLiteral(s)) => {
+                                self.names.insert(s.value.to_str().to_owned());
+                            }
+                            _ => self.computed = true,
+                        }
+                    }
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut stores = Stores::default();
+    for m in snap.modules.values() {
+        for stmt in &m.ast.body {
+            stores.visit_stmt(stmt);
+        }
+    }
+    (!stores.computed).then_some(stores.names)
+}
+
 /// Whether a call that uses the name of `candidate` (a changed function or
 /// class, or a caller of one) may be a call of it in `snap`: the call fits
 /// its parameters, and its receiver can be an object with that method.
+/// `self_reach`: the classes a call through `self`, or through a parameter
+/// annotated with a class of the analyzed code, may reach (see
+/// `self_classes`), with the attribute names objects may hold functions by.
 fn may_call(
     snap: &PythonSnapshot,
     call: &Shape,
     receiver: Option<&Receiver>,
+    self_reach: Option<(&HashSet<String>, &HashSet<String>)>,
     candidate: &str,
 ) -> bool {
     let bare = candidate.split('#').next().unwrap_or(candidate);
@@ -356,12 +449,23 @@ fn may_call(
     {
         return false;
     }
+    // `self.save()` runs a method of the class family, unless an object
+    // holds a function by that name.
+    if let (Some((classes, stored)), true, Some(owner)) = (self_reach, is_method, owner.as_ref())
+        && !classes.contains(owner)
+        && !bare
+            .rsplit('.')
+            .next()
+            .is_some_and(|name| stored.contains(name))
+    {
+        return false;
+    }
     match receiver {
         None => true,
         // A function or a class is not a method of an object.
         Some(_) if !is_method => false,
         Some(Receiver::Builtin) => false,
-        Some(Receiver::Analyzed) => true,
+        Some(Receiver::Analyzed(_)) => true,
         // A class from outside: only a subclass of it in the analyzed code
         // has the method.
         Some(Receiver::Outside(last)) => {
@@ -459,6 +563,8 @@ impl Coverage {
         let mut resolved: HashSet<&str> = HashSet::new();
         for (snap, _) in [before, after] {
             let modules = snap.modules_by_path();
+            let stored = std::cell::OnceCell::new();
+            let mut families: HashMap<String, Option<HashSet<String>>> = HashMap::new();
             let symbol_of: HashMap<&str, &str> = snap
                 .callables
                 .iter()
@@ -487,11 +593,42 @@ impl Coverage {
                         return true;
                     };
                     let receiver = caller.and_then(|caller| receiver_class(snap, caller, &call));
+                    // A call through the first parameter of a method, or
+                    // through a parameter annotated with a class of the
+                    // analyzed code.
+                    let class = caller
+                        .filter(|c| snap.is_method(c))
+                        .and_then(|caller| {
+                            let (def, _, _) = snap.function(caller)?;
+                            let first = def
+                                .parameters
+                                .posonlyargs
+                                .iter()
+                                .chain(&def.parameters.args)
+                                .next()?;
+                            (!is_static(def)
+                                && call.receiver.as_deref()
+                                    == Some(first.parameter.name.id.as_str()))
+                            .then(|| caller.rsplit_once('.').map(|(c, _)| c.to_owned()))
+                            .flatten()
+                        })
+                        .or_else(|| match &receiver {
+                            Some(Receiver::Analyzed(c)) => Some(c.clone()),
+                            _ => None,
+                        });
+                    let classes = class.and_then(|c| {
+                        families
+                            .entry(c.clone())
+                            .or_insert_with(|| self_classes(snap, &c))
+                            .clone()
+                    });
+                    let stored = stored.get_or_init(|| stored_attributes(snap));
+                    let self_reach = classes.as_ref().zip(stored.as_ref());
                     candidates.get(n.as_str()).is_none_or(|all| {
                         all.iter().filter(|c| !is_test_or_example(c)).any(|c| {
                             [before.0, after.0].iter().any(|s| {
                                 s.callables.contains_key(c.split('#').next().unwrap_or(c))
-                                    && may_call(s, &call, receiver.as_ref(), c)
+                                    && may_call(s, &call, receiver.as_ref(), self_reach, c)
                             })
                         })
                     })
@@ -642,6 +779,18 @@ impl Coverage {
         if unrelated > 0 {
             notes.push(format!(
                 "{unrelated} unchanged Python file(s) could not be analyzed; none of them uses the name of a changed function or of its callers"
+            ));
+        }
+        // Imports written from above the source root resolve to nothing:
+        // callers through them are missing (see diagnostic RD105).
+        if let Some(d) = diagnostics
+            .iter()
+            .filter(|d| d.code == "RD105")
+            .max_by_key(|d| d.snapshot == Some("after"))
+        {
+            reasons.push(format!(
+                "the source root does not match the imports: {}",
+                d.message
             ));
         }
         Coverage { reasons, notes }

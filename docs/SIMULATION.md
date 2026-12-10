@@ -294,7 +294,15 @@ command is not: click replaces the function with a command object.
 `raise helper(...)`, where `helper` is a function of the analyzed code,
 calls it and raises the exception it returns; an exception it cannot name
 makes the run UNKNOWN. Exception objects are values: `ValueError("bad",
-n)` has its `args`, `str()`, `repr()` and type.
+n)` has its `args`, `str()`, `repr()` and type. A message the run cannot
+know is shown as the code writes it: an f-string with values from outside
+keeps its text, with its plain local names filled in and the other fields
+as in the source (`ValueError: bad id -1 from {resp.url}`), and another
+expression is written in braces. `HTTPException(status_code, detail)`
+(FastAPI, Starlette) reads `404: detail` as its `str()` does, with the
+standard phrase when there is no detail (`403: Forbidden`) and the code
+read from `status.HTTP_404_NOT_FOUND`. Such a message is shown, not known:
+a handler that reads it gets no text.
 
 A class decorator other than those listed below may replace the methods
 of its class (`for k, v in vars(cls).items(): setattr(cls, k, wrap(v))`),
@@ -486,7 +494,10 @@ returns raises it after its items) runs again with an object
 placeholder for that stub; only if it still fails that way is it UNKNOWN.
 Iterating, indexing or calling such a number or None, or using it as an
 index (`TypeError: 'int' object is not iterable`, `slice indices must be
-integers`), counts the same way. When a stub the case used still has, or
+integers`), counts the same way, and so do unpacking or measuring one, or
+unpacking a stub tuple of another size (`cannot unpack non-iterable int
+object`, `object of type 'NoneType' has no len()`, `not enough values to
+unpack`). When a stub the case used still has, or
 holds, a value of the type the error names (a made-up text, a clock
 reading, a stubbed helper's dict of numbers), the case runs once more
 without those stubs (their calls are outside values, or the real call of
@@ -672,8 +683,11 @@ called in the run so far. A method of a standard-library class
 (`Path.home()`, `Path.cwd()`) is such a call too. A standard-library call
 given a list, dict or object of the analyzed code needs a stub, since the
 library often changes what it is given (`heapq.heappush`), except calls
-known to only read it (`subprocess.run(cmd)`, `random.choice(items)`,
-`urllib.parse`, `shlex`, `hashlib`). A standard-library module named as a
+known to only read it or keep a reference to it (`subprocess.run(cmd)`,
+`random.choice(items)`, `json.dump(data, f)`, `pickle`, `os.replace`
+and the other file-system calls of `os` and `shutil`, `os.path`,
+`urllib.parse`, `shlex`, `hashlib`, `csv` readers and writers, `logging`
+handlers). A standard-library module named as a
 value (`if fcntl is None:` after a guarded import) is the module, as on
 Linux. The text of an input Explore made up for a class outside the
 analyzed code (`str(task_id)` for `task_id: UUID`) is an outside text,
@@ -783,9 +797,21 @@ ImportError`; `_FLAVOR = "2"` there and `_FLAVOR = _VERSION_1` in the
 module is imported in. Read in a function, it is an external value named
 after it (`<external m.HAS_REDIS>`), the same in both versions while the
 top-level statements that bind it, and those that bind the names they
-read (`URL`, the imports), are unchanged. A name bound in a loop, by a
-function's `global` or by other statements stays UNKNOWN, and so does
-one rebound only to literals (`LEVEL = 1` then `LEVEL = 2`).
+read (`URL`, the imports), are unchanged.
+
+Any other module name a function reads that is bound by code the run does
+not cover is an external value named after it too: one rebound by a
+function's `global`, bound more than once at import time in other ways
+(`LEVEL = 1` then `LEVEL = 2`, a loop), by a tuple target (`QAS, DOCS =
+read_squad(path)`) or in the `if __name__ == "__main__":` block (`args =
+parser.parse_args()`). Its digest covers the top-level statements that
+bind it (a function that assigns it through `global` is one) and,
+following the names they read, the top-level statements of the analyzed
+modules those names lead to, up to 400; a name whose binding code reaches
+more stays UNKNOWN. A name the module binds nowhere, with an `import *`
+of one module outside the analyzed code (`from colorama import *`, then
+`Fore.RED`), is that module's name (`<external colorama.Fore>`), or its
+constant for a standard-library module.
 
 A decision about an external value is a *question*: its truth
 (`if resp.ok`), `is None`, `==`, `<` or `in` against a literal,
@@ -860,7 +886,10 @@ with (`not x`, but `x != ""`) would need another type (`0`, `None`) that
 the outside code may never return, so such answers do not count as
 fitting. Answers no value fits in both versions (`x == "dev"`
 true in one, `x == "prod"` true in the other) are no input, and Explore
-drops such a combination. Otherwise, when the two versions ask different
+drops such a combination. A case lists the answers the runs used, not the
+stubs' (with `x == 'auto'` true, `x == 'multinomial'` is listed false),
+leaves out questions no run asked, and a combination that is then the
+same as a case already run is counted once. Otherwise, when the two versions ask different
 questions about the same value, or about a value read from it (`v` and
 `v.strip().lower()`), the case is UNKNOWN: a difference there may come
 from such a pair. So is a
@@ -885,7 +914,31 @@ and integer literals give integers, comparisons and `isinstance()`
 booleans, f-strings and `str(...)` strings, displays and `list(...)`
 containers, a missing `return` `None`. Where one `return` is not that
 plain (a name, an outside call, `a or b`) or the function is a generator,
-any value may come back and the choice stays as before.
+any value may come back and the choice stays as before. How the code uses
+the result shapes the values: a result unpacked into names (`a, b =
+load_pair(name)`, also through a name it is assigned to) gets tuples of
+that size, with items of the kinds the function's own `return left,
+len(name)` gives and, where it says nothing, objects that stand for
+values from outside (`<load_pair()[0]>`: attributes, calls and operators
+on them give outside values, so no made-up number raises an error the code
+never raises); a function that returns tuples gets tuples of that size,
+not `()`. With nothing else to go on, a result the code measures or loops
+over gets lists (`[]`, `[<f()[0]>]`) and one it reads attributes of an
+object that stands for an outside value.
+
+A standard-library call Explore stubs gets values of the type it returns,
+as typeshed gives it (`Path.read_text` text, `Path.is_file` a bool,
+`shutil.which` text or `None`, `glob.glob` a list of text, `tempfile.mkstemp`
+an `(int, str)` pair; about 100 functions of `pathlib`, `shutil`,
+`subprocess`, `socket`, `platform`, `random`, `secrets`, `base64`,
+`urllib.parse`, `shlex`, `glob`, `fnmatch`, `tempfile`, `mimetypes` and a
+few more). An exception class from outside the analyzed code
+(`fastapi.HTTPException`) is not stubbed: `raise` names it by its class.
+
+A parameter without an annotation passed to `Path()` or `open()` gets
+text, and one the code checks with `isinstance()` gets values of each type
+checked (`isinstance(x, str)` and `isinstance(x, (list, tuple))` give text
+and lists), so every branch runs.
 
 A stub value Explore makes up may still be of the wrong kind for the call (a
 number where the code goes on to call a method of the result). A run that

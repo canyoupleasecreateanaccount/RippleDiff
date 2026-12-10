@@ -700,14 +700,36 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let mut written_in: BTreeSet<&str> = BTreeSet::new();
     let mut written = 0usize;
     let mut written_out_of_scope = 0usize;
+    let mut by_name = 0usize;
     // A place both versions have counts once.
     let after_of: BTreeMap<&str, &str> = node_matches
         .iter()
         .filter_map(|m| Some((m.before_id.as_deref()?, m.after_id.as_deref()?)))
         .collect();
     let mut counted: BTreeSet<&str> = BTreeSet::new();
+    let mut counted_by_name: BTreeSet<&str> = BTreeSet::new();
     for (snap, side) in [(&after, Side::After), (&before, Side::Before)] {
         let prefix = format!("{}:", side.prefix());
+        for id in reached_nodes
+            .iter()
+            .filter(|id| id.starts_with(&prefix) && snap.flow.by_name.contains(*id))
+        {
+            if after_of
+                .get(id.as_str())
+                .is_some_and(|a| counted_by_name.contains(a))
+            {
+                continue;
+            }
+            counted_by_name.insert(id.as_str());
+            if snap
+                .flow
+                .nodes
+                .get(id)
+                .is_none_or(|n| !simulation::explore::is_test_or_example(&n.function))
+            {
+                by_name += 1;
+            }
+        }
         for id in reached_nodes
             .iter()
             .filter(|id| id.starts_with(&prefix) && snap.flow.escapes.contains(*id))
@@ -748,6 +770,11 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             written_in.len(),
             names.join(", "),
             if written_in.len() > 5 { ", ..." } else { "" }
+        ));
+    }
+    if by_name > 0 {
+        notes.push(format!(
+            "changed values are written to an attribute at {by_name} place(s) of an object whose class is not known or may be read by code outside the analyzed code (a base class from elsewhere, a dataclass); they are followed to every read of an attribute of that name in the analyzed code"
         ));
     }
     if written_out_of_scope > 0 {

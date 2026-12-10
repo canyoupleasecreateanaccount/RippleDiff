@@ -54,7 +54,12 @@ grouped by their text with names and numbers left out (cases, runs):
 - Calls with several possible targets (23,900, 350 counting callees that
   stopped on them) and unresolved call targets (6,700, 143).
 - A parameter default that is not a literal or a constant (12,800,
-  190).
+  190). Defaults of module-level functions and methods are computed in
+  the module's scope now; left are defaults of nested functions that read
+  their maker's names, method defaults that read a name of the class
+  body, and defaults whose computation stops (`Namespace()` and other
+  outside constructors give an outside value only where the evaluator
+  knows the class).
 - A method called on an object the run does not have ("needs an
   object", 15,600, 300).
 - Unsupported classes: a custom `__setattr__` (5,700, 34), an
@@ -119,16 +124,27 @@ numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
   but only explored when they are in scope for another reason. Add them
   to Explore (a changed constant run through each function that reads
   it), as callers of a changed function are.
-- Changed values written to an attribute or item (`self.x = changed`):
-  the flow stops there, which makes 108 of the 197 runs partial (49 for
-  this reason alone), the main reason left. Follow the attribute to the
-  methods of the class that read it (`self.x`), and to reads on objects
-  of that class where the receiver's class is known.
+- Changed values written to an attribute or item: writes into a
+  container the function made and writes to attributes of `self` in a
+  closed class family are followed now. What stays partial are writes
+  into objects that came from elsewhere (`row.status = v` on a
+  parameter, `self.client.config[k] = v`, `cache[k] = v` on a module
+  global) and `self` attributes of classes with bases, decorators or
+  attribute hooks from elsewhere (an ORM model, a `threading.Thread`, a
+  pydantic model). Following them needs to know which objects the write
+  can reach: the receiver's class from annotations or constructors, and
+  what else holds the object. A weak update through any name made whole
+  objects "changed" and grew one graph from 2.8k to 38k nodes.
 - Names of unresolved calls (`partial` in 76 runs; 26% fewer call sites
-  after narrowing by signature and receiver class): what is left are
-  calls on receivers with no annotation (`self.client.select(...)`,
-  `model.fit(x)`): duck-typed names the analysis cannot tell apart
-  without the types of attributes.
+  after narrowing by signature and receiver class; calls in tests,
+  examples, docs and benchmarks and unresolved `self.m()` with a known
+  class are handled now): what is left are calls on receivers with no
+  annotation (`self.client.select(...)`, `model.fit(x)`): duck-typed
+  names the analysis cannot tell apart without the types of attributes.
+  Also left: `obj = cls()` in a classmethod then `obj.m()` (the receiver
+  is an instance of the class or a subclass), pytest fixtures that give
+  an object of a known class, and classes whose base comes through a
+  star import (`from .base import *`), which PyCG does not resolve.
 - More explored functions (new code, framework-typed parameters,
   factory routes) use more of the Explore budget: it stopped
   exploration in 11 runs, 7 before. Give new code a share of its own.
@@ -142,7 +158,15 @@ numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
   analyzed code that returns its argument is an identity.
 - Module-level names changed at import time beyond loggers (`app`,
   `settings`, `config`, `STORE`, a compiled `re` pattern): 16 runs. A
-  compiled pattern or a `Path` is not changed by its method calls.
+  compiled pattern or a `Path` is not changed by its method calls. An
+  object an outside class makes and its own method calls change at import
+  time (`app = FastAPI()` then `app.include_router(...)`, `config =
+  ConfigParser()` then `config.read(path)`) could be an outside value
+  named after the module name, the same in both versions while the
+  statements that bind and change it are unchanged, as the names bound
+  differently by the environment are. Objects of classes of the analyzed
+  code changed from other modules (`settings = Settings()`, `core =
+  Core()`) need those changes run in import order.
 - The `repr` of a function or generator in a value (11 runs, 1,300
   cases): find where it comes from (a key built with `f"{func}"`, a
   default `repr` of an object holding a callback) and use the function's

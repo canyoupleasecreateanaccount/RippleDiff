@@ -887,7 +887,7 @@ fn values_follow_the_bound_argument_only() {
 #[test]
 fn methods_bind_self_and_unknown_flow_is_reported() {
     let repo = Repo::new();
-    let src = "COUNT = 0\n\n\nclass Cart:\n    def subtotal(self, n):\n        return n * 10\n\n    def total(self, n):\n        s = self.subtotal(n)\n        return s + 1\n\n    def store(self, n):\n        self.cached = self.subtotal(n)\n\n\ndef ignore():\n    cart = Cart()\n    cart.subtotal(1)\n    return 0\n\n\ndef ignore_global():\n    global COUNT\n    cart = Cart()\n    cart.subtotal(1)\n    COUNT = COUNT + 1\n";
+    let src = "COUNT = 0\n\n\nclass Cart:\n    def subtotal(self, n):\n        return n * 10\n\n    def total(self, n):\n        s = self.subtotal(n)\n        return s + 1\n\n    def store(self, n):\n        self.cached = self.subtotal(n)\n\n\ndef ignore():\n    cart = Cart()\n    cart.subtotal(1)\n    return 0\n\n\ndef ignore_global():\n    global COUNT\n    cart = Cart()\n    cart.subtotal(1)\n    COUNT = COUNT + 1\n\n\ndef peek(cart, name):\n    return getattr(cart, name)\n";
     repo.write("m.py", src);
     repo.commit("before");
     repo.write("m.py", &src.replace("n * 10", "n * 20"));
@@ -901,7 +901,8 @@ fn methods_bind_self_and_unknown_flow_is_reported() {
     let r = report(out.path());
     assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.Cart.total"), "PROVEN");
     // store writes the value to an attribute: the value is used (PROVEN), and the
-    // write itself is a possible effect that is not tracked further (RD401).
+    // write itself is a possible effect that is not tracked further (RD401):
+    // `peek` reads attributes by a computed name.
     assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.Cart.store"), "PROVEN");
     assert!(
         r["diagnostics"].as_array().unwrap().iter().any(
@@ -8305,6 +8306,40 @@ fn constant_defaults_astimezone_and_datetime_classes() {
     );
 }
 
+/// Other defaults of module-level functions and methods are computed in the
+/// module's scope once per run, as the `def` does at import time: the calls
+/// that use a mutable default share it (`seen=[]` grows from one call to
+/// the next), `1 << 4`, a list of classes and `{}` are values. A method's
+/// default that reads a name of its class body is not computed.
+#[test]
+fn defaults_are_computed_once_in_the_module_scope() {
+    let before = "def remember(n, seen=[]):\n    seen.append(n)\n    return len(seen)\n\n\ndef settings(size=1 << 4, errors=[ValueError, KeyError], cfg={}, sep=\", \".join([\"a\", \"b\"])):\n    cfg[\"k\"] = cfg.get(\"k\", 0) + 1\n    return [size, len(errors), cfg[\"k\"], sep]\n\n\ndef caller(n: int):\n    first = remember(n)\n    second = remember(n)\n    return [first, second] + settings() + settings()[2:3] + [n * 2]\n\n\nclass Box:\n    LIMIT = [1]\n\n    def count(self, n: int, cap=len(LIMIT)):\n        return n * cap\n\n\ndef boxed(n: int):\n    return Box().count(n) + n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.caller");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["inputs"]["n"]["repr"] == "1")
+        .unwrap();
+    assert_eq!(
+        case["before"]["result"]["repr"], "[1, 2, 16, 2, 1, 'a, b', 2, 2]",
+        "{case}"
+    );
+    let entry = explored(out.path(), "m.boxed");
+    assert!(entry["counts"]["unknown"].as_u64().unwrap() > 0, "{entry}");
+    assert!(
+        entry
+            .to_string()
+            .contains("the default of 'cap' is not a literal or a constant"),
+        "{entry}"
+    );
+}
+
 /// A class method a class of the analyzed code inherits from a base outside
 /// it (`Out.model_validate(data)` of a pydantic model) is a value from
 /// outside named by the call.
@@ -10390,6 +10425,287 @@ fn only_attribute_writes_of_changed_values_make_flow_partial() {
             .to_string()
             .contains("changed values are written to an attribute, an item or a global name at 1 place(s) in 1 function(s) (m.store)"),
         "{c}"
+    );
+}
+
+/// Tests, examples, docs and benchmarks are outside the scope, as for
+/// Explore: an unresolved call there or one that can only call a function
+/// of them, a test file that cannot be analyzed, and a write of a changed
+/// value in a test are noted and do not make the change partial.
+#[test]
+fn gaps_in_tests_and_examples_do_not_make_a_change_partial() {
+    let run = |files: &[(&str, &str)]| {
+        let repo = Repo::new();
+        repo.write("m.py", "def predict(n):\n    return n + 1\n");
+        for (path, text) in files {
+            repo.write(path, text);
+        }
+        repo.commit("before");
+        repo.write("m.py", "def predict(n):\n    return n + 2\n");
+        repo.commit("after");
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())["completeness"].clone()
+    };
+    let tests = "import m\n\n\ndef test_serve(model):\n    assert model.predict(1) == 2\n\n\ndef test_store():\n    seen = load()\n    seen['v'] = m.predict(1)\n\n\ndef check(n):\n    return m.predict(n)\n";
+    let c = run(&[
+        ("tests/test_m.py", tests),
+        (
+            "tests/test_broken.py",
+            "def test_x(:\n    model.predict(1)\n",
+        ),
+        (
+            "examples/demo.py",
+            "def main(model):\n    return model.predict(3)\n",
+        ),
+        // `check` is only a function of the tests.
+        ("app.py", "def run(plugin):\n    return plugin.check(1)\n"),
+    ]);
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let notes = c["notes"].to_string();
+    for note in [
+        "3 call site(s) with unresolved targets use the name of a changed function or of one of its callers in tests, examples, docs or benchmarks, or can only call functions of them",
+        "1 Python file(s) in tests, examples, docs or benchmarks could not be analyzed and use the name of a changed function",
+        "changed values are written to an attribute, an item or a global name at 1 place(s) in tests, examples, docs or benchmarks",
+    ] {
+        assert!(notes.contains(note), "{note}: {c}");
+    }
+    // The same call in product code may be a caller.
+    let c = run(&[(
+        "serve.py",
+        "def serve(model):\n    return model.predict(1)\n",
+    )]);
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(c["reasons"].to_string().contains("(`predict`)"), "{c}");
+}
+
+/// A function only the new version has writes the changed value into an
+/// object others hold: the write is counted on that side too.
+#[test]
+fn writes_in_added_functions_make_a_change_partial() {
+    let repo = Repo::new();
+    repo.write("m.py", "def predict(n):\n    return n + 1\n");
+    repo.commit("before");
+    repo.write(
+        "m.py",
+        "def predict(n):\n    return n + 2\n\n\ndef keep(store, n):\n    store.last = predict(n)\n",
+    );
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let c = report(out.path())["completeness"].clone();
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(
+        c["reasons"].to_string().contains("written to an attribute, an item or a global name at 1 place(s) in 1 function(s) (m.keep)"),
+        "{c}"
+    );
+}
+
+/// PyCG does not resolve `self.add(n)` in a class with a base from outside
+/// (`numbers.Number`): the method the class finds, and the override in its
+/// subclass, are the callees.
+#[test]
+fn calls_of_methods_through_self_are_resolved_by_the_class() {
+    let src = |k: i32, extra: &str| {
+        format!(
+            "import numbers\n\n\ndef predict(n):\n    return n + {k}\n\n\nclass Meter(numbers.Number):\n    def add(self, n):\n        return predict(n)\n\n    def extend(self, n):\n        return self.add(n)\n{extra}"
+        )
+    };
+    let run = |extra: &str| {
+        let repo = scenario_repo(&src(1, extra), &src(2, extra));
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())
+    };
+    let r = run("");
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    assert_eq!(
+        callers(&r, "m.predict", "TRANSITIVE"),
+        vec!["m.Meter.extend"]
+    );
+    // A subclass may override the method: both are possible callees.
+    let r = run("\n\nclass Fast(Meter):\n    def add(self, n):\n        return n\n");
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    let edges: Vec<(String, String)> = r["snapshots"]["after"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "CALLS" && e["from"] == "h:fn:m.Meter.extend")
+        .map(|e| {
+            (
+                e["to"].as_str().unwrap().to_owned(),
+                e["resolution"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        edges,
+        vec![
+            ("h:fn:m.Fast.add".to_owned(), "POSSIBLE".to_owned()),
+            ("h:fn:m.Meter.add".to_owned(), "POSSIBLE".to_owned()),
+        ]
+    );
+    // An attribute stored by that name may hide the method.
+    let r = run("\n\ndef patch(meter):\n    meter.add = print\n");
+    assert_eq!(
+        r["completeness"]["static_status"], "partial",
+        "{}",
+        r["completeness"]
+    );
+}
+
+/// Functions the changed values of `changed` reach in the head snapshot.
+fn reached_functions(report: &Value, changed: &str) -> Vec<String> {
+    report["value_impacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["changed_symbol"] == changed)
+        .flat_map(|v| v["after"].as_array().unwrap().iter())
+        .filter_map(|n| n["function"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn writes_into_new_containers_and_self_attributes_are_followed() {
+    let src = |k: i32, extra: &str| format!("def predict(n):\n    return n + {k}\n\n\n{extra}");
+    let run = |extra: &str| {
+        let repo = scenario_repo(&src(1, extra), &src(2, extra));
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())
+    };
+    // A container made in the function and given back.
+    let r = run(
+        "def build(n):\n    out = {}\n    out['v'] = predict(n)\n    rows = []\n    rows.append(out)\n    return rows\n",
+    );
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    assert_eq!(value_flow(&r, "m.predict", "m.build"), "PROVEN");
+    // An attribute of `self` read only by the methods of its class.
+    let counter = "class Counter:\n    def __init__(self):\n        self._last = 0\n        self._seen = []\n\n    def record(self, n):\n        self._last = predict(n)\n        self._seen.append(predict(n))\n        return 0\n\n    def last(self):\n        return self._last\n\n    def seen(self):\n        return len(self._seen)\n\n\nclass Child(Counter):\n    def doubled(self):\n        return self._last * 2\n";
+    let r = run(counter);
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    let reached = reached_functions(&r, "m.predict");
+    for f in [
+        "m.Counter.record",
+        "m.Counter.last",
+        "m.Counter.seen",
+        "m.Child.doubled",
+    ] {
+        assert!(reached.iter().any(|r| r == f), "{f}: {reached:?}");
+    }
+    // A function stored on `self` and called from another method.
+    let r = run(
+        "class Retry:\n    def __init__(self, wait):\n        self._wait = wait\n\n    def next_wait(self, n):\n        return self._wait(n) if self._wait else 0\n\n\ndef make(n):\n    return Retry(predict(n))\n",
+    );
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    assert!(
+        reached_functions(&r, "m.predict")
+            .iter()
+            .any(|f| f == "m.Retry.next_wait")
+    );
+    // Read through another object in a function: linked too.
+    let r = run(&format!("{counter}\n\ndef peek(c):\n    return c._last\n"));
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    assert!(
+        reached_functions(&r, "m.predict")
+            .iter()
+            .any(|f| f == "m.peek")
+    );
+    // Read by `getattr` or through `vars`, or the class has a base from
+    // elsewhere: the write stays an escape.
+    for extra in [
+        "\n\ndef peek(c):\n    return getattr(c, '_last')\n",
+        "\n\ndef dump(c):\n    return vars(c)\n",
+    ] {
+        let r = run(&format!("{counter}{extra}"));
+        let c = &r["completeness"];
+        assert_eq!(c["static_status"], "partial", "{extra}: {c}");
+        assert!(c["reasons"].to_string().contains("m.Counter.record"), "{c}");
+    }
+    let r = run(&counter.replace(
+        "class Counter:",
+        "import threading\n\n\nclass Counter(threading.Thread):",
+    ));
+    assert_eq!(
+        r["completeness"]["static_status"], "partial",
+        "{}",
+        r["completeness"]
+    );
+    // `self` handed to code from elsewhere.
+    let r = run(&counter.replace(
+        "        return self._last\n",
+        "        print(self)\n        json.dump(self, open('f'))\n        return self._last\n",
+    ));
+    assert_eq!(
+        r["completeness"]["static_status"], "partial",
+        "{}",
+        r["completeness"]
+    );
+    // An item written into an attribute that holds an object from elsewhere.
+    let r = run(&counter
+        .replace("self._seen = []", "self._seen = list_from_elsewhere")
+        .replace(
+            "self._seen.append(predict(n))",
+            "self._seen[0] = predict(n)",
+        ));
+    assert_eq!(
+        r["completeness"]["static_status"], "partial",
+        "{}",
+        r["completeness"]
+    );
+    // A container passed on before it gets the changed value.
+    let r = run(
+        "def build(n, registry):\n    out = {}\n    registry.add(out)\n    out['v'] = predict(n)\n    return 0\n",
+    );
+    assert_eq!(
+        r["completeness"]["static_status"], "partial",
+        "{}",
+        r["completeness"]
     );
 }
 

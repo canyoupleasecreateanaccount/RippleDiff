@@ -1371,6 +1371,114 @@ impl<'s> Interp<'s> {
             .then(|| builtin_func(&full))
     }
 
+    /// Any other default of a function or method defined at module level
+    /// (`config={}`, `block=1 << 18`, `errors=[ConnectionError]`,
+    /// `path=Path(__file__).parent / "cfg.yaml"`): computed in the module's
+    /// scope, as the `def` does at import time, once per run, so the calls
+    /// that use it share one object (a list one call appends to is longer
+    /// for the next). `Err` with why when it cannot be computed, `Ok(None)`
+    /// when the default is not one of these: a nested function's default
+    /// may read its maker's names, and a method's may read names its class
+    /// body binds.
+    fn expr_default(
+        &mut self,
+        f: &Frame<'s>,
+        d: &Expr,
+        symbol: &str,
+        name: &str,
+        depth: usize,
+    ) -> R<Result<Option<Value>, String>> {
+        let snap = self.snap;
+        let Some(rest) = symbol
+            .strip_prefix(f.module_name.as_str())
+            .and_then(|r| r.strip_prefix('.'))
+        else {
+            return Ok(Ok(None));
+        };
+        match rest.split_once('.') {
+            None => {}
+            Some((class, method)) if !method.contains('.') && snap.is_method(symbol) => {
+                let Some(r) = snap
+                    .enums()
+                    .record_def(&format!("{}.{class}", f.module_name))
+                else {
+                    return Ok(Ok(None));
+                };
+                let in_body = |n: &str| {
+                    r.methods.contains_key(n)
+                        || r.class_attrs.contains_key(n)
+                        || r.class_exprs.contains_key(n)
+                        || r.fields.iter().any(|fd| fd.name == n)
+                };
+                if ruff_python_ast::helpers::any_over_expr(
+                    d,
+                    |e: &Expr| matches!(e, Expr::Name(n) if in_body(n.id.as_str())),
+                ) {
+                    return Ok(Ok(None));
+                }
+            }
+            Some(_) => return Ok(Ok(None)),
+        }
+        let key = format!("{symbol}({name})=");
+        if let Some(v) = self.call_defaults.get(&key) {
+            return Ok(match v {
+                Some(v) => Ok(Some(v.clone())),
+                None => Err(self.module_reasons.get(&key).cloned().unwrap_or_default()),
+            });
+        }
+        let Some(module) = snap.parsed_module(&f.module_name) else {
+            return Ok(Ok(None));
+        };
+        if depth >= self.limits.max_depth || !self.module_init.insert(key.clone()) {
+            return Ok(Err("it is being computed".into()));
+        }
+        let mut frame = Frame {
+            symbol: f.module_name.clone(),
+            root: AnyNodeRef::from(&module.ast),
+            module,
+            module_name: f.module_name.clone(),
+            locals: Default::default(),
+            imports: HashMap::new(),
+            handling: None,
+            env: HashMap::new(),
+            blocked: None,
+            current_stmt: None,
+            globals: Default::default(),
+            cells: HashMap::new(),
+            yields: None,
+            watch: None,
+            cm: None,
+        };
+        let saved = self.reason.take();
+        let r = self.eval(&mut frame, d, depth + 1);
+        self.module_init.remove(&key);
+        let v = match r {
+            Ok(v) => v,
+            // CPython would fail when the `def` runs.
+            Err(Abort::Raise { exc, .. }) => {
+                self.set_reason(format!("computing it raised {exc}"));
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        let why = if v.is_none() {
+            self.reason
+                .take()
+                .unwrap_or_else(|| "its value is unknown".into())
+        } else {
+            String::new()
+        };
+        self.reason = saved;
+        self.call_defaults.insert(key.clone(), v.clone());
+        Ok(match v {
+            Some(v) => Ok(Some(v)),
+            None => {
+                self.module_reasons.insert(key, why.clone());
+                Err(why)
+            }
+        })
+    }
+
     fn module_object_default(&mut self, f: &Frame<'s>, d: &Expr, depth: usize) -> Option<Value> {
         let parts = dotted(d)?;
         let full = self.snap.enums().resolve(&f.module_name, &parts)?;
@@ -4099,23 +4207,39 @@ impl<'s> Interp<'s> {
                         Some(_) if evaluated.is_some() => {
                             bound.push((name, evaluated, Provenance::Default, None))
                         }
-                        Some(d) => match self
-                            .default_value(&frame, d)
-                            .or_else(|| self.module_object_default(&frame, d, depth))
-                            .or_else(|| self.outside_default(&frame, d))
-                            .or_else(|| self.call_default(&frame, d, symbol, &name, depth))
-                            .or_else(|| self.ref_default(&frame, d))
-                        {
-                            Some(v) => bound.push((name, Some(v), Provenance::Default, None)),
-                            None => bound.push((
-                                name.clone(),
-                                None,
-                                Provenance::Default,
-                                Some(format!(
-                                    "the default of '{name}' is not a literal or a constant"
+                        Some(d) => {
+                            let known = self
+                                .default_value(&frame, d)
+                                .or_else(|| self.module_object_default(&frame, d, depth))
+                                .or_else(|| self.outside_default(&frame, d))
+                                .or_else(|| self.call_default(&frame, d, symbol, &name, depth))
+                                .or_else(|| self.ref_default(&frame, d));
+                            let computed = match known {
+                                Some(v) => Ok(Some(v)),
+                                None => self.expr_default(&frame, d, symbol, &name, depth)?,
+                            };
+                            match computed {
+                                Ok(Some(v)) => {
+                                    bound.push((name, Some(v), Provenance::Default, None))
+                                }
+                                Ok(None) => bound.push((
+                                    name.clone(),
+                                    None,
+                                    Provenance::Default,
+                                    Some(format!(
+                                        "the default of '{name}' is not a literal or a constant"
+                                    )),
                                 )),
-                            )),
-                        },
+                                Err(why) => bound.push((
+                                    name.clone(),
+                                    None,
+                                    Provenance::Default,
+                                    Some(format!(
+                                        "the default of '{name}' could not be computed ({why})"
+                                    )),
+                                )),
+                            }
+                        }
                         None => {
                             let kind = if keyword_only
                                 .iter()

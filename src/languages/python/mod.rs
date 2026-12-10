@@ -2127,7 +2127,11 @@ pub fn analyze(
         .values()
         .filter(|c| c.kind != NodeKind::Module)
         .count() as u64;
-    let flow = build_flow(&modules, &scopes, &callables, &graph, side);
+    let enums = enums::EnumIndex::build(&modules);
+    resolve_self_calls(&mut graph, &modules, &scopes, &callables, &enums);
+    counts.call_edges = graph.edges.len() as u64;
+    counts.unresolved_calls = graph.unresolved_calls.len() as u64;
+    let flow = build_flow(&modules, &scopes, &callables, &graph, &enums, side);
     let symbol_of: HashMap<&str, &str> = graph
         .nodes
         .iter()
@@ -2145,7 +2149,6 @@ pub fn analyze(
     drop(symbol_of);
     counts.flow_functions = flow.functions.len() as u64;
     counts.flow_incomplete_functions = flow.incomplete.len() as u64;
-    let enums = enums::EnumIndex::build(&modules);
     Ok(PythonSnapshot {
         prefix: side.prefix(),
         graph,
@@ -2299,6 +2302,239 @@ struct FnInfo {
     decorated: bool,
 }
 
+/// Resolve calls of `self.m(...)` in instance methods that PyCG left
+/// unresolved (it gives up on a class with a base from outside, such as
+/// `numbers.Number`): the method the MRO of the class finds before any
+/// class from elsewhere, and the overrides in its subclasses, which `self`
+/// may also be (POSSIBLE then). Such a call stays unresolved when the MRO
+/// is not known exactly, a class on the way may change how methods are
+/// found (a class decorator, a metaclass, a custom `__getattribute__`, a
+/// base the index could not resolve), the name is a property or assigned
+/// in a class body, `self` is rebound, some code stores an attribute by
+/// that name (`self.m = f` hides the method), or it has more than
+/// `MAX_CALL_TARGETS` targets.
+fn resolve_self_calls(
+    graph: &mut SnapshotGraph,
+    modules: &BTreeMap<String, ParsedModule>,
+    scopes: &[Scope],
+    callables: &BTreeMap<String, Callable>,
+    enums: &enums::EnumIndex,
+) {
+    use ruff_python_ast::visitor::{Visitor, walk_expr};
+    use ruff_python_ast::{Expr, ExprContext};
+    use std::collections::{BTreeSet, HashSet};
+    let records = &enums.records;
+    let by_path: HashMap<&str, &ParsedModule> =
+        modules.values().map(|m| (m.path.as_str(), m)).collect();
+    let symbol_of: HashMap<&str, &str> = callables
+        .iter()
+        .map(|(s, c)| (c.id.as_str(), s.as_str()))
+        .collect();
+    let mut scope_of: HashMap<&str, &Scope> = HashMap::new();
+    for s in scopes {
+        scope_of.entry(s.symbol.as_str()).or_insert(s);
+    }
+    struct Rebinds<'n>(&'n str, bool);
+    impl<'a> Visitor<'a> for Rebinds<'_> {
+        fn visit_expr(&mut self, e: &'a Expr) {
+            if let Expr::Name(n) = e
+                && n.ctx == ExprContext::Store
+                && n.id.as_str() == self.0
+            {
+                self.1 = true;
+            }
+            walk_expr(self, e);
+        }
+    }
+    // (index in `unresolved_calls`, caller's class, method name).
+    let mut calls: Vec<(usize, &str, String)> = Vec::new();
+    for (i, u) in graph.unresolved_calls.iter().enumerate() {
+        let Some(caller) = symbol_of.get(u.caller.as_str()) else {
+            continue;
+        };
+        let Some((class, method)) = caller.rsplit_once('.') else {
+            continue;
+        };
+        // An instance method directly in the class body.
+        if !records
+            .get(class)
+            .and_then(|r| r.methods.get(method))
+            .is_some_and(|d| d.is_empty() || d == "property")
+        {
+            continue;
+        }
+        let Some(def) = scope_of
+            .get(caller)
+            .and_then(|s| scope_root(&modules.get(&s.module)?.ast, s))
+            .and_then(|n| match n {
+                AnyNodeRef::StmtFunctionDef(f) => Some(f),
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        let Some(first) = def
+            .parameters
+            .posonlyargs
+            .iter()
+            .chain(&def.parameters.args)
+            .next()
+            .map(|p| p.parameter.name.id.as_str())
+        else {
+            continue;
+        };
+        let Some(text) = u
+            .callsite
+            .source
+            .as_ref()
+            .and_then(|span| by_path.get(span.path.as_str())?.source_at(span))
+        else {
+            continue;
+        };
+        let Ok(parsed) = ruff_python_parser::parse_expression(&format!("({text})")) else {
+            continue;
+        };
+        let Expr::Call(call) = parsed.expr() else {
+            continue;
+        };
+        let Expr::Attribute(a) = call.func.as_ref() else {
+            continue;
+        };
+        if !matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == first) {
+            continue;
+        }
+        let mut rebinds = Rebinds(first, false);
+        rebinds.visit_body(&def.body);
+        if !rebinds.1 {
+            calls.push((i, class, a.attr.to_string()));
+        }
+    }
+    if calls.is_empty() {
+        return;
+    }
+    // Attribute names some code stores (`x.m = v`, `setattr(x, "m", v)`).
+    struct Stores<'m>(HashSet<&'m str>);
+    impl<'m> Visitor<'m> for Stores<'m> {
+        fn visit_expr(&mut self, e: &'m Expr) {
+            match e {
+                Expr::Attribute(a) if a.ctx == ExprContext::Store => {
+                    self.0.insert(a.attr.as_str());
+                }
+                Expr::Call(c) if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "setattr") => {
+                    if let Some(Expr::StringLiteral(s)) = c.arguments.args.get(1) {
+                        self.0.insert(s.value.to_str());
+                    }
+                }
+                _ => {}
+            }
+            walk_expr(self, e);
+        }
+    }
+    let mut stores = Stores(HashSet::new());
+    for m in modules.values() {
+        stores.visit_body(&m.ast.body);
+    }
+    let mut subclasses: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (s, r) in records {
+        for b in &r.bases {
+            subclasses.entry(b.as_str()).or_default().push(s.as_str());
+        }
+    }
+    // A class of the analyzed code whose instances find methods as usual.
+    let usual = |c: &str| {
+        records.get(c).is_some_and(|r| {
+            r.class_decorators.is_empty()
+                && !r.methods.contains_key("__getattribute__")
+                && (r.mro || !r.multiple_bases)
+                && !r.opaque.as_deref().is_some_and(|o| {
+                    o.starts_with("base class")
+                        || o.starts_with("an unsupported base")
+                        || o.starts_with("a metaclass")
+                        || o == "a custom __getattribute__"
+                })
+        })
+    };
+    // The method an instance of `class` finds by the name: `None` when the
+    // MRO reaches a class from elsewhere or something unusual first.
+    let lookup = |class: &str, name: &str| -> Option<String> {
+        let r = records.get(class)?;
+        for k in std::iter::once(class).chain(r.bases.iter().map(String::as_str)) {
+            if !usual(k) {
+                return None;
+            }
+            let kr = &records[k];
+            let found = match kr.methods.get(name) {
+                Some(d) if d == "property" => return None,
+                Some(_) => name,
+                None => match kr.method_aliases.get(name) {
+                    Some(target) => target.as_str(),
+                    None if kr.body_names.contains(name) => return None,
+                    None => continue,
+                },
+            };
+            let symbol = format!("{k}.{found}");
+            if callables.contains_key(&format!("{symbol}#2")) {
+                return None;
+            }
+            return callables.contains_key(&symbol).then_some(symbol);
+        }
+        None
+    };
+    let mut resolved: HashSet<usize> = HashSet::new();
+    let mut new_edges = Vec::new();
+    for (i, class, name) in calls {
+        if stores.0.contains(name.as_str()) {
+            continue;
+        }
+        let Some(own) = lookup(class, &name) else {
+            continue;
+        };
+        let mut targets = BTreeSet::from([own]);
+        let mut known = true;
+        for s in subclasses.get(class).into_iter().flatten() {
+            match lookup(s, &name) {
+                Some(t) => {
+                    targets.insert(t);
+                }
+                None => known = false,
+            }
+        }
+        if !known || targets.len() > MAX_CALL_TARGETS {
+            continue;
+        }
+        let u = &graph.unresolved_calls[i];
+        let resolution = if targets.len() == 1 {
+            Resolution::Resolved
+        } else {
+            Resolution::Possible
+        };
+        for t in targets {
+            let to = callables[&t].id.clone();
+            new_edges.push(Edge {
+                id: format!("{}->{to}", u.callsite.id),
+                kind: EdgeKind::Calls,
+                from: u.caller.clone(),
+                to,
+                resolution,
+                callsite: Some(u.callsite.clone()),
+                slot: None,
+            });
+        }
+        resolved.insert(i);
+    }
+    if resolved.is_empty() {
+        return;
+    }
+    let mut i = 0;
+    graph.unresolved_calls.retain(|_| {
+        i += 1;
+        !resolved.contains(&(i - 1))
+    });
+    graph.edges.extend(new_edges);
+    graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
+    graph.edges.dedup_by(|a, b| a.id == b.id);
+}
+
 /// Flow of every function, linked through call sites (ARG_TO_PARAM,
 /// RETURN_TO_CALL) using the CALLS edges of the snapshot graph.
 fn build_flow(
@@ -2306,10 +2542,12 @@ fn build_flow(
     scopes: &[Scope],
     callables: &BTreeMap<String, Callable>,
     graph: &SnapshotGraph,
+    enums: &enums::EnumIndex,
     side: Side,
 ) -> FlowGraph {
     let mut g = FlowGraph::default();
     let mut infos: HashMap<String, FnInfo> = HashMap::new();
+    let mut selves: Vec<MethodSelf> = Vec::new();
     let mut receivers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for scope in scopes {
         let Some(module) = modules.get(&scope.module) else {
@@ -2321,7 +2559,7 @@ fn build_flow(
         let AnyNodeRef::StmtFunctionDef(def) = root else {
             continue;
         };
-        let f = flow::build(&scope.symbol, def, root, module, side.prefix());
+        let mut f = flow::build(&scope.symbol, def, root, module, side.prefix());
         g.functions.insert(scope.symbol.clone());
         if !f.incomplete.is_empty() {
             g.incomplete
@@ -2342,6 +2580,18 @@ fn build_flow(
         let decorated = decorator_names
             .iter()
             .any(|d| d != "staticmethod" && d != "classmethod");
+        let instance_method =
+            in_class && !is_static && !decorator_names.iter().any(|d| d == "classmethod");
+        selves.push(MethodSelf {
+            symbol: scope.symbol.clone(),
+            class: instance_method
+                .then(|| base.rsplit_once('.').map(|(c, _)| c.to_owned()))
+                .flatten(),
+            path: module.path.clone(),
+            writes: std::mem::take(&mut f.self_writes),
+            reads: std::mem::take(&mut f.attr_reads),
+            passed: std::mem::take(&mut f.self_passed),
+        });
         let mut returns = Vec::new();
         for (id, n) in &f.nodes {
             let kind = match n.kind {
@@ -2560,15 +2810,453 @@ fn build_flow(
         }
     }
     g.links.extend(new_links);
-    g.links.sort();
-    g.links.dedup();
     g.opaque_calls = g
         .nodes
         .iter()
         .filter(|(id, n)| n.kind == NodeKind::Callsite && !linked.contains(*id))
         .map(|(id, _)| id.clone())
         .collect();
+    self_attributes(&mut g, &selves, modules, graph, enums);
+    g.links.sort();
+    g.links.dedup();
     g
+}
+
+/// What a function writes into attributes of its first parameter and reads
+/// from attributes (see `flow::FunctionFlow`), with the class whose
+/// instance method it is.
+struct MethodSelf {
+    symbol: String,
+    class: Option<String>,
+    path: String,
+    writes: Vec<flow::SelfWrite>,
+    reads: std::collections::BTreeSet<flow::AttrRead>,
+    passed: std::collections::BTreeSet<String>,
+}
+
+/// Every place the analyzed code reads or stores an attribute by name.
+#[derive(Default)]
+struct AttributeSites<'m> {
+    /// Attribute -> (module path, offset) of every read: `x.attr`, the
+    /// target of `x.attr += v`, `getattr(x, "attr")`, `attrgetter("attr")`.
+    loads: HashMap<&'m str, Vec<(&'m str, u32)>>,
+    /// Attributes some code stores something other than a container made
+    /// there or a literal into (class bodies included).
+    shared: std::collections::HashSet<&'m str>,
+    /// `vars(x)` or `x.__dict__` on an object that may be any instance:
+    /// any attribute may be read.
+    dynamic_all: bool,
+    /// Classes whose methods read `vars(self)`, `self.__dict__` or
+    /// `getattr(self, name)`.
+    dynamic_classes: std::collections::HashSet<String>,
+    /// `getattr(x, name)` or `attrgetter(name)` with a computed name on an
+    /// object that may be any instance.
+    dynamic_named: bool,
+}
+
+/// An object that is a class or a module, not an instance: `Config`,
+/// `cls`, `type(x)`, `super()`.
+fn not_an_instance(e: &ruff_python_ast::Expr) -> bool {
+    use ruff_python_ast::Expr;
+    match e {
+        Expr::Name(n) => {
+            n.id.as_str() == "cls" || n.id.chars().next().is_some_and(char::is_uppercase)
+        }
+        Expr::Attribute(a) => a.attr.chars().next().is_some_and(char::is_uppercase),
+        Expr::Call(c) => {
+            matches!(c.func.as_ref(), Expr::Name(f) if matches!(f.id.as_str(), "type" | "super"))
+        }
+        _ => false,
+    }
+}
+
+fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'_> {
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    use ruff_python_ast::{Expr, ExprContext};
+    struct Scan<'m, 's> {
+        path: &'m str,
+        module: &'m str,
+        sites: &'s mut AttributeSites<'m>,
+        /// Symbols of the classes whose bodies we are in, and the class
+        /// and first parameter of the method we are in.
+        class: Vec<String>,
+        method_self: Option<(String, &'m str)>,
+    }
+    fn fresh(e: &Expr) -> bool {
+        flow::fresh_kind(e).is_some() || flow::is_literal(e)
+    }
+    impl<'m> Scan<'m, '_> {
+        fn load(&mut self, attr: &'m str, at: TextSize) {
+            self.sites
+                .loads
+                .entry(attr)
+                .or_default()
+                .push((self.path, at.to_u32()));
+        }
+        fn store(&mut self, target: &'m Expr, fresh: bool) {
+            match target {
+                Expr::Attribute(a) => {
+                    if !fresh {
+                        self.sites.shared.insert(a.attr.as_str());
+                    }
+                    self.visit_expr(&a.value);
+                }
+                Expr::Tuple(t) => t.elts.iter().for_each(|e| self.store(e, false)),
+                Expr::List(l) => l.elts.iter().for_each(|e| self.store(e, false)),
+                Expr::Starred(s) => self.store(&s.value, false),
+                e => self.visit_expr(e),
+            }
+        }
+        /// A read of attributes by computed name on `object`.
+        fn dynamic(&mut self, object: &Expr, all: bool) {
+            if not_an_instance(object) {
+                return;
+            }
+            if let (Expr::Name(n), Some((class, first))) = (object, &self.method_self)
+                && n.id.as_str() == *first
+            {
+                self.sites.dynamic_classes.insert(class.clone());
+                return;
+            }
+            if all {
+                self.sites.dynamic_all = true;
+            } else {
+                self.sites.dynamic_named = true;
+            }
+        }
+    }
+    impl<'m> Visitor<'m> for Scan<'m, '_> {
+        fn visit_stmt(&mut self, stmt: &'m Stmt) {
+            match stmt {
+                Stmt::Assign(a) => {
+                    self.visit_expr(&a.value);
+                    let f = fresh(&a.value);
+                    for t in &a.targets {
+                        self.store(t, f);
+                    }
+                }
+                Stmt::AnnAssign(a) => {
+                    if let Some(v) = &a.value {
+                        self.visit_expr(v);
+                        self.store(&a.target, fresh(v));
+                    }
+                }
+                Stmt::AugAssign(a) => {
+                    self.visit_expr(&a.value);
+                    match a.target.as_ref() {
+                        Expr::Attribute(t) => {
+                            self.load(t.attr.as_str(), t.range().start());
+                            self.visit_expr(&t.value);
+                        }
+                        t => self.visit_expr(t),
+                    }
+                }
+                Stmt::ClassDef(c) => {
+                    // Class attributes are read through instances too.
+                    for b in &c.body {
+                        let (targets, value): (Vec<&Expr>, Option<&Expr>) = match b {
+                            Stmt::Assign(a) => (a.targets.iter().collect(), Some(&a.value)),
+                            Stmt::AnnAssign(a) => (vec![&a.target], a.value.as_deref()),
+                            _ => continue,
+                        };
+                        if value.is_some_and(|v| !fresh(v)) {
+                            for t in targets {
+                                if let Expr::Name(n) = t {
+                                    self.sites.shared.insert(n.id.as_str());
+                                }
+                            }
+                        }
+                    }
+                    let outer = self.method_self.take();
+                    let name = match self.class.last() {
+                        Some(parent) => format!("{parent}.{}", c.name.id),
+                        None => format!("{}.{}", self.module, c.name.id),
+                    };
+                    self.class.push(name);
+                    walk_stmt(self, stmt);
+                    self.class.pop();
+                    self.method_self = outer;
+                }
+                Stmt::FunctionDef(f) => {
+                    let outer = self.method_self.take();
+                    // A method directly in a class body (not a nested def).
+                    if outer.is_none()
+                        && let Some(class) = self.class.last()
+                        && let Some(p) = f
+                            .parameters
+                            .posonlyargs
+                            .iter()
+                            .chain(&f.parameters.args)
+                            .next()
+                    {
+                        self.method_self = Some((class.clone(), p.parameter.name.id.as_str()));
+                    }
+                    let class = std::mem::take(&mut self.class);
+                    walk_stmt(self, stmt);
+                    self.class = class;
+                    self.method_self = outer;
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &'m Expr) {
+            match expr {
+                Expr::Attribute(a) => match a.ctx {
+                    ExprContext::Load => {
+                        if a.attr.as_str() == "__dict__" {
+                            self.dynamic(&a.value, true);
+                        }
+                        self.load(a.attr.as_str(), a.range().start());
+                    }
+                    ExprContext::Store => {
+                        self.sites.shared.insert(a.attr.as_str());
+                    }
+                    _ => {}
+                },
+                Expr::Call(c) => {
+                    let name = match c.func.as_ref() {
+                        Expr::Name(n) => n.id.as_str(),
+                        Expr::Attribute(a) => a.attr.as_str(),
+                        _ => "",
+                    };
+                    let args = &c.arguments.args;
+                    match (name, args.first()) {
+                        ("vars", Some(object)) => self.dynamic(object, true),
+                        ("getattr", Some(object)) => match args.get(1) {
+                            Some(Expr::StringLiteral(s)) => {
+                                self.load(s.value.to_str(), expr.range().start())
+                            }
+                            Some(_) => self.dynamic(object, false),
+                            None => {}
+                        },
+                        ("attrgetter", _) => {
+                            for a in args {
+                                match a {
+                                    Expr::StringLiteral(s) => {
+                                        let first = s.value.to_str().split('.').next();
+                                        self.load(first.unwrap_or(""), expr.range().start());
+                                    }
+                                    _ => self.sites.dynamic_named = true,
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut sites = AttributeSites::default();
+    for (name, m) in modules {
+        let mut scan = Scan {
+            path: &m.path,
+            module: name,
+            sites: &mut sites,
+            class: Vec::new(),
+            method_self: None,
+        };
+        for stmt in &m.ast.body {
+            scan.visit_stmt(stmt);
+        }
+    }
+    sites
+}
+
+/// Most reads of an attribute through objects other than `self` in the
+/// class's methods that a write into it is linked to; more (a common name
+/// like `name` or `data`) leaves the write an escape.
+const MAX_OTHER_READS: usize = 20;
+
+/// The classes whose instances a method's `self` may be: the class, its
+/// bases and every subclass of them in the analyzed code.
+struct Family<'r> {
+    classes: std::collections::HashSet<&'r str>,
+    /// Every class is a plain class of the analyzed code with its bases (no
+    /// decorator, custom attribute access, or base or exception from
+    /// elsewhere), and no method passes `self` to code from elsewhere.
+    closed: bool,
+    /// Names of properties and property setters of the classes.
+    properties: std::collections::HashSet<&'r str>,
+}
+
+/// Follow writes into attributes of `self` (`self.total = v`,
+/// `self.items[k] = v`, `self.items.append(v)`) to the reads of the
+/// attribute (POSSIBLE: any instance) when those reads are all the analyzed
+/// code has: the family of the class (see `Family`) is closed, no code reads
+/// attributes by computed name (`getattr`, `vars`, `__dict__`) from an
+/// object that may be an instance, and the reads of the attribute through
+/// other objects than `self` in the family's methods are few (at most
+/// `MAX_OTHER_READS`) and all in functions. A write into the attribute's
+/// object also needs every value stored to the attribute to be a container
+/// made there or a literal, so no code elsewhere holds the object. A value
+/// assigned to an attribute it does not follow stays an escape (see
+/// `FlowGraph::escapes`).
+fn self_attributes(
+    g: &mut FlowGraph,
+    selves: &[MethodSelf],
+    modules: &BTreeMap<String, ParsedModule>,
+    graph: &SnapshotGraph,
+    enums: &enums::EnumIndex,
+) {
+    use std::collections::{BTreeSet, HashSet};
+    if selves.iter().all(|m| m.writes.is_empty()) {
+        return;
+    }
+    let sites = attribute_sites(modules);
+    let records = &enums.records;
+    // Call sites with a callee in the analyzed code.
+    let analyzed_calls: HashSet<&str> = graph
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Calls)
+        .filter_map(|e| e.callsite.as_ref().map(|c| c.id.as_str()))
+        .collect();
+    let mut by_class: HashMap<&str, Vec<&MethodSelf>> = HashMap::new();
+    let mut reads_of: HashMap<&str, Vec<(&MethodSelf, &flow::AttrRead)>> = HashMap::new();
+    for m in selves {
+        if let Some(c) = &m.class {
+            by_class.entry(c.as_str()).or_default().push(m);
+        }
+        for r in &m.reads {
+            reads_of.entry(r.attr.as_str()).or_default().push((m, r));
+        }
+    }
+    // Base -> the classes it is a base of (`bases` is the whole chain).
+    let mut subclasses: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (s, r) in records {
+        for b in &r.bases {
+            subclasses.entry(b.as_str()).or_default().push(s.as_str());
+        }
+    }
+    let family = |class: &str| -> Family<'_> {
+        let mut up: Vec<&str> = vec![class];
+        if let Some(r) = records.get(class) {
+            up.extend(r.bases.iter().map(String::as_str));
+        }
+        let mut classes: HashSet<&str> = up.iter().copied().collect();
+        for b in &up {
+            classes.extend(subclasses.get(b).into_iter().flatten().copied());
+        }
+        let mut properties = HashSet::new();
+        let mut closed = true;
+        for c in &classes {
+            let Some((c, r)) = records.get_key_value(*c) else {
+                closed = false;
+                continue;
+            };
+            properties.extend(
+                r.methods
+                    .iter()
+                    .filter(|(_, d)| *d == "property")
+                    .map(|(n, _)| n.as_str())
+                    .chain(r.property_setters.keys().map(String::as_str)),
+            );
+            closed &= !sites.dynamic_classes.contains(c)
+                && r.kind == enums::RecordKind::Plain
+                && r.opaque.is_none()
+                && r.class_decorators.is_empty()
+                && r.exception_base.is_none()
+                && r.bases.iter().all(|b| records.contains_key(b))
+                && [
+                    "__getattr__",
+                    "__getattribute__",
+                    "__setattr__",
+                    "__delattr__",
+                ]
+                .iter()
+                .all(|m| !r.methods.contains_key(*m))
+                && by_class.get(c.as_str()).into_iter().flatten().all(|m| {
+                    m.passed
+                        .iter()
+                        .all(|cs| analyzed_calls.contains(cs.as_str()))
+                });
+        }
+        // Keys borrowed from `records` outlive the closure's arguments.
+        let classes = classes
+            .into_iter()
+            .filter_map(|c| records.get_key_value(c).map(|(k, _)| k.as_str()))
+            .collect();
+        Family {
+            classes,
+            closed,
+            properties,
+        }
+    };
+    let mut families: HashMap<&str, Family> = HashMap::new();
+    for m in selves.iter().filter(|m| !m.writes.is_empty()) {
+        if let Some(c) = &m.class {
+            families.entry(c.as_str()).or_insert_with(|| family(c));
+        }
+    }
+    // Whether every read of the attribute by name is one of the reads
+    // recorded in functions.
+    let mut covered: HashMap<&str, bool> = HashMap::new();
+    let mut new_links = Vec::new();
+    let mut still_written: BTreeSet<&str> = BTreeSet::new();
+    for m in selves {
+        let fam = m.class.as_deref().and_then(|c| families.get(c));
+        for w in &m.writes {
+            let attr = w.attr.as_str();
+            let dunder = attr.starts_with("__") && attr.ends_with("__");
+            let private = attr.starts_with('_') && !dunder;
+            let reads = reads_of.get(attr).map_or(&[][..], Vec::as_slice);
+            let followed = fam.is_some_and(|fam| {
+                fam.closed
+                    && w.into != flow::WriteInto::Nested
+                    && !dunder
+                    && !sites.dynamic_all
+                    && (private || !sites.dynamic_named)
+                    && !fam.properties.contains(attr)
+                    && (w.into == flow::WriteInto::Attribute || !sites.shared.contains(attr))
+                    && reads
+                        .iter()
+                        .filter(|(reader, r)| {
+                            !(r.via_self
+                                && reader
+                                    .class
+                                    .as_deref()
+                                    .is_some_and(|c| fam.classes.contains(c)))
+                        })
+                        .nth(MAX_OTHER_READS)
+                        .is_none()
+                    && *covered.entry(attr).or_insert_with(|| {
+                        let at: HashSet<(&str, u32)> = reads
+                            .iter()
+                            .map(|(reader, r)| (reader.path.as_str(), r.offset))
+                            .collect();
+                        sites
+                            .loads
+                            .get(attr)
+                            .is_none_or(|all| all.iter().all(|l| at.contains(l)))
+                    })
+            });
+            if followed {
+                for (_, r) in reads {
+                    if let Some(c) = &r.consumer {
+                        new_links.push(FlowLink {
+                            from: w.node.clone(),
+                            to: c.clone(),
+                            kind: EdgeKind::DefUse,
+                            slot: r.slot.clone(),
+                            resolution: Resolution::Possible,
+                        });
+                    }
+                }
+            } else if w.assigned {
+                g.escapes.insert(w.node.clone());
+                still_written.insert(m.symbol.as_str());
+            }
+        }
+    }
+    for symbol in still_written {
+        g.incomplete
+            .entry(symbol.to_owned())
+            .or_default()
+            .insert(flow::ATTRIBUTE_WRITE.into());
+    }
+    g.links.extend(new_links);
 }
 
 #[cfg(test)]

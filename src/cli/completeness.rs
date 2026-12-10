@@ -15,6 +15,7 @@ use ruff_python_ast::{Expr, StmtFunctionDef};
 use crate::git;
 use crate::languages::python::{ParsedModule, PythonSnapshot};
 use crate::model::{ChangedSymbol, Diagnostic, EdgeKind, Impact, NodeKind, UnresolvedCall};
+use crate::simulation::explore::is_test_or_example;
 
 /// Why the analysis of a change is partial, and notes that do not affect it.
 pub(super) struct Coverage {
@@ -454,6 +455,7 @@ impl Coverage {
         let mut in_changed: BTreeSet<String> = BTreeSet::new();
         let mut outside_in_changed: BTreeSet<String> = BTreeSet::new();
         let mut other: BTreeSet<String> = BTreeSet::new();
+        let mut named_out_of_scope: BTreeSet<String> = BTreeSet::new();
         let mut resolved: HashSet<&str> = HashSet::new();
         for (snap, _) in [before, after] {
             let modules = snap.modules_by_path();
@@ -464,31 +466,41 @@ impl Coverage {
                 .collect();
             for u in &snap.graph.unresolved_calls {
                 let id = site(&u.callsite.id);
+                let caller = symbol_of.get(u.caller.as_str()).copied();
                 let name = u
                     .name
                     .as_ref()
-                    .filter(|n| names.contains(*n) && !outside(&u.cause))
-                    .filter(|n| {
-                        // Generic names (`get`, `run`) match many calls on
-                        // values a framework fills: keep those that fit.
-                        let Some(call) = shape(&modules, u) else {
-                            return true;
-                        };
-                        let receiver = symbol_of
-                            .get(u.caller.as_str())
-                            .and_then(|caller| receiver_class(snap, caller, &call));
-                        candidates.get(n.as_str()).is_none_or(|all| {
-                            all.iter().any(|c| {
-                                [before.0, after.0].iter().any(|s| {
-                                    s.callables.contains_key(c.split('#').next().unwrap_or(c))
-                                        && may_call(s, &call, receiver.as_ref(), c)
-                                })
+                    .filter(|n| names.contains(*n) && !outside(&u.cause));
+                // A call in tests, examples, docs or benchmarks, or one that
+                // can only be a call of a function of them, reaches product
+                // code only as tests pass it there: outside the scope.
+                let out_of_scope = name.is_some_and(|n| {
+                    caller.is_some_and(is_test_or_example)
+                        || candidates
+                            .get(n.as_str())
+                            .is_none_or(|all| all.iter().all(|c| is_test_or_example(c)))
+                });
+                let name = name.filter(|_| !out_of_scope).filter(|n| {
+                    // Generic names (`get`, `run`) match many calls on
+                    // values a framework fills: keep those that fit.
+                    let Some(call) = shape(&modules, u) else {
+                        return true;
+                    };
+                    let receiver = caller.and_then(|caller| receiver_class(snap, caller, &call));
+                    candidates.get(n.as_str()).is_none_or(|all| {
+                        all.iter().filter(|c| !is_test_or_example(c)).any(|c| {
+                            [before.0, after.0].iter().any(|s| {
+                                s.callables.contains_key(c.split('#').next().unwrap_or(c))
+                                    && may_call(s, &call, receiver.as_ref(), c)
                             })
                         })
-                    });
+                    })
+                });
                 if let Some(n) = name {
                     named_as.insert(n.clone());
                     named.insert(id);
+                } else if out_of_scope && !changed_ids.contains(u.caller.as_str()) {
+                    named_out_of_scope.insert(id);
                 } else if changed_ids.contains(u.caller.as_str()) {
                     if lost_track(&u.cause) {
                         in_changed.insert(id);
@@ -510,9 +522,17 @@ impl Coverage {
                 }
             }
         }
-        for set in [&mut in_changed, &mut outside_in_changed, &mut other] {
+        for set in [
+            &mut named_out_of_scope,
+            &mut in_changed,
+            &mut outside_in_changed,
+            &mut other,
+        ] {
             set.retain(|id| !named.contains(id));
         }
+        named_out_of_scope
+            .retain(|id| !in_changed.contains(id) && !outside_in_changed.contains(id));
+        other.retain(|id| !named_out_of_scope.contains(id));
         outside_in_changed.retain(|id| !in_changed.contains(id));
         other.retain(|id| !in_changed.contains(id) && !outside_in_changed.contains(id));
         if !named.is_empty() {
@@ -526,6 +546,12 @@ impl Coverage {
             reasons.push(format!(
                 "{} call site(s) in changed functions have targets PyCG could not narrow down: what they call is not known",
                 in_changed.len()
+            ));
+        }
+        if !named_out_of_scope.is_empty() {
+            notes.push(format!(
+                "{} call site(s) with unresolved targets use the name of a changed function or of one of its callers in tests, examples, docs or benchmarks, or can only call functions of them; these are outside the analysis scope",
+                named_out_of_scope.len()
             ));
         }
         if !outside_in_changed.is_empty() {
@@ -572,6 +598,7 @@ impl Coverage {
             }
         }
         let (mut changed_files, mut mentioning, mut unrelated) = (0usize, 0usize, 0usize);
+        let mut mentioning_out_of_scope = 0usize;
         let mut mentioned_names: BTreeSet<String> = BTreeSet::new();
         for (path, side) in &unanalyzed {
             if before.1.stats.objects.get(path) != after.1.stats.objects.get(path) {
@@ -586,8 +613,11 @@ impl Coverage {
             let found = std::fs::read(snap.dir.path().join(path))
                 .map(|b| mentioned(&String::from_utf8_lossy(&b), &names))
                 .unwrap_or_default();
+            let module = path.trim_end_matches(".py").replace(['/', '\\'], ".");
             if found.is_empty() {
                 unrelated += 1;
+            } else if is_test_or_example(&module) {
+                mentioning_out_of_scope += 1;
             } else {
                 mentioning += 1;
                 mentioned_names.extend(found);
@@ -602,6 +632,11 @@ impl Coverage {
             reasons.push(format!(
                 "{mentioning} Python file(s) that could not be analyzed use the name of a changed function or of one of its callers ({}): callers in them are not known",
                 listed(&mentioned_names)
+            ));
+        }
+        if mentioning_out_of_scope > 0 {
+            notes.push(format!(
+                "{mentioning_out_of_scope} Python file(s) in tests, examples, docs or benchmarks could not be analyzed and use the name of a changed function or of one of its callers; these are outside the analysis scope"
             ));
         }
         if unrelated > 0 {

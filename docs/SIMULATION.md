@@ -243,7 +243,12 @@ something imported from outside the analyzed code,
 call a class of the analyzed code with literal arguments,
 `highlighter=ReprHighlighter()`, one object per run that every call using
 the default shares, as the object the `def` made is, or name a function or
-a class, `key=len`, `factory=dict`, `lock=threading.Lock`);
+a class, `key=len`, `factory=dict`, `lock=threading.Lock`; any other
+default of a function or method defined at module level, `seen=[]`,
+`cfg={}`, `size=1 << 18`, is computed in the module's scope the first time
+a call uses it, and the calls of the run share it, so a list one call
+appends to is longer for the next; a method's default that reads a name of
+its class body is not computed);
 call-site unpacking; decorators defined in
 the analyzed code and identity decorators (`functools.wraps`,
 `lru_cache`, ...). An entry's inputs go to its decorators' wrapper as

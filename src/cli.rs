@@ -673,7 +673,10 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                     ]
                     .contains(&r.as_str())
                 });
-                if gap && (changed_symbols.contains(function) || reached.contains(function)) {
+                if gap
+                    && !simulation::explore::is_test_or_example(function)
+                    && (changed_symbols.contains(function) || reached.contains(function))
+                {
                     flow_affecting.insert(function);
                 } else {
                     flow_elsewhere.insert(function);
@@ -692,16 +695,39 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         }
     }
     flow_elsewhere.retain(|f| !flow_affecting.contains(f));
+    // Tests, examples, docs and benchmarks are outside the scope: what the
+    // changed values do there is only noted.
     let mut written_in: BTreeSet<&str> = BTreeSet::new();
     let mut written = 0usize;
-    for (snap, prefix) in [(&before, "b:"), (&after, "a:")] {
+    let mut written_out_of_scope = 0usize;
+    // A place both versions have counts once.
+    let after_of: BTreeMap<&str, &str> = node_matches
+        .iter()
+        .filter_map(|m| Some((m.before_id.as_deref()?, m.after_id.as_deref()?)))
+        .collect();
+    let mut counted: BTreeSet<&str> = BTreeSet::new();
+    for (snap, side) in [(&after, Side::After), (&before, Side::Before)] {
+        let prefix = format!("{}:", side.prefix());
         for id in reached_nodes
             .iter()
-            .filter(|id| id.starts_with(prefix) && snap.flow.escapes.contains(*id))
+            .filter(|id| id.starts_with(&prefix) && snap.flow.escapes.contains(*id))
         {
-            written += 1;
-            if let Some(n) = snap.flow.nodes.get(id) {
-                written_in.insert(n.function.as_str());
+            if after_of
+                .get(id.as_str())
+                .is_some_and(|a| counted.contains(a))
+            {
+                continue;
+            }
+            counted.insert(id.as_str());
+            match snap.flow.nodes.get(id) {
+                Some(n) if simulation::explore::is_test_or_example(&n.function) => {
+                    written_out_of_scope += 1;
+                }
+                Some(n) => {
+                    written += 1;
+                    written_in.insert(n.function.as_str());
+                }
+                None => written += 1,
             }
         }
     }
@@ -722,6 +748,11 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             written_in.len(),
             names.join(", "),
             if written_in.len() > 5 { ", ..." } else { "" }
+        ));
+    }
+    if written_out_of_scope > 0 {
+        notes.push(format!(
+            "changed values are written to an attribute, an item or a global name at {written_out_of_scope} place(s) in tests, examples, docs or benchmarks; these are outside the analysis scope"
         ));
     }
     if !flow_affecting.is_empty() {

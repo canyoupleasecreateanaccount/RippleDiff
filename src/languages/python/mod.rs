@@ -2717,6 +2717,7 @@ fn build_flow(
     // Functions that return a new container, given that the calls listed
     // do (see `flow::FunctionFlow::fresh_return`), by callable id.
     let mut fresh_returns: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+    let mut globals = GlobalUses::default();
     for scope in scopes {
         let Some(module) = modules.get(&scope.module) else {
             continue;
@@ -2728,6 +2729,7 @@ fn build_flow(
             continue;
         };
         let mut f = flow::build(&scope.symbol, def, root, module, side.prefix());
+        globals.add(scope, &module.path, &mut f, callables);
         g.functions.insert(scope.symbol.clone());
         if !f.incomplete.is_empty() {
             g.incomplete
@@ -3003,6 +3005,7 @@ fn build_flow(
         .map(|(id, _)| id.clone())
         .collect();
     self_attributes(&mut g, &selves, modules, graph, enums, side.prefix());
+    global_links(&mut g, globals, modules, enums, side.prefix());
     param_write_back(&mut g);
     held_writes(&mut g, &fresh_returns, &call_targets);
     g.links.sort();
@@ -3545,7 +3548,16 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
 /// Most reads of an attribute through objects other than `self` in the
 /// class's methods that a write into it is linked to; more (a common name
 /// like `name` or `data`) leaves the write an escape.
-const MAX_OTHER_READS: usize = 20;
+const MAX_OTHER_READS: usize = 200;
+
+/// The same for a write followed by the attribute's name alone (the class
+/// is not known, or code from elsewhere may read it): every read of a
+/// common name (`code`, `message`) would take the value everywhere.
+const MAX_OTHER_READS_BY_NAME: usize = 20;
+
+/// Reads of an attribute past which the writes into it are linked to them
+/// through one hub node, not each to each.
+const MAX_DIRECT_READS: usize = 20;
 
 /// Most reads by computed name (`vars(x)`, `getattr(x, name)`) that the
 /// writes of every attribute are linked to; more leave such reads stopping
@@ -3747,6 +3759,8 @@ fn self_attributes(
     // recorded in functions.
     let mut covered: HashMap<(&str, bool), bool> = HashMap::new();
     let mut new_links = Vec::new();
+    // Attribute -> the hub its writes reach its many reads through.
+    let mut attr_hubs: HashMap<&str, String> = HashMap::new();
     let mut still_written: BTreeSet<&str> = BTreeSet::new();
     for m in selves {
         let fam = m.class.as_deref().and_then(|c| families.get(c));
@@ -3801,6 +3815,7 @@ fn self_attributes(
             // (see `common`), not handed in from elsewhere.
             let by_name = !closed
                 && common
+                && other_reads <= MAX_OTHER_READS_BY_NAME
                 && !all_properties.contains(attr)
                 && (w.into == flow::WriteInto::Attribute || sites.stored.contains(attr))
                 && fam.is_none_or(|fam| fam.by_name);
@@ -3820,17 +3835,50 @@ fn self_attributes(
                 let dynamic = dynamic_reads
                     .iter()
                     .filter(|_| dynamic_followed && hub.is_none());
-                for r in reads.iter().map(|(_, r)| *r).chain(dynamic.copied()) {
-                    if let Some(c) = &r.consumer {
-                        new_links.push(FlowLink {
-                            from: w.node.clone(),
-                            to: c.clone(),
-                            kind: EdgeKind::DefUse,
-                            slot: r.slot.clone(),
-                            resolution: Resolution::Possible,
-                        });
+                let readers = reads.iter().map(|(_, r)| *r).chain(dynamic.copied());
+                // Many reads: every write of the attribute reaches them
+                // through one hub.
+                let from = if reads.len() > MAX_DIRECT_READS {
+                    attr_hubs
+                        .entry(attr)
+                        .or_insert_with(|| {
+                            let id = format!("{prefix}:hub:attribute-reads:{attr}");
+                            for r in readers.clone() {
+                                if let Some(c) = &r.consumer {
+                                    new_links.push(FlowLink {
+                                        from: id.clone(),
+                                        to: c.clone(),
+                                        kind: EdgeKind::DefUse,
+                                        slot: r.slot.clone(),
+                                        resolution: Resolution::Possible,
+                                    });
+                                }
+                            }
+                            g.hubs.insert(id.clone());
+                            id
+                        })
+                        .clone()
+                } else {
+                    for r in readers {
+                        if let Some(c) = &r.consumer {
+                            new_links.push(FlowLink {
+                                from: w.node.clone(),
+                                to: c.clone(),
+                                kind: EdgeKind::DefUse,
+                                slot: r.slot.clone(),
+                                resolution: Resolution::Possible,
+                            });
+                        }
                     }
-                }
+                    continue;
+                };
+                new_links.push(FlowLink {
+                    from: w.node.clone(),
+                    to: from,
+                    kind: EdgeKind::DefUse,
+                    slot: None,
+                    resolution: Resolution::Possible,
+                });
             } else if let (true, Some(p)) = (w.assigned, &w.param) {
                 // Into the object a parameter gives: followed back to the
                 // callers (see `param_write_back`).
@@ -3846,6 +3894,645 @@ fn self_attributes(
             .entry(symbol.to_owned())
             .or_default()
             .insert(flow::ATTRIBUTE_WRITE.into());
+    }
+    g.links.extend(new_links);
+}
+
+/// Reads and writes of module-level names in the functions (see
+/// `flow::FunctionFlow::global_reads`), gathered while their flows are
+/// built.
+#[derive(Default)]
+struct GlobalUses {
+    /// (function symbol, module, functions it is nested in, reads).
+    reads: Vec<(String, String, Vec<String>, Vec<flow::GlobalRead>)>,
+    /// (function symbol, module, functions it is nested in, writes).
+    writes: Vec<(String, String, Vec<String>, Vec<flow::GlobalWrite>)>,
+    /// Module path -> offsets of the name reads the flow builder saw.
+    seen: HashMap<String, std::collections::HashSet<u32>>,
+    /// Function symbol -> its local names.
+    locals: HashMap<String, std::collections::BTreeSet<String>>,
+}
+
+impl GlobalUses {
+    fn add(
+        &mut self,
+        scope: &Scope,
+        path: &str,
+        f: &mut flow::FunctionFlow,
+        callables: &BTreeMap<String, Callable>,
+    ) {
+        let seen = self.seen.entry(path.to_owned()).or_default();
+        seen.extend(f.local_loads.drain(..));
+        seen.extend(f.global_reads.iter().map(|r| r.offset));
+        let mut enclosing = Vec::new();
+        let mut cur = scope.symbol.split('#').next().unwrap_or(&scope.symbol);
+        while let Some((parent, _)) = cur.rsplit_once('.') {
+            match callables.get(parent) {
+                Some(c) if c.kind == NodeKind::Function => enclosing.push(parent.to_owned()),
+                Some(_) => {}
+                None => break,
+            }
+            cur = parent;
+        }
+        let reads = std::mem::take(&mut f.global_reads);
+        let writes = std::mem::take(&mut f.global_writes);
+        if !writes.is_empty() {
+            self.writes.push((
+                scope.symbol.clone(),
+                scope.module.clone(),
+                enclosing.clone(),
+                writes,
+            ));
+        }
+        if !reads.is_empty() {
+            self.reads
+                .push((scope.symbol.clone(), scope.module.clone(), enclosing, reads));
+        }
+        self.locals
+            .insert(scope.symbol.clone(), std::mem::take(&mut f.locals));
+    }
+}
+
+/// What binds a name at module level.
+enum Binding {
+    /// `import ...` / `from ... import ...`: the absolute dotted name.
+    Import(String),
+    /// Anything else, with whether it is a dict, list or set made there
+    /// or a literal (no other code holds the object).
+    Def { fresh: bool },
+}
+
+/// What a name read in a module refers to.
+#[derive(PartialEq, Eq)]
+enum NameTarget {
+    /// A module-level name (`module.name`), here or elsewhere.
+    Symbol(String),
+    /// A builtin or a module.
+    Other,
+    /// Bound in more than one way, or a `from m import *` may bind it.
+    Unknown,
+}
+
+#[derive(Default)]
+struct ModuleBindings {
+    /// (module, name) -> what binds it at module level.
+    bindings: HashMap<(String, String), Vec<Binding>>,
+    /// Modules with `from m import *`.
+    star: std::collections::HashSet<String>,
+    /// Imports inside functions and class bodies: (module, target).
+    inner_imports: Vec<(String, String)>,
+    /// Module -> names bound by imports anywhere in it.
+    imported: HashMap<String, std::collections::HashSet<String>>,
+}
+
+impl ModuleBindings {
+    fn of(modules: &BTreeMap<String, ParsedModule>) -> Self {
+        use ruff_python_ast::Expr;
+        use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+        struct Scan<'a> {
+            module: &'a str,
+            package: bool,
+            depth: usize,
+            out: &'a mut ModuleBindings,
+        }
+        impl Scan<'_> {
+            fn def(&mut self, name: &str, fresh: bool) {
+                if self.depth == 0 {
+                    self.out
+                        .bindings
+                        .entry((self.module.to_owned(), name.to_owned()))
+                        .or_default()
+                        .push(Binding::Def { fresh });
+                }
+            }
+            fn target(&mut self, e: &Expr, fresh: bool) {
+                match e {
+                    Expr::Name(n) => self.def(n.id.as_str(), fresh),
+                    Expr::Tuple(t) => t.elts.iter().for_each(|e| self.target(e, false)),
+                    Expr::List(l) => l.elts.iter().for_each(|e| self.target(e, false)),
+                    Expr::Starred(s) => self.target(&s.value, false),
+                    _ => {}
+                }
+            }
+        }
+        fn fresh(e: &Expr) -> bool {
+            flow::fresh_kind(e) == Some(flow::Fresh::Builtin) || flow::is_literal(e)
+        }
+        impl<'b> StatementVisitor<'b> for Scan<'_> {
+            fn visit_stmt(&mut self, stmt: &'b Stmt) {
+                match stmt {
+                    Stmt::FunctionDef(f) => {
+                        self.def(f.name.id.as_str(), false);
+                        self.depth += 1;
+                        self.visit_body(&f.body);
+                        self.depth -= 1;
+                    }
+                    Stmt::ClassDef(c) => {
+                        self.def(c.name.id.as_str(), false);
+                        self.depth += 1;
+                        self.visit_body(&c.body);
+                        self.depth -= 1;
+                    }
+                    Stmt::Import(_) | Stmt::ImportFrom(_) => {
+                        if let Stmt::ImportFrom(f) = stmt
+                            && self.depth == 0
+                            && f.names.iter().any(|a| a.name.id.as_str() == "*")
+                        {
+                            self.out.star.insert(self.module.to_owned());
+                        }
+                        for (local, target) in
+                            enums::import_aliases(self.module, self.package, stmt)
+                        {
+                            self.out
+                                .imported
+                                .entry(self.module.to_owned())
+                                .or_default()
+                                .insert(local.clone());
+                            if self.depth == 0 {
+                                self.out
+                                    .bindings
+                                    .entry((self.module.to_owned(), local))
+                                    .or_default()
+                                    .push(Binding::Import(target));
+                            } else {
+                                self.out
+                                    .inner_imports
+                                    .push((self.module.to_owned(), target));
+                            }
+                        }
+                    }
+                    Stmt::Assign(a) => {
+                        // `a = b = {}`: two names of one object.
+                        let f = a.targets.len() == 1 && fresh(&a.value);
+                        for t in &a.targets {
+                            self.target(t, f);
+                        }
+                    }
+                    Stmt::AnnAssign(a) => {
+                        if let Some(v) = &a.value {
+                            self.target(&a.target, fresh(v));
+                        }
+                    }
+                    Stmt::AugAssign(a) => self.target(&a.target, false),
+                    Stmt::Delete(d) => d.targets.iter().for_each(|t| self.target(t, false)),
+                    Stmt::For(f) => {
+                        self.target(&f.target, false);
+                        walk_stmt(self, stmt);
+                    }
+                    Stmt::With(w) => {
+                        for i in &w.items {
+                            if let Some(v) = &i.optional_vars {
+                                self.target(v, false);
+                            }
+                        }
+                        walk_stmt(self, stmt);
+                    }
+                    Stmt::Try(t) => {
+                        for h in &t.handlers {
+                            let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
+                            if let Some(n) = &h.name {
+                                self.def(n.id.as_str(), false);
+                            }
+                        }
+                        walk_stmt(self, stmt);
+                    }
+                    _ => walk_stmt(self, stmt),
+                }
+            }
+        }
+        let mut out = ModuleBindings::default();
+        for (name, m) in modules {
+            let mut scan = Scan {
+                module: name,
+                package: m.path.ends_with("__init__.py"),
+                depth: 0,
+                out: &mut out,
+            };
+            scan.visit_body(&m.ast.body);
+        }
+        out
+    }
+
+    /// What `name` read in `module` (outside any function that binds it)
+    /// refers to.
+    fn resolve(
+        &self,
+        module: &str,
+        name: &str,
+        modules: &BTreeMap<String, ParsedModule>,
+        depth: usize,
+    ) -> NameTarget {
+        match self.bindings.get(&(module.to_owned(), name.to_owned())) {
+            Some(bs) => {
+                let mut found: Option<String> = None;
+                for b in bs {
+                    let t = match b {
+                        Binding::Def { .. } => format!("{module}.{name}"),
+                        Binding::Import(target) => match self.follow(target, modules, depth) {
+                            NameTarget::Symbol(s) => s,
+                            other if bs.len() == 1 => return other,
+                            _ => return NameTarget::Unknown,
+                        },
+                    };
+                    match &found {
+                        Some(f) if *f != t => return NameTarget::Unknown,
+                        _ => found = Some(t),
+                    }
+                }
+                found.map_or(NameTarget::Unknown, NameTarget::Symbol)
+            }
+            None if self.star.contains(module) => NameTarget::Unknown,
+            None if eval::PY_BUILTIN_NAMES.contains(&name) => NameTarget::Other,
+            None => NameTarget::Symbol(format!("{module}.{name}")),
+        }
+    }
+
+    /// What an imported dotted name refers to.
+    fn follow(
+        &self,
+        target: &str,
+        modules: &BTreeMap<String, ParsedModule>,
+        depth: usize,
+    ) -> NameTarget {
+        if modules.contains_key(target) {
+            return NameTarget::Other;
+        }
+        match target.rsplit_once('.') {
+            Some((m, n)) if modules.contains_key(m) => {
+                if depth < 8 {
+                    self.resolve(m, n, modules, depth + 1)
+                } else {
+                    NameTarget::Unknown
+                }
+            }
+            // Outside the analyzed code.
+            _ => NameTarget::Symbol(target.to_owned()),
+        }
+    }
+}
+
+/// Where the whole code reads names that may be module-level names some
+/// function writes into, and what may read them some other way.
+#[derive(Default)]
+struct NameSites {
+    /// (module path, offset, name) of every read of one of the names.
+    loads: Vec<(String, u32, String)>,
+    /// Names read or written as an attribute of a module (`config.CACHE`).
+    module_attrs: std::collections::HashSet<String>,
+    /// Names deleted somewhere (`del CACHE`).
+    deleted: std::collections::HashSet<String>,
+    /// Modules whose names are read by computed name (`globals()`).
+    dynamic_modules: std::collections::HashSet<String>,
+    /// Imported names (dotted) read by computed name (`getattr(config, n)`).
+    dynamic_prefixes: Vec<String>,
+    /// `sys.modules`, `importlib.import_module`, `__import__`.
+    dynamic_all: bool,
+}
+
+fn name_sites(
+    modules: &BTreeMap<String, ParsedModule>,
+    bindings: &ModuleBindings,
+    names: &std::collections::HashSet<String>,
+    attrs: &std::collections::HashSet<String>,
+) -> NameSites {
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    use ruff_python_ast::{Expr, ExprContext};
+    struct Scan<'a> {
+        module: &'a str,
+        path: &'a str,
+        bindings: &'a ModuleBindings,
+        names: &'a std::collections::HashSet<String>,
+        attrs: &'a std::collections::HashSet<String>,
+        out: &'a mut NameSites,
+    }
+    impl Scan<'_> {
+        /// The dotted name an imported name of this module stands for.
+        fn imported(&self, name: &str) -> Option<String> {
+            if !self
+                .bindings
+                .imported
+                .get(self.module)
+                .is_some_and(|i| i.contains(name))
+            {
+                return None;
+            }
+            let module_level = self
+                .bindings
+                .bindings
+                .get(&(self.module.to_owned(), name.to_owned()))
+                .and_then(|bs| {
+                    bs.iter().find_map(|b| match b {
+                        Binding::Import(t) => Some(t.clone()),
+                        Binding::Def { .. } => None,
+                    })
+                });
+            // Imported inside a function: any module.
+            Some(module_level.unwrap_or_default())
+        }
+        fn root(e: &Expr) -> Option<&str> {
+            match e {
+                Expr::Name(n) => Some(n.id.as_str()),
+                Expr::Attribute(a) => Self::root(&a.value),
+                _ => None,
+            }
+        }
+    }
+    impl<'b> Visitor<'b> for Scan<'_> {
+        fn visit_stmt(&mut self, stmt: &'b Stmt) {
+            if let Stmt::AugAssign(a) = stmt
+                && let Expr::Name(n) = a.target.as_ref()
+                && self.names.contains(n.id.as_str())
+            {
+                self.out.loads.push((
+                    self.path.to_owned(),
+                    n.range.start().to_u32(),
+                    n.id.to_string(),
+                ));
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &'b Expr) {
+            match expr {
+                Expr::Name(n) if self.names.contains(n.id.as_str()) => match n.ctx {
+                    ExprContext::Load => self.out.loads.push((
+                        self.path.to_owned(),
+                        n.range.start().to_u32(),
+                        n.id.to_string(),
+                    )),
+                    ExprContext::Del => {
+                        self.out.deleted.insert(n.id.to_string());
+                    }
+                    _ => {}
+                },
+                Expr::Attribute(a) => {
+                    if a.attr.as_str() == "modules"
+                        && matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == "sys")
+                    {
+                        self.out.dynamic_all = true;
+                    }
+                    if let Some(root) = Self::root(&a.value)
+                        && let Some(t) = self.imported(root)
+                    {
+                        if self.attrs.contains(a.attr.as_str()) {
+                            self.out.module_attrs.insert(a.attr.to_string());
+                        }
+                        if a.attr.as_str() == "__dict__" {
+                            self.out.dynamic_prefixes.push(t);
+                        }
+                    }
+                }
+                Expr::Call(c) => match c.func.as_ref() {
+                    Expr::Name(f) => match f.id.as_str() {
+                        "globals" => {
+                            self.out.dynamic_modules.insert(self.module.to_owned());
+                        }
+                        "vars" if c.arguments.args.is_empty() => {
+                            self.out.dynamic_modules.insert(self.module.to_owned());
+                        }
+                        "__import__" => self.out.dynamic_all = true,
+                        "getattr" | "setattr" | "delattr" | "hasattr" | "vars" => {
+                            if let Some(first) = c.arguments.args.first()
+                                && let Some(root) = Self::root(first)
+                                && let Some(t) = self.imported(root)
+                            {
+                                self.out.dynamic_prefixes.push(t);
+                            }
+                        }
+                        _ => {}
+                    },
+                    Expr::Attribute(a) if a.attr.as_str() == "import_module" => {
+                        self.out.dynamic_all = true;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut out = NameSites::default();
+    for (name, m) in modules {
+        let mut scan = Scan {
+            module: name,
+            path: &m.path,
+            bindings,
+            names,
+            attrs,
+            out: &mut out,
+        };
+        for s in &m.ast.body {
+            scan.visit_stmt(s);
+        }
+    }
+    out
+}
+
+/// Link writes into module-level names (`CACHE[k] = v`, `global X; X =
+/// v`) to every read of the name in the whole code, when all of them are
+/// known: no read through the module (`config.CACHE`), by computed name
+/// (`globals()`), at module level or in a class body, or that the flow
+/// builder did not see; and, for writes into the object a name holds, a
+/// dict, list or set made at module level (or by every rebinding). Writes
+/// that cannot be followed stay escapes.
+fn global_links(
+    g: &mut FlowGraph,
+    uses: GlobalUses,
+    modules: &BTreeMap<String, ParsedModule>,
+    _enums: &enums::EnumIndex,
+    prefix: &str,
+) {
+    use std::collections::{BTreeSet, HashSet};
+    if uses.writes.is_empty() {
+        return;
+    }
+    let bindings = ModuleBindings::of(modules);
+    // The module-level name each write is into.
+    let resolved: Vec<Vec<Option<String>>> = uses
+        .writes
+        .iter()
+        .map(|(_, module, enclosing, writes)| {
+            writes
+                .iter()
+                .map(|w| {
+                    // A name of a function this one is nested in.
+                    let closure = !w.rebind
+                        && enclosing
+                            .iter()
+                            .any(|e| uses.locals.get(e).is_some_and(|l| l.contains(&w.name)));
+                    match bindings.resolve(module, &w.name, modules, 0) {
+                        NameTarget::Symbol(s) if !closure => Some(s),
+                        _ => None,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let targets: BTreeSet<&str> = resolved
+        .iter()
+        .flatten()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    // Names that may stand for each target: its own and the names
+    // importing it.
+    let mut names: HashMap<String, BTreeSet<&str>> = HashMap::new();
+    let mut attrs: HashSet<String> = HashSet::new();
+    for t in &targets {
+        let own = t.rsplit_once('.').map_or(*t, |(_, n)| n);
+        names.entry(own.to_owned()).or_default().insert(t);
+        attrs.insert(own.to_owned());
+    }
+    for ((module, local), bs) in &bindings.bindings {
+        let _ = module;
+        for b in bs {
+            if let Binding::Import(target) = b
+                && let NameTarget::Symbol(s) = bindings.follow(target, modules, 0)
+                && let Some(t) = targets.get(s.as_str())
+            {
+                names.entry(local.clone()).or_default().insert(t);
+            }
+        }
+    }
+    let watched: HashSet<String> = names.keys().cloned().collect();
+    let sites = name_sites(modules, &bindings, &watched, &attrs);
+    // Targets something may read without the flow knowing.
+    let mut unknown: HashSet<&str> = HashSet::new();
+    for (path, offset, name) in &sites.loads {
+        if !uses.seen.get(path).is_some_and(|s| s.contains(offset)) {
+            unknown.extend(names.get(name).into_iter().flatten().copied());
+        }
+    }
+    for n in sites.deleted.iter().chain(&sites.module_attrs) {
+        unknown.extend(names.get(n).into_iter().flatten().copied());
+    }
+    for t in &targets {
+        let module = t.rsplit_once('.').map_or("", |(m, _)| m);
+        if sites.dynamic_all
+            || sites.dynamic_modules.contains(module)
+            || sites
+                .dynamic_prefixes
+                .iter()
+                .any(|p| p.is_empty() || t.starts_with(&format!("{p}.")))
+        {
+            unknown.insert(t);
+        }
+    }
+    for (module, target) in &bindings.inner_imports {
+        let _ = module;
+        if let NameTarget::Symbol(s) = bindings.follow(target, modules, 0)
+            && let Some(t) = targets.get(s.as_str())
+        {
+            unknown.insert(t);
+        }
+    }
+    // Reads of each target.
+    let mut reads_of: HashMap<&str, Vec<&flow::GlobalRead>> = HashMap::new();
+    for (_, module, enclosing, reads) in &uses.reads {
+        for r in reads {
+            let Some(ts) = names.get(&r.name) else {
+                continue;
+            };
+            // A name of a function this one is nested in.
+            if !r.declared
+                && enclosing
+                    .iter()
+                    .any(|e| uses.locals.get(e).is_some_and(|l| l.contains(&r.name)))
+            {
+                continue;
+            }
+            match bindings.resolve(module, &r.name, modules, 0) {
+                NameTarget::Symbol(s) => {
+                    if let Some(t) = targets.get(s.as_str()) {
+                        reads_of.entry(t).or_default().push(r);
+                    }
+                }
+                NameTarget::Other => {}
+                NameTarget::Unknown => unknown.extend(ts.iter().copied()),
+            }
+        }
+    }
+    // Targets whose object no other code holds: made at module level (or
+    // by every rebinding) as a new dict, list or set.
+    let mut rebinds: HashMap<&str, bool> = HashMap::new();
+    for ((_, _, _, writes), targets) in uses.writes.iter().zip(&resolved) {
+        for (w, t) in writes.iter().zip(targets) {
+            if let (true, Some(t)) = (w.rebind, t) {
+                *rebinds.entry(t.as_str()).or_insert(true) &= w.fresh;
+            }
+        }
+    }
+    let own = |t: &str| -> bool {
+        let Some((module, name)) = t.rsplit_once('.') else {
+            return false;
+        };
+        let defs = bindings.bindings.get(&(module.to_owned(), name.to_owned()));
+        modules.contains_key(module)
+            && rebinds.get(t).is_none_or(|f| *f)
+            && (defs.is_some() || rebinds.contains_key(t))
+            && defs.is_none_or(|bs| bs.iter().all(|b| matches!(b, Binding::Def { fresh: true })))
+    };
+    let mut hubs: HashMap<&str, String> = HashMap::new();
+    let mut new_links = Vec::new();
+    for ((symbol, _, _, writes), targets) in uses.writes.iter().zip(&resolved) {
+        for (w, t) in writes.iter().zip(targets) {
+            let followed = t
+                .as_deref()
+                .filter(|t| !unknown.contains(t) && (w.rebind || own(t)));
+            let Some(t) = followed else {
+                if w.assigned {
+                    g.escapes.insert(w.node.clone());
+                    g.incomplete.entry(symbol.clone()).or_default().insert(
+                        if w.rebind {
+                            flow::GLOBAL_WRITE
+                        } else {
+                            flow::ATTRIBUTE_WRITE
+                        }
+                        .into(),
+                    );
+                }
+                continue;
+            };
+            let reads = reads_of.get(t).map_or(&[][..], Vec::as_slice);
+            if reads.len() > MAX_DIRECT_READS {
+                let hub = hubs.entry(t).or_insert_with(|| {
+                    let id = format!("{prefix}:hub:global-reads:{t}");
+                    for r in reads {
+                        if let Some(c) = &r.consumer {
+                            new_links.push(FlowLink {
+                                from: id.clone(),
+                                to: c.clone(),
+                                kind: EdgeKind::DefUse,
+                                slot: r.slot.clone(),
+                                resolution: Resolution::Possible,
+                            });
+                        }
+                    }
+                    g.hubs.insert(id.clone());
+                    id
+                });
+                new_links.push(FlowLink {
+                    from: w.node.clone(),
+                    to: hub.clone(),
+                    kind: EdgeKind::DefUse,
+                    slot: None,
+                    resolution: Resolution::Possible,
+                });
+            } else {
+                for r in reads {
+                    if let Some(c) = &r.consumer
+                        && *c != w.node
+                    {
+                        new_links.push(FlowLink {
+                            from: w.node.clone(),
+                            to: c.clone(),
+                            kind: EdgeKind::DefUse,
+                            slot: r.slot.clone(),
+                            resolution: Resolution::Possible,
+                        });
+                    }
+                }
+            }
+        }
     }
     g.links.extend(new_links);
 }

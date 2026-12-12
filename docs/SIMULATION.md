@@ -1053,8 +1053,19 @@ them with the known or with the unknown cases as your use requires.
 A value that depends on an unknown value is unknown. A container changed
 with an unknown value (`out.append(x)` with `x` unknown), a statement call
 with an unknown result, and a function that stops early after receiving a
-mutable object make the function's or the run's result unknown: state
-that may be stale is never read as a known value.
+mutable object leave state that may be stale, and it is never read as a
+known value.
+
+Where that state can be told apart, it is marked as unknown instead of
+stopping the run: the objects a callee that stopped may have changed (the
+arguments the analysis below names, and all they hold), and the receiver
+of `out.append(x)` when it is a local or an attribute an object holds
+itself. The caller goes on; reading such an object through any name,
+returning it or passing it to a stub makes the case UNKNOWN with the
+callee's reason (`m.fill stopped before finishing (...) after receiving a
+mutable object, so that object's state is unknown`), and a caller that
+does not read it (`fill(d); return n + 1`) gets its value. A callee that
+may also change module state still stops the run there.
 
 A callee that stops early is checked first: a conservative analysis of
 its code (and of the code it calls) says which parameters it may change

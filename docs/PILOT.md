@@ -908,3 +908,81 @@ files (test fixtures, `sk-...` examples in a README), a few false
 ships on purpose. 2,260 configuration changes in 161 runs: environment
 variables (1,342), timeouts and retries (356), resources (320), images
 (139), probes (94) and replicas (9).
+
+## Writes into module-level names and objects callees change: 747 commits
+
+A rerun after the changes the rerun above pointed to: callees that stop
+after receiving a mutable object, writes into module-level names, into
+objects held by attributes, `del` of items, made-up values for inputs
+the code iterates, and secrets in tests, documentation and translation
+files (see the changelog). The 747 commits are the 583 partial for
+writes that the debug build measured, the 140 with the most cases of a
+callee that stops after receiving a mutable object (14 are in both) and
+the 38 others with secrets; the baseline is the last build of the rerun
+above. Same settings: 150 s per run, four runs at a time, one Explore
+thread. The last build was run on the 262 commits whose write places
+changed with the build before it; the others keep that build's result.
+
+| On the 747 commits | Baseline | This build |
+|---|---|---|
+| Finished (exit code 0) | 747 | 747 |
+| Complete | 48 (6.4%) | 60 (8.0%) |
+| Median / 90th percentile | 3.9 s / 46 s | 3.6 s / 43 s |
+| Functions explored | 17,087 | 17,333 |
+| Explored cases | 849,635 | 858,619 |
+| UNKNOWN share | 32.1% | 30.3% |
+| Same / same-error cases | 256,681 / 313,773 | 271,116 / 320,540 |
+| Output / error changed cases | 2,353 / 1,024 | 2,369 / 947 |
+| Runs with output or error findings | 100 | 101 |
+| Secrets | 92 | 74 |
+
+Callees that stop: a function that stops before it finishes after it
+was given a list, dict, set or object marks what it may have changed as
+of unknown state, and its caller goes on until it reads one of them.
+Measured alone on the 140 commits chosen for it, the cases of this
+cause went from 99,304 to 70,747 and UNKNOWN from 39.3% to 36.5% of
+about 409,000 cases; 83 runs have fewer UNKNOWN cases, 11 more by over
+30 (datasette's come from functions now explored that were not
+before). On the 747, the cases of this cause, by what stopped the
+callee, went from about 79,300 to 58,100: an unknown branch from 48,700
+to 38,800, an unknown item or attribute store from 15,700 to 8,900, an
+unknown loop from 8,200 to 5,800. Some of the cases that go on stop
+later: more for several call targets (+1,700) and for `issubclass` on an
+outside value (+2,400 on six commits).
+
+Writes: 12 partial runs became complete (Tkinter-Designer, DreamO,
+InkTime, import-linter, idacode, pyRANSAC-3D, more-itertools, talonhub
+community and four more), all for writes the flow now follows, and no
+complete run became partial. The places of writes the flow does not
+follow went from 42,693 in 17,560 functions to 40,113 in 16,598; 154
+runs have fewer, 61 more, as the flow now goes past a module-level
+name or an attribute's object into code that writes further. Following
+a write by the attribute's name alone to up to 200 reads took a value
+written in `CinderException.__init__` across all of cinder (from 2
+write places to 960), and four runs stopped at 100,000 nodes; with the
+limit kept at 20 for those, the only new run that stops there is a mypy
+commit that had 1,731 places before (hydrus stopped there already).
+
+The findings that changed, checked against the code:
+
+- New: Orbital's `process_write` (it writes other text, real),
+  Skill_Seekers' `DocToSkillConverter.__init__`, BiSeNet's
+  `tools.evaluate.evaluate` and multical's `draw_board_detections`
+  (different errors on made-up inputs, such as a `str` for a config
+  field that BiSeNet's new code raises to a power).
+- Lost: pySCENIC's `binarize` and `append_auc_mtx` (both versions got
+  an `int` for a DataFrame field and failed differently; with a list
+  they fail the same way), BiSeNet's `BiSeNetV2.get_params` (a stub
+  item of `named_parameters()` against `named_children()`; the
+  constructor's `init_weights` now stops with `self` of unknown state)
+  and gcsa's `GoogleCalendar.get_events`, a real change from a list to
+  a generator: a stub question new in this build (`pickle.load().valid`)
+  took the case that showed it out of the 64.
+
+Secrets: rerun on the 46 commits with any, 74 are left of 92, 57 of them
+with confidence `low` (tests, documentation, examples); 10 are `high`,
+among them passwords in a `docker-compose.prod.yml` and the CA key of a
+network simulator. The 18 left out are translated labels (`"password":
+"Contraseña"` in translation files of two Home Assistant integrations)
+and placeholders (`you_...`, `not-a-secret`, `must-...`,
+`local-dev-...`); DevnorsAI's `devn...` key is still found.

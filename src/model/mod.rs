@@ -48,7 +48,8 @@ pub struct SecretFinding {
     /// `private-key`, `password-in-url`, `assigned-secret`, ...
     pub kind: String,
     /// `high` for a format a service gives its keys, `medium` for a random
-    /// value assigned to a name like `password` or `api_key`.
+    /// value assigned to a name like `password` or `api_key`, `low` for
+    /// either in tests, documentation and examples.
     pub confidence: String,
     pub redacted: String,
 }

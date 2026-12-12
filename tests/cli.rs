@@ -909,12 +909,10 @@ fn methods_bind_self_and_unknown_flow_is_reported() {
             |d| d["code"] == "RD401" && d["message"].as_str().unwrap().contains("m.Cart.store")
         )
     );
-    // Fully modeled and the result is ignored: NONE. Not fully modeled: UNKNOWN.
+    // Fully modeled and the result is ignored: NONE. A write to a global
+    // name is followed to its reads too: it does not carry the value.
     assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.ignore"), "NONE");
-    assert_eq!(
-        value_flow(&r, "m.Cart.subtotal", "m.ignore_global"),
-        "UNKNOWN"
-    );
+    assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.ignore_global"), "NONE");
     assert_eq!(r["completeness"]["static_status"], "partial");
 }
 
@@ -5179,6 +5177,35 @@ def writes_in_loop(n):
     d = {"a": n}
     fill_in_loop(d)
     return d
+
+
+def writes_then_ignores(n):
+    d = {"a": n}
+    fill(d)
+    b = Box([n])
+    b.add(5)
+    return n + 1
+
+
+def writes_then_reads(n):
+    d = {"a": n}
+    fill(d)
+    return len(d)
+
+
+def writes_then_reads_other_name(n):
+    items = [n]
+    d = {"a": items}
+    fill(d)
+    return items
+
+
+def writes_then_branches(n):
+    d = {"a": n}
+    fill(d)
+    if d:
+        return 1
+    return 2
 "#;
     let repo = scenario_repo(module, &format!("{module}\n# head\n"));
     let out = tempfile::tempdir().unwrap();
@@ -5190,6 +5217,10 @@ def writes_in_loop(n):
         "method_writes",
         "writes_before_stop",
         "writes_in_loop",
+        "writes_then_ignores",
+        "writes_then_reads",
+        "writes_then_reads_other_name",
+        "writes_then_branches",
     ]
     .iter()
     .enumerate()
@@ -5214,6 +5245,26 @@ def writes_in_loop(n):
     assert_eq!(status(4), "VALUE", "{:#}", runs[4]);
     assert_eq!(runs[4]["after"]["result"]["repr"], "{'a': 1, 'seen': True}");
     assert_eq!(status(5), "UNKNOWN", "{:#}", runs[5]);
+    // The caller goes on with them unknown, and stops only where it reads
+    // one (through any name) or returns it.
+    for i in [1, 5] {
+        let reason = runs[i]["after"]["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("after receiving a mutable object"),
+            "{:#}",
+            runs[i]
+        );
+    }
+    assert_eq!(status(6), "VALUE", "{:#}", runs[6]);
+    assert_eq!(runs[6]["after"]["result"]["repr"], "2");
+    for (i, run) in runs.iter().enumerate().take(10).skip(7) {
+        assert_eq!(status(i), "UNKNOWN", "{run:#}");
+        let reason = run["after"]["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("after receiving a mutable object"),
+            "{run:#}"
+        );
+    }
 }
 
 /// Explore takes inputs from the repository itself: literal arguments of
@@ -11093,7 +11144,7 @@ fn assignment_expressions_and_item_deletes_keep_the_flow_complete() {
 fn match_global_and_nonlocal_keep_the_flow_complete() {
     let src = |k: i32, store: &str| {
         format!(
-            "COUNT = 0\n\n\ndef predict(n):\n    return n + {k}\n\n\ndef use(n):\n    global COUNT\n    COUNT = {store}\n    match predict(n):\n        case 0:\n            return 'zero'\n        case int(x) if x > 3:\n            return x\n        case _:\n            pass\n    return 0\n\n\ndef counter(n):\n    total = predict(n)\n\n    def add(v):\n        nonlocal total\n        total += v\n        return total\n\n    return add\n"
+            "COUNT = 0\n\n\ndef predict(n):\n    return n + {k}\n\n\ndef use(n):\n    global COUNT\n    COUNT = {store}\n    match predict(n):\n        case 0:\n            return 'zero'\n        case int(x) if x > 3:\n            return x\n        case _:\n            pass\n    return 0\n\n\ndef counter(n):\n    total = predict(n)\n\n    def add(v):\n        nonlocal total\n        total += v\n        return total\n\n    return add\n\n\ndef report():\n    return COUNT * 2\n"
         )
     };
     let repo = scenario_repo(&src(1, "1"), &src(2, "1"));
@@ -11111,8 +11162,25 @@ fn match_global_and_nonlocal_keep_the_flow_complete() {
         r["completeness"]
     );
     assert_eq!(value_flow(&r, "m.predict", "m.use"), "PROVEN");
-    // A changed value stored in a global leaves the function.
+    // A changed value stored in a global name reaches its reads.
     let repo = scenario_repo(&src(1, "predict(n)"), &src(2, "predict(n)"));
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(result.status.success());
+    let r = report(out.path());
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    let reached = reached_functions(&r, "m.predict");
+    assert!(reached.iter().any(|f| f == "m.report"), "{reached:?}");
+    // Read through the module as well: it leaves the function.
+    let extra = "\n\nimport m as self_module\n\n\ndef peek():\n    return self_module.COUNT\n";
+    let repo = scenario_repo(
+        &format!("{}{extra}", src(1, "predict(n)")),
+        &format!("{}{extra}", src(2, "predict(n)")),
+    );
     let out = tempfile::tempdir().unwrap();
     let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
     assert!(result.status.success());
@@ -11543,6 +11611,80 @@ fn writes_to_attributes_of_other_objects_are_followed_by_name() {
     let c = &r["completeness"];
     assert_eq!(c["static_status"], "partial", "{c}");
     assert!(c["reasons"].to_string().contains("m.Record.put"), "{c}");
+}
+
+/// `info = im.info; info[k] = v` writes into what the attribute holds, as
+/// `im.info[k] = v` does; `del self.cache[k]` reads the attribute.
+#[test]
+fn writes_through_attribute_aliases_and_deleted_items_are_followed() {
+    let src = |k: i32, extra: &str| format!("def predict(n):\n    return n + {k}\n\n\n{extra}");
+    let run = |extra: &str| {
+        let repo = scenario_repo(&src(1, extra), &src(2, extra));
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())
+    };
+    let r = run(
+        "class Image:\n    def __init__(self):\n        self.info = {}\n        self.cache = {}\n\n    def tag(self, n):\n        info = self.info\n        info['k'] = predict(n)\n\n    def keep(self, n):\n        self.cache[n] = predict(n)\n\n    def drop(self, n):\n        del self.cache[n]\n\n    def size(self):\n        return len(self.info) + len(self.cache)\n",
+    );
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let reached = reached_functions(&r, "m.predict");
+    assert!(reached.iter().any(|f| f == "m.Image.size"), "{reached:?}");
+}
+
+/// Writes into a dict made at module level and rebinding a name declared
+/// `global` are followed to every read of the name, when all of them are
+/// known; a read the flow does not see (an alias at module level,
+/// `globals()`) keeps them escapes.
+#[test]
+fn writes_into_module_level_names_are_followed() {
+    let src = |k: i32, extra: &str| format!("def predict(n):\n    return n + {k}\n\n\n{extra}");
+    let run = |extra: &str| {
+        let repo = scenario_repo(&src(1, extra), &src(2, extra));
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())
+    };
+    let base = "CACHE = {}\n_LAST = None\n\n\ndef put(n):\n    CACHE[n] = predict(n)\n\n\ndef get(n):\n    return CACHE.get(n, 0) + 1\n\n\ndef remember(n):\n    global _LAST\n    _LAST = predict(n)\n\n\ndef last():\n    return _LAST\n";
+    let r = run(base);
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let reached = reached_functions(&r, "m.predict");
+    for f in ["m.get", "m.last"] {
+        assert!(reached.iter().any(|r| r == f), "{f}: {reached:?}");
+    }
+    for (extra, writer) in [
+        // Another name for the same dict.
+        ("\nALIAS = CACHE\n", "m.put"),
+        // Names read by computed name.
+        (
+            "\n\ndef lookup(name):\n    return globals()[name]\n",
+            "m.put",
+        ),
+        // A dict that came from elsewhere.
+        ("\nimport os\n\nCACHE = os.environ\n", "m.put"),
+        // A function of a closure: not the module-level name.
+        (
+            "\n\ndef outer(n):\n    CACHE = {}\n\n    def inner():\n        CACHE[n] = predict(n)\n\n    inner()\n    return CACHE\n",
+            "m.outer.inner",
+        ),
+    ] {
+        let r = run(&format!("{base}{extra}"));
+        let c = &r["completeness"];
+        assert_eq!(c["static_status"], "partial", "{extra}: {c}");
+        assert!(c["reasons"].to_string().contains(writer), "{extra}: {c}");
+    }
 }
 
 /// `self.save()` that PyCG left unresolved runs a method of the class, its

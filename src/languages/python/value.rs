@@ -419,6 +419,125 @@ impl GenState {
     }
 }
 
+/// Most containers [`poison_all`] marks and [`poisoned_in`] looks at.
+const MAX_POISON_WALK: usize = 50_000;
+
+/// The state each container in `v` and in what it reaches (`v` itself
+/// excluded when it is not one), without reading it: `Err` when it reaches
+/// state that cannot be marked (a generator or a coroutine, which a callee
+/// may advance, a module or a class, whose attributes it may set) or too
+/// much of it.
+fn reached(v: &Value, mut each: impl FnMut(&Value) -> bool) -> Result<(), ()> {
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<Value> = vec![v.clone()];
+    while let Some(v) = stack.pop() {
+        let key = match &v {
+            Value::List(l) => Some(address(l)),
+            Value::Dict(d) => Some(address(d)),
+            Value::Object(o) => Some(address(o)),
+            Value::Set(items, _) => Some(address(items)),
+            Value::Func(f) => Some(address(f)),
+            Value::Gen(_) | Value::Coro(_) | Value::Module(_) | Value::Class(_) => return Err(()),
+            Value::Tuple(_) | Value::View(..) | Value::Slice(_) | Value::New(_) => None,
+            _ => continue,
+        };
+        if let Some(k) = key {
+            if !seen.insert(k) {
+                continue;
+            }
+            if seen.len() > MAX_POISON_WALK {
+                return Err(());
+            }
+            if !each(&v) {
+                return Ok(());
+            }
+        }
+        match &v {
+            Value::List(l) => stack.extend(l.quiet().iter().cloned()),
+            Value::Dict(d) => {
+                if let DictKind::Default(f) = &d.kind {
+                    stack.push(f.clone());
+                }
+                for (k, x) in d.quiet().iter() {
+                    stack.push(k.clone());
+                    stack.push(x.clone());
+                }
+            }
+            Value::Set(items, _) => stack.extend(items.quiet().iter().cloned()),
+            Value::Object(o) => stack.extend(o.attrs.quiet().iter().map(|(_, x)| x.clone())),
+            Value::Func(f) => {
+                stack.extend(f.attrs.quiet().iter().map(|(_, x)| x.clone()));
+                stack.extend(f.captured.iter().filter_map(|(_, x)| x.clone()));
+                stack.extend(f.bound.iter().cloned());
+                stack.extend(f.partial.iter().flatten().cloned());
+                stack.extend(f.partial_kwargs.iter().filter_map(|(_, x)| x.clone()));
+            }
+            Value::Tuple(items) | Value::View(_, items) => stack.extend(items.iter().cloned()),
+            Value::Slice(items) => stack.extend(items.iter().cloned()),
+            Value::New(n) => stack.extend(n.args.iter().map(|(_, x)| x.clone())),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Mark the state of `values` and of everything they reach as unknown (see
+/// [`Tracked::poison`]): a function that stopped before finishing
+/// received it and may have changed any of it. False, with nothing
+/// marked, when that is not possible (see [`reached`]).
+pub fn poison_all(values: &[Value], why: &str) -> bool {
+    let mut found = Vec::new();
+    for v in values {
+        if reached(v, |x| {
+            found.push(x.clone());
+            true
+        })
+        .is_err()
+        {
+            return false;
+        }
+    }
+    for x in &found {
+        match x {
+            Value::List(l) => l.poison(why),
+            Value::Dict(d) => d.poison(why),
+            Value::Set(items, _) => items.poison(why),
+            Value::Object(o) => o.attrs.poison(why),
+            Value::Func(f) => f.attrs.poison(why),
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Why some state `v` holds is not known (see [`poison_all`]), without
+/// reading it.
+pub fn poisoned_in(v: &Value) -> Option<String> {
+    if !watch::any_poisoned() {
+        return None;
+    }
+    let mut why = None;
+    let r = reached(v, |x| {
+        let serial = match x {
+            Value::List(l) if l.poisoned() => l.serial(),
+            Value::Dict(d) if d.poisoned() => d.serial(),
+            Value::Set(items, _) if items.poisoned() => items.serial(),
+            Value::Object(o) if o.attrs.poisoned() => o.attrs.serial(),
+            Value::Func(f) if f.attrs.poisoned() => f.attrs.serial(),
+            _ => return true,
+        };
+        why = Some(watch::poisoned_reason(serial));
+        false
+    });
+    match (why, r) {
+        (Some(w), _) => Some(w),
+        // Too much to look at, or state that cannot be marked: whether
+        // it holds such state is not known.
+        (None, Err(())) => Some(watch::poisoned_reason(0)),
+        (None, Ok(())) => None,
+    }
+}
+
 /// Serials of the containers and objects in `v` (nested ones too, a few
 /// levels deep).
 pub fn container_serials(v: &Value) -> Vec<u64> {

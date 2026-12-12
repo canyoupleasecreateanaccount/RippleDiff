@@ -8,41 +8,49 @@ it matters; nothing here is promised. Pilots that found an item are in
 
 3,821 runs (the 3,491 commits of the full rerun for 0.7.0 and 330 of the
 pilot base), 36.2% complete and 27.3% of the explored cases UNKNOWN on
-the 3,491; the numbers are in [PILOT.md](PILOT.md).
+the 3,491, and a rerun of 747 of them after the fixes listed next; the numbers
+are in [PILOT.md](PILOT.md).
 
-- Writes are what keeps most runs partial (1,979 of 3,446, 1,235 only
-  for them), and a run stays partial while one place is left: 333 of
-  them have more than 50. Why each write a changed value reaches is not
-  followed, measured on 519 such commits (places, runs):
-  - An item store into a name the function did not make (374, 221;
-    partial only for this in 135): a module-level dict (`CACHE[k] = v`,
-    `session[k] = v`), what an attribute holds (`info = im.info`), the
-    items of an attribute's list (`for item in self.queue: item[k] = v`),
-    what a call returned. A call that returns a new container is
-    followed now; next are module-level containers, followed to the
-    reads of the module name like attributes by name, and entries of an
-    attribute's container (`state = self._states[model]`), followed to
-    the reads of that attribute.
-  - Attributes of objects other code shares (98, 66), items of items
-    (`d[a][b] = v`, 110, 64), attributes of `self` reached through a
-    nested or dynamic name (72, 48), global names (40, 33).
+Done since: writes into module-level dicts, lists and sets and into
+names rebound through `global`; writes through a name bound to an
+attribute's object (`info = self.info`); `del self.x[k]`; attributes
+read through other objects up to 200 times; callees that stop after
+receiving a mutable object no longer stop the caller; lists for inputs
+the code iterates or unpacks; secrets in tests and documentation as
+`low`, translation files and placeholders left out. Left:
+
+- Writes still keep most runs partial (687 of the 747), and a run stays
+  partial while one place is left: 100 of them have more than 50.
+  - Items of items (`d[a][b] = v`) and entries of an attribute's
+    container (`state = self._states[model]; state[k] = v`), which
+    could be followed to the reads of the outer container.
   - A parameter's object whose caller passes an object it does not own
-    (45, 29) or a function no analyzed code calls (14, 10).
-  - Reads the analysis cannot see: `del self.x[key]` and other reads in
-    statements the flow does not cover (30), properties, more than 20
-    reads through other objects.
-- The largest cause of UNKNOWN left is a callee that stops after it
-  receives a mutable object (about 11,800 cases on 353 commits):
-  mutation summaries of the callee's writes into its parameters (now
-  used for value flow) could let the caller go on.
-- Made-up values Explore gives to an object input: a dict for an input
-  the code also reads attributes of, and an `int` for a field the code
-  subscripts or iterates. Their errors are UNKNOWN now; an object with
-  the attributes and items the code reads would run those cases.
-- Secrets: most of the 92 found are in tests, documentation and
-  `.env.example` files; a hit there could be a note rather than a
-  diagnostic, and translation files (`"Contraseña"`) and placeholder
-  values (`you_...`, `not-a-secret`) should be left out.
+    (`fill(self.store, n)`) or a function no analyzed code calls.
+  - Module-level names read through the module (`config.CACHE`), at
+    module level or in a class body (`ALIAS = CACHE`), or written by a
+    nested function into an enclosing one's name (`nonlocal`).
+  - Properties, and writes followed by the attribute's name alone to
+    more than 20 reads: the limit keeps a common name (`message` in
+    cinder) from taking a value across the project, but leaves such
+    writes partial; following the receiver's class family first would
+    narrow them.
+- A callee that stops after receiving a mutable object is still the
+  largest cause of UNKNOWN (about 58,000 cases on the 747): an unknown
+  branch in the callee (38,800) leads. A summary of what each path of
+  the callee may write would let the caller go on with the objects no
+  path writes.
+- Stub questions compete for the 64 cases of a function: one new
+  question (`pickle.load().valid` in gcsa) took the case that showed a
+  real change from a list to a generator. The budget could grow with
+  the number of questions, or a question could get cases of its own
+  rather than take the place of others.
+- Made-up values of the wrong kind still give different errors in both
+  versions: `str` and `int` fields of objects made up for an input
+  (`'str' ** int`, `string index out of range`), and attributes read
+  from a stub's result. An input the code reads attributes of, raises
+  to a power or indexes by number could get an object or a number.
+- `issubclass` and `isinstance` on outside values (about 2,600 cases
+  on six commits, more now that callers go on).
 - Faster runs between rounds: keep fetched commits and the static phase
   of the pilot base (`--cache-dir` keeps PyCG's call graph only), so
   that a round reruns exploration only; runs killed for memory with four

@@ -89,7 +89,16 @@ fn rules() -> &'static [Rule] {
 /// Values that stand for a secret rather than being one.
 fn placeholder(v: &str) -> bool {
     let l = v.to_ascii_lowercase();
-    const WORDS: [&str; 22] = [
+    const WORDS: &[&str] = &[
+        "you_",
+        "not-a",
+        "not_a",
+        "notasecret",
+        "nosecret",
+        "abc123",
+        "123456",
+        "qwerty",
+        "letmein",
         "example",
         "changeme",
         "change_me",
@@ -113,7 +122,15 @@ fn placeholder(v: &str) -> bool {
         "foobar",
         "<",
     ];
+    // Short words only as a word of the value (`local-dev-key`, not a key
+    // of a service that starts `devn...`).
+    const WHOLE: &[&str] = &[
+        "must", "please", "enter", "generate", "mock", "insecure", "local", "dev", "demo", "my",
+        "admin",
+    ];
     WORDS.iter().any(|w| l.contains(w))
+        || l.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| WHOLE.contains(&t))
         || [
             "${",
             "{{",
@@ -175,6 +192,8 @@ fn looks_random(v: &str) -> bool {
     ];
     let kinds = classes.iter().filter(|c| **c).count();
     kinds >= 2
+        // Words of a language other than English (a translation), not keys.
+        && v.is_ascii()
         && entropy(v) >= 3.0
         && !v.contains('/')
         && !v.starts_with('.')
@@ -188,10 +207,85 @@ fn redact(v: &str) -> String {
     format!("{shown}… ({} characters)", v.chars().count())
 }
 
+/// Tests, documentation and examples: a key there is more often made up
+/// for the test or the example than real, so it is listed with `low`
+/// confidence.
+pub fn low_risk_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+    lower.split('/').rev().skip(1).any(|d| {
+        matches!(
+            d,
+            "test"
+                | "tests"
+                | "testing"
+                | "__tests__"
+                | "spec"
+                | "specs"
+                | "fixtures"
+                | "fixture"
+                | "testdata"
+                | "test_data"
+                | "docs"
+                | "doc"
+                | "documentation"
+                | "examples"
+                | "example"
+                | "samples"
+                | "sample"
+                | "demo"
+                | "demos"
+                | "tutorial"
+                | "tutorials"
+                | "notebooks"
+                | "cookbook"
+        )
+    }) || name.starts_with("test_")
+        || name.ends_with("_test.py")
+        || name.ends_with("_test.go")
+        || name == "conftest.py"
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || name.contains(".example")
+        || name.contains(".sample")
+        || name.starts_with("example")
+        || name.starts_with("sample")
+        || matches!(
+            ext,
+            "md" | "rst" | "txt" | "adoc" | "ipynb" | "template" | "tpl" | "dist"
+        )
+}
+
+/// Translations: the words for "password" or "token" in other languages,
+/// not keys.
+fn translation(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+    matches!(
+        ext,
+        "po" | "pot" | "mo" | "xliff" | "xlf" | "arb" | "strings" | "resx"
+    ) || lower.split('/').rev().skip(1).any(|d| {
+        matches!(
+            d,
+            "locale"
+                | "locales"
+                | "i18n"
+                | "l10n"
+                | "translations"
+                | "lang"
+                | "langs"
+                | "languages"
+        )
+    })
+}
+
 /// Files whose content is generated or holds checksums, not secrets.
 fn skipped(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.ends_with(".lock")
+    translation(path)
+        || name.ends_with(".lock")
         || name.ends_with(".min.js")
         || name.ends_with(".map")
         || name.ends_with(".svg")
@@ -273,7 +367,11 @@ pub fn scan(files: &[ChangedFile]) -> (Vec<SecretFinding>, usize) {
                         path: f.path.clone(),
                         line,
                         kind: rule.kind.to_owned(),
-                        confidence: rule.confidence.to_owned(),
+                        confidence: if low_risk_path(&f.path) {
+                            "low".to_owned()
+                        } else {
+                            rule.confidence.to_owned()
+                        },
                         redacted: if rule.kind == "private-key" {
                             value.to_owned()
                         } else {
@@ -284,7 +382,8 @@ pub fn scan(files: &[ChangedFile]) -> (Vec<SecretFinding>, usize) {
             }
         }
     }
-    found.sort();
+    // Tests, docs and examples last.
+    found.sort_by(|a, b| (a.confidence == "low", a).cmp(&(b.confidence == "low", b)));
     (found, more)
 }
 
@@ -338,6 +437,39 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
         let (found, _) = scan(&[file("yarn.lock", None, &old)]);
         assert!(found.is_empty());
+    }
+
+    #[test]
+    fn tests_docs_translations_and_made_up_values() {
+        let key = "Zq8Lp2Vx9Rt4Mn7Kw1Yb";
+        let line = format!("api_key = \"{key}\"\n");
+        for (path, confidence) in [
+            ("app/settings.py", Some("medium")),
+            ("tests/test_api.py", Some("low")),
+            ("docs/setup.md", Some("low")),
+            (".env.example", Some("low")),
+            ("examples/client.py", Some("low")),
+            ("app/locale/es/LC_MESSAGES/django.po", None),
+            ("web/i18n/es.json", None),
+        ] {
+            let (found, _) = scan(&[file(path, None, &line)]);
+            assert_eq!(
+                found.first().map(|f| f.confidence.as_str()),
+                confidence,
+                "{path}: {found:?}"
+            );
+        }
+        let after = "password = \"Contrase\u{f1}a1234\"\nsecret = \"you_should_change_this_1\"\n\
+                     token = \"not-a-real-token-42\"\nkey_secret = \"must-be-set-9x\"\n";
+        let (found, _) = scan(&[file("app/settings.py", None, after)]);
+        assert!(found.is_empty(), "{found:?}");
+        // A short word counts only as a word of the value.
+        let (found, _) = scan(&[file(
+            "app/settings.py",
+            None,
+            "api_key = \"local-dev-Zq8Lp2Vx9Rt\"\ntoken = \"devnK8qLp2Vx9Rt4Mn7Kw\"\n",
+        )]);
+        assert_eq!(found.len(), 1, "{found:?}");
     }
 
     #[test]

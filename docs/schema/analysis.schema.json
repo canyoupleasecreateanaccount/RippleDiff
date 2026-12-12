@@ -1110,7 +1110,8 @@
           "confidence": {
             "enum": [
               "high",
-              "medium"
+              "medium",
+              "low"
             ]
           },
           "redacted": {

@@ -420,6 +420,9 @@ pub struct Interp<'s> {
     /// The last invoked function returned an unknown result without being
     /// able to change state its caller reads.
     contained_unknown: bool,
+    /// Calls of functions that returned an unknown result and may have
+    /// changed state their caller reads (a count).
+    uncontained_invokes: u64,
     /// `with` statements of `@contextmanager` generators being run.
     cm_hooks: Vec<Option<CmHook<'s>>>,
     /// Managers made by calling a `@contextmanager` function outside a
@@ -1557,6 +1560,7 @@ impl<'s> Interp<'s> {
             user_raise: None,
             mutation: Default::default(),
             contained_unknown: false,
+            uncontained_invokes: 0,
             cm_hooks: Vec::new(),
             deferred_cms: Vec::new(),
             cm_pending: None,
@@ -1722,6 +1726,33 @@ impl<'s> Interp<'s> {
             Some(stop) => (Err(Abort::Budget(stop.reason())), None),
             None => (result, result_repr),
         };
+        // State a callee that stopped may have changed: the run stops
+        // where it read it, and a result that holds it is not known.
+        let poisoned = watch::poison_hit().or_else(|| match &result {
+            Ok(Some(v)) => value::poisoned_in(v),
+            _ => None,
+        });
+        let (result, result_repr) = match poisoned {
+            Some(why) => (
+                Err(Abort::Budget(match &self.first_cause {
+                    Some(first) if !why.contains(first.as_str()) => {
+                        format!("{why} (first unknown value: {first})")
+                    }
+                    _ => why,
+                })),
+                None,
+            ),
+            None => (result, result_repr),
+        };
+        // Outside values whose state is not known: the order of outside
+        // accesses is then not known to be the same as the other run's.
+        if self
+            .external_log
+            .iter()
+            .any(|v| value::poisoned_in(v).is_some())
+        {
+            self.external_log_full = true;
+        }
         RunResult {
             result,
             result_repr,
@@ -1748,6 +1779,10 @@ impl<'s> Interp<'s> {
         }
         if !self.trace_values {
             return Ok(None);
+        }
+        // Copying it would read it (see `value::poison_all`).
+        if let Some(why) = value::poisoned_in(x) {
+            return Err(format!("not recorded: its state is not known ({why})"));
         }
         let cap = TRACE_VALUE_ITEMS.min(self.trace_left);
         match value::measure(x, cap) {
@@ -3229,6 +3264,10 @@ impl<'s> Interp<'s> {
         if let Some(stop) = value::stopped() {
             return Err(Abort::Budget(stop.reason()));
         }
+        // The run read state that is not known (see `value::poison_all`).
+        if let Some(why) = watch::poison_hit() {
+            return Err(Abort::Budget(why));
+        }
         Ok(())
     }
 
@@ -3426,7 +3465,8 @@ impl<'s> Interp<'s> {
                     // argument is a plain object, those attributes become
                     // unknown and the rest of it stays known.
                     let mut lazy: Vec<(std::rc::Rc<value::Object>, &BTreeSet<String>)> = Vec::new();
-                    let mut whole = false;
+                    // Objects it may have changed in any way.
+                    let mut changed_whole: Vec<Value> = Vec::new();
                     for (name, v) in &mutable_params {
                         // An object only this call held (`f(argv[1:])`):
                         // nothing can read its state afterwards.
@@ -3434,11 +3474,11 @@ impl<'s> Interp<'s> {
                             continue;
                         }
                         let Some(name) = name else {
-                            whole = true;
+                            changed_whole.push(v.clone());
                             continue;
                         };
                         if changed.whole.contains(name) {
-                            whole = true;
+                            changed_whole.push(v.clone());
                         } else if let Some(attrs) = changed.attrs.get(name) {
                             match v {
                                 Value::Object(o)
@@ -3450,10 +3490,25 @@ impl<'s> Interp<'s> {
                                 {
                                     lazy.push((o.clone(), attrs));
                                 }
-                                _ => whole = true,
+                                _ => changed_whole.push(v.clone()),
                             }
                         }
                     }
+                    let changes_module = changed.whole.contains(super::mutation::EXTERNAL);
+                    // The state of those objects, and of all they reach,
+                    // is unknown from here on: the caller goes on, and
+                    // stops only where it reads them (which also keeps it
+                    // from reading them through other names).
+                    let whole = !changed_whole.is_empty()
+                        && (depth == 0
+                            || changes_module
+                            || !value::poison_all(
+                                &changed_whole,
+                                &format!(
+                                    "{symbol} stopped before finishing ({}) after receiving a mutable object, so that object's state is unknown",
+                                    self.reason.clone().unwrap_or_default()
+                                ),
+                            ));
                     // A stopped `__init__` keeps its object when, from the
                     // stop on, it may only give it new attribute values.
                     let mut kept = false;
@@ -3486,7 +3541,7 @@ impl<'s> Interp<'s> {
                             }
                         }
                     }
-                    (whole, changed.whole.contains(super::mutation::EXTERNAL))
+                    (whole, changes_module)
                 }
             }
         } else {
@@ -3495,6 +3550,9 @@ impl<'s> Interp<'s> {
         // An unknown result whose side effects are all known: the caller
         // may go on after a statement call.
         self.contained_unknown = matches!(r, Ok(None)) && !changes_args && !changes_module;
+        if matches!(r, Ok(None)) && !self.contained_unknown {
+            self.uncontained_invokes += 1;
+        }
         // A function of the analyzed code that stopped on its own, not
         // because of a deeper unknown call: a stub for the whole call can
         // fill it (a stub returns a value and changes nothing).
@@ -12900,21 +12958,35 @@ impl<'s> Interp<'s> {
             self.consumed_whole = Some(call.arguments.args[0].range());
         }
         self.consume_stack.push(whole);
+        let uncontained = self.uncontained_invokes;
         let v = self.call_inner(f, &id, call, depth);
         self.consume_stack.pop();
         self.consumed_whole = None;
         // `out.append(x)` with an unknown `x` (or an unmodeled mutation):
         // the receiver's contents are no longer known, so the function stops
         // at the next statement instead of reading stale contents.
+        // When the receiver can be found without running code, its state
+        // (and what it holds) is unknown instead, and the function stops
+        // only where it reads it.
         if matches!(v, Ok(None))
             && let Expr::Attribute(a) = call.func.as_ref()
             && MUTATING_METHODS.contains(&a.attr.id.as_str())
             && f.blocked.is_none()
         {
-            f.blocked = Some(format!(
+            let why = format!(
                 "{} changed a container with an unknown value; its contents are unknown",
                 f.module.text[call.func.range()].to_owned()
-            ));
+            );
+            // Not when a function it called may have changed other state.
+            let poisoned = self.uncontained_invokes == uncontained
+                && self
+                    .plain_receiver(f, &a.value)
+                    .is_some_and(|r| is_mutable(&r) && value::poison_all(&[r], &why));
+            if poisoned {
+                self.contained_unknown = true;
+            } else {
+                f.blocked = Some(why);
+            }
         }
         let prov = if self.stub_calls.last().is_some_and(|s| s.callsite == id)
             && v.as_ref().is_ok_and(|x| x.is_some())
@@ -12926,6 +12998,36 @@ impl<'s> Interp<'s> {
         self.last_call_stubbed = matches!(prov, Provenance::Stub);
         self.record(f, id, NodeKind::Callsite, label, &v, prov);
         v
+    }
+
+    /// The object `e` names, found without running code: a local, or an
+    /// attribute an object holds itself (no method or property of its
+    /// class has that name).
+    fn plain_receiver(&self, f: &Frame<'s>, e: &Expr) -> Option<Value> {
+        match e {
+            Expr::Name(n) if !f.cells.contains_key(n.id.as_str()) => {
+                f.env.get(n.id.as_str()).cloned().flatten()
+            }
+            Expr::Attribute(a) => match self.plain_receiver(f, &a.value)? {
+                Value::Object(o)
+                    if o.kind == value::ObjectKind::Plain
+                        && !self.snap.enums().is_custom(&o.class)
+                        && self
+                            .snap
+                            .enums()
+                            .find_method(&o.class, a.attr.as_str())
+                            .is_none() =>
+                {
+                    let attrs = o.attrs.quiet();
+                    attrs
+                        .iter()
+                        .find(|(k, _)| k == a.attr.as_str())
+                        .map(|(_, v)| v.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Builtins that read an iterable to its end at once.

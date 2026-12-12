@@ -985,6 +985,9 @@ fn run_side_unguarded(
                         .filter(|v| {
                             crate::languages::python::value::measure(v, eval::TRACE_VALUE_ITEMS)
                                 .is_ok()
+                                // State a callee that stopped may have
+                                // changed is not shown.
+                                && crate::languages::python::value::poisoned_in(v).is_none()
                         })
                         .map(typed)
                 })

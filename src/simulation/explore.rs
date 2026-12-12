@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::Result;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, Number, Operator, Stmt, StmtFunctionDef};
+use ruff_python_ast::{self as ast, Expr, Number, Operator, Stmt, StmtFunctionDef};
 
 use crate::languages::python::dates::{Date, DateTime, TimeDelta};
 use crate::languages::python::decimal::Dec;
@@ -2265,6 +2265,17 @@ fn dict_shapes(
     unique
 }
 
+/// The `for` clauses of a comprehension.
+fn comprehensions(e: &Expr) -> &[ast::Comprehension] {
+    match e {
+        Expr::ListComp(c) => &c.generators,
+        Expr::SetComp(c) => &c.generators,
+        Expr::DictComp(c) => &c.generators,
+        Expr::Generator(c) => &c.generators,
+        _ => &[],
+    }
+}
+
 fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
     struct Votes<'a> {
         param: &'a str,
@@ -2339,6 +2350,28 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                     {
                         self.list += 1;
                     }
+                    // `zip(p, q)`, `map(f, p)`, `filter(f, p)`: iterated.
+                    if matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "zip" | "map" | "filter" | "iter"))
+                        && c.arguments.args.iter().skip(usize::from(matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "map" | "filter")))).any(&is_param)
+                    {
+                        self.list += 1;
+                    }
+                    // `", ".join(p)`: a sequence of texts.
+                    if let Expr::Attribute(a) = c.func.as_ref()
+                        && a.attr.id.as_str() == "join"
+                        && matches!(a.value.as_ref(), Expr::StringLiteral(_))
+                        && c.arguments.args.first().is_some_and(&is_param)
+                    {
+                        self.list += 2;
+                    }
+                    // `f(**p)`: a mapping.
+                    if c.arguments
+                        .keywords
+                        .iter()
+                        .any(|k| k.arg.is_none() && is_param(&k.value))
+                    {
+                        self.dict += 2;
+                    }
                     // `os.path.join(root, p)`, `os.path.exists(p)`,
                     // `re.match(pattern, p)`: a path or a text.
                     if let Expr::Attribute(a) = c.func.as_ref()
@@ -2411,6 +2444,15 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                         }
                     }
                 }
+                // `[f(x) for x in p]`: iterated.
+                Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_)
+                    if comprehensions(expr).iter().any(|g| is_param(&g.iter)) =>
+                {
+                    self.list += 2;
+                }
+                // `f(*p)`: a sequence.
+                Expr::Starred(s) if is_param(&s.value) => self.list += 1,
+                Expr::YieldFrom(y) if is_param(&y.value) => self.list += 1,
                 Expr::Subscript(s) if is_param(&s.value) => {
                     match s.slice.as_ref() {
                         Expr::StringLiteral(_) => self.dict += 1,
@@ -2470,6 +2512,15 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                 && matches!(f.iter.as_ref(), Expr::Name(n) if n.id.as_str() == self.param)
             {
                 self.list += 2;
+            }
+            // `a, b = p`: unpacked.
+            if let Stmt::Assign(a) = stmt
+                && matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.param)
+                && a.targets
+                    .iter()
+                    .any(|t| matches!(t, Expr::Tuple(_) | Expr::List(_)))
+            {
+                self.list += 1;
             }
             walk_stmt(self, stmt);
         }
@@ -4897,6 +4948,34 @@ fn questions_differ(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inputs_iterated_or_unpacked_are_containers() {
+        let kind = |body: &str| {
+            let src = format!("def f(p, g):\n{body}\n");
+            let parsed = ruff_python_parser::parse_module(&src).unwrap();
+            let Stmt::FunctionDef(def) = &parsed.syntax().body[0] else {
+                unreachable!()
+            };
+            infer_from_usage(def, "p")
+        };
+        for body in [
+            "    return [x + 1 for x in p]",
+            "    return {k: 1 for k in p if k}",
+            "    return ', '.join(p)",
+            "    return list(zip(p, g))",
+            "    return sum(map(abs, p))",
+            "    a, b = p\n    return a + b",
+            "    return g(*p)",
+        ] {
+            assert_eq!(kind(body).as_deref(), Some("list:str"), "{body}");
+        }
+        assert_eq!(
+            kind("    return g(**p)").as_deref(),
+            Some(r#"dict:["str","str"]"#)
+        );
+        assert_eq!(kind("    return g(p)"), None);
+    }
 
     #[test]
     fn a_generator_that_raises_a_wrong_kind_error_counts_as_one() {

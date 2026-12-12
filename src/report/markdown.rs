@@ -181,10 +181,18 @@ fn secrets(out: &mut String, report: &AnalysisReport) {
     if list.is_empty() {
         return;
     }
+    let low = list.iter().filter(|f| f.confidence == "low").count();
     let _ = writeln!(
         out,
-        "#### Possible secrets added ({})\n\nValues are redacted. Remove them from the change and rotate them if they are real.\n",
-        list.len()
+        "#### Possible secrets added ({})\n\nValues are redacted. Remove them from the change and rotate them if they are real.{}\n",
+        list.len(),
+        if low > 0 {
+            format!(
+                " {low} of them are in tests, documentation or examples (`low` confidence, listed last), where values are more often made up."
+            )
+        } else {
+            String::new()
+        }
     );
     for f in list.iter().take(MAX_TABLE_ROWS) {
         let _ = writeln!(

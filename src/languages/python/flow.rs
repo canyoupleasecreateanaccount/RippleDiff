@@ -119,6 +119,46 @@ pub struct FunctionFlow {
     /// (see `fresh_return`); otherwise the flow stops at them, as at
     /// `escapes`.
     pub held_writes: Vec<HeldWrite>,
+    /// Reads of names that are not local to the function (module-level
+    /// names, or names of an enclosing function in a nested one).
+    pub global_reads: Vec<GlobalRead>,
+    /// Writes into module-level names: `CACHE[k] = v` or, with
+    /// `global X`, `X = v`. Linked to the reads of the name in the whole
+    /// code when they are all known (see `global_links` in the adapter);
+    /// an escape otherwise.
+    pub global_writes: Vec<GlobalWrite>,
+    /// Offsets of the reads of local names (for telling, with
+    /// `global_reads`, that every read of a module-level name is known).
+    pub local_loads: Vec<u32>,
+    /// Names local to the function: parameters and every name it binds.
+    pub locals: BTreeSet<String>,
+}
+
+/// A read of a name that is not local to the function.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GlobalRead {
+    pub name: String,
+    pub offset: u32,
+    /// The node that uses the value read, with the argument slot.
+    pub consumer: Option<String>,
+    pub slot: Option<String>,
+    /// The function declares the name `global`.
+    pub declared: bool,
+}
+
+/// A write into a module-level name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalWrite {
+    pub name: String,
+    /// The written value (`X = v`) or the write node (`CACHE[k] = v`).
+    pub node: String,
+    /// `global X; X = v` (otherwise an item of the object it holds).
+    pub rebind: bool,
+    /// A rebinding to a dict, list or set made there.
+    pub fresh: bool,
+    /// An assignment (not a method that adds items, `CACHE.append(v)`,
+    /// which was never an escape).
+    pub assigned: bool,
 }
 
 /// What a write through the first parameter writes into.
@@ -760,6 +800,126 @@ fn outer_names(body: &[Stmt]) -> BTreeSet<String> {
     d.0
 }
 
+/// Names a function body declares `global` (not those of nested
+/// functions or classes).
+fn global_names(body: &[Stmt]) -> BTreeSet<String> {
+    struct Declared(BTreeSet<String>);
+    impl<'a> ruff_python_ast::statement_visitor::StatementVisitor<'a> for Declared {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Global(g) => self.0.extend(g.names.iter().map(|n| n.id.to_string())),
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                _ => ruff_python_ast::statement_visitor::walk_stmt(self, stmt),
+            }
+        }
+    }
+    let mut d = Declared(BTreeSet::new());
+    ruff_python_ast::statement_visitor::StatementVisitor::visit_body(&mut d, body);
+    d.0
+}
+
+/// Names local to a function: its parameters and every name its body
+/// binds (assignment, loop and `with` targets, `except ... as`, imports,
+/// nested functions and classes, match captures, `:=`), except those it
+/// declares `global` or `nonlocal`. Names bound only in comprehensions
+/// and lambdas are not counted (their own scopes).
+pub(super) fn local_names(def: &StmtFunctionDef) -> BTreeSet<String> {
+    use ruff_python_ast::visitor::walk_stmt;
+    struct Bound(BTreeSet<String>);
+    impl<'a> Visitor<'a> for Bound {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::FunctionDef(f) => {
+                    self.0.insert(f.name.id.to_string());
+                    // Decorators and defaults run in this scope.
+                    for d in &f.decorator_list {
+                        self.visit_expr(&d.expression);
+                    }
+                }
+                Stmt::ClassDef(c) => {
+                    self.0.insert(c.name.id.to_string());
+                }
+                Stmt::Import(i) => {
+                    for a in &i.names {
+                        let bound = a.asname.as_ref().unwrap_or(&a.name);
+                        self.0
+                            .insert(bound.id.split('.').next().unwrap_or("").to_owned());
+                    }
+                }
+                Stmt::ImportFrom(i) => {
+                    for a in &i.names {
+                        self.0
+                            .insert(a.asname.as_ref().unwrap_or(&a.name).id.to_string());
+                    }
+                }
+                Stmt::Try(t) => {
+                    for h in &t.handlers {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
+                        if let Some(n) = &h.name {
+                            self.0.insert(n.id.to_string());
+                        }
+                    }
+                    walk_stmt(self, stmt);
+                }
+                Stmt::Match(m) => {
+                    for case in &m.cases {
+                        let mut found = PatternParts::default();
+                        found.visit(&case.pattern);
+                        self.0.extend(found.names.iter().map(|n| (*n).to_owned()));
+                    }
+                    walk_stmt(self, stmt);
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Name(n) if n.ctx != ExprContext::Load => {
+                    self.0.insert(n.id.to_string());
+                }
+                // Their own scopes (a `:=` in a comprehension binds here).
+                Expr::Lambda(_) => {}
+                Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
+                    let mut walrus = Walrus(BTreeSet::new());
+                    walk_expr(&mut walrus, expr);
+                    self.0.extend(walrus.0);
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    struct Walrus(BTreeSet<String>);
+    impl<'a> Visitor<'a> for Walrus {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Named(n) => {
+                    if let Expr::Name(t) = n.target.as_ref() {
+                        self.0.insert(t.id.to_string());
+                    }
+                    walk_expr(self, expr);
+                }
+                Expr::Lambda(_) => {}
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    let mut b = Bound(BTreeSet::new());
+    let p = &def.parameters;
+    for pd in p.posonlyargs.iter().chain(&p.args).chain(&p.kwonlyargs) {
+        b.0.insert(pd.parameter.name.id.to_string());
+    }
+    for v in p.vararg.iter().chain(p.kwarg.iter()) {
+        b.0.insert(v.name.id.to_string());
+    }
+    for s in &def.body {
+        b.visit_stmt(s);
+    }
+    for n in outer_names(&def.body) {
+        b.0.remove(&n);
+    }
+    b.0
+}
+
 struct Builder<'a> {
     symbol: &'a str,
     prefix: &'a str,
@@ -790,6 +950,13 @@ struct Builder<'a> {
     call_ids: std::collections::HashMap<TextRange, String>,
     /// Calls whose result a `return` gives (see `FunctionFlow::fresh_return`).
     returned_calls: Vec<TextRange>,
+    /// Definitions of names bound to what an attribute holds (`info =
+    /// im.info`): the attribute, and whether through the first parameter.
+    attr_alias: std::collections::HashMap<String, (String, bool)>,
+    /// Names the function declares `global` (not `nonlocal`).
+    globals: BTreeSet<String>,
+    /// Value nodes of a literal (`x = None`).
+    literals: BTreeSet<String>,
 }
 
 /// Outcome of a block: the state at its normal end (`None` if every path
@@ -894,17 +1061,64 @@ impl<'a> Builder<'a> {
         });
     }
 
+    /// A read of the name `n` (a load, or the target of `n += v`).
+    fn name_read(
+        &mut self,
+        n: &ruff_python_ast::ExprName,
+        consumer: Option<&str>,
+        slot: Option<String>,
+        state: &State,
+    ) {
+        let name = n.id.as_str();
+        let offset = n.range().start().to_u32();
+        match state.get(name) {
+            // A name declared `global` may be changed by any call too.
+            Some(defs) if self.globals.contains(name) => {
+                if let Some(c) = consumer {
+                    for d in defs.clone() {
+                        self.def_use(&d, c, slot.clone());
+                    }
+                }
+                self.flow.global_reads.push(GlobalRead {
+                    name: name.to_owned(),
+                    offset,
+                    consumer: consumer.map(str::to_owned),
+                    slot,
+                    declared: true,
+                });
+            }
+            Some(defs) => {
+                self.flow.local_loads.push(offset);
+                if let Some(c) = consumer {
+                    for d in defs.clone() {
+                        self.def_use(&d, c, slot.clone());
+                    }
+                }
+            }
+            // Not bound yet on this path, or bound only in a comprehension
+            // or lambda.
+            None if self.flow.locals.contains(name)
+                || (self.outer.contains(name) && !self.globals.contains(name)) =>
+            {
+                self.flow.local_loads.push(offset);
+            }
+            None => self.flow.global_reads.push(GlobalRead {
+                name: name.to_owned(),
+                offset,
+                consumer: consumer.map(str::to_owned),
+                slot,
+                declared: self.globals.contains(name),
+            }),
+        }
+    }
+
     /// Connect every value `expr` reads to `consumer` (if any), creating
     /// call nodes for calls inside it.
     fn uses(&mut self, expr: &Expr, consumer: Option<&str>, slot: Option<String>, state: &State) {
         match expr {
             Expr::Name(n) => {
-                if n.ctx == ExprContext::Load
-                    && let (Some(c), Some(defs)) = (consumer, state.get(n.id.as_str()))
-                {
-                    for d in defs.clone() {
-                        self.def_use(&d, c, slot.clone());
-                    }
+                if n.ctx == ExprContext::Load {
+                    self.name_read(n, consumer, slot, state);
                 }
             }
             Expr::Call(call) => {
@@ -1139,7 +1353,18 @@ impl<'a> Builder<'a> {
     fn bind(&mut self, target: &Expr, node: &str, state: &mut State) {
         match target {
             Expr::Name(n) => {
-                if self.outer.contains(n.id.as_str()) {
+                if self.globals.contains(n.id.as_str()) {
+                    // Followed to the reads of the name, or an escape (see
+                    // `global_links` in the adapter).
+                    self.flow.global_writes.push(GlobalWrite {
+                        name: n.id.to_string(),
+                        node: node.to_owned(),
+                        rebind: true,
+                        fresh: self.containers.get(node) == Some(&Fresh::Builtin)
+                            || self.literals.contains(node),
+                        assigned: true,
+                    });
+                } else if self.outer.contains(n.id.as_str()) {
                     self.flow.incomplete.insert(GLOBAL_WRITE.into());
                     self.flow.escapes.insert(node.to_owned());
                 }
@@ -1178,10 +1403,27 @@ impl<'a> Builder<'a> {
                     // reads of the attribute by name are all its readers is
                     // decided with the whole code (see `self_attributes` in
                     // the adapter).
+                    let mut via_self = false;
                     let named = match target {
                         Expr::Attribute(a) => Some((a.attr.to_string(), WriteInto::Attribute)),
                         Expr::Subscript(s) => match s.value.as_ref() {
                             Expr::Attribute(a) => Some((a.attr.to_string(), WriteInto::Object)),
+                            // `info = im.info; info[k] = v`: as `im.info[k] = v`.
+                            Expr::Name(n) => match self.alias_of(n.id.as_str(), state) {
+                                Some((attr, through_self)) => {
+                                    via_self = through_self;
+                                    // Later reads of the name see it too.
+                                    let w = self.expr_node(target, self.snippet(target.range()));
+                                    self.def_use(node, &w, None);
+                                    self.attr_alias
+                                        .insert(w.clone(), (attr.clone(), through_self));
+                                    if let Some(defs) = state.get_mut(n.id.as_str()) {
+                                        defs.insert(w);
+                                    }
+                                    Some((attr, WriteInto::Object))
+                                }
+                                None => None,
+                            },
                             _ => None,
                         },
                         _ => None,
@@ -1194,16 +1436,46 @@ impl<'a> Builder<'a> {
                         },
                         _ => None,
                     };
-                    match named {
-                        Some((attr, into)) => self.flow.self_writes.push(SelfWrite {
+                    // `CACHE[k] = v` on a module-level name.
+                    let global = match target {
+                        Expr::Subscript(s) => match s.value.as_ref() {
+                            Expr::Name(n)
+                                if named.is_none()
+                                    && (self.globals.contains(n.id.as_str())
+                                        || (state.get(n.id.as_str()).is_none()
+                                            && !self.flow.locals.contains(n.id.as_str())
+                                            && !self.outer.contains(n.id.as_str()))) =>
+                            {
+                                Some(n.id.to_string())
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match (named, global) {
+                        (Some((attr, into)), _) => self.flow.self_writes.push(SelfWrite {
                             attr,
                             node: node.to_owned(),
                             into,
                             assigned: true,
-                            via_self: false,
+                            via_self,
                             param,
                         }),
-                        None => {
+                        (None, Some(name)) => {
+                            let w = self.expr_node(target, self.snippet(target.range()));
+                            self.def_use(node, &w, None);
+                            if let Some(k) = key {
+                                self.uses(k, Some(&w), None, state);
+                            }
+                            self.flow.global_writes.push(GlobalWrite {
+                                name,
+                                node: w,
+                                rebind: false,
+                                fresh: false,
+                                assigned: true,
+                            });
+                        }
+                        (None, None) => {
                             self.flow.incomplete.insert(ATTRIBUTE_WRITE.into());
                             self.flow.escapes.insert(node.to_owned());
                         }
@@ -1320,6 +1592,35 @@ impl<'a> Builder<'a> {
 
     /// `node` holds what the call `value` returns (`d = f(x)`,
     /// `d = await f(x)`).
+    /// `info = im.info`: the name holds what the attribute holds (see
+    /// `attr_alias`).
+    fn note_attr_alias(&mut self, value: &Expr, node: &str, state: &State) {
+        if let Expr::Attribute(a) = value {
+            let via_self = self.is_self(&a.value, state);
+            self.attr_alias
+                .insert(node.to_owned(), (a.attr.to_string(), via_self));
+        }
+    }
+
+    /// The attribute every definition of `name` here holds the object of
+    /// (see `attr_alias`), and whether through the first parameter.
+    fn alias_of(&self, name: &str, state: &State) -> Option<(String, bool)> {
+        if self.outer.contains(name) || self.captured.contains(name) {
+            return None;
+        }
+        let defs = state.get(name)?;
+        let mut found: Option<(String, bool)> = None;
+        for d in defs {
+            let a = self.attr_alias.get(d)?;
+            match &found {
+                None => found = Some(a.clone()),
+                Some(f) if f == a => {}
+                Some(_) => return None,
+            }
+        }
+        found
+    }
+
     fn hold_call_result(&mut self, value: &Expr, node: &str) {
         if fresh_kind(value).is_some() {
             return;
@@ -1662,9 +1963,13 @@ impl<'a> Builder<'a> {
                         };
                         self.containers.insert(id.clone(), k);
                     }
+                    if is_literal(&a.value) {
+                        self.literals.insert(id.clone());
+                    }
                     self.uses(&a.value, Some(&id), None, &s);
                     if let [Expr::Name(_)] = a.targets.as_slice() {
                         self.hold_call_result(&a.value, &id);
+                        self.note_attr_alias(&a.value, &id, &s);
                     }
                     for t in &a.targets {
                         self.bind(t, &id, &mut s);
@@ -1679,6 +1984,7 @@ impl<'a> Builder<'a> {
                         self.uses(v, Some(&id), None, &s);
                         if let Expr::Name(_) = a.target.as_ref() {
                             self.hold_call_result(v, &id);
+                            self.note_attr_alias(v, &id, &s);
                         }
                         self.bind(&a.target, &id, &mut s);
                     }
@@ -1706,6 +2012,10 @@ impl<'a> Builder<'a> {
                     }
                     self.uses(&a.value, Some(&id), None, &s);
                     self.uses(&a.target, Some(&id), None, &s);
+                    // `n += v` reads `n` too.
+                    if let Expr::Name(n) = a.target.as_ref() {
+                        self.name_read(n, Some(&id), None, &s);
+                    }
                     // `self.total += v` reads the attribute too.
                     if let Expr::Attribute(t) = a.target.as_ref() {
                         self.flow.attr_reads.insert(AttrRead {
@@ -1749,8 +2059,25 @@ impl<'a> Builder<'a> {
                                 via_self: true,
                                 param: None,
                             });
-                        } else {
-                            self.container_write(&e.value, &a.value, &[], &reads, &mut s);
+                        } else if !self.container_write(&e.value, &a.value, &[], &reads, &mut s)
+                            && let Expr::Name(n) = a.value.as_ref()
+                            && (self.globals.contains(n.id.as_str())
+                                || (!s.contains_key(n.id.as_str())
+                                    && !self.flow.locals.contains(n.id.as_str())
+                                    && !self.outer.contains(n.id.as_str())))
+                        {
+                            // `CACHE.append(v)` on a module-level name.
+                            let w = self.expr_node(&e.value, self.snippet(e.value.range()));
+                            for r in &reads {
+                                self.uses(r, Some(&w), None, &s);
+                            }
+                            self.flow.global_writes.push(GlobalWrite {
+                                name: n.id.to_string(),
+                                node: w,
+                                rebind: false,
+                                fresh: false,
+                                assigned: false,
+                            });
                         }
                     }
                 }
@@ -1969,6 +2296,15 @@ impl<'a> Builder<'a> {
                         if let Expr::Name(n) = t {
                             s.remove(n.id.as_str());
                         } else {
+                            // `del self.cache[key]` reads `self.cache`.
+                            match t {
+                                Expr::Subscript(x) => {
+                                    self.uses(&x.value, None, None, &s);
+                                    self.uses(&x.slice, None, None, &s);
+                                }
+                                Expr::Attribute(x) => self.uses(&x.value, None, None, &s),
+                                _ => {}
+                            }
                             self.flow.incomplete.insert(DELETE.into());
                         }
                     }
@@ -2130,7 +2466,11 @@ pub(super) fn build(
         held: std::collections::HashMap::new(),
         call_ids: std::collections::HashMap::new(),
         returned_calls: Vec::new(),
+        attr_alias: std::collections::HashMap::new(),
+        globals: global_names(&def.body),
+        literals: BTreeSet::new(),
     };
+    b.flow.locals = local_names(def);
     b.flow.fresh_return = Some(BTreeSet::new());
     let mut state = State::new();
     let p = &def.parameters;
@@ -2336,7 +2676,18 @@ mod tests {
 
     #[test]
     fn unsupported_writes_are_incomplete() {
-        let f = flow_of("def f(x):\n    CONFIG[0] = x\n    return x\n");
+        // An item of a module-level name: left to the adapter, which
+        // follows it to the reads of the name or makes it an escape.
+        let f = flow_of("def f(x):\n    CONFIG[0] = x\n    CONFIG.append(x)\n    return x\n");
+        assert!(f.incomplete.is_empty(), "{:?}", f.incomplete);
+        assert!(f.escapes.is_empty(), "{:?}", f.escapes);
+        let writes: Vec<(&str, bool, bool)> = f
+            .global_writes
+            .iter()
+            .map(|w| (w.name.as_str(), w.rebind, w.assigned))
+            .collect();
+        assert_eq!(writes, [("CONFIG", false, true), ("CONFIG", false, false)]);
+        let f = flow_of("def f(x):\n    x.items()[0] = x\n    return x\n");
         assert!(
             f.incomplete
                 .iter()
@@ -2602,7 +2953,24 @@ mod tests {
 
     #[test]
     fn global_and_nonlocal_writes_escape_and_reads_are_not_gaps() {
+        // A `global` name: its writes and reads are left to the adapter.
         let f = flow_of("def f(x):\n    global TOTAL\n    TOTAL = x + 1\n    return TOTAL\n");
+        assert!(f.incomplete.is_empty(), "{:?}", f.incomplete);
+        assert!(f.escapes.is_empty(), "{:?}", f.escapes);
+        assert_eq!(f.global_writes.len(), 1);
+        assert!(f.global_writes[0].rebind);
+        assert!(
+            f.global_reads
+                .iter()
+                .any(|r| r.name == "TOTAL" && r.declared)
+        );
+        let f = flow_of("def f(x):\n    global TOTAL\n    return TOTAL + x\n");
+        assert!(f.incomplete.is_empty(), "{:?}", f.incomplete);
+        // A `nonlocal` name stays an escape.
+        let f =
+            flow_of("def f(x):\n    def g():\n        nonlocal x\n        x = 1\n    return x\n");
+        assert!(f.incomplete.is_empty(), "{:?}", f.incomplete);
+        let f = flow_of("def f(x):\n    nonlocal y\n    y = x\n    return x\n");
         assert_eq!(
             f.incomplete,
             BTreeSet::from([GLOBAL_WRITE.to_owned()]),
@@ -2610,8 +2978,12 @@ mod tests {
             f.incomplete
         );
         assert_eq!(f.escapes.len(), 1);
-        let f = flow_of("def f(x):\n    global TOTAL\n    return TOTAL + x\n");
-        assert!(f.incomplete.is_empty(), "{:?}", f.incomplete);
+        // Locals are not global reads; names read before they are bound
+        // here are not either.
+        let f =
+            flow_of("def f(x):\n    y = LIMIT + x\n    if x:\n        z = 1\n    return z + y\n");
+        let reads: Vec<&str> = f.global_reads.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(reads, ["LIMIT"]);
         // A nested function's declaration is its own.
         let f = flow_of(
             "def f(x):\n    total = 0\n    def add(v):\n        nonlocal total\n        total += v\n    total = x\n    return total\n",

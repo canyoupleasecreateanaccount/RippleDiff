@@ -1610,21 +1610,41 @@ fn scan_changed_files(
     }
     let (secrets, more_secrets) = scan::secrets::scan(&changed.files);
     if !secrets.is_empty() {
+        let low = secrets.iter().filter(|f| f.confidence == "low").count();
+        let more = if more_secrets > 0 {
+            format!(
+                ", {more_secrets} past the first {} not listed",
+                scan::secrets::MAX_FINDINGS
+            )
+        } else {
+            String::new()
+        };
+        let (severity, message) = if low == secrets.len() {
+            (
+                Severity::Info,
+                format!(
+                    "{} possible secret(s) on lines the change adds to tests, documentation or examples (see `secrets`; values redacted){more}",
+                    low + more_secrets
+                ),
+            )
+        } else {
+            (
+                Severity::Warning,
+                format!(
+                    "{} possible secret(s) on lines the change adds (see `secrets`; values redacted){}{more}",
+                    secrets.len() - low,
+                    if low > 0 {
+                        format!(", and {low} in tests, documentation or examples")
+                    } else {
+                        String::new()
+                    }
+                ),
+            )
+        };
         diagnostics.push(Diagnostic {
             code: "RD601",
-            severity: Severity::Warning,
-            message: format!(
-                "{} possible secret(s) on lines the change adds (see `secrets`; values redacted){}",
-                secrets.len() + more_secrets,
-                if more_secrets > 0 {
-                    format!(
-                        ", {more_secrets} past the first {} not listed",
-                        scan::secrets::MAX_FINDINGS
-                    )
-                } else {
-                    String::new()
-                }
-            ),
+            severity,
+            message,
             snapshot: None,
             path: None,
         });
@@ -1817,10 +1837,26 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
         println!("Configuration changes: {}", parts.join(", "));
     }
     if !report.secrets.is_empty() {
-        println!(
-            "Possible secrets added: {} (redacted; see summary.md)",
-            report.secrets.len()
-        );
+        let low = report
+            .secrets
+            .iter()
+            .filter(|f| f.confidence == "low")
+            .count();
+        let high = report.secrets.len() - low;
+        if high > 0 {
+            println!(
+                "Possible secrets added: {high} (redacted; see summary.md){}",
+                if low > 0 {
+                    format!(", and {low} in tests, documentation or examples")
+                } else {
+                    String::new()
+                }
+            );
+        } else {
+            println!(
+                "Possible secrets added in tests, documentation or examples: {low} (redacted; see summary.md)"
+            );
+        }
         for f in report.secrets.iter().take(5) {
             println!("  {}:{} {} ({})", f.path, f.line, f.kind, f.redacted);
         }

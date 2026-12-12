@@ -33,6 +33,8 @@ pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub use crate::error::InputError;
 
+pub mod patch;
+
 /// A path that names nothing, for settings that must not point at a file.
 const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
@@ -201,7 +203,18 @@ fn safe_relative(path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-pub fn export_python(repo: &Path, sha: &str) -> Result<Snapshot> {
+/// One entry of a commit's tree.
+struct TreeEntry {
+    mode: String,
+    kind: String,
+    object: String,
+    /// `None` when Git could not tell (the object is not here).
+    size: Option<u64>,
+    path: String,
+}
+
+/// Every entry of the tree of `sha`, files of subdirectories included.
+fn list_tree(repo: &Path, sha: &str) -> Result<Vec<TreeEntry>> {
     let listing = git_command(repo)
         .args([
             "ls-tree",
@@ -228,8 +241,7 @@ pub fn export_python(repo: &Path, sha: &str) -> Result<Snapshot> {
         }
         bail!("git ls-tree {sha}: {}", stderr.trim());
     }
-    let mut stats = ExportStats::default();
-    let mut wanted: Vec<(String, String)> = Vec::new();
+    let mut entries = Vec::new();
     for entry in listing.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         let entry = String::from_utf8_lossy(entry);
         let Some((meta, path)) = entry.split_once('\t') else {
@@ -239,40 +251,52 @@ pub fn export_python(repo: &Path, sha: &str) -> Result<Snapshot> {
         let [mode, kind, object, size] = fields.as_slice() else {
             continue;
         };
-        if !path.ends_with(".py") {
-            continue;
-        }
-        stats.objects.insert(path.to_owned(), (*object).to_owned());
-        let reason = match (*mode, *kind) {
-            ("120000", _) => Some("symbolic link (not followed)".to_owned()),
-            (_, "commit") => Some("submodule (not traversed)".to_owned()),
-            (_, "blob") => match size.parse::<u64>() {
-                // Git prints `BAD` for the size of an object it cannot read.
-                Err(_) => {
-                    return Err(missing_objects(
-                        sha,
-                        &format!("the content of {path} (object {object}) is missing"),
-                    ));
-                }
-                Ok(size) if size > MAX_FILE_BYTES => {
-                    Some(format!("larger than {MAX_FILE_BYTES} bytes"))
-                }
-                Ok(_) if safe_relative(path).is_none() => Some("unsafe path".to_owned()),
-                Ok(_) => None,
-            },
-            _ => Some(format!("unsupported tree entry {kind}")),
-        };
-        match reason {
-            Some(r) => stats.skipped.push((path.to_owned(), r)),
-            None => wanted.push((object.to_string(), path.to_owned())),
-        }
+        entries.push(TreeEntry {
+            mode: (*mode).to_owned(),
+            kind: (*kind).to_owned(),
+            object: (*object).to_owned(),
+            // Git prints `-` for the size of a submodule and `BAD` for an
+            // object it cannot read.
+            size: size.parse().ok(),
+            path: path.to_owned(),
+        });
     }
-    wanted.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(entries)
+}
 
-    let dir = tempfile::Builder::new()
-        .prefix("ripplediff-")
-        .tempdir()
-        .context("cannot create temporary directory")?;
+/// Why an entry is not read as a file, if it is not.
+fn not_read(e: &TreeEntry, sha: &str) -> Result<Option<String>> {
+    Ok(match (e.mode.as_str(), e.kind.as_str()) {
+        ("120000", _) => Some("symbolic link (not followed)".to_owned()),
+        (_, "commit") => Some("submodule (not traversed)".to_owned()),
+        (_, "blob") => match e.size {
+            None => {
+                return Err(missing_objects(
+                    sha,
+                    &format!("the content of {} (object {}) is missing", e.path, e.object),
+                ));
+            }
+            Some(size) if size > MAX_FILE_BYTES => {
+                Some(format!("larger than {MAX_FILE_BYTES} bytes"))
+            }
+            Some(_) if safe_relative(&e.path).is_none() => Some("unsafe path".to_owned()),
+            Some(_) => None,
+        },
+        (_, kind) => Some(format!("unsupported tree entry {kind}")),
+    })
+}
+
+/// Read the blobs `wanted` (object, path) of `sha` with one
+/// `git cat-file --batch`, giving each one's content to `sink` in order.
+fn read_blobs(
+    repo: &Path,
+    sha: &str,
+    wanted: &[(String, String)],
+    mut sink: impl FnMut(&str, Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    if wanted.is_empty() {
+        return Ok(());
+    }
     let mut child = git_command(repo)
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
@@ -289,8 +313,7 @@ pub fn export_python(repo: &Path, sha: &str) -> Result<Snapshot> {
         .collect();
     let writer = std::thread::spawn(move || stdin.write_all(requests.as_bytes()));
     let mut reader = BufReader::new(child.stdout.take().context("git stdout")?);
-    let mut files = Vec::new();
-    for (object, path) in &wanted {
+    for (object, path) in wanted {
         let mut header = String::new();
         reader.read_line(&mut header)?;
         let parts: Vec<&str> = header.split_whitespace().collect();
@@ -316,13 +339,7 @@ pub fn export_python(repo: &Path, sha: &str) -> Result<Snapshot> {
         reader.read_exact(&mut content)?;
         let mut newline = [0u8; 1];
         reader.read_exact(&mut newline)?;
-        let rel = safe_relative(path).expect("checked above");
-        let target = dir.path().join(&rel);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&target, &content)?;
-        files.push(path.clone());
+        sink(path, content)?;
     }
     writer
         .join()
@@ -331,6 +348,39 @@ pub fn export_python(repo: &Path, sha: &str) -> Result<Snapshot> {
     if !status.success() {
         bail!("git cat-file failed");
     }
+    Ok(())
+}
+
+pub fn export_python(repo: &Path, sha: &str) -> Result<Snapshot> {
+    let mut stats = ExportStats::default();
+    let mut wanted: Vec<(String, String)> = Vec::new();
+    for e in list_tree(repo, sha)? {
+        if !e.path.ends_with(".py") {
+            continue;
+        }
+        stats.objects.insert(e.path.clone(), e.object.clone());
+        match not_read(&e, sha)? {
+            Some(r) => stats.skipped.push((e.path, r)),
+            None => wanted.push((e.object, e.path)),
+        }
+    }
+    wanted.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let dir = tempfile::Builder::new()
+        .prefix("ripplediff-")
+        .tempdir()
+        .context("cannot create temporary directory")?;
+    let mut files = Vec::new();
+    read_blobs(repo, sha, &wanted, |path, content| {
+        let rel = safe_relative(path).expect("checked above");
+        let target = dir.path().join(&rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&target, &content)?;
+        files.push(path.to_owned());
+        Ok(())
+    })?;
     stats.python_files = files.len() as u64;
     Ok(Snapshot {
         sha: sha.to_owned(),
@@ -338,6 +388,281 @@ pub fn export_python(repo: &Path, sha: &str) -> Result<Snapshot> {
         files,
         stats,
     })
+}
+
+/// At most this many changed files are read for the scans of
+/// `changed_files` (secrets, configuration); the rest are counted.
+pub const MAX_SCANNED_FILES: usize = 2_000;
+
+/// A file of any kind that the comparison changed, as text. `None` for
+/// the side that does not have it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// Changed text files and why the others were left out.
+#[derive(Debug, Default)]
+pub struct ChangedFiles {
+    pub files: Vec<ChangedFile>,
+    /// (path, reason) of changed files not read: binary, too large, a
+    /// link, past `MAX_SCANNED_FILES`.
+    pub skipped: Vec<(String, String)>,
+}
+
+/// Text of a blob, or why it is not text.
+fn as_text(content: Vec<u8>) -> std::result::Result<String, &'static str> {
+    if content.contains(&0) {
+        return Err("binary");
+    }
+    String::from_utf8(content).map_err(|_| "not UTF-8 text")
+}
+
+/// The files, of every kind, that differ between `base` and `head`: their
+/// text on each side. Read from the object store like the snapshots.
+pub fn changed_files(repo: &Path, base: &str, head: &str) -> Result<ChangedFiles> {
+    let before = list_tree(repo, base)?;
+    let after = list_tree(repo, head)?;
+    let objects = |entries: &[TreeEntry]| -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|e| (e.path.clone(), e.object.clone()))
+            .collect()
+    };
+    let (old, new) = (objects(&before), objects(&after));
+    let changed: std::collections::BTreeSet<&String> = old
+        .keys()
+        .chain(new.keys())
+        .filter(|p| old.get(*p) != new.get(*p))
+        .collect();
+    let mut out = ChangedFiles::default();
+    let mut read: BTreeMap<String, ChangedFile> = BTreeMap::new();
+    for path in &changed {
+        if read.len() >= MAX_SCANNED_FILES {
+            out.skipped.push((
+                (*path).clone(),
+                format!("more than {MAX_SCANNED_FILES} changed files"),
+            ));
+            continue;
+        }
+        read.insert(
+            (*path).clone(),
+            ChangedFile {
+                path: (*path).clone(),
+                before: None,
+                after: None,
+            },
+        );
+    }
+    for (sha, entries, after_side) in [(base, &before, false), (head, &after, true)] {
+        let mut wanted = Vec::new();
+        for e in entries.iter().filter(|e| read.contains_key(&e.path)) {
+            match not_read(e, sha) {
+                Ok(None) => wanted.push((e.object.clone(), e.path.clone())),
+                Ok(Some(reason)) => out.skipped.push((e.path.clone(), reason)),
+                Err(e) => return Err(e),
+            }
+        }
+        read_blobs(repo, sha, &wanted, |path, content| {
+            match as_text(content) {
+                Ok(text) => {
+                    if let Some(f) = read.get_mut(path) {
+                        if after_side {
+                            f.after = Some(text);
+                        } else {
+                            f.before = Some(text);
+                        }
+                    }
+                }
+                Err(reason) => out.skipped.push((path.to_owned(), reason.to_owned())),
+            }
+            Ok(())
+        })?;
+    }
+    let skipped: std::collections::BTreeSet<String> =
+        out.skipped.iter().map(|(p, _)| p.clone()).collect();
+    out.files = read
+        .into_values()
+        .filter(|f| !skipped.contains(&f.path) && (f.before.is_some() || f.after.is_some()))
+        .collect();
+    out.skipped.sort();
+    out.skipped.dedup();
+    Ok(out)
+}
+
+/// The text of the files `paths` in `sha` (those that are there and are
+/// text), for a patch to change.
+pub fn read_files(
+    repo: &Path,
+    sha: &str,
+    paths: &std::collections::BTreeSet<String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut wanted = Vec::new();
+    for e in list_tree(repo, sha)? {
+        if paths.contains(&e.path) && not_read(&e, sha)?.is_none() {
+            wanted.push((e.object, e.path));
+        }
+    }
+    let mut out = BTreeMap::new();
+    read_blobs(repo, sha, &wanted, |path, content| {
+        if let Ok(text) = as_text(content) {
+            out.insert(path.to_owned(), text);
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// A 40-hex digest of `parts`, in place of a commit id for a snapshot that
+/// is not a commit (a patch applied to one).
+pub fn digest(parts: &[&[u8]]) -> String {
+    let mut out = String::new();
+    for seed in [
+        0xcbf2_9ce4_8422_2325u64,
+        0x8422_2325_cbf2_9ce4,
+        0x9e37_79b9_7f4a_7c15,
+    ] {
+        let mut h = seed;
+        for part in parts {
+            for b in part.iter().chain(&[0xff]) {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        out.push_str(&format!("{h:016x}"));
+    }
+    out.truncate(40);
+    out
+}
+
+/// The snapshot `base` with `patch` applied, as a snapshot of its own
+/// (`id` in place of a commit), and every file the patch changes, of any
+/// kind, as text for the scans. Files of other kinds are read from `sha`
+/// (the commit of `base`).
+///
+/// A patch that does not apply to a Python file is an input error; one
+/// that does not apply to another file, or changes a binary file, leaves
+/// that file out of the scans.
+pub fn apply_patch(
+    repo: &Path,
+    base: &Snapshot,
+    patch: &[patch::FilePatch],
+    id: &str,
+) -> Result<(Snapshot, ChangedFiles)> {
+    let py = |p: &Option<String>| p.as_deref().is_some_and(|p| p.ends_with(".py"));
+    let other: std::collections::BTreeSet<String> = patch
+        .iter()
+        .filter(|f| !py(&f.old))
+        .filter_map(|f| f.old.clone())
+        .collect();
+    let other_text = if other.is_empty() {
+        BTreeMap::new()
+    } else {
+        read_files(repo, &base.sha, &other)?
+    };
+    let skipped: BTreeMap<&str, &str> = base
+        .stats
+        .skipped
+        .iter()
+        .map(|(p, r)| (p.as_str(), r.as_str()))
+        .collect();
+    let removed: std::collections::BTreeSet<&str> =
+        patch.iter().filter_map(|f| f.old.as_deref()).collect();
+    let dir = tempfile::Builder::new()
+        .prefix("ripplediff-")
+        .tempdir()
+        .context("cannot create temporary directory")?;
+    let write = |path: &str, content: &[u8]| -> Result<()> {
+        let rel = safe_relative(path).ok_or_else(|| InputError(format!("unsafe path {path:?}")))?;
+        let target = dir.path().join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&target, content)?;
+        Ok(())
+    };
+    let mut files: Vec<String> = Vec::new();
+    for f in &base.files {
+        if !removed.contains(f.as_str()) {
+            write(f, &std::fs::read(base.dir.path().join(f))?)?;
+            files.push(f.clone());
+        }
+    }
+    let mut stats = ExportStats {
+        python_files: 0,
+        skipped: base
+            .stats
+            .skipped
+            .iter()
+            .filter(|(p, _)| !removed.contains(p.as_str()))
+            .cloned()
+            .collect(),
+        objects: base.stats.objects.clone(),
+    };
+    let mut changed = ChangedFiles::default();
+    for f in patch {
+        let path = f.path().to_owned();
+        let python = py(&f.old) || py(&f.new);
+        let old_text: Option<String> = match &f.old {
+            None => None,
+            Some(o) if o.ends_with(".py") => {
+                if let Some(reason) = skipped.get(o.as_str()) {
+                    return Err(InputError(format!(
+                        "the patch changes {o}, which RippleDiff does not read ({reason})"
+                    ))
+                    .into());
+                }
+                Some(
+                    std::fs::read_to_string(base.dir.path().join(o)).map_err(|_| {
+                        InputError(format!(
+                            "the patch changes {o}, which the base commit does not have"
+                        ))
+                    })?,
+                )
+            }
+            Some(o) => other_text.get(o).cloned(),
+        };
+        let applied = match patch::apply(old_text.as_deref(), f) {
+            Ok(a) => a,
+            Err(e) if python => return Err(e),
+            Err(e) => {
+                changed.skipped.push((path, format!("{e:#}")));
+                continue;
+            }
+        };
+        if let Some(o) = &f.old {
+            stats.objects.remove(o);
+        }
+        if let (Some(n), Some(text)) = (&f.new, &applied)
+            && n.ends_with(".py")
+        {
+            write(n, text.as_bytes())?;
+            files.push(n.clone());
+            stats
+                .objects
+                .insert(n.clone(), format!("patch:{}", digest(&[text.as_bytes()])));
+        }
+        changed.files.push(ChangedFile {
+            path,
+            before: old_text,
+            after: applied,
+        });
+    }
+    files.sort();
+    files.dedup();
+    stats.python_files = files.len() as u64;
+    changed.files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((
+        Snapshot {
+            sha: id.to_owned(),
+            dir,
+            files,
+            stats,
+        },
+        changed,
+    ))
 }
 
 #[cfg(test)]

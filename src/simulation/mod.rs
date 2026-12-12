@@ -1375,6 +1375,8 @@ fn paired(
         && !funcs::same_outside_accesses(
             b.external_log.as_deref(),
             a.external_log.as_deref(),
+            x,
+            y,
             before,
             after,
         )

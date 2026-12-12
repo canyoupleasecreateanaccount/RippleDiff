@@ -16,6 +16,8 @@ const MAX_NAMES: usize = 6;
 const MAX_NOTES: usize = 3;
 /// Most nodes per Mermaid diagram.
 const MAX_DIAGRAM_NODES: usize = 12;
+/// Most rows of the configuration and secrets lists.
+const MAX_TABLE_ROWS: usize = 25;
 
 fn code(text: &str) -> String {
     let clean: String = text
@@ -136,6 +138,75 @@ fn diagram(report: &AnalysisReport, set: &ChangeSet) -> String {
     lines.join("\n")
 }
 
+/// Rows of a table: the value text in a code span, `|` escaped.
+fn cell(text: &str) -> String {
+    code(text).replace('|', "\\|")
+}
+
+/// Configuration the change makes different (`config_changes`).
+fn configuration(out: &mut String, report: &AnalysisReport) {
+    let list = &report.config_changes;
+    if list.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "#### Configuration changes\n");
+    let _ = writeln!(out, "| Kind | Where | Key | Before | After | |");
+    let _ = writeln!(out, "|---|---|---|---|---|---|");
+    let show = |v: &Option<String>| v.as_deref().map_or("—".to_owned(), cell);
+    for c in list.iter().take(MAX_TABLE_ROWS) {
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} | {} | {} |",
+            format!("{:?}", c.category).to_lowercase(),
+            cell(&format!("{} ({})", c.resource, c.path)),
+            cell(&c.key),
+            show(&c.before),
+            show(&c.after),
+            c.change
+        );
+    }
+    if list.len() > MAX_TABLE_ROWS {
+        let _ = writeln!(
+            out,
+            "\n{} more in `analysis.json`.",
+            list.len() - MAX_TABLE_ROWS
+        );
+    }
+    out.push('\n');
+}
+
+/// Possible secrets on added lines (`secrets`), redacted.
+fn secrets(out: &mut String, report: &AnalysisReport) {
+    let list = &report.secrets;
+    if list.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "#### Possible secrets added ({})\n\nValues are redacted. Remove them from the change and rotate them if they are real.\n",
+        list.len()
+    );
+    for f in list.iter().take(MAX_TABLE_ROWS) {
+        let _ = writeln!(
+            out,
+            "- {}:{} {} ({} confidence): {}",
+            code(&f.path),
+            f.line,
+            code(&f.kind),
+            f.confidence,
+            code(&f.redacted)
+        );
+    }
+    if list.len() > MAX_TABLE_ROWS {
+        let _ = writeln!(
+            out,
+            "- {} more in `analysis.json`.",
+            list.len() - MAX_TABLE_ROWS
+        );
+    }
+    out.push('\n');
+}
+
 pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
     let c = &report.comparison;
     let mut out = String::new();
@@ -144,7 +215,14 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
         out,
         "Base {} → head {} ({})  ",
         code(&c.base_sha[..c.base_sha.len().min(12)]),
-        code(&c.head_sha[..c.head_sha.len().min(12)]),
+        match &c.patch {
+            Some(p) => format!(
+                "{} (patch {})",
+                code(&c.head_sha[..c.head_sha.len().min(12)]),
+                code(p)
+            ),
+            None => code(&c.head_sha[..c.head_sha.len().min(12)]),
+        },
         match c.mode {
             crate::model::ComparisonMode::MergeBase => "merge-base",
             crate::model::ComparisonMode::Direct => "direct",
@@ -346,6 +424,8 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
         }
         let _ = writeln!(out, "\n{}\n", diagram(report, set));
     }
+    configuration(&mut out, report);
+    secrets(&mut out, report);
     if !report.call_changes.is_empty() {
         let added = report
             .call_changes

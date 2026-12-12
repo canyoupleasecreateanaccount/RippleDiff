@@ -4396,6 +4396,30 @@ fn explore_round(
         };
         let stub_guess =
             wrong_stub(&run.before, &used_before) || wrong_stub(&run.after, &used_after);
+        // Where both versions do the same with these values (return the
+        // same value or raise the same exception, through the same
+        // branches), assumptions that may not fit both runs made no
+        // difference: whatever the outside values really are, inputs like
+        // these behave the same. A difference still needs both runs to
+        // stand on the same assumptions.
+        let agree = !run.comparisons.iter().any(|c| {
+            (c.kind == NodeKind::Condition && c.comparison == Comparison3::Different)
+                || c.status_changed
+        }) && ((returned && run.result.comparison == Comparison3::Same)
+            || (run.before.status == RunStatus::Error
+                && run.after.status == RunStatus::Error
+                && run
+                    .before
+                    .reason
+                    .as_deref()
+                    .map(|r| r.split(':').next().unwrap_or(r))
+                    == run
+                        .after
+                        .reason
+                        .as_deref()
+                        .map(|r| r.split(':').next().unwrap_or(r))));
+        let unpaired_stubs = unpaired_stubs && !agree;
+        let unpaired_questions = unpaired_questions && !agree;
         let incomplete = !same_build_error
             && (unpaired_stubs
                 || unpaired_questions
@@ -4467,7 +4491,7 @@ fn explore_round(
                     "a generated stub value of the wrong kind: an attribute was looked up on a number or None that a stubbed call returned"
                 } else if unpaired_stubs {
                     "the versions call different functions outside the analyzed code, so generated stub values do not fit both"
-                } else if replaced || renamed {
+                } else if unpaired_questions && (replaced || renamed) {
                     "the versions ask about different values from outside the analyzed code"
                 } else if unpaired_questions {
                     "the versions ask different questions about a value from outside the analyzed code"

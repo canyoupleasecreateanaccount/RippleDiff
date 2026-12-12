@@ -96,6 +96,15 @@ pub struct FunctionFlow {
     /// Call nodes the first parameter itself is passed to as an argument
     /// (not counting builtins that only read it).
     pub self_passed: BTreeSet<String>,
+    /// Writes into an object the function was given (`d[k] = v`,
+    /// `d.append(v)` on a parameter `d`): (write node, parameter node).
+    /// They are followed back to the arguments of the callers (see
+    /// `param_write_back` in the adapter).
+    pub param_writes: Vec<(String, String)>,
+    /// Arguments (call node, slot) that are the name of an object no other
+    /// code holds a reference to before the call: a container the function
+    /// made, or the object a parameter gives (with the parameter node).
+    pub owned_args: BTreeMap<(String, String), Option<String>>,
 }
 
 /// What a write through the first parameter writes into.
@@ -124,6 +133,9 @@ pub struct SelfWrite {
     /// object (`state.total = v`, `cfg.items[k] = v`), whose class is not
     /// known: only reads of the attribute by name can be its readers.
     pub via_self: bool,
+    /// Written into an attribute of the object a parameter gives
+    /// (`row.status = v`): the parameter node.
+    pub param: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -676,12 +688,29 @@ fn captured_names(body: &[Stmt]) -> BTreeSet<String> {
             }
         }
         fn visit_expr(&mut self, expr: &'a Expr) {
-            if let Expr::Lambda(_) = expr {
-                let mut all = AllNames(BTreeSet::new());
-                walk_expr(&mut all, expr);
-                self.0.extend(all.0);
-            } else {
-                walk_expr(self, expr);
+            match expr {
+                Expr::Lambda(_) => {
+                    let mut all = AllNames(BTreeSet::new());
+                    walk_expr(&mut all, expr);
+                    self.0.extend(all.0);
+                }
+                // A `key=` function (`sorted(xs, key=lambda k: d[k])`) runs
+                // during the call and is not kept.
+                Expr::Call(c) => {
+                    self.visit_expr(&c.func);
+                    for a in &c.arguments.args {
+                        self.visit_expr(a);
+                    }
+                    for k in &c.arguments.keywords {
+                        match (&k.arg, &k.value) {
+                            (Some(n), Expr::Lambda(l)) if n.as_str() == "key" => {
+                                self.visit_expr(&l.body);
+                            }
+                            _ => self.visit_expr(&k.value),
+                        }
+                    }
+                }
+                _ => walk_expr(self, expr),
             }
         }
     }
@@ -735,6 +764,11 @@ struct Builder<'a> {
     /// Value nodes that are a container made in this function (and the
     /// writes into one), with its kind.
     containers: std::collections::HashMap<String, Fresh>,
+    /// Parameter nodes and the writes into the objects they give, with the
+    /// parameter node: the object came from the caller.
+    param_of: std::collections::HashMap<String, String>,
+    /// Kept marks (see `kept_key`) the statement being built added.
+    marked_now: BTreeSet<String>,
 }
 
 /// Outcome of a block: the state at its normal end (`None` if every path
@@ -890,6 +924,28 @@ impl<'a> Builder<'a> {
                 if let Some(n) = self.flow.nodes.get_mut(&id) {
                     n.args = arg_spans;
                 }
+                // Names given as arguments whose objects the callee may
+                // write into (see `FunctionFlow::owned_args`).
+                let named_args =
+                    call.arguments
+                        .args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| (format!("args[{i}]"), a))
+                        .chain(call.arguments.keywords.iter().filter_map(|k| {
+                            k.arg.as_ref().map(|n| (format!("kw:{}", n.id), &k.value))
+                        }))
+                        .chain(match call.func.as_ref() {
+                            Expr::Attribute(a) => Some(("receiver".to_owned(), a.value.as_ref())),
+                            _ => None,
+                        });
+                for (slot, a) in named_args {
+                    if let Expr::Name(n) = a
+                        && let Some(param) = self.owned_arg(n.id.as_str(), state)
+                    {
+                        self.flow.owned_args.insert((id.clone(), slot), param);
+                    }
+                }
                 match call.func.as_ref() {
                     Expr::Attribute(a) => {
                         // The attribute may hold the function called
@@ -908,6 +964,20 @@ impl<'a> Builder<'a> {
                 // A read by computed name (`vars(x)`, `getattr(x, name)`)
                 // may read any attribute (see `self_attributes` in the
                 // adapter).
+                if let Expr::Name(f) = call.func.as_ref()
+                    && f.id.as_str() == "getattr"
+                    && let (Some(object), Some(Expr::StringLiteral(name))) =
+                        (call.arguments.args.first(), call.arguments.args.get(1))
+                {
+                    // `getattr(x, "attr", default)` reads `x.attr`.
+                    self.flow.attr_reads.insert(AttrRead {
+                        attr: name.value.to_str().to_owned(),
+                        via_self: self.is_self(object, state),
+                        offset: expr.range().start().to_u32(),
+                        consumer: Some(id.clone()),
+                        slot: None,
+                    });
+                }
                 if let Expr::Name(f) = call.func.as_ref() {
                     let computed = match (f.id.as_str(), call.arguments.args.get(1)) {
                         ("vars", _) => !call.arguments.args.is_empty(),
@@ -1069,6 +1139,7 @@ impl<'a> Builder<'a> {
                         into,
                         assigned: true,
                         via_self: true,
+                        param: None,
                     });
                     return;
                 }
@@ -1093,6 +1164,14 @@ impl<'a> Builder<'a> {
                         },
                         _ => None,
                     };
+                    // `row.status = v` on a parameter `row`.
+                    let param = match target {
+                        Expr::Attribute(a) => match a.value.as_ref() {
+                            Expr::Name(n) => self.param_object(n.id.as_str(), state),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
                     match named {
                         Some((attr, into)) => self.flow.self_writes.push(SelfWrite {
                             attr,
@@ -1100,6 +1179,7 @@ impl<'a> Builder<'a> {
                             into,
                             assigned: true,
                             via_self: false,
+                            param,
                         }),
                         None => {
                             self.flow.incomplete.insert(ATTRIBUTE_WRITE.into());
@@ -1216,7 +1296,11 @@ impl<'a> Builder<'a> {
                 (Use::Attr(_), Fresh::Builtin) => true,
             };
             if kept {
-                state.insert(kept_key(name), BTreeSet::new());
+                let key = kept_key(name);
+                if !state.contains_key(&key) {
+                    self.marked_now.insert(key.clone());
+                }
+                state.insert(key, BTreeSet::new());
             }
         }
     }
@@ -1224,6 +1308,7 @@ impl<'a> Builder<'a> {
     /// Mark what a statement's own expressions may keep references to,
     /// before it runs (see `own_container`).
     fn mark_statement(&mut self, stmt: &Stmt, state: &mut State) {
+        self.marked_now.clear();
         let mut uses = Vec::new();
         match stmt {
             Stmt::If(i) => name_uses(&i.test, Ctx::Test, &mut uses),
@@ -1312,6 +1397,13 @@ impl<'a> Builder<'a> {
         let Some(kind) = self.own_container(name, state) else {
             return false;
         };
+        // The object of a parameter: an attribute written into it is
+        // followed by its name (see `SelfWrite::param`), and an object one
+        // of several parameters may give is not followed.
+        let params = self.params_of(name, state);
+        if !params.is_empty() && (params.len() > 1 || matches!(at, Expr::Attribute(_))) {
+            return false;
+        }
         let w = self.expr_node(at, self.snippet(at.range()));
         for v in values {
             self.def_use(v, &w, None);
@@ -1320,10 +1412,64 @@ impl<'a> Builder<'a> {
             self.uses(r, Some(&w), None, state);
         }
         self.containers.insert(w.clone(), kind);
+        if let Some(p) = params.into_iter().next() {
+            if direct {
+                self.flow.param_writes.push((w.clone(), p.clone()));
+            }
+            self.param_of.insert(w.clone(), p);
+        }
         if let Some(defs) = state.get_mut(name) {
             defs.insert(w);
         }
         direct
+    }
+
+    /// The parameters whose objects `name` may hold.
+    fn params_of(&self, name: &str, state: &State) -> BTreeSet<String> {
+        state
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter_map(|d| self.param_of.get(d).cloned())
+            .collect()
+    }
+
+    /// The parameter whose object `name` holds, when that object is one
+    /// no other code of the function holds a reference to.
+    fn param_object(&self, name: &str, state: &State) -> Option<String> {
+        if self.outer.contains(name) || self.captured.contains(name) {
+            return None;
+        }
+        let defs = state.get(name)?;
+        let params = self.params_of(name, state);
+        (params.len() == 1
+            && defs.iter().all(|d| self.param_of.contains_key(d))
+            && !state.contains_key(&kept_key(name)))
+        .then(|| params.into_iter().next())
+        .flatten()
+    }
+
+    /// `name` as an argument: an object no other code holds a reference to
+    /// before the statement (a container the function made, or the object
+    /// a parameter gives, with the parameter), or `None`.
+    fn owned_arg(&self, name: &str, state: &State) -> Option<Option<String>> {
+        let key = kept_key(name);
+        if self.outer.contains(name)
+            || self.captured.contains(name)
+            || (state.contains_key(&key) && !self.marked_now.contains(&key))
+        {
+            return None;
+        }
+        let defs = state.get(name)?;
+        if defs.is_empty() || !defs.iter().all(|d| self.containers.contains_key(d)) {
+            return None;
+        }
+        let params = self.params_of(name, state);
+        match params.len() {
+            0 => Some(None),
+            1 => Some(params.into_iter().next()),
+            _ => None,
+        }
     }
 
     fn block(&mut self, body: &[Stmt], state: State) -> Out {
@@ -1441,6 +1587,7 @@ impl<'a> Builder<'a> {
                                 into,
                                 assigned: false,
                                 via_self: true,
+                                param: None,
                             });
                         } else {
                             self.container_write(&e.value, &a.value, &[], &reads, &mut s);
@@ -1818,6 +1965,8 @@ pub(super) fn build(
         outer: outer_names(&def.body),
         captured: captured_names(&def.body),
         containers: std::collections::HashMap::new(),
+        param_of: std::collections::HashMap::new(),
+        marked_now: BTreeSet::new(),
     };
     let mut state = State::new();
     let p = &def.parameters;
@@ -1842,6 +1991,14 @@ pub(super) fn build(
             },
         );
         b.flow.params.push((name.clone(), id.clone(), kind));
+        // The object a parameter gives is a container no code of the
+        // function shares yet: writes into it are followed like those into
+        // a container the function made, and back to the callers (`*args`
+        // and `**kwargs` are new at each call).
+        b.containers.insert(id.clone(), Fresh::Builtin);
+        if matches!(kind, ParamKind::Positional | ParamKind::KeywordOnly) {
+            b.param_of.insert(id.clone(), id.clone());
+        }
         state.insert(name, BTreeSet::from([id]));
     };
     for pd in p.posonlyargs.iter().chain(p.args.iter()) {
@@ -2117,7 +2274,7 @@ mod tests {
             // A slice of an array is a view of it.
             "def f(x):\n    a = np.zeros(3)\n    b = a[1:]\n    a[1] = x\n    return b\n",
             // Not made here, or written through an item.
-            "def f(d, x):\n    d['k'] = x\n    return d\n",
+            "def f(d, x, reg):\n    reg.add(d)\n    d['k'] = x\n    return d\n",
             "def f(x):\n    d = {'k': {}}\n    d['k']['j'] = x\n    return d\n",
             "def f(x):\n    d = load()\n    d['k'] = x\n    return d\n",
         ] {
@@ -2127,8 +2284,38 @@ mod tests {
         }
         // The flow stops at such a write: the whole object is not taken as
         // changed.
-        let f = flow_of("def f(d, x):\n    d['k'] = x\n    return d\n");
-        assert!(!reaches(&f, "@args.x", "ret:m.f@body[1]"));
+        let f = flow_of("def f(x):\n    d = load()\n    d['k'] = x\n    return d\n");
+        assert!(!reaches(&f, "@args.x", "ret:m.f@body[2]"));
+        // A write into the object a parameter gives is one into a container
+        // the caller holds: followed on, and back to the callers.
+        for src in [
+            "def f(d, x):\n    d['k'] = x\n    return d\n",
+            "def f(d, x):\n    d.append(x)\n    return d\n",
+            "def f(x, d=None):\n    if d is None:\n        d = {}\n    d['k'] = x\n    return d\n",
+        ] {
+            let f = flow_of(src);
+            assert!(f.escapes.is_empty(), "{src}: {:?}", f.escapes);
+            assert_eq!(f.param_writes.len(), 1, "{src}: {:?}", f.param_writes);
+            assert!(f.param_writes[0].1.ends_with("@args.d"), "{src}");
+            assert!(
+                f.nodes
+                    .keys()
+                    .any(|k| k.contains(":ret:") && reaches(&f, "@args.x", k)),
+                "{src}"
+            );
+        }
+        // An attribute of it is followed by name; the object of one of two
+        // parameters is not followed.
+        let f = flow_of("def f(x, row):\n    row.status = x\n");
+        assert!(f.param_writes.is_empty() && f.escapes.is_empty());
+        assert!(
+            f.self_writes[0]
+                .param
+                .as_deref()
+                .is_some_and(|p| p.ends_with("@args.row"))
+        );
+        let f = flow_of("def f(a, b, x):\n    d = a if x else b\n    d['k'] = x\n");
+        assert_eq!(f.escapes.len(), 1, "{:?}", f.escapes);
         // Iterating a container sees what the loop adds to it.
         let f = flow_of(
             "def f(x):\n    items = [1]\n    for v in items:\n        if v == 1:\n            items.append(x)\n        last = v\n    return last\n",

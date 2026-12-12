@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::analysis::value;
 use crate::languages::python::{self, Side, flow};
@@ -15,7 +15,7 @@ use crate::model::{
     EdgeKind, ImpactKind, Severity, Snapshots, StaticStatus, Tool, ValueFlow, ValueImpact,
     ValueNode,
 };
-use crate::{analysis, diff, git, report, simulation};
+use crate::{analysis, diff, git, report, scan, simulation};
 
 mod completeness;
 
@@ -85,6 +85,12 @@ pub struct AnalyzeArgs {
     /// Head ref.
     #[arg(long, default_value = "HEAD")]
     pub head: String,
+    /// Analyze a patch (`git diff`, `git format-patch` or `diff -u`
+    /// output) applied to `--base` instead of a head commit. The patch is
+    /// applied in memory; nothing is checked out or run. Compares `--base`
+    /// with the patch applied, directly.
+    #[arg(long, conflicts_with = "head")]
+    pub patch: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = ModeArg::MergeBase)]
     pub comparison: ModeArg,
     /// Output directory (created if missing; must not contain unrelated files).
@@ -133,11 +139,21 @@ pub struct AnalyzeArgs {
     /// the time is up are listed as skipped (0: no time limit).
     #[arg(long, default_value_t = DEFAULT_EXPLORE_SECONDS)]
     pub explore_seconds: u64,
+    /// Threads Explore runs on (default: the cores, at most 4). Functions
+    /// that pass inputs to each other are explored on one thread, in order;
+    /// 1 explores every function on one thread.
+    #[arg(long)]
+    pub explore_threads: Option<usize>,
     /// Most objects PyCG keeps for one value before it gives up on it
     /// (calls through it are unresolved): a number, or `auto` for 1000, or
     /// 100 when a commit has more than 20 MB of Python.
     #[arg(long, default_value = "auto", value_parser = parse_pycg_cap)]
     pub pycg_cap: PycgCap,
+    /// Keep the call graph of each analyzed commit in this directory and
+    /// reuse it when the same Python files are analyzed again (the base of
+    /// a pull request at each push). Entries are never removed.
+    #[arg(long)]
+    pub cache_dir: Option<PathBuf>,
 }
 
 /// PyCG's object cap (`--pycg-cap`).
@@ -161,6 +177,11 @@ fn parse_pycg_cap(s: &str) -> std::result::Result<PycgCap, String> {
 const PYCG_CAP: u32 = pycg_analysis::CAP_DEFAULT_OBJECTS;
 /// `--pycg-cap auto` on a commit with more Python than this.
 const LARGE_PYTHON_BYTES: u64 = 20_000_000;
+
+/// Largest snapshot (bytes of Python) whose two commits are analyzed at
+/// the same time: each call graph analysis of a larger one may take
+/// gigabytes.
+const PARALLEL_STATIC_BYTES: u64 = 5_000_000;
 const LARGE_PYCG_CAP: u32 = 100;
 
 /// Most seconds spent exploring with --explore.
@@ -268,6 +289,9 @@ struct Loaded {
     after: python::PythonSnapshot,
     /// Why PyCG ran with a lower object cap than its default.
     cap_note: Option<String>,
+    /// With a patch: the files it changes, of every kind (read from Git
+    /// otherwise).
+    patched: Option<git::ChangedFiles>,
 }
 
 /// Bytes of the files a snapshot exported.
@@ -279,6 +303,9 @@ fn snapshot_bytes(snap: &git::Snapshot) -> u64 {
         .sum()
 }
 
+/// A patch file larger than this is refused.
+const MAX_PATCH_BYTES: u64 = 64 * 1024 * 1024;
+
 fn load(
     repo: &std::path::Path,
     base: &str,
@@ -286,19 +313,75 @@ fn load(
     comparison: ModeArg,
     source_root: &str,
     cap: PycgCap,
+    cache_dir: Option<&std::path::Path>,
+) -> Result<Loaded> {
+    load_from(
+        repo,
+        base,
+        head,
+        None,
+        comparison,
+        source_root,
+        cap,
+        cache_dir,
+    )
+}
+
+/// `head` is a commit, or with `patch` the patch applied to `base`.
+#[allow(clippy::too_many_arguments)]
+fn load_from(
+    repo: &std::path::Path,
+    base: &str,
+    head: &str,
+    patch: Option<&std::path::Path>,
+    comparison: ModeArg,
+    source_root: &str,
+    cap: PycgCap,
+    cache_dir: Option<&std::path::Path>,
 ) -> Result<Loaded> {
     git::check_repository(repo)?;
     let requested_base_sha = git::resolve_commit(repo, base)?;
-    let head_sha = git::resolve_commit(repo, head)?;
-    let (mode, base_sha) = match comparison {
-        ModeArg::MergeBase => (
-            ComparisonMode::MergeBase,
-            git::merge_base(repo, &requested_base_sha, &head_sha)?,
-        ),
-        ModeArg::Direct => (ComparisonMode::Direct, requested_base_sha.clone()),
+    let (mode, base_sha, head_sha, before_snap, after_snap, patched) = match patch {
+        Some(file) => {
+            let unreadable = |e: std::io::Error| {
+                git::InputError(format!("cannot read the patch {}: {e}", file.display()))
+            };
+            let size = std::fs::metadata(file).map_err(unreadable)?.len();
+            if size > MAX_PATCH_BYTES {
+                return Err(git::InputError(format!(
+                    "the patch {} is larger than {MAX_PATCH_BYTES} bytes",
+                    file.display()
+                ))
+                .into());
+            }
+            let bytes = std::fs::read(file).map_err(unreadable)?;
+            let files = git::patch::parse(&String::from_utf8_lossy(&bytes))?;
+            let before_snap = git::export_python(repo, &requested_base_sha)?;
+            let id = git::digest(&[requested_base_sha.as_bytes(), &bytes]);
+            let (after_snap, changed) = git::apply_patch(repo, &before_snap, &files, &id)?;
+            (
+                ComparisonMode::Direct,
+                requested_base_sha.clone(),
+                id,
+                before_snap,
+                after_snap,
+                Some(changed),
+            )
+        }
+        None => {
+            let head_sha = git::resolve_commit(repo, head)?;
+            let (mode, base_sha) = match comparison {
+                ModeArg::MergeBase => (
+                    ComparisonMode::MergeBase,
+                    git::merge_base(repo, &requested_base_sha, &head_sha)?,
+                ),
+                ModeArg::Direct => (ComparisonMode::Direct, requested_base_sha.clone()),
+            };
+            let before_snap = git::export_python(repo, &base_sha)?;
+            let after_snap = git::export_python(repo, &head_sha)?;
+            (mode, base_sha, head_sha, before_snap, after_snap, None)
+        }
     };
-    let before_snap = git::export_python(repo, &base_sha)?;
-    let after_snap = git::export_python(repo, &head_sha)?;
     // PyCG's memory and time grow with its object cap on large code bases
     // (8 GB and over two minutes per commit for 50 MB of Python at 1000).
     // Both commits use the same cap, so their call graphs compare.
@@ -314,20 +397,35 @@ fn load(
         ),
         PycgCap::Auto => (PYCG_CAP, None),
     };
-    let before = python::analyze(
-        before_snap.dir.path(),
-        &before_snap.files,
-        source_root,
-        Side::Before,
-        objects,
-    )?;
-    let after = python::analyze(
-        after_snap.dir.path(),
-        &after_snap.files,
-        source_root,
-        Side::After,
-        objects,
-    )?;
+    let analyze = |snap: &git::Snapshot, side: Side| {
+        python::analyze(
+            snap.dir.path(),
+            &snap.files,
+            source_root,
+            side,
+            objects,
+            cache_dir,
+        )
+    };
+    // The two commits are analyzed at once, unless they are large enough
+    // for the memory of two call graph analyses to matter.
+    let (before, after) = if largest <= PARALLEL_STATIC_BYTES {
+        std::thread::scope(|scope| {
+            let before = std::thread::Builder::new()
+                .stack_size(ANALYSIS_STACK_BYTES)
+                .spawn_scoped(scope, || analyze(&before_snap, Side::Before))?;
+            let after = analyze(&after_snap, Side::After);
+            let before = before
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p));
+            Ok::<_, anyhow::Error>((before?, after?))
+        })?
+    } else {
+        (
+            analyze(&before_snap, Side::Before)?,
+            analyze(&after_snap, Side::After)?,
+        )
+    };
     Ok(Loaded {
         mode,
         requested_base_sha,
@@ -338,6 +436,7 @@ fn load(
         before,
         after,
         cap_note,
+        patched,
     })
 }
 
@@ -358,6 +457,7 @@ fn scenario_template(args: &TemplateArgs) -> Result<i32> {
         args.comparison,
         &args.source_root,
         PycgCap::Auto,
+        None,
     )?;
     let spec = simulation::template(&args.entry, &l.before, &l.after)?;
     let text = serde_json::to_string_pretty(&spec)? + "\n";
@@ -412,14 +512,18 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         before,
         after,
         cap_note,
-    } = load(
+        patched,
+    } = load_from(
         &args.repo,
         &args.base,
         &args.head,
+        args.patch.as_deref(),
         args.comparison,
         &args.source_root,
         args.pycg_cap,
+        args.cache_dir.as_deref(),
     )?;
+
     let mut scenario_runs = Vec::new();
     for spec in &specs {
         scenario_runs.push(simulation::run(spec, &before, &after)?);
@@ -440,6 +544,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             path: None,
         });
     }
+    let (secrets, config_changes) =
+        scan_changed_files(&args.repo, &base_sha, &head_sha, patched, &mut diagnostics);
     let mut before_counts = before.counts.clone();
     let mut after_counts = after.counts.clone();
     for (snap, side, counts) in [
@@ -832,14 +938,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let mut explore_samples = simulation::explore::samples::Samples::new();
     if args.explore {
         // Stub values from saved scenarios are kept fixed.
-        let mut fixed = std::collections::BTreeMap::new();
-        for spec in &specs {
-            for (k, v) in spec.stubs.iter() {
-                if let Ok(val) = simulation::value_of(v) {
-                    fixed.insert(k.clone(), val);
-                }
-            }
-        }
+        let fixed = fixed_stubs(&specs);
         // Give the budget first to changed functions, then to their nearest
         // callers. Callees that receive changed values use any remaining slots.
         let mut relevant = BTreeMap::new();
@@ -978,7 +1077,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         }
         entries.sort_by(|(left, p), (right, q)| p.cmp(q).then_with(|| left.cmp(right)));
         let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
-        let mut replay = simulation::explore::Replay::new(&before, &after, &entries);
+        let replay = simulation::explore::Replay::new(&before, &after, &entries);
         // Inputs the repository itself passes (tests, call sites). The mining
         // parses files itself, also outside the source root: give it only
         // files within the nesting limit.
@@ -988,60 +1087,27 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             &entries,
             &after,
         );
-        let samples = &explore_samples;
-        let max_functions = args.explore_functions.max(1);
-        let (mut explored, mut steps, mut omitted) = (0usize, 0u64, 0usize);
-        simulation::explore::set_deadline((args.explore_seconds > 0).then(|| {
-            std::time::Instant::now() + std::time::Duration::from_secs(args.explore_seconds)
-        }));
-        let started = std::time::Instant::now();
-        let budget = std::time::Duration::from_secs(args.explore_seconds);
-        for (done, entry) in replay.order(&entries).into_iter().enumerate() {
-            let out_of_time = simulation::explore::past_deadline();
-            // Each function's stub rounds get twice its share of the time
-            // left (at least a second), so that one leaves time for the
-            // others; what quick ones leave goes to those after them.
-            simulation::explore::set_round_deadline((args.explore_seconds > 0).then(|| {
-                let left = budget.saturating_sub(started.elapsed());
-                let share = left * 2
-                    / u32::try_from(entries.len().saturating_sub(done).max(1)).unwrap_or(u32::MAX);
-                std::time::Instant::now() + share.max(std::time::Duration::from_secs(1))
-            }));
-            if explored >= max_functions || steps >= MAX_RUN_EXPLORE_STEPS || out_of_time {
-                omitted += 1;
-                explorations.push(model::Exploration::skipped(
-                    &entry,
-                    if explored >= max_functions {
-                        format!("the {max_functions}-function exploration budget was exhausted (--explore-functions)")
-                    } else if out_of_time {
-                        format!(
-                            "the {}-second exploration time budget was exhausted (--explore-seconds)",
-                            args.explore_seconds
-                        )
-                    } else {
-                        "the run's exploration step budget was exhausted".into()
-                    },
-                ));
-                continue;
-            }
-            let exploration = simulation::explore::explore_with_inputs(
-                &before,
-                &after,
-                &entry,
-                &fixed,
-                args.explore_cases.min(simulation::explore::HARD_MAX_CASES),
-                replay.inputs_for(&entry),
-                samples.get(&entry),
-            )?;
-            steps += simulation::explore::spent_steps();
-            if exploration.skipped.is_none() {
-                explored += 1;
-            }
-            replay.observe(&exploration);
-            explorations.push(exploration);
-        }
-        simulation::explore::set_deadline(None);
-        simulation::explore::set_round_deadline(None);
+        let order = replay.order(&entries);
+        let threads = args
+            .explore_threads
+            .unwrap_or_else(default_explore_threads)
+            .max(1);
+        let Explored {
+            explorations: done,
+            explored,
+            omitted,
+        } = explore_entries(
+            &before,
+            &after,
+            replay,
+            order,
+            &fixed,
+            &specs,
+            &explore_samples,
+            args,
+            threads,
+        )?;
+        explorations.extend(done);
         if omitted > 0 {
             diagnostics.push(Diagnostic {
                 code: "RD501",
@@ -1141,10 +1207,14 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         comparison: Comparison {
             mode,
             requested_base: args.base.clone(),
-            requested_head: args.head.clone(),
+            requested_head: match &args.patch {
+                Some(p) => p.display().to_string(),
+                None => args.head.clone(),
+            },
             base_sha,
             head_sha,
             requested_base_sha,
+            patch: args.patch.as_ref().map(|p| p.display().to_string()),
         },
         snapshots: Snapshots {
             before: before_graph,
@@ -1159,6 +1229,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         change_sets,
         explorations,
         scenario_runs,
+        secrets,
+        config_changes,
         completeness: Completeness {
             static_status: if reasons.is_empty() {
                 StaticStatus::Complete
@@ -1261,6 +1333,336 @@ fn add_flow(
     graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
     graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
     graph.edges.dedup_by(|a, b| a.id == b.id);
+}
+
+/// Threads Explore uses unless `--explore-threads` says: the cores, at
+/// most four.
+fn default_explore_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(4)
+}
+
+/// What exploring the entry points gave.
+struct Explored {
+    explorations: Vec<model::Exploration>,
+    /// Functions explored (not skipped).
+    explored: usize,
+    /// Functions the budget left out.
+    omitted: usize,
+}
+
+/// Explore `order` (callees before their callers, see `Replay::order`)
+/// within the budgets of `args`. With more than one thread, the entries
+/// are split into the groups that pass inputs to each other (see
+/// `Replay::groups`), each explored in order on one thread. The budgets of
+/// functions and steps go to the entries in `order`, as with one thread:
+/// an entry is explored while those before it that are done have not
+/// used them up, and what was explored past them is left out at the end,
+/// so the result does not depend on which thread was quicker.
+#[allow(clippy::too_many_arguments)]
+fn explore_entries(
+    before: &python::PythonSnapshot,
+    after: &python::PythonSnapshot,
+    replay: simulation::explore::Replay,
+    order: Vec<String>,
+    fixed: &std::collections::BTreeMap<String, python::value::Value>,
+    specs: &[simulation::ScenarioSpec],
+    samples: &simulation::explore::samples::Samples,
+    args: &AnalyzeArgs,
+    threads: usize,
+) -> Result<Explored> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    /// What happened to one entry.
+    enum Done {
+        /// Explored, with the steps it took.
+        Ran(model::Exploration, u64),
+        /// Left out; `true` when the time was up.
+        Left(bool),
+    }
+    let total = order.len();
+    let index: HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.as_str(), i))
+        .collect();
+    let deadline = (args.explore_seconds > 0)
+        .then(|| std::time::Instant::now() + std::time::Duration::from_secs(args.explore_seconds));
+    let started = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(args.explore_seconds);
+    let max_functions = args.explore_functions.max(1);
+    let cases = args.explore_cases.min(simulation::explore::HARD_MAX_CASES);
+    let started_count = AtomicUsize::new(0);
+    let done: Mutex<Vec<Option<Done>>> = Mutex::new((0..total).map(|_| None).collect());
+    // Whether the entries before `i` that are done used up the budgets.
+    let used_up = |i: usize| -> bool {
+        let done = done.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut functions, mut steps) = (0usize, 0u64);
+        for d in done[..i].iter().flatten() {
+            if let Done::Ran(e, s) = d {
+                functions += usize::from(e.skipped.is_none());
+                steps += s;
+            }
+        }
+        functions >= max_functions || steps >= MAX_RUN_EXPLORE_STEPS
+    };
+    let groups = if threads > 1 {
+        replay.groups(&order)
+    } else {
+        Vec::new()
+    };
+    let threads = threads.min(groups.len());
+    // Explore one group's entries in order, with its own replay.
+    let work = |group: &[String],
+                replay: &mut simulation::explore::Replay,
+                fixed: &std::collections::BTreeMap<String, python::value::Value>,
+                samples: &simulation::explore::samples::Samples|
+     -> Result<()> {
+        for entry in group {
+            let Some(&i) = index.get(entry.as_str()) else {
+                continue;
+            };
+            let n = started_count.fetch_add(1, SeqCst);
+            let out_of_time = simulation::explore::past_deadline();
+            // Each function's stub rounds get twice its share of the time
+            // left (at least a second), so that one leaves time for the
+            // others; what quick ones leave goes to those after them.
+            // Threads explore that many functions at once.
+            simulation::explore::set_round_deadline(deadline.map(|_| {
+                let left = budget.saturating_sub(started.elapsed());
+                let remaining = u32::try_from(total.saturating_sub(n).max(1)).unwrap_or(u32::MAX);
+                let share = if threads > 1 {
+                    (left * 2 * u32::try_from(threads).unwrap_or(1) / remaining).min(left)
+                } else {
+                    left * 2 / remaining
+                };
+                std::time::Instant::now() + share.max(std::time::Duration::from_secs(1))
+            }));
+            let outcome = if out_of_time || used_up(i) {
+                Done::Left(out_of_time)
+            } else {
+                let exploration = simulation::explore::explore_with_inputs(
+                    before,
+                    after,
+                    entry,
+                    fixed,
+                    cases,
+                    replay.inputs_for(entry),
+                    samples.get(entry),
+                )?;
+                let spent = simulation::explore::spent_steps();
+                replay.observe(&exploration);
+                Done::Ran(exploration, spent)
+            };
+            done.lock().unwrap_or_else(|p| p.into_inner())[i] = Some(outcome);
+        }
+        Ok(())
+    };
+    if threads <= 1 {
+        let mut replay = replay;
+        simulation::explore::set_deadline(deadline);
+        let outcome = work(&order, &mut replay, fixed, samples);
+        simulation::explore::set_deadline(None);
+        simulation::explore::set_round_deadline(None);
+        outcome?;
+    } else {
+        // Values are not shared between threads: each one makes its own
+        // fixed stubs and samples (from their source), and replays the
+        // calls of its groups.
+        let samples_source = simulation::explore::samples::to_source(samples);
+        let queue: Mutex<std::collections::VecDeque<_>> = Mutex::new(
+            groups
+                .into_iter()
+                .map(|g| {
+                    let calls = replay.calls_among(&g);
+                    (g, calls)
+                })
+                .collect(),
+        );
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::new();
+            for _ in 0..threads {
+                let handle = std::thread::Builder::new()
+                    .stack_size(ANALYSIS_STACK_BYTES)
+                    .spawn_scoped(scope, || -> Result<()> {
+                        simulation::explore::set_deadline(deadline);
+                        let fixed = fixed_stubs(specs);
+                        let samples = simulation::explore::samples::from_source(&samples_source);
+                        let mut outcome = Ok(());
+                        loop {
+                            let next = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+                            let Some((group, calls)) = next else { break };
+                            let mut replay = simulation::explore::Replay::from_calls(calls);
+                            outcome = work(&group, &mut replay, &fixed, &samples);
+                            if outcome.is_err() {
+                                break;
+                            }
+                        }
+                        simulation::explore::set_deadline(None);
+                        simulation::explore::set_round_deadline(None);
+                        outcome
+                    })?;
+                handles.push(handle);
+            }
+            for h in handles {
+                h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
+            }
+            Ok(())
+        })?;
+    }
+    // Give the budgets to the entries in order: what was explored past
+    // them (by another thread, before it knew) is left out.
+    let (mut explored, mut steps, mut omitted) = (0usize, 0u64, 0usize);
+    let mut explorations = Vec::new();
+    for (entry, d) in order
+        .iter()
+        .zip(done.into_inner().unwrap_or_else(|p| p.into_inner()))
+    {
+        let out_of_time = match d {
+            Some(Done::Ran(e, s)) if explored < max_functions && steps < MAX_RUN_EXPLORE_STEPS => {
+                explored += usize::from(e.skipped.is_none());
+                steps += s;
+                explorations.push(e);
+                continue;
+            }
+            Some(Done::Left(true)) => true,
+            _ => false,
+        };
+        omitted += 1;
+        let reason = if explored >= max_functions {
+            format!(
+                "the {max_functions}-function exploration budget was exhausted (--explore-functions)"
+            )
+        } else if out_of_time {
+            format!(
+                "the {}-second exploration time budget was exhausted (--explore-seconds)",
+                args.explore_seconds
+            )
+        } else {
+            "the run's exploration step budget was exhausted".into()
+        };
+        explorations.push(model::Exploration::skipped(entry, reason));
+    }
+    Ok(Explored {
+        explorations,
+        explored,
+        omitted,
+    })
+}
+
+/// Secrets added and configuration changed in the files of every kind the
+/// comparison changes (`patched` with a patch, read from Git otherwise).
+/// What could not be scanned is a diagnostic, not an error.
+fn scan_changed_files(
+    repo: &std::path::Path,
+    base_sha: &str,
+    head_sha: &str,
+    patched: Option<git::ChangedFiles>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> (Vec<model::SecretFinding>, Vec<model::ConfigChange>) {
+    let info = |code: &'static str, message: String, path: Option<String>| Diagnostic {
+        code,
+        severity: Severity::Info,
+        message,
+        snapshot: None,
+        path,
+    };
+    let changed = match patched {
+        Some(c) => c,
+        None => match git::changed_files(repo, base_sha, head_sha) {
+            Ok(c) => c,
+            Err(e) => {
+                diagnostics.push(info(
+                    "RD603",
+                    format!("changed files were not scanned for secrets and configuration: {e:#}"),
+                    None,
+                ));
+                return (Vec::new(), Vec::new());
+            }
+        },
+    };
+    let past_limit = changed
+        .skipped
+        .iter()
+        .filter(|(_, r)| r.starts_with("more than"))
+        .count();
+    if past_limit > 0 {
+        diagnostics.push(info(
+            "RD603",
+            format!(
+                "{past_limit} changed file(s) past the first {} were not scanned for secrets and configuration",
+                git::MAX_SCANNED_FILES
+            ),
+            None,
+        ));
+    }
+    for (path, reason) in changed
+        .skipped
+        .iter()
+        .filter(|(_, r)| r.contains("does not apply"))
+    {
+        diagnostics.push(info(
+            "RD603",
+            format!("not scanned: {reason}"),
+            Some(path.clone()),
+        ));
+    }
+    let (secrets, more_secrets) = scan::secrets::scan(&changed.files);
+    if !secrets.is_empty() {
+        diagnostics.push(Diagnostic {
+            code: "RD601",
+            severity: Severity::Warning,
+            message: format!(
+                "{} possible secret(s) on lines the change adds (see `secrets`; values redacted){}",
+                secrets.len() + more_secrets,
+                if more_secrets > 0 {
+                    format!(
+                        ", {more_secrets} past the first {} not listed",
+                        scan::secrets::MAX_FINDINGS
+                    )
+                } else {
+                    String::new()
+                }
+            ),
+            snapshot: None,
+            path: None,
+        });
+    }
+    let (config, notes, more_config) = scan::config::scan(&changed.files);
+    for (path, why) in notes {
+        diagnostics.push(info(
+            "RD602",
+            format!("configuration not compared: {why}"),
+            Some(path),
+        ));
+    }
+    if more_config > 0 {
+        diagnostics.push(info(
+            "RD602",
+            format!(
+                "{more_config} more configuration change(s) past the first {} are not listed",
+                scan::config::MAX_CHANGES
+            ),
+            None,
+        ));
+    }
+    (secrets, config)
+}
+
+/// Stub values from saved scenarios, kept fixed during exploration.
+fn fixed_stubs(
+    specs: &[simulation::ScenarioSpec],
+) -> std::collections::BTreeMap<String, python::value::Value> {
+    let mut fixed = std::collections::BTreeMap::new();
+    for spec in specs {
+        for (k, v) in spec.stubs.iter() {
+            if let Ok(val) = simulation::value_of(v) {
+                fixed.insert(k.clone(), val);
+            }
+        }
+    }
+    fixed
 }
 
 fn analyze(args: &AnalyzeArgs) -> Result<i32> {
@@ -1405,6 +1807,24 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
             s.result.comparison
         );
     }
+    if !report.config_changes.is_empty() {
+        let mut by: BTreeMap<String, usize> = BTreeMap::new();
+        for c in &report.config_changes {
+            *by.entry(format!("{:?}", c.category).to_lowercase())
+                .or_default() += 1;
+        }
+        let parts: Vec<String> = by.iter().map(|(k, n)| format!("{n} {k}")).collect();
+        println!("Configuration changes: {}", parts.join(", "));
+    }
+    if !report.secrets.is_empty() {
+        println!(
+            "Possible secrets added: {} (redacted; see summary.md)",
+            report.secrets.len()
+        );
+        for f in report.secrets.iter().take(5) {
+            println!("  {}:{} {} ({})", f.path, f.line, f.kind, f.redacted);
+        }
+    }
     println!("Report: {}", path.display());
     if let Some(h) = &html {
         println!("Interactive report: {}", h.display());
@@ -1439,7 +1859,16 @@ mod tests {
             .output()
             .unwrap();
         assert!(status.status.success());
-        let l = load(&repo, "HEAD~1", "HEAD", ModeArg::Direct, ".", PycgCap::Auto).unwrap();
+        let l = load(
+            &repo,
+            "HEAD~1",
+            "HEAD",
+            ModeArg::Direct,
+            ".",
+            PycgCap::Auto,
+            None,
+        )
+        .unwrap();
         let entry: BTreeSet<String> = ["shop.api.checkout".to_owned()].into();
         let roundtrip = |b: BundleData| {
             SimBundle::from_data(serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap())
@@ -1504,7 +1933,16 @@ mod tests {
         git(&["commit", "-qm", "base"]);
         std::fs::write(pkg.join("api.py"), api("-")).unwrap();
         git(&["commit", "-qam", "head"]);
-        let l = load(&repo, "HEAD~1", "HEAD", ModeArg::Direct, ".", PycgCap::Auto).unwrap();
+        let l = load(
+            &repo,
+            "HEAD~1",
+            "HEAD",
+            ModeArg::Direct,
+            ".",
+            PycgCap::Auto,
+            None,
+        )
+        .unwrap();
         let entry: BTreeSet<String> = ["pkg.api.lookup".to_owned()].into();
         let roundtrip = |b: BundleData| {
             SimBundle::from_data(serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap())

@@ -11,6 +11,8 @@
 pub mod builtin_attrs;
 pub mod bundle;
 pub mod bytes;
+#[cfg(feature = "cli")]
+mod cache;
 pub mod dates;
 pub mod decimal;
 pub mod enums;
@@ -98,6 +100,12 @@ pub struct PythonSnapshot {
     pub diagnostics: Vec<Diagnostic>,
     pub counts: Counts,
 }
+
+/// Explore threads share the two snapshots (`cli::explore_entries`).
+const _: fn() = || {
+    fn shared<T: Sync>() {}
+    shared::<PythonSnapshot>();
+};
 
 /// A parsed module of a snapshot (fields are crate-internal).
 pub struct ParsedModule {
@@ -1916,6 +1924,7 @@ pub fn analyze(
     source_root: &str,
     side: Side,
     cap: u32,
+    cache_dir: Option<&Path>,
 ) -> Result<PythonSnapshot> {
     let root_prefix = root_prefix(source_root);
     let mut diagnostics = Vec::new();
@@ -2035,10 +2044,21 @@ pub fn analyze(
             .push(symbol.clone());
     }
 
-    // Run PyCG on the parsed files.
+    // Run PyCG on the parsed files, or read the call graph it gave for the
+    // same files before (`--cache-dir`).
     let cwd = dir.join(source_root);
     let mut graph = SnapshotGraph::default();
-    if !entry_points.is_empty() {
+    let cache_key = cache_dir.map(|_| cache::key(&modules, source_root, cap));
+    let cached = cache_dir
+        .zip(cache_key.as_deref())
+        .and_then(|(d, k)| cache::load(d, k, side));
+    let diagnostics_before = diagnostics.len();
+    if let Some(c) = cached {
+        graph = c.graph;
+        diagnostics.extend(c.diagnostics);
+        counts.call_edges = graph.edges.len() as u64;
+        counts.unresolved_calls = graph.unresolved_calls.len() as u64;
+    } else if !entry_points.is_empty() {
         'pycg: {
             let request = Request {
                 entry_points,
@@ -2261,6 +2281,11 @@ pub fn analyze(
             graph.nodes = nodes.into_values().collect();
             graph.edges = edges.into_values().collect();
             graph.unresolved_calls = unresolved;
+        }
+        if let (Some(d), Some(k)) = (cache_dir, cache_key.as_deref())
+            && !counts.call_graph_failed
+        {
+            cache::store(d, k, &graph, &diagnostics[diagnostics_before..]);
         }
     }
     counts.callables = callables
@@ -2706,6 +2731,8 @@ fn build_flow(
                 .insert(scope.symbol.clone(), f.incomplete.clone());
         }
         g.escapes.extend(f.escapes.iter().cloned());
+        g.param_writes.append(&mut f.param_writes);
+        g.owned_args.append(&mut f.owned_args);
         let decorator_names: Vec<String> = def
             .decorator_list
             .iter()
@@ -2956,10 +2983,91 @@ fn build_flow(
         .filter(|(id, n)| n.kind == NodeKind::Callsite && !linked.contains(*id))
         .map(|(id, _)| id.clone())
         .collect();
-    self_attributes(&mut g, &selves, modules, graph, enums);
+    self_attributes(&mut g, &selves, modules, graph, enums, side.prefix());
+    param_write_back(&mut g);
     g.links.sort();
     g.links.dedup();
     g
+}
+
+/// Most (write, parameter) pairs followed back to callers in one graph;
+/// writes past it stay escapes.
+const MAX_PARAM_WRITE_BACK: usize = 20_000;
+
+/// Follow writes into the object a parameter gives (see
+/// `FlowGraph::param_writes`) back to the callers, to the definitions of the
+/// argument in each one (POSSIBLE), when the argument is a name of an object
+/// no other code holds before the call: a container the caller made, or
+/// the object one of the caller's own parameters gives, followed on to its
+/// callers in turn. A write that reaches an object other code may hold too
+/// (an attribute, a call result, a name kept elsewhere), or into the
+/// parameter of a function no analyzed code calls, stays an escape.
+fn param_write_back(g: &mut FlowGraph) {
+    use std::collections::{HashSet, VecDeque};
+    if g.param_writes.is_empty() {
+        return;
+    }
+    let mut callers: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    let mut into_call: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+    for l in &g.links {
+        match (l.kind, l.slot.as_deref()) {
+            (EdgeKind::ArgToParam, Some(slot)) => callers
+                .entry(l.to.as_str())
+                .or_default()
+                .push((l.from.as_str(), slot)),
+            (EdgeKind::DefUse, Some(slot)) => into_call
+                .entry((l.to.as_str(), slot))
+                .or_default()
+                .push(l.from.as_str()),
+            _ => {}
+        }
+    }
+    let mut queue: VecDeque<(String, String)> = std::mem::take(&mut g.param_writes).into();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut links = Vec::new();
+    let mut escapes = Vec::new();
+    while let Some((w, p)) = queue.pop_front() {
+        if !seen.insert((w.clone(), p.clone())) {
+            continue;
+        }
+        if seen.len() > MAX_PARAM_WRITE_BACK {
+            escapes.push(w);
+            continue;
+        }
+        let sites = callers.get(p.as_str()).map_or(&[][..], Vec::as_slice);
+        let mut followed = !sites.is_empty();
+        for &(call, slot) in sites {
+            let Some(owner) = g.owned_args.get(&(call.to_owned(), slot.to_owned())) else {
+                followed = false;
+                continue;
+            };
+            if let Some(param) = owner {
+                queue.push_back((w.clone(), param.clone()));
+            }
+            for d in into_call.get(&(call, slot)).into_iter().flatten() {
+                links.push(FlowLink {
+                    from: w.clone(),
+                    to: (*d).to_owned(),
+                    kind: EdgeKind::DefUse,
+                    slot: None,
+                    resolution: Resolution::Possible,
+                });
+            }
+        }
+        if !followed {
+            escapes.push(w);
+        }
+    }
+    g.links.extend(links);
+    for w in escapes {
+        if let Some(f) = g.nodes.get(&w).map(|n| n.function.clone()) {
+            g.incomplete
+                .entry(f)
+                .or_default()
+                .insert(flow::ATTRIBUTE_WRITE.into());
+        }
+        g.escapes.insert(w);
+    }
 }
 
 /// What a function writes into attributes of its first parameter and reads
@@ -3000,6 +3108,107 @@ struct AttributeSites<'m> {
     /// `attrgetter(name)` with a computed name: the read happens where the
     /// getter is called, which is not known.
     dynamic_untracked: bool,
+    /// Reads (in `loads`) through a class, not an instance: `Config.attr`,
+    /// `cls.attr`, `type(x).attr`, `super().attr`.
+    class_loads: std::collections::HashSet<(&'m str, u32)>,
+}
+
+/// An object that is a class by its name: `Config`, `cls`, `type(x)`,
+/// `super()` (not a constant like `SETTINGS`, which may be an instance).
+fn class_like(e: &ruff_python_ast::Expr) -> bool {
+    use ruff_python_ast::Expr;
+    let camel = |n: &str| {
+        n.chars().next().is_some_and(char::is_uppercase) && n.chars().any(char::is_lowercase)
+    };
+    match e {
+        Expr::Name(n) => n.id.as_str() == "cls" || camel(n.id.as_str()),
+        Expr::Attribute(a) => camel(a.attr.as_str()),
+        Expr::Call(c) => {
+            matches!(c.func.as_ref(), Expr::Name(f) if matches!(f.id.as_str(), "type" | "super"))
+        }
+        _ => false,
+    }
+}
+
+/// Names a module binds to modules at its top level: `import os`,
+/// `import numpy as np`, `from . import box` when `box` is a module of the
+/// analyzed code.
+fn module_names<'m>(
+    name: &str,
+    m: &'m ParsedModule,
+    modules: &BTreeMap<String, ParsedModule>,
+) -> std::collections::HashSet<&'m str> {
+    fn walk<'m>(
+        body: &'m [Stmt],
+        package: &[&str],
+        modules: &BTreeMap<String, ParsedModule>,
+        out: &mut std::collections::HashSet<&'m str>,
+    ) {
+        for stmt in body {
+            match stmt {
+                Stmt::Import(i) => {
+                    for a in &i.names {
+                        match &a.asname {
+                            Some(n) => out.insert(n.id.as_str()),
+                            None => out.insert(a.name.id.split('.').next().unwrap_or("")),
+                        };
+                    }
+                }
+                Stmt::ImportFrom(i) => {
+                    let level = i.level as usize;
+                    let base: Vec<&str> = if level == 0 {
+                        Vec::new()
+                    } else if level - 1 <= package.len() {
+                        package[..package.len() - (level - 1)].to_vec()
+                    } else {
+                        continue;
+                    };
+                    let mut from = base.join(".");
+                    if let Some(m) = &i.module {
+                        if !from.is_empty() {
+                            from.push('.');
+                        }
+                        from.push_str(m.id.as_str());
+                    }
+                    for a in &i.names {
+                        let full = format!("{from}.{}", a.name.id);
+                        if modules.contains_key(&full) {
+                            out.insert(a.asname.as_ref().unwrap_or(&a.name).id.as_str());
+                        }
+                    }
+                }
+                Stmt::If(s) => {
+                    walk(&s.body, package, modules, out);
+                    for c in &s.elif_else_clauses {
+                        walk(&c.body, package, modules, out);
+                    }
+                }
+                Stmt::Try(t) => {
+                    walk(&t.body, package, modules, out);
+                    for h in &t.handlers {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
+                        walk(&h.body, package, modules, out);
+                    }
+                    walk(&t.orelse, package, modules, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let parts: Vec<&str> = name.split('.').collect();
+    let package = if m.path.ends_with("__init__.py") {
+        &parts[..]
+    } else {
+        &parts[..parts.len().saturating_sub(1)]
+    };
+    let mut out = std::collections::HashSet::new();
+    walk(&m.ast.body, package, modules, &mut out);
+    out
+}
+
+/// `if __name__ == "__main__":`
+fn script_block(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::If(i) if main_guard(&i.test) == Some(true))
 }
 
 /// An object that is a class or a module, not an instance: `Config`,
@@ -3029,11 +3238,27 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
         /// and first parameter of the method we are in.
         class: Vec<String>,
         method_self: Option<(String, &'m str)>,
+        /// Names bound to modules (see `module_names`).
+        module_names: std::collections::HashSet<&'m str>,
     }
     fn fresh(e: &Expr) -> bool {
         flow::fresh_kind(e).is_some() || flow::is_literal(e)
     }
     impl<'m> Scan<'m, '_> {
+        fn is_module(&self, e: &Expr) -> bool {
+            matches!(e, Expr::Name(n) if self.module_names.contains(n.id.as_str()))
+        }
+        /// A read of `attr` from `object`: not one when `object` is a
+        /// module; through a class when it is one.
+        fn load_from(&mut self, object: &Expr, attr: &'m str, at: TextSize) {
+            if self.is_module(object) {
+                return;
+            }
+            if class_like(object) {
+                self.sites.class_loads.insert((self.path, at.to_u32()));
+            }
+            self.load(attr, at);
+        }
         fn load(&mut self, attr: &'m str, at: TextSize) {
             self.sites
                 .loads
@@ -3058,7 +3283,7 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
         }
         /// A read of attributes by computed name on `object`.
         fn dynamic(&mut self, object: &Expr, all: bool, at: TextSize) {
-            if not_an_instance(object) {
+            if not_an_instance(object) || self.is_module(object) {
                 return;
             }
             self.sites.dynamic_sites.insert((self.path, at.to_u32()));
@@ -3095,7 +3320,7 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                     self.visit_expr(&a.value);
                     match a.target.as_ref() {
                         Expr::Attribute(t) => {
-                            self.load(t.attr.as_str(), t.range().start());
+                            self.load_from(&t.value, t.attr.as_str(), t.range().start());
                             self.visit_expr(&t.value);
                         }
                         t => self.visit_expr(t),
@@ -3152,12 +3377,23 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
         }
         fn visit_expr(&mut self, expr: &'m Expr) {
             match expr {
+                // `x.__dict__[k] = v`, `del x.__dict__[k]`: no attribute read.
+                Expr::Subscript(s)
+                    if s.ctx != ExprContext::Load
+                        && matches!(s.value.as_ref(), Expr::Attribute(a) if a.attr.as_str() == "__dict__") =>
+                {
+                    if let Expr::Attribute(a) = s.value.as_ref() {
+                        self.visit_expr(&a.value);
+                    }
+                    self.visit_expr(&s.slice);
+                    return;
+                }
                 Expr::Attribute(a) => match a.ctx {
                     ExprContext::Load => {
                         if a.attr.as_str() == "__dict__" {
                             self.dynamic(&a.value, true, a.range().start());
                         }
-                        self.load(a.attr.as_str(), a.range().start());
+                        self.load_from(&a.value, a.attr.as_str(), a.range().start());
                     }
                     ExprContext::Store => {
                         self.sites.shared.insert(a.attr.as_str());
@@ -3175,7 +3411,7 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                         ("vars", Some(object)) => self.dynamic(object, true, expr.range().start()),
                         ("getattr", Some(object)) => match args.get(1) {
                             Some(Expr::StringLiteral(s)) => {
-                                self.load(s.value.to_str(), expr.range().start())
+                                self.load_from(object, s.value.to_str(), expr.range().start())
                             }
                             Some(_) => self.dynamic(object, false, expr.range().start()),
                             None => {}
@@ -3204,14 +3440,21 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
     }
     let mut sites = AttributeSites::default();
     for (name, m) in modules {
+        // Tests, examples and scripts are outside what the analyzed code
+        // runs (see `enums::not_imported_by_product`), as is code that runs
+        // only as a script.
+        if enums::not_imported_by_product(name) {
+            continue;
+        }
         let mut scan = Scan {
             path: &m.path,
             module: name,
             sites: &mut sites,
             class: Vec::new(),
             method_self: None,
+            module_names: module_names(name, m, modules),
         };
-        for stmt in &m.ast.body {
+        for stmt in m.ast.body.iter().filter(|s| !script_block(s)) {
             scan.visit_stmt(stmt);
         }
     }
@@ -3272,6 +3515,7 @@ fn self_attributes(
     modules: &BTreeMap<String, ParsedModule>,
     graph: &SnapshotGraph,
     enums: &enums::EnumIndex,
+    prefix: &str,
 ) {
     use std::collections::{BTreeSet, HashSet};
     if selves.iter().all(|m| m.writes.is_empty()) {
@@ -3312,9 +3556,26 @@ fn self_attributes(
             dynamic_covered.insert(at);
         }
     }
-    let dynamic_followed = !sites.dynamic_untracked
-        && dynamic_covered.len() <= MAX_DYNAMIC_READS
-        && dynamic_covered.len() == sites.dynamic_sites.len();
+    let dynamic_followed =
+        !sites.dynamic_untracked && dynamic_covered.len() == sites.dynamic_sites.len();
+    // Many reads by computed name: writes are linked to them through one
+    // hub node, not each to each.
+    let hub = (dynamic_followed && dynamic_reads.len() > MAX_DYNAMIC_READS).then(|| {
+        let hub = format!("{prefix}:hub:dynamic-attribute-reads");
+        for r in &dynamic_reads {
+            if let Some(c) = &r.consumer {
+                g.links.push(FlowLink {
+                    from: hub.clone(),
+                    to: c.clone(),
+                    kind: EdgeKind::DefUse,
+                    slot: r.slot.clone(),
+                    resolution: Resolution::Possible,
+                });
+            }
+        }
+        g.hubs.insert(hub.clone());
+        hub
+    });
     // Base -> the classes it is a base of (`bases` is the whole chain).
     let mut subclasses: HashMap<&str, Vec<&str>> = HashMap::new();
     for (s, r) in records {
@@ -3403,7 +3664,7 @@ fn self_attributes(
         .collect();
     // Whether every read of the attribute by name is one of the reads
     // recorded in functions.
-    let mut covered: HashMap<&str, bool> = HashMap::new();
+    let mut covered: HashMap<(&str, bool), bool> = HashMap::new();
     let mut new_links = Vec::new();
     let mut still_written: BTreeSet<&str> = BTreeSet::new();
     for m in selves {
@@ -3415,6 +3676,10 @@ fn self_attributes(
             let reads = reads_of.get(attr).map_or(&[][..], Vec::as_slice);
             // The family of the written object's class, when it is `self`.
             let fam = fam.filter(|_| w.via_self);
+            // An attribute of an instance: reads of the attribute through a
+            // class (`Config.attr`, `cls.attr`, `super().attr`) read the
+            // class's own attribute, not this one.
+            let instance = w.via_self && m.class.is_some();
             // Reads through other objects than `self` in the family's
             // methods (all reads when the class is not known).
             let other_reads = reads
@@ -3434,15 +3699,15 @@ fn self_attributes(
                 && (dynamic_followed || (!sites.dynamic_all && (private || !sites.dynamic_named)))
                 && (w.into == flow::WriteInto::Attribute || !sites.shared.contains(attr))
                 && other_reads <= MAX_OTHER_READS
-                && *covered.entry(attr).or_insert_with(|| {
+                && *covered.entry((attr, instance)).or_insert_with(|| {
                     let at: HashSet<(&str, u32)> = reads
                         .iter()
                         .map(|(reader, r)| (reader.path.as_str(), r.offset))
                         .collect();
-                    sites
-                        .loads
-                        .get(attr)
-                        .is_none_or(|all| all.iter().all(|l| at.contains(l)))
+                    sites.loads.get(attr).is_none_or(|all| {
+                        all.iter()
+                            .all(|l| at.contains(l) || (instance && sites.class_loads.contains(l)))
+                    })
                 });
             let closed =
                 common && fam.is_some_and(|fam| fam.closed && !fam.properties.contains(attr));
@@ -3462,7 +3727,18 @@ fn self_attributes(
                 if by_name {
                     g.by_name.insert(w.node.clone());
                 }
-                let dynamic = dynamic_reads.iter().filter(|_| dynamic_followed);
+                if let Some(hub) = &hub {
+                    new_links.push(FlowLink {
+                        from: w.node.clone(),
+                        to: hub.clone(),
+                        kind: EdgeKind::DefUse,
+                        slot: None,
+                        resolution: Resolution::Possible,
+                    });
+                }
+                let dynamic = dynamic_reads
+                    .iter()
+                    .filter(|_| dynamic_followed && hub.is_none());
                 for r in reads.iter().map(|(_, r)| *r).chain(dynamic.copied()) {
                     if let Some(c) = &r.consumer {
                         new_links.push(FlowLink {
@@ -3474,6 +3750,10 @@ fn self_attributes(
                         });
                     }
                 }
+            } else if let (true, Some(p)) = (w.assigned, &w.param) {
+                // Into the object a parameter gives: followed back to the
+                // callers (see `param_write_back`).
+                g.param_writes.push((w.node.clone(), p.clone()));
             } else if w.assigned {
                 g.escapes.insert(w.node.clone());
                 still_written.insert(m.symbol.as_str());

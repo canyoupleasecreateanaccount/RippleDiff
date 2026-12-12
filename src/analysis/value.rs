@@ -56,6 +56,19 @@ pub struct FlowGraph {
     /// code outside the analyzed code may read the attribute too.
     #[serde(skip)]
     pub by_name: BTreeSet<String>,
+    /// Nodes that only pass a value on: links through them stand for links
+    /// from each of their sources to each of their targets (writes into
+    /// attributes to reads of attributes by computed name). Not reached.
+    #[serde(skip)]
+    pub hubs: BTreeSet<String>,
+    /// Writes into the object a parameter gives (write node, parameter
+    /// node), to follow back to the callers' arguments.
+    #[serde(skip)]
+    pub param_writes: Vec<(String, String)>,
+    /// Arguments (call node, slot) that are the name of an object no other
+    /// code holds before the call, with the parameter that gave it.
+    #[serde(skip)]
+    pub owned_args: BTreeMap<(String, String), Option<String>>,
     /// Node ids by function, built on first use once the graph is complete.
     #[serde(skip)]
     by_function: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>>,
@@ -128,6 +141,15 @@ pub fn traverse(g: &FlowGraph, seeds: &[String], max_nodes: usize) -> Traversal 
     let mut truncated = false;
     while let Some((node, slot, dist, res)) = queue.pop_front() {
         if !seen.insert((node.clone(), slot.clone())) {
+            continue;
+        }
+        if g.hubs.contains(&node) {
+            for l in out_edges.get(node.as_str()).into_iter().flatten() {
+                if l.kind == EdgeKind::DefUse {
+                    let next = res.max(l.resolution).max(Resolution::Possible);
+                    queue.push_back((l.to.clone(), l.slot.clone(), dist, next));
+                }
+            }
             continue;
         }
         if reached.len() >= max_nodes && !reached.contains_key(&node) {

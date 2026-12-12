@@ -6346,6 +6346,15 @@ impl<'s> Interp<'s> {
                         ));
                         Ok(None)
                     }
+                    // Built and changed at import time by code that is
+                    // not run: one value from outside the run, the same in
+                    // both versions when that code is the same.
+                    None if let Some(full) = self.resolve_in(f, &[n.id.as_str()])
+                        && let Some(digest) =
+                            self.snap.enums().module_changed_digest.get(&full).cloned() =>
+                    {
+                        Ok(self.environment_name(&full, &digest))
+                    }
                     None if self.resolve_in(f, &[n.id.as_str()])
                         .is_some_and(|full| self.snap.enums().module_changed.contains(&full)) =>
                     {
@@ -12947,6 +12956,158 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// The call targets that can run at this call, of several the call
+    /// graph gives: test doubles left out of product code (`FakeClient.get`
+    /// beside `Client.get`), callbacks tied to a method of another name,
+    /// the definition that is in effect of a function defined more than
+    /// once (`if PY2: def f... else: def f...`, or simply redefined), and
+    /// the Python 3 module of a compatibility import (`urlparse` beside
+    /// `urllib.parse.urlparse`).
+    fn narrow_targets(
+        &self,
+        f: &Frame<'s>,
+        call: &ast::ExprCall,
+        targets: Vec<String>,
+    ) -> Vec<String> {
+        let mut t = targets;
+        let keep = |t: &mut Vec<String>, pred: &dyn Fn(&str) -> bool| {
+            let kept: Vec<String> = t.iter().filter(|x| pred(x)).cloned().collect();
+            if !kept.is_empty() && kept.len() < t.len() {
+                *t = kept;
+            }
+        };
+        let module_of = |symbol: &str| -> Option<String> {
+            self.snap.module_of(symbol).map(str::to_owned).or_else(|| {
+                let parts: Vec<&str> = symbol.split('.').collect();
+                (1..parts.len())
+                    .rev()
+                    .map(|n| parts[..n].join("."))
+                    .find(|m| self.snap.enums().modules.contains(m))
+            })
+        };
+        if !super::enums::not_imported_by_product(&f.module_name) {
+            keep(&mut t, &|x| {
+                module_of(x).is_none_or(|m| !super::enums::not_imported_by_product(&m))
+            });
+        }
+        if let Expr::Attribute(a) = call.func.as_ref() {
+            let method = a.attr.as_str();
+            keep(&mut t, &|x| target_name(x) == method);
+        }
+        // One function defined several times (`f`, `f#2`): the definition
+        // that runs last at import.
+        let base = |x: &str| x.rsplit_once('#').map_or(x, |(b, _)| b).to_owned();
+        // A definition inside a statement the import may or may not run
+        // (`if HAS_NUMPY:`, `try:`) leaves the question open.
+        if t.len() > 1 && t.iter().all(|x| base(x) == base(&t[0])) {
+            let mut effective: Vec<(u32, &String)> = Vec::new();
+            let mut open = false;
+            for x in &t {
+                let Some((def, _, m)) = self.snap.function(x) else {
+                    open = true;
+                    break;
+                };
+                let body = super::effective_body(&m.ast.body);
+                if body
+                    .iter()
+                    .any(|s| matches!(s, Stmt::FunctionDef(d) if std::ptr::eq(d, def)))
+                {
+                    effective.push((u32::from(def.range.start()), x));
+                } else if body.iter().any(|s| {
+                    !matches!(s, Stmt::FunctionDef(_) | Stmt::ClassDef(_))
+                        && s.range().contains_range(def.range)
+                }) {
+                    open = true;
+                }
+            }
+            if !open && let Some((_, x)) = effective.iter().max_by_key(|(at, _)| *at) {
+                return vec![(*x).clone()];
+            }
+        }
+        // Names outside the analyzed code, one of them in a Python 3
+        // standard-library module.
+        if t.iter()
+            .all(|x| self.snap.function(x).is_none() && !x.starts_with("<builtin>."))
+        {
+            keep(&mut t, &|x| {
+                x.contains('.')
+                    && super::stdlib_names::STDLIB_MODULES
+                        .contains(&x.split('.').next().unwrap_or_default())
+            });
+        }
+        t
+    }
+
+    /// The result of a call with several possible targets, when each is a
+    /// function of the analyzed code that changes neither its arguments
+    /// nor module state, and all give the same value for these arguments
+    /// without calling outside code. `None` when they do not.
+    fn agreeing_targets(
+        &mut self,
+        targets: &[String],
+        args: &[Val],
+        kwargs: &[(String, Val)],
+        depth: usize,
+    ) -> R<Option<Value>> {
+        const MAX_TARGETS: usize = 8;
+        if targets.len() > MAX_TARGETS
+            || args.iter().any(Option::is_none)
+            || kwargs.iter().any(|(_, v)| v.is_none())
+        {
+            return Ok(None);
+        }
+        for t in targets {
+            let plain = self.snap.function(t).is_some()
+                && (!self.snap.is_method(t)
+                    || t.rsplit_once('.').is_some_and(|(owner, name)| {
+                        self.snap
+                            .enums()
+                            .record_def(owner)
+                            .and_then(|r| r.methods.get(name))
+                            .is_some_and(|k| k == "staticmethod")
+                    }));
+            if !plain
+                || self.stubs.contains_key(t)
+                || self.mutation.mutated_any(self.snap, t) != Some(false)
+            {
+                return Ok(None);
+            }
+        }
+        let (logged, stubbed, reason) = (
+            self.external_log.len(),
+            self.stub_calls.len(),
+            self.reason.clone(),
+        );
+        let mut agreed: Option<Value> = None;
+        for t in targets {
+            let a = args
+                .iter()
+                .map(|v| v.as_ref().map(Value::deep_copy))
+                .collect();
+            let k = kwargs
+                .iter()
+                .map(|(n, v)| (n.clone(), v.as_ref().map(Value::deep_copy)))
+                .collect();
+            let v = match self.invoke(t, Binding::Call { args: a, kwargs: k }, depth + 1) {
+                Ok(Some(v)) => v,
+                Ok(None) | Err(Abort::Raise { .. }) => {
+                    self.reason = reason;
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
+            if self.external_log.len() != logged
+                || self.stub_calls.len() != stubbed
+                || agreed.as_ref().is_some_and(|w| !w.same(&v))
+            {
+                self.reason = reason;
+                return Ok(None);
+            }
+            agreed.get_or_insert(v);
+        }
+        Ok(agreed)
+    }
+
     fn call_inner(
         &mut self,
         f: &mut Frame<'s>,
@@ -13609,10 +13770,16 @@ impl<'s> Interp<'s> {
         // method is not outside code, whatever the receiver is.
         // A value one outside call made from plain data is not an object
         // of the analyzed code: the call graph's guess is not what runs.
-        let modeled = |me: &Self, o: &value::Object| {
+        // A target of the analyzed code with another name than the method
+        // is a callback the call graph tied to it (`Process(target=work)`,
+        // then `proc.start()`): not what this call runs.
+        let modeled = |me: &Self, o: &value::Object, method: &str| {
             me.snap.call_targets(id).is_some_and(|targets| {
                 !targets.is_empty()
-                    && ((targets.iter().any(|t| me.snap.function(t).is_some()) && !made_outside(o))
+                    && ((targets
+                        .iter()
+                        .any(|t| me.snap.function(t).is_some() && target_name(t) == method)
+                        && !made_outside(o))
                         || targets.iter().all(|t| {
                             me.stubs.contains_key(t)
                                 || gettext_kind(t).is_some()
@@ -13622,7 +13789,9 @@ impl<'s> Interp<'s> {
             })
         };
         if let Some((Some(Value::Object(o)), method)) = &receiver
-            && !(value::is_placeholder(&o.class) && o.get(method).is_none() && modeled(self, o))
+            && !(value::is_placeholder(&o.class)
+                && o.get(method).is_none()
+                && modeled(self, o, method))
         {
             if let Some(why) = o.unknown_reason(method) {
                 return Ok(self.unknown_attr(method, &why));
@@ -14202,6 +14371,11 @@ impl<'s> Interp<'s> {
             },
             None => targets,
         };
+        let targets = if targets.len() > 1 {
+            self.narrow_targets(f, call, targets)
+        } else {
+            targets
+        };
         let callee = match targets.as_slice() {
             [] => {
                 // Nothing in the analyzed code is called here: the result
@@ -14225,6 +14399,9 @@ impl<'s> Interp<'s> {
             }
             [one] => one.clone(),
             many => {
+                if let Some(v) = self.agreeing_targets(many, &args, &kwargs, depth)? {
+                    return Ok(Some(v));
+                }
                 return Ok(self.unknown(format!(
                     "{} possible call targets ({})",
                     many.len(),
@@ -14552,10 +14729,7 @@ impl<'s> Interp<'s> {
                             && value::is_external(&o.class)
                             && !value::has_opaque_args(o)
                             && callee.rsplit('.').next() == Some(method.as_str())
-                            && matches!(
-                                self.snap.call_targets(id).map(Vec::as_slice),
-                                Some([t]) if *t == callee
-                            ) =>
+                            && matches!(targets.as_slice(), [t] if *t == callee) =>
                     {
                         let mut all = vec![Some(obj.clone())];
                         all.extend(args);
@@ -17894,4 +18068,11 @@ fn operator_symbol(op: Operator) -> Option<&'static str> {
         Operator::LShift => "<<",
         Operator::RShift => ">>",
     })
+}
+
+/// The name a call target is defined under, without the number a second
+/// definition of the same name gets (`pkg.mod.f#2` is `f`).
+fn target_name(target: &str) -> &str {
+    let name = target.rsplit('.').next().unwrap_or(target);
+    name.split('#').next().unwrap_or(name)
 }

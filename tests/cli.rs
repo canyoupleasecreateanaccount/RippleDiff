@@ -6736,12 +6736,14 @@ _modes = {}
 
 def wrap_mode(function):
     _modes[function.__name__.upper()] = function
+    function.__dict__["mode"] = True
     return function
 
 
 def named(name, kind=None):
     def deco(f):
         _modes[name] = (f, kind)
+        f.__dict__["kind"] = kind
         return f
     return deco
 
@@ -6754,6 +6756,7 @@ def sometimes(f):
 
 def rebinds(f):
     _modes["x"] = f
+    f.__dict__["x"] = 1
     f = len
     return f
 
@@ -7541,31 +7544,35 @@ fn reworded_questions_about_one_value_are_not_a_change() {
         "{enabled}"
     );
     assert_eq!(enabled["counts"]["output_changed"], 0, "{enabled}");
-    assert_eq!(
-        enabled["counts"]["unknown"].as_u64().unwrap() as usize,
-        enabled["cases"].as_array().unwrap().len(),
-        "{enabled}"
-    );
+    // Where the two answers give the same result, the versions agree on
+    // the value the case assumes; where they do not, it is UNKNOWN.
+    for case in enabled["cases"].as_array().unwrap() {
+        let differ = case["before"]["result"] != case["after"]["result"];
+        assert_eq!(case["unknown"], differ, "{case}");
+    }
     // One outside dependency in place of another (`search` before,
-    // `finditer` after): how their answers relate is not known.
+    // `finditer` after): how their answers relate is not known, so only
+    // answers that give the same result are compared.
     let is_pem = entry("m.is_pem");
     assert!(!is_pem["cases"].as_array().unwrap().is_empty(), "{is_pem}");
     assert_eq!(is_pem["counts"]["output_changed"], 0, "{is_pem}");
-    assert_eq!(
-        is_pem["counts"]["unknown"].as_u64().unwrap() as usize,
-        is_pem["cases"].as_array().unwrap().len(),
-        "{is_pem}"
-    );
+    for case in is_pem["cases"].as_array().unwrap() {
+        let differ = case["before"]["result"] != case["after"]["result"];
+        assert_eq!(case["unknown"], differ, "{case}");
+    }
     // One question names another call in each version: `bool(get()#1)`
     // is about `get("pid")` before and about `get("url")` after.
     let alive = entry("m.alive");
     assert!(!alive["cases"].as_array().unwrap().is_empty(), "{alive}");
     assert_eq!(alive["counts"]["output_changed"], 0, "{alive}");
-    assert_eq!(
-        alive["counts"]["unknown"].as_u64().unwrap() as usize,
-        alive["cases"].as_array().unwrap().len(),
-        "{alive}"
-    );
+    // A case whose answers give both versions the same result and path
+    // fits one world (both values truthy): the same. Others are UNKNOWN.
+    for case in alive["cases"].as_array().unwrap() {
+        if case["before"]["result"] != case["after"]["result"] {
+            assert_eq!(case["unknown"], true, "{case}");
+        }
+    }
+    assert!(alive["counts"]["unknown"].as_u64().unwrap() > 0, "{alive}");
     // A check only the new version makes is a change.
     let status = entry("m.status");
     assert_eq!(status["counts"]["unknown"], 0, "{status}");
@@ -10907,14 +10914,18 @@ fn writes_into_new_containers_and_self_attributes_are_followed() {
             .iter()
             .any(|f| f == "m.peek")
     );
-    // Read by `getattr` with a literal name the flow does not follow: the
-    // write stays an escape.
+    // Read by `getattr` with a literal name: a read of that attribute,
+    // followed like `c._last`.
     let r = run(&format!(
-        "{counter}\n\ndef peek(c):\n    return getattr(c, '_last')\n"
+        "{counter}\n\ndef peek(c):\n    return getattr(c, '_last', None)\n"
     ));
     let c = &r["completeness"];
-    assert_eq!(c["static_status"], "partial", "{c}");
-    assert!(c["reasons"].to_string().contains("m.Counter.record"), "{c}");
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(
+        reached_functions(&r, "m.predict")
+            .iter()
+            .any(|f| f == "m.peek")
+    );
     // A read through `vars` in a function reads every attribute: the
     // writes are followed to it too.
     let r = run(&format!("{counter}\n\ndef dump(c):\n    return vars(c)\n"));
@@ -11579,4 +11590,549 @@ fn calls_through_self_reach_only_the_class_family() {
     let r = run(&format!("{base}{}", cache.replace("c: Cache", "c")));
     let c = &r["completeness"];
     assert_eq!(c["static_status"], "partial", "{c}");
+}
+
+/// The explorations of a report by entry.
+fn exploration(data: &Value, name: &str) -> Value {
+    data["explorations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == name)
+        .unwrap_or_else(|| panic!("{name} is explored: {}", data["explorations"]))
+        .clone()
+}
+
+/// The reasons the unknown cases of an exploration give.
+fn unknown_reasons(e: &Value) -> Vec<String> {
+    e["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["unknown"] == true)
+        .map(|c| {
+            [
+                c["unknown_reason"].as_str(),
+                c["before"]["reason"].as_str(),
+                c["after"]["reason"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" | ")
+        })
+        .collect()
+}
+
+fn explore_files(files: &[(&str, &str, &str)]) -> Value {
+    let repo = Repo::new();
+    for (path, before, _) in files {
+        repo.write(path, before);
+    }
+    repo.commit("before");
+    for (path, _, after) in files {
+        repo.write(path, after);
+    }
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    report(out.path())
+}
+
+const FETCH: &str = r#"import requests
+
+
+def fetch(url):
+    r = requests.get(url)
+    r.raise_for_status()
+    return r.json()
+"#;
+
+/// Outside calls a version makes after it got the value it returns, and
+/// calls that only read, do not make the returned values incomparable.
+#[test]
+fn outside_calls_after_the_returned_value_do_not_make_it_unknown() {
+    let later = FETCH.replace(
+        "    return r.json()\n",
+        "    data = r.json()\n    if data.get(\"error\"):\n        pass\n    requests.post(\"https://log.example/seen\", json={\"url\": url})\n    return data\n",
+    );
+    let data = explore_files(&[("m.py", FETCH, &later)]);
+    let e = exploration(&data, "m.fetch");
+    assert!(e["counts"]["same"].as_u64().unwrap() > 0, "{e}");
+    assert!(
+        unknown_reasons(&e)
+            .iter()
+            .all(|r| !r.contains("different outside calls")),
+        "{e}"
+    );
+}
+
+const CHECKSUM_TAG: &str = r#"import zlib
+
+
+def tag(data):
+    h = zlib.adler32(data)
+    if h >= 0 or h < 0:
+        return "ok"
+    return "?"
+"#;
+
+/// Stubs only one version calls do not make a case unknown where both
+/// versions do the same with the values the case assumes.
+#[test]
+fn unpaired_stubs_with_the_same_outcome_are_the_same() {
+    let after = CHECKSUM_TAG.replace("zlib.adler32", "zlib.crc32");
+    let data = explore_files(&[("m.py", CHECKSUM_TAG, &after)]);
+    let e = exploration(&data, "m.tag");
+    assert!(e["counts"]["same"].as_u64().unwrap() > 0, "{e}");
+    assert_eq!(e["counts"]["unknown"], 0, "{e}");
+}
+
+const STATE: &str = r#"class State:
+    def __init__(self):
+        self.items = {}
+
+    def add(self, key, value):
+        self.items[key] = value
+
+
+state = State()
+"#;
+
+const PLUGINS: &str = r#"from pkg.state import state
+
+state.add("a", 1)
+"#;
+
+const LOOKUP: &str = r#"from pkg.state import state
+
+
+def lookup(key):
+    return state.items.get(key)
+"#;
+
+/// An object another module changes at import time is one value from
+/// outside the run, the same in both versions when the code that builds
+/// and changes it is; a test module's changes do not count.
+#[test]
+fn objects_changed_at_import_are_the_same_when_their_code_is() {
+    let lookup_after = LOOKUP.replace(
+        "def lookup(key):\n",
+        "def lookup(key):\n    if key is None:\n        raise ValueError(\"key\")\n",
+    );
+    let test_module =
+        "from pkg.state import state\n\nstate.add(\"t\", 0)\n\n\ndef test_x():\n    pass\n";
+    let files = [
+        ("pkg/__init__.py", "", ""),
+        ("pkg/state.py", STATE, STATE),
+        ("pkg/plugins.py", PLUGINS, PLUGINS),
+        ("pkg/api.py", LOOKUP, lookup_after.as_str()),
+        ("tests/test_api.py", test_module, test_module),
+    ];
+    let data = explore_files(&files);
+    let e = exploration(&data, "pkg.api.lookup");
+    let reasons = unknown_reasons(&e);
+    assert!(
+        reasons
+            .iter()
+            .all(|r| !r.contains("changed at import time")),
+        "{e}"
+    );
+    assert!(e["counts"]["same"].as_u64().unwrap() > 0, "{e}");
+    // The registering module changed too: the values may differ.
+    let plugins_after = PLUGINS.replace("(\"a\", 1)", "(\"a\", 2)");
+    let files = [
+        ("pkg/__init__.py", "", ""),
+        ("pkg/state.py", STATE, STATE),
+        ("pkg/plugins.py", PLUGINS, plugins_after.as_str()),
+        ("pkg/api.py", LOOKUP, lookup_after.as_str()),
+    ];
+    let data = explore_files(&files);
+    let e = exploration(&data, "pkg.api.lookup");
+    assert_eq!(e["counts"]["same"], 0, "{e}");
+    assert_eq!(e["counts"]["output_changed"], 0, "{e}");
+}
+
+const DOUBLE: &str = r#"import os
+
+if os.environ.get("FAST"):
+    def double(x):
+        return x * 2
+else:
+    def double(x):
+        return x + x
+
+
+def quad(x):
+    return double(double(x))
+"#;
+
+const CLIENT: &str = r#"class Client:
+    def get(self, key):
+        return "real:" + key
+
+
+def fetch(client, key):
+    return client.get(key)
+"#;
+
+/// Of several call targets, test doubles do not count for product code;
+/// definitions that may each be in effect run, and agree.
+#[test]
+fn several_call_targets_are_narrowed_or_agree() {
+    let after = DOUBLE.replace(
+        "    return double(double(x))\n",
+        "    y = double(x)\n    return double(y)\n",
+    );
+    let data = explore_files(&[("m.py", DOUBLE, &after)]);
+    let e = exploration(&data, "m.quad");
+    assert!(
+        unknown_reasons(&e)
+            .iter()
+            .all(|r| !r.contains("possible call targets")),
+        "{e}"
+    );
+    assert!(e["counts"]["same"].as_u64().unwrap() > 0, "{e}");
+    let fake = "from m import fetch\n\n\nclass FakeClient:\n    def get(self, key):\n        return \"fake\"\n\n\ndef test_fetch():\n    assert fetch(FakeClient(), \"a\") == \"fake\"\n";
+    let after = CLIENT.replace(
+        "    return client.get(key)\n",
+        "    value = client.get(key)\n    return value\n",
+    );
+    let data = explore_files(&[("m.py", CLIENT, &after), ("tests/test_m.py", fake, fake)]);
+    let e = exploration(&data, "m.fetch");
+    assert!(
+        unknown_reasons(&e)
+            .iter()
+            .all(|r| !r.contains("possible call targets")),
+        "{e}"
+    );
+}
+
+fn static_report(before: &str, after: &str) -> Value {
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    report(out.path())
+}
+
+/// A changed value written into the object a parameter gives is followed
+/// back to the callers that pass a container they made (or the object of a
+/// parameter of their own, on to their callers); a caller that passes an
+/// object others may hold leaves it an escape.
+#[test]
+fn writes_into_parameters_are_followed_back_to_the_callers() {
+    let src = |k: i32, extra: &str| {
+        format!(
+            "def predict(n):\n    return n + {k}\n\n\ndef fill(d, n):\n    d['v'] = predict(n)\n    d.setdefault('seen', []).append(n)\n\n\ndef relay(d, n):\n    fill(d, n)\n\n\ndef run(n):\n    out = {{}}\n    relay(out, n)\n    return out['v']\n{extra}"
+        )
+    };
+    let r = static_report(&src(1, ""), &src(2, ""));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let nodes = value_nodes(&r, "m.predict", "after");
+    assert!(
+        nodes.iter().any(|n| n.0 == "RETURN" && n.1 == "m.run"),
+        "{nodes:?}"
+    );
+    // An object of `self` handed in: others may read it.
+    let extra = "\n\nclass Cache:\n    def put(self, n):\n        fill(self.store, n)\n";
+    let r = static_report(&src(1, extra), &src(2, extra));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(
+        c["reasons"]
+            .to_string()
+            .contains("written to an attribute, an item or a global name at 1 place(s) in 1 function(s) (m.fill)"),
+        "{c}"
+    );
+}
+
+/// Reads of attributes by computed name are readers of every attribute
+/// written: many of them do not stop writes from being followed, nor do
+/// reads of attributes of modules and classes, `getattr` with a literal
+/// name, or code that runs only as a script.
+#[test]
+fn attribute_writes_are_followed_past_many_dynamic_reads() {
+    let mut dynamic = String::new();
+    for i in 0..14 {
+        dynamic.push_str(&format!(
+            "\n\ndef dyn{i}(obj, name):\n    return getattr(obj, name)\n"
+        ));
+    }
+    let src = |k: i32| {
+        format!(
+            "import os\n\n\ndef predict(n):\n    return n + {k}\n\n\nclass Meter:\n    def __init__(self):\n        self.level = 0\n\n    def set(self, n):\n        self.level = predict(n)\n\n    def show(self):\n        return getattr(self, 'level', None)\n\n\nclass Base:\n    level = 3\n\n\nclass Child(Base):\n    def read(self):\n        return Base.level + len(os.sep)\n{dynamic}\n\nif __name__ == '__main__':\n    print(Meter().level)\n"
+        )
+    };
+    let r = static_report(&src(1), &src(2));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let nodes = value_nodes(&r, "m.predict", "after");
+    for f in ["m.Meter.show", "m.dyn0", "m.dyn13"] {
+        assert!(nodes.iter().any(|n| n.1 == f), "{f}: {nodes:?}");
+    }
+}
+
+/// Errors of `analysis.json` against the schema.
+fn schema_errors(report: &Value) -> Vec<String> {
+    let schema: Value = serde_json::from_str(
+        &std::fs::read_to_string(root().join("docs/schema/analysis.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let validator = jsonschema::validator_for(&schema).expect("valid schema");
+    validator
+        .iter_errors(report)
+        .map(|e| format!("{} at {}", e, e.instance_path()))
+        .collect()
+}
+
+/// A patch applied to the base commit gives the analysis of the commit it
+/// makes: the same changes, callers and value flow. A patch that does not
+/// apply is an input error.
+#[test]
+fn a_patch_is_analyzed_like_the_commit_it_makes() {
+    let repo = checkout_repo();
+    let out = tempfile::tempdir().unwrap();
+    let diff = repo.git(&["diff", "HEAD~1", "HEAD"]) + "\n";
+    let mail = repo.git(&["format-patch", "-1", "--stdout", "HEAD"]) + "\n";
+    let commit = out.path().join("commit");
+    let result = analyze(
+        &repo,
+        &commit,
+        &["--base", "HEAD~1", "--comparison", "direct", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let expected = report(&commit);
+    for (name, text) in [("diff", &diff), ("mail", &mail)] {
+        let file = out.path().join(format!("{name}.patch"));
+        std::fs::write(&file, text).unwrap();
+        let dir = out.path().join(name);
+        let result = analyze(
+            &repo,
+            &dir,
+            &[
+                "--base",
+                "HEAD~1",
+                "--patch",
+                file.to_str().unwrap(),
+                "--no-html",
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let r = report(&dir);
+        assert!(schema_errors(&r).is_empty(), "{:#?}", schema_errors(&r));
+        for key in [
+            "changed_symbols",
+            "impacts",
+            "value_impacts",
+            "call_changes",
+            "change_sets",
+        ] {
+            assert_eq!(r[key], expected[key], "{name}: {key}");
+        }
+        assert_eq!(
+            r["completeness"]["static_status"],
+            expected["completeness"]["static_status"]
+        );
+        let c = &r["comparison"];
+        assert_eq!(c["patch"], file.to_str().unwrap());
+        assert_eq!(c["base_sha"], expected["comparison"]["base_sha"]);
+        let head = c["head_sha"].as_str().unwrap();
+        assert!(
+            head.len() == 40 && head != expected["comparison"]["head_sha"],
+            "{head}"
+        );
+        let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+        assert!(summary.contains("(patch `"), "{summary}");
+    }
+    // The base commit has moved on: the hunk's context is not there.
+    let file = out.path().join("diff.patch");
+    let result = analyze(
+        &repo,
+        &out.path().join("late"),
+        &["--base", "HEAD", "--patch", file.to_str().unwrap()],
+    );
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("does not apply"));
+    let result = analyze(
+        &repo,
+        &out.path().join("both"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--patch",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(result.status.code(), Some(2));
+}
+
+/// Secrets on added lines of any file and configuration changes in YAML
+/// are reported, redacted, also with a patch.
+#[test]
+fn secrets_and_configuration_changes_are_reported() {
+    let deploy = |replicas: u32, memory: &str| {
+        format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\nspec:\n  replicas: {replicas}\n  template:\n    spec:\n      containers:\n        - name: app\n          resources:\n            limits:\n              memory: {memory}\n"
+        )
+    };
+    // Made up, and built here so that the source holds no key.
+    let token = format!("gh{}_{}", "p", "Q7wE9rT1yU3i".repeat(3));
+    let repo = Repo::new();
+    repo.write("m.py", "def f(x):\n    return x + 1\n");
+    repo.write("deploy/api.yaml", &deploy(3, "512Mi"));
+    repo.commit("before");
+    repo.write(
+        "m.py",
+        &format!("TOKEN = \"{token}\"\n\n\ndef f(x):\n    return x + 2\n"),
+    );
+    repo.write("deploy/api.yaml", &deploy(1, "1Gi"));
+    std::fs::write(repo.path().join("logo.png"), [0u8, 1, 2, 3]).unwrap();
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let check = |dir: &Path| {
+        let r = report(dir);
+        assert!(schema_errors(&r).is_empty(), "{:#?}", schema_errors(&r));
+        let secrets = r["secrets"].as_array().unwrap();
+        assert_eq!(secrets.len(), 1, "{secrets:?}");
+        assert_eq!(secrets[0]["path"], "m.py");
+        assert_eq!(secrets[0]["line"], 1);
+        assert_eq!(secrets[0]["kind"], "github-token");
+        let changes: Vec<(String, String, String)> = r["config_changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["key"].as_str().unwrap().to_owned(),
+                    c["category"].as_str().unwrap().to_owned(),
+                    c["change"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                (
+                    "spec.replicas".into(),
+                    "replicas".into(),
+                    "decreased".into()
+                ),
+                (
+                    "spec.template.spec.containers[app].resources.limits.memory".into(),
+                    "resources".into(),
+                    "increased".into()
+                ),
+            ]
+        );
+        assert!(r["diagnostics"].to_string().contains("RD601"));
+        for f in ["analysis.json", "summary.md", "verify-prompt.md"] {
+            let text = std::fs::read_to_string(dir.join(f)).unwrap();
+            assert!(!text.contains(&token), "{f} holds the secret");
+        }
+        let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+        assert!(
+            summary.contains("#### Configuration changes")
+                && summary.contains("Possible secrets added (1)"),
+            "{summary}"
+        );
+    };
+    let dir = out.path().join("commit");
+    let result = analyze(&repo, &dir, &["--base", "HEAD~1", "--no-html"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&result.stdout).contains(&token));
+    check(&dir);
+    let file = out.path().join("change.patch");
+    std::fs::write(
+        &file,
+        repo.git(&["diff", "--binary", "HEAD~1", "HEAD"]) + "\n",
+    )
+    .unwrap();
+    let dir = out.path().join("patch");
+    let result = analyze(
+        &repo,
+        &dir,
+        &[
+            "--base",
+            "HEAD~1",
+            "--patch",
+            file.to_str().unwrap(),
+            "--no-html",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    check(&dir);
+}
+
+/// Explore on several threads and a call graph read from the cache give
+/// the same report as one thread and a fresh call graph.
+#[test]
+fn threads_and_the_call_graph_cache_do_not_change_the_report() {
+    let repo = checkout_repo();
+    let out = tempfile::tempdir().unwrap();
+    let cache = out.path().join("cache");
+    let run = |name: &str, extra: &[&str]| -> Vec<u8> {
+        let dir = out.path().join(name);
+        let mut flags = vec![
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--no-html",
+        ];
+        flags.extend_from_slice(extra);
+        let result = analyze(&repo, &dir, &flags);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        std::fs::read(dir.join("analysis.json")).unwrap()
+    };
+    let one = run("one", &["--explore-threads", "1"]);
+    assert_eq!(run("four", &["--explore-threads", "4"]), one);
+    let cache_flag = [
+        "--explore-threads",
+        "1",
+        "--cache-dir",
+        cache.to_str().unwrap(),
+    ];
+    assert_eq!(run("cold", &cache_flag), one);
+    let entries = std::fs::read_dir(&cache).unwrap().count();
+    assert_eq!(entries, 2, "one call graph per commit");
+    assert_eq!(run("warm", &cache_flag), one);
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
 }

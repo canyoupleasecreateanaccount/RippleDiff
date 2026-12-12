@@ -1,4 +1,4 @@
-//! Public report model (`analysis.json`), schema version 0.6.
+//! Public report model (`analysis.json`), schema version 0.7.
 //!
 //! Language-neutral and serialized independently of internal indexes
 //! (SDD §8). All collections are sorted before serialization so identical
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: &str = "0.6";
+pub const SCHEMA_VERSION: &str = "0.7";
 
 #[derive(Serialize, Debug)]
 pub struct AnalysisReport {
@@ -29,8 +29,64 @@ pub struct AnalysisReport {
     pub change_sets: Vec<ChangeSet>,
     /// Automatic exploration results (`--explore`); empty otherwise.
     pub explorations: Vec<Exploration>,
+    /// Possible secrets on lines the change adds, redacted.
+    pub secrets: Vec<SecretFinding>,
+    /// Deployment configuration the change makes different in YAML files.
+    pub config_changes: Vec<ConfigChange>,
     pub diagnostics: Vec<Diagnostic>,
     pub completeness: Completeness,
+}
+
+/// A possible secret on a line the change adds. The value is not kept:
+/// `redacted` shows its first characters and its length.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SecretFinding {
+    pub path: String,
+    /// 1-based line in the new version of the file.
+    pub line: u32,
+    /// What it looks like: `aws-access-key-id`, `github-token`,
+    /// `private-key`, `password-in-url`, `assigned-secret`, ...
+    pub kind: String,
+    /// `high` for a format a service gives its keys, `medium` for a random
+    /// value assigned to a name like `password` or `api_key`.
+    pub confidence: String,
+    pub redacted: String,
+}
+
+/// What a configuration value sets.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigCategory {
+    /// CPU, memory and other resource requests and limits.
+    Resources,
+    /// Replicas, autoscaling, rollout surge and disruption budgets.
+    Replicas,
+    /// Liveness, readiness and startup probes; Compose health checks.
+    Probes,
+    /// Timeouts, deadlines, grace periods, retries, intervals.
+    Timeouts,
+    /// Environment variables (values of secret-sounding names hidden).
+    Env,
+    /// Container images and their tags.
+    Image,
+}
+
+/// One configuration value the change makes different.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ConfigChange {
+    /// The YAML file.
+    pub path: String,
+    /// `Kind/name` of a manifest, else the file name (and document number).
+    pub resource: String,
+    /// Where in the document: `spec.template.spec.containers[app].resources.limits.memory`
+    /// (list items named by their `name`).
+    pub key: String,
+    pub category: ConfigCategory,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    /// `added`, `removed`, `increased`, `decreased` (for numbers,
+    /// quantities and durations) or `changed`.
+    pub change: String,
 }
 
 #[derive(Serialize, Debug)]
@@ -63,6 +119,10 @@ pub struct Comparison {
     pub head_sha: String,
     /// The resolved `--base` commit, which differs from `base_sha` in merge-base mode.
     pub requested_base_sha: String,
+    /// With `--patch`: the patch file, applied to `base_sha`. `head_sha` is
+    /// then a digest of the base commit and the patch, not a commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
 }
 
 #[derive(Serialize, Debug)]
@@ -93,7 +153,7 @@ pub enum NodeKind {
     Callsite,
 }
 
-#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum EdgeKind {
     /// Caller to callee, with callsite evidence.
@@ -108,7 +168,7 @@ pub enum EdgeKind {
     ReturnToCall,
 }
 
-#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Resolution {
     Resolved,
@@ -302,7 +362,7 @@ pub struct Impact {
     pub truncated: bool,
 }
 
-#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Error,

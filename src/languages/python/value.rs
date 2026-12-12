@@ -2656,6 +2656,80 @@ pub fn is_outside_dict(o: &Object) -> bool {
 }
 
 /// Whether a value is or holds an external value.
+/// The values from outside the analyzed code that `v` holds (itself, or
+/// in its items and attributes), each once; not those read from them.
+pub fn held_externals(v: &Value) -> Vec<Value> {
+    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>, out: &mut Vec<Value>) {
+        if depth > 32 {
+            return;
+        }
+        let mut first = |p: usize| {
+            if seen.contains(&p) {
+                false
+            } else {
+                seen.push(p);
+                true
+            }
+        };
+        match v {
+            Value::Object(o) => {
+                if !first(Rc::as_ptr(o) as *const u8 as usize) {
+                    return;
+                }
+                if is_external(&o.class) {
+                    out.push(v.clone());
+                    return;
+                }
+                for (_, x) in o.attrs.borrow().iter() {
+                    walk(x, depth + 1, seen, out);
+                }
+            }
+            Value::List(l) => {
+                if first(Rc::as_ptr(l) as *const u8 as usize) {
+                    for x in l.borrow().iter() {
+                        walk(x, depth + 1, seen, out);
+                    }
+                }
+            }
+            Value::Dict(d) => {
+                if first(Rc::as_ptr(d) as *const u8 as usize) {
+                    for (k, x) in d.borrow().iter() {
+                        walk(k, depth + 1, seen, out);
+                        walk(x, depth + 1, seen, out);
+                    }
+                }
+            }
+            Value::Tuple(items) | Value::View(_, items) => {
+                for x in items.iter() {
+                    walk(x, depth + 1, seen, out);
+                }
+            }
+            Value::Set(items, _) => {
+                for x in items.borrow().iter() {
+                    walk(x, depth + 1, seen, out);
+                }
+            }
+            Value::Gen(g) => {
+                for x in g.borrow().items.iter() {
+                    walk(x, depth + 1, seen, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, 0, &mut Vec::new(), &mut out);
+    out
+}
+
+/// Whether `a` and `b` are the same object (not only equal).
+pub fn same_object(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => Rc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
 pub fn holds_external(v: &Value) -> bool {
     fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> bool {
         if depth > 32 {

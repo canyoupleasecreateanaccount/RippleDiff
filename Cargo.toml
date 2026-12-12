@@ -18,7 +18,7 @@ required-features = ["cli"]
 default = ["cli"]
 # The command-line tool: Git snapshots, PyCG call graph, reports. Without it
 # the library builds for wasm32 (simulation of a slice bundle only).
-cli = ["dep:pycg-analysis", "dep:clap", "dep:tempfile"]
+cli = ["dep:pycg-analysis", "dep:clap", "dep:tempfile", "dep:regex", "dep:yaml-rust2"]
 
 [lib]
 name = "ripplediff"
@@ -41,6 +41,11 @@ clap = { version = "4", features = ["derive"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = { version = "3", optional = true }
+# Secrets scan of the lines a change adds.
+regex = { version = "1", optional = true }
+# YAML of changed deployment configuration; read as parser events, aliases
+# not expanded. Without `encoding` (UTF-8 text only).
+yaml-rust2 = { version = "0.13", optional = true, default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

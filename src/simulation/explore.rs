@@ -4095,11 +4095,14 @@ fn explore_round(
         let mut spec_inputs = BTreeMap::new();
         let mut spec_stubs = BTreeMap::new();
         let mut scalar_stubs: Vec<String> = Vec::new();
+        // Inputs and fields given a dict (shaped like the code reads it).
+        let mut dict_inputs = false;
         for (d, ((name, kind, values), &i)) in dims.iter().zip(&idx).enumerate() {
             if i + 1 == values.len() && real_call.contains(&d) {
                 continue;
             }
             let v = values[i].clone();
+            dict_inputs |= matches!(*kind, "field" | "input") && matches!(v, Value::Dict(_));
             if *kind == "field" {
                 field_values.insert(name.clone(), typed(&v));
             } else if *kind == "input" {
@@ -4396,6 +4399,22 @@ fn explore_round(
         };
         let stub_guess =
             wrong_stub(&run.before, &used_before) || wrong_stub(&run.after, &used_after);
+        // A dict given to an input that the code also reads as an object
+        // (`style["font_size"]`, then `style.font_config` in a callee):
+        // the code expects another kind of object, so the error says
+        // nothing about the code (WeasyPrint's `split_first_line`).
+        let dict_as_object = |r: &crate::model::SideRun| {
+            dict_inputs
+                && side_exception(r).is_some_and(|e| {
+                    e.starts_with("AttributeError: 'dict' object has no attribute")
+                })
+        };
+        let input_guess = dict_as_object(&run.before) || dict_as_object(&run.after);
+        // Both versions fail on a generated value of the wrong kind, each
+        // in its own way (`'int' object is not subscriptable` before,
+        // `'int' object has no attribute 'messages'` after): neither takes
+        // such a value, so how they fail says nothing about the change.
+        let both_reject = wrong_kind_error(&run.before) && wrong_kind_error(&run.after);
         // Where both versions do the same with these values (return the
         // same value or raise the same exception, through the same
         // branches), assumptions that may not fit both runs made no
@@ -4420,10 +4439,14 @@ fn explore_round(
                         .map(|r| r.split(':').next().unwrap_or(r))));
         let unpaired_stubs = unpaired_stubs && !agree;
         let unpaired_questions = unpaired_questions && !agree;
+        let input_guess = input_guess && !agree;
+        let both_reject = both_reject && !agree;
         let incomplete = !same_build_error
             && (unpaired_stubs
                 || unpaired_questions
                 || stub_guess
+                || input_guess
+                || both_reject
                 || unsure_error
                 || matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
                 || matches!(run.after.status, RunStatus::Unknown | RunStatus::Absent));
@@ -4489,6 +4512,10 @@ fn explore_round(
             .then(|| {
                 if stub_guess {
                     "a generated stub value of the wrong kind: an attribute was looked up on a number or None that a stubbed call returned"
+                } else if input_guess {
+                    "a generated input of the wrong kind: the code reads an attribute of a dict made up for an input, so it expects another object"
+                } else if both_reject {
+                    "both versions fail on a generated value of the wrong kind, each in its own way"
                 } else if unpaired_stubs {
                     "the versions call different functions outside the analyzed code, so generated stub values do not fit both"
                 } else if unpaired_questions && (replaced || renamed) {

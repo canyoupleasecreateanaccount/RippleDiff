@@ -30,6 +30,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 use super::ParsedModule;
 use super::paths::find_path;
+use crate::analysis::value::HeldWrite;
 use crate::model::Span;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -101,10 +102,23 @@ pub struct FunctionFlow {
     /// They are followed back to the arguments of the callers (see
     /// `param_write_back` in the adapter).
     pub param_writes: Vec<(String, String)>,
+    /// Those of `param_writes` made by a method that adds items
+    /// (`d.append(v)`): one that cannot be followed back is no escape, as
+    /// such a call on any other object is not.
+    pub added_writes: BTreeSet<String>,
     /// Arguments (call node, slot) that are the name of an object no other
     /// code holds a reference to before the call: a container the function
     /// made, or the object a parameter gives (with the parameter node).
     pub owned_args: BTreeMap<(String, String), Option<String>>,
+    /// What the function returns is `None` or a dict, list or set no other
+    /// code holds a reference to, given that each call listed returns one
+    /// too: `Some(calls)`. `None` when it may return anything else.
+    pub fresh_return: Option<BTreeSet<String>>,
+    /// Item stores into what a call returned (`d = f(x)`, `d[k] = v`):
+    /// followed when each call returns a container no other code holds
+    /// (see `fresh_return`); otherwise the flow stops at them, as at
+    /// `escapes`.
+    pub held_writes: Vec<HeldWrite>,
 }
 
 /// What a write through the first parameter writes into.
@@ -769,6 +783,13 @@ struct Builder<'a> {
     param_of: std::collections::HashMap<String, String>,
     /// Kept marks (see `kept_key`) the statement being built added.
     marked_now: BTreeSet<String>,
+    /// Value nodes that hold what a call returned (`d = f(x)`), and the
+    /// writes into it, with the call nodes.
+    held: std::collections::HashMap<String, BTreeSet<String>>,
+    /// Call nodes by the range of their call expression.
+    call_ids: std::collections::HashMap<TextRange, String>,
+    /// Calls whose result a `return` gives (see `FunctionFlow::fresh_return`).
+    returned_calls: Vec<TextRange>,
 }
 
 /// Outcome of a block: the state at its normal end (`None` if every path
@@ -899,6 +920,7 @@ impl<'a> Builder<'a> {
                     hash_of(ComparableExpr::from(expr)),
                     receiver,
                 );
+                self.call_ids.insert(expr.range(), id.clone());
                 let mut arg_spans = Vec::new();
                 match call.func.as_ref() {
                     Expr::Attribute(a) => {
@@ -1279,10 +1301,111 @@ impl<'a> Builder<'a> {
         kind
     }
 
+    /// The calls whose results `name` holds, when it holds only what calls
+    /// returned (and nothing kept it since): the container is new if each
+    /// call returns a new one (see `FunctionFlow::held_writes`).
+    fn call_held(&self, name: &str, state: &State) -> Option<BTreeSet<String>> {
+        if self.outer.contains(name)
+            || self.captured.contains(name)
+            || state.contains_key(&kept_key(name))
+        {
+            return None;
+        }
+        let mut calls = BTreeSet::new();
+        for d in state.get(name)? {
+            calls.extend(self.held.get(d)?.iter().cloned());
+        }
+        (!calls.is_empty()).then_some(calls)
+    }
+
+    /// `node` holds what the call `value` returns (`d = f(x)`,
+    /// `d = await f(x)`).
+    fn hold_call_result(&mut self, value: &Expr, node: &str) {
+        if fresh_kind(value).is_some() {
+            return;
+        }
+        let call = match value {
+            Expr::Await(a) => a.value.as_ref(),
+            v => v,
+        };
+        if let Expr::Call(_) = call
+            && let Some(c) = self.call_ids.get(&call.range())
+        {
+            self.held
+                .insert(node.to_owned(), BTreeSet::from([c.clone()]));
+        }
+    }
+
+    /// Whether what a `return` gives is new (see
+    /// `FunctionFlow::fresh_return`).
+    fn note_return(&mut self, value: Option<&Expr>, state: &State) {
+        if self.flow.fresh_return.is_none() {
+            return;
+        }
+        let mut calls = BTreeSet::new();
+        let mut ranges = Vec::new();
+        if value.is_none_or(|v| self.fresh_value(v, state, &mut calls, &mut ranges)) {
+            if let Some(c) = self.flow.fresh_return.as_mut() {
+                c.extend(calls);
+            }
+            self.returned_calls.extend(ranges);
+        } else {
+            self.flow.fresh_return = None;
+        }
+    }
+
+    /// `e` is `None` or a dict, list or set no other code holds, given
+    /// that the calls added to `calls` (nodes) and `ranges` (made by the
+    /// statement) return one too.
+    fn fresh_value(
+        &self,
+        e: &Expr,
+        state: &State,
+        calls: &mut BTreeSet<String>,
+        ranges: &mut Vec<TextRange>,
+    ) -> bool {
+        match e {
+            Expr::NoneLiteral(_) => true,
+            Expr::If(i) => {
+                self.fresh_value(&i.body, state, calls, ranges)
+                    && self.fresh_value(&i.orelse, state, calls, ranges)
+            }
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                if !self.params_of(name, state).is_empty() {
+                    return false;
+                }
+                if self.own_container(name, state) == Some(Fresh::Builtin) {
+                    return true;
+                }
+                match self.call_held(name, state) {
+                    Some(c) => {
+                        calls.extend(c);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            e if fresh_kind(e).is_some() => fresh_kind(e) == Some(Fresh::Builtin),
+            Expr::Call(_) => {
+                ranges.push(e.range());
+                true
+            }
+            Expr::Await(a) if matches!(a.value.as_ref(), Expr::Call(_)) => {
+                ranges.push(a.value.range());
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Mark the names whose container a reference may now be kept to.
     fn mark_kept(&mut self, uses: Vec<(&str, Use<'_>)>, state: &mut State) {
         for (name, u) in uses {
-            let Some(kind) = self.own_container(name, state) else {
+            let Some(kind) = self
+                .own_container(name, state)
+                .or_else(|| self.call_held(name, state).map(|_| Fresh::Builtin))
+            else {
                 continue;
             };
             let kept = match (u, kind) {
@@ -1394,8 +1517,15 @@ impl<'a> Builder<'a> {
         if self.outer.contains(name) || matches!(name, "self" | "cls") {
             return false;
         }
-        let Some(kind) = self.own_container(name, state) else {
-            return false;
+        // A container made here, or what a call returned: followed as one
+        // made here, an escape unless the call returns a new container.
+        let (kind, held) = match self.own_container(name, state) {
+            Some(k) => (k, None),
+            // An attribute of it is followed by name (see `SelfWrite`).
+            None => match self.call_held(name, state) {
+                Some(calls) if !matches!(at, Expr::Attribute(_)) => (Fresh::Builtin, Some(calls)),
+                _ => return false,
+            },
         };
         // The object of a parameter: an attribute written into it is
         // followed by its name (see `SelfWrite::param`), and an object one
@@ -1411,10 +1541,28 @@ impl<'a> Builder<'a> {
         for r in reads {
             self.uses(r, Some(&w), None, state);
         }
-        self.containers.insert(w.clone(), kind);
+        match held {
+            None => {
+                self.containers.insert(w.clone(), kind);
+            }
+            Some(calls) => {
+                // A method that adds items is no escape on any object.
+                if direct && !matches!(at, Expr::Call(_)) {
+                    self.flow.held_writes.push(HeldWrite {
+                        write: w.clone(),
+                        values: values.to_vec(),
+                        calls: calls.clone(),
+                    });
+                }
+                self.held.insert(w.clone(), calls);
+            }
+        }
         if let Some(p) = params.into_iter().next() {
             if direct {
                 self.flow.param_writes.push((w.clone(), p.clone()));
+                if matches!(at, Expr::Call(_)) {
+                    self.flow.added_writes.insert(w.clone());
+                }
             }
             self.param_of.insert(w.clone(), p);
         }
@@ -1480,6 +1628,10 @@ impl<'a> Builder<'a> {
             let Some(current) = state.clone() else { break };
             let mut s = current;
             self.bind_walrus(stmt, &mut s);
+            // Before the `return` itself counts as keeping the value.
+            if let Stmt::Return(r) = stmt {
+                self.note_return(r.value.as_deref(), &s);
+            }
             self.mark_statement(stmt, &mut s);
             match stmt {
                 Stmt::Assign(a) => {
@@ -1511,6 +1663,9 @@ impl<'a> Builder<'a> {
                         self.containers.insert(id.clone(), k);
                     }
                     self.uses(&a.value, Some(&id), None, &s);
+                    if let [Expr::Name(_)] = a.targets.as_slice() {
+                        self.hold_call_result(&a.value, &id);
+                    }
                     for t in &a.targets {
                         self.bind(t, &id, &mut s);
                     }
@@ -1522,6 +1677,9 @@ impl<'a> Builder<'a> {
                             self.containers.insert(id.clone(), k);
                         }
                         self.uses(v, Some(&id), None, &s);
+                        if let Expr::Name(_) = a.target.as_ref() {
+                            self.hold_call_result(v, &id);
+                        }
                         self.bind(&a.target, &id, &mut s);
                     }
                 }
@@ -1539,10 +1697,12 @@ impl<'a> Builder<'a> {
                         false,
                     );
                     // `items += more` extends a list in place.
-                    if let Expr::Name(n) = a.target.as_ref()
-                        && let Some(k) = self.own_container(n.id.as_str(), &s)
-                    {
-                        self.containers.insert(id.clone(), k);
+                    if let Expr::Name(n) = a.target.as_ref() {
+                        if let Some(k) = self.own_container(n.id.as_str(), &s) {
+                            self.containers.insert(id.clone(), k);
+                        } else if let Some(calls) = self.call_held(n.id.as_str(), &s) {
+                            self.held.insert(id.clone(), calls);
+                        }
                     }
                     self.uses(&a.value, Some(&id), None, &s);
                     self.uses(&a.target, Some(&id), None, &s);
@@ -1967,7 +2127,11 @@ pub(super) fn build(
         containers: std::collections::HashMap::new(),
         param_of: std::collections::HashMap::new(),
         marked_now: BTreeSet::new(),
+        held: std::collections::HashMap::new(),
+        call_ids: std::collections::HashMap::new(),
+        returned_calls: Vec::new(),
     };
+    b.flow.fresh_return = Some(BTreeSet::new());
     let mut state = State::new();
     let p = &def.parameters;
     let add = |b: &mut Builder<'_>,
@@ -2014,6 +2178,23 @@ pub(super) fn build(
         add(&mut b, k, ParamKind::VarKwargs, &mut state);
     }
     b.block(&def.body, state);
+    // A generator returns a new generator, whatever its `return` gives.
+    if super::eval::is_generator(&def.body) {
+        b.flow.fresh_return = None;
+    }
+    if let Some(calls) = b.flow.fresh_return.as_mut() {
+        for r in &b.returned_calls {
+            match b.call_ids.get(r) {
+                Some(c) => {
+                    calls.insert(c.clone());
+                }
+                None => {
+                    b.flow.fresh_return = None;
+                    break;
+                }
+            }
+        }
+    }
     b.flow
 }
 
@@ -2276,16 +2457,16 @@ mod tests {
             // Not made here, or written through an item.
             "def f(d, x, reg):\n    reg.add(d)\n    d['k'] = x\n    return d\n",
             "def f(x):\n    d = {'k': {}}\n    d['k']['j'] = x\n    return d\n",
-            "def f(x):\n    d = load()\n    d['k'] = x\n    return d\n",
         ] {
             let f = flow_of(src);
             assert_eq!(f.escapes.len(), 1, "{src}: {:?}", f.escapes);
             assert!(f.incomplete.contains(ATTRIBUTE_WRITE), "{src}");
         }
-        // The flow stops at such a write: the whole object is not taken as
-        // changed.
+        // What a call returned: decided with the callee (see
+        // `held_writes` in the adapter), which may stop the flow there.
         let f = flow_of("def f(x):\n    d = load()\n    d['k'] = x\n    return d\n");
-        assert!(!reaches(&f, "@args.x", "ret:m.f@body[2]"));
+        assert!(f.escapes.is_empty() && f.held_writes.len() == 1);
+        assert!(f.held_writes[0].values[0].contains("@body[1].value"));
         // A write into the object a parameter gives is one into a container
         // the caller holds: followed on, and back to the callers.
         for src in [
@@ -2322,6 +2503,56 @@ mod tests {
         );
         assert!(f.escapes.is_empty(), "{:?}", f.escapes);
         assert!(reaches(&f, "@args.x", "ret:m.f@body[2]"));
+    }
+
+    #[test]
+    fn new_containers_returned_and_writes_into_call_results() {
+        let fresh = |src: &str| flow_of(src).fresh_return;
+        // New in every case, or `None`.
+        for src in [
+            "def f(x):\n    d = {}\n    d['k'] = x\n    return d\n",
+            "def f(x):\n    if x:\n        return None\n    return [x] if x else {}\n",
+            "def f(x):\n    return sorted(x)\n",
+            "def f(x):\n    print(x)\n",
+        ] {
+            assert_eq!(fresh(src), Some(BTreeSet::new()), "{src}");
+        }
+        // Given what a call returns.
+        let f = flow_of("def f(x):\n    d = g(x)\n    d['k'] = x\n    return d\n");
+        let calls = f.fresh_return.clone().expect("fresh given g");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(f.held_writes.len(), 1);
+        assert_eq!(f.held_writes[0].calls, calls);
+        assert!(f.escapes.is_empty(), "{:?}", f.escapes);
+        assert_eq!(
+            fresh("def f(x):\n    return g(x)\n").map(|c| c.len()),
+            Some(1)
+        );
+        // A parameter, a container kept elsewhere, a name from outside, an
+        // array, a generator: not new.
+        for src in [
+            "def f(d):\n    return d\n",
+            "def f(x, out):\n    d = {}\n    out.append(d)\n    return d\n",
+            "def f(x):\n    return CACHE\n",
+            "def f(x):\n    return np.zeros(3)\n",
+            "def f(x):\n    yield x\n    return []\n",
+            "def f(x):\n    return x, []\n",
+        ] {
+            assert_eq!(fresh(src), None, "{src}");
+        }
+        // Kept before the write: an escape; a method that adds items is no
+        // held write; an item of the result is not followed.
+        let f = flow_of("def f(x, out):\n    d = g(x)\n    out.append(d)\n    d['k'] = x\n");
+        assert!(f.held_writes.is_empty() && f.escapes.len() == 1);
+        let f = flow_of("def f(x):\n    d = g(x)\n    d.append(x)\n    return d\n");
+        assert!(f.held_writes.is_empty() && f.escapes.is_empty());
+        assert!(reaches(&f, "@args.x", "ret:m.f@body[2]"));
+        let f = flow_of("def f(x):\n    d = g(x)\n    d['a']['b'] = x\n");
+        assert!(f.held_writes.is_empty() && f.escapes.len() == 1);
+        // An attribute of it is followed by name.
+        let f = flow_of("def f(x):\n    d = g(x)\n    d.k = x\n");
+        assert!(f.held_writes.is_empty() && f.escapes.is_empty());
+        assert_eq!(f.self_writes.len(), 1);
     }
 
     #[test]

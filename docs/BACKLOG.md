@@ -4,35 +4,50 @@ Ideas and known gaps after v0.7, roughly by priority. Each item says why
 it matters; nothing here is promised. Pilots that found an item are in
 [PILOT.md](PILOT.md).
 
-## Next: a larger pilot base and faster runs
+## From the rerun after 0.7.0
 
-- A base of 10,000 pull-request commits. The pilots now hold 3,491
-  commits of 1,767 repositories, one list with repository, commit,
-  source root and the pilot it came from, so that every build is
-  compared on the same commits. Ten thousand would add kinds of code
-  the base has little of (Django and Flask applications, data pipelines,
-  command-line tools, scientific libraries), keep a fixed sample of
-  about 500 commits for quick checks between rounds, and keep the list
-  in the repository (`research/` or a release asset) rather than in a
-  scratch directory.
-- Faster runs. The full rerun takes about two and a half hours with four
-  runs at a time (median 3.8 s, 90th percentile 43 s, 51 runs cut at
-  150 s), and one run uses a single thread:
-  - Explore runs the cases of a function one after another, and each
-    case runs both versions afresh, so cases (and the two versions of a
-    case) are independent and could run on several threads. Values use
-    `Rc` and per-run state is thread-local, so each thread would build
-    its own values while the parsed snapshots, value flow and class
-    index are shared read-only (`Arc`).
-  - PyCG for the base and head commits, and the indexing of the two
-    snapshots, are independent too; long runs (vllm, astropy) spend most
-    of their time there.
-  - More runs at a time need less memory per run: the static phase peaks
-    at about 7 GB on the largest repositories (see "From the rerun of
-    the 1667-repository pilot" below).
-  - Between rounds only the simulator changes: the pilot driver could
-    keep fetched commits and the static phase (PyCG results, snapshots)
-    and rerun only exploration, and skip commits with no Python change.
+3,821 runs (the 3,491 commits of the full rerun for 0.7.0 and 330 of the
+pilot base), 36.2% complete and 27.3% of the explored cases UNKNOWN on
+the 3,491; the numbers are in [PILOT.md](PILOT.md).
+
+- Writes are what keeps most runs partial (1,979 of 3,446, 1,235 only
+  for them), and a run stays partial while one place is left: 333 of
+  them have more than 50. Why each write a changed value reaches is not
+  followed, measured on 519 such commits (places, runs):
+  - An item store into a name the function did not make (374, 221;
+    partial only for this in 135): a module-level dict (`CACHE[k] = v`,
+    `session[k] = v`), what an attribute holds (`info = im.info`), the
+    items of an attribute's list (`for item in self.queue: item[k] = v`),
+    what a call returned. A call that returns a new container is
+    followed now; next are module-level containers, followed to the
+    reads of the module name like attributes by name, and entries of an
+    attribute's container (`state = self._states[model]`), followed to
+    the reads of that attribute.
+  - Attributes of objects other code shares (98, 66), items of items
+    (`d[a][b] = v`, 110, 64), attributes of `self` reached through a
+    nested or dynamic name (72, 48), global names (40, 33).
+  - A parameter's object whose caller passes an object it does not own
+    (45, 29) or a function no analyzed code calls (14, 10).
+  - Reads the analysis cannot see: `del self.x[key]` and other reads in
+    statements the flow does not cover (30), properties, more than 20
+    reads through other objects.
+- The largest cause of UNKNOWN left is a callee that stops after it
+  receives a mutable object (about 11,800 cases on 353 commits):
+  mutation summaries of the callee's writes into its parameters (now
+  used for value flow) could let the caller go on.
+- Made-up values Explore gives to an object input: a dict for an input
+  the code also reads attributes of, and an `int` for a field the code
+  subscripts or iterates. Their errors are UNKNOWN now; an object with
+  the attributes and items the code reads would run those cases.
+- Secrets: most of the 92 found are in tests, documentation and
+  `.env.example` files; a hit there could be a note rather than a
+  diagnostic, and translation files (`"Contraseña"`) and placeholder
+  values (`you_...`, `not-a-secret`) should be left out.
+- Faster runs between rounds: keep fetched commits and the static phase
+  of the pilot base (`--cache-dir` keeps PyCG's call graph only), so
+  that a round reruns exploration only; runs killed for memory with four
+  at a time (eight) and those that reach 150 s alone (six) are as
+  before.
 
 ## From the full rerun for 0.7.0
 
@@ -47,15 +62,20 @@ grouped by their text with names and numbers left out (cases, runs):
   (13,600); the versions ask about different outside values (14,600);
   results hold functions whose behavior cannot be compared (11,500).
   Each rule could be narrowed where the other version's calls are known
-  to be pure or unchanged.
+  to be pure or unchanged; calls after the result, pure standard-library
+  calls and calls the results do not hold no longer count, which removed
+  about 2,000 of these cases on 353 commits.
 - A name that is neither a local nor a module constant (24,200, 287;
   GRiD's `_core` in `RobotHandle.__init__`), and a module-level name
-  that may change at import time (19,000, 186). Names bound by code a run
+  that may change at import time (19,000, 186; a digest of the modules
+  that change it now, which removed all 3,623 such cases on 353
+  commits). Names bound by code a run
   does not cover are values from outside now; about half of the first
   kind is left (11,500 cases in 149 runs in the next full rerun:
   getwvkeys' `config`, CudaText's `APP_DIR_SETTINGS`).
 - Calls with several possible targets (23,900, 350 counting callees that
-  stopped on them) and unresolved call targets (6,700, 143).
+  stopped on them; each target runs now and agreeing results count) and
+  unresolved call targets (6,700, 143).
 - A parameter default that is not a literal or a constant (12,800,
   190). Defaults of module-level functions and methods are computed in
   the module's scope now; left are defaults of nested functions that read
@@ -82,13 +102,17 @@ grouped by their text with names and numbers left out (cases, runs):
   and Blender extensions show changed errors that only say the field
   cannot be an `int`. Fields read with attributes (`self.cfg.align`)
   should get an object, as constructor parameters handed on do now.
+  When both versions reject such a value, each in its own way, the case
+  is UNKNOWN now instead of a changed error.
 - A real change can become UNKNOWN when a result is compared with an
   input whose attribute an outside call set (Ombre-Brain's
   `_normalize_import_metadata`); the rule keeps false changes away but
   hides that one.
 - Six runs reach 150 s even alone (vLLM, GPTQModel, openmed,
   graalpython, skylos, lcm-x), and eight were killed for memory with
-  four runs at a time: see "Faster runs" above.
+  four runs at a time: see "From the rerun after 0.7.0" above. Parallel
+  Explore (`--explore-threads`) and the PyCG cache (`--cache-dir`) are
+  in; on 8 pilot commits a run took 116 s instead of 215 s.
 
 ## Usefulness on real pull requests
 

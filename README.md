@@ -60,6 +60,7 @@ RippleDiff has been run on 3,491 merged pull-request commits from 1,767 open-sou
 | 1,000 repositories from GitHub search | 948 | 1,852 | 1,204,883 | 48.0%* |
 | FastAPI services and ML projects (rerun after each round of fixes) | 100 | 200 | 186,689 | 47.3% → 25.4%† |
 | All pilot commits since the regression suite, rerun for 0.7.0 | 1,767 | 3,491 | 3,111,484 | 41.4% → 29.5%‡ |
+| The same commits, rerun after 0.7.0 (unreleased) | 1,767 | 3,491 | 3,107,203 | 29.5% → 27.3% |
 
 UNKNOWN is the share of explored cases that the evaluator could not finish on one of the versions. It never turns into a guess: the case is reported as unknown with its reason. \*Measured before the fixes that pilot led to; 200 of its repositories rerun afterwards went from 50.4% to 48.6%. †On the 197 runs every build finished, new code apart; 23.5% with the new code Explore runs alone, as the 0.7.0 rerun counts it. ‡41.4% on the 3,290 commits of the earlier pilots with the build before the FastAPI and ML rounds; on the 3,233 commits that finished in both runs, 41.4% → 29.8%. The output and error changes that each rerun adds are checked against the code, and the false ones found so far were fixed ([`scripts/pilot/check.py`](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/scripts/pilot/check.py)).
 

@@ -797,3 +797,114 @@ dataclass with its own `__init__`) are gone, and some of those cases now
 run on and stop at an unknown value. Counted over everything each build
 explored in its 60 s budget the share is 27.3% and 27.4%, since the two
 builds did not explore quite the same functions.
+
+## Rerun after 0.7.0: 2,097 projects, 3,821 commits
+
+The 3,491 commits of the full rerun for 0.7.0 and 330 commits of the
+new pilot base (`research/pilot-base`, one per repository), against
+their parents with `--explore`, 150 s per run, four runs at a time and
+one Explore thread per run, as in the earlier reruns. The first column
+is the build with the fixes for the bugs of the jarvis report (the
+baseline of this round), the second the build with the narrower
+comparison rules, writes into parameters, the import-time digest,
+several call targets, `--patch`, secrets and YAML configuration
+changes, the third the build with what that run showed missing (a dict
+made up for an object, both versions rejecting a generated value, items
+added to a parameter's object, item stores into what a call returned;
+see the changelog).
+
+The last build was run on 1,766 of the commits: the 1,360 partial only
+for writes, the 209 with changed errors and 300 complete ones picked at
+random; the others keep the second build's result. Its changes only
+touch writes and cases whose two versions differ, and none of the 300
+complete commits changed.
+
+| On the 3,491 commits | Baseline | Second build | Last build |
+|---|---|---|---|
+| Finished (exit code 0) | 3,446 | 3,446 | 3,444 |
+| Timeouts at 150 s | 36 | 37 | 39 |
+| Killed (out of memory) | 9 | 8 | 8 |
+| Complete | 1,224 (35.5%) | 1,231 (35.7%) | 1,248 (36.2%) |
+| Median / 90th percentile | 3.7 s / 39 s | 3.7 s / 41 s | 3.7 s / 40 s |
+| Functions explored | 62,388 | 63,576 | 63,609 |
+| Explored cases | 3,050,112 | 3,104,812 | 3,107,203 |
+| UNKNOWN share | 28.8% | 27.2% | 27.3% |
+| Same / same-error cases | 921,108 / 1,226,999 | 970,018 / 1,263,382 | 970,284 / 1,263,009 |
+| Output / error changed cases | 8,667 / 4,687 | 8,772 / 4,775 | 8,769 / 4,231 |
+| Runs with output or error findings | 396 | 402 | 390 |
+
+The two runs the last build timed out on took 148 and 150 s before. By
+pilot, UNKNOWN went from 23.2% to 22.8% on the FastAPI and ML commits,
+28.8% to 26.8% on the 500-repository pilot, 33.0% to 32.0% on the
+regression suite, 29.9% to 28.9% on the 110 libraries and 28.1% to 26.6%
+on the 1,000-repository pilot. On the 330 new commits, the 0.7.0 release
+and the two builds leave 160, 156 and 162 complete, 25.8%, 24.3% and
+24.4% UNKNOWN of about 194,000 cases, and 181, 164 and 159 changed
+errors; output changes (441) and runs with findings (27) are the same.
+
+Partial runs: of the 3,446 commits the second and last builds finished,
+1,996 and 1,979 are partial for writes the flow does not follow, 1,252
+and 1,235 only for them; 790 for unresolved calls by a changed name. The
+second build made 28 partial commits complete and 20 complete ones
+partial, 19 of them for writes such as `args.append(v)` into a
+parameter's object that could not be followed back to a caller
+(pdf2image, molten-nvim); the last build makes 23 commits complete, with none going
+the other way. On the 561 commits whose places changed, the writes the
+flow does not follow went from 93,854 places in 39,582 functions to
+90,704 in 38,007; 42 of them have more places, because the flow now goes
+on past a store into a new container to code that writes further.
+
+UNKNOWN by first cause, on 353 commits both of the first two builds
+finished with cases: "may be changed at import time" went from 3,623
+cases to none, "the versions call different outside functions" fell by
+1,178, "N possible call targets" by 787 and "the versions ask about
+different outside values" by 894. Some of those cases now run on and
+stop later ("results hold outside values computed from code", 832 more;
+"needs an object", 597 more). The largest cause left is a callee that
+stops after it receives a mutable object (about 11,800).
+
+The findings the second build added, all checked against the code:
+
+- Real: ChatRWKV's `run_rnn` (an `UnboundLocalError` on empty tokens
+  after the new chunking loop), rssant's `_gen_urlpatterns` (a new
+  `docs/daily-digest.md` route), twine's `dep_versions` and
+  `list_dependencies_and_versions` (versions from `packaging`, not
+  `pkginfo`), blombooru's `create_tag` (a `TagRating` entry), pip-tools'
+  `filter_deprecated_pip_args` (drops `--use-pep517`) and
+  `get_pip_request_failed_exception_types` (more exception types),
+  werkzeug's `Response.make_conditional` (`Response(None).response` is
+  now the class default `()` instead of `[]`), and proxmox-mcp-server's
+  `firewall.handle`, whose new `int(args["pos"])` raises `ValueError` on
+  text.
+- False, and fixed in the last build: WeasyPrint's `split_first_line`
+  (new code reads `style.font_config` from a dict made up for `style`)
+  and tenacity's `Retrying.call` (both versions reject a made-up `int`
+  field, each with its own message).
+
+The last build loses 18 entries in 15 runs (12 of them have no finding
+left), all changed errors only and all of these two kinds: tenacity, WeasyPrint, MokioMind, certbot,
+so3lr, langgraph-swarm, cerberus, jinja's `auto_aiter` (`'int' object is
+not iterable` in both), boltons, django-filter, qtpylib, brainrender,
+langmem, datam8 and ComfyUI-DynamiCrafterWrapper. No output change is
+lost.
+
+Writes left: a debug build printed why each write a changed value
+reaches is not followed, on 519 of the commits partial for writes. Item
+stores into a local name the function did not make (374 places in 221
+runs; a module-level dict, what a call or an attribute returned) lead,
+then attributes of objects other code shares (98), items of items
+(110), writes into a parameter's object whose
+caller passes an object it does not own (45), global names (40),
+attributes of `self` set through nested or dynamic access (72) and
+parameters of functions no analyzed code calls (14). What a call
+returned is followed now when the call returns a new container; the
+rest is in BACKLOG.md.
+
+Secrets and configuration: 92 secrets in 46 of the 3,821 runs (88 in
+the 3,491), most of them in tests, documentation and `.env.example`
+files (test fixtures, `sk-...` examples in a README), a few false
+(translated UI text such as "Contraseña" in a translation file, a
+`you_...` placeholder); one private key, a CA key a network simulator
+ships on purpose. 2,260 configuration changes in 161 runs: environment
+variables (1,342), timeouts and retries (356), resources (320), images
+(139), probes (94) and replicas (9).

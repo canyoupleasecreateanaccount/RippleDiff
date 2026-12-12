@@ -2714,6 +2714,9 @@ fn build_flow(
     let mut infos: HashMap<String, FnInfo> = HashMap::new();
     let mut selves: Vec<MethodSelf> = Vec::new();
     let mut receivers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // Functions that return a new container, given that the calls listed
+    // do (see `flow::FunctionFlow::fresh_return`), by callable id.
+    let mut fresh_returns: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
     for scope in scopes {
         let Some(module) = modules.get(&scope.module) else {
             continue;
@@ -2732,6 +2735,8 @@ fn build_flow(
         }
         g.escapes.extend(f.escapes.iter().cloned());
         g.param_writes.append(&mut f.param_writes);
+        g.added_writes.append(&mut f.added_writes);
+        g.held_writes.append(&mut f.held_writes);
         g.owned_args.append(&mut f.owned_args);
         let decorator_names: Vec<String> = def
             .decorator_list
@@ -2747,6 +2752,12 @@ fn build_flow(
         let decorated = decorator_names
             .iter()
             .any(|d| d != "staticmethod" && d != "classmethod");
+        // A decorator may give the same object at every call (a cache).
+        if !decorated
+            && let (Some(c), Some(calls)) = (callables.get(&scope.symbol), f.fresh_return.take())
+        {
+            fresh_returns.insert(c.id.clone(), calls);
+        }
         let instance_method =
             in_class && !is_static && !decorator_names.iter().any(|d| d == "classmethod");
         selves.push(MethodSelf {
@@ -2841,8 +2852,16 @@ fn build_flow(
                 .push((id, n));
         }
     }
+    // Callables each call node may call.
+    let mut call_targets: HashMap<&str, Vec<&str>> = HashMap::new();
     for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
         let Some(cs) = &e.callsite else { continue };
+        if !cs.construct.starts_with("implicit:") {
+            call_targets
+                .entry(cs.id.as_str())
+                .or_default()
+                .push(e.to.as_str());
+        }
         let Some(info) = infos.get(&e.to) else {
             continue;
         };
@@ -2985,9 +3004,68 @@ fn build_flow(
         .collect();
     self_attributes(&mut g, &selves, modules, graph, enums, side.prefix());
     param_write_back(&mut g);
+    held_writes(&mut g, &fresh_returns, &call_targets);
     g.links.sort();
     g.links.dedup();
     g
+}
+
+/// Rounds of proving that functions return a new container through the
+/// calls they return the results of; functions past it are not proven.
+const MAX_FRESH_ROUNDS: usize = 64;
+
+/// Item stores into what calls returned (see `FlowGraph::held_writes`) stay
+/// followed when every function each call may call returns `None` or a
+/// dict, list or set no other code holds (through such calls in turn, not
+/// through recursion). Otherwise the container may be one other code holds
+/// too (an entry of a cache, an attribute's object): the flow stops at the
+/// write, which is an escape, so the whole object is not taken as changed.
+fn held_writes(
+    g: &mut FlowGraph,
+    fresh_returns: &HashMap<String, std::collections::BTreeSet<String>>,
+    call_targets: &HashMap<&str, Vec<&str>>,
+) {
+    use std::collections::HashSet;
+    if g.held_writes.is_empty() {
+        return;
+    }
+    let new = |call: &str, proven: &HashSet<&str>| {
+        call_targets
+            .get(call)
+            .is_some_and(|t| !t.is_empty() && t.iter().all(|f| proven.contains(f)))
+    };
+    let mut proven: HashSet<&str> = HashSet::new();
+    for _ in 0..MAX_FRESH_ROUNDS {
+        let more: Vec<&str> = fresh_returns
+            .iter()
+            .filter(|(f, calls)| {
+                !proven.contains(f.as_str()) && calls.iter().all(|c| new(c, &proven))
+            })
+            .map(|(f, _)| f.as_str())
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        proven.extend(more);
+    }
+    let mut stopped: HashSet<String> = HashSet::new();
+    for h in std::mem::take(&mut g.held_writes) {
+        if h.calls.iter().all(|c| new(c, &proven)) {
+            continue;
+        }
+        if let Some(f) = g.nodes.get(&h.write).map(|n| n.function.clone()) {
+            g.incomplete
+                .entry(f)
+                .or_default()
+                .insert(flow::ATTRIBUTE_WRITE.into());
+        }
+        g.escapes.extend(h.values);
+        stopped.insert(h.write);
+    }
+    if !stopped.is_empty() {
+        g.links
+            .retain(|l| !(l.kind == EdgeKind::DefUse && stopped.contains(&l.to)));
+    }
 }
 
 /// Most (write, parameter) pairs followed back to callers in one graph;
@@ -3059,6 +3137,9 @@ fn param_write_back(g: &mut FlowGraph) {
         }
     }
     g.links.extend(links);
+    // `d.append(v)` into a parameter's object that cannot be followed back
+    // stays what a method call on any object is: no escape.
+    escapes.retain(|w| !g.added_writes.contains(w));
     for w in escapes {
         if let Some(f) = g.nodes.get(&w).map(|n| n.function.clone()) {
             g.incomplete

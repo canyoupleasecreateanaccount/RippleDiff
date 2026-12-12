@@ -17358,7 +17358,7 @@ fn is_mutable(v: &Value) -> bool {
 const GENERATOR_STEPS: u64 = 200_000;
 
 /// The function body yields (not in nested functions): a generator.
-fn is_generator(body: &[Stmt]) -> bool {
+pub(super) fn is_generator(body: &[Stmt]) -> bool {
     use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
     struct V(bool);
     impl Visitor<'_> for V {

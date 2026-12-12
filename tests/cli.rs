@@ -11859,6 +11859,62 @@ fn writes_into_parameters_are_followed_back_to_the_callers() {
             .contains("written to an attribute, an item or a global name at 1 place(s) in 1 function(s) (m.fill)"),
         "{c}"
     );
+    // `args.append(v)` into such an object stays what a method call on any
+    // object is: followed back where it can be, no escape where not.
+    let adds = |k: i32| {
+        format!(
+            "def predict(n):\n    return n + {k}\n\n\ndef build(args, n):\n    args.append(predict(n))\n\n\ndef local(n):\n    args = []\n    build(args, n)\n    return args\n\n\nclass Runner:\n    def go(self, n):\n        build(self.args, n)\n"
+        )
+    };
+    let r = static_report(&adds(1), &adds(2));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let nodes = value_nodes(&r, "m.predict", "after");
+    assert!(
+        nodes.iter().any(|n| n.0 == "RETURN" && n.1 == "m.local"),
+        "{nodes:?}"
+    );
+}
+
+/// Item stores into what a call returned are followed when every function
+/// the call may call returns a new dict, list or set (through such calls in
+/// turn); one that may return an object other code holds (a cache entry)
+/// or that is decorated (a cache) keeps the write an escape.
+#[test]
+fn writes_into_new_containers_returned_by_calls_are_followed() {
+    let src = |k: i32, extra: &str| {
+        format!(
+            "def predict(n):\n    return n + {k}\n\n\ndef make_row(n):\n    row = {{'n': n}}\n    if n < 0:\n        return None\n    return row\n\n\ndef relay(n):\n    return make_row(n)\n\n\nasync def fetch(n):\n    return [n]\n\n\ndef build(n):\n    data = relay(n)\n    data['score'] = predict(n)\n    data['seen'] = data['n'] > 0\n    return data\n\n\nasync def gather(n):\n    items = await fetch(n)\n    items[0] = predict(n)\n    return items\n{extra}"
+        )
+    };
+    let r = static_report(&src(1, ""), &src(2, ""));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let nodes = value_nodes(&r, "m.predict", "after");
+    for f in ["m.build", "m.gather"] {
+        assert!(
+            nodes.iter().any(|n| n.0 == "RETURN" && n.1 == f),
+            "{f}: {nodes:?}"
+        );
+    }
+    // A cache entry, a cached result, a container kept before the write.
+    let extra = "\n\nCACHE = {'a': {}}\n\n\ndef entry(key):\n    return CACHE[key]\n\n\ndef touch(key, n):\n    e = entry(key)\n    e['score'] = predict(n)\n    return e\n\n\nimport functools\n\n\n@functools.lru_cache\ndef conf():\n    return {}\n\n\ndef tune(n):\n    c = conf()\n    c['score'] = predict(n)\n\n\ndef keep(n, out):\n    d = make_row(n)\n    out.append(d)\n    d['score'] = predict(n)\n";
+    let r = static_report(&src(1, extra), &src(2, extra));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "partial", "{c}");
+    let reasons = c["reasons"].to_string();
+    for f in ["m.touch", "m.tune", "m.keep"] {
+        assert!(reasons.contains(f), "{f}: {c}");
+    }
+    assert!(!reasons.contains("m.build"), "{c}");
+    // The flow stops at such a write: the cache entry is not taken as
+    // changed.
+    let nodes = value_nodes(&r, "m.predict", "after");
+    assert!(
+        !nodes.iter().any(|n| n.0 == "RETURN" && n.1 == "m.touch"),
+        "{nodes:?}"
+    );
+    assert!(nodes.iter().any(|n| n.0 == "RETURN" && n.1 == "m.build"));
 }
 
 /// Reads of attributes by computed name are readers of every attribute
@@ -12135,4 +12191,117 @@ fn threads_and_the_call_graph_cache_do_not_change_the_report() {
     assert_eq!(entries, 2, "one call graph per commit");
     assert_eq!(run("warm", &cache_flag), one);
     assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
+}
+
+const DICT_AS_OBJECT: &str = r#"def measure(style):
+    return style["font_size"] * 2
+
+
+def split(text, style):
+    if style.get("white_space") == "pre":
+        return text
+    return measure(style)
+
+
+def scale(style):
+    return style["font_size"] * 2
+"#;
+
+#[test]
+fn a_dict_made_up_for_an_object_input_is_no_finding() {
+    // After the change `measure` also reads `style.font_config`: the code
+    // expects an object with items and attributes, so the dict Explore
+    // makes from the keys read gives a made-up `AttributeError`.
+    let after = DICT_AS_OBJECT
+        .replace(
+            "def measure(style):\n    return style[\"font_size\"] * 2",
+            "def measure(style):\n    return style.font_config.size * style[\"font_size\"]",
+        )
+        .replace(
+            "def scale(style):\n    return style[\"font_size\"] * 2",
+            "def scale(style):\n    return style[\"font_size\"] * 3",
+        );
+    assert!(after.contains("font_config") && after.contains("* 3"));
+    let repo = scenario_repo(DICT_AS_OBJECT, &after);
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let entry = |name: &str| {
+        data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entry"] == name)
+            .unwrap_or_else(|| panic!("{name} is explored"))
+            .clone()
+    };
+    // `measure` reads `style.font_config` itself: Explore gives an object.
+    let measure = entry("m.measure");
+    assert_eq!(measure["counts"]["error_changed"], 0, "{measure}");
+    // `split` reads only keys: a dict, which `measure` then reads as an
+    // object in the new version.
+    let split = entry("m.split");
+    assert_eq!(split["counts"]["error_changed"], 0, "{split}");
+    assert_eq!(split["counts"]["output_changed"], 0, "{split}");
+    assert!(
+        split["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["unknown_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("dict made up for an input"))),
+        "{split}"
+    );
+    // A dict read only as a dict still shows the change.
+    let scale = entry("m.scale");
+    assert!(
+        scale["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{scale}"
+    );
+}
+
+/// Both versions failing on a generated value of the wrong kind, each in
+/// its own way, is no changed error: neither takes such a value.
+#[test]
+fn both_versions_rejecting_a_generated_value_is_no_finding() {
+    let repo = scenario_repo(
+        "def size(n: int):\n    return n[0]\n",
+        "def size(n: int):\n    return n.items()\n",
+    );
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let data = report(out.path());
+    let e = &data["explorations"][0];
+    assert_eq!(e["entry"], "m.size", "{e}");
+    assert_eq!(e["counts"]["error_changed"], 0, "{e}");
+    assert!(e["counts"]["unknown"].as_u64().unwrap() > 0, "{e}");
+    assert!(
+        e["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["unknown_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("both versions fail on a generated value"))),
+        "{e}"
+    );
 }

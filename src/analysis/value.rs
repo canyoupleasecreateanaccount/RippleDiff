@@ -35,6 +35,17 @@ pub struct FlowLink {
     pub resolution: Resolution,
 }
 
+/// An item store into what calls returned (`d = f(x)`, `d[k] = v`).
+#[derive(Debug, Clone, Default)]
+pub struct HeldWrite {
+    /// The write node.
+    pub write: String,
+    /// The nodes of the values written.
+    pub values: Vec<String>,
+    /// The call nodes whose results the object may be.
+    pub calls: BTreeSet<String>,
+}
+
 /// Serialized (in a slice bundle) without links: simulation needs nodes,
 /// functions and incompleteness only.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -65,6 +76,14 @@ pub struct FlowGraph {
     /// node), to follow back to the callers' arguments.
     #[serde(skip)]
     pub param_writes: Vec<(String, String)>,
+    /// Those of `param_writes` made by a method that adds items
+    /// (`d.append(v)`): not escapes when they cannot be followed back.
+    #[serde(skip)]
+    pub added_writes: BTreeSet<String>,
+    /// Item stores into what calls returned: escapes unless each call
+    /// returns a new container.
+    #[serde(skip)]
+    pub held_writes: Vec<HeldWrite>,
     /// Arguments (call node, slot) that are the name of an object no other
     /// code holds before the call, with the parameter that gave it.
     #[serde(skip)]

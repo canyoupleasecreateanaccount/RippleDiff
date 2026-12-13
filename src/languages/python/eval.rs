@@ -3770,6 +3770,13 @@ impl<'s> Interp<'s> {
         let Some((def, _, module)) = self.snap.function(symbol) else {
             return false;
         };
+        // Over a generator function such a decorator changes how it is
+        // called (`@asyncio.coroutine`, `@types.coroutine`, a test fixture):
+        // the generator object the function gives as written is not what
+        // its callers get.
+        if is_generator(&def.body) {
+            return false;
+        }
         let Some(d) = def
             .decorator_list
             .iter()

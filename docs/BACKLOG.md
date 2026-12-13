@@ -8,8 +8,10 @@ it matters; nothing here is promised. Pilots that found an item are in
 
 3,821 runs (the 3,491 commits of the full rerun for 0.7.0 and 330 of the
 pilot base), 36.2% complete and 27.3% of the explored cases UNKNOWN on
-the 3,491, and two reruns of 747 of them after the fixes listed next;
-the numbers are in [PILOT.md](PILOT.md).
+the 3,491, two reruns of 747 of them after the fixes listed next, and a
+full rerun of the 3,821 with all of them: 38.5% complete and 25.7%
+UNKNOWN on the 3,769 runs both finished. The numbers are in
+[PILOT.md](PILOT.md).
 
 Done since: writes into module-level dicts, lists and sets and into
 names rebound through `global`; writes through a name bound to an
@@ -26,31 +28,43 @@ callee stops; `issubclass` and `isinstance` with outside classes;
 numbers for inputs used in arithmetic; cases a stub question held up run
 again first, and stub rounds that lead further are kept; fetched commits
 and call graphs kept between rounds (`RD_CLONES`, `RD_CACHE`). On the 747
-commits, 83 complete (11.1%) and 31.0% UNKNOWN. Left:
+commits, 83 complete (11.1%) and 31.0% UNKNOWN. Then: the function a
+scenario or Explore calls behind a decorator from outside runs as
+written (not a generator function); a keyword only the new constructor
+takes is left out of an input; an input unpacked in a `try` that
+catches `TypeError` is not only given lists; a run stopped by a signal
+removes its copies of the commits. Left, from the full rerun:
 
-- Writes still keep most runs partial (663 of the 747), and a run stays
-  partial while one place is left: 94 of them have more than 50.
-  Following the receiver's class family before the attribute's name
-  alone would narrow writes by name to more than 20 reads.
+- Writes still keep most runs partial (2,062 of the 2,317 partial
+  ones), and a run stays partial while one place is left: 687 of them
+  have more than 50. Following the receiver's class family before the
+  attribute's name alone would narrow writes by name to more than 20
+  reads.
 - A callee that stops after receiving a mutable object is still the
-  largest cause of UNKNOWN (about 106,000 cases in 1,387 of the 3,821
-  runs of the rerun after 0.7.0, 39,800 on the 747, most at an unknown
-  branch). The first unknown value behind the stop is often a gap of the
-  subset (`dir()`, `__module__` of an object): fixing those gaps helps
-  the callers too. A summary of what each path of the callee may write
-  would let the caller go on with the objects no path writes.
-- Cases now run further and stop later: several call targets (+700 on
-  the 747), methods that need an object (+400), and inputs that cannot
-  be built in one version because the constructor took new keywords
-  (+700): such a keyword could be left out so both versions build the
-  input.
+  largest cause of UNKNOWN (about 114,000 cases, 88,200 of them at an
+  unknown branch in 1,267 runs). The first unknown value behind the stop
+  is often a gap of the subset (`dir()`, `__module__` of an object):
+  fixing those gaps helps the callers too. A summary of what each path
+  of the callee may write would let the caller go on with the objects no
+  path writes.
+- Cases now run further and stop later: several call targets (34,500
+  cases in 401 runs), methods that need an object (20,300, 404), names
+  that are neither locals nor module constants (13,800, 194), unresolved
+  call targets (11,300, 245) and `type.__init__` through a metaclass
+  (8,100, 55).
 - Explore samples other cases in each stub round, so a real case can
   leave the 64 (detect-secrets' `_perform_scan`, library-skills'
-  `_scan_context` lost one each); cases that showed a difference could
-  be kept across rounds the way held-up cases are.
-- Runs take 1.16 times as long (median), as cases run further; one run
-  reaches 150 s that did not. The call graphs kept with `RD_CACHE` need
-  about 6 GB per 747 commits and could be compressed.
+  `_scan_context`, flights, vision-agent); cases that showed a
+  difference could be kept across rounds the way held-up cases are.
+  Made-up inputs of the wrong kind still give part of the changed errors
+  (typer's enum tutorial was given a number for its enum).
+- Runs take 1.27 times as long as in the rerun after 0.7.0 for the
+  median run and 1.16 in all, as cases run further; 48 reach 150 s
+  (39 before). The call graphs kept with `RD_CACHE` need about 6 GB per
+  747 commits and could be compressed.
+- A run the system kills outright (out of memory, `kill -9`) still
+  leaves its copies of the commits in the temporary directory; a run
+  could remove those of runs no longer alive when it starts.
 
 ## From the full rerun for 0.7.0
 

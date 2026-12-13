@@ -2346,6 +2346,10 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
         items: Vec<String>,
         /// Types `isinstance(p, ...)` checks for, as type tags.
         checked: Vec<String>,
+        /// Inside the body of a `try` that catches `TypeError`: the code
+        /// expects values the statement cannot take (`try: a, b = p`
+        /// `except TypeError: ...` takes a number too).
+        guarded: u32,
     }
     /// The type tag of a type `isinstance` checks for; `None` for a class
     /// Explore does not generate values of (one of the analyzed code).
@@ -2644,8 +2648,22 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                     }
                 }
             }
+            if let Stmt::Try(t) = stmt
+                && t.handlers.iter().any(catches_type_error)
+            {
+                self.guarded += 1;
+                self.visit_body(&t.body);
+                self.guarded -= 1;
+                for h in &t.handlers {
+                    self.visit_except_handler(h);
+                }
+                self.visit_body(&t.orelse);
+                self.visit_body(&t.finalbody);
+                return;
+            }
             // `a, b = p`: unpacked.
             if let Stmt::Assign(a) = stmt
+                && self.guarded == 0
                 && matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.param)
                 && a.targets
                     .iter()
@@ -2675,6 +2693,7 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
         num: 0,
         items: Vec::new(),
         checked: Vec::new(),
+        guarded: 0,
     };
     v.visit_body(&def.body);
     match v.checked.len() {
@@ -3256,6 +3275,21 @@ fn returned_tuples(def: &StmtFunctionDef) -> Vec<Vec<Option<&'static str>>> {
     let mut r = Returns(Vec::new());
     r.visit_body(&def.body);
     r.0
+}
+
+/// An `except` clause that catches `TypeError`: by name, in a tuple, as
+/// `Exception` or `BaseException`, or bare.
+fn catches_type_error(h: &ast::ExceptHandler) -> bool {
+    let ast::ExceptHandler::ExceptHandler(h) = h;
+    let named = |e: &Expr| {
+        matches!(e, Expr::Name(n)
+            if matches!(n.id.as_str(), "TypeError" | "Exception" | "BaseException"))
+    };
+    match h.type_.as_deref() {
+        None => true,
+        Some(Expr::Tuple(t)) => t.elts.iter().any(named),
+        Some(e) => named(e),
+    }
 }
 
 /// The numbers of names `def` unpacks the result of a call to `callee`
@@ -5337,6 +5371,19 @@ mod tests {
             Some(r#"dict:["str","str"]"#)
         );
         assert_eq!(kind("    return g(p)"), None);
+        // Unpacked where a `TypeError` is caught: a number is expected too
+        // (Sniffles' `unpack_phase`), so the kind is left open.
+        for body in [
+            "    try:\n        a, b = p\n    except TypeError:\n        a, b = p, '.'\n    return a, b",
+            "    try:\n        a, b = p\n    except (ValueError, TypeError):\n        return None\n    return a",
+        ] {
+            assert_eq!(kind(body), None, "{body}");
+        }
+        assert_eq!(
+            kind("    try:\n        a, b = p\n    except ValueError:\n        return None\n    return a")
+                .as_deref(),
+            Some("list:str")
+        );
         // Arithmetic with numbers, `range`, comparisons with numbers.
         for body in [
             "    return g(minlength=p ** 2)",

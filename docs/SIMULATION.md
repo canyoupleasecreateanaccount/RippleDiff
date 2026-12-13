@@ -306,7 +306,10 @@ The function a scenario or Explore calls, behind a decorator from outside
 the analyzed code that the run cannot apply (a click command,
 `@frappe.whitelist()`), runs as written in both versions, without
 what the decorator adds around it; the run says so in its diagnostics. A
-call of such a function from the analyzed code stays unknown.
+call of such a function from the analyzed code stays unknown, and so does
+a generator function behind such a decorator (`@asyncio.coroutine`,
+`@types.coroutine`): the decorator changes how it is called, and the
+generator object it gives as written is not what its callers get.
 
 `raise helper(...)`, where `helper` is a function of the analyzed code,
 calls it and raises the exception it returns; an exception it cannot name
@@ -547,7 +550,9 @@ An input or a field the code uses in arithmetic with a number (`p ** 2`,
 `p - 1`, `range(p)`, `p > 0`), in the function or in one it passes the
 field to (`single_scale(net, dl, cfg.n_cats)`), gets ints and floats; one
 it iterates gets a list whose items are of the kind the code uses them as
-(`for c in p: x, y = c`, `zip(ids, p)`, `enumerate(p)`). `issubclass()`
+(`for c in p: x, y = c`, `zip(ids, p)`, `enumerate(p)`). One it unpacks
+(`a, b = p`) in the body of a `try` that catches `TypeError` keeps the
+other kinds too: the code expects values that do not unpack. `issubclass()`
 with a made-up value where a class is needed counts as a stub of the
 wrong kind. A class of the analyzed code is a subclass of a class from
 outside when built from it and is not when built from classes of the

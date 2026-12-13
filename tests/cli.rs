@@ -12740,6 +12740,24 @@ fn an_entry_behind_an_outside_decorator_runs_as_written() {
     );
 }
 
+/// A generator function behind a decorator from outside the analyzed code
+/// does not run as written: `@asyncio.coroutine` makes it a coroutine, and
+/// its generator object is not what `async def` gives (prometheus-async).
+#[test]
+fn a_generator_behind_an_outside_decorator_stays_unknown() {
+    let server = "import asyncio\n\n\nclass Server:\n    def __init__(self, port):\n        self.port = port\n\n\n";
+    let before = format!(
+        "{server}@asyncio.coroutine\ndef start(loop, port=0):\n    yield from loop.create_server(port)\n    return Server(port)\n"
+    );
+    let after = format!(
+        "{server}async def start(loop, port=0):\n    await loop.create_server(port)\n    return Server(port)\n"
+    );
+    let data = explore_files(&[("m.py", &before, &after)]);
+    let e = exploration(&data, "m.start");
+    assert_eq!(e["counts"]["output_changed"], 0, "{e:#}");
+    assert!(e["counts"]["unknown"].as_u64().unwrap() > 0, "{e:#}");
+}
+
 /// A run stopped by SIGTERM (`timeout`, a cancelled CI job) removes the
 /// copies of the commits it made in the temporary directory and exits with
 /// code 130.
@@ -12764,7 +12782,15 @@ fn an_interrupted_run_removes_its_temporary_directories() {
     let tmp = tempfile::tempdir().unwrap();
     let out = tempfile::tempdir().unwrap();
     let mut child = Command::new(BIN)
-        .args(["analyze", "--explore", "--repo"])
+        .args([
+            "analyze",
+            "--explore",
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--repo",
+        ])
         .arg(repo.path())
         .arg("--out")
         .arg(out.path().join("report"))

@@ -374,11 +374,7 @@ pub fn export_python(repo: &Path, sha: &str) -> Result<Snapshot> {
     let mut files = Vec::new();
     read_blobs(repo, sha, &wanted, |path, content| {
         let rel = safe_relative(path).expect("checked above");
-        let target = dir.path().join(&rel);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&target, &content)?;
+        dir.write(&rel, &content)?;
         files.push(path.to_owned());
         Ok(())
     })?;
@@ -574,11 +570,7 @@ pub fn apply_patch(
     let dir = TempDir::new()?;
     let write = |path: &str, content: &[u8]| -> Result<()> {
         let rel = safe_relative(path).ok_or_else(|| InputError(format!("unsafe path {path:?}")))?;
-        let target = dir.path().join(rel);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&target, content)?;
+        dir.write(&rel, content)?;
         Ok(())
     };
     let mut files: Vec<String> = Vec::new();

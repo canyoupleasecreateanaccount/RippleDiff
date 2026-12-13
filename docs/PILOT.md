@@ -1084,3 +1084,95 @@ s.
 The call graphs kept with `RD_CACHE` took about 5.8 GB for the 747
 commits (1 MB for the median commit, 133 MB for the largest) and filled
 the disk in the first run of this round; the runs it broke ran again.
+
+## Full rerun with the changes since 0.7.0: 3,821 commits
+
+All 3,821 commits of the rerun after 0.7.0, with the same settings,
+after the changes of the two reruns of 747 above and those they pointed
+to (a function behind a decorator from outside the analyzed code run as
+written, a keyword only the new constructor takes left out of an input;
+see the changelog). The baseline is the result of the rerun after 0.7.0.
+Two runs ran again alone: one whose fetch failed (jmespath, the
+connection was reset) and one killed for memory with four runs at a
+time (cinder, 132 s alone).
+
+| On the 3,821 commits | Baseline | This build |
+|---|---|---|
+| Finished (exit code 0) | 3,774 | 3,769 |
+| Timeouts at 150 s | 39 | 48 |
+| Killed (out of memory) | 8 | 4 |
+
+| On the 3,769 commits both finished | Baseline | This build |
+|---|---|---|
+| Complete | 1,410 (37.4%) | 1,452 (38.5%) |
+| Median / 90th percentile | 3.3 s / 34 s | 4.2 s / 41 s |
+| Analysis time | 12.2 h | 14.2 h |
+| Functions explored | 67,448 | 67,880 |
+| Explored cases | 3,293,364 | 3,277,467 |
+| UNKNOWN share | 27.1% | 25.7% |
+| Same / same-error cases | 1,040,111 / 1,332,760 | 1,095,091 / 1,311,643 |
+| Output / error changed cases | 9,165 / 4,389 | 9,724 / 4,584 |
+| Runs with output or error findings | 415 | 436 |
+| Secrets | 92 | 74 |
+
+Writes: 43 partial runs became complete, all for writes the flow now
+follows, and one complete run became partial (BrainCog, where the flow
+goes on to 51 places in learning rules it does not follow). The places
+of writes the flow does not follow went from 236,657 in 104,326
+functions to 213,499 in 93,035, fewer in 1,151 runs and more in 229.
+Writes are still what keeps most partial runs partial (2,062 of 2,317),
+687 of them with more than 50 places.
+
+UNKNOWN: from 973,939 cases to 926,611. Decorators from outside the
+analyzed code went from 19,400 cases to 1,700 and inputs a constructor
+could not take with a new keyword from 6,500 to none; callees that stop
+after receiving a mutable object went from 138,000 to 114,000 cases
+(at an unknown branch from 105,900 to 88,200). Cases that ran further
+stop later: on several call targets (+5,600), names that are neither
+locals nor module constants (+2,900), unresolved call targets (+2,500),
+methods that need an object (+2,100) and `type.__init__` (+1,900).
+
+Secrets: the 18 fewer are matches in documentation (`.md`, `.rst`),
+translation files and tests (magic-python, connectlife-ha,
+mopidy-spotify, AutoCVE's test fixtures), left out or kept as `low`
+since the first rerun of 747; the high-confidence ones (passwords in
+connection URLs of AutoCVE's compose files) are all still found.
+
+Findings: 71 entries have output or error findings only in this build
+and 28 only in the baseline. 18 and 7 of them came with the two reruns
+of 747 above and were checked there; the others, checked against the
+code:
+
+- New: a bug VideoSys' commit adds: `scripts/cogvideo/sample.py` now
+  calls `CogVideoConfig(world_size=1)`, and `CogVideoConfig.__init__`
+  takes no `world_size`, so the script raises `TypeError`. Traviorel's
+  four validators reject stations that start with `-`; gators'
+  `_btf_output_columns` no longer adds the `__` columns; inflect's
+  `number_to_words` groups digits another way (on made-up values
+  for a stub); qikly's, haiku.rag's, ui-ux-pro-max's, daiv's and
+  iPhone-use's results gain fields; dbt-score's parse error moved to
+  `dbt_utils`; causal-ts' `plot` and `evaluate` (click commands, run as
+  written now) check their options before reading the context, and
+  kvpress' presses drop a `NotImplementedError`. Changed errors on
+  made-up inputs make up most of the rest (tcrm, hypothesis, yapf,
+  stardist, websocket-client, AutoSwarm, and typer's enum tutorial,
+  given a number for its enum).
+- Wrong: prometheus-async's `start_http_server` (36 changed outputs)
+  moves from `@asyncio.coroutine` with `yield from` to `async def`: run
+  as written, the old version gave its generator object. A generator
+  function behind such a decorator stays unknown now (36 to none).
+- Lost: Sniffles' `unpack_phase` (48 changed outputs, `(0, 0)` to
+  `(0, '.')` for a number): Explore gave the input only lists, as the
+  code unpacks it, though it catches the `TypeError` a number raises.
+  An unpacking in a `try` that catches `TypeError` no longer narrows the
+  input to lists (48 again). The other lost ones came from made-up
+  values that run another way or are UNKNOWN now (bottle, HAP-python,
+  AFC-Klipper, virtualenv, AutoSwarm) or left the 64 sampled cases
+  (flights, ChatRWKV, vision-agent, streaming, boltons, werkzeug).
+
+Time: 1.27 times the baseline for the median run and 1.16 in all, the
+same in each part of the run, close to the 1.16 and 1.12 of the second
+rerun of 747. Nine more runs reach 150 s: five that took 127 to 145 s in
+the baseline and four the baseline lost for memory. The runs `timeout` stopped had left their copies of the
+commits in `/tmp` (2,305 by then, about 40 GB): a run stopped by a
+signal now removes them.

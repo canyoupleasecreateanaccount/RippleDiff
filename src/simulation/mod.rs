@@ -641,6 +641,9 @@ struct SideOutcome {
     result: Option<Result<Val, String>>,
     /// See [`eval::RunResult::external_log`].
     external_log: Option<Vec<Value>>,
+    /// The dicts, lists and sets given as inputs, as the run left them
+    /// (`None`: what is in one is not known).
+    args_after: Vec<(String, Option<Value>)>,
 }
 
 impl SideOutcome {
@@ -665,6 +668,7 @@ impl SideOutcome {
             entered: BTreeMap::new(),
             result: Some(Ok(None)),
             external_log: None,
+            args_after: Vec::new(),
         }
     }
 }
@@ -737,6 +741,7 @@ fn run_side_unguarded(
             entered: BTreeMap::new(),
             result: None,
             external_log: None,
+            args_after: Vec::new(),
         });
     };
     let p = &def.parameters;
@@ -876,7 +881,28 @@ fn run_side_unguarded(
         Detail::Full => interp,
         Detail::Summary => interp.statuses_only(),
     };
+    // Dicts, lists and sets given as inputs: what the function leaves in
+    // them is compared too, as its result is (see `paired`).
+    let given: Vec<(String, Value)> = params
+        .iter()
+        .filter_map(|(n, v, _, _)| match v {
+            Some(v @ (Value::Dict(_) | Value::List(_) | Value::Set(..))) => {
+                Some((n.clone(), v.clone()))
+            }
+            _ => None,
+        })
+        .collect();
     let out = interp.run(&spec.entry, params);
+    crate::languages::python::value::begin_run();
+    let args_after: Vec<(String, Option<Value>)> = given
+        .into_iter()
+        .map(|(n, v)| {
+            let known = crate::languages::python::value::poisoned_in(&v).is_none()
+                && crate::languages::python::value::measure(&v, eval::TRACE_VALUE_ITEMS).is_ok()
+                && !crate::languages::python::value::holds_unknown_attr(&v);
+            (n, known.then_some(v))
+        })
+        .collect();
     crate::languages::python::value::begin_run();
     diagnostics.extend(out.notes.iter().cloned());
     // A returned generator that stops at an unknown value: the result is
@@ -1012,6 +1038,7 @@ fn run_side_unguarded(
         entered: out.entered,
         result: Some(raw_result),
         external_log: out.external_log,
+        args_after,
     })
 }
 
@@ -1406,6 +1433,33 @@ fn paired(
     }
 
     let mut assumptions = Vec::new();
+    // A function that returned in both versions: what it left in the
+    // dicts, lists and sets it was given is part of what it gives back.
+    if rc == Comparison3::Same
+        && matches!(b.result, Some(Ok(Some(_))))
+        && matches!(a.result, Some(Ok(Some(_))))
+    {
+        for (name, vb) in &b.args_after {
+            let Some((_, va)) = a.args_after.iter().find(|(n, _)| n == name) else {
+                continue;
+            };
+            let (Some(vb), Some(va)) = (vb, va) else {
+                continue;
+            };
+            let (c, _) = compare(
+                Some((CellStatus::Value, Some(vb.clone()))),
+                Some((CellStatus::Value, Some(va.clone()))),
+            );
+            if c == Comparison3::Different {
+                rc = Comparison3::Different;
+                assumptions.push(format!(
+                    "the function leaves its argument '{name}' different: before {} vs after {}",
+                    typed(vb).repr,
+                    typed(va).repr
+                ));
+            }
+        }
+    }
     let used = |s: &SideOutcome| -> BTreeMap<String, Vec<String>> {
         let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for c in &s.run.stub_calls {

@@ -110,6 +110,12 @@ pub struct FunctionFlow {
     /// code holds a reference to before the call: a container the function
     /// made, or the object a parameter gives (with the parameter node).
     pub owned_args: BTreeMap<(String, String), Option<String>>,
+    /// Arguments (call node, slot) that give the object an attribute or a
+    /// module-level name holds, or an object in it (`fill(self.store, n)`,
+    /// `fill(CACHE[k], n)`): a write the callee makes into its parameter's
+    /// object is a write into that attribute or name (see
+    /// `held_param_writes` in the adapter).
+    pub attr_args: BTreeMap<(String, String), ArgObject>,
     /// What the function returns is `None` or a dict, list or set no other
     /// code holds a reference to, given that each call listed returns one
     /// too: `Some(calls)`. `None` when it may return anything else.
@@ -132,6 +138,18 @@ pub struct FunctionFlow {
     pub local_loads: Vec<u32>,
     /// Names local to the function: parameters and every name it binds.
     pub locals: BTreeSet<String>,
+    /// Writes into names the function declares `nonlocal`: (name, value
+    /// node). Linked to the reads of the name in the function that binds
+    /// it and in the functions nested there, when all are known (see
+    /// `nonlocal_links` in the adapter); an escape otherwise.
+    pub nonlocal_writes: Vec<(String, String)>,
+    /// Reads of the names functions nested in this one declare `nonlocal`,
+    /// and of the names this one declares `nonlocal`.
+    pub closure_reads: Vec<GlobalRead>,
+    /// Names functions nested in this one declare `nonlocal`, with the
+    /// offsets of every read of each in the whole body, nested functions
+    /// included.
+    pub nonlocal_names: BTreeMap<String, Vec<u32>>,
 }
 
 /// A read of a name that is not local to the function.
@@ -159,6 +177,25 @@ pub struct GlobalWrite {
     /// An assignment (not a method that adds items, `CACHE.append(v)`,
     /// which was never an escape).
     pub assigned: bool,
+    /// How deep in the name's object the written object is: 0 for the
+    /// object itself (`CACHE[k] = v`), 1 for an item of it
+    /// (`CACHE[k][j] = v`), and so on.
+    pub depth: usize,
+}
+
+/// The object an argument gives (see `FunctionFlow::attr_args`), and how
+/// deep in the attribute's or name's object it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArgObject {
+    /// Through an attribute (`self.store`, `cfg.items[k]`), with whether
+    /// through the first parameter.
+    Attr {
+        attr: String,
+        via_self: bool,
+        depth: usize,
+    },
+    /// Through a module-level name (`CACHE`, `CACHE[k]`).
+    Global { name: String, depth: usize },
 }
 
 /// What a write through the first parameter writes into.
@@ -190,6 +227,10 @@ pub struct SelfWrite {
     /// Written into an attribute of the object a parameter gives
     /// (`row.status = v`): the parameter node.
     pub param: Option<String>,
+    /// How deep in the attribute's object the written object is: 0 for
+    /// the object itself (`self.items[k] = v`), 1 for an item or attribute
+    /// of it (`self.items[k][j] = v`), and so on.
+    pub depth: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -702,6 +743,27 @@ fn base_name(object: &Expr) -> Option<(&str, bool)> {
     }
 }
 
+/// The name an item chain starts from (`d[a][b]`, `d.setdefault(a, {})`)
+/// and how many items deep `object` is in its object.
+fn name_chain(object: &Expr) -> Option<(&str, usize)> {
+    let mut e = object;
+    let mut depth = 0;
+    loop {
+        match e {
+            Expr::Name(n) => return Some((n.id.as_str(), depth)),
+            Expr::Subscript(s) => e = &s.value,
+            Expr::Call(c) => match c.func.as_ref() {
+                Expr::Attribute(a) if matches!(a.attr.as_str(), "setdefault" | "get") => {
+                    e = &a.value
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+        depth += 1;
+    }
+}
+
 /// A literal of an immutable value.
 pub(super) fn is_literal(e: &Expr) -> bool {
     match e {
@@ -798,6 +860,64 @@ fn outer_names(body: &[Stmt]) -> BTreeSet<String> {
     let mut d = Declared(BTreeSet::new());
     ruff_python_ast::statement_visitor::StatementVisitor::visit_body(&mut d, body);
     d.0
+}
+
+/// Names functions nested in a body declare `nonlocal` (at any depth),
+/// with the offsets of every read of each in the whole body, nested
+/// scopes included.
+fn nested_nonlocals(body: &[Stmt]) -> BTreeMap<String, Vec<u32>> {
+    use ruff_python_ast::visitor::{walk_expr, walk_stmt};
+    #[derive(Default)]
+    struct Scan {
+        depth: usize,
+        declared: BTreeSet<String>,
+        loads: Vec<(String, u32)>,
+    }
+    impl<'a> Visitor<'a> for Scan {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {
+                    self.depth += 1;
+                    walk_stmt(self, stmt);
+                    self.depth -= 1;
+                }
+                Stmt::Nonlocal(n) if self.depth > 0 => {
+                    self.declared
+                        .extend(n.names.iter().map(|n| n.id.to_string()));
+                }
+                Stmt::AugAssign(a) => {
+                    if let Expr::Name(n) = a.target.as_ref() {
+                        self.loads
+                            .push((n.id.to_string(), n.range.start().to_u32()));
+                    }
+                    walk_stmt(self, stmt);
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, e: &'a Expr) {
+            if let Expr::Name(n) = e
+                && n.ctx == ExprContext::Load
+            {
+                self.loads
+                    .push((n.id.to_string(), n.range.start().to_u32()));
+            }
+            walk_expr(self, e);
+        }
+    }
+    let mut scan = Scan::default();
+    scan.visit_body(body);
+    let mut out: BTreeMap<String, Vec<u32>> = scan
+        .declared
+        .iter()
+        .map(|n| (n.clone(), Vec::new()))
+        .collect();
+    for (name, offset) in scan.loads {
+        if let Some(o) = out.get_mut(&name) {
+            o.push(offset);
+        }
+    }
+    out
 }
 
 /// Names a function body declares `global` (not those of nested
@@ -951,12 +1071,18 @@ struct Builder<'a> {
     /// Calls whose result a `return` gives (see `FunctionFlow::fresh_return`).
     returned_calls: Vec<TextRange>,
     /// Definitions of names bound to what an attribute holds (`info =
-    /// im.info`): the attribute, and whether through the first parameter.
-    attr_alias: std::collections::HashMap<String, (String, bool)>,
+    /// im.info`) or to an object in it (`state = self.states[m]`): the
+    /// attribute, whether through the first parameter, and how deep.
+    attr_alias: std::collections::HashMap<String, (String, bool, usize)>,
+    /// Which objects in the function's own containers other code may hold
+    /// (for writes into an item of an item, `d[a][b] = v`).
+    items: super::sharing::Sharing,
     /// Names the function declares `global` (not `nonlocal`).
     globals: BTreeSet<String>,
     /// Value nodes of a literal (`x = None`).
     literals: BTreeSet<String>,
+    /// Names whose reads are `closure_reads`.
+    closure_names: BTreeSet<String>,
 }
 
 /// Outcome of a block: the state at its normal end (`None` if every path
@@ -1071,6 +1197,15 @@ impl<'a> Builder<'a> {
     ) {
         let name = n.id.as_str();
         let offset = n.range().start().to_u32();
+        if self.closure_names.contains(name) {
+            self.flow.closure_reads.push(GlobalRead {
+                name: name.to_owned(),
+                offset,
+                consumer: consumer.map(str::to_owned),
+                slot: slot.clone(),
+                declared: false,
+            });
+        }
         match state.get(name) {
             // A name declared `global` may be changed by any call too.
             Some(defs) if self.globals.contains(name) => {
@@ -1180,6 +1315,8 @@ impl<'a> Builder<'a> {
                         && let Some(param) = self.owned_arg(n.id.as_str(), state)
                     {
                         self.flow.owned_args.insert((id.clone(), slot), param);
+                    } else if let Some(o) = self.held_arg(a, state) {
+                        self.flow.attr_args.insert((id.clone(), slot), o);
                     }
                 }
                 match call.func.as_ref() {
@@ -1363,10 +1500,15 @@ impl<'a> Builder<'a> {
                         fresh: self.containers.get(node) == Some(&Fresh::Builtin)
                             || self.literals.contains(node),
                         assigned: true,
+                        depth: 0,
                     });
                 } else if self.outer.contains(n.id.as_str()) {
-                    self.flow.incomplete.insert(GLOBAL_WRITE.into());
-                    self.flow.escapes.insert(node.to_owned());
+                    // Followed to the reads of the name in the function
+                    // that binds it, or an escape (see `nonlocal_links` in
+                    // the adapter).
+                    self.flow
+                        .nonlocal_writes
+                        .push((n.id.to_string(), node.to_owned()));
                 }
                 state.insert(n.id.to_string(), BTreeSet::from([node.to_owned()]));
                 state.remove(&kept_key(n.id.as_str()));
@@ -1377,7 +1519,7 @@ impl<'a> Builder<'a> {
             Expr::Attribute(_) | Expr::Subscript(_) => {
                 // The written object is read to perform the write.
                 self.uses(target, None, None, state);
-                if let Some((attr, into)) = self.self_target(target, state) {
+                if let Some((attr, into, depth)) = self.self_target(target, state) {
                     // Whether it escapes is decided with the class (see
                     // `self_attributes` in the adapter).
                     self.flow.self_writes.push(SelfWrite {
@@ -1387,6 +1529,7 @@ impl<'a> Builder<'a> {
                         assigned: true,
                         via_self: true,
                         param: None,
+                        depth,
                     });
                     return;
                 }
@@ -1397,34 +1540,52 @@ impl<'a> Builder<'a> {
                 };
                 let values = [node.to_owned()];
                 let reads: Vec<&Expr> = key.into_iter().collect();
-                if !self.container_write(target, object, &values, &reads, state) {
+                // `d[a][b] = v` into a container the function made: followed
+                // like a write into it when no other code may hold the object
+                // in it (see `sharing`).
+                let local_nested = matches!(target, Expr::Subscript(_))
+                    && match (base_name(object), name_chain(object)) {
+                        (Some((name, false)), Some((_, depth))) => {
+                            self.own_container(name, state).is_some()
+                                && self.params_of(name, state).is_empty()
+                                && self.items.local_ok(name, depth)
+                        }
+                        _ => false,
+                    };
+                if !self.container_write(target, object, &values, &reads, state) && !local_nested {
                     // An attribute of another object (`state.total = v`), or
-                    // the object one holds (`cfg.items[k] = v`): whether the
-                    // reads of the attribute by name are all its readers is
-                    // decided with the whole code (see `self_attributes` in
-                    // the adapter).
+                    // the object one holds (`cfg.items[k] = v`) or an object
+                    // in it (`cfg.items[k][j] = v`): whether the reads of the
+                    // attribute by name are all its readers is decided with
+                    // the whole code (see `self_attributes` in the adapter).
                     let mut via_self = false;
                     let named = match target {
-                        Expr::Attribute(a) => Some((a.attr.to_string(), WriteInto::Attribute)),
-                        Expr::Subscript(s) => match s.value.as_ref() {
-                            Expr::Attribute(a) => Some((a.attr.to_string(), WriteInto::Object)),
-                            // `info = im.info; info[k] = v`: as `im.info[k] = v`.
-                            Expr::Name(n) => match self.alias_of(n.id.as_str(), state) {
-                                Some((attr, through_self)) => {
-                                    via_self = through_self;
-                                    // Later reads of the name see it too.
+                        Expr::Attribute(a) => Some((a.attr.to_string(), WriteInto::Attribute, 0)),
+                        Expr::Subscript(s) => match self.attr_chain(&s.value, state) {
+                            Some((attr, through_self, depth, alias)) => {
+                                via_self = through_self;
+                                // `info = im.info; info[k] = v`: as
+                                // `im.info[k] = v`, and later reads of the
+                                // name see it too.
+                                if let Some((name, alias_depth)) = alias {
                                     let w = self.expr_node(target, self.snippet(target.range()));
                                     self.def_use(node, &w, None);
-                                    self.attr_alias
-                                        .insert(w.clone(), (attr.clone(), through_self));
-                                    if let Some(defs) = state.get_mut(n.id.as_str()) {
+                                    self.attr_alias.insert(
+                                        w.clone(),
+                                        (attr.clone(), through_self, alias_depth),
+                                    );
+                                    if let Some(defs) = state.get_mut(name) {
                                         defs.insert(w);
                                     }
-                                    Some((attr, WriteInto::Object))
                                 }
-                                None => None,
-                            },
-                            _ => None,
+                                let into = if depth == 0 {
+                                    WriteInto::Object
+                                } else {
+                                    WriteInto::Nested
+                                };
+                                Some((attr, into, depth))
+                            }
+                            None => None,
                         },
                         _ => None,
                     };
@@ -1436,32 +1597,34 @@ impl<'a> Builder<'a> {
                         },
                         _ => None,
                     };
-                    // `CACHE[k] = v` on a module-level name.
+                    // `CACHE[k] = v` (or `CACHE[k][j] = v`) on a module-level
+                    // name.
                     let global = match target {
-                        Expr::Subscript(s) => match s.value.as_ref() {
-                            Expr::Name(n)
+                        Expr::Subscript(s) => match name_chain(&s.value) {
+                            Some((n, depth))
                                 if named.is_none()
-                                    && (self.globals.contains(n.id.as_str())
-                                        || (state.get(n.id.as_str()).is_none()
-                                            && !self.flow.locals.contains(n.id.as_str())
-                                            && !self.outer.contains(n.id.as_str()))) =>
+                                    && (self.globals.contains(n)
+                                        || (state.get(n).is_none()
+                                            && !self.flow.locals.contains(n)
+                                            && !self.outer.contains(n))) =>
                             {
-                                Some(n.id.to_string())
+                                Some((n.to_owned(), depth))
                             }
                             _ => None,
                         },
                         _ => None,
                     };
                     match (named, global) {
-                        (Some((attr, into)), _) => self.flow.self_writes.push(SelfWrite {
+                        (Some((attr, into, depth)), _) => self.flow.self_writes.push(SelfWrite {
                             attr,
                             node: node.to_owned(),
                             into,
                             assigned: true,
                             via_self,
                             param,
+                            depth,
                         }),
-                        (None, Some(name)) => {
+                        (None, Some((name, depth))) => {
                             let w = self.expr_node(target, self.snippet(target.range()));
                             self.def_use(node, &w, None);
                             if let Some(k) = key {
@@ -1473,6 +1636,7 @@ impl<'a> Builder<'a> {
                                 rebind: false,
                                 fresh: false,
                                 assigned: true,
+                                depth,
                             });
                         }
                         (None, None) => {
@@ -1517,10 +1681,10 @@ impl<'a> Builder<'a> {
 
     /// The attribute of the first parameter a write target writes into
     /// (`self.total`) or through (`self.items[k]`), and how.
-    fn self_target(&self, target: &Expr, state: &State) -> Option<(String, WriteInto)> {
+    fn self_target(&self, target: &Expr, state: &State) -> Option<(String, WriteInto, usize)> {
         let mut object = match target {
             Expr::Attribute(a) if self.is_self(&a.value, state) => {
-                return Some((a.attr.to_string(), WriteInto::Attribute));
+                return Some((a.attr.to_string(), WriteInto::Attribute, 0));
             }
             Expr::Attribute(a) => a.value.as_ref(),
             Expr::Subscript(s) => s.value.as_ref(),
@@ -1531,10 +1695,11 @@ impl<'a> Builder<'a> {
             _ => return None,
         };
         let mut into = WriteInto::Object;
+        let mut depth = 0;
         loop {
             match object {
                 Expr::Attribute(a) if self.is_self(&a.value, state) => {
-                    return Some((a.attr.to_string(), into));
+                    return Some((a.attr.to_string(), into, depth));
                 }
                 Expr::Attribute(a) => object = &a.value,
                 Expr::Subscript(s) => object = &s.value,
@@ -1547,6 +1712,7 @@ impl<'a> Builder<'a> {
                 _ => return None,
             }
             into = WriteInto::Nested;
+            depth += 1;
         }
     }
 
@@ -1590,26 +1756,76 @@ impl<'a> Builder<'a> {
         (!calls.is_empty()).then_some(calls)
     }
 
-    /// `node` holds what the call `value` returns (`d = f(x)`,
-    /// `d = await f(x)`).
     /// `info = im.info`: the name holds what the attribute holds (see
     /// `attr_alias`).
     fn note_attr_alias(&mut self, value: &Expr, node: &str, state: &State) {
-        if let Expr::Attribute(a) = value {
-            let via_self = self.is_self(&a.value, state);
-            self.attr_alias
-                .insert(node.to_owned(), (a.attr.to_string(), via_self));
+        // `state = self.states[m]`, `rows = cfg.rows.setdefault(k, [])`: an
+        // object in what the attribute holds.
+        let chain = matches!(value, Expr::Attribute(_) | Expr::Subscript(_))
+            || matches!(value, Expr::Call(c) if matches!(c.func.as_ref(),
+                Expr::Attribute(a) if matches!(a.attr.as_str(), "setdefault" | "get")));
+        if !chain {
+            return;
+        }
+        if let Some((attr, via_self, depth, _)) = self.attr_chain(value, state) {
+            // A name bound to another name's alias is one itself (above);
+            // only chains through an attribute here.
+            if !matches!(value, Expr::Name(_)) {
+                self.attr_alias
+                    .insert(node.to_owned(), (attr, via_self, depth));
+            }
+        }
+    }
+
+    /// The attribute whose object `object` is or is in, whether through the
+    /// first parameter, how deep in it, and the name the chain starts from
+    /// when it is bound to an object in an attribute (see `attr_alias`),
+    /// with that name's depth: `self.items[k]` gives `items`, 1;
+    /// `state[k]` after `state = self.states[m]` gives `states`, 2.
+    #[allow(clippy::type_complexity)]
+    fn attr_chain<'e>(
+        &self,
+        object: &'e Expr,
+        state: &State,
+    ) -> Option<(String, bool, usize, Option<(&'e str, usize)>)> {
+        let mut e = object;
+        let mut depth = 0;
+        loop {
+            match e {
+                Expr::Attribute(a) => {
+                    return Some((
+                        a.attr.to_string(),
+                        self.is_self(&a.value, state),
+                        depth,
+                        None,
+                    ));
+                }
+                Expr::Name(n) => {
+                    let (attr, via_self, d) = self.alias_of(n.id.as_str(), state)?;
+                    return Some((attr, via_self, d + depth, Some((n.id.as_str(), d))));
+                }
+                Expr::Subscript(s) => e = &s.value,
+                Expr::Call(c) => match c.func.as_ref() {
+                    Expr::Attribute(a) if matches!(a.attr.as_str(), "setdefault" | "get") => {
+                        e = &a.value
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+            depth += 1;
         }
     }
 
     /// The attribute every definition of `name` here holds the object of
-    /// (see `attr_alias`), and whether through the first parameter.
-    fn alias_of(&self, name: &str, state: &State) -> Option<(String, bool)> {
+    /// or an object in (see `attr_alias`), whether through the first
+    /// parameter, and how deep.
+    fn alias_of(&self, name: &str, state: &State) -> Option<(String, bool, usize)> {
         if self.outer.contains(name) || self.captured.contains(name) {
             return None;
         }
         let defs = state.get(name)?;
-        let mut found: Option<(String, bool)> = None;
+        let mut found: Option<(String, bool, usize)> = None;
         for d in defs {
             let a = self.attr_alias.get(d)?;
             match &found {
@@ -1621,6 +1837,8 @@ impl<'a> Builder<'a> {
         found
     }
 
+    /// `node` holds what the call `value` returns (`d = f(x)`,
+    /// `d = await f(x)`).
     fn hold_call_result(&mut self, value: &Expr, node: &str) {
         if fresh_kind(value).is_some() {
             return;
@@ -1873,6 +2091,28 @@ impl<'a> Builder<'a> {
         direct
     }
 
+    /// The object of an attribute or a module-level name an argument gives
+    /// (see `FunctionFlow::attr_args`).
+    fn held_arg(&self, a: &Expr, state: &State) -> Option<ArgObject> {
+        if !matches!(a, Expr::Attribute(_) | Expr::Subscript(_) | Expr::Name(_)) {
+            return None;
+        }
+        if let Some((attr, via_self, depth, _)) = self.attr_chain(a, state) {
+            return Some(ArgObject::Attr {
+                attr,
+                via_self,
+                depth,
+            });
+        }
+        let (n, depth) = name_chain(a)?;
+        let global = self.globals.contains(n)
+            || (state.get(n).is_none() && !self.flow.locals.contains(n) && !self.outer.contains(n));
+        global.then(|| ArgObject::Global {
+            name: n.to_owned(),
+            depth,
+        })
+    }
+
     /// The parameters whose objects `name` may hold.
     fn params_of(&self, name: &str, state: &State) -> BTreeSet<String> {
         state
@@ -2046,7 +2286,7 @@ impl<'a> Builder<'a> {
                             })
                             .chain(c.arguments.keywords.iter().map(|k| &k.value))
                             .collect();
-                        if let Some((attr, into)) = self.self_target(&e.value, &s) {
+                        if let Some((attr, into, depth)) = self.self_target(&e.value, &s) {
                             let w = self.expr_node(&e.value, self.snippet(e.value.range()));
                             for r in &reads {
                                 self.uses(r, Some(&w), None, &s);
@@ -2058,6 +2298,7 @@ impl<'a> Builder<'a> {
                                 assigned: false,
                                 via_self: true,
                                 param: None,
+                                depth,
                             });
                         } else if !self.container_write(&e.value, &a.value, &[], &reads, &mut s)
                             && let Expr::Name(n) = a.value.as_ref()
@@ -2077,6 +2318,7 @@ impl<'a> Builder<'a> {
                                 rebind: false,
                                 fresh: false,
                                 assigned: false,
+                                depth: 0,
                             });
                         }
                     }
@@ -2467,10 +2709,23 @@ pub(super) fn build(
         call_ids: std::collections::HashMap::new(),
         returned_calls: Vec::new(),
         attr_alias: std::collections::HashMap::new(),
+        items: super::sharing::Sharing::of_function(def),
         globals: global_names(&def.body),
         literals: BTreeSet::new(),
+        closure_names: BTreeSet::new(),
     };
     b.flow.locals = local_names(def);
+    b.flow.nonlocal_names = nested_nonlocals(&def.body);
+    b.flow
+        .nonlocal_names
+        .retain(|n, _| b.flow.locals.contains(n));
+    b.closure_names = b
+        .flow
+        .nonlocal_names
+        .keys()
+        .cloned()
+        .chain(b.outer.difference(&b.globals).cloned())
+        .collect();
     b.flow.fresh_return = Some(BTreeSet::new());
     let mut state = State::new();
     let p = &def.parameters;
@@ -2807,12 +3062,20 @@ mod tests {
             "def f(x):\n    a = np.zeros(3)\n    b = a[1:]\n    a[1] = x\n    return b\n",
             // Not made here, or written through an item.
             "def f(d, x, reg):\n    reg.add(d)\n    d['k'] = x\n    return d\n",
-            "def f(x):\n    d = {'k': {}}\n    d['k']['j'] = x\n    return d\n",
+            "def f(x, e):\n    d = {'k': e}\n    d['k']['j'] = x\n    return d\n",
         ] {
             let f = flow_of(src);
             assert_eq!(f.escapes.len(), 1, "{src}: {:?}", f.escapes);
             assert!(f.incomplete.contains(ATTRIBUTE_WRITE), "{src}");
         }
+        // An item made there too: no other code holds it.
+        let f = flow_of("def f(x):\n    d = {'k': {}}\n    d['k']['j'] = x\n    return d\n");
+        assert!(f.escapes.is_empty(), "{:?}", f.escapes);
+        assert!(
+            f.nodes
+                .keys()
+                .any(|k| k.contains(":ret:") && reaches(&f, "@args.x", k))
+        );
         // What a call returned: decided with the callee (see
         // `held_writes` in the adapter), which may stop the flow there.
         let f = flow_of("def f(x):\n    d = load()\n    d['k'] = x\n    return d\n");
@@ -2966,18 +3229,18 @@ mod tests {
         );
         let f = flow_of("def f(x):\n    global TOTAL\n    return TOTAL + x\n");
         assert!(f.incomplete.is_empty(), "{:?}", f.incomplete);
-        // A `nonlocal` name stays an escape.
+        // A `nonlocal` name: its writes are left to the adapter, and the
+        // reads of a name a nested function declares `nonlocal` are kept.
         let f =
             flow_of("def f(x):\n    def g():\n        nonlocal x\n        x = 1\n    return x\n");
         assert!(f.incomplete.is_empty(), "{:?}", f.incomplete);
-        let f = flow_of("def f(x):\n    nonlocal y\n    y = x\n    return x\n");
-        assert_eq!(
-            f.incomplete,
-            BTreeSet::from([GLOBAL_WRITE.to_owned()]),
-            "{:?}",
-            f.incomplete
-        );
-        assert_eq!(f.escapes.len(), 1);
+        assert_eq!(f.nonlocal_names.get("x").map(Vec::len), Some(1));
+        assert_eq!(f.closure_reads.len(), 1);
+        let f = flow_of("def f(x):\n    nonlocal y\n    y = x\n    return y\n");
+        assert!(f.incomplete.is_empty(), "{:?}", f.incomplete);
+        assert!(f.escapes.is_empty(), "{:?}", f.escapes);
+        assert_eq!(f.nonlocal_writes.len(), 1);
+        assert_eq!(f.closure_reads.len(), 1);
         // Locals are not global reads; names read before they are bound
         // here are not either.
         let f =

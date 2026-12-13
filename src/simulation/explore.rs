@@ -54,6 +54,7 @@ pub const HARD_MAX_CASES: usize = 4096;
 const MAX_VALUES_PER_INPUT: usize = 10;
 const MAX_VALUES_PER_STUB: usize = 4;
 
+#[derive(Default)]
 struct Literals {
     ints: BTreeSet<i64>,
     floats: Vec<f64>,
@@ -1068,6 +1069,20 @@ fn candidates(
             }
         }
         Some("None") => out = vec![Value::None],
+        // Used in arithmetic: both numeric kinds, no text.
+        Some("number") => {
+            let (mut i, mut f) = (Vec::new(), Vec::new());
+            ints(&mut i);
+            floats(&mut f);
+            for k in 0..i.len().max(f.len()) {
+                if let Some(v) = i.get(k) {
+                    push(&mut out, v.clone());
+                }
+                if let Some(v) = f.get(k) {
+                    push(&mut out, v.clone());
+                }
+            }
+        }
         None => {
             // Unannotated: mix both numeric kinds.
             let (mut i, mut f) = (Vec::new(), Vec::new());
@@ -1770,18 +1785,31 @@ fn forwarded_to<'e>(
     entry: &str,
     param: &str,
 ) -> Vec<(&'e StmtFunctionDef, String)> {
-    use crate::model::{EdgeKind, Resolution};
+    passed_to(env, entry, param)
+        .into_iter()
+        .map(|(_, def, name)| (def, name))
+        .collect()
+}
+
+/// The functions of the analyzed code `function` passes the expression
+/// `text` to as an argument (`param`, `cfg.n_cats`), with the symbol and
+/// the parameter that receives it.
+fn passed_to<'e>(
+    env: &'e dyn SimEnv,
+    function: &str,
+    text: &str,
+) -> Vec<(String, &'e StmtFunctionDef, String)> {
     let graph = env.flow();
     let mut out = Vec::new();
-    for link in &graph.links {
-        if link.kind != EdgeKind::ArgToParam || link.resolution != Resolution::Resolved {
-            continue;
-        }
+    let Some((_, _, module)) = env.function(function) else {
+        return out;
+    };
+    for link in graph.arg_links_of(function) {
         let (Some(site), Some(target)) = (graph.nodes.get(&link.from), graph.nodes.get(&link.to))
         else {
             continue;
         };
-        if site.function != entry || target.function == entry {
+        if target.function == function {
             continue;
         }
         let Some(slot) = link.slot.as_deref() else {
@@ -1790,17 +1818,42 @@ fn forwarded_to<'e>(
         let Some((_, span)) = site.args.iter().find(|(name, _)| name == slot) else {
             continue;
         };
-        let Some((_, _, module)) = env.function(entry) else {
-            continue;
-        };
-        if module.source_at(span).map(str::trim) != Some(param) {
+        if module.source_at(span).map(str::trim) != Some(text) {
             continue;
         }
         if let Some((def, _, _)) = env.function(&target.function) {
-            out.push((def, target.label.clone()));
+            out.push((target.function.clone(), def, target.label.clone()));
         }
     }
     out
+}
+
+/// A type tag for an attribute of a parameter from how the functions it
+/// is passed to use it (`single_scale(net, dl, cfg.n_cats)`, where
+/// `n_classes ** 2`): in the entry and in the functions the entry passes
+/// the parameter to.
+fn attribute_passed_usage(
+    envs: &[&dyn SimEnv],
+    entry: &str,
+    param: &str,
+    attr: &str,
+) -> Option<String> {
+    for env in envs {
+        let mut holders: Vec<(String, String)> = vec![(entry.to_owned(), param.to_owned())];
+        holders.extend(
+            passed_to(*env, entry, param)
+                .into_iter()
+                .map(|(symbol, _, name)| (symbol, name)),
+        );
+        for (function, name) in holders {
+            for (_, def, target) in passed_to(*env, &function, &format!("{name}.{attr}")) {
+                if let Some(tag) = infer_from_usage(def, &target) {
+                    return Some(tag);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Whether a constructor parameter holds an object of a class the analyzed
@@ -2277,12 +2330,20 @@ fn comprehensions(e: &Expr) -> &[ast::Comprehension] {
 }
 
 fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
+    infer_from_usage_at(def, param, 0)
+}
+
+fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option<String> {
     struct Votes<'a> {
         param: &'a str,
         str_: u32,
         bytes_: u32,
         dict: u32,
         list: u32,
+        /// Arithmetic with numbers (`p ** 2`, `p - 1`, `range(p)`, `p > 0`).
+        num: u32,
+        /// Names its items are bound to (`for x in p`, `[f(x) for x in p]`).
+        items: Vec<String>,
         /// Types `isinstance(p, ...)` checks for, as type tags.
         checked: Vec<String>,
     }
@@ -2344,6 +2405,12 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                     self.str_ += 2;
                 }
                 Expr::Call(c) => {
+                    // `range(p)`, `range(0, p)`: an int.
+                    if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "range")
+                        && c.arguments.args.iter().any(&is_param)
+                    {
+                        self.num += 2;
+                    }
                     // `len(p)`, `sorted(p)`, `list(p)`, `sum(p)`: a container.
                     if matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "len" | "sorted" | "list" | "tuple" | "sum" | "min" | "max" | "enumerate" | "reversed" | "set" | "any" | "all"))
                         && c.arguments.args.first().is_some_and(&is_param)
@@ -2449,6 +2516,11 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                     if comprehensions(expr).iter().any(|g| is_param(&g.iter)) =>
                 {
                     self.list += 2;
+                    for g in comprehensions(expr).iter().filter(|g| is_param(&g.iter)) {
+                        if let Expr::Name(n) = &g.target {
+                            self.items.push(n.id.to_string());
+                        }
+                    }
                 }
                 // `f(*p)`: a sequence.
                 Expr::Starred(s) if is_param(&s.value) => self.list += 1,
@@ -2475,6 +2547,22 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                     {
                         self.bytes_ += 3;
                     }
+                    // `p > 0`, `p <= 10`: a number.
+                    if c.operands.len() == 2
+                        && matches!(
+                            c.ops.first(),
+                            Some(
+                                ruff_python_ast::CmpOp::Lt
+                                    | ruff_python_ast::CmpOp::LtE
+                                    | ruff_python_ast::CmpOp::Gt
+                                    | ruff_python_ast::CmpOp::GtE
+                            )
+                        )
+                        && operands.iter().any(|e| is_param(e))
+                        && operands.iter().any(|e| matches!(e, Expr::NumberLiteral(_)))
+                    {
+                        self.num += 1;
+                    }
                     // `x in p`: p is a container.
                     if c.operands.len() == 2
                         && matches!(
@@ -2485,6 +2573,29 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                     {
                         self.list += 1;
                     }
+                }
+                // `p ** 2`, `p - 1`, `10 / p`, `p + 1`: a number (text and
+                // sequences take none of these with a number).
+                Expr::BinOp(b)
+                    if matches!(
+                        b.op,
+                        Operator::Pow
+                            | Operator::Sub
+                            | Operator::Div
+                            | Operator::FloorDiv
+                            | Operator::Add
+                    ) && ((is_param(&b.left)
+                        && matches!(b.right.as_ref(), Expr::NumberLiteral(_)))
+                        || (is_param(&b.right)
+                            && matches!(b.left.as_ref(), Expr::NumberLiteral(_)))) =>
+                {
+                    self.num += 2;
+                }
+                Expr::UnaryOp(u)
+                    if matches!(u.op, ast::UnaryOp::USub | ast::UnaryOp::UAdd)
+                        && is_param(&u.operand) =>
+                {
+                    self.num += 1;
                 }
                 // `p + "..."`, `"..." + p`: a str.
                 Expr::BinOp(b)
@@ -2512,6 +2623,26 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                 && matches!(f.iter.as_ref(), Expr::Name(n) if n.id.as_str() == self.param)
             {
                 self.list += 2;
+                if let Expr::Name(n) = f.target.as_ref() {
+                    self.items.push(n.id.to_string());
+                }
+            }
+            // `for i, c in zip(ids, p)`, `for k, c in enumerate(p)`: the
+            // name at its position takes its items.
+            if let Stmt::For(f) = stmt
+                && let Expr::Call(c) = f.iter.as_ref()
+                && let Expr::Name(func) = c.func.as_ref()
+                && matches!(func.id.as_str(), "zip" | "enumerate")
+                && let Expr::Tuple(t) = f.target.as_ref()
+            {
+                let shift = usize::from(func.id.as_str() == "enumerate");
+                for (k, arg) in c.arguments.args.iter().enumerate() {
+                    if matches!(arg, Expr::Name(n) if n.id.as_str() == self.param)
+                        && let Some(Expr::Name(n)) = t.elts.get(k + shift)
+                    {
+                        self.items.push(n.id.to_string());
+                    }
+                }
             }
             // `a, b = p`: unpacked.
             if let Stmt::Assign(a) = stmt
@@ -2521,6 +2652,16 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                     .any(|t| matches!(t, Expr::Tuple(_) | Expr::List(_)))
             {
                 self.list += 1;
+                for t in &a.targets {
+                    if let Expr::Tuple(ast::ExprTuple { elts, .. })
+                    | Expr::List(ast::ExprList { elts, .. }) = t
+                    {
+                        self.items.extend(elts.iter().filter_map(|e| match e {
+                            Expr::Name(n) => Some(n.id.to_string()),
+                            _ => None,
+                        }));
+                    }
+                }
             }
             walk_stmt(self, stmt);
         }
@@ -2531,6 +2672,8 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
         bytes_: 0,
         dict: 0,
         list: 0,
+        num: 0,
+        items: Vec::new(),
         checked: Vec::new(),
     };
     v.visit_body(&def.body);
@@ -2540,7 +2683,21 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
         _ => return Some(format!("union:{}", serde_json::to_string(&v.checked).ok()?)),
     }
     let best = v.str_.max(v.dict).max(v.list);
-    if v.bytes_ > 0 && v.bytes_ >= best {
+    // Items used in a way that says their kind (`for c in p: x, y = c`).
+    let items = || {
+        let item = (depth < 2)
+            .then(|| {
+                v.items
+                    .iter()
+                    .find_map(|n| infer_from_usage_at(def, n, depth + 1))
+            })
+            .flatten()
+            .filter(|t| !t.starts_with("union:"));
+        Some(format!("list:{}", item.as_deref().unwrap_or("str")))
+    };
+    if v.num > 0 && v.num > best && v.bytes_ == 0 {
+        Some("number".into())
+    } else if v.bytes_ > 0 && v.bytes_ >= best {
         // `p.decode()` and `p == b"..."` beat the methods str shares.
         Some("bytes".into())
     } else if best == 0 {
@@ -2550,7 +2707,7 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
     } else if best == v.dict && v.dict > v.list {
         Some(r#"dict:["str","str"]"#.into())
     } else if best == v.list {
-        Some("list:str".into())
+        items()
     } else {
         None
     }
@@ -2659,8 +2816,20 @@ fn explore_unguarded(
     // round, as long as the stub cannot hide the change itself.
     let mut extra: BTreeSet<String> = BTreeSet::new();
     let mut found = Vec::new();
+    // The cases of the best round held up by a name, with the values they
+    // ran on: a round that answers the name runs them again first.
+    let mut held: Vec<Held> = Vec::new();
     SPENT.with(|s| s.set(0));
-    let mut best = explore_round(before, after, entry, &options, &extra, &mut found)?;
+    let mut best = explore_round(
+        before,
+        after,
+        entry,
+        &options,
+        &extra,
+        &[],
+        &mut found,
+        &mut held,
+    )?;
     // What held up the cases of the best round so far, and the names a
     // round already tried.
     let mut candidates = std::mem::take(&mut found);
@@ -2670,6 +2839,8 @@ fn explore_unguarded(
     // Rounds left behind one after another: after two, or once a quarter
     // of the steps are spent, the time goes to the other functions.
     let mut failed = 0;
+    // A round left for one with fewer settled cases that led further.
+    let mut top: Option<Exploration> = None;
     for _ in 0..MAX_STUB_ROUNDS {
         let spent = SPENT.with(|s| s.get());
         if best.skipped.is_some()
@@ -2710,7 +2881,17 @@ fn explore_unguarded(
         tried.extend(new.iter().cloned());
         let mut trial = extra.clone();
         trial.extend(new);
-        let mut next = explore_round(before, after, entry, &options, &trial, &mut found)?;
+        let mut next_held = Vec::new();
+        let mut next = explore_round(
+            before,
+            after,
+            entry,
+            &options,
+            &trial,
+            &held,
+            &mut found,
+            &mut next_held,
+        )?;
         // More settled cases (rounds can differ in their number of cases).
         let settled = |e: &Exploration| e.cases.len() - e.counts.unknown as usize;
         // An answered question or a stubbed call often leads to the next
@@ -2727,9 +2908,15 @@ fn explore_unguarded(
             out
         };
         let mut surfaced = fresh(&found, &tried);
+        // Rounds sample other cases, so a round that leads on to new names
+        // is kept with a few settled cases fewer: the questions of a path
+        // deep in the code come one round after another, and the cases
+        // settle once they are all answered. The round with the most
+        // settled cases is kept for the end (`top`).
         let better = |next: &Exploration, surfaced: &[(String, usize)]| {
             settled(next) > settled(&best)
-                || ((questions || !surfaced.is_empty()) && share(next) >= share(&best))
+                || (questions && share(next) >= share(&best))
+                || (!surfaced.is_empty() && share(next) + ROUND_SLACK >= share(&best))
         };
         // An answer can move the questions after it: `"verified" in cols`
         // answered true skips a call, so the next `execute()` has another
@@ -2748,12 +2935,32 @@ fn explore_unguarded(
                 trial.extend(follow);
                 left.extend(next.cases);
                 found.clear();
-                next = explore_round(before, after, entry, &options, &trial, &mut found)?;
+                let earlier = std::mem::take(&mut next_held);
+                next = explore_round(
+                    before,
+                    after,
+                    entry,
+                    &options,
+                    &trial,
+                    &earlier,
+                    &mut found,
+                    &mut next_held,
+                )?;
                 surfaced = fresh(&found, &tried);
             }
         }
         if better(&next, &surfaced) {
-            left.extend(std::mem::replace(&mut best, next).cases);
+            let replaced = std::mem::replace(&mut best, next);
+            if settled(&replaced) > settled(&best)
+                && top.as_ref().is_none_or(|t| settled(&replaced) > settled(t))
+            {
+                if let Some(t) = top.replace(replaced) {
+                    left.extend(t.cases);
+                }
+            } else {
+                left.extend(replaced.cases);
+            }
+            held = next_held;
             extra = trial;
             candidates = std::mem::take(&mut found);
             failed = 0;
@@ -2763,6 +2970,14 @@ fn explore_unguarded(
             left.extend(next.cases);
             found.clear();
             failed += 1;
+        }
+    }
+    if let Some(t) = top {
+        let settled = |e: &Exploration| e.cases.len() - e.counts.unknown as usize;
+        if settled(&t) > settled(&best) {
+            left.extend(std::mem::replace(&mut best, t).cases);
+        } else {
+            left.extend(t.cases);
         }
     }
     carry_changed(&mut best, left);
@@ -2971,6 +3186,9 @@ fn past_round_deadline() -> bool {
 
 /// Rounds of stubbing calls whose result was unknown.
 const MAX_STUB_ROUNDS: usize = 6;
+/// The share of settled cases a stub round may lose and still be kept when
+/// it led to names not seen before (2 of 64 cases).
+const ROUND_SLACK: f64 = 1.0 / 32.0;
 /// At most this many unknown calls are stubbed per round.
 const MAX_UNKNOWN_STUBS: usize = 4;
 
@@ -3335,6 +3553,7 @@ fn accepts_new_input(annotation: Option<&str>, value: &Value) -> bool {
             .strip_prefix("union:")
             .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok())
             .is_some_and(|types| types.iter().any(|ty| accepts_new_input(Some(ty), value))),
+        Some("number") => matches!(value, Value::Int(_) | Value::Float(_)),
         Some(ty) => matches!(ty, "int" | "bool" | "str") && ty == value.type_tag(),
     }
 }
@@ -3386,13 +3605,76 @@ fn prefer_inputs(
     vectors
 }
 
+/// A case a name held up: the index of the value it ran on in each
+/// dimension (by kind and name), and the names.
+type Held = (BTreeMap<(&'static str, String), usize>, BTreeSet<String>);
+
+/// Cases of an earlier round held up by names this round gives values to,
+/// run again with each value of those names and the rest as before: the
+/// path to a question asked deep in the code (after other answers and
+/// inputs that reach it) is rare among the sampled combinations, and a
+/// question would otherwise take the place of the cases that reach it.
+fn follow_vectors(dims: &[Dimension], earlier: &[Held], limit: usize) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for (at, names) in earlier {
+        if out.len() >= limit {
+            break;
+        }
+        let answered: Vec<usize> = dims
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, kind, _))| {
+                *kind == "stub" && names.contains(name) && !at.contains_key(&(*kind, name.clone()))
+            })
+            .map(|(d, _)| d)
+            .collect();
+        if answered.is_empty() {
+            continue;
+        }
+        let mut base = Vec::with_capacity(dims.len());
+        let mut fits = true;
+        for (name, kind, values) in dims {
+            match at.get(&(*kind, name.clone())) {
+                Some(&i) if i < values.len() => base.push(i),
+                Some(_) => fits = false,
+                None => base.push(0),
+            }
+        }
+        if !fits {
+            continue;
+        }
+        // Each value of the first answered name, the others at their first.
+        let mut vectors = vec![base];
+        for &d in answered.iter().take(2) {
+            let mut grown = Vec::new();
+            for v in &vectors {
+                for i in 0..dims[d].2.len() {
+                    let mut w = v.clone();
+                    w[d] = i;
+                    grown.push(w);
+                }
+            }
+            vectors = grown;
+        }
+        for v in vectors {
+            if out.len() < limit && !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn explore_round(
     before: &dyn SimEnv,
     after: &dyn SimEnv,
     entry: &str,
     options: &ExploreOptions<'_>,
     unknown_stubs: &BTreeSet<String>,
+    earlier: &[Held],
     found: &mut Vec<(String, usize)>,
+    held: &mut Vec<Held>,
 ) -> Result<Exploration> {
     let &ExploreOptions {
         fixed_stubs,
@@ -3773,7 +4055,8 @@ fn explore_round(
                 }
                 let tag = users
                     .iter()
-                    .find_map(|(d, p)| infer_attribute_usage(d, p, attr));
+                    .find_map(|(d, p)| infer_attribute_usage(d, p, attr))
+                    .or_else(|| attribute_passed_usage(&[after, before], entry, name, attr));
                 let deep = users
                     .iter()
                     .any(|(d, p)| object_use(d, p).deep.contains(attr));
@@ -4124,7 +4407,12 @@ fn explore_round(
     }
     // Reserve at most a quarter of the existing budget for caller replay.
     let preferred = &preferred[..preferred.len().min(max_cases / 4)];
-    let preferred_vectors = prefer_inputs(&mut dims, &params, preferred);
+    let mut preferred_vectors = prefer_inputs(&mut dims, &params, preferred);
+    for v in follow_vectors(&dims, earlier, max_cases / 4) {
+        if !preferred_vectors.contains(&v) {
+            preferred_vectors.push(v);
+        }
+    }
     let sizes: Vec<usize> = dims.iter().map(|d| d.2.len()).collect();
     let total = sizes
         .iter()
@@ -4265,6 +4553,15 @@ fn explore_round(
             .iter()
             .chain(&run.after.unknown_calls)
             .collect();
+        if !names.is_empty() {
+            held.push((
+                dims.iter()
+                    .zip(&idx)
+                    .map(|((name, kind, _), &i)| ((*kind, name.clone()), i))
+                    .collect(),
+                names.iter().map(|n| (*n).clone()).collect(),
+            ));
+        }
         for s in names {
             match found.iter_mut().find(|(n, _)| n == s) {
                 Some((_, count)) => *count += 1,
@@ -4663,6 +4960,16 @@ fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
             })
             || reason.starts_with("ValueError: not enough values to unpack")
             || reason.starts_with("ValueError: too many values to unpack")
+            // Text, a container or None in arithmetic with a number
+            // (`'str' ** 'int'`, `None + 1`).
+            || reason.starts_with("TypeError: unsupported operand type(s) for ")
+            || reason.starts_with("TypeError: can only concatenate ")
+            || reason.starts_with("TypeError: can't multiply sequence by non-int")
+            || reason.starts_with("TypeError: bad operand type for unary ")
+            // A made-up value where a class is needed (`issubclass(cls, X)`).
+            || reason.starts_with("TypeError: issubclass() arg 1 must be a class")
+            || reason.starts_with("TypeError: isinstance() arg 2 must be a type")
+            || reason.starts_with("TypeError: issubclass() arg 2 must be a class")
     })
 }
 
@@ -4723,6 +5030,17 @@ fn wrong_kind_type(reason: &str) -> Option<&str> {
         || reason.starts_with("ValueError: too many values to unpack")
     {
         return Some("tuple|list");
+    }
+    // `unsupported operand type(s) for **: 'str' and 'int'`: either side.
+    if let Some(rest) = reason.strip_prefix("TypeError: unsupported operand type(s) for ") {
+        let mut quoted = rest.split('\'').skip(1).step_by(2);
+        return match (quoted.next(), quoted.next()) {
+            (Some(a), Some(b)) if a != b => {
+                [a, b].into_iter().find(|t| *t != "int" && *t != "float")
+            }
+            (Some(a), _) => Some(a),
+            _ => None,
+        };
     }
     let rest = reason
         .strip_prefix("AttributeError: '")
@@ -4959,8 +5277,11 @@ mod tests {
             };
             infer_from_usage(def, "p")
         };
+        assert_eq!(
+            kind("    return [x + 1 for x in p]").as_deref(),
+            Some("list:number")
+        );
         for body in [
-            "    return [x + 1 for x in p]",
             "    return {k: 1 for k in p if k}",
             "    return ', '.join(p)",
             "    return list(zip(p, g))",
@@ -4975,6 +5296,30 @@ mod tests {
             Some(r#"dict:["str","str"]"#)
         );
         assert_eq!(kind("    return g(p)"), None);
+        // Arithmetic with numbers, `range`, comparisons with numbers.
+        for body in [
+            "    return g(minlength=p ** 2)",
+            "    return [g(i) for i in range(p)]",
+            "    if p > 0:\n        return p - 1",
+        ] {
+            assert_eq!(kind(body).as_deref(), Some("number"), "{body}");
+        }
+        // Items unpacked: a list of sequences.
+        assert_eq!(
+            kind("    for c in p:\n        x, y = c\n        g(x, y)").as_deref(),
+            Some("list:list:str")
+        );
+        assert_eq!(
+            kind("    for i, c in zip(g, p):\n        x, y = c\n        g(x + 2)").as_deref(),
+            Some("list:list:number")
+        );
+        let lits = Literals::default();
+        let numbers = candidates(Some("number"), &lits, 8, &[]).unwrap();
+        assert!(
+            numbers
+                .iter()
+                .all(|v| matches!(v, Value::Int(_) | Value::Float(_)))
+        );
     }
 
     #[test]

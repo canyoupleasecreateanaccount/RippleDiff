@@ -30,15 +30,25 @@ pub type Mutated = Option<BTreeSet<String>>;
 pub struct MutationDetail {
     pub whole: BTreeSet<String>,
     pub attrs: BTreeMap<String, BTreeSet<String>>,
+    /// Parameters whose attributes keep their values but the objects held
+    /// in them may change (`self.items.append(x)`, `self.d[k] = v`,
+    /// `helper(self.cache)`).
+    pub held: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl MutationDetail {
     fn all(&self) -> BTreeSet<String> {
         let mut out = self.whole.clone();
         out.extend(self.attrs.keys().cloned());
+        out.extend(self.held.keys().cloned());
         out
     }
 }
+
+/// How a callee changes one of its parameters when it does not change it
+/// in any way: the attributes it sets, and the attributes whose objects
+/// it changes.
+type ParamChange = (BTreeSet<String>, BTreeSet<String>);
 
 /// Marks a change to state outside the function's parameters that the
 /// evaluator reads as known (module constants).
@@ -370,6 +380,7 @@ struct Analysis<'a, 'c> {
     mutated: BTreeSet<String>,
     /// Parameter -> attributes given new values with `param.attr = value`.
     attr_changes: BTreeMap<String, BTreeSet<String>>,
+    held_changes: BTreeMap<String, BTreeSet<String>>,
     /// Parameters never rebound in the body.
     stable: BTreeSet<String>,
     all: bool,
@@ -466,6 +477,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
             aliases,
             mutated: BTreeSet::new(),
             attr_changes: BTreeMap::new(),
+            held_changes: BTreeMap::new(),
             stable,
             all: false,
             stack,
@@ -485,9 +497,15 @@ impl<'a, 'c> Analysis<'a, 'c> {
             .into_iter()
             .filter(|(p, _)| !a.mutated.contains(p))
             .collect();
+        let held = a
+            .held_changes
+            .into_iter()
+            .filter(|(p, _)| !a.mutated.contains(p))
+            .collect();
         Some(MutationDetail {
             whole: a.mutated,
             attrs,
+            held,
         })
     }
 
@@ -571,8 +589,55 @@ impl<'a, 'c> Analysis<'a, 'c> {
         }
     }
 
+    /// The stable parameter and attribute at the root of `p.attr[k].x`:
+    /// a change there changes the object `p.attr` holds, not `p`'s own
+    /// attributes.
+    fn held_root(&self, e: &Expr) -> Option<(String, String)> {
+        let mut cur = e;
+        loop {
+            match cur {
+                Expr::Attribute(a) => match a.value.as_ref() {
+                    Expr::Name(n) if self.stable.contains(n.id.as_str()) => {
+                        return Some((n.id.to_string(), a.attr.id.to_string()));
+                    }
+                    other => cur = other,
+                },
+                Expr::Subscript(s) => cur = &s.value,
+                Expr::Starred(s) => cur = &s.value,
+                _ => return None,
+            }
+        }
+    }
+
+    /// An argument the callee may change: the object an attribute of a
+    /// parameter holds (`helper(self.cache)`), or every parameter it
+    /// refers to.
+    fn changes_arg(&mut self, arg: &Expr, refs: BTreeSet<String>) {
+        if matches!(arg, Expr::Attribute(_) | Expr::Subscript(_))
+            && let Some((p, attr)) = self.held_root(arg)
+        {
+            self.mark_held(&p, [attr]);
+        } else {
+            self.mark(refs);
+        }
+    }
+
+    /// Record a change to the object a stable parameter's attribute holds.
+    fn mark_held(&mut self, param: &str, attrs: impl IntoIterator<Item = String>) {
+        if self.active {
+            self.held_changes
+                .entry(param.to_owned())
+                .or_default()
+                .extend(attrs);
+        }
+    }
+
     /// Changes to what `e` refers to: its parameters, or module state.
     fn changes(&mut self, e: &Expr) {
+        if let Some((p, attr)) = self.held_root(e) {
+            self.mark_held(&p, [attr]);
+            return;
+        }
         let r = self.root_refs(e);
         self.mark(r);
         if self.root_is_constant(e) {
@@ -648,7 +713,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
         offset: usize,
         position: Option<usize>,
         keyword: Option<&str>,
-    ) -> Result<Option<BTreeSet<String>>, ()> {
+    ) -> Result<Option<ParamChange>, ()> {
         let Some((def, _, _)) = self.env.function(symbol) else {
             return Err(());
         };
@@ -675,7 +740,20 @@ impl<'a, 'c> Analysis<'a, 'c> {
         if d.whole.contains(&param) {
             return Err(());
         }
-        Ok(d.attrs.get(&param).cloned())
+        let (attrs, held) = (d.attrs.get(&param), d.held.get(&param));
+        if attrs.is_none() && held.is_none() {
+            return Ok(None);
+        }
+        Ok(Some((
+            attrs.cloned().unwrap_or_default(),
+            held.cloned().unwrap_or_default(),
+        )))
+    }
+
+    /// Record how a callee changes a stable parameter of this function.
+    fn mark_change(&mut self, param: &str, (attrs, held): ParamChange) {
+        self.mark_attrs(param, attrs);
+        self.mark_held(param, held);
     }
 
     /// The stable parameter an expression names directly (`state`).
@@ -868,11 +946,12 @@ impl<'a, 'c> Analysis<'a, 'c> {
                             self.param_change(&sym, 0, Some(0), None),
                         ) {
                             (_, Ok(None)) => {}
-                            (Some(p), Ok(Some(attrs))) => self.mark_attrs(&p, attrs),
-                            _ => self.mark(recv),
+                            (Some(p), Ok(Some(change))) => self.mark_change(&p, change),
+                            _ => self.changes(&a.value),
                         }
                     }
-                    _ => self.mark(recv),
+                    // `self.items.append(x)`: the object `self.items` holds.
+                    _ => self.changes(&a.value),
                 }
             }
         }
@@ -914,8 +993,8 @@ impl<'a, 'c> Analysis<'a, 'c> {
                         self.param_change(&sym, offset, Some(i), None),
                     ) {
                         (_, Ok(None)) => false,
-                        (Some(p), Ok(Some(attrs))) => {
-                            self.mark_attrs(&p, attrs);
+                        (Some(p), Ok(Some(change))) => {
+                            self.mark_change(&p, change);
                             false
                         }
                         _ => true,
@@ -924,7 +1003,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 (None, _) => true,
             };
             if changes {
-                self.mark(r);
+                self.changes_arg(arg, r);
             }
         }
         for k in c.arguments.keywords.iter() {
@@ -940,8 +1019,8 @@ impl<'a, 'c> Analysis<'a, 'c> {
                         self.param_change(&sym, offset, None, Some(&name)),
                     ) {
                         (_, Ok(None)) => false,
-                        (Some(p), Ok(Some(attrs))) => {
-                            self.mark_attrs(&p, attrs);
+                        (Some(p), Ok(Some(change))) => {
+                            self.mark_change(&p, change);
                             false
                         }
                         _ => true,
@@ -950,7 +1029,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 _ => true,
             };
             if changes {
-                self.mark(r);
+                self.changes_arg(&k.value, r);
             }
         }
     }

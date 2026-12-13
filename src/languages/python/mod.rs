@@ -22,6 +22,7 @@ pub mod level;
 pub mod mutation;
 pub mod paths;
 pub mod regex;
+pub mod sharing;
 pub mod stdlib_names;
 pub mod unicode;
 pub mod value;
@@ -2718,6 +2719,9 @@ fn build_flow(
     // do (see `flow::FunctionFlow::fresh_return`), by callable id.
     let mut fresh_returns: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
     let mut globals = GlobalUses::default();
+    // Arguments that give an attribute's or a module-level name's object,
+    // with the calling function (see `flow::FunctionFlow::attr_args`).
+    let mut attr_args: BTreeMap<(String, String), (flow::ArgObject, String)> = BTreeMap::new();
     for scope in scopes {
         let Some(module) = modules.get(&scope.module) else {
             continue;
@@ -2730,6 +2734,9 @@ fn build_flow(
         };
         let mut f = flow::build(&scope.symbol, def, root, module, side.prefix());
         globals.add(scope, &module.path, &mut f, callables);
+        for (k, o) in std::mem::take(&mut f.attr_args) {
+            attr_args.insert(k, (o, scope.symbol.clone()));
+        }
         g.functions.insert(scope.symbol.clone());
         if !f.incomplete.is_empty() {
             g.incomplete
@@ -3004,9 +3011,37 @@ fn build_flow(
         .filter(|(id, n)| n.kind == NodeKind::Callsite && !linked.contains(*id))
         .map(|(id, _)| id.clone())
         .collect();
-    self_attributes(&mut g, &selves, modules, graph, enums, side.prefix());
-    global_links(&mut g, globals, modules, enums, side.prefix());
-    param_write_back(&mut g);
+    held_param_writes(&g, &attr_args, &mut selves, &mut globals);
+    // The value parameter of each property setter (`@x.setter def x(self,
+    // v)`), by `class.property`.
+    let setter_params: HashMap<String, String> = enums
+        .records
+        .iter()
+        .flat_map(|(class, r)| {
+            r.property_setters
+                .iter()
+                .map(move |(name, setter)| (class, name, setter))
+        })
+        .filter_map(|(class, name, setter)| {
+            let c = callables.get(&format!("{class}.{setter}"))?;
+            let p = infos.get(&c.id)?.params.get(1)?;
+            Some((format!("{class}.{name}"), p.1.clone()))
+        })
+        .collect();
+    self_attributes(
+        &mut g,
+        &selves,
+        &setter_params,
+        modules,
+        graph,
+        enums,
+        side.prefix(),
+    );
+    nonlocal_links(&mut g, &globals);
+    global_links(&mut g, globals, &selves, modules, enums, side.prefix());
+    let attr_sites: std::collections::HashSet<(String, String)> = attr_args.into_keys().collect();
+    let uncalled = uncalled_functions(modules, callables, graph);
+    param_write_back(&mut g, &attr_sites, &uncalled);
     held_writes(&mut g, &fresh_returns, &call_targets);
     g.links.sort();
     g.links.dedup();
@@ -3071,6 +3106,160 @@ fn held_writes(
     }
 }
 
+/// Writes into the object a parameter gives (see `FlowGraph::param_writes`)
+/// where a caller passes the object an attribute or a module-level name
+/// holds, or an object in it (`fill(self.store, n)`, through the callers'
+/// own parameters in turn): writes into that attribute or name, followed
+/// to its reads or left escapes as the caller's own would be (see
+/// `self_attributes` and `global_links`).
+fn held_param_writes(
+    g: &FlowGraph,
+    attr_args: &BTreeMap<(String, String), (flow::ArgObject, String)>,
+    selves: &mut [MethodSelf],
+    globals: &mut GlobalUses,
+) {
+    use std::collections::{HashSet, VecDeque};
+    if attr_args.is_empty() || g.param_writes.is_empty() {
+        return;
+    }
+    let mut callers: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    for l in &g.links {
+        if let (EdgeKind::ArgToParam, Some(slot)) = (l.kind, l.slot.as_deref()) {
+            callers
+                .entry(l.to.as_str())
+                .or_default()
+                .push((l.from.as_str(), slot));
+        }
+    }
+    let mut queue: VecDeque<(&str, &str)> = g
+        .param_writes
+        .iter()
+        .map(|(w, p)| (w.as_str(), p.as_str()))
+        .collect();
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    // (caller, write node, key of the object) -> the object.
+    let mut derived: BTreeMap<(String, String, String), flow::ArgObject> = BTreeMap::new();
+    while let Some((w, p)) = queue.pop_front() {
+        if !seen.insert((w, p)) || seen.len() > MAX_PARAM_WRITE_BACK {
+            continue;
+        }
+        for &(call, slot) in callers.get(p).map_or(&[][..], Vec::as_slice) {
+            let key = (call.to_owned(), slot.to_owned());
+            match (g.owned_args.get(&key), attr_args.get(&key)) {
+                (Some(Some(param)), _) => queue.push_back((w, param.as_str())),
+                (_, Some((o, caller))) => {
+                    derived.insert((caller.clone(), w.to_owned(), format!("{o:?}")), o.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    for ((caller, w, _), o) in derived {
+        let assigned = !g.added_writes.contains(&w);
+        match o {
+            flow::ArgObject::Attr {
+                attr,
+                via_self,
+                depth,
+            } => {
+                if let Some(m) = selves.iter_mut().find(|m| m.symbol == caller) {
+                    m.writes.push(flow::SelfWrite {
+                        attr,
+                        node: w,
+                        into: if depth == 0 {
+                            flow::WriteInto::Object
+                        } else {
+                            flow::WriteInto::Nested
+                        },
+                        assigned,
+                        via_self,
+                        param: None,
+                        depth,
+                    });
+                }
+            }
+            flow::ArgObject::Global { name, depth } => {
+                let write = flow::GlobalWrite {
+                    name,
+                    node: w,
+                    rebind: false,
+                    fresh: false,
+                    assigned,
+                    depth,
+                };
+                if let Some(e) = globals.writes.iter_mut().find(|e| e.0 == caller) {
+                    e.3.push(write);
+                } else if let Some((_, module, enclosing, _)) =
+                    globals.reads.iter().find(|e| e.0 == caller)
+                {
+                    let entry = (
+                        caller.clone(),
+                        module.clone(),
+                        enclosing.clone(),
+                        vec![write],
+                    );
+                    globals.writes.push(entry);
+                }
+            }
+        }
+    }
+}
+
+/// Functions no analyzed code calls or names (by any name it loads or
+/// spells in a string), dunder methods aside: code from elsewhere calls
+/// them (a route, a hook, an entry point).
+fn uncalled_functions(
+    modules: &BTreeMap<String, ParsedModule>,
+    callables: &BTreeMap<String, Callable>,
+    graph: &SnapshotGraph,
+) -> std::collections::HashSet<String> {
+    use ruff_python_ast::visitor::{Visitor, walk_expr};
+    use ruff_python_ast::{Expr, ExprContext};
+    use std::collections::HashSet;
+    struct Names<'m>(HashSet<&'m str>);
+    impl<'m> Visitor<'m> for Names<'m> {
+        fn visit_expr(&mut self, e: &'m Expr) {
+            match e {
+                Expr::Name(n) if n.ctx == ExprContext::Load => {
+                    self.0.insert(n.id.as_str());
+                }
+                Expr::Attribute(a) if a.ctx == ExprContext::Load => {
+                    self.0.insert(a.attr.as_str());
+                }
+                Expr::StringLiteral(s) => {
+                    self.0.insert(s.value.to_str());
+                }
+                _ => {}
+            }
+            walk_expr(self, e);
+        }
+    }
+    let called: HashSet<&str> = graph
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Calls)
+        .map(|e| e.to.as_str())
+        .collect();
+    let mut names = Names(HashSet::new());
+    for m in modules.values() {
+        for s in &m.ast.body {
+            names.visit_stmt(s);
+        }
+    }
+    callables
+        .iter()
+        .filter(|(id, c)| {
+            let base = id.split('#').next().unwrap_or(id);
+            let short = base.rsplit('.').next().unwrap_or(base);
+            c.kind == NodeKind::Function
+                && !called.contains(id.as_str())
+                && !short.starts_with("__")
+                && !names.0.contains(short)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 /// Most (write, parameter) pairs followed back to callers in one graph;
 /// writes past it stay escapes.
 const MAX_PARAM_WRITE_BACK: usize = 20_000;
@@ -3080,10 +3269,18 @@ const MAX_PARAM_WRITE_BACK: usize = 20_000;
 /// argument in each one (POSSIBLE), when the argument is a name of an object
 /// no other code holds before the call: a container the caller made, or
 /// the object one of the caller's own parameters gives, followed on to its
-/// callers in turn. A write that reaches an object other code may hold too
-/// (an attribute, a call result, a name kept elsewhere), or into the
-/// parameter of a function no analyzed code calls, stays an escape.
-fn param_write_back(g: &mut FlowGraph) {
+/// callers in turn. An argument that gives an attribute's or a module-level
+/// name's object (`attr_sites`) was followed as a write into it (see
+/// `held_param_writes`). A write that reaches an object other code may hold
+/// too (a call result, a name kept elsewhere) stays an escape. One into the
+/// parameter of a function no analyzed code calls or names (`uncalled`, a
+/// route or a hook that code from elsewhere calls) gives back what it
+/// leaves in the object, as its result: no escape.
+fn param_write_back(
+    g: &mut FlowGraph,
+    attr_sites: &std::collections::HashSet<(String, String)>,
+    uncalled: &std::collections::HashSet<String>,
+) {
     use std::collections::{HashSet, VecDeque};
     if g.param_writes.is_empty() {
         return;
@@ -3118,8 +3315,9 @@ fn param_write_back(g: &mut FlowGraph) {
         let sites = callers.get(p.as_str()).map_or(&[][..], Vec::as_slice);
         let mut followed = !sites.is_empty();
         for &(call, slot) in sites {
-            let Some(owner) = g.owned_args.get(&(call.to_owned(), slot.to_owned())) else {
-                followed = false;
+            let key = (call.to_owned(), slot.to_owned());
+            let Some(owner) = g.owned_args.get(&key) else {
+                followed &= attr_sites.contains(&key);
                 continue;
             };
             if let Some(param) = owner {
@@ -3135,7 +3333,11 @@ fn param_write_back(g: &mut FlowGraph) {
                 });
             }
         }
-        if !followed {
+        let output = sites.is_empty()
+            && g.nodes
+                .get(p.as_str())
+                .is_some_and(|n| uncalled.contains(&n.function));
+        if !followed && !output {
             escapes.push(w);
         }
     }
@@ -3309,6 +3511,16 @@ fn not_an_instance(e: &ruff_python_ast::Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// The top-level statements of the modules the product imports (not
+/// tests, examples or scripts; see `attribute_sites`), without blocks that
+/// run only as a script.
+fn product_statements(modules: &BTreeMap<String, ParsedModule>) -> impl Iterator<Item = &Stmt> {
+    modules
+        .iter()
+        .filter(|(name, _)| !enums::not_imported_by_product(name))
+        .flat_map(|(_, m)| m.ast.body.iter().filter(|s| !script_block(s)))
 }
 
 fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'_> {
@@ -3605,6 +3817,7 @@ struct Family<'r> {
 fn self_attributes(
     g: &mut FlowGraph,
     selves: &[MethodSelf],
+    setter_params: &HashMap<String, String>,
     modules: &BTreeMap<String, ParsedModule>,
     graph: &SnapshotGraph,
     enums: &enums::EnumIndex,
@@ -3737,6 +3950,13 @@ fn self_attributes(
             by_name,
         }
     };
+    // Writes into an object in an attribute's object (`self.items[k][j] =
+    // v`) need every object on the way to be one no other code holds.
+    let sharing = selves
+        .iter()
+        .flat_map(|m| &m.writes)
+        .any(|w| w.into == flow::WriteInto::Nested)
+        .then(|| sharing::Sharing::of_modules(product_statements(modules)));
     let mut families: HashMap<&str, Family> = HashMap::new();
     for m in selves.iter().filter(|m| !m.writes.is_empty()) {
         if let Some(c) = &m.class {
@@ -3755,12 +3975,28 @@ fn self_attributes(
                 .chain(r.property_setters.keys().map(String::as_str))
         })
         .collect();
+    // Property -> the value parameters of its setters, in any class.
+    let mut setters_of: HashMap<&str, Vec<&String>> = HashMap::new();
+    for (key, param) in setter_params {
+        if let Some((_, name)) = key.rsplit_once('.') {
+            setters_of.entry(name).or_default().push(param);
+        }
+    }
+    // A class no instance of the family can be an instance of: neither in
+    // it nor a base of a class in it.
+    let unrelated = |fam: &Family, c: &str| {
+        !fam.classes.contains(c)
+            && subclasses
+                .get(c)
+                .is_none_or(|ss| ss.iter().all(|s| !fam.classes.contains(s)))
+    };
     // Whether every read of the attribute by name is one of the reads
     // recorded in functions.
     let mut covered: HashMap<(&str, bool), bool> = HashMap::new();
     let mut new_links = Vec::new();
-    // Attribute -> the hub its writes reach its many reads through.
-    let mut attr_hubs: HashMap<&str, String> = HashMap::new();
+    // Attribute (and family, when narrowed to it) -> the hub its writes
+    // reach its many reads through.
+    let mut attr_hubs: HashMap<String, String> = HashMap::new();
     let mut still_written: BTreeSet<&str> = BTreeSet::new();
     for m in selves {
         let fam = m.class.as_deref().and_then(|c| families.get(c));
@@ -3768,9 +4004,60 @@ fn self_attributes(
             let attr = w.attr.as_str();
             let dunder = attr.starts_with("__") && attr.ends_with("__");
             let private = attr.starts_with('_') && !dunder;
-            let reads = reads_of.get(attr).map_or(&[][..], Vec::as_slice);
+            let all_reads = reads_of.get(attr).map_or(&[][..], Vec::as_slice);
             // The family of the written object's class, when it is `self`.
             let fam = fam.filter(|_| w.via_self);
+            // A property of the family with a setter: the value written is
+            // the setter's parameter.
+            if w.into == flow::WriteInto::Attribute
+                && let Some(fam) = fam
+                && fam.closed
+                && fam.properties.contains(attr)
+            {
+                let params: BTreeSet<&String> = fam
+                    .classes
+                    .iter()
+                    .filter_map(|c| setter_params.get(&format!("{c}.{attr}")))
+                    .collect();
+                if !params.is_empty() {
+                    for p in params {
+                        new_links.push(FlowLink {
+                            from: w.node.clone(),
+                            to: p.clone(),
+                            kind: EdgeKind::DefUse,
+                            slot: None,
+                            resolution: Resolution::Possible,
+                        });
+                    }
+                    continue;
+                }
+            }
+            // Reads through `self` in methods of classes unrelated to the
+            // family read other objects' attributes.
+            let narrowed: Vec<(&MethodSelf, &flow::AttrRead)>;
+            let reads = match fam {
+                Some(fam)
+                    if all_reads.iter().any(|(reader, r)| {
+                        r.via_self && reader.class.as_deref().is_some_and(|c| unrelated(fam, c))
+                    }) =>
+                {
+                    narrowed = all_reads
+                        .iter()
+                        .filter(|(reader, r)| {
+                            !(r.via_self
+                                && reader.class.as_deref().is_some_and(|c| unrelated(fam, c)))
+                        })
+                        .copied()
+                        .collect();
+                    &narrowed[..]
+                }
+                _ => all_reads,
+            };
+            let hub_key = if reads.len() < all_reads.len() {
+                format!("{attr}@{}", m.class.as_deref().unwrap_or_default())
+            } else {
+                attr.to_owned()
+            };
             // An attribute of an instance: reads of the attribute through a
             // class (`Config.attr`, `cls.attr`, `super().attr`) read the
             // class's own attribute, not this one.
@@ -3789,13 +4076,14 @@ fn self_attributes(
                         }))
                 })
                 .count();
-            let common = w.into != flow::WriteInto::Nested
+            let common = (w.into != flow::WriteInto::Nested
+                || sharing.as_ref().is_some_and(|s| s.attr_ok(attr, w.depth)))
                 && !dunder
                 && (dynamic_followed || (!sites.dynamic_all && (private || !sites.dynamic_named)))
                 && (w.into == flow::WriteInto::Attribute || !sites.shared.contains(attr))
                 && other_reads <= MAX_OTHER_READS
                 && *covered.entry((attr, instance)).or_insert_with(|| {
-                    let at: HashSet<(&str, u32)> = reads
+                    let at: HashSet<(&str, u32)> = all_reads
                         .iter()
                         .map(|(reader, r)| (reader.path.as_str(), r.offset))
                         .collect();
@@ -3813,15 +4101,26 @@ fn self_attributes(
             // methods, `self` handed to code from elsewhere).
             // The object an attribute holds was made by the analyzed code
             // (see `common`), not handed in from elsewhere.
+            // A property of some class: an assignment runs its setter, if any.
+            let setters = setters_of.get(attr).map_or(&[][..], Vec::as_slice);
             let by_name = !closed
                 && common
                 && other_reads <= MAX_OTHER_READS_BY_NAME
-                && !all_properties.contains(attr)
+                && (!all_properties.contains(attr) || w.into == flow::WriteInto::Attribute)
                 && (w.into == flow::WriteInto::Attribute || sites.stored.contains(attr))
                 && fam.is_none_or(|fam| fam.by_name);
             if closed || by_name {
                 if by_name {
                     g.by_name.insert(w.node.clone());
+                    for p in setters {
+                        new_links.push(FlowLink {
+                            from: w.node.clone(),
+                            to: (*p).clone(),
+                            kind: EdgeKind::DefUse,
+                            slot: None,
+                            resolution: Resolution::Possible,
+                        });
+                    }
                 }
                 if let Some(hub) = &hub {
                     new_links.push(FlowLink {
@@ -3840,9 +4139,9 @@ fn self_attributes(
                 // through one hub.
                 let from = if reads.len() > MAX_DIRECT_READS {
                     attr_hubs
-                        .entry(attr)
-                        .or_insert_with(|| {
-                            let id = format!("{prefix}:hub:attribute-reads:{attr}");
+                        .entry(hub_key)
+                        .or_insert_with_key(|key| {
+                            let id = format!("{prefix}:hub:attribute-reads:{key}");
                             for r in readers.clone() {
                                 if let Some(c) = &r.consumer {
                                     new_links.push(FlowLink {
@@ -3898,6 +4197,10 @@ fn self_attributes(
     g.links.extend(new_links);
 }
 
+/// A function's writes into names it declares `nonlocal` (see
+/// `GlobalUses::nonlocal_writes`).
+type NonlocalWrites = (String, Vec<String>, Vec<(String, String)>);
+
 /// Reads and writes of module-level names in the functions (see
 /// `flow::FunctionFlow::global_reads`), gathered while their flows are
 /// built.
@@ -3911,6 +4214,16 @@ struct GlobalUses {
     seen: HashMap<String, std::collections::HashSet<u32>>,
     /// Function symbol -> its local names.
     locals: HashMap<String, std::collections::BTreeSet<String>>,
+    /// (function symbol, functions it is nested in, writes into names it
+    /// declares `nonlocal`: name, value node).
+    nonlocal_writes: Vec<NonlocalWrites>,
+    /// Function symbol (without `#n`) -> reads of names it or a function
+    /// nested in it declares `nonlocal`.
+    closure_reads: HashMap<String, Vec<flow::GlobalRead>>,
+    /// Function symbol (without `#n`) -> names functions nested in it
+    /// declare `nonlocal`, with the offsets of every read of each in its
+    /// body.
+    nonlocal_names: HashMap<String, BTreeMap<String, Vec<u32>>>,
 }
 
 impl GlobalUses {
@@ -3936,6 +4249,28 @@ impl GlobalUses {
         }
         let reads = std::mem::take(&mut f.global_reads);
         let writes = std::mem::take(&mut f.global_writes);
+        let base = scope.symbol.split('#').next().unwrap_or(&scope.symbol);
+        if !f.nonlocal_writes.is_empty() {
+            self.nonlocal_writes.push((
+                scope.symbol.clone(),
+                enclosing.clone(),
+                std::mem::take(&mut f.nonlocal_writes),
+            ));
+        }
+        if !f.closure_reads.is_empty() {
+            self.closure_reads
+                .entry(base.to_owned())
+                .or_default()
+                .append(&mut f.closure_reads);
+        }
+        for (name, offsets) in std::mem::take(&mut f.nonlocal_names) {
+            self.nonlocal_names
+                .entry(base.to_owned())
+                .or_default()
+                .entry(name)
+                .or_default()
+                .extend(offsets);
+        }
         if !writes.is_empty() {
             self.writes.push((
                 scope.symbol.clone(),
@@ -4171,13 +4506,105 @@ impl ModuleBindings {
     }
 }
 
+/// Link writes into names a nested function declares `nonlocal` to every
+/// read of the name in the function that binds it and in the functions
+/// nested there, when all of them are known: each read in its body is one
+/// the flow builder saw, and it does not read its names by computed name
+/// (`locals()`). Writes that cannot be followed stay escapes.
+fn nonlocal_links(g: &mut FlowGraph, uses: &GlobalUses) {
+    let mut new_links = Vec::new();
+    for (symbol, enclosing, writes) in &uses.nonlocal_writes {
+        for (name, node) in writes {
+            // The function that binds the name: the nearest one it is
+            // nested in with the name local.
+            let owner = enclosing
+                .iter()
+                .position(|e| uses.locals.get(e).is_some_and(|l| l.contains(name)));
+            let readers = owner.and_then(|i| nonlocal_readers(uses, &enclosing[i], name));
+            let Some(readers) = readers else {
+                g.escapes.insert(node.clone());
+                g.incomplete
+                    .entry(symbol.clone())
+                    .or_default()
+                    .insert(flow::GLOBAL_WRITE.into());
+                continue;
+            };
+            for r in readers {
+                if let Some(c) = &r.consumer
+                    && c != node
+                {
+                    new_links.push(FlowLink {
+                        from: node.clone(),
+                        to: c.clone(),
+                        kind: EdgeKind::DefUse,
+                        slot: r.slot.clone(),
+                        resolution: Resolution::Possible,
+                    });
+                }
+            }
+        }
+    }
+    g.links.extend(new_links);
+}
+
+/// The reads of `name`, local to function `owner`, in it and in the
+/// functions nested there; `None` when some read is not known.
+fn nonlocal_readers<'u>(
+    uses: &'u GlobalUses,
+    owner: &str,
+    name: &str,
+) -> Option<Vec<&'u flow::GlobalRead>> {
+    let offsets = uses.nonlocal_names.get(owner)?.get(name)?;
+    let nested = format!("{owner}.");
+    let mut readers: Vec<&flow::GlobalRead> = Vec::new();
+    for (f, reads) in &uses.closure_reads {
+        let local = uses
+            .locals
+            .get(f.as_str())
+            .is_some_and(|l| l.contains(name));
+        if (f == owner && local) || (f.starts_with(&nested) && !local) {
+            readers.extend(reads.iter().filter(|r| r.name == name));
+        }
+    }
+    for (f, _, enclosing, reads) in &uses.reads {
+        let base = f.split('#').next().unwrap_or(f);
+        if base == owner
+            && reads
+                .iter()
+                .any(|r| matches!(r.name.as_str(), "locals" | "vars"))
+        {
+            return None;
+        }
+        // Nested in `owner`, with no function between binding the name.
+        let Some(i) = enclosing.iter().position(|e| e == owner) else {
+            continue;
+        };
+        if enclosing[..i]
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(f.as_str()))
+            .any(|e| uses.locals.get(e).is_some_and(|l| l.contains(name)))
+        {
+            continue;
+        }
+        readers.extend(reads.iter().filter(|r| r.name == name && !r.declared));
+    }
+    let seen: std::collections::HashSet<u32> = readers.iter().map(|r| r.offset).collect();
+    offsets.iter().all(|o| seen.contains(o)).then_some(readers)
+}
+
 /// Where the whole code reads names that may be module-level names some
 /// function writes into, and what may read them some other way.
 #[derive(Default)]
 struct NameSites {
     /// (module path, offset, name) of every read of one of the names.
     loads: Vec<(String, u32, String)>,
-    /// Names read or written as an attribute of a module (`config.CACHE`).
+    /// (module path, offset, dotted name) of every read of one of the names
+    /// as an attribute of an imported module (`config.CACHE`): a read of
+    /// the name when the flow builder saw it.
+    module_reads: Vec<(String, u32, String)>,
+    /// Names stored or deleted as an attribute of a module, or read through
+    /// a module imported in a function.
     module_attrs: std::collections::HashSet<String>,
     /// Names deleted somewhere (`del CACHE`).
     deleted: std::collections::HashSet<String>,
@@ -4236,6 +4663,16 @@ fn name_sites(
                 _ => None,
             }
         }
+        /// The dotted name `e` stands for, its root standing for `root`.
+        fn dotted(e: &Expr, root: &str) -> Option<String> {
+            match e {
+                Expr::Name(_) if !root.is_empty() => Some(root.to_owned()),
+                Expr::Attribute(a) => {
+                    Self::dotted(&a.value, root).map(|d| format!("{d}.{}", a.attr))
+                }
+                _ => None,
+            }
+        }
     }
     impl<'b> Visitor<'b> for Scan<'_> {
         fn visit_stmt(&mut self, stmt: &'b Stmt) {
@@ -4274,7 +4711,16 @@ fn name_sites(
                         && let Some(t) = self.imported(root)
                     {
                         if self.attrs.contains(a.attr.as_str()) {
-                            self.out.module_attrs.insert(a.attr.to_string());
+                            match (a.ctx, Self::dotted(&a.value, &t)) {
+                                (ExprContext::Load, Some(d)) => self.out.module_reads.push((
+                                    self.path.to_owned(),
+                                    a.range.start().to_u32(),
+                                    format!("{d}.{}", a.attr),
+                                )),
+                                _ => {
+                                    self.out.module_attrs.insert(a.attr.to_string());
+                                }
+                            }
                         }
                         if a.attr.as_str() == "__dict__" {
                             self.out.dynamic_prefixes.push(t);
@@ -4327,16 +4773,99 @@ fn name_sites(
     out
 }
 
+/// Names bound to what another module-level name holds, by a plain
+/// assignment of the name.
+#[derive(Default)]
+struct NameAliases {
+    /// `ALIAS = CACHE` at the top level of a module, `ALIAS` bound nowhere
+    /// else at module level: `module.ALIAS` -> what `CACHE` refers to,
+    /// with the (module path, offset) of the read of `CACHE`.
+    module: HashMap<String, (String, (String, u32))>,
+    /// `table = CACHE` in the body of a top-level class that binds no
+    /// `CACHE` itself: (attribute, what `CACHE` refers to, (module path,
+    /// offset) of the read).
+    class: Vec<(String, String, (String, u32))>,
+}
+
+fn name_aliases(
+    modules: &BTreeMap<String, ParsedModule>,
+    bindings: &ModuleBindings,
+) -> NameAliases {
+    use ruff_python_ast::Expr;
+    // `X = Y` with names: (X, Y, offset of Y).
+    fn plain(s: &Stmt) -> Option<(&str, &str, u32)> {
+        let (target, value) = match s {
+            Stmt::Assign(a) if a.targets.len() == 1 => (&a.targets[0], a.value.as_ref()),
+            Stmt::AnnAssign(a) => (a.target.as_ref(), a.value.as_deref()?),
+            _ => return None,
+        };
+        match (target, value) {
+            (Expr::Name(t), Expr::Name(v)) => {
+                Some((t.id.as_str(), v.id.as_str(), v.range.start().to_u32()))
+            }
+            _ => None,
+        }
+    }
+    let mut out = NameAliases::default();
+    for (module, m) in modules {
+        for s in &m.ast.body {
+            if let Some((x, y, offset)) = plain(s)
+                && bindings
+                    .bindings
+                    .get(&(module.clone(), x.to_owned()))
+                    .is_some_and(|bs| bs.len() == 1)
+                && let NameTarget::Symbol(t) = bindings.resolve(module, y, modules, 0)
+            {
+                out.module
+                    .insert(format!("{module}.{x}"), (t, (m.path.clone(), offset)));
+            }
+            if let Stmt::ClassDef(c) = s {
+                let bound: std::collections::HashSet<&str> = c
+                    .body
+                    .iter()
+                    .flat_map(|s| match s {
+                        Stmt::Assign(a) => a.targets.iter().collect::<Vec<_>>(),
+                        Stmt::AnnAssign(a) => vec![a.target.as_ref()],
+                        Stmt::AugAssign(a) => vec![a.target.as_ref()],
+                        _ => Vec::new(),
+                    })
+                    .filter_map(|t| match t {
+                        Expr::Name(n) => Some(n.id.as_str()),
+                        _ => None,
+                    })
+                    .chain(c.body.iter().filter_map(|s| match s {
+                        Stmt::FunctionDef(f) => Some(f.name.id.as_str()),
+                        Stmt::ClassDef(c) => Some(c.name.id.as_str()),
+                        _ => None,
+                    }))
+                    .collect();
+                for s in &c.body {
+                    if let Some((x, y, offset)) = plain(s)
+                        && !bound.contains(y)
+                        && let NameTarget::Symbol(t) = bindings.resolve(module, y, modules, 0)
+                    {
+                        out.class.push((x.to_owned(), t, (m.path.clone(), offset)));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Link writes into module-level names (`CACHE[k] = v`, `global X; X =
 /// v`) to every read of the name in the whole code, when all of them are
-/// known: no read through the module (`config.CACHE`), by computed name
-/// (`globals()`), at module level or in a class body, or that the flow
-/// builder did not see; and, for writes into the object a name holds, a
-/// dict, list or set made at module level (or by every rebinding). Writes
-/// that cannot be followed stay escapes.
+/// known: reads in functions the flow builder saw, through the module
+/// (`config.CACHE`), or through other names of the object (`ALIAS =
+/// CACHE` at module level, or a class attribute bound to it whose reads by
+/// name are all in functions), and none by computed name (`globals()`) or
+/// elsewhere at module level or in a class body; and, for writes into the
+/// object a name holds, a dict, list or set made at module level (or by
+/// every rebinding). Writes that cannot be followed stay escapes.
 fn global_links(
     g: &mut FlowGraph,
     uses: GlobalUses,
+    selves: &[MethodSelf],
     modules: &BTreeMap<String, ParsedModule>,
     _enums: &enums::EnumIndex,
     prefix: &str,
@@ -4346,8 +4875,9 @@ fn global_links(
         return;
     }
     let bindings = ModuleBindings::of(modules);
+    let found = name_aliases(modules, &bindings);
     // The module-level name each write is into.
-    let resolved: Vec<Vec<Option<String>>> = uses
+    let raw: Vec<Vec<Option<String>>> = uses
         .writes
         .iter()
         .map(|(_, module, enclosing, writes)| {
@@ -4367,6 +4897,40 @@ fn global_links(
                 .collect()
         })
         .collect();
+    // Other names of a name's object: module-level names bound to it
+    // once (`ALIAS = CACHE`) and never rebound by a function.
+    let mut direct: HashMap<&str, &str> = found
+        .module
+        .iter()
+        .map(|(a, (t, _))| (a.as_str(), t.as_str()))
+        .collect();
+    for ((_, _, _, writes), ts) in uses.writes.iter().zip(&raw) {
+        for (w, t) in writes.iter().zip(ts) {
+            if let (true, Some(t)) = (w.rebind, t) {
+                direct.remove(t.as_str());
+            }
+        }
+    }
+    let aliases: HashMap<&str, &str> = direct
+        .keys()
+        .map(|a| {
+            let mut t = *a;
+            for _ in 0..8 {
+                match direct.get(t) {
+                    Some(n) if n != a => t = *n,
+                    _ => break,
+                }
+            }
+            (*a, t)
+        })
+        .filter(|(a, t)| a != t)
+        .collect();
+    let canonical =
+        |s: String| -> String { aliases.get(s.as_str()).map_or(s, |t| (*t).to_owned()) };
+    let resolved: Vec<Vec<Option<String>>> = raw
+        .into_iter()
+        .map(|ts| ts.into_iter().map(|t| t.map(canonical)).collect())
+        .collect();
     let targets: BTreeSet<&str> = resolved
         .iter()
         .flatten()
@@ -4382,12 +4946,24 @@ fn global_links(
         names.entry(own.to_owned()).or_default().insert(t);
         attrs.insert(own.to_owned());
     }
+    // Module-level names that are other names of a target's object.
+    let mut alias_loads: HashSet<(&str, u32)> = HashSet::new();
+    for (a, t) in &aliases {
+        if let Some(t) = targets.get(t) {
+            let own = a.rsplit_once('.').map_or(*a, |(_, n)| n);
+            names.entry(own.to_owned()).or_default().insert(t);
+            attrs.insert(own.to_owned());
+            if let Some((_, (path, offset))) = found.module.get(*a) {
+                alias_loads.insert((path.as_str(), *offset));
+            }
+        }
+    }
     for ((module, local), bs) in &bindings.bindings {
         let _ = module;
         for b in bs {
             if let Binding::Import(target) = b
                 && let NameTarget::Symbol(s) = bindings.follow(target, modules, 0)
-                && let Some(t) = targets.get(s.as_str())
+                && let Some(t) = targets.get(canonical(s).as_str())
             {
                 names.entry(local.clone()).or_default().insert(t);
             }
@@ -4397,9 +4973,83 @@ fn global_links(
     let sites = name_sites(modules, &bindings, &watched, &attrs);
     // Targets something may read without the flow knowing.
     let mut unknown: HashSet<&str> = HashSet::new();
+    // Reads of each target: (consumer, slot).
+    type Reader<'r> = (&'r Option<String>, &'r Option<String>);
+    let mut reads_of: HashMap<&str, Vec<Reader>> = HashMap::new();
+    // Class attributes bound to a target's object (`table = CACHE` in a
+    // class body): their reads by name are reads of the target, when all
+    // are in functions and few.
+    let class_aliases: Vec<(&str, &str, (&str, u32))> = found
+        .class
+        .iter()
+        .filter_map(|(attr, s, (path, offset))| {
+            let t = targets.get(canonical(s.clone()).as_str())?;
+            Some((attr.as_str(), *t, (path.as_str(), *offset)))
+        })
+        .collect();
+    if !class_aliases.is_empty() {
+        let attr_sites = attribute_sites(modules);
+        for (attr, t, at) in &class_aliases {
+            let reads: Vec<(&str, &flow::AttrRead)> = selves
+                .iter()
+                .flat_map(|m| m.reads.iter().map(move |r| (m.path.as_str(), r)))
+                .filter(|(_, r)| r.attr == *attr)
+                .collect();
+            let known: HashSet<(&str, u32)> = reads.iter().map(|(p, r)| (*p, r.offset)).collect();
+            let all_known = !attr_sites.dynamic_all
+                && !attr_sites.dynamic_named
+                && attr_sites
+                    .loads
+                    .get(attr)
+                    .is_none_or(|l| l.iter().all(|l| known.contains(l)));
+            if all_known && reads.len() <= MAX_OTHER_READS_BY_NAME {
+                alias_loads.insert(*at);
+                let entry = reads_of.entry(t).or_default();
+                entry.extend(reads.iter().map(|(_, r)| (&r.consumer, &r.slot)));
+            }
+        }
+    }
     for (path, offset, name) in &sites.loads {
-        if !uses.seen.get(path).is_some_and(|s| s.contains(offset)) {
+        if !uses.seen.get(path).is_some_and(|s| s.contains(offset))
+            && !alias_loads.contains(&(path.as_str(), *offset))
+        {
             unknown.extend(names.get(name).into_iter().flatten().copied());
+        }
+    }
+    // Reads through the module (`config.CACHE`): the attribute reads the
+    // flow builder saw.
+    if !sites.module_reads.is_empty() {
+        let wanted: HashSet<(&str, u32)> = sites
+            .module_reads
+            .iter()
+            .map(|(p, o, _)| (p.as_str(), *o))
+            .collect();
+        let mut seen_attrs: HashMap<(&str, u32, &str), &flow::AttrRead> = HashMap::new();
+        for m in selves {
+            for r in &m.reads {
+                if !r.via_self && wanted.contains(&(m.path.as_str(), r.offset)) {
+                    seen_attrs.insert((m.path.as_str(), r.offset, r.attr.as_str()), r);
+                }
+            }
+        }
+        for (path, offset, dotted) in &sites.module_reads {
+            let own = dotted.rsplit_once('.').map_or(dotted.as_str(), |(_, n)| n);
+            match bindings.follow(dotted, modules, 0) {
+                NameTarget::Symbol(s) => {
+                    if let Some(t) = targets.get(canonical(s).as_str()) {
+                        match seen_attrs.get(&(path.as_str(), *offset, own)) {
+                            Some(r) => reads_of.entry(t).or_default().push((&r.consumer, &r.slot)),
+                            None => {
+                                unknown.insert(t);
+                            }
+                        }
+                    }
+                }
+                NameTarget::Other => {}
+                NameTarget::Unknown => {
+                    unknown.extend(names.get(own).into_iter().flatten().copied());
+                }
+            }
         }
     }
     for n in sites.deleted.iter().chain(&sites.module_attrs) {
@@ -4425,8 +5075,6 @@ fn global_links(
             unknown.insert(t);
         }
     }
-    // Reads of each target.
-    let mut reads_of: HashMap<&str, Vec<&flow::GlobalRead>> = HashMap::new();
     for (_, module, enclosing, reads) in &uses.reads {
         for r in reads {
             let Some(ts) = names.get(&r.name) else {
@@ -4442,8 +5090,8 @@ fn global_links(
             }
             match bindings.resolve(module, &r.name, modules, 0) {
                 NameTarget::Symbol(s) => {
-                    if let Some(t) = targets.get(s.as_str()) {
-                        reads_of.entry(t).or_default().push(r);
+                    if let Some(t) = targets.get(canonical(s).as_str()) {
+                        reads_of.entry(t).or_default().push((&r.consumer, &r.slot));
                     }
                 }
                 NameTarget::Other => {}
@@ -4471,13 +5119,35 @@ fn global_links(
             && (defs.is_some() || rebinds.contains_key(t))
             && defs.is_none_or(|bs| bs.iter().all(|b| matches!(b, Binding::Def { fresh: true })))
     };
+    // Writes into an object in a name's object (`CACHE[k][j] = v`) need
+    // every object on the way to be one no other code holds, through any
+    // name of the target or the module's attribute (`config.CACHE`).
+    let sharing = uses
+        .writes
+        .iter()
+        .flat_map(|(_, _, _, ws)| ws)
+        .any(|w| w.depth > 0)
+        .then(|| sharing::Sharing::of_modules(product_statements(modules)));
+    let nested_ok = |t: &str, depth: usize| -> bool {
+        let Some(sharing) = &sharing else {
+            return false;
+        };
+        let own = t.rsplit_once('.').map_or(t, |(_, n)| n);
+        sharing.attr_ok(own, depth)
+            && names
+                .iter()
+                .filter(|(_, ts)| ts.contains(t))
+                .all(|(local, _)| sharing.names.get(local).is_none_or(|d| *d > depth))
+    };
     let mut hubs: HashMap<&str, String> = HashMap::new();
     let mut new_links = Vec::new();
     for ((symbol, _, _, writes), targets) in uses.writes.iter().zip(&resolved) {
         for (w, t) in writes.iter().zip(targets) {
-            let followed = t
-                .as_deref()
-                .filter(|t| !unknown.contains(t) && (w.rebind || own(t)));
+            let followed = t.as_deref().filter(|t| {
+                !unknown.contains(t)
+                    && (w.rebind || own(t))
+                    && (w.depth == 0 || nested_ok(t, w.depth))
+            });
             let Some(t) = followed else {
                 if w.assigned {
                     g.escapes.insert(w.node.clone());
@@ -4496,13 +5166,13 @@ fn global_links(
             if reads.len() > MAX_DIRECT_READS {
                 let hub = hubs.entry(t).or_insert_with(|| {
                     let id = format!("{prefix}:hub:global-reads:{t}");
-                    for r in reads {
-                        if let Some(c) = &r.consumer {
+                    for (consumer, slot) in reads {
+                        if let Some(c) = consumer {
                             new_links.push(FlowLink {
                                 from: id.clone(),
                                 to: c.clone(),
                                 kind: EdgeKind::DefUse,
-                                slot: r.slot.clone(),
+                                slot: (*slot).clone(),
                                 resolution: Resolution::Possible,
                             });
                         }
@@ -4518,15 +5188,15 @@ fn global_links(
                     resolution: Resolution::Possible,
                 });
             } else {
-                for r in reads {
-                    if let Some(c) = &r.consumer
+                for (consumer, slot) in reads {
+                    if let Some(c) = consumer
                         && *c != w.node
                     {
                         new_links.push(FlowLink {
                             from: w.node.clone(),
                             to: c.clone(),
                             kind: EdgeKind::DefUse,
-                            slot: r.slot.clone(),
+                            slot: (*slot).clone(),
                             resolution: Resolution::Possible,
                         });
                     }

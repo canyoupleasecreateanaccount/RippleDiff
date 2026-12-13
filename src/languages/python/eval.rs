@@ -3477,20 +3477,75 @@ impl<'s> Interp<'s> {
                             changed_whole.push(v.clone());
                             continue;
                         };
+                        let (attrs, held) = (changed.attrs.get(name), changed.held.get(name));
                         if changed.whole.contains(name) {
                             changed_whole.push(v.clone());
-                        } else if let Some(attrs) = changed.attrs.get(name) {
+                        } else if attrs.is_some() || held.is_some() {
                             match v {
                                 Value::Object(o)
                                     if o.kind == value::ObjectKind::Plain
                                         && !self.snap.enums().is_custom(&o.class)
-                                        && attrs.iter().all(|a| {
+                                        && attrs.into_iter().flatten().all(|a| {
                                             self.snap.enums().property_setter(&o.class, a).is_none()
+                                        })
+                                        // Objects held in attributes it
+                                        // stores itself (not a property's).
+                                        && held.into_iter().flatten().all(|a| {
+                                            self.snap.enums().find_method(&o.class, a).is_none()
                                         }) =>
                                 {
-                                    lazy.push((o.clone(), attrs));
+                                    if let Some(attrs) = attrs {
+                                        lazy.push((o.clone(), attrs));
+                                    }
+                                    // `self.items.append(x)`: the list
+                                    // `self.items` holds may change, and
+                                    // `self` keeps its other attributes.
+                                    let stored = o.attrs.quiet();
+                                    for a in held.into_iter().flatten() {
+                                        if let Some((_, x)) = stored.iter().find(|(k, _)| k == a)
+                                            && is_mutable(x)
+                                        {
+                                            changed_whole.push(x.clone());
+                                        }
+                                    }
                                 }
                                 _ => changed_whole.push(v.clone()),
+                            }
+                        }
+                    }
+                    // A stopped `__init__` keeps its object when, from the
+                    // stop on, it may only give it new attribute values.
+                    let mut kept = false;
+                    if let Some((name, o)) = &init_self
+                        && !changed.whole.contains(name)
+                        && o.kind == value::ObjectKind::Plain
+                        && !self.snap.enums().is_custom(&o.class)
+                        && changed
+                            .held
+                            .get(name)
+                            .into_iter()
+                            .flatten()
+                            .all(|a| self.snap.enums().find_method(&o.class, a).is_none())
+                    {
+                        let attrs = changed.attrs.get(name);
+                        if attrs.is_none_or(|attrs| {
+                            attrs
+                                .iter()
+                                .all(|a| self.snap.enums().property_setter(&o.class, a).is_none())
+                        }) {
+                            kept = true;
+                            if let Some(attrs) = attrs {
+                                lazy.push((o.clone(), attrs));
+                            }
+                            // The objects its attributes held at the stop
+                            // that it may still change.
+                            let stored = o.attrs.quiet();
+                            for a in changed.held.get(name).into_iter().flatten() {
+                                if let Some((_, x)) = stored.iter().find(|(k, _)| k == a)
+                                    && is_mutable(x)
+                                {
+                                    changed_whole.push(x.clone());
+                                }
                             }
                         }
                     }
@@ -3509,26 +3564,6 @@ impl<'s> Interp<'s> {
                                     self.reason.clone().unwrap_or_default()
                                 ),
                             ));
-                    // A stopped `__init__` keeps its object when, from the
-                    // stop on, it may only give it new attribute values.
-                    let mut kept = false;
-                    if let Some((name, o)) = &init_self
-                        && !changed.whole.contains(name)
-                        && o.kind == value::ObjectKind::Plain
-                        && !self.snap.enums().is_custom(&o.class)
-                    {
-                        let attrs = changed.attrs.get(name);
-                        if attrs.is_none_or(|attrs| {
-                            attrs
-                                .iter()
-                                .all(|a| self.snap.enums().property_setter(&o.class, a).is_none())
-                        }) {
-                            kept = true;
-                            if let Some(attrs) = attrs {
-                                lazy.push((o.clone(), attrs));
-                            }
-                        }
-                    }
                     if !whole {
                         self.init_kept = kept;
                         let why = format!(
@@ -12165,6 +12200,30 @@ impl<'s> Interp<'s> {
                     };
                     let mut any = false;
                     for t in &targets {
+                        // A class of the analyzed code against one from
+                        // outside it: true when it is built from it.
+                        if let Value::Object(t) = t
+                            && value::is_external(&t.class)
+                        {
+                            let label = value::question_label(t);
+                            let bases = self.outside_bases(c);
+                            if bases.contains(&label) {
+                                any = true;
+                                continue;
+                            }
+                            // Built from classes of the analyzed code alone:
+                            // not one of an outside class, unless that class
+                            // decides by the methods it has (an ABC).
+                            let abstract_ = ["collections.abc.", "typing.", "abc.", "numbers.", "os.PathLike"]
+                                .iter()
+                                .any(|p| label.starts_with(p));
+                            if bases.is_empty() && !abstract_ {
+                                continue;
+                            }
+                            return Ok(self.unknown(format!(
+                                "issubclass({c}, {label}) is not known: {label} comes from outside the analyzed code"
+                            )));
+                        }
                         let Value::Class(t) = t else {
                             return Err(Abort::Raise {
                                 exc: "TypeError".into(),
@@ -12178,6 +12237,40 @@ impl<'s> Interp<'s> {
                         }
                     }
                     Ok(Some(Value::Bool(any)))
+                }
+                // A class from outside the analyzed code (`field.annotation`,
+                // `type(obj)` of an outside value): a question both answers
+                // of which can be followed.
+                ("issubclass", [Value::Object(o), b]) if value::is_placeholder(&o.class) => {
+                    let targets: Vec<Value> = match b {
+                        Value::Tuple(t) => t.to_vec(),
+                        other => vec![other.clone()],
+                    };
+                    let mut names = Vec::new();
+                    for t in &targets {
+                        match t {
+                            Value::Class(c) => names.push(c.to_string()),
+                            Value::Object(t) if value::is_external(&t.class) => {
+                                names.push(value::question_label(t))
+                            }
+                            _ => {
+                                return Err(Abort::Raise {
+                                    exc: "TypeError".into(),
+                                    msg: "issubclass() arg 2 must be a class, a tuple of classes, or a union".into(),
+                                });
+                            }
+                        }
+                    }
+                    let question = format!(
+                        "issubclass({}, {})",
+                        value::question_label(o),
+                        names.join(" | ")
+                    );
+                    let about = [value::placeholder_label(&o.class).to_owned()];
+                    match self.decide(&about, &question) {
+                        Some(answer) => Ok(Some(Value::Bool(answer))),
+                        None => Ok(self.unknown(unanswered(&question))),
+                    }
                 }
                 ("issubclass", [other, _]) => Err(Abort::Raise {
                     exc: "TypeError".into(),
@@ -12972,6 +13065,12 @@ impl<'s> Interp<'s> {
             && let Expr::Attribute(a) = call.func.as_ref()
             && MUTATING_METHODS.contains(&a.attr.id.as_str())
             && f.blocked.is_none()
+            // A method of the analyzed code (`box.add(x)`) said itself what
+            // it may change.
+            && !self.plain_receiver(f, &a.value).is_some_and(|r| {
+                matches!(&r, Value::Object(o)
+                    if self.snap.enums().find_method(&o.class, a.attr.as_str()).is_some())
+            })
         {
             let why = format!(
                 "{} changed a container with an unknown value; its contents are unknown",

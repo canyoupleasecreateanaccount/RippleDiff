@@ -39,3 +39,12 @@ thread (`RD_THREADS`), since four commits run at once. The analyzed code is
 never run or installed; Python here only reads the reports, with `-I`. A
 commit already summarized is skipped, so an interrupted run can be started
 again.
+
+Rounds on the same commits can skip the fetch and the call graph:
+`RD_CLONES=DIR` keeps each fetched commit in `DIR` and uses it again in the
+next round (a depth-2 fetch takes tens of megabytes for most projects), and
+`RD_CACHE=DIR` passes `--cache-dir DIR`, which keeps the call graph of each
+commit's Python files. The rest of the static phase and the exploration
+depend on the build, so they run again. Both grow with the number of
+commits: on 747 commits the call graphs took about 5.8 GB (1 MB for the
+median commit, up to 133 MB for one), so check the free space first.

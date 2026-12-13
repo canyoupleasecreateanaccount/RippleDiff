@@ -534,6 +534,28 @@ result objects of one class where the new one only has more attributes,
 the shared ones equal, are the same result (the change added a field);
 a missing or different attribute is a change.
 
+An input or a field the code uses in arithmetic with a number (`p ** 2`,
+`p - 1`, `range(p)`, `p > 0`), in the function or in one it passes the
+field to (`single_scale(net, dl, cfg.n_cats)`), gets ints and floats; one
+it iterates gets a list whose items are of the kind the code uses them as
+(`for c in p: x, y = c`, `zip(ids, p)`, `enumerate(p)`). `issubclass()`
+with a made-up value where a class is needed counts as a stub of the
+wrong kind. A class of the analyzed code is a subclass of a class from
+outside when built from it and is not when built from classes of the
+analyzed code alone, unless that outside class is an ABC; an outside
+class (`field.annotation`) against another is a question.
+
+When a stub round gives a stub its answers, the cases of the round before
+that stopped at its question run first with each answer, their other
+values unchanged, and only then new samples: a question asked deep in the
+code no longer takes the place of the cases that reach it.
+
+A function no analyzed code calls or names (a route, a hook) may leave
+its result in the dict, list or set it was given: each such argument is
+compared after the call too, and a difference makes the case a changed
+output with the assumption `the function leaves its argument 'payload'
+different: before ... vs after ...`.
+
 Explore spends at most `--explore-seconds` (default 60) in all: when the
 time is up, no new function or stub round starts and the functions left
 are listed as skipped with that reason.
@@ -831,8 +853,11 @@ question both ways (a stub dimension with two values), for up to six
 rounds, since an answer often leads to the next question. Each round takes
 up to four questions and calls, those that held up the most cases first.
 A round is kept when it settles more of its own cases than the one before,
-or no smaller a share of them while something not seen before holds them
-up (the answers led further). A round held up by questions its own
+or, while something not seen before holds them up (the answers led
+further), a share of them at most 2 in 64 smaller: rounds sample other
+cases, so one case more or less says little. The round that settled the
+most cases stays aside and is used when no later round settles as many.
+A round held up by questions its own
 answers raised (`"verified" in cols` answered true skips a call, so the
 next `execute()` has another number) gets one more round with those
 answered too. Otherwise it is left behind and the next
@@ -1086,7 +1111,10 @@ become unknown and the caller goes on: reading one of them is unknown,
 the object's other attributes stay known, and a later assignment makes
 the attribute known again. Changes through another name, a nested
 attribute (`state.items[0] = 1`), a method or a call still stop the
-caller.
+caller. A method of the analyzed code that stops makes unknown only the
+objects its attributes held that it may still change (the list
+`self.items` holds after `self.items.append(x)`), not the object it ran
+on: its other attributes stay known (`h.size`).
 
 The reason of an UNKNOWN result names where the run stopped and, when
 that came from an earlier unknown value (a callee that stopped, a

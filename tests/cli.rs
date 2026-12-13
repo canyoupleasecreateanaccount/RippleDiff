@@ -5206,6 +5206,31 @@ def writes_then_branches(n):
     if d:
         return 1
     return 2
+
+
+class Holder:
+    def __init__(self, n):
+        self.items = []
+        self.cache = {}
+        self.size = n
+        if os.getcwd() == "/":
+            self.items.append(n)
+
+    def add(self, x):
+        if os.getcwd() == "/":
+            self.items.append(x)
+        self.cache[x] = 1
+
+
+def holder_size(n):
+    h = Holder(n)
+    h.add(2)
+    return h.size
+
+
+def holder_items(n):
+    h = Holder(n)
+    return h.items
 "#;
     let repo = scenario_repo(module, &format!("{module}\n# head\n"));
     let out = tempfile::tempdir().unwrap();
@@ -5221,6 +5246,8 @@ def writes_then_branches(n):
         "writes_then_reads",
         "writes_then_reads_other_name",
         "writes_then_branches",
+        "holder_size",
+        "holder_items",
     ]
     .iter()
     .enumerate()
@@ -5265,6 +5292,12 @@ def writes_then_branches(n):
             "{run:#}"
         );
     }
+    // A callee (or `__init__`) that may change only the objects attributes
+    // hold (`self.items.append(x)`) leaves the object's other attributes
+    // known; those objects are unknown.
+    assert_eq!(status(10), "VALUE", "{:#}", runs[10]);
+    assert_eq!(runs[10]["after"]["result"]["repr"], "1");
+    assert_eq!(status(11), "UNKNOWN", "{:#}", runs[11]);
 }
 
 /// Explore takes inputs from the repository itself: literal arguments of
@@ -10707,7 +10740,7 @@ fn only_attribute_writes_of_changed_values_make_flow_partial() {
     // A reached function writes another value to an attribute; a function
     // the change does not reach (outside the scope) is not counted.
     let c = completeness(
-        "def keep(n, holder: dict):\n    y = predict(n)\n    holder['flag'] = 1\n    return y\n\n\ndef other(xs):\n    return [x * 2 for x in xs]\n",
+        "def keep(n, holder: dict):\n    y = predict(n)\n    holder['flag'] = 1\n    return y\n\n\ndef run(n, holders):\n    return keep(n, holders[0])\n\n\ndef other(xs):\n    return [x * 2 for x in xs]\n",
     );
     assert_eq!(c["static_status"], "complete", "{c}");
     assert!(
@@ -10717,7 +10750,9 @@ fn only_attribute_writes_of_changed_values_make_flow_partial() {
         "{c}"
     );
     // The changed value itself is written into an object from elsewhere.
-    let c = completeness("def store(n, cache: dict):\n    cache[n] = predict(n)\n    return 0\n");
+    let c = completeness(
+        "def store(n, cache: dict):\n    cache[n] = predict(n)\n    return 0\n\n\ndef run(n, caches):\n    return store(n, caches[0])\n",
+    );
     assert_eq!(c["static_status"], "partial", "{c}");
     assert!(
         c["reasons"]
@@ -10792,7 +10827,7 @@ fn writes_in_added_functions_make_a_change_partial() {
     repo.commit("before");
     repo.write(
         "m.py",
-        "def predict(n):\n    return n + 2\n\n\ndef keep(store, n):\n    store[n] = predict(n)\n",
+        "def predict(n):\n    return n + 2\n\n\ndef keep(store, n):\n    store[n] = predict(n)\n\n\ndef run(stores, n):\n    keep(stores[0], n)\n",
     );
     repo.commit("after");
     let out = tempfile::tempdir().unwrap();
@@ -11175,16 +11210,27 @@ fn match_global_and_nonlocal_keep_the_flow_complete() {
     );
     let reached = reached_functions(&r, "m.predict");
     assert!(reached.iter().any(|f| f == "m.report"), "{reached:?}");
-    // Read through the module as well: it leaves the function.
-    let extra = "\n\nimport m as self_module\n\n\ndef peek():\n    return self_module.COUNT\n";
-    let repo = scenario_repo(
-        &format!("{}{extra}", src(1, "predict(n)")),
-        &format!("{}{extra}", src(2, "predict(n)")),
+    // Read through the module as well: followed there too; rebound
+    // through the module, it leaves the function.
+    let run = |extra: &str| {
+        let repo = scenario_repo(
+            &format!("{}{extra}", src(1, "predict(n)")),
+            &format!("{}{extra}", src(2, "predict(n)")),
+        );
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(result.status.success());
+        report(out.path())
+    };
+    let r = run("\n\nimport m as self_module\n\n\ndef peek():\n    return self_module.COUNT\n");
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
     );
-    let out = tempfile::tempdir().unwrap();
-    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
-    assert!(result.status.success());
-    let r = report(out.path());
+    let reached = reached_functions(&r, "m.predict");
+    assert!(reached.iter().any(|f| f == "m.peek"), "{reached:?}");
+    let r = run("\n\nimport m as self_module\n\n\ndef reset():\n    self_module.COUNT = 0\n");
     let reasons = r["completeness"]["reasons"].to_string();
     assert!(
         reasons.contains("written to an attribute, an item or a global name"),
@@ -11593,17 +11639,27 @@ fn writes_to_attributes_of_other_objects_are_followed_by_name() {
             .iter()
             .any(|f| f == "m.dump")
     );
-    for extra in [
-        // A property of that name runs code.
-        "\n\nclass Account:\n    @property\n    def total(self):\n        return 0\n",
-        // A getter by computed name reads where it is called.
-        "\n\nimport operator\n\n\ndef getter(name):\n    return operator.attrgetter(name)\n",
-    ] {
-        let r = run(&format!("{base}{extra}"));
-        let c = &r["completeness"];
-        assert_eq!(c["static_status"], "partial", "{extra}: {c}");
-        assert!(c["reasons"].to_string().contains("m.update"), "{c}");
-    }
+    // A property of that name: its setter gets the value.
+    let r = run(&format!(
+        "{base}\n\nclass Account:\n    def __init__(self):\n        self._t = 0\n\n    @property\n    def total(self):\n        return self._t\n\n    @total.setter\n    def total(self, v):\n        self._t = v\n\n    def show(self):\n        return self._t + 1\n"
+    ));
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    assert!(
+        reached_functions(&r, "m.predict")
+            .iter()
+            .any(|f| f == "m.Account.show")
+    );
+    // A getter by computed name reads where it is called.
+    let r = run(&format!(
+        "{base}\n\nimport operator\n\n\ndef getter(name):\n    return operator.attrgetter(name)\n"
+    ));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(c["reasons"].to_string().contains("m.update"), "{c}");
     // A class with a custom `__setattr__` may store the value elsewhere.
     let r = run(
         "class Record:\n    def __setattr__(self, k, v):\n        object.__setattr__(self, k, [v])\n\n    def put(self, n):\n        self.v = predict(n)\n\n    def get(self):\n        return self.v\n",
@@ -11665,8 +11721,8 @@ fn writes_into_module_level_names_are_followed() {
         assert!(reached.iter().any(|r| r == f), "{f}: {reached:?}");
     }
     for (extra, writer) in [
-        // Another name for the same dict.
-        ("\nALIAS = CACHE\n", "m.put"),
+        // Another name for the same dict, bound to something else too.
+        ("\nALIAS = CACHE\nif predict(0):\n    ALIAS = {}\n", "m.put"),
         // Names read by computed name.
         (
             "\n\ndef lookup(name):\n    return globals()[name]\n",
@@ -11990,9 +12046,20 @@ fn writes_into_parameters_are_followed_back_to_the_callers() {
         nodes.iter().any(|n| n.0 == "RETURN" && n.1 == "m.run"),
         "{nodes:?}"
     );
-    // An object of `self` handed in: others may read it.
-    let extra = "\n\nclass Cache:\n    def put(self, n):\n        fill(self.store, n)\n";
+    // An object of `self` handed in: a write into the attribute's object,
+    // followed to its reads when the class made it.
+    let extra = "\n\nclass Cache:\n    def __init__(self):\n        self.store = {}\n\n    def put(self, n):\n        fill(self.store, n)\n\n    def get(self):\n        return self.store['v']\n";
     let r = static_report(&src(1, extra), &src(2, extra));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let reached = reached_functions(&r, "m.predict");
+    assert!(reached.iter().any(|f| f == "m.Cache.get"), "{reached:?}");
+    // An object handed to the class from elsewhere: others may read it.
+    let extra = extra.replace(
+        "__init__(self):\n        self.store = {}",
+        "__init__(self, store):\n        self.store = store",
+    );
+    let r = static_report(&src(1, &extra), &src(2, &extra));
     let c = &r["completeness"];
     assert_eq!(c["static_status"], "partial", "{c}");
     assert!(
@@ -12016,6 +12083,196 @@ fn writes_into_parameters_are_followed_back_to_the_callers() {
         nodes.iter().any(|n| n.0 == "RETURN" && n.1 == "m.local"),
         "{nodes:?}"
     );
+}
+
+/// Writes into an object in an attribute's or a name's object
+/// (`self.rows[k][j] = v`, `state = self.states[m]; state[k] = v`,
+/// `CACHE[a][b] = v`, `out.setdefault(k, {})[j] = v`) are followed to the
+/// reads of the outer object when every object on the way was made there;
+/// one that came from elsewhere, or a reference kept to an item of a
+/// function's own container, keeps the write an escape.
+#[test]
+fn writes_into_items_of_items_are_followed() {
+    let src = |k: i32, extra: &str| {
+        format!(
+            "def predict(n):\n    return n + {k}\n\n\nclass Table:\n    def __init__(self):\n        self.rows = {{}}\n        self.states = {{}}\n\n    def put(self, k, j, n):\n        self.rows.setdefault(k, {{}})[j] = predict(n)\n\n    def mark(self, m, n):\n        if m not in self.states:\n            self.states[m] = {{}}\n        state = self.states[m]\n        state['last'] = predict(n)\n\n    def get(self, k, j):\n        return self.rows[k][j]\n\n    def last(self, m):\n        return self.states[m]['last']\n\n\nCACHE = {{}}\n\n\ndef remember(a, b, n):\n    CACHE.setdefault(a, {{}})[b] = predict(n)\n\n\ndef recall(a, b):\n    return CACHE[a][b]\n\n\ndef group(rows):\n    out = {{}}\n    for r in rows:\n        out.setdefault(r, {{}})[r] = predict(r)\n    return out\n{extra}"
+        )
+    };
+    let r = static_report(&src(1, ""), &src(2, ""));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let reached = reached_functions(&r, "m.predict");
+    for f in ["m.Table.get", "m.Table.last", "m.recall"] {
+        assert!(reached.iter().any(|r| r == f), "{f}: {reached:?}");
+    }
+    let nodes = value_nodes(&r, "m.predict", "after");
+    assert!(
+        nodes.iter().any(|n| n.0 == "RETURN" && n.1 == "m.group"),
+        "{nodes:?}"
+    );
+    for (extra, writer) in [
+        // An object from elsewhere stored as an item.
+        (
+            "\n\ndef adopt(t, k, d):\n    t.rows[k] = d\n",
+            "m.Table.put",
+        ),
+        ("\n\ndef share(x):\n    CACHE[1] = x\n", "m.remember"),
+        // A reference to an item of a function's own dict.
+        (
+            "\n\ndef regroup(rows):\n    out = {}\n    for r in rows:\n        out[r] = {}\n        x = out[r]\n        out[r][r] = predict(r)\n        print(x)\n    return out\n",
+            "m.regroup",
+        ),
+    ] {
+        let r = static_report(&src(1, extra), &src(2, extra));
+        let c = &r["completeness"];
+        assert_eq!(c["static_status"], "partial", "{extra}: {c}");
+        assert!(c["reasons"].to_string().contains(writer), "{extra}: {c}");
+    }
+}
+
+/// Reads of a module-level name through its module (`m.CACHE`), through
+/// another name bound to its object (`ALIAS = CACHE`, a class attribute
+/// `table = CACHE`) and writes a nested function makes into a name it
+/// declares `nonlocal` are followed when every read is known.
+#[test]
+fn writes_into_names_read_through_modules_aliases_and_closures_are_followed() {
+    let m = |k: i32, extra: &str| {
+        format!(
+            "CACHE = {{}}\nALIAS = CACHE\n\n\ndef predict(n):\n    return n + {k}\n\n\ndef put(n):\n    CACHE[n] = predict(n)\n\n\ndef peek(n):\n    return ALIAS[n]\n\n\nclass Store:\n    table = CACHE\n\n    def look(self, n):\n        return self.table[n]\n\n\ndef count(xs):\n    total = 0\n\n    def add(v):\n        nonlocal total\n        total += predict(v)\n\n    for x in xs:\n        add(x)\n    return total\n{extra}"
+        )
+    };
+    let run = |extra: &str, views: &str| {
+        let repo = Repo::new();
+        repo.write("m.py", &m(1, extra));
+        repo.write("views.py", views);
+        repo.commit("before");
+        repo.write("m.py", &m(2, extra));
+        repo.commit("after");
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())
+    };
+    let views = "import m\n\n\ndef show(n):\n    return m.CACHE.get(n, 0) + 1\n";
+    let r = run("", views);
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let reached = reached_functions(&r, "m.predict");
+    for f in ["views.show", "m.peek", "m.Store.look"] {
+        assert!(reached.iter().any(|r| r == f), "{f}: {reached:?}");
+    }
+    let nodes = value_nodes(&r, "m.predict", "after");
+    assert!(
+        nodes.iter().any(|n| n.0 == "RETURN" && n.1 == "m.count"),
+        "{nodes:?}"
+    );
+    for (extra, views, writer) in [
+        // The module's name rebound from elsewhere.
+        (
+            "",
+            "import m\n\n\ndef reset():\n    m.CACHE = {}\n",
+            "m.put",
+        ),
+        // The alias rebound by a function.
+        (
+            "\n\ndef swap():\n    global ALIAS\n    ALIAS = {}\n    return ALIAS\n",
+            views,
+            "m.put",
+        ),
+        // The enclosing function reads its names by computed name.
+        (
+            "\n\ndef count2(xs):\n    total = 0\n\n    def add(v):\n        nonlocal total\n        total = predict(v)\n\n    add(xs)\n    return locals()\n",
+            views,
+            "m.count2.add",
+        ),
+    ] {
+        let r = run(extra, views);
+        let c = &r["completeness"];
+        assert_eq!(c["static_status"], "partial", "{extra} {views}: {c}");
+        assert!(
+            c["reasons"].to_string().contains(writer),
+            "{extra} {views}: {c}"
+        );
+    }
+}
+
+/// An assignment to a property runs its setter: the value is followed into
+/// it. A write through `self` followed by the attribute's name leaves out
+/// the reads through `self` in classes unrelated to the written object's,
+/// so many such reads elsewhere do not stop it.
+#[test]
+fn writes_into_properties_and_attributes_many_classes_read_are_followed() {
+    let src = |k: i32, extra: &str| {
+        format!(
+            "def predict(n):\n    return n + {k}\n\n\nclass Temp:\n    def __init__(self):\n        self._c = 0\n\n    @property\n    def celsius(self):\n        return self._c\n\n    @celsius.setter\n    def celsius(self, v):\n        self._c = v\n\n    def set(self, n):\n        self.celsius = predict(n)\n\n    def show(self):\n        return self._c + 1\n\n\nclass Failure(Exception):\n    def __init__(self, n):\n        super().__init__()\n        self.message = predict(n)\n\n\ndef explain(e):\n    return e.message\n{extra}"
+        )
+    };
+    let others: String = (0..25)
+        .map(|i| format!("\n\nclass Other{i}:\n    def text(self):\n        return self.message\n"))
+        .collect();
+    let r = static_report(&src(1, &others), &src(2, &others));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let reached = reached_functions(&r, "m.predict");
+    for f in ["m.Temp.show", "m.explain"] {
+        assert!(reached.iter().any(|r| r == f), "{f}: {reached:?}");
+    }
+    assert!(!reached.iter().any(|r| r == "m.Other0.text"), "{reached:?}");
+    // Reads through other objects than `self` still count.
+    let readers: String = (0..25)
+        .map(|i| format!("\n\ndef read{i}(x):\n    return x.message\n"))
+        .collect();
+    let r = static_report(&src(1, &readers), &src(2, &readers));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(
+        c["reasons"].to_string().contains("m.Failure.__init__"),
+        "{c}"
+    );
+}
+
+/// A write into the object a parameter gives, in a function no analyzed
+/// code calls or names (a route, a hook): what it leaves there is given
+/// back to its caller, as its result is, and Explore compares it.
+#[test]
+fn writes_into_parameters_of_uncalled_functions_are_outputs() {
+    let src = |k: i32, extra: &str| {
+        format!(
+            "def predict(n):\n    return n + {k}\n\n\ndef handle(payload: dict, n: int):\n    payload['v'] = predict(n)\n{extra}"
+        )
+    };
+    let r = static_report(&src(1, ""), &src(2, ""));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    // Named by other code: it may get an object others hold.
+    let extra = "\n\nHANDLERS = [handle]\n";
+    let r = static_report(&src(1, extra), &src(2, extra));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "partial", "{c}");
+    let out = explore_ok(&src(1, ""), &src(2, ""));
+    let entry = explored(out.path(), "m.handle");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+}
+
+/// `issubclass` of a class from outside the analyzed code is a question,
+/// and of an analyzed class with no bases from elsewhere it is known.
+#[test]
+fn issubclass_of_outside_values() {
+    let before = "import requests\nfrom somewhere import Base\n\n\nclass Mine:\n    pass\n\n\ndef kind(url: str, n: int):\n    cls = requests.get(url).json()\n    if issubclass(cls, dict):\n        return n * 2\n    return n * 2 + 1\n\n\ndef mine(n: int):\n    if issubclass(Mine, Base):\n        return n * 2\n    return n * 2 + 1\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    for name in ["m.kind", "m.mine"] {
+        let entry = explored(out.path(), name);
+        let c = &entry["counts"];
+        assert_eq!(c["unknown"], 0, "{entry}");
+        assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    }
 }
 
 /// Item stores into what a call returned are followed when every function

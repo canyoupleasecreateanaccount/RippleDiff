@@ -91,6 +91,10 @@ pub struct FlowGraph {
     /// Node ids by function, built on first use once the graph is complete.
     #[serde(skip)]
     by_function: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>>,
+    /// Resolved argument links (indexes into `links`) by the function of
+    /// the call site, built on first use once the graph is complete.
+    #[serde(skip)]
+    args_by_function: std::sync::OnceLock<std::collections::HashMap<String, Vec<usize>>>,
 }
 
 /// `inner` lies within `outer` (same file assumed).
@@ -119,6 +123,30 @@ impl FlowGraph {
             .into_iter()
             .flatten()
             .filter_map(move |id| self.nodes.get_key_value(id))
+    }
+
+    /// The resolved links from arguments of calls made in `function` to
+    /// the parameters that receive them. Simulation asks this for many
+    /// parameters, so the grouping is computed once.
+    pub fn arg_links_of<'g>(&'g self, function: &str) -> impl Iterator<Item = &'g FlowLink> + 'g {
+        let index = self.args_by_function.get_or_init(|| {
+            let mut m: std::collections::HashMap<String, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (i, link) in self.links.iter().enumerate() {
+                if link.kind != EdgeKind::ArgToParam || link.resolution != Resolution::Resolved {
+                    continue;
+                }
+                if let Some(site) = self.nodes.get(&link.from) {
+                    m.entry(site.function.clone()).or_default().push(i);
+                }
+            }
+            m
+        });
+        index
+            .get(function)
+            .into_iter()
+            .flatten()
+            .filter_map(move |&i| self.links.get(i))
     }
 
     pub fn returns_of(&self, function: &str) -> Vec<String> {

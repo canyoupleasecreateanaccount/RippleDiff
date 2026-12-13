@@ -362,6 +362,9 @@ pub struct Interp<'s> {
     notes: std::collections::BTreeSet<String>,
     /// The next `invoke` calls the `def` itself (not its decorated form).
     raw_next: bool,
+    /// The entry a scenario calls next: decorators outside the analyzed
+    /// code that it cannot apply are left out for it.
+    entry_next: Option<String>,
     /// Closure variables for the next `invoke`.
     pending_capture: Option<Vec<(String, Val)>>,
     /// Call depth of the function being evaluated (for dunder calls).
@@ -1536,6 +1539,7 @@ impl<'s> Interp<'s> {
             path_cache: HashMap::new(),
             notes: std::collections::BTreeSet::new(),
             raw_next: false,
+            entry_next: None,
             pending_capture: None,
             depth_now: 0,
             unknown_calls: Vec::new(),
@@ -1638,7 +1642,12 @@ impl<'s> Interp<'s> {
                     self.invoke(entry, Binding::Named(ready), 0)
                 }
                 Some(Err(why)) => Ok(self.unknown(why)),
-                None => self.invoke(entry, Binding::Named(ready), 0),
+                None => {
+                    self.entry_next = Some(entry.to_owned());
+                    let ran = self.invoke(entry, Binding::Named(ready), 0);
+                    self.entry_next = None;
+                    ran
+                }
             },
         };
         // An `async def` entry's result is what awaiting it gives.
@@ -3754,6 +3763,37 @@ impl<'s> Interp<'s> {
         })
     }
 
+    /// Whether the decorator of `symbol` written `text` is not a function
+    /// or class of the analyzed code (`@click.pass_context`, `@app.route`,
+    /// `@cli.command()` of a group made by code from elsewhere).
+    fn outside_decorator(&self, symbol: &str, text: &str) -> bool {
+        let Some((def, _, module)) = self.snap.function(symbol) else {
+            return false;
+        };
+        let Some(d) = def
+            .decorator_list
+            .iter()
+            .find(|d| &module.text[d.expression.range()] == text)
+        else {
+            return false;
+        };
+        let head = match &d.expression {
+            Expr::Call(c) => c.func.as_ref(),
+            other => other,
+        };
+        let Some(parts) = dotted(head) else {
+            return false;
+        };
+        let module_name = self.snap.module_of(symbol).unwrap_or_default();
+        !self
+            .snap
+            .enums()
+            .resolve(module_name, &parts)
+            .is_some_and(|full| {
+                self.snap.function(&full).is_some() || self.snap.enums().record_def(&full).is_some()
+            })
+    }
+
     fn hands_back(&self, module: &str, expr: &Expr) -> bool {
         let (head, call) = match expr {
             Expr::Call(c) => (c.func.as_ref(), true),
@@ -3944,6 +3984,7 @@ impl<'s> Interp<'s> {
             return Ok(self.unknown(why));
         }
         let raw = std::mem::take(&mut self.raw_next);
+        let entry = depth == 0 && self.entry_next.take().is_some_and(|e| e == symbol);
         let captured = self.pending_capture.take();
         let Some((def, root, module)) = self.snap.function(symbol) else {
             return Ok(self.unknown(format!("no source for {symbol}")));
@@ -4012,6 +4053,11 @@ impl<'s> Interp<'s> {
                 .any(|d| !is_method_kind_decorator(&d.expression))
         {
             // Call what the decorators made of the function.
+            let marks = (
+                self.first_cause.clone(),
+                self.unknown_calls.len(),
+                self.external_log.len(),
+            );
             let value = match self.decorated(symbol, depth)? {
                 Ok(v) => v,
                 Err(text) => {
@@ -4019,6 +4065,23 @@ impl<'s> Interp<'s> {
                         Some(r) => format!("decorator @{text} could not be applied ({r})"),
                         None => format!("decorator @{text} is outside the simulation subset"),
                     };
+                    // The function a scenario calls, behind a decorator from
+                    // outside the analyzed code (`@click.pass_context`,
+                    // `@app.route(...)`): both versions run it as written,
+                    // what the decorator adds around it left out.
+                    if entry && self.outside_decorator(symbol, &text) {
+                        // Applying it happened at import time, no part of
+                        // this run.
+                        let (first, calls, logged) = marks;
+                        self.first_cause = first;
+                        self.unknown_calls.truncate(calls);
+                        self.external_log.truncate(logged);
+                        self.notes.insert(format!(
+                            "{why}: {symbol} ran as written, without what the decorator adds around it"
+                        ));
+                        self.raw_next = true;
+                        return self.invoke_body(symbol, binding, depth);
+                    }
                     return Ok(self.unknown(why));
                 }
             };

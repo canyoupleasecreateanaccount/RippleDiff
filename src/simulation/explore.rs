@@ -4520,6 +4520,33 @@ fn explore_round(
         // outside the analyzed code (or, for a function of the analyzed
         // code, its real call).
         let mut current = spec;
+        // A keyword the constructor of one version does not take (a
+        // parameter the change added, passed by a call site Explore copied
+        // the input from): both versions get the object built without it,
+        // the one that has it with its default, so that they run on the
+        // same input.
+        for _ in 0..8 {
+            let Some((param, key)) = [&run.before, &run.after]
+                .iter()
+                .find_map(|r| unexpected_keyword(r))
+            else {
+                break;
+            };
+            let Some(spec) = current.inputs.get_mut(&param) else {
+                break;
+            };
+            let removed = spec
+                .get_mut("args")
+                .and_then(serde_json::Value::as_object_mut)
+                .and_then(|args| args.remove(&key));
+            let (Some(_), Ok(v)) = (removed, super::json_value(spec, "input")) else {
+                break;
+            };
+            field_values.remove(&format!("{param}.{key}"));
+            inputs.insert(param, typed(&v));
+            run = super::run_summary(&current, before, after)?;
+            SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
+        }
         if !scalar_stubs.is_empty()
             && (wrong_kind_error(&run.before) || wrong_kind_error(&run.after))
         {
@@ -4929,6 +4956,20 @@ fn explore_round(
 
 /// An AttributeError for a method a number, a bool, None, a str or a
 /// container lacks: what a made-up stub value of the wrong kind gives.
+/// The input and the keyword its constructor rejected in this version
+/// (`input 'style' cannot be built in this version (TypeError: __init__()
+/// got an unexpected keyword argument 'font_config')`).
+fn unexpected_keyword(r: &crate::model::SideRun) -> Option<(String, String)> {
+    if r.status != RunStatus::Unknown {
+        return None;
+    }
+    let rest = r.reason.as_deref()?.strip_prefix("input '")?;
+    let (param, rest) = rest.split_once("' cannot be built in this version (TypeError: ")?;
+    let (_, key) = rest.split_once("unexpected keyword argument '")?;
+    let (key, _) = key.split_once('\'')?;
+    Some((param.to_owned(), key.to_owned()))
+}
+
 fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
     side_exception(r).is_some_and(|reason| {
         let scalar = ["'int'", "'float'", "'bool'", "'NoneType'"];
@@ -5320,6 +5361,38 @@ mod tests {
                 .iter()
                 .all(|v| matches!(v, Value::Int(_) | Value::Float(_)))
         );
+    }
+
+    #[test]
+    fn the_rejected_keyword_of_an_input_is_read_from_the_reason() {
+        let mut side = crate::model::SideRun {
+            status: RunStatus::Unknown,
+            result: None,
+            reason: None,
+            bindings: Vec::new(),
+            cells: Vec::new(),
+            stub_calls: Vec::new(),
+            diagnostics: Vec::new(),
+            unknown_calls: Vec::new(),
+            steps: 0,
+            questions: Vec::new(),
+            facts: Vec::new(),
+        };
+        side.reason = Some(
+            "input 'self' cannot be built in this version (TypeError: __init__() got an unexpected keyword argument 'font_config')"
+                .into(),
+        );
+        assert_eq!(
+            unexpected_keyword(&side),
+            Some(("self".to_owned(), "font_config".to_owned()))
+        );
+        side.reason = Some(
+            "input 'self' cannot be built in this version (TypeError: __init__() missing 1 required positional argument: 'size')"
+                .into(),
+        );
+        assert_eq!(unexpected_keyword(&side), None);
+        side.status = RunStatus::Error;
+        assert_eq!(unexpected_keyword(&side), None);
     }
 
     #[test]

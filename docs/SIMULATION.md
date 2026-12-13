@@ -164,7 +164,10 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `collections.abc` class raise CPython's `TypeError` when instantiated
   while abstract methods are left. An Explore input that cannot be built
   in one version (an abstract class, a constructor argument the version
-  does not have) makes the case unknown: the entry never runs there.
+  does not have) makes the case unknown: the entry never runs there. A
+  keyword only the other version's constructor takes (one Explore copied
+  from a call site) is left out in both versions instead, so that both
+  build the same object, the other version with its default.
 - Inherited methods, fields and abstract methods follow Python's method
   resolution order (C3) over the classes of the analyzed code. Explore
   builds `self` for a method of an abstract class from the nearest
@@ -297,7 +300,13 @@ receiver is a module-level `name = FastAPI(...)`, `APIRouter(...)`,
 `MCPServer(...)`. `torch.no_grad`, `torch.inference_mode`,
 `torch.enable_grad`, `numba.njit` and `numba.jit` count as identity
 decorators (they change how the body runs, not what it computes). A click
-command is not: click replaces the function with a command object.
+command is not: click replaces the function with a command object, so
+a call of it from the analyzed code is unknown.
+The function a scenario or Explore calls, behind a decorator from outside
+the analyzed code that the run cannot apply (a click command,
+`@frappe.whitelist()`), runs as written in both versions, without
+what the decorator adds around it; the run says so in its diagnostics. A
+call of such a function from the analyzed code stays unknown.
 
 `raise helper(...)`, where `helper` is a function of the analyzed code,
 calls it and raises the exception it returns; an exception it cannot name

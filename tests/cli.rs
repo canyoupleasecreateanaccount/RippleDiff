@@ -10375,7 +10375,8 @@ def cli(n):
 
 /// Found by the eighth pilot: route decorators of a FastAPI app or router
 /// give the function back, and `torch.no_grad` / `numba.njit` only wrap
-/// it; a click command is another object and stays outside the subset.
+/// it; a click command is another object, which a call from the analyzed
+/// code does not run, but as the function Explore calls it runs as written.
 #[test]
 fn framework_route_decorators_give_the_function_back() {
     let after = FRAMEWORK_DECORATORS
@@ -10414,8 +10415,10 @@ fn framework_route_decorators_give_the_function_back() {
         );
     }
     let cli = entry("m.cli");
-    assert_eq!(cli["counts"]["output_changed"], 0, "{cli}");
-    assert!(cli["counts"]["unknown"].as_u64().unwrap() > 0, "{cli}");
+    assert!(
+        cli["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{cli}"
+    );
 }
 
 /// Found by the eighth pilot: a change to a class or module body alone
@@ -12702,5 +12705,37 @@ fn both_versions_rejecting_a_generated_value_is_no_finding() {
                 .as_str()
                 .is_some_and(|r| r.contains("both versions fail on a generated value"))),
         "{e}"
+    );
+}
+
+/// The function Explore calls, behind a decorator from outside the
+/// analyzed code that the run cannot apply (`@cli.command()` of a click
+/// group), runs as written in both versions, and the run says so.
+#[test]
+fn an_entry_behind_an_outside_decorator_runs_as_written() {
+    let before = "import click\n\n\n@click.group()\ndef cli():\n    pass\n\n\n@cli.command()\n@click.pass_context\ndef report(ctx, n: int):\n    return n * 2\n";
+    let after = before.replace("n * 2", "n * 3");
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.report");
+    assert!(e["counts"]["output_changed"].as_u64().unwrap() > 0, "{e:#}");
+    assert_eq!(e["counts"]["unknown"], 0, "{e:#}");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let spec = serde_json::json!({
+        "scenario_version": "0.1",
+        "id": "report",
+        "entry": "m.report",
+        "inputs": {"ctx": null, "n": 2},
+    });
+    let file = write_scenario(out.path(), "report.json", &spec);
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &[file]);
+    let side = &r["scenario_runs"][0]["after"];
+    assert_eq!(side["result"]["repr"], "6", "{side}");
+    assert!(
+        side["diagnostics"].as_array().unwrap().iter().any(|d| d
+            .as_str()
+            .unwrap()
+            .contains("m.report ran as written, without what the decorator adds around it")),
+        "{side}"
     );
 }

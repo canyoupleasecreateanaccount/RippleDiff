@@ -33,7 +33,10 @@ pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub use crate::error::InputError;
 
+pub mod interrupt;
 pub mod patch;
+
+pub use interrupt::TempDir;
 
 /// A path that names nothing, for settings that must not point at a file.
 const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -180,10 +183,11 @@ pub struct ExportStats {
 }
 
 /// A snapshot of the `.py` files of one commit, written to a private
-/// temporary directory that is removed on drop.
+/// temporary directory that is removed on drop (and when the run is
+/// interrupted).
 pub struct Snapshot {
     pub sha: String,
-    pub dir: tempfile::TempDir,
+    pub dir: TempDir,
     pub files: Vec<String>,
     pub stats: ExportStats,
 }
@@ -366,10 +370,7 @@ pub fn export_python(repo: &Path, sha: &str) -> Result<Snapshot> {
     }
     wanted.sort_by(|a, b| a.1.cmp(&b.1));
 
-    let dir = tempfile::Builder::new()
-        .prefix("ripplediff-")
-        .tempdir()
-        .context("cannot create temporary directory")?;
+    let dir = TempDir::new()?;
     let mut files = Vec::new();
     read_blobs(repo, sha, &wanted, |path, content| {
         let rel = safe_relative(path).expect("checked above");
@@ -570,10 +571,7 @@ pub fn apply_patch(
         .collect();
     let removed: std::collections::BTreeSet<&str> =
         patch.iter().filter_map(|f| f.old.as_deref()).collect();
-    let dir = tempfile::Builder::new()
-        .prefix("ripplediff-")
-        .tempdir()
-        .context("cannot create temporary directory")?;
+    let dir = TempDir::new()?;
     let write = |path: &str, content: &[u8]| -> Result<()> {
         let rel = safe_relative(path).ok_or_else(|| InputError(format!("unsafe path {path:?}")))?;
         let target = dir.path().join(rel);

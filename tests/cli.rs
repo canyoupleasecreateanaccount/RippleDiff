@@ -12739,3 +12739,59 @@ fn an_entry_behind_an_outside_decorator_runs_as_written() {
         "{side}"
     );
 }
+
+/// A run stopped by SIGTERM (`timeout`, a cancelled CI job) removes the
+/// copies of the commits it made in the temporary directory and exits with
+/// code 130.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_run_removes_its_temporary_directories() {
+    let repo = Repo::new();
+    // Enough modules that the run is still going when it is stopped.
+    let module = |i: usize, k: usize| {
+        format!(
+            "from pkg.m{j} import f{j}\n\n\ndef f{i}(x):\n    return f{j}(x) + {k}\n",
+            j = (i + 1) % 1500
+        )
+    };
+    for i in 0..1500 {
+        repo.write(&format!("pkg/m{i}.py"), &module(i, 1));
+    }
+    repo.write("pkg/__init__.py", "");
+    repo.commit("before");
+    repo.write("pkg/m0.py", &module(0, 2));
+    repo.commit("after");
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let mut child = Command::new(BIN)
+        .args(["analyze", "--explore", "--repo"])
+        .arg(repo.path())
+        .arg("--out")
+        .arg(out.path().join("report"))
+        .env("TMPDIR", tmp.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("run ripplediff");
+    let start = std::time::Instant::now();
+    while std::fs::read_dir(tmp.path()).unwrap().next().is_none() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the run ended before it made a snapshot"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(120));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let sent = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(sent.success());
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(130), "{status:?}");
+    let left: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}

@@ -986,3 +986,101 @@ network simulator. The 18 left out are translated labels (`"password":
 "Contraseña"` in translation files of two Home Assistant integrations)
 and placeholders (`you_...`, `not-a-secret`, `must-...`,
 `local-dev-...`); DevnorsAI's `devn...` key is still found.
+
+## Items of items, parameter objects, module names, stub rounds: 747 commits
+
+The same 747 commits and settings as the rerun above, after the changes
+it pointed to: writes into items of items and into entries of an
+attribute's container, the objects a parameter gives when a caller
+passes an object it does not own, functions no analyzed code calls,
+module-level names read through the module, other names and
+`nonlocal`, properties with a setter, a finer state after a callee
+stops, `issubclass` and `isinstance` with outside classes, numbers for
+inputs used in arithmetic, and stub rounds (see the changelog). The
+baseline is the last build of the rerun above.
+
+| On the 747 commits | Baseline | This build |
+|---|---|---|
+| Finished (exit code 0) | 747 | 746 |
+| Complete | 60 (8.0%) | 83 (11.1%) |
+| Median / 90th percentile | 3.6 s / 43 s | 4.5 s / 47 s |
+| Analysis time | 2.9 h | 3.3 h |
+| Functions explored | 17,333 | 17,371 |
+| Explored cases | 858,619 | 852,609 |
+| UNKNOWN share | 30.3% | 31.0% |
+| Same / same-error cases | 271,116 / 320,540 | 271,672 / 309,900 |
+| Output / error changed cases | 2,369 / 947 | 2,542 / 907 |
+| Runs with output or error findings | 101 | 102 |
+| Secrets | 74 | 74 |
+
+The baseline's secrets are those of its separate rerun on the 46
+commits with any; this build finds the same 74.
+
+Writes: 23 partial runs became complete (pdfannots, molecule,
+aiofiles, daphne, pokeapi, crawlee-python, microk8s, dcspy and 15
+more), all for writes the flow now follows, and no complete run became
+partial. Among those checked: reads of `self` in a class unrelated to
+the writer no longer count (pdfannots, aiofiles), a property with only
+a getter in another class no longer stops a write of that name
+(molecule), writes into the parameters of functions no analyzed code
+calls are outputs (a PLY rule of jmespath, `jwt.encode` of jose), an
+entry of a dict the code makes (`self.connections[p][k]` in daphne),
+and `nonlocal` names (HPI, diffrax). The places of writes the flow does
+not follow went from 40,111 in 16,596 functions to 37,198 in 15,239;
+193 runs have fewer, 15 more, as the flow goes on into code that writes
+further (xed's `master_list[s] = True` from 2 places to 48, huey from 1
+to 23).
+
+UNKNOWN: the issubclass cases (2,557 on six commits) are gone. The
+share went up from 30.3% to 31.0%, as cases now run further and stop
+later: on a callee that stops at an unknown branch after receiving a
+mutable object (+900), on several call targets (+700), on methods that
+need an object (+400). Made-up values that both versions reject, each
+in its own way, run again without stubs and are UNKNOWN rather than a
+changed error (keyring's `'int' / 'str'`, about 450 cases). An input
+whose constructor changed cannot be built in one version (+700).
+
+The findings that changed, checked against the code:
+
+- New: VM-UNet's `utils.save_imgs`, a bug the commit adds: with
+  `datasets == 'retinal'`, `att_msk` is never assigned and the function
+  raises `UnboundLocalError`. sabnzbd's `del_from_section` returns
+  `True` for the new `indexers` section. BiSeNet's `BiSeNetV1.__init__`
+  makes other layers (`aux_mode` instead of `output_aux`), gcsa's
+  `Event.__init__` and `get_events` (the finding the rerun above lost,
+  back), IvyeaOps' `console_session_list` (a new `running` key),
+  lol-audio-unpack's two path resolvers (a lobby directory), OpenDirector's
+  `adapter_for` (a new adapter), oasis' `search_tweets` (more fields),
+  datam8's `set_table_tags` (a check removed), agentic-dev-team's and
+  Multi-Agent's texts, and python-control's `point_to_point`, which
+  takes new keywords and raised `TypeError` with them before. nltk's
+  `val_dump` and Skill_Seekers' `execute_scraping_and_building` give
+  other errors on made-up inputs (the code reads its inputs in another
+  order).
+- Lost: spectre's 58 changed errors, exrex's `sre_to_string` and
+  BiSeNet's `tools.evaluate` came from made-up values of the wrong kind
+  and are UNKNOWN or the same error now. detect-secrets' `_perform_scan`
+  and library-skills' `_scan_context` each lost one real case (a
+  warning dropped, a baseline option renamed) that left the 64 cases
+  when Explore sampled others.
+- python-lsp-server's `m_initialize` lost all 43 changed outputs with
+  the first build of this round: a stub round that reached a deeper
+  question settled 4 cases where the round before settled 5 and was
+  dropped. Rounds that lead to new questions are now kept when they
+  settle up to 2 of 64 cases fewer, and 39 are back.
+
+Time: with the first build of this round five runs reached 150 s.
+Following a write back to the callers that pass an attribute's or a
+module-level name's object looked up the call sites of every function
+in all flow links for each write; an index of argument links by
+function brought the run of one commit from 27.9 s back to 9.3 s (12.5
+s in the baseline) with the same result. What is left (1.16 times the
+baseline for the median run, 1.12 in all) is more work rather than
+slower work: the static phase takes as long as before, and the cases
+that went on past `issubclass` or a callee's stop, and the wrong-kind
+retries, run longer. One run (AiSOC, 116 s in the baseline) reaches 150
+s.
+
+The call graphs kept with `RD_CACHE` took about 5.8 GB for the 747
+commits (1 MB for the median commit, 133 MB for the largest) and filled
+the disk in the first run of this round; the runs it broke ran again.

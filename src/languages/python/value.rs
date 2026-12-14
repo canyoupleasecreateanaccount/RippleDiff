@@ -1490,6 +1490,10 @@ impl Value {
             // their class, as `type(x).__name__` does.
             Value::Object(o) => match o.class.as_str() {
                 "inspect.FullArgSpec" => "FullArgSpec",
+                "urllib.parse.SplitResult" => "SplitResult",
+                "urllib.parse.ParseResult" => "ParseResult",
+                "urllib.parse.SplitResultBytes" => "SplitResultBytes",
+                "urllib.parse.ParseResultBytes" => "ParseResultBytes",
                 UNION_CLASS => "UnionType",
                 "inspect.Signature" => "Signature",
                 "inspect.Parameter" => "Parameter",

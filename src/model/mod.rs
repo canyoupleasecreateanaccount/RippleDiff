@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: &str = "0.7";
+pub const SCHEMA_VERSION: &str = "0.8";
 
 #[derive(Serialize, Debug)]
 pub struct AnalysisReport {
@@ -797,6 +797,33 @@ pub struct ExploreCase {
     /// value was answered by a generated stub. The outcome holds only
     /// under the assumptions listed in docs/SIMULATION.md.
     pub external: bool,
+    /// What differs when the returned values are equal but the case still
+    /// counts as an output change (an argument the function leaves
+    /// different, such as `self` after `__init__`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub difference: Option<String>,
+    /// How far a changed output or error can be trusted, for cases that
+    /// have one (docs/SIMULATION.md, "Confidence of a finding").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<Confidence>,
+    /// Why the case has its confidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence_reason: Option<String>,
+}
+
+/// How far a changed output or error of an Explore case can be trusted.
+/// Of 120 findings of the pilot checked by hand, all high ones, 80% of the
+/// medium ones and 39% of the low ones were real (docs/PILOT.md).
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    /// A made-up value of the wrong kind may have caused it, or only an
+    /// error changed past code outside the repository.
+    Low,
+    Medium,
+    /// No inputs were made up, or the returned value changed without
+    /// relying on code outside the repository.
+    High,
 }
 
 #[derive(Serialize, Debug, Clone, Default)]

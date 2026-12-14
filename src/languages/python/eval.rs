@@ -5975,6 +5975,21 @@ impl<'s> Interp<'s> {
                             let mut handled = None;
                             for h in &s.handlers {
                                 let ast::ExceptHandler::ExceptHandler(h) = h;
+                                // `except ValueError, e:`: Python 2 code, which
+                                // binds the exception to `e`; Python 3.14 (PEP
+                                // 758) would catch either class instead, and
+                                // older versions do not parse it.
+                                if let Some(Expr::Tuple(t)) = h.type_.as_deref()
+                                    && !t.parenthesized
+                                    && h.name.is_none()
+                                    && let [_, Expr::Name(last)] = t.elts.as_slice()
+                                    && last.id.starts_with(|c: char| c.is_ascii_lowercase())
+                                {
+                                    return Ok(Ctl::Blocked(format!(
+                                        "`except {}:` binds the exception as Python 2 code does, which is outside the simulation subset",
+                                        &f.module.text[t.range()]
+                                    )));
+                                }
                                 let names: Vec<String> = match h.type_.as_deref() {
                                     None => Vec::new(),
                                     Some(Expr::Tuple(t)) => t
@@ -7058,6 +7073,12 @@ impl<'s> Interp<'s> {
                     }
                     if let Some(why) = o.unknown_reason(attr) {
                         return Ok(self.unknown_attr(attr, &why));
+                    }
+                    if let Some(got) = stdlib::url_result_attr(o, attr) {
+                        return Ok(match got? {
+                            Ok(v) => Some(v),
+                            Err(why) => self.unknown(why),
+                        });
                     }
                     if let Some(base) = self.outside_init_shadows(o, attr) {
                         return Ok(self.unknown(outside_init_set(attr, &base)));
@@ -10131,6 +10152,12 @@ impl<'s> Interp<'s> {
                 }
                 if let Some(why) = o.unknown_reason(name) {
                     return Ok(Some(self.unknown_attr(name, &why)));
+                }
+                if let Some(got) = stdlib::url_result_attr(o, name) {
+                    return Ok(Some(match got? {
+                        Ok(v) => Some(v),
+                        Err(why) => self.unknown(why),
+                    }));
                 }
                 if let Some(base) = self.outside_init_shadows(o, name) {
                     return Ok(Some(self.unknown(outside_init_set(name, &base))));
@@ -14005,6 +14032,19 @@ impl<'s> Interp<'s> {
             if RE_CALLS.contains(&name.as_str()) {
                 return self.re_call(&name, args, kwargs, depth);
             }
+            // A URL from outside the analyzed code: its parts are values
+            // from outside too.
+            if stdlib::URL_CALLS.contains(&name.as_str())
+                && args
+                    .iter()
+                    .chain(kwargs.iter().map(|(_, v)| v))
+                    .any(stdlib::url_arg_outside)
+            {
+                let args: Vec<Val> = args.into_iter().map(Some).collect();
+                let kwargs: Vec<(String, Val)> =
+                    kwargs.into_iter().map(|(k, v)| (k, Some(v))).collect();
+                return Ok(self.external_call(&name, &args, &kwargs));
+            }
             if PURE_STDLIB_CALLS.contains(&name.as_str()) {
                 return self.pure_stdlib_call(&name, args, kwargs, depth);
             }
@@ -14190,6 +14230,24 @@ impl<'s> Interp<'s> {
                             "class attribute .{method} of {} is not a known constant",
                             o.class_name()
                         )))
+                    }
+                    None if stdlib::is_url_result(&o.class) && method == "geturl" => {
+                        if !args.is_empty() || !kwargs.is_empty() {
+                            return Err(Abort::Raise {
+                                exc: "TypeError".into(),
+                                msg: format!(
+                                    "{}.geturl() takes 1 positional argument but {} were given",
+                                    o.class_name(),
+                                    args.len() + 1
+                                ),
+                            });
+                        }
+                        Ok(match stdlib::url_result_geturl(o) {
+                            Some(u) => Some(u),
+                            None => self.unknown(
+                                "geturl() of a URL whose parts are not str values is outside the simulation subset",
+                            ),
+                        })
                     }
                     None if o.kind == value::ObjectKind::NamedTuple
                         && matches!(method.as_str(), "_replace" | "_asdict") =>
@@ -15271,7 +15329,7 @@ fn returns_first_parameter(def: &ast::StmtFunctionDef) -> bool {
 /// nothing to it: besides `return cls` the class is only read for an
 /// attribute (`cls.__name__`), stored (`REGISTRY[k] = cls`) or appended
 /// (`CLASSES.append(cls)`, `.add(cls)`).
-fn keeps_class(def: &ast::StmtFunctionDef) -> bool {
+pub(crate) fn keeps_class(def: &ast::StmtFunctionDef) -> bool {
     use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
     if !returns_first_parameter(def) {
         return false;
@@ -15350,7 +15408,7 @@ fn keeps_class(def: &ast::StmtFunctionDef) -> bool {
 
 /// `@register("name")` on a class: the function ends with `return inner`
 /// for its one nested `def inner`, which keeps the class it is given.
-fn returns_class_keeper(def: &ast::StmtFunctionDef) -> bool {
+pub(crate) fn returns_class_keeper(def: &ast::StmtFunctionDef) -> bool {
     if def.is_async || !def.decorator_list.is_empty() {
         return false;
     }

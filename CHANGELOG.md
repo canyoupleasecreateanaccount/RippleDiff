@@ -2,6 +2,19 @@
 
 All notable changes are listed here. Versions before 1.0 are development milestones; 0.5.0 and later are published on PyPI.
 
+## Unreleased
+
+How far to trust a finding. 120 findings of the full rerun for 0.8.0 were checked by hand (PILOT.md, "Precision of findings"; `research/findings-check/`): 90 are real changes of the commit, 21 differ only for made-up values and 9 were simulation mistakes. Each changed case now says how much it rests on made-up values, and the mistakes are fixed but two. Run on the 120 commits, this build keeps all 90 real findings and loses 6 of the 9 wrong ones; of the functions it rates high, 32 of 32 are real, medium 46 of 54, low 14 of 28.
+
+- Schema 0.8: every case whose output or error changed and that is not unknown has `confidence` (`high`, `medium` or `low`) and `confidence_reason`. Low: either version fails on a value of the wrong kind, or only the error changed past code outside the repository. High: the function takes no input, or its returned value changed with no question about an outside value. Medium: the rest (SIMULATION.md, "Confidence of a finding"). The CLI line `Explore:` counts changed cases by confidence and names up to five functions; `summary.md` and the verification prompt list functions by their best confidence; the HTML report has a column and a badge per case, sorts by it and filters on `high confidence`.
+- A changed case whose returned values print the same has `difference`: the value is different in what the function left in an argument (`self` after `__init__`), only in the order of a dict's keys, or in what the values hold.
+- `urllib.parse.urlsplit`, `urlparse`, `urlunsplit` and `urlunparse` of text are computed, with `scheme`, `netloc`, `path`, `hostname`, `port`, `username`, `password`, `geturl()`, `_replace` and their errors (`Port out of range`, `Invalid IPv6 URL`). A stub answered `urlsplit(url).hostname == 'api.qa.wandb.ai'` with `True` for `https://api.wandb.ai`; computed, wandb's `api_to_app_url` shows its real change (`https://api.wandb.ai` now leads to `https://forge.coreweave.com/wandb`). Explore gives a parameter passed to `urlsplit` or `urlparse` only text (`urlsplit(0)` is an empty bytes result, not a URL) and, in a function that compares the host, a URL with each host name it compares (`hostname == 'api.example.com'` gives `https://api.example.com/`).
+- A class attribute is read from the nearest class of the MRO that binds it: `BaseFeature.CLICK_OPTION = None` hid `UseCache.CLICK_OPTION` in pip-compile-multi, a made-up `AttributeError`.
+- A class decorator of the analyzed code that returns its argument (`def unicode_compatible(cls): return cls` under `if PY3:`) and `python_2_unicode_compatible` of six, Django and future leave the class as it is. sqlparse's `Token` was opaque and its method made up a `TypeError`.
+- A `match` class pattern on a value from outside the analyzed code asks `isinstance(value, Class)`, as the case's other questions do; mopidy-spotify's `case state.Cleared() | state.BridgeConfigured()` ignored the answers and raised.
+- Python 2's `except Exception, e:` is UNKNOWN; it was read as a tuple of exception types with `e` unbound (genpac).
+- `*args` and `**kwargs` passed on to a call are not compared as arguments: JobSpy's `proxy` renamed to `proxies` inside `**kwargs` counted as an argument left changed.
+
 ## 0.8.0
 
 Fewer partial reports and fewer UNKNOWN cases, mostly from following changed values written into parameters, attributes, module-level names and items of items to where they are read. New: `--patch` to analyze a diff file, a scan for secrets on the added lines, the diff of YAML configuration (Kubernetes, Helm, Compose), and exit code 130 with the temporary copies removed when a run is stopped. Each paragraph below is one rerun on the pilot commits, newest first, compared with the one before it (PILOT.md).

@@ -141,6 +141,20 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   POSIX system, the same for both snapshots. The levels of `logging`
   (`logging.INFO` is 20) and common `errno` codes are the ints CPython has
   on Linux.
+- `urllib.parse.urlsplit` and `urlparse` of text (with `scheme` and
+  `allow_fragments`), `urlunsplit` and `urlunparse` of their parts, as
+  CPython 3.13 splits: the result is a named tuple (`SplitResult`,
+  `ParseResult`) whose `hostname`, `port`, `username` and `password` are
+  computed from the netloc when read (`port` raises `ValueError` for text
+  that is not a port, as CPython does), and `geturl()` joins the parts
+  again. A url of another kind raises as in CPython (`'int' object has no
+  attribute 'decode'`, `unhashable type: 'list'`) or, when false (`None`,
+  `0`), gives the empty bytes result. A bracketed (IPv6) or non-ASCII host
+  is outside the subset, and a url from outside the analyzed code gives a
+  value from outside, as before. Explore gives a parameter passed to
+  `urlsplit` or `urlparse` text only, and code that splits URLs the host
+  names it compares against as URLs too (`"api.example.com"` also as
+  `"https://api.example.com/"`).
 - An attribute of an object assigned a value the run does not know is
   unknown only where something reads it (also through `getattr`, a call
   of it, or the object's repr, field equality or the run's result);
@@ -330,7 +344,23 @@ so a method of such a class is UNKNOWN rather than run undecorated. A
 class decorator of the analyzed code that only gives the class back
 (reading its attributes, storing it in a registry or appending it to a
 list), or a call that returns such a decorator, leaves the methods
-alone.
+alone, also when it is the Python 3 branch of a compatibility module
+(`if PY3: def unicode_compatible(cls): return cls`); so do
+`python_2_unicode_compatible` of `six`, `django.utils.encoding`,
+`django.utils.six` and `future.utils`, which give the class back under
+Python 3. A class attribute is looked up along the method resolution
+order: the nearest class that binds the name decides, whether it binds a
+literal (`CLICK_OPTION = None` in a base) or another value
+(`CLICK_OPTION = ClickOption(...)` in the subclass).
+
+A `match` class pattern (`case Point():`) on a value from outside the
+analyzed code asks whether it is an instance of the class; without an
+answer the case is UNKNOWN rather than not matching. A handler written as
+Python 2 code does (`except ValueError, e:`, which binds the exception in
+Python 2 and is an error in Python 3) makes the run UNKNOWN when it is
+checked, rather than raising `NameError` for `e`. A function's `*args`
+and `**kwargs` are not compared after the call as arguments it leaves
+different: each call makes them afresh.
 
 Classes: `super()` along the method resolution order (C3) of the
 object's class, so a mixin's `super()` reaches the next class of the
@@ -1086,6 +1116,36 @@ Every Explore case whose outcome relies on this carries `external: true`
 holds an external value), and `counts.external` counts such cases among
 the known ones. They are known only under the assumptions above: count
 them with the known or with the unknown cases as your use requires.
+
+## Confidence of a finding
+
+Explore makes up what the code does not give it: inputs, results of calls
+outside the analyzed code and answers to questions about them. A case whose
+output or error changed is real only as far as those made-up values could
+occur. Every such case that is not unknown carries `confidence` (`high`,
+`medium` or `low`) and `confidence_reason`, the first rule that applies:
+
+| Confidence | Rule |
+|---|---|
+| low | Either version raises an error of a value of the wrong kind (`'int' object has no attribute 'x'`, `string indices must be integers`), which a made-up input or stub value can cause. |
+| low | Only the error changed (not the output), and the case relies on code outside the repository (`external`). |
+| high | The function takes no input, so nothing is made up. |
+| high | The returned value changed and the case does not rely on code outside the repository: no question about an outside value decided it and the result holds none. Results of calls outside the repository may be made up (a stub), but the code asks nothing about them. |
+| medium | The change relies on made-up values for code outside the repository. |
+| medium | The error changed for made-up inputs, which real callers may not pass. |
+
+The rules come from 120 findings of the full rerun after 0.7.0, picked at
+random and checked by hand against the source (PILOT.md, "Precision of
+findings"): of those rated high, 33 of 33 were real; medium 45 of 56 (80%);
+low 12 of 31 (39%). A changed case whose returned values print the same
+also has `difference`, which says where they differ: in what the function
+left in an argument (`self` after `__init__`), only in the order of a dict's
+keys, or in what the values hold.
+
+The CLI line `Explore:` counts the changed cases by confidence and lists
+up to five functions with a finding above low; `summary.md` and the
+verification prompt list functions by their best confidence, and the HTML
+report shows it per case, highest first.
 
 ## When state becomes unknown
 

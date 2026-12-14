@@ -1803,6 +1803,39 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
             report.completeness.reasons.join("; ")
         ),
     }
+    let explored: Vec<&model::Exploration> = report
+        .explorations
+        .iter()
+        .filter(|e| e.skipped.is_none())
+        .collect();
+    if !explored.is_empty() {
+        let cases: Vec<&model::ExploreCase> = explored.iter().flat_map(|e| &e.cases).collect();
+        let level = |l: model::Confidence| cases.iter().filter(|c| c.confidence == Some(l)).count();
+        println!(
+            "Explore: {} function(s), {} case(s); changed output or error: {} high, {} medium, {} low confidence",
+            explored.len(),
+            cases.len(),
+            level(model::Confidence::High),
+            level(model::Confidence::Medium),
+            level(model::Confidence::Low)
+        );
+        let mut found: Vec<(&model::Exploration, model::Confidence)> = explored
+            .iter()
+            .filter_map(|e| Some((*e, report::prompt::best_confidence(&e.cases)?)))
+            .filter(|(_, c)| *c > model::Confidence::Low)
+            .collect();
+        found.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+        for (e, _) in found.iter().take(5) {
+            println!(
+                "  {}: {}",
+                e.entry,
+                report::prompt::confidence_counts(&e.cases)
+            );
+        }
+        if found.len() > 5 {
+            println!("  {} more in summary.md", found.len() - 5);
+        }
+    }
     for s in &report.scenario_runs {
         let show = |r: &model::SideRun| match (&r.status, &r.result) {
             (model::RunStatus::Value, Some(v)) => v.repr.clone(),

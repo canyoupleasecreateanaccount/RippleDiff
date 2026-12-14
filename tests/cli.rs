@@ -7510,7 +7510,7 @@ fn external_values_keep_calls_outside_the_code_apart() {
 
 const REWORDED_QUESTION: &str = r#"
 import re
-from urllib.parse import urlparse
+from urlkit import urlparse
 
 import requests
 
@@ -8145,7 +8145,10 @@ fn the_verify_prompt_lists_findings_and_code_of_both_versions() {
     for part in [
         "## Your task",
         "- `m.ratio` (function, modified)",
-        "### 1. `m.ratio`: errors changed in",
+        // Highest confidence first: an output changed with nothing made
+        // up for outside code, then errors changed for made-up inputs.
+        "### 1. `m.label`: output changed in 5 of 5 cases (confidence: 5 high)",
+        "### 2. `m.ratio`: errors changed in",
         "inputs: a=`0`, b=`0`",
         "   - before: returns `0`",
         "   - after: raises `ZeroDivisionError: division by zero`",
@@ -9568,7 +9571,8 @@ fn defaults_that_name_functions_and_classes_are_known() {
 /// A call the call graph gives two targets for, because the module
 /// imports the name in `try:` and again in `except ImportError:`
 /// (`urllib.parse.urlparse` or Python 2's `urlparse.urlparse`), calls the
-/// one the import that runs binds.
+/// one the import that runs binds: `urllib.parse.urlparse`, which the run
+/// computes.
 #[test]
 fn calls_through_guarded_imports_take_the_import_that_runs() {
     let before = "try:\n    from urllib.parse import urlparse\n    from urllib.request import Request\nexcept ImportError:\n    from urlparse import urlparse\n    from urllib2 import Request\n\n\ndef host(url: str, n: int):\n    Request(\"http://example.com/a\")\n    return urlparse(\"http://example.com/a\").netloc, n * 2\n";
@@ -9580,10 +9584,7 @@ fn calls_through_guarded_imports_take_the_import_that_runs() {
     assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
     for k in entry["cases"].as_array().unwrap() {
         let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
-        let want = format!(
-            "(<external urllib.parse.urlparse('http://example.com/a')#1.netloc>, {})",
-            n * 2
-        );
+        let want = format!("('example.com', {})", n * 2);
         assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
     }
 }
@@ -12820,4 +12821,186 @@ fn an_interrupted_run_removes_its_temporary_directories() {
         .map(|e| e.unwrap().path())
         .collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// `except X, e:` binds the exception in Python 2 only (Python 3 rejects
+/// it): the run stays unknown when the handler is checked, rather than
+/// failing on an unbound `e` (genpac).
+#[test]
+fn a_python2_except_clause_stays_unknown() {
+    let before = "def load(n):\n    try:\n        return int(n) + 1\n    except ValueError, e:\n        return str(e)\n";
+    let after = before.replace("+ 1", "+ 2");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let spec = serde_json::json!({
+        "scenario_version": "0.1",
+        "id": "load",
+        "entry": "m.load",
+        "inputs": {"n": "abc"},
+    });
+    let file = write_scenario(out.path(), "load.json", &spec);
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &[file]);
+    let side = &r["scenario_runs"][0]["after"];
+    assert_eq!(side["status"], "UNKNOWN", "{side}");
+    assert!(
+        side["reason"]
+            .as_str()
+            .unwrap()
+            .contains("binds the exception as Python 2 code does"),
+        "{side}"
+    );
+}
+
+/// `**kwargs` and `*args` are made afresh by each call: what the function
+/// leaves in them is not compared as an argument the caller sees (JobSpy,
+/// where the two versions were given `proxy` and `proxies`).
+#[test]
+fn packed_arguments_are_not_compared_as_arguments_left_changed() {
+    let before = "def run(n, **kwargs):\n    return n\n";
+    let after = "def run(n, **kwargs):\n    return n * 1\n";
+    let repo = scenario_repo(before, after);
+    let out = tempfile::tempdir().unwrap();
+    let spec = serde_json::json!({
+        "scenario_version": "0.1",
+        "id": "run",
+        "entry": "m.run",
+        "inputs": {"n": 1},
+        "inputs_before": {"proxy": null},
+        "inputs_after": {"proxies": null},
+    });
+    let file = write_scenario(out.path(), "run.json", &spec);
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &[file]);
+    let run = &r["scenario_runs"][0];
+    assert_eq!(run["result"]["comparison"], "SAME", "{run}");
+    assert_eq!(run["assumptions"], serde_json::json!([]), "{run}");
+}
+
+/// A class pattern on a value from outside the analyzed code asks whether
+/// the value is an instance of the class (mopidy): a stub answers it, and
+/// without one the run stays unknown rather than taking the pattern as not
+/// matching.
+#[test]
+fn a_class_pattern_on_an_outside_value_asks_isinstance() {
+    let before = "import lib\n\n\nclass Point:\n    pass\n\n\nclass Line:\n    pass\n\n\ndef pick(x):\n    v = lib.get(x)\n    match v:\n        case Point():\n            return 1\n        case Line():\n            return 2\n    return 0\n";
+    let after = before.replace("return 1", "return 10");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let answered = serde_json::json!({
+        "scenario_version": "0.1",
+        "id": "answered",
+        "entry": "m.pick",
+        "inputs": {"x": 1},
+        "stubs": {"?isinstance(lib.get()#1, m.Point)": true},
+    });
+    let open = serde_json::json!({
+        "scenario_version": "0.1",
+        "id": "open",
+        "entry": "m.pick",
+        "inputs": {"x": 1},
+    });
+    let files = [
+        write_scenario(out.path(), "answered.json", &answered),
+        write_scenario(out.path(), "open.json", &open),
+    ];
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let runs = r["scenario_runs"].as_array().unwrap();
+    assert_eq!(runs[0]["before"]["result"]["repr"], "1", "{}", runs[0]);
+    assert_eq!(runs[0]["after"]["result"]["repr"], "10", "{}", runs[0]);
+    assert_eq!(runs[1]["after"]["status"], "UNKNOWN", "{}", runs[1]);
+    assert!(
+        runs[1]["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("class pattern m.Point() on a value whose class is not known"),
+        "{}",
+        runs[1]
+    );
+}
+
+/// Code that splits URLs and compares the host (`urlsplit(u).hostname ==
+/// "api.qa.example.ai"`) is explored with that host as a URL, and the split
+/// is computed rather than made up (wandb). A changed result that no
+/// made-up value decided has high confidence; the summary line counts the
+/// changed cases by confidence.
+#[test]
+fn explore_splits_urls_and_rates_findings_by_confidence() {
+    let before = "from urllib.parse import urlsplit\n\n\ndef app_url(api_url):\n    parsed = urlsplit(api_url)\n    if parsed.hostname == \"api.qa.example.ai\":\n        return \"https://qa.example.ai\"\n    return api_url\n";
+    let after = before.replace("\"https://qa.example.ai\"", "\"https://qa2.example.ai\"");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let data = report(out.path());
+    assert_eq!(data["schema_version"], "0.8");
+    let e = exploration(&data, "m.app_url");
+    let changed: Vec<&Value> = e["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["output_changed"] == true)
+        .collect();
+    assert_eq!(changed.len(), 1, "{e:#}");
+    let c = changed[0];
+    assert_eq!(
+        c["inputs"]["api_url"]["text"], "https://api.qa.example.ai/",
+        "{c}"
+    );
+    assert_eq!(c["stubs"], serde_json::json!({}), "{c}");
+    assert_eq!(c["confidence"], "high", "{c}");
+    assert!(c["confidence_reason"].as_str().is_some(), "{c}");
+    // A parameter given to `urlsplit` is a URL: only text, no numbers
+    // (`urlsplit(0)` gives an empty bytes result, not a URL).
+    assert!(
+        e["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["inputs"]["api_url"]["type"] == "str"),
+        "{e:#}"
+    );
+    assert!(
+        e["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["output_changed"] != true)
+            .all(|c| c.get("confidence").is_none()),
+        "{e:#}"
+    );
+    assert!(
+        stdout.contains("Explore: 1 function(s), ")
+            && stdout.contains("changed output or error: 1 high, 0 medium, 0 low confidence")
+            && stdout.contains("  m.app_url: 1 high"),
+        "{stdout}"
+    );
+    let summary = std::fs::read_to_string(out.path().join("summary.md")).unwrap();
+    assert!(
+        summary.contains("changed output or error by confidence: 1 high"),
+        "{summary}"
+    );
+}
+
+/// An error that changes only past code outside the repository, whose
+/// answers are made up, is still reported, with low confidence: both
+/// versions raise, each its own exception.
+#[test]
+fn an_error_change_past_outside_code_has_low_confidence() {
+    let before = "import lib\n\n\ndef check(x):\n    v = lib.fetch(x)\n    if v.ready:\n        raise ValueError(\"x\")\n    return 1\n";
+    let after = before.replace("raise ValueError", "raise KeyError");
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.check");
+    assert_eq!(e["counts"]["unknown"], 0, "{e:#}");
+    let changed: Vec<&Value> = e["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["error_changed"] == true && c["output_changed"] != true)
+        .collect();
+    assert!(!changed.is_empty(), "{e:#}");
+    assert!(changed.iter().all(|c| c["confidence"] == "low"), "{e:#}");
 }

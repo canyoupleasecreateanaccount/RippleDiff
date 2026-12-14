@@ -12,8 +12,8 @@ use std::fmt::Write;
 
 use crate::languages::python::bundle::BundleData;
 use crate::model::{
-    AnalysisReport, CaseResult, ChangeStatus, ComparisonMode, ExploreCase, NodeKind, RunStatus,
-    SnapshotGraph, TypedValue,
+    AnalysisReport, CaseResult, ChangeStatus, ComparisonMode, Confidence, ExploreCase, NodeKind,
+    RunStatus, SnapshotGraph, TypedValue,
 };
 
 /// Most functions with differences listed.
@@ -112,6 +112,12 @@ fn write_case(out: &mut String, j: usize, label: &str, case: &ExploreCase) {
     let _ = writeln!(out);
     let _ = writeln!(out, "   - before: {}", result(&case.before));
     let _ = writeln!(out, "   - after: {}", result(&case.after));
+    if let Some(d) = &case.difference {
+        let _ = writeln!(out, "   - what differs: {d}");
+    }
+    if let (Some(level), Some(why)) = (case.confidence, &case.confidence_reason) {
+        let _ = writeln!(out, "   - confidence: {} ({why})", confidence_name(level));
+    }
     if case.external {
         let _ = writeln!(
             out,
@@ -144,9 +150,37 @@ fn kind(c: &ExploreCase) -> &'static str {
     }
 }
 
-/// Up to `MAX_CASES` cases with a difference, each kind first once.
+pub(crate) fn confidence_name(c: Confidence) -> &'static str {
+    match c {
+        Confidence::High => "high",
+        Confidence::Medium => "medium",
+        Confidence::Low => "low",
+    }
+}
+
+/// "2 high, 1 low": the cases of each confidence, the most trusted first.
+pub(crate) fn confidence_counts(cases: &[ExploreCase]) -> String {
+    [Confidence::High, Confidence::Medium, Confidence::Low]
+        .iter()
+        .filter_map(|&l| {
+            let n = cases.iter().filter(|c| c.confidence == Some(l)).count();
+            (n > 0).then(|| format!("{n} {}", confidence_name(l)))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The best confidence of the cases of an exploration that changed output
+/// or error.
+pub(crate) fn best_confidence(cases: &[ExploreCase]) -> Option<Confidence> {
+    cases.iter().filter_map(|c| c.confidence).max()
+}
+
+/// Up to `MAX_CASES` cases with a difference, the most trusted first, each
+/// kind first once.
 fn pick(cases: &[ExploreCase]) -> Vec<&ExploreCase> {
-    let with: Vec<&ExploreCase> = cases.iter().filter(|c| differs(c)).collect();
+    let mut with: Vec<&ExploreCase> = cases.iter().filter(|c| differs(c)).collect();
+    with.sort_by_key(|c| std::cmp::Reverse(c.confidence));
     let mut out: Vec<&ExploreCase> = Vec::new();
     for k in ["error changed", "output changed", "branch changed"] {
         if let Some(c) = with.iter().find(|c| kind(c) == k) {
@@ -209,7 +243,12 @@ pub fn render(report: &AnalysisReport, before: &BundleData, after: &BundleData) 
         .iter()
         .filter(|e| e.cases.iter().any(differs))
         .collect();
-    found.sort_by_key(|e| std::cmp::Reverse(e.cases.iter().filter(|c| differs(c)).count()));
+    found.sort_by_key(|e| {
+        std::cmp::Reverse((
+            best_confidence(&e.cases),
+            e.cases.iter().filter(|c| differs(c)).count(),
+        ))
+    });
     let differing: usize = found
         .iter()
         .map(|e| e.cases.iter().filter(|c| differs(c)).count())
@@ -294,13 +333,19 @@ Answer briefly: one line per finding, then the bugs.\n"
         if n.branch_changed > 0 {
             parts.push(format!("branch changed in {}", n.branch_changed));
         }
+        let levels = confidence_counts(&e.cases);
         let _ = writeln!(
             out,
-            "### {}. {}: {} of {} cases\n",
+            "### {}. {}: {} of {} cases{}\n",
             i + 1,
             code(&e.entry),
             parts.join(", "),
-            e.cases.len()
+            e.cases.len(),
+            if levels.is_empty() {
+                String::new()
+            } else {
+                format!(" (confidence: {levels})")
+            }
         );
         let picked = pick(&e.cases);
         for (j, case) in picked.iter().enumerate() {

@@ -2349,6 +2349,10 @@ fn text_digest<'t>(texts: impl IntoIterator<Item = &'t str>) -> String {
 /// written among the methods called on it in [`Changed`].
 const STORED: char = '=';
 
+/// How the opacity reason of a class decorator the index does not
+/// understand starts.
+const CLASS_DECORATOR: &str = "class decorator @";
+
 /// Module-level objects built by constructor calls with constant arguments,
 /// initial values of names that functions rebind with `global`, and the
 /// expressions of other names assigned once and never changed (`changed`:
@@ -2968,6 +2972,38 @@ impl EnumIndex {
                 }
             }
         }
+        // A class decorator of the analyzed code that gives the class back
+        // and only reads, stores or registers it leaves the class as written
+        // (`@unicode_compatible` returning `cls` under Python 3).
+        for rec in index.records.values_mut() {
+            if !rec
+                .opaque
+                .as_deref()
+                .is_some_and(|o| o.starts_with(CLASS_DECORATOR))
+            {
+                continue;
+            }
+            let keeps = |(name, called): &(String, bool)| {
+                let Some((module, func)) = name.rsplit_once('.') else {
+                    return false;
+                };
+                let Some(m) = modules.get(module) else {
+                    return false;
+                };
+                super::effective_body(&m.ast.body).into_iter().any(|s| {
+                    matches!(s, Stmt::FunctionDef(f) if f.name.as_str() == func
+                    && if *called {
+                        super::eval::returns_class_keeper(f)
+                    } else {
+                        super::eval::keeps_class(f)
+                    })
+                })
+            };
+            if rec.class_decorators.iter().all(keeps) {
+                rec.opaque = None;
+                rec.class_decorators.clear();
+            }
+        }
         // Inherit fields, methods and opacity from record bases (nearest first).
         let symbols: Vec<String> = index.records.keys().cloned().collect();
         let direct: HashMap<String, Vec<String>> = index
@@ -3397,13 +3433,27 @@ impl EnumIndex {
                 )
             ) {
                 // Markers for type checkers: no runtime behavior.
+            } else if matches!(
+                resolved.as_deref(),
+                Some(
+                    "six.python_2_unicode_compatible"
+                        | "django.utils.encoding.python_2_unicode_compatible"
+                        | "django.utils.six.python_2_unicode_compatible"
+                        | "future.utils.python_2_unicode_compatible"
+                )
+            ) {
+                // Gives the class back unchanged under Python 3.
             } else {
                 let name = resolved.unwrap_or_else(|| {
                     dotted(func)
                         .map(|p| p.join("."))
                         .unwrap_or_else(|| "?".into())
                 });
-                def.opaque = Some(format!("class decorator @{name}"));
+                // Another reason found first stays: the build drops this
+                // one again where the decorator keeps the class.
+                if def.opaque.is_none() {
+                    def.opaque = Some(format!("{CLASS_DECORATOR}{name}"));
+                }
                 def.class_decorators
                     .push((name, matches!(d.expression, Expr::Call(_))));
             }
@@ -3832,12 +3882,23 @@ impl EnumIndex {
             .any(|d| self.find_method(class, d).is_some())
     }
 
-    /// A class-level constant, own class first.
+    /// A class-level constant, own class first. The nearest class that
+    /// binds `name` decides: a subclass that binds it to an expression
+    /// (`CLICK_OPTION = ClickOption(...)`) hides a base's constant.
     pub fn class_attr(&self, class: &str, name: &str) -> Option<Value> {
         let rec = self.records.get(class)?;
-        std::iter::once(class)
-            .chain(rec.bases.iter().map(String::as_str))
-            .find_map(|c| self.records.get(c)?.class_attrs.get(name).map(Lit::value))
+        for c in std::iter::once(class).chain(rec.bases.iter().map(String::as_str)) {
+            let Some(r) = self.records.get(c) else {
+                continue;
+            };
+            if let Some(v) = r.class_attrs.get(name) {
+                return Some(v.value());
+            }
+            if r.body_names.contains(name) || r.methods.contains_key(name) {
+                return None;
+            }
+        }
+        None
     }
 
     /// The part a slice bundle needs: all classes and constants, the names

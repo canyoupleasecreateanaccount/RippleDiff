@@ -65,6 +65,14 @@ removes its copies of the commits. Left, from the full rerun:
 - A run the system kills outright (out of memory, `kill -9`) still
   leaves its copies of the commits in the temporary directory; a run
   could remove those of runs no longer alive when it starts.
+- A `pathlib.Path` built from known text is still a value from outside,
+  so Explore makes up what its parts are: PocketFlow's
+  `get_mdc_description` was given `Path("core_abstraction").name ==
+  "guide.md"` as true, a wrong finding in the hand check of 120.
+  Computing the pure parts of a path (`name`, `stem`, `suffix`, `parts`,
+  `parent`, `/`, `str()`) while file-system methods stay outside would
+  remove such answers, as computing `urlsplit` did for wandb's
+  `api_to_app_url`.
 
 ## From the full rerun for 0.7.0
 

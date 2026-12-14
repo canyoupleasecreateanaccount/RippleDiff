@@ -27,8 +27,8 @@ use crate::languages::python::eval::{
 use crate::languages::python::value::Flow;
 use crate::languages::python::value::{Object, ObjectKind, Value};
 use crate::model::{
-    CaseResult, Comparison3, Exploration, ExploreCase, ExploreCounts, ExploreDimension, NodeKind,
-    RunStatus, TypedValue,
+    CaseResult, Comparison3, Confidence, Exploration, ExploreCase, ExploreCounts, ExploreDimension,
+    NodeKind, RunStatus, TypedValue,
 };
 
 use super::{SCENARIO_VERSION, ScenarioLimits, ScenarioSpec};
@@ -196,6 +196,31 @@ impl Visitor<'_> for Names {
 }
 
 impl Literals {
+    /// For code that splits URLs (`urlsplit`, `urlparse`): host names the
+    /// code compares against (`parsed.hostname == "api.example.com"`) also
+    /// as URLs, so that the split finds them.
+    fn add_urls(&mut self) {
+        let hosts: Vec<String> = self.strs[..self.compared]
+            .iter()
+            .filter(|s| {
+                s.contains('.')
+                    && !s.starts_with('.')
+                    && !s.ends_with('.')
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            })
+            .take(3)
+            .cloned()
+            .collect();
+        for h in hosts {
+            let url = format!("https://{h}/");
+            if !self.strs.contains(&url) {
+                self.strs.insert(self.compared, url);
+                self.compared += 1;
+            }
+        }
+    }
+
     fn add(&mut self, v: &Value) {
         match v {
             Value::Int(i) => {
@@ -2392,16 +2417,25 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                         }
                     }
                 }
-                // `Path(p)`, `open(p)`: a path, given as text.
+                // `Path(p)`, `open(p)`: a path, given as text; `urlsplit(p)`,
+                // `urlparse(p)`: a URL.
                 Expr::Call(c)
                     if c.arguments.args.first().is_some_and(&is_param)
                         && match c.func.as_ref() {
                             Expr::Name(n) => matches!(
                                 n.id.as_str(),
-                                "Path" | "PurePath" | "PurePosixPath" | "open"
+                                "Path"
+                                    | "PurePath"
+                                    | "PurePosixPath"
+                                    | "open"
+                                    | "urlsplit"
+                                    | "urlparse"
                             ),
                             Expr::Attribute(a) => {
-                                matches!(a.attr.id.as_str(), "Path" | "PurePath" | "fspath")
+                                matches!(
+                                    a.attr.id.as_str(),
+                                    "Path" | "PurePath" | "fspath" | "urlsplit" | "urlparse"
+                                )
                             }
                             _ => false,
                         } =>
@@ -3829,6 +3863,7 @@ fn explore_round(
     };
     let mut clocks: BTreeSet<String> = BTreeSet::new();
     let mut functions: BTreeSet<String> = BTreeSet::new();
+    let mut parses_urls = false;
     for env in [before, after] {
         for f in closure(env, entry) {
             if let Some((def, _, _)) = env.function(&f) {
@@ -3844,6 +3879,12 @@ fn explore_round(
                         lits.add(&v);
                     }
                     if let Some(full) = full {
+                        if matches!(
+                            full.as_str(),
+                            "urllib.parse.urlsplit" | "urllib.parse.urlparse"
+                        ) {
+                            parses_urls = true;
+                        }
                         if CLOCK_CALLS.contains(&full.as_str())
                             || ENVIRONMENT_CALLS.iter().any(|(n, _)| *n == full)
                         {
@@ -3871,6 +3912,9 @@ fn explore_round(
             }
             functions.insert(f);
         }
+    }
+    if parses_urls {
+        lits.add_urls();
     }
     let mut dims: Vec<(String, &'static str, Vec<Value>)> = Vec::new();
     // Record parameters are explored field by field (`order.status`, ...),
@@ -4940,12 +4984,34 @@ fn explore_round(
                 }
                 .to_owned()
             });
-        cases.push(ExploreCase {
+        let (before_result, after_result) = (case_result(&run.before), case_result(&run.after));
+        // An output change with equal returned values is in what the
+        // function left in its arguments (`self` after `__init__`).
+        let difference = (output_changed && before_result.result == after_result.result)
+            .then(|| {
+                let left: Vec<&str> = run
+                    .assumptions
+                    .iter()
+                    .filter(|a| a.starts_with("the function leaves its argument"))
+                    .map(String::as_str)
+                    .collect();
+                if left.is_empty() {
+                    "the returned values differ in what they hold, not in how they print".to_owned()
+                } else {
+                    left.join("; ")
+                }
+            })
+            .or_else(|| {
+                (output_changed && dicts_differ_in_order(&before_result, &after_result)).then(
+                    || "only the order of the dict's keys differs: the dicts are equal with ==, iteration and printing differ".to_owned(),
+                )
+            });
+        let mut case = ExploreCase {
             inputs,
             fields: field_values,
             stubs: stub_values,
-            before: case_result(&run.before),
-            after: case_result(&run.after),
+            before: before_result,
+            after: after_result,
             output_changed,
             branch_changed,
             error_changed,
@@ -4953,7 +5019,15 @@ fn explore_round(
             unknown,
             unknown_reason,
             external,
-        });
+            difference,
+            confidence: None,
+            confidence_reason: None,
+        };
+        if let Some((level, why)) = confidence(&case, &run) {
+            case.confidence = Some(level);
+            case.confidence_reason = Some(why.to_owned());
+        }
+        cases.push(case);
     }
     Ok(Exploration {
         entry: entry.to_owned(),
@@ -5002,6 +5076,79 @@ fn unexpected_keyword(r: &crate::model::SideRun) -> Option<(String, String)> {
     let (_, key) = rest.split_once("unexpected keyword argument '")?;
     let (key, _) = key.split_once('\'')?;
     Some((param.to_owned(), key.to_owned()))
+}
+
+/// Whether two returned dicts hold the same items in another order.
+fn dicts_differ_in_order(b: &CaseResult, a: &CaseResult) -> bool {
+    let items = |r: &CaseResult| -> Option<Vec<String>> {
+        let json = r.result.as_ref()?.json.as_deref()?;
+        let v: serde_json::Value = serde_json::from_str(json).ok()?;
+        let mut items: Vec<String> = v
+            .get("dict")?
+            .as_array()?
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect();
+        items.sort();
+        Some(items)
+    };
+    b.result != a.result && matches!((items(b), items(a)), (Some(x), Some(y)) if x == y)
+}
+
+/// How far the changed output or error of a case can be trusted. The rule
+/// comes from 120 findings of the pilot checked by hand (docs/PILOT.md):
+/// errors of a value of the wrong kind were real in 40% of them, error
+/// changes past code outside the repository in about half, output changes
+/// that did not rely on such code and findings without made-up inputs in
+/// all of them.
+fn confidence(
+    case: &ExploreCase,
+    run: &crate::model::ScenarioRun,
+) -> Option<(Confidence, &'static str)> {
+    if case.unknown || !(case.output_changed || case.error_changed) {
+        return None;
+    }
+    let made_up = |r: &crate::model::SideRun| {
+        wrong_kind_error(r)
+            || side_exception(r).is_some_and(|e| {
+                e.starts_with("TypeError: string indices must be integers")
+                    || (e.starts_with("TypeError: ")
+                        && e.ends_with("indices must be integers or slices, not str"))
+            })
+    };
+    Some(if made_up(&run.before) || made_up(&run.after) {
+        (
+            Confidence::Low,
+            "an error of a value of the wrong kind, which a made-up input or stub value can cause",
+        )
+    } else if case.error_changed && !case.output_changed && case.external {
+        (
+            Confidence::Low,
+            "only the error changed, past code outside the repository whose values are made up",
+        )
+    } else if case.inputs.is_empty() {
+        (Confidence::High, "no input is made up")
+    } else if case.output_changed && !case.external && case.stubs.is_empty() {
+        (
+            Confidence::High,
+            "the returned value changed for these inputs, with no value made up for code outside the repository",
+        )
+    } else if case.output_changed && !case.external {
+        (
+            Confidence::High,
+            "the returned value changed for these inputs and made-up results of calls outside the repository, with no question about those results",
+        )
+    } else if case.external {
+        (
+            Confidence::Medium,
+            "the change relies on made-up values for code outside the repository",
+        )
+    } else {
+        (
+            Confidence::Medium,
+            "the error changed for made-up inputs, which real callers may not pass",
+        )
+    })
 }
 
 fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
@@ -5550,6 +5697,9 @@ mod tests {
             unknown: false,
             unknown_reason: None,
             external: false,
+            difference: None,
+            confidence: None,
+            confidence_reason: None,
         };
         let exploration = |cases: Vec<ExploreCase>| {
             let mut e = Exploration::skipped("m.f", String::new());

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/canyoupleasecreateanaccount/RippleDiff/docs/schema/analysis.schema.json",
   "title": "RippleDiff analysis.json",
-  "description": "Schema version 0.7 (unstable before 1.0). Node ids follow ADR 0003; spans use repository-relative paths, 1-based lines, 1-based UTF-8 byte columns, end exclusive.",
+  "description": "Schema version 0.8 (unstable before 1.0). Node ids follow ADR 0003; spans use repository-relative paths, 1-based lines, 1-based UTF-8 byte columns, end exclusive.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -26,7 +26,7 @@
   ],
   "properties": {
     "schema_version": {
-      "const": "0.7"
+      "const": "0.8"
     },
     "tool": {
       "type": "object",
@@ -1497,6 +1497,18 @@
                 "external": {
                   "description": "The compared outcome relies on code outside the analyzed repository: a call there gave a placeholder value, or a generated stub answered a question about such a value.",
                   "type": "boolean"
+                },
+                "difference": {
+                  "description": "What differs when an output change has equal returned values: an argument the function leaves different, or dict keys in another order.",
+                  "type": "string"
+                },
+                "confidence": {
+                  "description": "How far a changed output or error can be trusted (docs/SIMULATION.md, Confidence of a finding). Only on cases whose output or error changed.",
+                  "enum": ["high", "medium", "low"]
+                },
+                "confidence_reason": {
+                  "description": "Why the case has its confidence.",
+                  "type": "string"
                 },
                 "fields": {
                   "type": "object",

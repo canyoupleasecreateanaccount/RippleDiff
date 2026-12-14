@@ -1176,3 +1176,83 @@ rerun of 747. Nine more runs reach 150 s: five that took 127 to 145 s in
 the baseline and four the baseline lost for memory. The runs `timeout` stopped had left their copies of the
 commits in `/tmp` (2,305 by then, about 40 GB): a run stopped by a
 signal now removes them.
+
+## Precision of findings: 120 findings checked by hand
+
+How many of the cases whose output or error changed are real changes of
+the commit? 120 of the 773 functions with such cases in the full rerun
+above were checked by hand against both versions of the source: 120 runs
+picked at random among the 436 with findings, one function at random in
+each, and its first two changed cases. The labels, with a note and the
+line of the change for each, are in `research/findings-check/labels.tsv`;
+`research/findings-check/precision.py` measures a build against them.
+
+| Label | Meaning | Count |
+|---|---|---:|
+| Real | The commit changes what the function returns or raises for inputs real callers can pass | 88 |
+| Bug | As real, and the new behaviour is a bug the commit adds | 2 |
+| Artifact | The versions differ only for made-up values real callers do not pass | 21 |
+| Wrong | The simulation differs from CPython; run, the versions behave the same | 9 |
+
+The two bugs: einops' commit adds a parameter to
+`_reconstruct_from_shape_uncached` that the TensorFlow layer does not
+pass, so `_compute_output_shape` raises `TypeError` for every input, and
+algotrading's `Binance.sell` leaves `prec_quantity` unassigned when given
+a quantity. The artifacts come from inputs of the wrong kind (a list for
+the text vaderSentiment scores, a string where a tensor has an int shape
+in ACE-Step and open_clip, `may_upgrade = 0` on a gunicorn request),
+results of outside calls no real call gives (numpy returning a scalar in
+eht-imaging, a negative request lookahead in waitress) and objects used
+out of order (`__exit__` without `__enter__` in solara).
+
+The nine wrong ones and one artifact, and what this round changes for each:
+
+- reolink-fw-archive: `dict | dict` raised a made-up `TypeError` (fixed
+  in 0.8.0).
+- gcsa: `raise NotImplemented` was reported as a `NotImplemented`
+  exception; CPython raises `TypeError` (fixed in 0.8.0; the change to
+  `NotImplementedError` it shows now is real).
+- pip-compile-multi: a class attribute was read from the first class of
+  the MRO that has one in its body, not the nearest binder
+  (`UseCache.CLICK_OPTION` hidden by `BaseFeature.CLICK_OPTION = None`).
+- sqlparse: `@unicode_compatible`, defined as `return cls` under
+  `if PY3:`, made the class opaque; such class decorators, and
+  `python_2_unicode_compatible` of six, Django and future, are identity
+  now.
+- mopidy-spotify: a `match` class pattern on an outside value ignored the
+  `isinstance` answers the case gave; it asks the same question now.
+- genpac: Python 2's `except Exception, e:` was read as a tuple of
+  exception types, and `e` was unbound; such a clause is UNKNOWN now.
+- JobSpy: `**kwargs` passed on with another key (`proxy` to `proxies`)
+  counted as an argument left changed; packed arguments are no longer
+  compared as arguments.
+- wandb (labelled an artifact): the case stubbed
+  `urlsplit(url).hostname`, and the stub contradicted the URL. The four
+  `urllib.parse` functions are computed now, and the finding is real:
+  `https://api.wandb.ai` now leads to `https://forge.coreweave.com/wandb`.
+- Left: PocketFlow's `get_mdc_description` stubs answers about a
+  `pathlib.Path` of known text that contradict it (BACKLOG), and
+  authlib's `set_request_authentication`, where the stubs' answers and
+  the made-up inputs reach `NotImplementedError` only in the new version
+  (low confidence).
+
+The rules for `confidence` (SIMULATION.md, "Confidence of a finding")
+come from these labels. A function counts by the best confidence of its
+changed cases:
+
+| Confidence | Findings as the rerun reported them | Real | This build | Real |
+|---|---:|---:|---:|---:|
+| high | 33 | 33 (100%) | 32 | 32 (100%) |
+| medium | 56 | 45 (80%) | 54 | 46 (85%) |
+| low | 31 | 12 (39%) | 28 | 14 (50%) |
+| All | 120 | 90 (75%) | 114 | 92 (81%) |
+
+With this build all 90 real findings stay; 6 of the 9 wrong ones and
+none of the 21 artifacts go away (`precision.py` on the run of the 120
+commits: real 88 kept, bug 2, artifact 21, wrong 3 kept and 6 gone). The
+columns for this build count wandb's and gcsa's findings as real, as
+their cases are now. 13 of the 20 artifacts left are low, 7 medium. An
+earlier build also made a case UNKNOWN when both versions raise
+different errors and one went past an unknown value: it lost 11 real
+findings (dm-haiku's `NonEmptyStateError`, lean-explore's `typer.Exit`)
+and 9 artifacts, and was left out.

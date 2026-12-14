@@ -6,7 +6,9 @@
 //! reaches that point.
 
 use super::*;
-use crate::languages::python::value::{ComboKind, DictKind, GenEnd, Lazy, ListKind, ObjectKind};
+use crate::languages::python::value::{
+    ComboKind, DictKind, GenEnd, Lazy, ListKind, Object, ObjectKind,
+};
 use crate::languages::python::watch::Tracked;
 
 /// Pure stdlib functions (full names) the evaluator computes.
@@ -23,6 +25,10 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "os.path.abspath",
     "posixpath.abspath",
     "os.fspath",
+    "urllib.parse.urlsplit",
+    "urllib.parse.urlparse",
+    "urllib.parse.urlunsplit",
+    "urllib.parse.urlunparse",
     "inspect.isclass",
     "inspect.signature",
     "inspect.getfullargspec",
@@ -173,6 +179,7 @@ impl Interp<'_> {
                 "default",
             ],
             "dataclasses.replace" => &["*"],
+            "urllib.parse.urlsplit" | "urllib.parse.urlparse" => &["scheme", "allow_fragments"],
             "copy.deepcopy" => &[],
             _ => &[],
         };
@@ -209,6 +216,12 @@ impl Interp<'_> {
             .or_else(|| (name == "os.fspath").then_some("fspath"))
         {
             return posix_path(func, &args).map(Some);
+        }
+        if let Some(func) = name.strip_prefix("urllib.parse.") {
+            return Ok(match url_call(func, &args, &kwargs)? {
+                Ok(v) => Some(v),
+                Err(why) => self.unknown(why),
+            });
         }
         // `re.escape`: CPython 3.7+ escapes these characters only.
         if name == "re.escape" {
@@ -2976,4 +2989,424 @@ pub(super) fn posix_path(func: &str, args: &[Value]) -> R<Value> {
         }
         _ => unreachable!("posix_path: {func}"),
     })
+}
+
+/// `urllib.parse` functions the evaluator computes (CPython 3.13).
+pub const URL_CALLS: &[&str] = &[
+    "urllib.parse.urlsplit",
+    "urllib.parse.urlparse",
+    "urllib.parse.urlunsplit",
+    "urllib.parse.urlunparse",
+];
+
+const SPLIT_RESULT: &str = "urllib.parse.SplitResult";
+const PARSE_RESULT: &str = "urllib.parse.ParseResult";
+const SPLIT_RESULT_BYTES: &str = "urllib.parse.SplitResultBytes";
+const PARSE_RESULT_BYTES: &str = "urllib.parse.ParseResultBytes";
+
+/// Schemes whose path keeps `;params` apart (`urllib.parse.uses_params`).
+const USES_PARAMS: &[&str] = &[
+    "", "ftp", "hdl", "prospero", "http", "imap", "https", "shttp", "rtsp", "rtsps", "rtspu",
+    "sip", "sips", "mms", "sftp", "tel",
+];
+
+/// Schemes written with `//` before an empty netloc (`urllib.parse.uses_netloc`).
+const USES_NETLOC: &[&str] = &[
+    "",
+    "ftp",
+    "http",
+    "gopher",
+    "nntp",
+    "telnet",
+    "imap",
+    "wais",
+    "file",
+    "mms",
+    "https",
+    "shttp",
+    "snews",
+    "prospero",
+    "rtsp",
+    "rtsps",
+    "rtspu",
+    "rsync",
+    "svn",
+    "svn+ssh",
+    "sftp",
+    "nfs",
+    "git",
+    "git+ssh",
+    "ws",
+    "wss",
+    "itms-services",
+];
+
+/// Whether `class` is a result of `urlsplit` or `urlparse`.
+pub(crate) fn is_url_result(class: &str) -> bool {
+    [
+        SPLIT_RESULT,
+        PARSE_RESULT,
+        SPLIT_RESULT_BYTES,
+        PARSE_RESULT_BYTES,
+    ]
+    .contains(&class)
+}
+
+/// Whether a value passed to a `urllib.parse` function, or an item of a
+/// tuple of URL parts, is a value from outside the analyzed code or a
+/// made-up input: the call is then a value from outside too.
+pub(crate) fn url_arg_outside(v: &Value) -> bool {
+    let outside = |v: &Value| matches!(v, Value::Object(o) if value::is_placeholder(&o.class));
+    outside(v)
+        || match v {
+            Value::Tuple(t) => t.iter().any(outside),
+            Value::List(l) => l.borrow().iter().any(outside),
+            Value::Object(o) if o.kind == ObjectKind::NamedTuple => {
+                o.field_values().is_some_and(|f| f.iter().any(outside))
+            }
+            _ => false,
+        }
+}
+
+fn url_object(class: &str, fields: Vec<(&str, Value)>) -> Value {
+    Value::Object(std::rc::Rc::new(Object {
+        class: class.into(),
+        kind: ObjectKind::NamedTuple,
+        frozen: true,
+        eq: true,
+        order: true,
+        fields: fields.iter().map(|(k, _)| (*k).to_owned()).collect(),
+        attrs: Tracked::new(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
+        unresolved: false,
+        unknown: Default::default(),
+        custom: false,
+    }))
+}
+
+/// `urlsplit`, `urlparse`, `urlunsplit` and `urlunparse` of str values, as
+/// CPython 3.13 computes them. `Ok(Err(why))` for a call the evaluator does
+/// not compute.
+fn url_call(func: &str, args: &[Value], kwargs: &[(String, Value)]) -> R<Result<Value, String>> {
+    let outside = |what: &str| {
+        Ok(Err(format!(
+            "urllib.parse.{func}() {what} is outside the simulation subset"
+        )))
+    };
+    if matches!(func, "urlunsplit" | "urlunparse") {
+        let n = if func == "urlunsplit" { 5 } else { 6 };
+        let [parts] = args else {
+            return outside("with these arguments");
+        };
+        let items: Vec<Value> = match parts {
+            Value::Tuple(t) => t.to_vec(),
+            Value::List(l) => l.borrow().clone(),
+            Value::Object(o) if o.kind == ObjectKind::NamedTuple => match o.field_values() {
+                Some(f) => f,
+                None => return outside("of these parts"),
+            },
+            _ => return outside("of these parts"),
+        };
+        let strs: Option<Vec<&str>> = items
+            .iter()
+            .map(|v| match v {
+                Value::Str(s) => Some(&**s),
+                _ => None,
+            })
+            .collect();
+        let (Some(p), true) = (strs, items.len() == n) else {
+            return outside("of parts that are not str values");
+        };
+        return Ok(Ok(Value::str(&if n == 5 {
+            unsplit(p[0], p[1], p[2], p[3], p[4])
+        } else {
+            unparse(p[0], p[1], p[2], p[3], p[4], p[5])
+        })));
+    }
+    // urlsplit(url, scheme='', allow_fragments=True)
+    let names = ["url", "scheme", "allow_fragments"];
+    let mut slots: [Option<&Value>; 3] = [None; 3];
+    if args.len() > 3 {
+        return outside("with these arguments");
+    }
+    for (i, a) in args.iter().enumerate() {
+        slots[i] = Some(a);
+    }
+    for (k, v) in kwargs {
+        match names.iter().position(|n| n == k) {
+            Some(i) if slots[i].is_none() => slots[i] = Some(v),
+            _ => return outside("with these arguments"),
+        }
+    }
+    let scheme = match slots[1] {
+        None => String::new(),
+        Some(Value::Str(s)) => s.to_string(),
+        Some(_) => return outside("with a scheme that is not a str"),
+    };
+    let url = match slots[0] {
+        Some(Value::Str(s)) => s.to_string(),
+        // The call is cached (`functools.lru_cache`): its arguments are
+        // hashed first.
+        Some(v @ (Value::List(_) | Value::Dict(_) | Value::Set(_, false))) => {
+            return Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: format!("unhashable type: '{}'", v.type_name()),
+            });
+        }
+        // `_coerce_args`: a url that is not a str takes no str scheme, and
+        // is decoded as bytes; a false one decodes to ''.
+        Some(Value::None | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_))
+            if !scheme.is_empty() =>
+        {
+            return Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: "Cannot mix str and non-str arguments".into(),
+            });
+        }
+        Some(v @ (Value::Int(_) | Value::Bool(_) | Value::Float(_))) if v.truthy() => {
+            return Err(Abort::Raise {
+                exc: "AttributeError".into(),
+                msg: format!("'{}' object has no attribute 'decode'", v.type_name()),
+            });
+        }
+        Some(
+            v @ (Value::None | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_)),
+        ) if !v.truthy() => {
+            let (class, names): (&str, &[&str]) = if func == "urlsplit" {
+                (
+                    SPLIT_RESULT_BYTES,
+                    &["scheme", "netloc", "path", "query", "fragment"],
+                )
+            } else {
+                (
+                    PARSE_RESULT_BYTES,
+                    &["scheme", "netloc", "path", "params", "query", "fragment"],
+                )
+            };
+            return Ok(Ok(url_object(
+                class,
+                names
+                    .iter()
+                    .map(|n| (*n, Value::Bytes(std::rc::Rc::from(&[][..]))))
+                    .collect(),
+            )));
+        }
+        Some(_) => return outside("of a value that is not a str"),
+        None => return outside("without a url"),
+    };
+    let fragments = match slots[2] {
+        None => true,
+        Some(v @ (Value::Bool(_) | Value::Int(_) | Value::None | Value::Str(_))) => v.truthy(),
+        Some(_) => return outside("with this allow_fragments"),
+    };
+    let c0 = |c: char| c <= ' ';
+    let url: String = url
+        .trim_start_matches(c0)
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let mut scheme: String = scheme
+        .trim_matches(c0)
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let mut rest = url.as_str();
+    if let Some(i) = rest.find(':')
+        && i > 0
+        && rest.starts_with(|c: char| c.is_ascii_alphabetic())
+        && rest[..i]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    {
+        scheme = rest[..i].to_ascii_lowercase();
+        rest = &rest[i + 1..];
+    }
+    let mut netloc = "";
+    if let Some(after) = rest.strip_prefix("//") {
+        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        netloc = &after[..end];
+        rest = &after[end..];
+        let (open, close) = (netloc.contains('['), netloc.contains(']'));
+        if open != close {
+            return Err(Abort::Raise {
+                exc: "ValueError".into(),
+                msg: "Invalid IPv6 URL".into(),
+            });
+        }
+        if open {
+            return outside("of a bracketed host");
+        }
+    }
+    let mut fragment = "";
+    if fragments && let Some((u, f)) = rest.split_once('#') {
+        rest = u;
+        fragment = f;
+    }
+    let mut query = "";
+    if let Some((u, q)) = rest.split_once('?') {
+        rest = u;
+        query = q;
+    }
+    if !netloc.is_ascii() {
+        // `_checknetloc` normalizes it with NFKC.
+        return outside("of a host that is not ASCII");
+    }
+    if func == "urlsplit" {
+        return Ok(Ok(url_object(
+            SPLIT_RESULT,
+            vec![
+                ("scheme", Value::str(&scheme)),
+                ("netloc", Value::str(netloc)),
+                ("path", Value::str(rest)),
+                ("query", Value::str(query)),
+                ("fragment", Value::str(fragment)),
+            ],
+        )));
+    }
+    let mut params = "";
+    if USES_PARAMS.contains(&scheme.as_str()) && rest.contains(';') {
+        let from = rest.rfind('/').unwrap_or(0);
+        if let Some(i) = rest[from..].find(';').map(|i| i + from) {
+            params = &rest[i + 1..];
+            rest = &rest[..i];
+        }
+    }
+    Ok(Ok(url_object(
+        PARSE_RESULT,
+        vec![
+            ("scheme", Value::str(&scheme)),
+            ("netloc", Value::str(netloc)),
+            ("path", Value::str(rest)),
+            ("params", Value::str(params)),
+            ("query", Value::str(query)),
+            ("fragment", Value::str(fragment)),
+        ],
+    )))
+}
+
+fn unsplit(scheme: &str, netloc: &str, path: &str, query: &str, fragment: &str) -> String {
+    let mut url = path.to_owned();
+    if !netloc.is_empty() {
+        if !url.is_empty() && !url.starts_with('/') {
+            url.insert(0, '/');
+        }
+        url = format!("//{netloc}{url}");
+    } else if url.starts_with("//")
+        || (!scheme.is_empty()
+            && USES_NETLOC.contains(&scheme)
+            && (url.is_empty() || url.starts_with('/')))
+    {
+        url = format!("//{url}");
+    }
+    if !scheme.is_empty() {
+        url = format!("{scheme}:{url}");
+    }
+    if !query.is_empty() {
+        url = format!("{url}?{query}");
+    }
+    if !fragment.is_empty() {
+        url = format!("{url}#{fragment}");
+    }
+    url
+}
+
+fn unparse(
+    scheme: &str,
+    netloc: &str,
+    path: &str,
+    params: &str,
+    query: &str,
+    fragment: &str,
+) -> String {
+    let path = if params.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path};{params}")
+    };
+    unsplit(scheme, netloc, &path, query, fragment)
+}
+
+/// `hostname`, `port`, `username` and `password` of a `urlsplit` or
+/// `urlparse` result, computed from its netloc as CPython does; `None` for
+/// another attribute or object.
+pub(crate) fn url_result_attr(o: &Object, name: &str) -> Option<R<Result<Value, String>>> {
+    if !is_url_result(&o.class) || !matches!(name, "hostname" | "port" | "username" | "password") {
+        return None;
+    }
+    // An empty bytes result (`urlsplit(None)`) has no netloc parts.
+    if matches!(o.get("netloc"), Some(Value::Bytes(b)) if b.is_empty()) {
+        return Some(Ok(Ok(Value::None)));
+    }
+    let Some(Value::Str(netloc)) = o.get("netloc") else {
+        return Some(Ok(Err(format!(
+            ".{name} of a URL whose netloc is not a str is outside the simulation subset"
+        ))));
+    };
+    if !netloc.is_ascii() || netloc.contains('[') {
+        return Some(Ok(Err(format!(
+            ".{name} of a URL with this host is outside the simulation subset"
+        ))));
+    }
+    let (userinfo, hostinfo) = match netloc.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, &*netloc),
+    };
+    let (host, port) = match hostinfo.split_once(':') {
+        Some((h, p)) => (h, (!p.is_empty()).then_some(p)),
+        None => (hostinfo, None),
+    };
+    Some(Ok(Ok(match name {
+        "username" => userinfo.map_or(Value::None, |u| {
+            Value::str(u.split_once(':').map_or(u, |(n, _)| n))
+        }),
+        "password" => userinfo
+            .and_then(|u| u.split_once(':'))
+            .map_or(Value::None, |(_, p)| Value::str(p)),
+        "hostname" if host.is_empty() => Value::None,
+        "hostname" => Value::str(&host.to_ascii_lowercase()),
+        _ => match port {
+            None => Value::None,
+            Some(p) if !p.bytes().all(|b| b.is_ascii_digit()) => {
+                return Some(Err(Abort::Raise {
+                    exc: "ValueError".into(),
+                    msg: format!(
+                        "Port could not be cast to integer value as {}",
+                        value::str_repr(p)
+                    ),
+                }));
+            }
+            Some(p) => match p.trim_start_matches('0').len() <= 5
+                && p.parse::<i64>().is_ok_and(|n| n <= 65535)
+            {
+                true => Value::Int(p.parse::<i64>().unwrap_or(0)),
+                false => {
+                    return Some(Err(Abort::Raise {
+                        exc: "ValueError".into(),
+                        msg: "Port out of range 0-65535".into(),
+                    }));
+                }
+            },
+        },
+    })))
+}
+
+/// `geturl()` of a `urlsplit` or `urlparse` result.
+pub(crate) fn url_result_geturl(o: &Object) -> Option<Value> {
+    let f = o.field_values()?;
+    if f.iter()
+        .all(|v| matches!(v, Value::Bytes(b) if b.is_empty()))
+    {
+        return Some(Value::Bytes(std::rc::Rc::from(&[][..])));
+    }
+    let s: Option<Vec<&str>> = f
+        .iter()
+        .map(|v| match v {
+            Value::Str(s) => Some(&**s),
+            _ => None,
+        })
+        .collect();
+    match (o.class.as_str(), s?.as_slice()) {
+        (SPLIT_RESULT, [a, b, c, d, e]) => Some(Value::str(&unsplit(a, b, c, d, e))),
+        (PARSE_RESULT, [a, b, c, d, e, g]) => Some(Value::str(&unparse(a, b, c, d, e, g))),
+        _ => None,
+    }
 }

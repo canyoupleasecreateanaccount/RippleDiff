@@ -194,11 +194,20 @@ async function waitDone(page) {
   const sets = JSON.parse(readFileSync(join(dirname(setsHtml), 'analysis.json'), 'utf8'));
   assert.match(await page.textContent('[data-testid="explore-summary"]'), /2 of 2 explored function\(s\).*CLI run/);
   assert.match(await page.textContent('[data-testid="explore-table"] thead'), /Same exception type/);
+  assert.match(await page.textContent('[data-testid="explore-table"] thead'), /Confidence of changes/);
   const invoice = sets.explorations.find((ex) => ex.entry === 'm.invoice');
-  const cliCase = invoice.cases.find((c) => c.output_changed);
+  // The page lists changed cases by confidence, highest first (a stable sort).
+  const rank = { high: 3, medium: 2, low: 1 };
+  const cliCase = invoice.cases
+    .filter((c) => c.output_changed)
+    .sort((a, b) => (rank[b.confidence] || 0) - (rank[a.confidence] || 0))[0];
   assert.ok(cliCase, 'the CLI found a changed invoice output');
   await page.click('[data-testid="explore-table"] tr[data-entry="m.invoice"]');
   await page.click('[data-testid="explore-filter-output_changed"]');
+  // Changed cases carry their confidence, highest first.
+  const badges = await page.locator('[data-testid="explore-confidence-badge"]').allTextContents();
+  assert.equal(badges.length, invoice.cases.filter((c) => c.output_changed).length);
+  assert.match(badges[0], /^(high|medium|low) confidence$/);
   await page.locator('[data-testid="explore-open"]').first().click();
   await waitDone(page);
   const replay = await page.evaluate(() => window.__RIPPLEDIFF__.lastRun.run);

@@ -882,9 +882,18 @@ fn run_side_unguarded(
         Detail::Summary => interp.statuses_only(),
     };
     // Dicts, lists and sets given as inputs: what the function leaves in
-    // them is compared too, as its result is (see `paired`).
+    // them is compared too, as its result is (see `paired`). Not `*args`
+    // or `**kwargs`: the call makes those afresh, so the caller never sees
+    // what the function does to them.
+    let packed: BTreeSet<String> = p
+        .vararg
+        .iter()
+        .chain(p.kwarg.iter())
+        .map(|a| a.name.id.to_string())
+        .collect();
     let given: Vec<(String, Value)> = params
         .iter()
+        .filter(|(n, ..)| !packed.contains(n))
         .filter_map(|(n, v, _, _)| match v {
             Some(v @ (Value::Dict(_) | Value::List(_) | Value::Set(..))) => {
                 Some((n.clone(), v.clone()))

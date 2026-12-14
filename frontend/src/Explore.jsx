@@ -11,6 +11,7 @@ const MAX_ROWS = 200;
 const CASE_LIMITS = [64, 256, 1024];
 const FLAGS = [
   ['changed', 'any change'],
+  ['high', 'high confidence'],
   ['output_changed', 'output changed'],
   ['branch_changed', 'branch changed'],
   ['error_changed', 'error changed'],
@@ -43,6 +44,16 @@ function isTestOrExample(symbol) {
   return symbol.split('.').some((p) => NON_PRODUCT.has(p) || p.startsWith('test_') || p.endsWith('_test') || p.endsWith('_tests'));
 }
 
+// Confidence of a changed case (see docs/SIMULATION.md, "Confidence of a
+// finding"): changed cases are listed high first.
+const CONFIDENCE_RANK = { high: 3, medium: 2, low: 1 };
+
+function confidenceCounts(ex) {
+  const n = { high: 0, medium: 0, low: 0 };
+  for (const c of ex.cases) if (c.confidence) n[c.confidence] += 1;
+  return ['high', 'medium', 'low'].filter((k) => n[k]).map((k) => `${n[k]} ${k}`).join(', ');
+}
+
 function changedCase(c) {
   return c.output_changed || c.branch_changed || c.error_changed;
 }
@@ -61,6 +72,7 @@ function matches(filter, c) {
   if (filter === 'all') return true;
   if (filter === 'changed') return changedCase(c);
   if (filter === 'same_error') return sameError(c);
+  if (filter === 'high') return c.confidence === 'high';
   return c[filter];
 }
 
@@ -164,7 +176,12 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
   const skippedCount = rows.filter((ex) => ex.skipped).length;
   const withChanges = rows.filter((ex) => !ex.new_code && ex.cases.some(changedCase));
   const current = selected && results.get(selected);
-  const shown = current ? current.cases.map((c, i) => [c, i]).filter(([c]) => matches(filter, c)) : [];
+  const shown = current
+    ? current.cases
+      .map((c, i) => [c, i])
+      .filter(([c]) => matches(filter, c))
+      .sort(([a], [b]) => (CONFIDENCE_RANK[b.confidence] || 0) - (CONFIDENCE_RANK[a.confidence] || 0))
+    : [];
 
   return (
     <section className="rd-explore" aria-label="Explore all functions">
@@ -208,7 +225,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
           </p>
           <table className="rd-table" data-testid="explore-table">
             <thead>
-              <tr><th>Function</th><th>Cases</th><th>Unchanged</th><th>Output changed</th><th>Branch changed</th><th>Error changed</th><th>Same exception type</th><th>Unknown</th></tr>
+              <tr><th>Function</th><th>Cases</th><th>Unchanged</th><th>Output changed</th><th>Branch changed</th><th>Error changed</th><th>Same exception type</th><th>Unknown</th><th>Confidence of changes</th></tr>
             </thead>
             <tbody>
               {rows.map((ex) => (
@@ -216,12 +233,12 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                   onClick={() => setSelected(ex.entry)} onKeyDown={(e) => e.key === 'Enter' && setSelected(ex.entry)} data-entry={ex.entry}>
                   <td title={ex.entry}>{shortSymbol(ex.entry)}</td>
                   {ex.skipped ? (
-                    <td colSpan={7} className="rd-muted">
+                    <td colSpan={8} className="rd-muted">
                       skipped: {ex.skipped}
                       {(ex.notes || []).map((n) => <div key={n} data-testid="explore-note">{n}</div>)}
                     </td>
                   ) : ex.new_code ? (
-                    <td colSpan={7} data-testid="explore-new-code">
+                    <td colSpan={8} data-testid="explore-new-code">
                       new code, run alone (nothing to compare): returns a value in {ex.counts.same}, raises in {ex.counts.same_error},
                       unknown in {ex.counts.unknown} of {ex.cases.length}
                       {(ex.notes || []).slice(1).map((n) => <div key={n} className="rd-muted">{n}</div>)}
@@ -237,12 +254,13 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                       <td className={ex.counts.error_changed ? 'rd-hot' : ''}>{ex.counts.error_changed}</td>
                       <td>{ex.counts.same_error ?? ex.cases.filter(sameError).length}</td>
                       <td>{ex.counts.unknown}</td>
+                      <td data-testid="explore-confidence">{confidenceCounts(ex)}</td>
                     </>
                   )}
                 </tr>
               ))}
               {[...errors.entries()].map(([entry, err]) => (
-                <tr key={entry}><td>{shortSymbol(entry)}</td><td colSpan={7} className="rd-error">{err}</td></tr>
+                <tr key={entry}><td>{shortSymbol(entry)}</td><td colSpan={8} className="rd-error">{err}</td></tr>
               ))}
             </tbody>
           </table>
@@ -282,6 +300,12 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                     {c.output_changed && <span className="rd-badge b-output">output</span>}
                     {c.branch_changed && <span className="rd-badge b-branch">branch</span>}
                     {c.error_changed && <span className="rd-badge b-removed">error</span>}
+                    {c.confidence && (
+                      <span className={`rd-badge b-conf-${c.confidence}`} title={c.confidence_reason || undefined} data-testid="explore-confidence-badge">
+                        {c.confidence} confidence
+                      </span>
+                    )}
+                    {c.difference && <div className="rd-muted">{c.difference}</div>}
                     {sameError(c) && <span className="rd-badge b-unknown">same exception type</span>}
                     {c.unknown && (
                       <span className="rd-badge b-unknown" title={c.unknown_reason || undefined} data-testid="explore-unknown">

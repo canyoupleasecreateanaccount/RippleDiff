@@ -360,6 +360,9 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
             })
             .partition(|e| e.skipped.is_some());
         if !explored.is_empty() {
+            // Functions whose findings are the most trusted first.
+            let mut explored = explored;
+            explored.sort_by_key(|e| std::cmp::Reverse(super::prompt::best_confidence(&e.cases)));
             let cases: usize = explored.iter().map(|e| e.cases.len()).sum();
             let _ = writeln!(
                 out,
@@ -403,6 +406,10 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                         String::new()
                     }
                 );
+                let levels = super::prompt::confidence_counts(&e.cases);
+                if !levels.is_empty() {
+                    let _ = writeln!(out, "    - changed output or error by confidence: {levels}");
+                }
             }
         }
         if !skipped.is_empty() {

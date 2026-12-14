@@ -133,6 +133,9 @@ input[aria-invalid="true"] { border-color: var(--removed); }
 .b-unknown { color: var(--unknown); background: var(--unknown-bg); }
 .b-diff, .b-branch, .b-output { color: var(--diff); background: var(--diff-bg); }
 .b-same { color: var(--added); background: var(--added-bg); }
+.b-conf-high { color: var(--accent); background: var(--accent-bg); }
+.b-conf-medium { color: var(--changed); background: var(--changed-bg); }
+.b-conf-low { color: var(--muted); }
 .b-prov { color: var(--muted); }
 .rd-muted { color: var(--muted); }
 .rd-error { color: var(--removed); }

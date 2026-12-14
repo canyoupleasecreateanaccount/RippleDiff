@@ -315,6 +315,21 @@ impl<'s> Interp<'s> {
                 )));
             }
             let is = match v {
+                // The class of a synthesized input or an outside value is
+                // not known: the pattern asks what `isinstance` would, and
+                // gets the same answer.
+                Value::Object(o) if value::is_placeholder(&o.class) => {
+                    let question = format!("isinstance({}, {full})", value::question_label(o));
+                    let about = [value::placeholder_label(&o.class).to_owned()];
+                    match self.decide(&about, &question) {
+                        Some(answer) => answer,
+                        None => {
+                            return Ok(Err(format!(
+                                "class pattern {full}() on a value whose class is not known"
+                            )));
+                        }
+                    }
+                }
                 Value::Object(o) => {
                     o.class == full
                         || enums

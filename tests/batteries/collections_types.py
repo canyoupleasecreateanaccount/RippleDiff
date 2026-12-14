@@ -244,6 +244,23 @@ def deque_sort():
     d.sort()
 
 
+def plain_dict_union(a, b):
+    c = a | b
+    d = dict(a)
+    d |= b
+    e = a
+    e |= {"z": 0}
+    return c, d, a, list(c), b | {}
+
+
+def plain_dict_and():
+    return {"a": 1} & {"a": 1}
+
+
+def dict_or_list():
+    return {"a": 1} | [("b", 2)]
+
+
 CASES = [
     ("group_words", [["a", "bb", "cc", "d"]]),
     ("count_default", ["abca"]),
@@ -290,4 +307,8 @@ CASES = [
     ("od_cmp", []),
     ("deque_mul", []),
     ("deque_sort", []),
+    ("plain_dict_union", [{"x": 1, "y": 2}, {"y": 3, "w": 4}]),
+    ("plain_dict_union", [{}, {}]),
+    ("plain_dict_and", []),
+    ("dict_or_list", []),
 ]

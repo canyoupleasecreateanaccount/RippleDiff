@@ -1071,6 +1071,12 @@ pub const MAX_WALK: u64 = 2_000_000;
 /// The reason for a value nested deeper than the walks over values go.
 pub const TOO_DEEP: &str = "nesting too deep for the simulation subset";
 
+/// Most items one run may compare in looking up set items and dict keys.
+/// The simulation finds them by comparing with each item in turn, where
+/// CPython hashes: `len(set(items))` in a loop that grows `items` is
+/// quadratic work in every step, which the step budget does not see.
+pub const MAX_LOOKUPS: u64 = 20_000_000;
+
 /// Why the walks over values stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -1078,6 +1084,8 @@ pub enum Stop {
     Items,
     /// Nested deeper than `MAX_DEPTH`.
     Depth,
+    /// More than [`MAX_LOOKUPS`] items compared in set and dict lookups.
+    Lookups,
 }
 
 impl Stop {
@@ -1087,6 +1095,9 @@ impl Stop {
                 "copying, comparing or printing more than {MAX_WALK} nested items is outside the subset"
             ),
             Stop::Depth => TOO_DEEP.to_owned(),
+            Stop::Lookups => format!(
+                "comparing more than {MAX_LOOKUPS} items in set and dict lookups is outside the subset"
+            ),
         }
     }
 }
@@ -1096,12 +1107,15 @@ struct Walk {
     /// A run is counting.
     on: bool,
     walked: u64,
+    /// Items compared in set and dict lookups.
+    looked: u64,
     stop: Option<Stop>,
 }
 
 const IDLE: Walk = Walk {
     on: false,
     walked: 0,
+    looked: 0,
     stop: None,
 };
 
@@ -1144,6 +1158,26 @@ pub fn visit(n: usize) -> bool {
             m.walked += n as u64;
             if m.walked > MAX_WALK {
                 m.stop = Some(Stop::Items);
+            }
+            w.set(m);
+        }
+        m.stop.is_none()
+    })
+}
+
+/// Count a lookup among `n` set items or dict keys; false once the run
+/// compared too many (the run then stops and the lookup's result is not
+/// used).
+fn lookup(n: usize) -> bool {
+    WALK.with(|w| {
+        let mut m = w.get();
+        if !m.on {
+            return true;
+        }
+        if m.stop.is_none() {
+            m.looked += n as u64;
+            if m.looked > MAX_LOOKUPS {
+                m.stop = Some(Stop::Lookups);
             }
             w.set(m);
         }
@@ -5289,6 +5323,9 @@ fn hashable_at(v: &Value, depth: usize) -> Result<(), Flow> {
 /// Index of `key` in dict items (Python `==` on hashable keys).
 pub fn dict_find(items: &[(Value, Value)], key: &Value) -> Result<Option<usize>, Flow> {
     check_hashable(key)?;
+    if !lookup(items.len()) {
+        return Ok(None);
+    }
     for (i, (k, _)) in items.iter().enumerate() {
         if let Flow::Value(Value::Bool(true)) = identical(k, key) {
             return Ok(Some(i));
@@ -5303,6 +5340,9 @@ pub fn dict_find(items: &[(Value, Value)], key: &Value) -> Result<Option<usize>,
 /// Index of `x` among set items (Python `==` on hashable items).
 pub fn set_find(items: &[Value], x: &Value) -> Result<Option<usize>, Flow> {
     check_hashable(x)?;
+    if !lookup(items.len()) {
+        return Ok(None);
+    }
     for (i, item) in items.iter().enumerate() {
         if let Flow::Value(Value::Bool(true)) = identical(item, x) {
             return Ok(Some(i));

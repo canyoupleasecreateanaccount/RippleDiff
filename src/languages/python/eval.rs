@@ -1687,7 +1687,7 @@ impl<'s> Interp<'s> {
             Ok(Some(v)) => match value::measure(&v, RESULT_ITEMS) {
                 Ok(_) => Ok(Some(v)),
                 Err(value::Stop::Depth) => Err(Abort::Budget(value::TOO_DEEP.to_owned())),
-                Err(value::Stop::Items) => Err(Abort::Budget(format!(
+                Err(value::Stop::Items | value::Stop::Lookups) => Err(Abort::Budget(format!(
                     "results with more than {RESULT_ITEMS} nested items are outside the subset"
                 ))),
             },
@@ -1806,7 +1806,7 @@ impl<'s> Interp<'s> {
                     "not recorded: the trace of this run already holds {TRACE_ITEMS} nested items"
                 ))
             }
-            Err(value::Stop::Items) => {
+            Err(value::Stop::Items | value::Stop::Lookups) => {
                 // Measuring is work too: values this large fill the trace
                 // even though they are not kept.
                 self.trace_left -= cap / 16;
@@ -6058,6 +6058,35 @@ impl<'s> Interp<'s> {
                     return Err(Abort::Raise { exc, msg });
                 }
                 Stmt::Raise(r) => {
+                    // A value that is not an exception class or object
+                    // (`raise NotImplemented`, meant as NotImplementedError;
+                    // `raise "text"` from Python 2): CPython raises TypeError.
+                    let builtin = |e: &Expr, names: &[&str]| matches!(e, Expr::Name(n) if names.contains(&n.id.as_str()) && !shadowed(f, n.id.as_str()));
+                    let not_exception = match r.exc.as_deref() {
+                        Some(Expr::Call(c)) if builtin(&c.func, &["NotImplemented"]) => {
+                            Some("'NotImplementedType' object is not callable")
+                        }
+                        Some(e) if builtin(e, &["NotImplemented", "Ellipsis"]) => {
+                            Some("exceptions must derive from BaseException")
+                        }
+                        Some(
+                            Expr::NoneLiteral(_)
+                            | Expr::BooleanLiteral(_)
+                            | Expr::NumberLiteral(_)
+                            | Expr::StringLiteral(_)
+                            | Expr::BytesLiteral(_)
+                            | Expr::FString(_)
+                            | Expr::EllipsisLiteral(_),
+                        ) => Some("exceptions must derive from BaseException"),
+                        _ => None,
+                    };
+                    if let Some(msg) = not_exception {
+                        self.user_raise = Some(("TypeError".into(), msg.into(), None));
+                        return Err(Abort::Raise {
+                            exc: "TypeError".into(),
+                            msg: msg.into(),
+                        });
+                    }
                     let mut msg_known = true;
                     let mut obj = None;
                     // A class held in a variable (`raise error_type(...)`,

@@ -11,7 +11,7 @@
 
 **Interactive behavioral diff for Python pull requests.** RippleDiff compares two Git commits and shows what the change does, not only which lines moved: who calls the changed code, where its values flow, and which inputs now produce a different result, branch or exception. It never runs the analyzed code, needs no LLM and writes one offline HTML report.
 
-**Status:** pre-release (v0.7). Rust core, local-first, Apache-2.0.
+**Status:** pre-release (v0.8). Rust core, local-first, Apache-2.0.
 
 ## Install
 
@@ -50,7 +50,7 @@ Explore on humanize [#173](https://github.com/python-humanize/humanize/pull/173)
 
 ## Tested on real code
 
-RippleDiff has been run on 3,491 merged pull-request commits from 1,767 open-source Python projects, without executing any of their code ([docs/PILOT.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/PILOT.md)):
+RippleDiff has been run on 3,821 merged pull-request commits from 2,097 open-source Python projects, without executing any of their code ([docs/PILOT.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/PILOT.md)):
 
 | Pilot | Projects | Pull requests | Explored cases | UNKNOWN |
 |---|---|---|---|---|
@@ -60,11 +60,12 @@ RippleDiff has been run on 3,491 merged pull-request commits from 1,767 open-sou
 | 1,000 repositories from GitHub search | 948 | 1,852 | 1,204,883 | 48.0%* |
 | FastAPI services and ML projects (rerun after each round of fixes) | 100 | 200 | 186,689 | 47.3% → 25.4%† |
 | All pilot commits since the regression suite, rerun for 0.7.0 | 1,767 | 3,491 | 3,111,484 | 41.4% → 29.5%‡ |
-| The same commits, rerun after 0.7.0 (unreleased) | 1,767 | 3,491 | 3,107,203 | 29.5% → 27.3% |
+| The same commits, rerun after 0.7.0 | 1,767 | 3,491 | 3,107,203 | 29.5% → 27.3% |
+| These and 330 commits of the pilot base, rerun for 0.8.0 | 2,097 | 3,821 | 3,277,467 | 27.1% → 25.7%§ |
 
-UNKNOWN is the share of explored cases that the evaluator could not finish on one of the versions. It never turns into a guess: the case is reported as unknown with its reason. \*Measured before the fixes that pilot led to; 200 of its repositories rerun afterwards went from 50.4% to 48.6%. †On the 197 runs every build finished, new code apart; 23.5% with the new code Explore runs alone, as the 0.7.0 rerun counts it. ‡41.4% on the 3,290 commits of the earlier pilots with the build before the FastAPI and ML rounds; on the 3,233 commits that finished in both runs, 41.4% → 29.8%. The output and error changes that each rerun adds are checked against the code, and the false ones found so far were fixed ([`scripts/pilot/check.py`](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/scripts/pilot/check.py)).
+UNKNOWN is the share of explored cases that the evaluator could not finish on one of the versions. It never turns into a guess: the case is reported as unknown with its reason. \*Measured before the fixes that pilot led to; 200 of its repositories rerun afterwards went from 50.4% to 48.6%. †On the 197 runs every build finished, new code apart; 23.5% with the new code Explore runs alone, as the 0.7.0 rerun counts it. ‡41.4% on the 3,290 commits of the earlier pilots with the build before the FastAPI and ML rounds; on the 3,233 commits that finished in both runs, 41.4% → 29.8%. §On the 3,769 commits that finished in both runs, from the rerun after 0.7.0; complete reports went from 37.4% to 38.5%. The output and error changes that each rerun adds are checked against the code, and the false ones found so far were fixed ([`scripts/pilot/check.py`](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/scripts/pilot/check.py)).
 
-The evaluator is checked against CPython: 4,129 cases in 63 battery files (about 1,760 Python functions and classes, from arithmetic to generators, objects and `match`; 2,196 of the cases are a table of integer edge values) run in both and must give the same value and exception type, and a differential fuzzer generates random functions and compares them the same way. The Rust test suite has 62 unit, 213 CLI, 11 hardening, 10 resource-limit and 2 report tests plus a browser end-to-end test of the offline report; line coverage is 80.5% (89% of functions; [docs/TEST_PLAN.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/TEST_PLAN.md)).
+The evaluator is checked against CPython: 4,137 cases in 63 battery files (about 1,760 Python functions and classes, from arithmetic to generators, objects and `match`; 2,196 of the cases are a table of integer edge values) run in both and must give the same value and exception type, and a differential fuzzer generates random functions and compares them the same way. The Rust test suite has 80 unit, 252 CLI, 11 hardening, 11 resource-limit and 2 report tests plus a browser end-to-end test of the offline report; line coverage is 85.0% (91% of functions; [docs/TEST_PLAN.md](https://github.com/canyoupleasecreateanaccount/RippleDiff/blob/HEAD/docs/TEST_PLAN.md)).
 
 ## How it works
 

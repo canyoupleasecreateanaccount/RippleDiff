@@ -1168,6 +1168,10 @@ changes a result that fits.
   they visit (a comparison counts one for every 8 items it compares), and
   a run that visits more than 2,000,000 stops. A result with more than
   100,000 nested items is unknown.
+- Lookups: a set item or a dict key is found by comparing it with each
+  item in turn, where CPython hashes, so a step can be as much work as
+  the set is large (`len(set(xs))` in a loop that grows `xs`). A run that
+  compares more than 20,000,000 items in such lookups stops.
 - Source: a file whose expressions or blocks nest deeper than 200 levels
   is not analyzed at all (diagnostic `RD103`, counted with the files that
   do not parse); CPython itself refuses 200 nested brackets and 100

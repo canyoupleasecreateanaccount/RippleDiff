@@ -1,6 +1,6 @@
 # Backlog
 
-Ideas and known gaps after v0.7, roughly by priority. Each item says why
+Ideas and known gaps after v0.8, roughly by priority. Each item says why
 it matters; nothing here is promised. Pilots that found an item are in
 [PILOT.md](PILOT.md).
 

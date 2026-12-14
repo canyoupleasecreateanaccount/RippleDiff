@@ -280,6 +280,19 @@ def starred_membership(x):
     ]
 
 
+def raise_not_an_exception(kind):
+    try:
+        if kind == 0:
+            raise NotImplemented
+        if kind == 1:
+            raise NotImplemented("no")
+        if kind == 2:
+            raise "text"
+        raise None
+    except TypeError as e:
+        return str(e)
+
+
 CASES = [
     ("comprehensions", [6]),
     ("comprehensions", [0]),
@@ -301,4 +314,8 @@ CASES = [
     ("starred_membership", [8]),
     ("starred_membership", [None]),
     ("starred_membership", ["a"]),
+    ("raise_not_an_exception", [0]),
+    ("raise_not_an_exception", [1]),
+    ("raise_not_an_exception", [2]),
+    ("raise_not_an_exception", [3]),
 ]

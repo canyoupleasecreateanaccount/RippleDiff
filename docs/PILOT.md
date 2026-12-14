@@ -1177,6 +1177,169 @@ the baseline and four the baseline lost for memory. The runs `timeout` stopped h
 commits in `/tmp` (2,305 by then, about 40 GB): a run stopped by a
 signal now removes them.
 
+## Full rerun after 0.8.0: 3,821 commits
+
+All 3,821 commits again, with the same settings, after the precision
+check below and this round's changes (the changelog's "Unreleased"):
+the confidence of a finding and the fixes the hand check pointed to,
+the kinds of writes the flow does not follow, new containers made in a
+call's argument, methods of the analyzed code run on made-up inputs,
+analyses shared per snapshot, gzipped call graphs and the cleanup of
+runs killed outright. The baseline is the full rerun with the changes
+since 0.7.0 above. With four runs at a time, 12 were killed for memory;
+they ran again alone, at 4.0 to 7.7 GB each at their peak: 4 finished
+and 8 reached 150 s (in the baseline 7 of them had reached 150 s, 3
+were killed and cinder's 2 had finished). The two builds take the same
+memory: cinder's `b99437f1` peaked at 3,966 MB with the baseline's
+build and 3,987 MB with this one, and 1Cat-vLLM's `442196d6` at 7,278
+MB and 7,296 MB when it reached 150 s.
+
+| On the 3,821 commits | Baseline | This build |
+|---|---|---|
+| Finished (exit code 0) | 3,769 | 3,774 |
+| Timeouts at 150 s | 48 | 47 |
+| Killed (out of memory) | 4 | 0 |
+
+| On the 3,769 commits both finished | Baseline | This build |
+|---|---|---|
+| Complete | 1,452 (38.5%) | 1,452 (38.5%) |
+| Median / 90th percentile | 4.2 s / 41 s | 3.2 s / 34 s |
+| Analysis time | 14.2 h | 12.4 h |
+| Functions explored | 67,880 | 68,375 |
+| Explored cases | 3,277,467 | 3,303,406 |
+| UNKNOWN share | 25.7% | 25.1% |
+| Same / same-error cases | 1,095,091 / 1,311,643 | 1,105,787 / 1,339,941 |
+| Output / error changed cases | 9,724 / 4,584 | 9,594 / 4,578 |
+| Runs with output or error findings | 436 | 434 |
+| Secrets | 74 | 74 |
+
+Writes: no run changed between complete and partial. The places of
+writes the flow does not follow went from 213,499 in 93,035 functions to
+213,348 in 92,940, fewer in 114 runs and more in 16: new containers made
+in an argument (`f({"k": v})`, `f(dict(extra))`) are the callee's own,
+but few runs were partial for those alone. The partial reason now says
+why the flow stops at each place; over the 2,064 runs with such places:
+
+| Kind of place | Places | Runs |
+|---|---:|---:|
+| Attributes read through many other objects | 58,445 | 1,068 |
+| Objects the code got from elsewhere | 49,498 | 1,558 |
+| Attributes where code reads attributes by computed name | 30,515 | 164 |
+| Objects attributes hold that other code may hold too | 29,526 | 1,271 |
+| A parameter's object a caller got from elsewhere | 16,234 | 897 |
+| What a call returned | 15,478 | 993 |
+| Module-level names read in ways the flow does not see | 5,505 | 732 |
+| Attributes also read outside functions | 4,515 | 468 |
+| Attributes of classes with attribute hooks | 4,011 | 111 |
+| Dunder attributes, properties, names of an enclosing function | 1,477 | 380 |
+
+On the 300 runs partial for writes with the most places (21,800), the
+first three kinds were 70% of the places; 31 of the 199 runs partial
+only for writes had a single place left, of many kinds (a loop variable
+over the function's own list, the result of a project function that
+returns a new container, a `DataFrame`, a `.json()` result).
+
+UNKNOWN: from 841,800 cases to 829,300. Methods that need an object, as
+the first cause of a case, went from 14,800 cases in 316 runs to 5,500
+in 99 (from about 24,200 to 8,300 counting every cause): a method the call
+graph gives as the one target of a call on a made-up input
+(`packer.make_can_msg(...)`, `self.request_validator.validate_...`) runs
+on it, except a placeholder whose body only raises or passes. On six
+picked runs this took PyBoy from 2,624 UNKNOWN cases to 2,553, waitress
+from 524 to 454, Bottles from 948 to 813 and opendbc from 239 to 149;
+without the placeholder rule oauthlib gained 266 changed errors from
+`NotImplementedError` stubs no real caller reaches. The other causes
+stay where they were: results not comparable by a rule (72,200 cases),
+callees that stop at a branch on an unknown value (56,700), several call
+targets (22,000), unresolved call targets (10,600).
+
+Findings: 21 functions have output or error findings only in this build
+and 16 only in the baseline, checked against the code:
+
+- Lost: six were labelled wrong in the hand check below and are fixed
+  (reolink-fw-archive's `dict | dict`, pip-compile-multi, sqlparse,
+  mopidy-spotify, genpac, JobSpy's packed arguments), ramalama's was the
+  same `dict | dict` mistake, and prometheus-async's generator behind
+  `@asyncio.coroutine` is UNKNOWN as intended. claude-video's `is_url`
+  and websocket-client's `connect` rested on a made-up `urlparse`,
+  computed now. BiSeNet's and rlm's constructors were findings only
+  through `**kwargs`, which held a renamed parameter's old name: what
+  they leave in `self` was never compared, so their real change went
+  unseen (the comparison of `self` below finds both again). Four real
+  ones went: stocking-texture-tool's `export` (labelled real; its cases
+  left the 64 sampled), python-lsp-server's `m_initialize` (UNKNOWN now
+  at a question about `bool(unquote(...))`), and two functions that
+  split URLs and were given none with a scheme once `urlparse` was
+  computed: nemorosa's `parse_libtc_url`, which adds a `path` field, and
+  watermarks-remover's `rewrite`, which checks its base URL first.
+- New: real changes with high confidence in Sniffles' `unpack_phase`
+  (`(0, 0)` to `(0, '.')`, back since the hand check), gemini-skills'
+  `normalize_file_uri`, codex-autoresearch's `status`, sabnzbd's
+  `get_base_url` and wandb's `_parse_remote_url` and `_authorize_url`;
+  fields added in ui-ux-pro-max and wagtail-personalisation (medium);
+  the rest are changed errors on made-up inputs, rated low. Four of
+  those, in claude-obsidian (40 cases), were wrong: `os.O_DIRECTORY` and
+  `errno.ELOOP` had no model and were taken for classes, so
+  `os.O_RDONLY | os.O_DIRECTORY` raised `TypeError: unsupported operand
+  type(s) for |: 'int' and 'type'` in the old version.
+
+Fixes followed (changelog). The `os.O_*` flags and `errno` codes have
+their Linux values and a constant-style name without a model is a value
+from outside; code that splits URLs is given the URLs of its docstrings
+or a plain `https://` URL. Run on the 32 commits above and 200 others
+picked at random, that build drops claude-obsidian's 40 wrong changed
+errors (UNKNOWN now: a `PurePosixPath`'s `parts` is still outside) and
+finds nemorosa's `path` again in 8 cases, with no other function gaining
+or losing findings; the UNKNOWN share of the 230 runs went from 24.4% to
+24.6%, claude-obsidian's cases for most of it.
+
+Then what a method or `__init__` leaves in `self`, and in any object of
+the analyzed code it is given, is compared as dicts, lists and sets
+were. On the same commits (229 finished by both builds), 17 functions in
+9 runs gained findings and none lost any; output-changed cases went
+from 818 to 1,535, runs with findings from 37 to 45, the UNKNOWN share
+stayed at 24.8% and the time at 1.01 times. All 17 were checked against
+the code; all leave a different state for the inputs shown:
+
+- Attributes removed or renamed: oauthlib's six endpoint servers no
+  longer set `enable_jsonp` (the commit removes JSONP support), virtme-ng's
+  `VirtioFSConfig` moves `guest_tools_path` and `memory` to a new class,
+  JobSpy's three scrapers set `proxies` instead of `proxy`, BiSeNet's
+  two models `aux_mode` instead of `output_aux` (the findings lost above).
+- Values changed: aegra's `WorkerExecutor` keeps its job tasks in a dict
+  instead of a set, onionshare's settings offer Arabic and Swedish,
+  pip-compile-multi's controller lists a new feature in another order,
+  and wandb's `_update_system_settings` clears the base URL it used to
+  set for `https://api.forge.coreweave.com`, now the default host.
+- rlm's `PrimeREPL` keeps different `**kwargs`: Explore gives the
+  parameters of both versions, and a renamed one lands in the other
+  version's `**kwargs`. Real for those arguments, though no caller passes
+  both names.
+
+The first runs of the comparison found three mistakes, fixed before the
+numbers above: an attribute only read from an object Explore made up for
+an input counted as left in it (Byparr's `dep.page`, wandb's
+`_global_path`, vllm-rlt's cache manager); an object that keeps its owner
+(`AddHashes(self)`) was compared as a whole 32 levels down, where an
+attribute only the new version sets counted (pip-compile-multi showed
+five feature objects for one changed list); and the copy of `self` kept
+for methods read state that a stopped `__init__` had left unknown, which
+made 480 of finathink's cases UNKNOWN. ui-ux-pro-max's `generate` lost
+its 5 changed cases in one run of the build with the comparison and kept
+them in the next: which stub answers Explore tries depends on the cases
+before them.
+
+Time: 0.76 times the baseline for the median run and 0.87 in all (0.80
+for runs under 30 s, 0.91 for the 523 longer ones): the analysis of
+which objects a callee may change and the names each module binds are
+worked out once per snapshot. With no Explore time limit
+(`--explore-seconds 0`) the results are identical to those of a build
+without the sharing; pre-commit's commit took 32.6 s instead of 40.4 s,
+diskcache's 28 s instead of 40 s, and LiteReality's 36 s where it had
+reached the 60 s Explore limit. Four runs that reached 150 s in the
+baseline finish (SkillEvaluator 138 s, agent-foundation 149 s,
+experiential 145 s, PraisonAI 116 s), none the other way.
+
 ## Precision of findings: 120 findings checked by hand
 
 How many of the cases whose output or error changed are real changes of

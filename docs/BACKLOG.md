@@ -4,6 +4,69 @@ Ideas and known gaps after v0.8, roughly by priority. Each item says why
 it matters; nothing here is promised. Pilots that found an item are in
 [PILOT.md](PILOT.md).
 
+## From the full rerun after 0.8.0
+
+The full rerun of the 3,821 commits after this round (PILOT.md, "Full
+rerun after 0.8.0"): 38.5% complete and 25.1% of the explored cases
+UNKNOWN on the 3,769 runs both builds finished, the same findings but 21
+new and 16 lost functions, all checked; 300 commits partial for writes
+with the most places were measured by kind of place.
+
+Done since: the kinds of writes the flow does not follow are named in
+the partial reason; new containers made in a call's argument belong to
+the callee; methods of the analyzed code run on made-up inputs (methods
+that need an object from 14,800 first-cause cases to 5,500); analyses
+shared per snapshot (0.87 times the time); gzipped `--cache-dir`
+entries; directories of runs killed outright removed; `os.O_*` and
+`errno` values; URL inputs for code that splits URLs; what a method
+leaves in `self` compared. Left:
+
+- Writes. Of 21,800 places on the 300 commits, 6,400 are attributes read
+  through more than 20 other objects by name, 5,400 objects the code got
+  from elsewhere and 3,800 objects attributes hold that other code may
+  hold too. Reads through other objects could be narrowed by what the
+  receiver is known to be (`x = Foo()`, `def f(x: Foo)`, `isinstance`),
+  as reads through `self` are by class family. Objects the code got
+  from elsewhere include loop variables over the function's own
+  containers (`for row in rows: row["k"] = v`, 74 places in 18 runs),
+  results of the analyzed code's functions that return a new container
+  (`header = self.load_payload(...)`), and objects passed to a call
+  before (a callee that keeps none of its arguments could say so).
+- One place keeps a run partial: 31 of the 199 runs partial only for
+  writes have one place left, 61 at most three. A report could say how
+  much of the changed flow it follows instead of only partial or not.
+- Returned functions: a function whose result is a closure whose code
+  changed (a decorator's wrapper, a factory's handler) is UNKNOWN
+  (13,200 cases in 209 runs); calling both closures with the same
+  generated arguments would compare them.
+- Callees that stop at a branch on an unknown value are the first cause
+  of 56,700 UNKNOWN cases; they mostly stop at a question about an
+  outside value (`bool(args.config_file)`) that Explore did not answer
+  within its budget of questions.
+- Module-level definitions chosen at import time
+  (`if os.getenv("DEBUG"): def print_debug(...)` / `else: ...`) give
+  several call targets; uwsm's `main` is UNKNOWN in all 64 cases.
+- A `PurePosixPath`'s `parts` is still a value from outside:
+  claude-obsidian's functions that build an `os.open` flag from a
+  path's parts are UNKNOWN now that the flags are known (see the
+  `pathlib` item below).
+- Explore gives the many `str` parameters of a large function the same
+  first candidate: guillaumemeyer's `rewrite` (24 parameters) ends all
+  64 cases in `ValueError: unknown strength: http`, as `strength` never
+  gets one of the values the function checks for.
+- Inputs hold the parameters of both versions: a parameter only one
+  version takes goes into the other one's `**kwargs`, so a renamed
+  constructor parameter shows as a different `self.kwargs` (rlm's
+  `PrimeREPL`). The difference is real for those arguments, but no
+  caller passes both names.
+- Memory: the heaviest runs peak at 4 to 7.7 GB (1Cat-vLLM, cinder,
+  PraisonAI), so four at a time on 15 GB are killed; 8 of those 12
+  reach 150 s alone.
+- Explore could stop a function early when its first cases all end
+  UNKNOWN with the same reason (Sakura's UI methods spend seconds per
+  case), but the cases in the report are not in the order they ran, so
+  how many findings that would lose was not measured.
+
 ## From the rerun after 0.7.0
 
 3,821 runs (the 3,491 commits of the full rerun for 0.7.0 and 330 of the
@@ -60,11 +123,7 @@ removes its copies of the commits. Left, from the full rerun:
   (typer's enum tutorial was given a number for its enum).
 - Runs take 1.27 times as long as in the rerun after 0.7.0 for the
   median run and 1.16 in all, as cases run further; 48 reach 150 s
-  (39 before). The call graphs kept with `RD_CACHE` need about 6 GB per
-  747 commits and could be compressed.
-- A run the system kills outright (out of memory, `kill -9`) still
-  leaves its copies of the commits in the temporary directory; a run
-  could remove those of runs no longer alive when it starts.
+  (39 before).
 - A `pathlib.Path` built from known text is still a value from outside,
   so Explore makes up what its parts are: PocketFlow's
   `get_mdc_description` was given `Path("core_abstraction").name ==

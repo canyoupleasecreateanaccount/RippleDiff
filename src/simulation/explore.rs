@@ -195,11 +195,54 @@ impl Visitor<'_> for Names {
     }
 }
 
+/// The URLs a docstring shows: `scheme://...` up to the first space or
+/// quote, without trailing punctuation.
+fn doc_urls(doc: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in doc
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '(' | ')'))
+    {
+        let Some((scheme, rest)) = word.split_once("://") else {
+            continue;
+        };
+        let rest = rest.trim_end_matches(['.', ',', ';', ':']);
+        if !scheme.is_empty()
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            && !rest.is_empty()
+            && !rest.contains('{')
+        {
+            let url = format!("{scheme}://{rest}");
+            if !out.contains(&url) {
+                out.push(url);
+            }
+        }
+    }
+    out
+}
+
 impl Literals {
     /// For code that splits URLs (`urlsplit`, `urlparse`): host names the
     /// code compares against (`parsed.hostname == "api.example.com"`) also
     /// as URLs, so that the split finds them.
-    fn add_urls(&mut self) {
+    ///
+    /// URLs the docstrings of the functions show (`qbittorrent+http://...`)
+    /// come first; with none, and no URL among the code's own texts, one
+    /// plain URL, so that the split has a scheme and a host to find.
+    fn add_urls(&mut self, documented: &[String]) {
+        for url in documented.iter().take(3) {
+            if !self.strs.contains(url) {
+                self.strs.insert(self.compared, url.clone());
+                self.compared += 1;
+            }
+        }
+        if documented.is_empty() && !self.strs.iter().any(|s| s.contains("://")) {
+            self.strs
+                .insert(self.compared, "https://example.com/path?q=1".into());
+            self.compared += 1;
+        }
         let hosts: Vec<String> = self.strs[..self.compared]
             .iter()
             .filter(|s| {
@@ -3864,10 +3907,20 @@ fn explore_round(
     let mut clocks: BTreeSet<String> = BTreeSet::new();
     let mut functions: BTreeSet<String> = BTreeSet::new();
     let mut parses_urls = false;
+    let mut documented_urls: Vec<String> = Vec::new();
     for env in [before, after] {
         for f in closure(env, entry) {
             if let Some((def, _, _)) = env.function(&f) {
                 lits.visit_body(&def.body);
+                if let Some(Stmt::Expr(e)) = def.body.first()
+                    && let Expr::StringLiteral(doc) = e.value.as_ref()
+                {
+                    for url in doc_urls(doc.value.to_str()) {
+                        if !documented_urls.contains(&url) {
+                            documented_urls.push(url);
+                        }
+                    }
+                }
                 // Module constants the function reads are boundaries too.
                 let module = env.module_of(&f).unwrap_or_default();
                 let mut names = Names(Vec::new(), Vec::new());
@@ -3914,7 +3967,7 @@ fn explore_round(
         }
     }
     if parses_urls {
-        lits.add_urls();
+        lits.add_urls(&documented_urls);
     }
     let mut dims: Vec<(String, &'static str, Vec<Value>)> = Vec::new();
     // Record parameters are explored field by field (`order.status`, ...),
@@ -5131,12 +5184,12 @@ fn confidence(
     } else if case.output_changed && !case.external && case.stubs.is_empty() {
         (
             Confidence::High,
-            "the returned value changed for these inputs, with no value made up for code outside the repository",
+            "what the function returns or leaves in its arguments changed for these inputs, with no value made up for code outside the repository",
         )
     } else if case.output_changed && !case.external {
         (
             Confidence::High,
-            "the returned value changed for these inputs and made-up results of calls outside the repository, with no question about those results",
+            "what the function returns or leaves in its arguments changed for these inputs, with made-up results of calls outside the repository but no question about those results",
         )
     } else if case.external {
         (

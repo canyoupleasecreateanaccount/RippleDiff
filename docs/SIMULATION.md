@@ -139,8 +139,11 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `normpath`, `isabs`), `os.fspath` and `os.sep`, `os.pathsep`,
   `os.linesep` and similar constants, with POSIX semantics: runs assume a
   POSIX system, the same for both snapshots. The levels of `logging`
-  (`logging.INFO` is 20) and common `errno` codes are the ints CPython has
-  on Linux.
+  (`logging.INFO` is 20), the `errno` codes and the `os.O_*` flags are the
+  ints CPython has on Linux x86-64. Another name of the standard library
+  written as a constant (`os.O_SOMETHING`, `socket.SO_X`) is a value from
+  outside, not a class; the few classes named that way (`uuid.UUID`,
+  `hmac.HMAC`, `smtplib.SMTP`, `ftplib.FTP`, ...) are classes.
 - `urllib.parse.urlsplit` and `urlparse` of text (with `scheme` and
   `allow_fragments`), `urlunsplit` and `urlunparse` of their parts, as
   CPython 3.13 splits: the result is a named tuple (`SplitResult`,
@@ -152,9 +155,11 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `0`), gives the empty bytes result. A bracketed (IPv6) or non-ASCII host
   is outside the subset, and a url from outside the analyzed code gives a
   value from outside, as before. Explore gives a parameter passed to
-  `urlsplit` or `urlparse` text only, and code that splits URLs the host
-  names it compares against as URLs too (`"api.example.com"` also as
-  `"https://api.example.com/"`).
+  `urlsplit` or `urlparse` text only, and code that splits URLs the URLs
+  its docstrings show (`qbittorrent+http://user:pw@127.0.0.1:8080`, at
+  most three), else `https://example.com/path?q=1` when the code has no
+  URL of its own, and the host names it compares against as URLs too
+  (`"api.example.com"` also as `"https://api.example.com/"`).
 - An attribute of an object assigned a value the run does not know is
   unknown only where something reads it (also through `getattr`, a call
   of it, or the object's repr, field equality or the run's result);
@@ -594,11 +599,21 @@ that stopped at its question run first with each answer, their other
 values unchanged, and only then new samples: a question asked deep in the
 code no longer takes the place of the cases that reach it.
 
-A function no analyzed code calls or names (a route, a hook) may leave
-its result in the dict, list or set it was given: each such argument is
-compared after the call too, and a difference makes the case a changed
-output with the assumption `the function leaves its argument 'payload'
-different: before ... vs after ...`.
+A function may leave its result in what it was given, as a route or a
+hook no analyzed code calls does in its `payload`: each dict, list, set
+or object of the analyzed code given as an argument is compared after
+the call too, and a difference makes the case a changed output with the
+assumption `the function leaves its argument 'payload' different: before
+... vs after ...`. For an object it names the attributes that differ
+(`self.n 2 vs 3`, at most three); an attribute only the new version sets
+does not count, since the old code cannot read it. That includes `self`:
+what `__init__` sets and what a method leaves in the object it runs on.
+When the two versions' constructors built `self` differently, a method
+is judged only on the attributes that were the same before it ran.
+Objects compare by what was assigned to them: an attribute only read
+from an object Explore made up for an input (`dep.page`) is no
+difference, and an object that keeps the one it belongs to
+(`AddHashes(self)`) differs only in what else it holds.
 
 Explore spends at most `--explore-seconds` (default 60) in all: when the
 time is up, no new function or stub round starts and the functions left
@@ -1139,8 +1154,8 @@ random and checked by hand against the source (PILOT.md, "Precision of
 findings"): of those rated high, 33 of 33 were real; medium 45 of 56 (80%);
 low 12 of 31 (39%). A changed case whose returned values print the same
 also has `difference`, which says where they differ: in what the function
-left in an argument (`self` after `__init__`), only in the order of a dict's
-keys, or in what the values hold.
+left in an argument (`self` after `__init__` or a method), only in the
+order of a dict's keys, or in what the values hold.
 
 The CLI line `Explore:` counts the changed cases by confidence and lists
 up to five functions with a finding above low; `summary.md` and the

@@ -641,9 +641,12 @@ struct SideOutcome {
     result: Option<Result<Val, String>>,
     /// See [`eval::RunResult::external_log`].
     external_log: Option<Vec<Value>>,
-    /// The dicts, lists and sets given as inputs, as the run left them
-    /// (`None`: what is in one is not known).
+    /// The dicts, lists, sets and objects given as inputs, as the run left
+    /// them (`None`: what is in one is not known).
     args_after: Vec<(String, Option<Value>)>,
+    /// The objects built for `{"new": ...}` inputs as the run started
+    /// (`None`: their state was not known then).
+    built_before: Vec<(String, Option<Value>)>,
 }
 
 impl SideOutcome {
@@ -669,6 +672,7 @@ impl SideOutcome {
             result: Some(Ok(None)),
             external_log: None,
             args_after: Vec::new(),
+            built_before: Vec::new(),
         }
     }
 }
@@ -742,6 +746,7 @@ fn run_side_unguarded(
             result: None,
             external_log: None,
             args_after: Vec::new(),
+            built_before: Vec::new(),
         });
     };
     let p = &def.parameters;
@@ -881,10 +886,11 @@ fn run_side_unguarded(
         Detail::Full => interp,
         Detail::Summary => interp.statuses_only(),
     };
-    // Dicts, lists and sets given as inputs: what the function leaves in
-    // them is compared too, as its result is (see `paired`). Not `*args`
-    // or `**kwargs`: the call makes those afresh, so the caller never sees
-    // what the function does to them.
+    // Dicts, lists, sets and objects given as inputs (`self` of a method
+    // or of `__init__`): what the function leaves in them is compared too,
+    // as its result is (see `paired`). Not objects from outside the
+    // analyzed code, and not `*args` or `**kwargs`: the call makes those
+    // afresh, so the caller never sees what the function does to them.
     let packed: BTreeSet<String> = p
         .vararg
         .iter()
@@ -898,13 +904,28 @@ fn run_side_unguarded(
             Some(v @ (Value::Dict(_) | Value::List(_) | Value::Set(..))) => {
                 Some((n.clone(), v.clone()))
             }
+            Some(v @ Value::Object(o))
+                if !crate::languages::python::value::is_external(&o.class) =>
+            {
+                Some((n.clone(), v.clone()))
+            }
             _ => None,
         })
         .collect();
-    let out = interp.run(&spec.entry, params);
+    let mut out = interp.run(&spec.entry, params);
     crate::languages::python::value::begin_run();
+    // The objects the run built for `{"new": ...}` inputs (`self`).
+    let (built, built_before): (Vec<_>, Vec<_>) = std::mem::take(&mut out.built)
+        .into_iter()
+        .filter(|(n, v, _)| {
+            !packed.contains(n)
+                && matches!(v, Value::Object(o) if !crate::languages::python::value::is_external(&o.class))
+        })
+        .map(|(n, v, start)| ((n.clone(), v), (n, start)))
+        .unzip();
     let args_after: Vec<(String, Option<Value>)> = given
         .into_iter()
+        .chain(built)
         .map(|(n, v)| {
             let known = crate::languages::python::value::poisoned_in(&v).is_none()
                 && crate::languages::python::value::measure(&v, eval::TRACE_VALUE_ITEMS).is_ok()
@@ -1048,6 +1069,7 @@ fn run_side_unguarded(
         result: Some(raw_result),
         external_log: out.external_log,
         args_after,
+        built_before,
     })
 }
 
@@ -1144,6 +1166,70 @@ fn holds_code(v: &Value, opaque: bool) -> bool {
         }
     }
     walk(v, opaque, 0, &mut Vec::new())
+}
+
+/// The attributes two objects of one class from the analyzed code differ
+/// in, with each version's value: set only in `b`, or set in both to values
+/// that differ. An attribute only `a` sets is not a change, as in
+/// `same_but_added_attrs`: the old code cannot read it. `None`: not two
+/// such objects.
+type AttrDiff = (String, Option<Value>, Option<Value>);
+fn differing_attrs(b: &Value, a: &Value) -> Option<Vec<AttrDiff>> {
+    let (Value::Object(x), Value::Object(y)) = (b, a) else {
+        return None;
+    };
+    if x.class != y.class || crate::languages::python::value::is_external(&x.class) {
+        return None;
+    }
+    use crate::languages::python::value::{address, assigned_attrs, same_but_added_attrs_within};
+    // What was assigned: an attribute only read from a made-up object
+    // (`dep.page` of an input built by Explore) is no change of it.
+    let (xs, ys) = (assigned_attrs(x), assigned_attrs(y));
+    // An attribute that holds the object itself (`AddHashes(self)` keeps
+    // its controller) differs only if something else in it does.
+    let outer = [(address(x), address(y))];
+    let mut out = Vec::new();
+    for (k, vx) in xs.iter() {
+        let vy = ys.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+        let differs = vy.is_none_or(|vy| {
+            compare(
+                Some((CellStatus::Value, Some(vx.clone()))),
+                Some((CellStatus::Value, Some(vy.clone()))),
+            )
+            .0 == Comparison3::Different
+                && same_but_added_attrs_within(vx, vy, &outer) == Some(false)
+        });
+        if differs {
+            out.push((k.clone(), Some(vx.clone()), vy.cloned()));
+        }
+    }
+    Some(out)
+}
+
+/// What differs between what each version left in an argument, for the
+/// finding's text: the differing attributes of an object, at most three.
+fn left_difference(name: &str, b: &Value, a: &Value, diffs: Option<&[AttrDiff]>) -> String {
+    if let Some(diffs) = diffs.filter(|d| !d.is_empty()) {
+        let show = |v: &Option<Value>| {
+            v.as_ref().map_or("(not set)".to_owned(), |v| {
+                let r = typed(v).repr;
+                match r.char_indices().nth(100) {
+                    Some((i, _)) => format!("{}...", &r[..i]),
+                    None => r,
+                }
+            })
+        };
+        let mut parts: Vec<String> = diffs
+            .iter()
+            .take(3)
+            .map(|(k, vx, vy)| format!("{name}.{k} {} vs {}", show(vx), show(vy)))
+            .collect();
+        if diffs.len() > 3 {
+            parts.push(format!("{} more", diffs.len() - 3));
+        }
+        return parts.join(", ");
+    }
+    format!("before {} vs after {}", typed(b).repr, typed(a).repr)
 }
 
 fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Comparison3, bool) {
@@ -1443,7 +1529,8 @@ fn paired(
 
     let mut assumptions = Vec::new();
     // A function that returned in both versions: what it left in the
-    // dicts, lists and sets it was given is part of what it gives back.
+    // dicts, lists, sets and objects it was given is part of what it gives
+    // back.
     if rc == Comparison3::Same
         && matches!(b.result, Some(Ok(Some(_))))
         && matches!(a.result, Some(Ok(Some(_))))
@@ -1455,16 +1542,59 @@ fn paired(
             let (Some(vb), Some(va)) = (vb, va) else {
                 continue;
             };
-            let (c, _) = compare(
-                Some((CellStatus::Value, Some(vb.clone()))),
-                Some((CellStatus::Value, Some(va.clone()))),
-            );
-            if c == Comparison3::Different {
+            // An object each version built differently (a changed
+            // constructor) differs before a method runs: what the method
+            // leaves in the attributes that differed then is not its own
+            // change. `__init__` itself sets them, so all count there.
+            let start = |s: &SideOutcome| {
+                s.built_before
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v.clone())
+            };
+            let skip: Vec<String> = match (start(&b), start(&a)) {
+                _ if spec.entry.ends_with(".__init__") => Vec::new(),
+                // Its state before the method ran is not known: what the
+                // method changed in it is not either.
+                (Some(None), _) | (_, Some(None)) => continue,
+                (Some(Some(sb)), Some(Some(sa))) => {
+                    match differing_attrs(&sb, &sa) {
+                        Some(d) => d.into_iter().map(|(k, _, _)| k).collect(),
+                        // Not objects of the analyzed code: compared whole
+                        // only if they were the same before.
+                        None if compare(
+                            Some((CellStatus::Value, Some(sb))),
+                            Some((CellStatus::Value, Some(sa))),
+                        )
+                        .0 != Comparison3::Same =>
+                        {
+                            continue;
+                        }
+                        None => Vec::new(),
+                    }
+                }
+                _ => Vec::new(),
+            };
+            let diffs = differing_attrs(vb, va).map(|d| {
+                d.into_iter()
+                    .filter(|(k, _, _)| !skip.contains(k))
+                    .collect::<Vec<_>>()
+            });
+            let differs = match &diffs {
+                Some(d) => !d.is_empty(),
+                None => {
+                    compare(
+                        Some((CellStatus::Value, Some(vb.clone()))),
+                        Some((CellStatus::Value, Some(va.clone()))),
+                    )
+                    .0 == Comparison3::Different
+                }
+            };
+            if differs {
                 rc = Comparison3::Different;
                 assumptions.push(format!(
-                    "the function leaves its argument '{name}' different: before {} vs after {}",
-                    typed(vb).repr,
-                    typed(va).repr
+                    "the function leaves its argument '{name}' different: {}",
+                    left_difference(name, vb, va, diffs.as_deref())
                 ));
             }
         }

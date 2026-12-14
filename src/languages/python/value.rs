@@ -1327,10 +1327,26 @@ impl Value {
     /// `MAX_DEPTH` stops the run; elsewhere the caller copies values
     /// [`measure`] accepted.
     pub fn deep_copy(&self) -> Value {
-        self.copy_with(&mut std::collections::HashMap::new(), 0)
+        self.copy_with(&mut std::collections::HashMap::new(), 0, false)
     }
 
-    fn copy_with(&self, memo: &mut std::collections::HashMap<usize, Value>, depth: usize) -> Value {
+    /// A copy of the value as it is now, for comparing it later (`self`
+    /// before a method runs), made without logging reads or spending the
+    /// run's budget: `None` when it holds state that is not known or more
+    /// than `budget` items.
+    pub fn snapshot(&self, budget: usize) -> Option<Value> {
+        if poisoned_in(self).is_some() || measure(self, budget).is_err() {
+            return None;
+        }
+        Some(self.copy_with(&mut std::collections::HashMap::new(), 0, true))
+    }
+
+    fn copy_with(
+        &self,
+        memo: &mut std::collections::HashMap<usize, Value>,
+        depth: usize,
+        quiet: bool,
+    ) -> Value {
         let key = match self {
             Value::List(l) => address(l),
             Value::Dict(d) => address(d),
@@ -1343,10 +1359,12 @@ impl Value {
             return v.clone();
         }
         if depth > MAX_DEPTH {
-            too_deep();
+            if !quiet {
+                too_deep();
+            }
             return Value::None;
         }
-        if !visit(1) {
+        if !quiet && !visit(1) {
             return Value::None;
         }
         let depth = depth + 1;
@@ -1354,10 +1372,9 @@ impl Value {
             Value::List(l) => {
                 let out = Value::list_of(l.kind, Vec::new());
                 memo.insert(key, out.clone());
-                let items: Vec<Value> = l
-                    .borrow()
+                let items: Vec<Value> = if quiet { l.quiet() } else { l.borrow() }
                     .iter()
-                    .map(|v| v.copy_with(memo, depth))
+                    .map(|v| v.copy_with(memo, depth, quiet))
                     .collect();
                 if let Value::List(cell) = &out {
                     *cell.borrow_mut() = items;
@@ -1367,10 +1384,14 @@ impl Value {
             Value::Dict(d) => {
                 let out = Value::dict_of(d.kind.clone(), Vec::new());
                 memo.insert(key, out.clone());
-                let pairs: Vec<(Value, Value)> = d
-                    .borrow()
+                let pairs: Vec<(Value, Value)> = if quiet { d.quiet() } else { d.borrow() }
                     .iter()
-                    .map(|(k, v)| (k.copy_with(memo, depth), v.copy_with(memo, depth)))
+                    .map(|(k, v)| {
+                        (
+                            k.copy_with(memo, depth, quiet),
+                            v.copy_with(memo, depth, quiet),
+                        )
+                    })
                     .collect();
                 if let Value::Dict(cell) = &out {
                     *cell.borrow_mut() = pairs;
@@ -1380,17 +1401,21 @@ impl Value {
             // Shared tuples and sets are copied once too: a tuple of
             // tuples built in a loop is small, its expansion is not.
             Value::Tuple(items) => {
-                let out = Value::tuple(items.iter().map(|v| v.copy_with(memo, depth)).collect());
+                let out = Value::tuple(
+                    items
+                        .iter()
+                        .map(|v| v.copy_with(memo, depth, quiet))
+                        .collect(),
+                );
                 memo.insert(key, out.clone());
                 out
             }
             Value::Set(items, frozen) => {
                 let out = Value::Set(
                     Rc::new(Tracked::new(
-                        items
-                            .borrow()
+                        if quiet { items.quiet() } else { items.borrow() }
                             .iter()
-                            .map(|v| v.copy_with(memo, depth))
+                            .map(|v| v.copy_with(memo, depth, quiet))
                             .collect(),
                     )),
                     *frozen,
@@ -1412,13 +1437,19 @@ impl Value {
                     custom: o.custom,
                 });
                 memo.insert(key, Value::Object(out.clone()));
-                let attrs: Vec<(String, Value)> = o
-                    .attrs
-                    .borrow()
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.copy_with(memo, depth)))
-                    .collect();
-                *out.attrs.borrow_mut() = attrs;
+                let attrs: Vec<(String, Value)> = if quiet {
+                    o.attrs.quiet()
+                } else {
+                    o.attrs.borrow()
+                }
+                .iter()
+                .map(|(k, v)| (k.clone(), v.copy_with(memo, depth, quiet)))
+                .collect();
+                if quiet {
+                    *out.attrs.quiet_mut() = attrs;
+                } else {
+                    *out.attrs.borrow_mut() = attrs;
+                }
                 Value::Object(out)
             }
             other => other.clone(),
@@ -3003,7 +3034,9 @@ pub fn same_known_parts(a: &Value, b: &Value) -> Option<bool> {
                 }
             }
             (Value::Object(x), Value::Object(y)) if x.class == y.class => {
-                let (x, y) = (x.attrs.borrow(), y.attrs.borrow());
+                // What was assigned: an attribute only read from a made-up
+                // object (`dep.page` of an input) is no change of it.
+                let (x, y) = (assigned_attrs(x), assigned_attrs(y));
                 if x.len() != y.len() {
                     out.0 = true;
                     return;
@@ -3044,6 +3077,17 @@ pub fn same_known_parts(a: &Value, b: &Value) -> Option<bool> {
 /// `same_known_parts`: `None` when the rest is equal but such a value may
 /// differ.
 pub fn same_but_added_attrs(before: &Value, after: &Value) -> Option<bool> {
+    same_but_added_attrs_within(before, after, &[])
+}
+
+/// [`same_but_added_attrs`] for values held by the objects `outer` (their
+/// addresses, before and after): a value that refers back to them is the
+/// same there, as they are compared on their own.
+pub fn same_but_added_attrs_within(
+    before: &Value,
+    after: &Value,
+    outer: &[(usize, usize)],
+) -> Option<bool> {
     fn all(items: impl Iterator<Item = Option<bool>>) -> Option<bool> {
         let mut out = Some(true);
         for r in items {
@@ -3055,29 +3099,41 @@ pub fn same_but_added_attrs(before: &Value, after: &Value) -> Option<bool> {
         }
         out
     }
-    fn walk(b: &Value, a: &Value, depth: usize) -> Option<bool> {
+    // `pairs`: the objects of the two versions being compared further up.
+    // Objects that refer back to them (`AddHashes(self)` keeps its
+    // controller) are the same there unless something else differs.
+    fn walk(b: &Value, a: &Value, depth: usize, pairs: &mut Vec<(usize, usize)>) -> Option<bool> {
         if depth > 32 {
             return same_known_parts(b, a);
         }
-        let seq = |x: &[Value], y: &[Value]| {
+        let seq = |x: &[Value], y: &[Value], pairs: &mut Vec<(usize, usize)>| {
             if x.len() != y.len() {
                 return Some(false);
             }
-            all(x.iter().zip(y).map(|(p, q)| walk(p, q, depth + 1)))
+            all(x.iter().zip(y).map(|(p, q)| walk(p, q, depth + 1, pairs)))
         };
         match (b, a) {
             (Value::Object(x), Value::Object(y))
                 if x.class == y.class && !is_external(&x.class) =>
             {
-                let (xa, ya) = (x.attrs.borrow(), y.attrs.borrow());
-                all(xa.iter().map(|(k, v)| {
+                let pair = (address(x), address(y));
+                if pairs.contains(&pair) {
+                    return Some(true);
+                }
+                pairs.push(pair);
+                let (xa, ya) = (assigned_attrs(x), assigned_attrs(y));
+                let out = all(xa.iter().map(|(k, v)| {
                     ya.iter()
                         .find(|(k2, _)| k2 == k)
-                        .map_or(Some(false), |(_, w)| walk(v, w, depth + 1))
-                }))
+                        .map_or(Some(false), |(_, w)| walk(v, w, depth + 1, pairs))
+                }));
+                pairs.pop();
+                out
             }
-            (Value::List(x), Value::List(y)) if x.kind == y.kind => seq(&x.borrow(), &y.borrow()),
-            (Value::Tuple(x), Value::Tuple(y)) => seq(x, y),
+            (Value::List(x), Value::List(y)) if x.kind == y.kind => {
+                seq(&x.borrow(), &y.borrow(), pairs)
+            }
+            (Value::Tuple(x), Value::Tuple(y)) => seq(x, y, pairs),
             (Value::Dict(x), Value::Dict(y)) => {
                 let (x, y) = (x.borrow(), y.borrow());
                 if x.len() != y.len()
@@ -3090,12 +3146,12 @@ pub fn same_but_added_attrs(before: &Value, after: &Value) -> Option<bool> {
                 all(x
                     .iter()
                     .zip(y.iter())
-                    .map(|((_, va), (_, vb))| walk(va, vb, depth + 1)))
+                    .map(|((_, va), (_, vb))| walk(va, vb, depth + 1, pairs)))
             }
             _ => same_known_parts(b, a),
         }
     }
-    walk(before, after, 0)
+    walk(before, after, 0, &mut outer.to_vec())
 }
 
 /// Class prefix of builtin exception instances (`except ValueError as e`).

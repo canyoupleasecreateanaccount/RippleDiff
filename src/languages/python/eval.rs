@@ -249,6 +249,11 @@ pub struct RunResult {
     /// `repr()` of the result when it holds objects whose repr the
     /// evaluator computes (a custom `__repr__`, an exception class).
     pub result_repr: Option<String>,
+    /// The objects built for `{"new": ...}` inputs, by parameter, and a
+    /// copy of each as the run started (`None`: its state was not known
+    /// then): what the entry leaves in them (`self` after a method) is
+    /// compared too.
+    pub built: Vec<(String, Value, Option<Value>)>,
 }
 
 type R<T> = Result<T, Abort>;
@@ -1639,6 +1644,7 @@ impl<'s> Interp<'s> {
         value::begin_run();
         // `{"new": ...}` inputs: build the object with its constructor.
         let mut ready = Vec::new();
+        let mut built = Vec::new();
         let mut failed = None;
         for (name, v, prov, reason) in params {
             if let Some(Value::New(n)) = &v {
@@ -1648,7 +1654,13 @@ impl<'s> Interp<'s> {
                     .map(|(k, x)| (k.clone(), Some(x.clone())))
                     .collect();
                 match self.construct(&n.class, Vec::new(), kwargs, 0) {
-                    Ok(obj) => ready.push((name, obj, prov, reason)),
+                    Ok(obj) => {
+                        if let Some(o @ Value::Object(_)) = &obj {
+                            let start = o.snapshot(TRACE_VALUE_ITEMS);
+                            built.push((name.clone(), o.clone(), start));
+                        }
+                        ready.push((name, obj, prov, reason));
+                    }
                     // The input does not exist in this version (a changed
                     // constructor, an abstract class): the entry never runs,
                     // so nothing about it is observed.
@@ -1812,6 +1824,7 @@ impl<'s> Interp<'s> {
             facts: self.facts,
             external_log: (!self.external_log_full).then_some(self.external_log),
             steps: self.steps + walked / 32,
+            built,
         }
     }
 
@@ -16211,6 +16224,125 @@ fn six_constant(full: &str) -> Option<Value> {
     })
 }
 
+/// The `os.O_*` flags of CPython on Linux x86-64 (the platform the
+/// simulation assumes, docs/SIMULATION.md).
+const OS_OPEN_FLAGS: &[(&str, i64)] = &[
+    ("O_RDONLY", 0),
+    ("O_WRONLY", 1),
+    ("O_RDWR", 2),
+    ("O_ACCMODE", 3),
+    ("O_CREAT", 64),
+    ("O_EXCL", 128),
+    ("O_NOCTTY", 256),
+    ("O_TRUNC", 512),
+    ("O_APPEND", 1024),
+    ("O_NONBLOCK", 2048),
+    ("O_NDELAY", 2048),
+    ("O_DSYNC", 4096),
+    ("O_ASYNC", 8192),
+    ("O_DIRECT", 16384),
+    ("O_LARGEFILE", 0),
+    ("O_DIRECTORY", 65536),
+    ("O_NOFOLLOW", 131072),
+    ("O_NOATIME", 262144),
+    ("O_CLOEXEC", 524288),
+    ("O_SYNC", 1052672),
+    ("O_FSYNC", 1052672),
+    ("O_RSYNC", 1052672),
+    ("O_PATH", 2097152),
+    ("O_TMPFILE", 4259840),
+];
+
+/// The `errno` codes of CPython on Linux.
+const ERRNO_CODES: &[(&str, i64)] = &[
+    ("EPERM", 1),
+    ("ENOENT", 2),
+    ("ESRCH", 3),
+    ("EINTR", 4),
+    ("EIO", 5),
+    ("ENXIO", 6),
+    ("E2BIG", 7),
+    ("ENOEXEC", 8),
+    ("EBADF", 9),
+    ("ECHILD", 10),
+    ("EAGAIN", 11),
+    ("EWOULDBLOCK", 11),
+    ("ENOMEM", 12),
+    ("EACCES", 13),
+    ("EFAULT", 14),
+    ("ENOTBLK", 15),
+    ("EBUSY", 16),
+    ("EEXIST", 17),
+    ("EXDEV", 18),
+    ("ENODEV", 19),
+    ("ENOTDIR", 20),
+    ("EISDIR", 21),
+    ("EINVAL", 22),
+    ("ENFILE", 23),
+    ("EMFILE", 24),
+    ("ENOTTY", 25),
+    ("ETXTBSY", 26),
+    ("EFBIG", 27),
+    ("ENOSPC", 28),
+    ("ESPIPE", 29),
+    ("EROFS", 30),
+    ("EMLINK", 31),
+    ("EPIPE", 32),
+    ("EDOM", 33),
+    ("ERANGE", 34),
+    ("EDEADLK", 35),
+    ("EDEADLOCK", 35),
+    ("ENAMETOOLONG", 36),
+    ("ENOLCK", 37),
+    ("ENOSYS", 38),
+    ("ENOTEMPTY", 39),
+    ("ELOOP", 40),
+    ("ENOMSG", 42),
+    ("EIDRM", 43),
+    ("ENODATA", 61),
+    ("ETIME", 62),
+    ("ENOLINK", 67),
+    ("EPROTO", 71),
+    ("EBADMSG", 74),
+    ("EOVERFLOW", 75),
+    ("EILSEQ", 84),
+    ("ENOTSOCK", 88),
+    ("EDESTADDRREQ", 89),
+    ("EMSGSIZE", 90),
+    ("EPROTOTYPE", 91),
+    ("ENOPROTOOPT", 92),
+    ("EPROTONOSUPPORT", 93),
+    ("ESOCKTNOSUPPORT", 94),
+    ("ENOTSUP", 95),
+    ("EOPNOTSUPP", 95),
+    ("EPFNOSUPPORT", 96),
+    ("EAFNOSUPPORT", 97),
+    ("EADDRINUSE", 98),
+    ("EADDRNOTAVAIL", 99),
+    ("ENETDOWN", 100),
+    ("ENETUNREACH", 101),
+    ("ENETRESET", 102),
+    ("ECONNABORTED", 103),
+    ("ECONNRESET", 104),
+    ("ENOBUFS", 105),
+    ("EISCONN", 106),
+    ("ENOTCONN", 107),
+    ("ESHUTDOWN", 108),
+    ("ETOOMANYREFS", 109),
+    ("ETIMEDOUT", 110),
+    ("ECONNREFUSED", 111),
+    ("EHOSTDOWN", 112),
+    ("EHOSTUNREACH", 113),
+    ("EALREADY", 114),
+    ("EINPROGRESS", 115),
+    ("ESTALE", 116),
+    ("EREMOTEIO", 121),
+    ("EDQUOT", 122),
+    ("ECANCELED", 125),
+    ("EOWNERDEAD", 130),
+    ("ENOTRECOVERABLE", 131),
+];
+
 pub(super) fn stdlib_constant(full: &str) -> Option<Value> {
     if let Some(v) = six_constant(full) {
         return Some(v);
@@ -16220,6 +16352,16 @@ pub(super) fn stdlib_constant(full: &str) -> Option<Value> {
     }
     if let Some(v) = signature::constant(full) {
         return Some(v);
+    }
+    if let Some(name) = full.strip_prefix("os.")
+        && let Some((_, v)) = OS_OPEN_FLAGS.iter().find(|(n, _)| *n == name)
+    {
+        return Some(Value::Int(*v));
+    }
+    if let Some(name) = full.strip_prefix("errno.")
+        && let Some((_, v)) = ERRNO_CODES.iter().find(|(n, _)| *n == name)
+    {
+        return Some(Value::Int(*v));
     }
     match full {
         "math.pi" => return Some(Value::Float(std::f64::consts::PI)),
@@ -16247,13 +16389,6 @@ pub(super) fn stdlib_constant(full: &str) -> Option<Value> {
         "os.SEEK_SET" | "io.SEEK_SET" => return Some(Value::Int(0)),
         "os.SEEK_CUR" | "io.SEEK_CUR" => return Some(Value::Int(1)),
         "os.SEEK_END" | "io.SEEK_END" => return Some(Value::Int(2)),
-        "os.O_RDONLY" => return Some(Value::Int(0)),
-        "os.O_WRONLY" => return Some(Value::Int(1)),
-        "os.O_RDWR" => return Some(Value::Int(2)),
-        "os.O_CREAT" => return Some(Value::Int(64)),
-        "os.O_EXCL" => return Some(Value::Int(128)),
-        "os.O_TRUNC" => return Some(Value::Int(512)),
-        "os.O_APPEND" => return Some(Value::Int(1024)),
         "os.F_OK" => return Some(Value::Int(0)),
         "os.X_OK" => return Some(Value::Int(1)),
         "os.W_OK" => return Some(Value::Int(2)),
@@ -16265,24 +16400,6 @@ pub(super) fn stdlib_constant(full: &str) -> Option<Value> {
         "logging.WARNING" | "logging.WARN" => return Some(Value::Int(30)),
         "logging.ERROR" => return Some(Value::Int(40)),
         "logging.CRITICAL" | "logging.FATAL" => return Some(Value::Int(50)),
-        "errno.EPERM" => return Some(Value::Int(1)),
-        "errno.ENOENT" => return Some(Value::Int(2)),
-        "errno.EINTR" => return Some(Value::Int(4)),
-        "errno.EIO" => return Some(Value::Int(5)),
-        "errno.EBADF" => return Some(Value::Int(9)),
-        "errno.EAGAIN" | "errno.EWOULDBLOCK" => return Some(Value::Int(11)),
-        "errno.EACCES" => return Some(Value::Int(13)),
-        "errno.EEXIST" => return Some(Value::Int(17)),
-        "errno.ENOTDIR" => return Some(Value::Int(20)),
-        "errno.EISDIR" => return Some(Value::Int(21)),
-        "errno.EINVAL" => return Some(Value::Int(22)),
-        "errno.ENOSPC" => return Some(Value::Int(28)),
-        "errno.EPIPE" => return Some(Value::Int(32)),
-        "errno.ENOTEMPTY" => return Some(Value::Int(39)),
-        "errno.EADDRINUSE" => return Some(Value::Int(98)),
-        "errno.ECONNRESET" => return Some(Value::Int(104)),
-        "errno.ETIMEDOUT" => return Some(Value::Int(110)),
-        "errno.ECONNREFUSED" => return Some(Value::Int(111)),
         "subprocess.PIPE" => return Some(Value::Int(-1)),
         "subprocess.STDOUT" => return Some(Value::Int(-2)),
         "subprocess.DEVNULL" => return Some(Value::Int(-3)),
@@ -18200,13 +18317,36 @@ fn find_lambda(root: AnyNodeRef<'_>, range: TextRange) -> Option<&ast::ExprLambd
 /// A class of the standard library that builtin values (str, int, list,
 /// bytes, ...) are never instances of: not in `typing`, `numbers`, `abc`,
 /// `types`, `enum`, `collections.abc` (registrations and subclass hooks
-/// decide those), nor a builtin.
+/// decide those), nor a builtin. A name written as a constant
+/// (`os.O_DIRECTORY`, `errno.ELOOP`, `socket.AF_INET`) is not a class,
+/// except the few classes named that way (`uuid.UUID`, `smtplib.SMTP`).
 fn foreign_stdlib_class(full: &str) -> bool {
     let Some((module, name)) = full.rsplit_once('.') else {
         return false;
     };
     let top = module.split('.').next().unwrap_or(module);
+    let constant = name
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && !matches!(
+            name,
+            "UUID"
+                | "HMAC"
+                | "CDLL"
+                | "SMTP"
+                | "SMTP_SSL"
+                | "LMTP"
+                | "FTP"
+                | "FTP_TLS"
+                | "POP3"
+                | "POP3_SSL"
+                | "IMAP4"
+                | "IMAP4_SSL"
+                | "NNTP"
+                | "NNTP_SSL"
+        );
     name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && !constant
         && super::stdlib_names::STDLIB_MODULES.contains(&top)
         && !matches!(
             top,

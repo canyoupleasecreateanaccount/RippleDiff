@@ -9183,6 +9183,145 @@ fn methods_resolved_on_made_up_inputs_run() {
     assert!(entry.to_string().contains("needs an object"), "{entry}");
 }
 
+/// `os.O_*` flags and `errno` codes are the ints of CPython on Linux; a
+/// constant-style name of the standard library without a model is a value
+/// from outside, not a class (`int | <class>` made up a `TypeError`).
+#[test]
+fn stdlib_constants_are_ints_not_classes() {
+    let before = "import errno\nimport os\n\n\ndef flags(n: int):\n    return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, n * 2\n\n\ndef kind():\n    return errno.ELOOP == 40, errno.ENAMETOOLONG, 'loop'\n\n\ndef other(n: int):\n    return os.O_SOMETHING_NEW | n\n";
+    let after = before
+        .replace("n * 2", "n * 3")
+        .replace("'loop'", "'too deep'")
+        .replace("O_SOMETHING_NEW | n", "O_SOMETHING_NEW | n | 1");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.flags");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let case = &entry["cases"][0];
+    let n: i64 = case["inputs"]["n"]["repr"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        case["before"]["result"]["repr"],
+        format!("({}, {})", 65536 | 131072 | 524288, n * 2).as_str(),
+        "{case}"
+    );
+    let entry = explored(out.path(), "m.kind");
+    assert_eq!(
+        entry["cases"][0]["before"]["result"]["repr"], "(True, 36, 'loop')",
+        "{entry}"
+    );
+    let entry = explored(out.path(), "m.other");
+    let text = entry.to_string();
+    assert!(!text.contains("'type'"), "{entry}");
+    assert_eq!(entry["counts"]["error_changed"], 0, "{entry}");
+}
+
+/// Code that splits a URL gets URL inputs: the ones its docstring shows,
+/// else a plain `https://` one, so that the split has a scheme and a host.
+#[test]
+fn url_inputs_for_code_that_splits_urls() {
+    let before = "from urllib.parse import urlparse\n\n\ndef parse(url: str):\n    \"\"\"Parse a client URL.\n\n    Formats:\n    - qbittorrent+http://user:pw@127.0.0.1:8080\n    - deluge://127.0.0.1:58664\n    \"\"\"\n    p = urlparse(url)\n    if not p.scheme:\n        raise ValueError('URL must have a scheme')\n    client = p.scheme.split('+')[0]\n    if client not in ('qbittorrent', 'deluge'):\n        raise ValueError('unsupported')\n    return client, p.hostname, p.port\n\n\ndef base(url: str):\n    p = urlparse(url)\n    if p.scheme not in ('http', 'https'):\n        raise SystemExit('must be http(s)')\n    return p.netloc\n";
+    let after = before
+        .replace(
+            "return client, p.hostname, p.port",
+            "return client, p.hostname, p.port, p.path",
+        )
+        .replace("return p.netloc", "return p.netloc + p.path");
+    let out = explore_ok(before, &after);
+    for name in ["m.parse", "m.base"] {
+        let entry = explored(out.path(), name);
+        assert!(
+            entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{entry}"
+        );
+    }
+}
+
+/// What a method or `__init__` leaves in `self` is compared: a method that
+/// changes what it sets is a change even when it returns `None`. Attributes
+/// the two versions' constructors already set differently are not the
+/// method's change.
+#[test]
+fn what_methods_leave_in_self_is_compared() {
+    let before = "class C:\n    def __init__(self, n: int, mode: bool = True):\n        self.n = n\n        self.mode = mode\n\n    def bump(self, v: int):\n        self.n = self.n + v\n\n    def keep(self, v: int):\n        self.last = v\n\n\nclass D:\n    def __init__(self, n: int):\n        self.n = n\n";
+    let after = before
+        .replace("mode: bool = True", "kind: str = \"train\"")
+        .replace("self.mode = mode", "self.kind = kind")
+        .replace("self.n + v\n", "self.n + v + 1\n")
+        .replace("self.last = v", "last = v\n        self.last = last")
+        .replace("self.n = n\n", "self.n = n * 2\n");
+    let out = explore_ok(before, &after);
+    for (name, attr) in [
+        ("m.C.bump", "self.n "),
+        ("m.D.__init__", "self.n "),
+        ("m.C.__init__", "self.mode "),
+    ] {
+        let entry = explored(out.path(), name);
+        assert!(
+            entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+            "{entry}"
+        );
+        let case = entry["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["output_changed"] == true)
+            .unwrap();
+        let text = case["difference"].as_str().unwrap();
+        assert!(
+            text.contains("leaves its argument 'self' different") && text.contains(attr),
+            "{case}"
+        );
+    }
+    let keep = explored(out.path(), "m.C.keep");
+    assert_eq!(keep["counts"]["output_changed"], 0, "{keep}");
+}
+
+/// An object that keeps the one being built (`Feat(self)`) is not
+/// different for an attribute only the new version sets: only what else
+/// differs counts.
+#[test]
+fn objects_that_refer_back_compare_by_what_else_differs() {
+    let before = "class Feat:\n    def __init__(self, controller):\n        self._controller = controller\n        self._x = None\n\n\nclass Plain:\n    def __init__(self):\n        self.v = 1\n\n\nclass Ctl:\n    def __init__(self):\n        self.a = Plain()\n        self.feat = Feat(self)\n        self._all = [self.a, self.feat]\n";
+    let after = before.replace(
+        "        self.a = Plain()\n        self.feat = Feat(self)\n",
+        "        self.feat = Feat(self)\n        self.c = Plain()\n        self.a = Plain()\n",
+    );
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.Ctl.__init__");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    let listed = after.replace("[self.a, self.feat]", "[self.feat, self.a, self.c]");
+    let out = explore_ok(before, &listed);
+    let entry = explored(out.path(), "m.Ctl.__init__");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    let text = entry["cases"][0]["difference"].as_str().unwrap();
+    assert!(
+        text.contains("self._all ") && !text.contains("self.feat "),
+        "{text}"
+    );
+}
+
+/// A method on an object whose `__init__` stopped after giving one of its
+/// lists away runs as before: keeping `self` as it was for the comparison
+/// does not read that list, whose state is not known.
+#[test]
+fn methods_on_objects_with_unknown_state_stay_known() {
+    let before = "class Store:\n    def __init__(self, path: str):\n        self.rows = []\n        _load(path, self.rows)\n\n    def double(self, n: int):\n        return n * 2\n\n\ndef _load(path, rows):\n    for name in dir(path):\n        rows.append(name)\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.Store.double");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
 /// `isinstance(x, IntEnum)` is true for a member of a class built on
 /// `IntEnum` only, not for an int or a member of an `(int, Enum)` class.
 #[test]

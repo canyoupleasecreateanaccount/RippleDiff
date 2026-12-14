@@ -806,6 +806,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let mut written_in: BTreeSet<&str> = BTreeSet::new();
     let mut written = 0usize;
     let mut written_out_of_scope = 0usize;
+    // Why the flow does not follow them, with the number of places.
+    let mut gaps: BTreeMap<value::WriteGap, usize> = BTreeMap::new();
     let mut by_name = 0usize;
     // A place both versions have counts once.
     let after_of: BTreeMap<&str, &str> = node_matches
@@ -854,6 +856,10 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 Some(n) => {
                     written += 1;
                     written_in.insert(n.function.as_str());
+                    let kind = snap.flow.escape_kinds.get(id).copied();
+                    *gaps
+                        .entry(kind.unwrap_or(value::WriteGap::OtherObject))
+                        .or_default() += 1;
                 }
                 None => written += 1,
             }
@@ -871,11 +877,19 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let mut notes = coverage.notes.clone();
     if written > 0 {
         let names: Vec<&str> = written_in.iter().take(5).copied().collect();
+        // Most places first.
+        let mut kinds: Vec<(value::WriteGap, usize)> = gaps.into_iter().collect();
+        kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let kinds: Vec<String> = kinds
+            .iter()
+            .map(|(k, n)| format!("{n} {}", k.describe()))
+            .collect();
         reasons.push(format!(
-            "changed values are written to an attribute, an item or a global name at {written} place(s) in {} function(s) ({}{}), and the flow does not follow them from there",
+            "changed values are written to an attribute, an item or a global name at {written} place(s) in {} function(s) ({}{}), and the flow does not follow them from there: {}",
             written_in.len(),
             names.join(", "),
-            if written_in.len() > 5 { ", ..." } else { "" }
+            if written_in.len() > 5 { ", ..." } else { "" },
+            kinds.join(", ")
         ));
     }
     if by_name > 0 {

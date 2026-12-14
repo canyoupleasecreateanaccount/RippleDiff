@@ -30,7 +30,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 use super::ParsedModule;
 use super::paths::find_path;
-use crate::analysis::value::HeldWrite;
+use crate::analysis::value::{HeldWrite, WriteGap};
 use crate::model::Span;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -87,6 +87,9 @@ pub struct FunctionFlow {
     /// Value nodes written to an attribute or item: a value that reaches
     /// one goes on in state the flow does not follow.
     pub escapes: BTreeSet<String>,
+    /// Why, for those of `escapes` that are not into another object
+    /// (`WriteGap::OtherObject`).
+    pub escape_kinds: BTreeMap<String, WriteGap>,
     /// Writes into attributes of the first parameter (`self.total = v`) or
     /// into the objects they hold (`self.items[k] = v`,
     /// `self.items.append(v)`), for linking them to the reads of the
@@ -108,7 +111,8 @@ pub struct FunctionFlow {
     pub added_writes: BTreeSet<String>,
     /// Arguments (call node, slot) that are the name of an object no other
     /// code holds a reference to before the call: a container the function
-    /// made, or the object a parameter gives (with the parameter node).
+    /// made, or the object a parameter gives (with the parameter node); or
+    /// a new container made in the argument itself (`f({"k": v})`).
     pub owned_args: BTreeMap<(String, String), Option<String>>,
     /// Arguments (call node, slot) that give the object an attribute or a
     /// module-level name holds, or an object in it (`fill(self.store, n)`,
@@ -1315,6 +1319,10 @@ impl<'a> Builder<'a> {
                         && let Some(param) = self.owned_arg(n.id.as_str(), state)
                     {
                         self.flow.owned_args.insert((id.clone(), slot), param);
+                    } else if slot != "receiver" && fresh_kind(a).is_some() {
+                        // `send({"cmd": c, **params})`: a new container only
+                        // the callee holds.
+                        self.flow.owned_args.insert((id.clone(), slot), None);
                     } else if let Some(o) = self.held_arg(a, state) {
                         self.flow.attr_args.insert((id.clone(), slot), o);
                     }
@@ -2595,6 +2603,9 @@ impl<'a> Builder<'a> {
                             if self.outer.contains(name) {
                                 self.flow.incomplete.insert(GLOBAL_WRITE.into());
                                 self.flow.escapes.insert(subject.clone());
+                                self.flow
+                                    .escape_kinds
+                                    .insert(subject.clone(), WriteGap::Enclosing);
                             }
                             cs.insert(name.to_owned(), BTreeSet::from([subject.clone()]));
                             cs.remove(&kept_key(name));

@@ -35,6 +35,66 @@ pub struct FlowLink {
     pub resolution: Resolution,
 }
 
+/// Why the flow does not follow a write of a value (see
+/// `FlowGraph::escapes`): what its readers may be that the flow cannot see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WriteGap {
+    /// Into an object the code got some other way (`f()[k] = v`,
+    /// `rows[i][k] = v` on an object from elsewhere).
+    OtherObject,
+    /// Into what a call returned, which may be an object other code holds.
+    CallResult,
+    /// Into the object a parameter gives, when a caller passes an object
+    /// from elsewhere or not every caller is known.
+    Parameter,
+    /// Into a module-level name read in a way the flow does not see
+    /// (through the module, `globals()`, at module level) or that may hold
+    /// an object from elsewhere.
+    ModuleName,
+    /// Into a name of an enclosing function read in a way the flow does
+    /// not see.
+    Enclosing,
+    /// An attribute also read outside functions (at module level, in a
+    /// class body) or where the flow does not record reads.
+    ReadElsewhere,
+    /// An attribute read through other objects more often than the flow
+    /// follows (by its name alone, more than 20 times).
+    ManyReaders,
+    /// An attribute in code that reads attributes by a computed name
+    /// (`getattr(obj, name)`) the flow does not follow.
+    ComputedName,
+    /// A dunder attribute (`__dict__`, `__class__`).
+    Dunder,
+    /// The object an attribute holds, or an object in it, which other code
+    /// may hold too.
+    SharedObject,
+    /// A property, whose setter or getter may run code.
+    Property,
+    /// An attribute of a class with attribute hooks (`__getattr__`,
+    /// `__setattr__`) or one read by computed name.
+    AttributeHooks,
+}
+
+impl WriteGap {
+    /// What the writes of this kind are, in a sentence's middle.
+    pub fn describe(self) -> &'static str {
+        match self {
+            WriteGap::OtherObject => "into objects the code got from elsewhere",
+            WriteGap::CallResult => "into what a call returned",
+            WriteGap::Parameter => "into a parameter's object a caller got from elsewhere",
+            WriteGap::ModuleName => "into module-level names read in ways the flow does not see",
+            WriteGap::Enclosing => "into names of an enclosing function",
+            WriteGap::ReadElsewhere => "to attributes also read outside functions",
+            WriteGap::ManyReaders => "to attributes read through many other objects",
+            WriteGap::ComputedName => "to attributes where code reads attributes by computed name",
+            WriteGap::Dunder => "to dunder attributes",
+            WriteGap::SharedObject => "into objects attributes hold that other code may hold too",
+            WriteGap::Property => "to properties",
+            WriteGap::AttributeHooks => "to attributes of classes with attribute hooks",
+        }
+    }
+}
+
 /// An item store into what calls returned (`d = f(x)`, `d[k] = v`).
 #[derive(Debug, Clone, Default)]
 pub struct HeldWrite {
@@ -62,6 +122,9 @@ pub struct FlowGraph {
     /// Value nodes written to an attribute or item (see `FunctionFlow`).
     #[serde(skip)]
     pub escapes: BTreeSet<String>,
+    /// Why the flow does not follow each of `escapes`, where known.
+    #[serde(skip)]
+    pub escape_kinds: BTreeMap<String, WriteGap>,
     /// Value nodes written to an attribute that are followed to every read
     /// of an attribute of that name: the object's class is not known, or
     /// code outside the analyzed code may read the attribute too.
@@ -104,6 +167,12 @@ pub fn span_contains(outer: &Span, inner: &Span) -> bool {
 }
 
 impl FlowGraph {
+    /// Adds `node` to `escapes`, for the first reason given.
+    pub fn escape(&mut self, node: String, kind: WriteGap) {
+        self.escape_kinds.entry(node.clone()).or_insert(kind);
+        self.escapes.insert(node);
+    }
+
     /// The nodes of one function, in id order. Simulation asks this for
     /// every run, so the grouping is computed once.
     pub fn nodes_of<'g>(

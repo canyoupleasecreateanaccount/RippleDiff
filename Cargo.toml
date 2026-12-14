@@ -18,7 +18,7 @@ required-features = ["cli"]
 default = ["cli"]
 # The command-line tool: Git snapshots, PyCG call graph, reports. Without it
 # the library builds for wasm32 (simulation of a slice bundle only).
-cli = ["dep:pycg-analysis", "dep:clap", "dep:tempfile", "dep:ctrlc", "dep:regex", "dep:yaml-rust2"]
+cli = ["dep:pycg-analysis", "dep:clap", "dep:tempfile", "dep:ctrlc", "dep:regex", "dep:yaml-rust2", "dep:flate2"]
 
 [lib]
 name = "ripplediff"
@@ -48,6 +48,8 @@ regex = { version = "1", optional = true }
 # YAML of changed deployment configuration; read as parser events, aliases
 # not expanded. Without `encoding` (UTF-8 text only).
 yaml-rust2 = { version = "0.13", optional = true, default-features = false }
+# Entries of the call graph cache (`--cache-dir`) are gzipped JSON.
+flate2 = { version = "1", optional = true, default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 tempfile = "3"

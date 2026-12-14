@@ -9158,6 +9158,31 @@ fn methods_resolved_on_outside_values_run() {
     assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
 }
 
+/// The same for an input Explore made up (`packer`, a parameter with no
+/// annotation that callers give a `Packer`): the one method the call
+/// graph found runs on it.
+#[test]
+fn methods_resolved_on_made_up_inputs_run() {
+    let before = "class Packer:\n    def __init__(self):\n        self.base = 1\n\n    def make(self, n):\n        if n > 10:\n            return n * 2\n        return n\n\n\ndef build(packer, n: int):\n    return packer.make(n) + 1\n\n\ndef main():\n    return build(Packer(), 3)\n";
+    let after = before.replace("n * 2", "n * 3");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.build");
+    let text = entry.to_string();
+    assert!(!text.contains("needs an object"), "{entry}");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    // A method a subclass from elsewhere fills in (it only raises) does
+    // not run on such an input: real callers never reach its error.
+    let before = "class Validator:\n    def check(self, n):\n        \"\"\"Subclasses implement this.\"\"\"\n        raise NotImplementedError('implement check')\n\n\ndef build(validator, n: int):\n    return validator.check(n) + 1\n\n\ndef main():\n    return build(Validator(), 3)\n";
+    let after = before.replace("'implement check'", "'Validator.check is missing'");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.build");
+    let c = &entry["counts"];
+    assert_eq!(c["error_changed"], 0, "{entry}");
+    assert!(entry.to_string().contains("needs an object"), "{entry}");
+}
+
 /// `isinstance(x, IntEnum)` is true for a member of a class built on
 /// `IntEnum` only, not for an int or a member of an `(int, Enum)` class.
 #[test]
@@ -12087,6 +12112,30 @@ fn writes_into_parameters_are_followed_back_to_the_callers() {
         nodes.iter().any(|n| n.0 == "RETURN" && n.1 == "m.local"),
         "{nodes:?}"
     );
+    // A new container made in the argument (`send({"cmd": c, **extra})`):
+    // only the callee holds it, whatever it writes into it.
+    let fresh = |k: i32, arg: &str| {
+        format!(
+            "def predict(n):\n    return n + {k}\n\n\ndef send(payload, n):\n    payload['v'] = predict(n)\n    return len(payload)\n\n\ndef run(n, extra):\n    return send({arg}, n)\n"
+        )
+    };
+    for arg in [
+        "{'cmd': 1, **extra}",
+        "{\n        'cmd': 1,\n    }",
+        "dict(extra)",
+        "[x for x in extra]",
+    ] {
+        let r = static_report(&fresh(1, arg), &fresh(2, arg));
+        let c = &r["completeness"];
+        assert_eq!(c["static_status"], "complete", "{arg}: {c}");
+    }
+    // An object in one the caller got from elsewhere still is not.
+    let r = static_report(&fresh(1, "extra['p']"), &fresh(2, "extra['p']"));
+    assert_eq!(
+        r["completeness"]["static_status"], "partial",
+        "{}",
+        r["completeness"]
+    );
 }
 
 /// Writes into an object in an attribute's or a name's object
@@ -12592,6 +12641,12 @@ fn threads_and_the_call_graph_cache_do_not_change_the_report() {
     assert_eq!(run("cold", &cache_flag), one);
     let entries = std::fs::read_dir(&cache).unwrap().count();
     assert_eq!(entries, 2, "one call graph per commit");
+    // Each entry is gzipped JSON.
+    for e in std::fs::read_dir(&cache).unwrap() {
+        let path = e.unwrap().path();
+        assert!(path.to_string_lossy().ends_with(".json.gz"), "{path:?}");
+        assert_eq!(std::fs::read(&path).unwrap()[..2], [0x1f, 0x8b], "{path:?}");
+    }
     assert_eq!(run("warm", &cache_flag), one);
     assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
 }
@@ -12821,6 +12876,103 @@ fn an_interrupted_run_removes_its_temporary_directories() {
         .map(|e| e.unwrap().path())
         .collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// A run killed outright (`SIGKILL`, out of memory) leaves its temporary
+/// directories; the next run removes them, as their lock is free, and
+/// keeps those of a run still going, whose lock is held.
+#[test]
+fn the_next_run_removes_directories_a_killed_run_left() {
+    let repo = Repo::new();
+    let module = |i: usize, k: usize| {
+        format!(
+            "from pkg.m{j} import f{j}\n\n\ndef f{i}(x):\n    return f{j}(x) + {k}\n",
+            j = (i + 1) % 1500
+        )
+    };
+    for i in 0..1500 {
+        repo.write(&format!("pkg/m{i}.py"), &module(i, 1));
+    }
+    repo.write("pkg/__init__.py", "");
+    repo.commit("before");
+    repo.write("pkg/m0.py", &module(0, 2));
+    repo.commit("after");
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let start = |report: &str| {
+        Command::new(BIN)
+            .args(["analyze", "--base", "HEAD~1", "--head", "HEAD", "--repo"])
+            .arg(repo.path())
+            .arg("--out")
+            .arg(out.path().join(report))
+            .env("TMPDIR", tmp.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("run ripplediff")
+    };
+    let dirs = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect()
+    };
+    let wait_for_dir = |child: &mut std::process::Child, known: &[std::path::PathBuf]| {
+        let t = std::time::Instant::now();
+        loop {
+            let new: Vec<_> = dirs().into_iter().filter(|d| !known.contains(d)).collect();
+            if !new.is_empty() {
+                return new;
+            }
+            assert!(child.try_wait().unwrap().is_none(), "the run ended first");
+            assert!(t.elapsed() < std::time::Duration::from_secs(120));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let mut killed = start("killed");
+    let left = wait_for_dir(&mut killed, &[]);
+    // Killed once it holds the lock of its directory.
+    let t = std::time::Instant::now();
+    while !left.iter().all(|d| d.join(".ripplediff-lock").exists()) {
+        assert!(t.elapsed() < std::time::Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    assert!(left.iter().all(|d| d.exists()), "{left:?}");
+    // A run still going: its lock is held (here by the test).
+    let live = tmp.path().join("ripplediff-live");
+    std::fs::create_dir(&live).unwrap();
+    let lock = std::fs::File::create(live.join(".ripplediff-lock")).unwrap();
+    lock.lock().unwrap();
+    let next = analyze_in(&repo, &out.path().join("next"), tmp.path());
+    assert!(
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+    assert!(left.iter().all(|d| !d.exists()), "{left:?}");
+    assert!(live.exists());
+    drop(lock);
+}
+
+fn analyze_in(repo: &Repo, out: &std::path::Path, tmp: &std::path::Path) -> std::process::Output {
+    Command::new(BIN)
+        .args([
+            "analyze",
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--no-html",
+            "--repo",
+        ])
+        .arg(repo.path())
+        .arg("--out")
+        .arg(out)
+        .env("TMPDIR", tmp)
+        .output()
+        .expect("run ripplediff")
 }
 
 /// `except X, e:` binds the exception in Python 2 only (Python 3 rejects

@@ -44,7 +44,7 @@ use ruff_python_ast::{AnyNodeRef, ModModule, Stmt};
 use ruff_source_file::{LineIndex, OneIndexed};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use crate::analysis::value::{FlowGraph, FlowLink, FlowNodeInfo};
+use crate::analysis::value::{FlowGraph, FlowLink, FlowNodeInfo, WriteGap};
 use crate::model::{
     Callsite, Counts, Diagnostic, Edge, EdgeKind, Node, NodeKind, Resolution, Severity,
     SnapshotGraph, Span, UnresolvedCall,
@@ -100,6 +100,10 @@ pub struct PythonSnapshot {
     pub callables: BTreeMap<String, Callable>,
     pub diagnostics: Vec<Diagnostic>,
     pub counts: Counts,
+    /// What runs of the evaluator found about the code alone (see
+    /// `mutation::SharedMutations`), and the names each module binds.
+    pub(crate) mutations: mutation::SharedMutations,
+    pub(crate) module_bindings: eval::ModuleBindings,
 }
 
 /// Explore threads share the two snapshots (`cli::explore_entries`).
@@ -2327,6 +2331,8 @@ pub fn analyze(
         callables,
         diagnostics,
         counts,
+        mutations: Default::default(),
+        module_bindings: Default::default(),
     })
 }
 
@@ -2405,6 +2411,12 @@ impl eval::SimEnv for PythonSnapshot {
     }
     fn parsed_module(&self, name: &str) -> Option<&ParsedModule> {
         self.modules.get(name)
+    }
+    fn mutations(&self) -> Option<&mutation::SharedMutations> {
+        Some(&self.mutations)
+    }
+    fn module_bindings(&self) -> Option<&eval::ModuleBindings> {
+        Some(&self.module_bindings)
     }
 }
 
@@ -2742,7 +2754,14 @@ fn build_flow(
             g.incomplete
                 .insert(scope.symbol.clone(), f.incomplete.clone());
         }
-        g.escapes.extend(f.escapes.iter().cloned());
+        for e in &f.escapes {
+            let kind = f
+                .escape_kinds
+                .get(e)
+                .copied()
+                .unwrap_or(WriteGap::OtherObject);
+            g.escape(e.clone(), kind);
+        }
         g.param_writes.append(&mut f.param_writes);
         g.added_writes.append(&mut f.added_writes);
         g.held_writes.append(&mut f.held_writes);
@@ -2843,6 +2862,17 @@ fn build_flow(
                 .is_some_and(|n| n.kind == NodeKind::Callsite)
         {
             slots.entry(l.to.clone()).or_default().insert(s.clone());
+        }
+    }
+    // A new container made in the argument (`f({"k": 1})`) may have no
+    // definition flowing into the call: its slot still binds the parameter,
+    // so that writes into it are followed back (see `param_write_back`).
+    for (call, slot) in g.owned_args.keys() {
+        if g.nodes
+            .get(call)
+            .is_some_and(|n| n.kind == NodeKind::Callsite)
+        {
+            slots.entry(call.clone()).or_default().insert(slot.clone());
         }
     }
     let mut linked = std::collections::BTreeSet::new();
@@ -3097,7 +3127,9 @@ fn held_writes(
                 .or_default()
                 .insert(flow::ATTRIBUTE_WRITE.into());
         }
-        g.escapes.extend(h.values);
+        for v in h.values {
+            g.escape(v, WriteGap::CallResult);
+        }
         stopped.insert(h.write);
     }
     if !stopped.is_empty() {
@@ -3352,7 +3384,7 @@ fn param_write_back(
                 .or_default()
                 .insert(flow::ATTRIBUTE_WRITE.into());
         }
-        g.escapes.insert(w);
+        g.escape(w, WriteGap::Parameter);
     }
 }
 
@@ -4183,7 +4215,34 @@ fn self_attributes(
                 // callers (see `param_write_back`).
                 g.param_writes.push((w.node.clone(), p.clone()));
             } else if w.assigned {
-                g.escapes.insert(w.node.clone());
+                // The first condition of `common`, then of `by_name`, that
+                // does not hold.
+                let kind = if w.into == flow::WriteInto::Nested
+                    && !sharing.as_ref().is_some_and(|s| s.attr_ok(attr, w.depth))
+                {
+                    WriteGap::SharedObject
+                } else if dunder {
+                    WriteGap::Dunder
+                } else if !(dynamic_followed
+                    || (!sites.dynamic_all && (private || !sites.dynamic_named)))
+                {
+                    WriteGap::ComputedName
+                } else if w.into != flow::WriteInto::Attribute && sites.shared.contains(attr) {
+                    WriteGap::SharedObject
+                } else if other_reads > MAX_OTHER_READS {
+                    WriteGap::ManyReaders
+                } else if !common {
+                    WriteGap::ReadElsewhere
+                } else if other_reads > MAX_OTHER_READS_BY_NAME {
+                    WriteGap::ManyReaders
+                } else if all_properties.contains(attr) && w.into != flow::WriteInto::Attribute {
+                    WriteGap::Property
+                } else if w.into != flow::WriteInto::Attribute && !sites.stored.contains(attr) {
+                    WriteGap::SharedObject
+                } else {
+                    WriteGap::AttributeHooks
+                };
+                g.escape(w.node.clone(), kind);
                 still_written.insert(m.symbol.as_str());
             }
         }
@@ -4522,7 +4581,7 @@ fn nonlocal_links(g: &mut FlowGraph, uses: &GlobalUses) {
                 .position(|e| uses.locals.get(e).is_some_and(|l| l.contains(name)));
             let readers = owner.and_then(|i| nonlocal_readers(uses, &enclosing[i], name));
             let Some(readers) = readers else {
-                g.escapes.insert(node.clone());
+                g.escape(node.clone(), WriteGap::Enclosing);
                 g.incomplete
                     .entry(symbol.clone())
                     .or_default()
@@ -5150,7 +5209,7 @@ fn global_links(
             });
             let Some(t) = followed else {
                 if w.assigned {
-                    g.escapes.insert(w.node.clone());
+                    g.escape(w.node.clone(), WriteGap::ModuleName);
                     g.incomplete.entry(symbol.clone()).or_default().insert(
                         if w.rebind {
                             flow::GLOBAL_WRITE

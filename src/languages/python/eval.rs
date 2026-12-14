@@ -59,7 +59,20 @@ pub trait SimEnv {
     fn module_of(&self, symbol: &str) -> Option<&str>;
     /// A parsed module by dotted name.
     fn parsed_module(&self, name: &str) -> Option<&ParsedModule>;
+    /// What runs on this snapshot found out about the code alone, kept for
+    /// the next runs.
+    fn mutations(&self) -> Option<&super::mutation::SharedMutations> {
+        None
+    }
+    fn module_bindings(&self) -> Option<&ModuleBindings> {
+        None
+    }
 }
+
+/// Names each module binds (`module_bindings`), by module path, for the
+/// runs on one snapshot.
+pub type ModuleBindings =
+    std::sync::Mutex<HashMap<String, Option<std::sync::Arc<std::collections::HashSet<String>>>>>;
 
 /// Builtins and methods the evaluator computes itself (never stubbed by
 /// exploration or suggested as stubs in the report).
@@ -450,7 +463,7 @@ pub struct Interp<'s> {
     module_init: std::collections::HashSet<String>,
     /// Names each module binds at its top level (None: it may bind names
     /// dynamically), by module path.
-    module_names: HashMap<String, Option<std::rc::Rc<std::collections::HashSet<String>>>>,
+    module_names: HashMap<String, Option<std::sync::Arc<std::collections::HashSet<String>>>>,
     /// Closure cells of this run.
     cell_store: Vec<Val>,
     /// Whether each cell was ever assigned (an unknown value is still bound).
@@ -619,6 +632,30 @@ impl<'s> Interp<'s> {
             exc: "ValueError".into(),
             msg,
         })
+    }
+
+    /// A function whose body only raises, passes or is `...` (after a
+    /// docstring): an interface a subclass from elsewhere fills in
+    /// (`raise NotImplementedError`). Run on a value that is not known to
+    /// be an instance of its class, it gives an error real callers never
+    /// see.
+    fn placeholder_function(&self, symbol: &str) -> bool {
+        let Some((def, _, _)) = self.snap.function(symbol) else {
+            return false;
+        };
+        let body: Vec<&Stmt> = def
+            .body
+            .iter()
+            .filter(|st| {
+                !matches!(st, Stmt::Expr(e) if matches!(e.value.as_ref(), Expr::StringLiteral(_)))
+            })
+            .collect();
+        !body.is_empty()
+            && body.iter().all(|st| match st {
+                Stmt::Raise(_) | Stmt::Pass(_) => true,
+                Stmt::Expr(e) => matches!(e.value.as_ref(), Expr::EllipsisLiteral(_)),
+                _ => false,
+            })
     }
 
     /// The method `name` resolves to on the analyzed class(es) whose name
@@ -9348,12 +9385,37 @@ impl<'s> Interp<'s> {
         if !top_level || self.snap.function(&f.symbol).is_none() {
             return false;
         }
-        let module = f.module;
-        let names = self
-            .module_names
-            .entry(module.path.clone())
-            .or_insert_with(|| module_bindings(module).map(std::rc::Rc::new));
-        names.as_ref().is_some_and(|n| !n.contains(name))
+        self.bindings_of(f.module)
+            .is_some_and(|n| !n.contains(name))
+    }
+
+    /// The names `module` binds (see `module_bindings`), found once for
+    /// the runs on the snapshot.
+    fn bindings_of(
+        &mut self,
+        module: &ParsedModule,
+    ) -> Option<std::sync::Arc<std::collections::HashSet<String>>> {
+        if let Some(n) = self.module_names.get(&module.path) {
+            return n.clone();
+        }
+        let shared = self.snap.module_bindings();
+        let found = shared.and_then(|s| {
+            s.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&module.path)
+                .cloned()
+        });
+        let names = found.unwrap_or_else(|| {
+            let n = module_bindings(module).map(std::sync::Arc::new);
+            if let Some(s) = shared {
+                s.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(module.path.clone(), n.clone());
+            }
+            n
+        });
+        self.module_names.insert(module.path.clone(), names.clone());
+        names
     }
 
     fn name_value(&self, f: &Frame<'s>, name: &str) -> Val {
@@ -10317,10 +10379,7 @@ impl<'s> Interp<'s> {
                     && !self.snap.enums().modules.contains(&full)
                     && let Some(module) = self.snap.parsed_module(m)
                 {
-                    let names = self
-                        .module_names
-                        .entry(module.path.clone())
-                        .or_insert_with(|| module_bindings(module).map(std::rc::Rc::new));
+                    let names = self.bindings_of(module);
                     if names
                         .as_ref()
                         .is_some_and(|n| !n.contains(name) && !n.contains("__getattr__"))
@@ -15076,16 +15135,19 @@ impl<'s> Interp<'s> {
                         }
                         return r;
                     }
-                    // Any other value from outside whose method the call
-                    // graph resolved to this one method alone
-                    // (`cpu.mb.setitem(a, v)` with `cpu` an input Explore
-                    // made up and `self.mb = mb` set from a `Motherboard`):
-                    // the method runs on it, reading its attributes from
-                    // outside, as for a declared class.
+                    // Any other value from outside, or input Explore made
+                    // up, whose method the call graph resolved to this one
+                    // method alone (`cpu.mb.setitem(a, v)` with `cpu` an
+                    // input Explore made up and `self.mb = mb` set from a
+                    // `Motherboard`; `packer.make_can_msg(...)` with
+                    // `packer` such an input): the method runs on it,
+                    // reading its attributes from outside, as for a
+                    // declared class.
                     Some("")
                         if let Some((Some(obj @ Value::Object(o)), method)) = &receiver
-                            && value::is_external(&o.class)
-                            && !value::has_opaque_args(o)
+                            && ((value::is_external(&o.class) && !value::has_opaque_args(o))
+                                || value::is_synthesized(&o.class))
+                            && !self.placeholder_function(&callee)
                             && callee.rsplit('.').next() == Some(method.as_str())
                             && matches!(targets.as_slice(), [t] if *t == callee) =>
                     {

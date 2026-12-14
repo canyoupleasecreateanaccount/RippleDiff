@@ -10,7 +10,8 @@
 //! receives. The evaluator uses this to keep a caller's objects known when a
 //! callee stops early without being able to change them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Mutex;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt, StmtFunctionDef};
@@ -271,10 +272,47 @@ const KEEP_DECORATORS: &[&str] = &[
     "final",
 ];
 
+type AfterKey = (String, Option<TextRange>);
+
+/// What the runs on one snapshot found (see `MutationCache`): results no
+/// cut of a recursion or of a deep chain went into, which depend on the
+/// code alone. Each run of the evaluator starts a cache of its own; this
+/// spares the next ones the same analysis.
+#[derive(Default)]
+pub struct SharedMutations {
+    done: Mutex<HashMap<String, Option<MutationDetail>>>,
+    after: Mutex<HashMap<AfterKey, Option<MutationDetail>>>,
+}
+
+impl SharedMutations {
+    fn done(&self, symbol: &str) -> Option<Option<MutationDetail>> {
+        self.done
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(symbol)
+            .cloned()
+    }
+
+    fn after(&self, key: &AfterKey) -> Option<Option<MutationDetail>> {
+        self.after
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .cloned()
+    }
+}
+
 #[derive(Default)]
 pub struct MutationCache {
     done: HashMap<String, Option<MutationDetail>>,
-    after: HashMap<(String, Option<TextRange>), Option<MutationDetail>>,
+    after: HashMap<AfterKey, Option<MutationDetail>>,
+    /// Results a cut (a recursion, a deep chain) went into: they depend on
+    /// where the analysis started, and stay with this run.
+    cut_done: HashSet<String>,
+    cut_after: HashSet<AfterKey>,
+    /// Cuts so far, and uses of results with one: a result is shared when
+    /// this does not grow while it is found.
+    cuts: u64,
 }
 
 impl MutationCache {
@@ -307,12 +345,30 @@ impl MutationCache {
     ) -> Option<MutationDetail> {
         let key = (symbol.to_owned(), stop);
         if let Some(m) = self.after.get(&key) {
+            if self.cut_after.contains(&key) {
+                self.cuts += 1;
+            }
             return m.clone();
+        }
+        if let Some(m) = env.mutations().and_then(|s| s.after(&key)) {
+            self.after.insert(key, m.clone());
+            return m;
         }
         let (def, _, _) = env.function(symbol)?;
         let module = env.module_of(symbol).unwrap_or_default().to_owned();
         let mut stack = vec![symbol.to_owned()];
+        let cuts = self.cuts;
         let result = Analysis::run(self, env, symbol, &module, def, &mut stack, stop);
+        if self.cuts == cuts {
+            if let Some(s) = env.mutations() {
+                s.after
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(key.clone(), result.clone());
+            }
+        } else {
+            self.cut_after.insert(key.clone());
+        }
         self.after.insert(key, result.clone());
         result
     }
@@ -328,17 +384,36 @@ impl MutationCache {
         stack: &mut Vec<String>,
     ) -> Option<MutationDetail> {
         if let Some(m) = self.done.get(symbol) {
+            if self.cut_done.contains(symbol) {
+                self.cuts += 1;
+            }
             return m.clone();
         }
         // Recursion or a deep chain: anything may change.
         if stack.iter().any(|s| s == symbol) || stack.len() > 24 {
+            self.cuts += 1;
             return None;
+        }
+        if let Some(m) = env.mutations().and_then(|s| s.done(symbol)) {
+            self.done.insert(symbol.to_owned(), m.clone());
+            return m;
         }
         let (def, _, _) = env.function(symbol)?;
         let module = env.module_of(symbol).unwrap_or_default().to_owned();
         stack.push(symbol.to_owned());
+        let cuts = self.cuts;
         let result = Analysis::run(self, env, symbol, &module, def, stack, None);
         stack.pop();
+        if self.cuts == cuts {
+            if let Some(s) = env.mutations() {
+                s.done
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(symbol.to_owned(), result.clone());
+            }
+        } else {
+            self.cut_done.insert(symbol.to_owned());
+        }
         self.done.insert(symbol.to_owned(), result.clone());
         result
     }

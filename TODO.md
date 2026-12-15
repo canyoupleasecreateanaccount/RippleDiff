@@ -1,0 +1,77 @@
+# TODO for the next version (0.9.0)
+
+What the next release needs, so that nothing is forgotten. The problems
+behind each item, with numbers and examples, are in
+[docs/BACKLOG.md](docs/BACKLOG.md) ("From the full rerun after 0.8.0");
+the release steps are in [docs/RELEASING.md](docs/RELEASING.md).
+
+## Before the release
+
+- [ ] Once 0.8.0 is merged and tagged (PR #16): merge `main` into the
+      working branch, so that the pull request for 0.9.0 shows only the
+      changes since 0.8.0.
+- [ ] Full rerun of the final build on all 3,821 pilot commits, against
+      the full rerun after 0.8.0 (PILOT.md). The comparison of what a
+      method leaves in `self` was only run on 232 commits: there it took
+      output-changed cases from 818 to 1,535.
+- [ ] Check by hand a random sample of the findings that come from
+      comparing `self` and other objects (a new kind of finding), and run
+      `research/findings-check/precision.py` on the 120 labelled commits:
+      all 90 real findings must stay.
+- [ ] Check every function that gains or loses findings in the full
+      rerun against the code, as for 0.8.0.
+- [ ] Numbers in the changelog's "Unreleased" section, README status and
+      numbers, coverage.
+- [ ] Release steps of RELEASING.md: version `0.9.0` in `Cargo.toml`, the
+      lockfiles (`cargo build`, `cd wasm && cargo update -p ripplediff`),
+      `scripts/build-report-assets.sh`, changelog heading `## 0.9.0`, the
+      pinned version in `examples/ci/`.
+- [ ] Schema 0.8 (`confidence`, `confidence_reason`, `difference`): say
+      in the changelog that consumers of `analysis.json` get new fields.
+- [ ] The RippleDiff page on the website: the confidence of findings;
+      the pilot numbers ("14 open-source projects" is old); generators
+      and async are no longer always UNKNOWN.
+
+## Work for 0.9.0
+
+From the full rerun after 0.8.0, largest first:
+
+- [ ] Writes the flow does not follow (21,800 places on the 300 commits
+      with the most): narrow attributes read through other objects by
+      what the receiver is known to be (`x = Foo()`, `def f(x: Foo)`,
+      `isinstance`); loop variables over the function's own containers;
+      results of the analyzed code's functions that return a new
+      container; callees that keep none of their arguments.
+- [ ] Say how much of the changed flow a report follows instead of only
+      partial or complete (31 runs partial only for writes have one place
+      left).
+- [ ] UNKNOWN: callees that stop at a branch on an unknown value (first
+      cause of 56,700 cases), mostly questions about outside values
+      Explore did not answer within its budget.
+- [ ] UNKNOWN: functions that return a closure whose code changed (13,200
+      cases in 209 runs): call both closures with the same generated
+      arguments.
+- [ ] Module-level definitions chosen at import time (`if
+      os.getenv(...): def f(...)` / `else:`) give several call targets
+      (uwsm's `main`, 64 cases).
+- [ ] Explore gives the many `str` parameters of a large function the
+      same first candidate (guillaumemeyer's `rewrite`); vary it by the
+      values each parameter is compared with.
+- [ ] Inputs hold the parameters of both versions, so a renamed parameter
+      lands in the other version's `**kwargs` (rlm's `PrimeREPL`).
+- [ ] `PurePosixPath.parts` and the other `pathlib` items of BACKLOG
+      (claude-obsidian; PocketFlow's stubs about a `Path` of known text).
+- [ ] Real findings still lost since 0.8.0: python-lsp-server's
+      `m_initialize` (a question about `bool(unquote(...))`),
+      watermarks-remover's `rewrite` (checks its base URL before using
+      it), stocking-texture-tool's `export` (left the sampled cases).
+- [ ] Precision: 20 findings that differ only for made-up values remain
+      (13 low, 7 medium). Decide whether `summary.md` and `--strict` hide
+      low-confidence findings by default.
+- [ ] Explore gives different results between runs (which stub answers it
+      tries depends on earlier cases; ui-ux-pro-max lost and regained 5
+      cases): a deterministic mode for CI, or a fixed order.
+- [ ] Explore could stop a function early when its first cases all end
+      UNKNOWN with the same reason (Sakura's UI methods).
+- [ ] Memory: the heaviest runs peak at 4 to 7.7 GB (1Cat-vLLM, cinder,
+      PraisonAI).

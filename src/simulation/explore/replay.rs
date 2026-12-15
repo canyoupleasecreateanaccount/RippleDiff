@@ -12,7 +12,7 @@ use super::Inputs;
 
 const MAX_REPLAY_INPUTS: usize = 8;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Argument {
     callee_param: String,
     caller_param: String,
@@ -20,6 +20,7 @@ struct Argument {
     offset: Option<i64>,
 }
 
+#[derive(Clone)]
 struct Call {
     callee: String,
     caller: String,
@@ -31,7 +32,70 @@ pub(crate) struct Replay {
     inputs: BTreeMap<String, Vec<Inputs>>,
 }
 
+/// The calls among a group of entries (see [`Replay::groups`]), to build
+/// the group's replay on another thread.
+pub(crate) struct ReplayCalls(Vec<Call>);
+
 impl Replay {
+    /// Entries in `order` grouped by the calls between them: inputs pass
+    /// only within a group, so groups can be explored apart. Each group
+    /// keeps `order`'s order; groups come in the order of their first entry.
+    pub(crate) fn groups(&self, order: &[String]) -> Vec<Vec<String>> {
+        let index: BTreeMap<&str, usize> = order
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.as_str(), i))
+            .collect();
+        let mut parent: Vec<usize> = (0..order.len()).collect();
+        fn root(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        for call in &self.calls {
+            if let (Some(&a), Some(&b)) = (
+                index.get(call.caller.as_str()),
+                index.get(call.callee.as_str()),
+            ) {
+                let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+                parent[ra.max(rb)] = ra.min(rb);
+            }
+        }
+        let mut groups: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        let mut first: BTreeMap<usize, usize> = BTreeMap::new();
+        for (i, e) in order.iter().enumerate() {
+            let r = root(&mut parent, i);
+            first.entry(r).or_insert(i);
+            groups.entry(r).or_default().push(e.clone());
+        }
+        let mut out: Vec<(usize, Vec<String>)> =
+            groups.into_iter().map(|(r, g)| (first[&r], g)).collect();
+        out.sort_by_key(|(f, _)| *f);
+        out.into_iter().map(|(_, g)| g).collect()
+    }
+
+    /// The calls between entries of `group`.
+    pub(crate) fn calls_among(&self, group: &[String]) -> ReplayCalls {
+        let names: BTreeSet<&str> = group.iter().map(String::as_str).collect();
+        ReplayCalls(
+            self.calls
+                .iter()
+                .filter(|c| names.contains(c.caller.as_str()) && names.contains(c.callee.as_str()))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// A replay with the given calls and no inputs observed yet.
+    pub(crate) fn from_calls(calls: ReplayCalls) -> Self {
+        Self {
+            calls: calls.0,
+            inputs: BTreeMap::new(),
+        }
+    }
+
     pub(crate) fn new(before: &dyn SimEnv, after: &dyn SimEnv, entries: &[String]) -> Self {
         let selected: BTreeSet<&str> = entries.iter().map(String::as_str).collect();
         let mut calls = Vec::new();

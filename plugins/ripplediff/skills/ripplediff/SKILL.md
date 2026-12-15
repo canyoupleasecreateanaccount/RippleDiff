@@ -38,7 +38,7 @@ ripplediff analyze --repo . --base main --head feature --explore --out /tmp/ripp
 
 - `--explore` generates inputs and runs the functions on both versions. Without it you get only the static part (changed symbols, callers, value flow) and no findings to check, so always pass it.
 - `--out` must be a new or empty directory (or a previous RippleDiff report directory).
-- Exit codes: `0` report written (the analysis may still be partial), `2` invalid input (bad ref, path or option: read the message), `3` analysis failure, `4` cannot write the report, `5` partial analysis with `--strict`. Exit 0 never means the change is safe.
+- Exit codes: `0` report written (the analysis may still be partial), `2` invalid input (bad ref, path or option: read the message), `3` analysis failure, `4` cannot write the report, `5` partial analysis with `--strict`, `130` stopped by Ctrl-C or a signal (temporary files removed). Exit 0 never means the change is safe.
 - Large repositories: limit the scope with `--symbol <module.function>` (repeatable) or `--explore-functions <n>`, and give the command a few minutes. Add `--no-html` when nobody will open `report.html` (it embeds a simulator and is a few MB even for a small repository).
 
 The command prints the paths of the files it wrote:

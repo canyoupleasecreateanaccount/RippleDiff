@@ -1,38 +1,70 @@
 # Backlog
 
-Ideas and known gaps after v0.7, roughly by priority. Each item says why
+Ideas and known gaps after v0.8, roughly by priority. Each item says why
 it matters; nothing here is promised. Pilots that found an item are in
 [PILOT.md](PILOT.md).
 
-## Next: a larger pilot base and faster runs
+## From the rerun after 0.7.0
 
-- A base of 10,000 pull-request commits. The pilots now hold 3,491
-  commits of 1,767 repositories, one list with repository, commit,
-  source root and the pilot it came from, so that every build is
-  compared on the same commits. Ten thousand would add kinds of code
-  the base has little of (Django and Flask applications, data pipelines,
-  command-line tools, scientific libraries), keep a fixed sample of
-  about 500 commits for quick checks between rounds, and keep the list
-  in the repository (`research/` or a release asset) rather than in a
-  scratch directory.
-- Faster runs. The full rerun takes about two and a half hours with four
-  runs at a time (median 3.8 s, 90th percentile 43 s, 51 runs cut at
-  150 s), and one run uses a single thread:
-  - Explore runs the cases of a function one after another, and each
-    case runs both versions afresh, so cases (and the two versions of a
-    case) are independent and could run on several threads. Values use
-    `Rc` and per-run state is thread-local, so each thread would build
-    its own values while the parsed snapshots, value flow and class
-    index are shared read-only (`Arc`).
-  - PyCG for the base and head commits, and the indexing of the two
-    snapshots, are independent too; long runs (vllm, astropy) spend most
-    of their time there.
-  - More runs at a time need less memory per run: the static phase peaks
-    at about 7 GB on the largest repositories (see "From the rerun of
-    the 1667-repository pilot" below).
-  - Between rounds only the simulator changes: the pilot driver could
-    keep fetched commits and the static phase (PyCG results, snapshots)
-    and rerun only exploration, and skip commits with no Python change.
+3,821 runs (the 3,491 commits of the full rerun for 0.7.0 and 330 of the
+pilot base), 36.2% complete and 27.3% of the explored cases UNKNOWN on
+the 3,491, two reruns of 747 of them after the fixes listed next, and a
+full rerun of the 3,821 with all of them: 38.5% complete and 25.7%
+UNKNOWN on the 3,769 runs both finished. The numbers are in
+[PILOT.md](PILOT.md).
+
+Done since: writes into module-level dicts, lists and sets and into
+names rebound through `global`; writes through a name bound to an
+attribute's object (`info = self.info`); `del self.x[k]`; attributes
+read through other objects up to 200 times; callees that stop after
+receiving a mutable object no longer stop the caller; lists for inputs
+the code iterates or unpacks; secrets in tests and documentation as
+`low`, translation files and placeholders left out. Then: items of
+items and entries of an attribute's container; parameter objects a
+caller does not own and functions no analyzed code calls; module-level
+names read through the module, other names and `nonlocal`; property
+setters and reads of `self` in unrelated classes; a finer state after a
+callee stops; `issubclass` and `isinstance` with outside classes;
+numbers for inputs used in arithmetic; cases a stub question held up run
+again first, and stub rounds that lead further are kept; fetched commits
+and call graphs kept between rounds (`RD_CLONES`, `RD_CACHE`). On the 747
+commits, 83 complete (11.1%) and 31.0% UNKNOWN. Then: the function a
+scenario or Explore calls behind a decorator from outside runs as
+written (not a generator function); a keyword only the new constructor
+takes is left out of an input; an input unpacked in a `try` that
+catches `TypeError` is not only given lists; a run stopped by a signal
+removes its copies of the commits. Left, from the full rerun:
+
+- Writes still keep most runs partial (2,062 of the 2,317 partial
+  ones), and a run stays partial while one place is left: 687 of them
+  have more than 50. Following the receiver's class family before the
+  attribute's name alone would narrow writes by name to more than 20
+  reads.
+- A callee that stops after receiving a mutable object is still the
+  largest cause of UNKNOWN (about 114,000 cases, 88,200 of them at an
+  unknown branch in 1,267 runs). The first unknown value behind the stop
+  is often a gap of the subset (`dir()`, `__module__` of an object):
+  fixing those gaps helps the callers too. A summary of what each path
+  of the callee may write would let the caller go on with the objects no
+  path writes.
+- Cases now run further and stop later: several call targets (34,500
+  cases in 401 runs), methods that need an object (20,300, 404), names
+  that are neither locals nor module constants (13,800, 194), unresolved
+  call targets (11,300, 245) and `type.__init__` through a metaclass
+  (8,100, 55).
+- Explore samples other cases in each stub round, so a real case can
+  leave the 64 (detect-secrets' `_perform_scan`, library-skills'
+  `_scan_context`, flights, vision-agent); cases that showed a
+  difference could be kept across rounds the way held-up cases are.
+  Made-up inputs of the wrong kind still give part of the changed errors
+  (typer's enum tutorial was given a number for its enum).
+- Runs take 1.27 times as long as in the rerun after 0.7.0 for the
+  median run and 1.16 in all, as cases run further; 48 reach 150 s
+  (39 before). The call graphs kept with `RD_CACHE` need about 6 GB per
+  747 commits and could be compressed.
+- A run the system kills outright (out of memory, `kill -9`) still
+  leaves its copies of the commits in the temporary directory; a run
+  could remove those of runs no longer alive when it starts.
 
 ## From the full rerun for 0.7.0
 
@@ -47,14 +79,27 @@ grouped by their text with names and numbers left out (cases, runs):
   (13,600); the versions ask about different outside values (14,600);
   results hold functions whose behavior cannot be compared (11,500).
   Each rule could be narrowed where the other version's calls are known
-  to be pure or unchanged.
+  to be pure or unchanged; calls after the result, pure standard-library
+  calls and calls the results do not hold no longer count, which removed
+  about 2,000 of these cases on 353 commits.
 - A name that is neither a local nor a module constant (24,200, 287;
   GRiD's `_core` in `RobotHandle.__init__`), and a module-level name
-  that may change at import time (19,000, 186).
+  that may change at import time (19,000, 186; a digest of the modules
+  that change it now, which removed all 3,623 such cases on 353
+  commits). Names bound by code a run
+  does not cover are values from outside now; about half of the first
+  kind is left (11,500 cases in 149 runs in the next full rerun:
+  getwvkeys' `config`, CudaText's `APP_DIR_SETTINGS`).
 - Calls with several possible targets (23,900, 350 counting callees that
-  stopped on them) and unresolved call targets (6,700, 143).
+  stopped on them; each target runs now and agreeing results count) and
+  unresolved call targets (6,700, 143).
 - A parameter default that is not a literal or a constant (12,800,
-  190).
+  190). Defaults of module-level functions and methods are computed in
+  the module's scope now; left are defaults of nested functions that read
+  their maker's names, method defaults that read a name of the class
+  body, and defaults whose computation stops (`Namespace()` and other
+  outside constructors give an outside value only where the evaluator
+  knows the class).
 - A method called on an object the run does not have ("needs an
   object", 15,600, 300).
 - Unsupported classes: a custom `__setattr__` (5,700, 34), an
@@ -74,13 +119,17 @@ grouped by their text with names and numbers left out (cases, runs):
   and Blender extensions show changed errors that only say the field
   cannot be an `int`. Fields read with attributes (`self.cfg.align`)
   should get an object, as constructor parameters handed on do now.
+  When both versions reject such a value, each in its own way, the case
+  is UNKNOWN now instead of a changed error.
 - A real change can become UNKNOWN when a result is compared with an
   input whose attribute an outside call set (Ombre-Brain's
   `_normalize_import_metadata`); the rule keeps false changes away but
   hides that one.
 - Six runs reach 150 s even alone (vLLM, GPTQModel, openmed,
   graalpython, skylos, lcm-x), and eight were killed for memory with
-  four runs at a time: see "Faster runs" above.
+  four runs at a time: see "From the rerun after 0.7.0" above. Parallel
+  Explore (`--explore-threads`) and the PyCG cache (`--cache-dir`) are
+  in; on 8 pilot commits a run took 116 s instead of 215 s.
 
 ## Usefulness on real pull requests
 
@@ -110,6 +159,24 @@ ONNX models, Azure, a DI framework), in order of value.
   infrastructure and documentation changes have nothing to analyze; say
   so in one line.
 
+From a second outside review (64 Explore runs on the pull requests of
+one service), whose main risks were outside the Python code:
+
+- Run from a patch file (`--patch change.diff` against a checkout of the
+  base commit), for bots and reviews that have a diff but no head
+  commit.
+- Secrets in the change: flag added lines that look like keys, tokens or
+  passwords (known prefixes, private-key blocks, long random strings) in
+  any file, not only in Python.
+- YAML and Helm: compare Kubernetes manifests and chart values (resource
+  requests and limits, timeouts, replicas, probes, environment
+  variables) and say what changed and by how much; a lowered limit or a
+  removed timeout were the main risks there.
+- Stub types from typeshed: Explore's stubs return the declared type for
+  common standard-library calls now (`Path.read_text` is a `str`,
+  `Path.is_file` a `bool`); typeshed would give the return types of the
+  whole standard library and of typed packages.
+
 ## From the FastAPI and ML pilot
 
 100 repositories (51 FastAPI, 28 ML, 21 both), two commits each; the
@@ -119,16 +186,27 @@ numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
   but only explored when they are in scope for another reason. Add them
   to Explore (a changed constant run through each function that reads
   it), as callers of a changed function are.
-- Changed values written to an attribute or item (`self.x = changed`):
-  the flow stops there, which makes 108 of the 197 runs partial (49 for
-  this reason alone), the main reason left. Follow the attribute to the
-  methods of the class that read it (`self.x`), and to reads on objects
-  of that class where the receiver's class is known.
+- Changed values written to an attribute or item: writes into a
+  container the function made and writes to attributes of `self` in a
+  closed class family are followed now. What stays partial are writes
+  into objects that came from elsewhere (`row.status = v` on a
+  parameter, `self.client.config[k] = v`, `cache[k] = v` on a module
+  global) and `self` attributes of classes with bases, decorators or
+  attribute hooks from elsewhere (an ORM model, a `threading.Thread`, a
+  pydantic model). Following them needs to know which objects the write
+  can reach: the receiver's class from annotations or constructors, and
+  what else holds the object. A weak update through any name made whole
+  objects "changed" and grew one graph from 2.8k to 38k nodes.
 - Names of unresolved calls (`partial` in 76 runs; 26% fewer call sites
-  after narrowing by signature and receiver class): what is left are
-  calls on receivers with no annotation (`self.client.select(...)`,
-  `model.fit(x)`): duck-typed names the analysis cannot tell apart
-  without the types of attributes.
+  after narrowing by signature and receiver class; calls in tests,
+  examples, docs and benchmarks and unresolved `self.m()` with a known
+  class are handled now): what is left are calls on receivers with no
+  annotation (`self.client.select(...)`, `model.fit(x)`): duck-typed
+  names the analysis cannot tell apart without the types of attributes.
+  Also left: `obj = cls()` in a classmethod then `obj.m()` (the receiver
+  is an instance of the class or a subclass), pytest fixtures that give
+  an object of a known class, and classes whose base comes through a
+  star import (`from .base import *`), which PyCG does not resolve.
 - More explored functions (new code, framework-typed parameters,
   factory routes) use more of the Explore budget: it stopped
   exploration in 11 runs, 7 before. Give new code a share of its own.
@@ -142,7 +220,15 @@ numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
   analyzed code that returns its argument is an identity.
 - Module-level names changed at import time beyond loggers (`app`,
   `settings`, `config`, `STORE`, a compiled `re` pattern): 16 runs. A
-  compiled pattern or a `Path` is not changed by its method calls.
+  compiled pattern or a `Path` is not changed by its method calls. An
+  object an outside class makes and its own method calls change at import
+  time (`app = FastAPI()` then `app.include_router(...)`, `config =
+  ConfigParser()` then `config.read(path)`) could be an outside value
+  named after the module name, the same in both versions while the
+  statements that bind and change it are unchanged, as the names bound
+  differently by the environment are. Objects of classes of the analyzed
+  code changed from other modules (`settings = Settings()`, `core =
+  Core()`) need those changes run in import order.
 - The `repr` of a function or generator in a value (11 runs, 1,300
   cases): find where it comes from (a key built with `f"{func}"`, a
   default `repr` of an object holding a callback) and use the function's

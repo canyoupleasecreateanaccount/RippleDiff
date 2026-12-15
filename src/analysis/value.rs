@@ -35,6 +35,17 @@ pub struct FlowLink {
     pub resolution: Resolution,
 }
 
+/// An item store into what calls returned (`d = f(x)`, `d[k] = v`).
+#[derive(Debug, Clone, Default)]
+pub struct HeldWrite {
+    /// The write node.
+    pub write: String,
+    /// The nodes of the values written.
+    pub values: Vec<String>,
+    /// The call nodes whose results the object may be.
+    pub calls: BTreeSet<String>,
+}
+
 /// Serialized (in a slice bundle) without links: simulation needs nodes,
 /// functions and incompleteness only.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -51,9 +62,39 @@ pub struct FlowGraph {
     /// Value nodes written to an attribute or item (see `FunctionFlow`).
     #[serde(skip)]
     pub escapes: BTreeSet<String>,
+    /// Value nodes written to an attribute that are followed to every read
+    /// of an attribute of that name: the object's class is not known, or
+    /// code outside the analyzed code may read the attribute too.
+    #[serde(skip)]
+    pub by_name: BTreeSet<String>,
+    /// Nodes that only pass a value on: links through them stand for links
+    /// from each of their sources to each of their targets (writes into
+    /// attributes to reads of attributes by computed name). Not reached.
+    #[serde(skip)]
+    pub hubs: BTreeSet<String>,
+    /// Writes into the object a parameter gives (write node, parameter
+    /// node), to follow back to the callers' arguments.
+    #[serde(skip)]
+    pub param_writes: Vec<(String, String)>,
+    /// Those of `param_writes` made by a method that adds items
+    /// (`d.append(v)`): not escapes when they cannot be followed back.
+    #[serde(skip)]
+    pub added_writes: BTreeSet<String>,
+    /// Item stores into what calls returned: escapes unless each call
+    /// returns a new container.
+    #[serde(skip)]
+    pub held_writes: Vec<HeldWrite>,
+    /// Arguments (call node, slot) that are the name of an object no other
+    /// code holds before the call, with the parameter that gave it.
+    #[serde(skip)]
+    pub owned_args: BTreeMap<(String, String), Option<String>>,
     /// Node ids by function, built on first use once the graph is complete.
     #[serde(skip)]
     by_function: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>>,
+    /// Resolved argument links (indexes into `links`) by the function of
+    /// the call site, built on first use once the graph is complete.
+    #[serde(skip)]
+    args_by_function: std::sync::OnceLock<std::collections::HashMap<String, Vec<usize>>>,
 }
 
 /// `inner` lies within `outer` (same file assumed).
@@ -82,6 +123,30 @@ impl FlowGraph {
             .into_iter()
             .flatten()
             .filter_map(move |id| self.nodes.get_key_value(id))
+    }
+
+    /// The resolved links from arguments of calls made in `function` to
+    /// the parameters that receive them. Simulation asks this for many
+    /// parameters, so the grouping is computed once.
+    pub fn arg_links_of<'g>(&'g self, function: &str) -> impl Iterator<Item = &'g FlowLink> + 'g {
+        let index = self.args_by_function.get_or_init(|| {
+            let mut m: std::collections::HashMap<String, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (i, link) in self.links.iter().enumerate() {
+                if link.kind != EdgeKind::ArgToParam || link.resolution != Resolution::Resolved {
+                    continue;
+                }
+                if let Some(site) = self.nodes.get(&link.from) {
+                    m.entry(site.function.clone()).or_default().push(i);
+                }
+            }
+            m
+        });
+        index
+            .get(function)
+            .into_iter()
+            .flatten()
+            .filter_map(move |&i| self.links.get(i))
     }
 
     pub fn returns_of(&self, function: &str) -> Vec<String> {
@@ -123,6 +188,15 @@ pub fn traverse(g: &FlowGraph, seeds: &[String], max_nodes: usize) -> Traversal 
     let mut truncated = false;
     while let Some((node, slot, dist, res)) = queue.pop_front() {
         if !seen.insert((node.clone(), slot.clone())) {
+            continue;
+        }
+        if g.hubs.contains(&node) {
+            for l in out_edges.get(node.as_str()).into_iter().flatten() {
+                if l.kind == EdgeKind::DefUse {
+                    let next = res.max(l.resolution).max(Resolution::Possible);
+                    queue.push_back((l.to.clone(), l.slot.clone(), dist, next));
+                }
+            }
             continue;
         }
         if reached.len() >= max_nodes && !reached.contains_key(&node) {

@@ -181,6 +181,13 @@ pub struct EnumIndex {
     /// import time (`@registry.add`, `setup()`): not computed.
     #[serde(default)]
     pub module_changed: std::collections::BTreeSet<String>,
+    /// For names of `module_changed`: the digest of the text of the module
+    /// that binds the name, of the modules that change it at import time
+    /// and of the module of its class. The same digest in both versions
+    /// means the same code built and changed the object: it is then one
+    /// value from outside the run, the same in both.
+    #[serde(default)]
+    pub module_changed_digest: BTreeMap<String, String>,
     /// Top-level statements of a module that change, after binding it, a
     /// name of `module_exprs` or `module_objects` (`SPECS.update({...})`):
     /// their byte ranges in order, which a run executes after computing it.
@@ -200,6 +207,21 @@ pub struct EnumIndex {
     /// versions' values apart when that code differs.
     #[serde(default)]
     pub module_external: BTreeMap<String, String>,
+    /// Module names that functions read and that are bound by code the
+    /// simulation does not run for them: at import time in ways the
+    /// indexes above do not model (`CACHE_PATH = ROOT / "cache"` with a
+    /// rebinding elsewhere, `QAS, DOCS = read(path)`, under `if __name__ ==
+    /// "__main__":`), or by functions through `global`. Such a name is a
+    /// value from outside the run. The digest covers the binding
+    /// statements and, transitively, the top-level statements of the
+    /// analyzed modules they read names of, so two versions share the
+    /// value only when none of that code differs.
+    #[serde(default)]
+    pub module_bound: BTreeMap<String, String>,
+    /// Modules outside the analyzed code imported with `from mod import *`,
+    /// by importing module: a name found nowhere else comes from there.
+    #[serde(default)]
+    pub star_outside: BTreeMap<String, Vec<String>>,
     /// Dotted names of the analyzed modules (modules as values).
     #[serde(default)]
     pub modules: std::collections::BTreeSet<String>,
@@ -1400,13 +1422,19 @@ fn import_updates(
 /// What all modules change at import time (see `changed_names`), with
 /// names re-exported by a module (`from .config import settings` in a
 /// package) followed to where they are bound.
+/// Modules of tests, examples and stand-alone scripts are not imported by
+/// the code they exercise: what they change at import time is left out.
 fn changed_everywhere(
     modules: &BTreeMap<String, ParsedModule>,
     aliases: &BTreeMap<&String, BTreeMap<String, String>>,
     names: &std::collections::BTreeSet<String>,
-) -> Changed {
+) -> (Changed, Contributors) {
     let mut out: Changed = BTreeMap::new();
+    let mut contributors: Contributors = BTreeMap::new();
     for (name, m) in modules {
+        if not_imported_by_product(name) {
+            continue;
+        }
         let stars: Vec<String> = super::effective_body(&m.ast.body)
             .into_iter()
             .filter_map(|stmt| match stmt {
@@ -1423,6 +1451,10 @@ fn changed_everywhere(
             .collect();
         for (mut full, method) in changed_names(name, m, &aliases[name], &stars, names) {
             for _ in 0..8 {
+                contributors
+                    .entry(full.clone())
+                    .or_default()
+                    .insert(name.clone());
                 let entry = out
                     .entry(full.clone())
                     .or_insert_with(|| Some(Default::default()));
@@ -1447,7 +1479,7 @@ fn changed_everywhere(
             }
         }
     }
-    out
+    (out, contributors)
 }
 
 /// Module names, by full symbol, whose object module `name` may change at
@@ -2008,6 +2040,250 @@ fn environment_bindings(
         .collect()
 }
 
+/// The most top-level statements one digest of `module_bound` may cover:
+/// a name whose binding reaches more code stays unknown.
+const MAX_BOUND_STATEMENTS: usize = 400;
+
+/// See `EnumIndex::module_bound`.
+fn module_bound(
+    modules: &BTreeMap<String, ParsedModule>,
+    all_aliases: &BTreeMap<&String, BTreeMap<String, String>>,
+    analyzed: &std::collections::BTreeSet<String>,
+    known: &dyn Fn(&str) -> bool,
+) -> BTreeMap<String, String> {
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    use std::collections::{BTreeSet, HashSet};
+    /// What one top-level statement binds and reads. `values`: names bound
+    /// to a computed value (assignments, loop and `with` targets, `:=`, and
+    /// names its functions assign through `global`); `bound`: those and
+    /// the names of defs, classes and imports; `reads`: names and dotted
+    /// pairs (`mod.name`) read anywhere in it; `fn_reads`: names read
+    /// inside its functions.
+    #[derive(Default)]
+    struct Top {
+        values: HashSet<String>,
+        bound: HashSet<String>,
+        reads: HashSet<String>,
+        fn_reads: HashSet<String>,
+    }
+    struct V<'t> {
+        top: &'t mut Top,
+        depth: u32,
+        /// Inside a comprehension, whose targets are its own.
+        comprehension: u32,
+    }
+    /// Names a function body assigns, with the names it declares `global`.
+    #[derive(Default)]
+    struct Assigned {
+        stores: HashSet<String>,
+        globals: HashSet<String>,
+    }
+    impl<'a> Visitor<'a> for Assigned {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                Stmt::Global(g) => self
+                    .globals
+                    .extend(g.names.iter().map(|n| n.id.to_string())),
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Name(n) = expr
+                && n.ctx == ast::ExprContext::Store
+            {
+                self.stores.insert(n.id.to_string());
+            }
+            walk_expr(self, expr);
+        }
+    }
+    impl<'a> Visitor<'a> for V<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::FunctionDef(f) => {
+                    if self.depth == 0 {
+                        self.top.bound.insert(f.name.id.to_string());
+                    }
+                    let mut a = Assigned::default();
+                    for s in &f.body {
+                        a.visit_stmt(s);
+                    }
+                    for g in a.globals.intersection(&a.stores) {
+                        self.top.values.insert(g.clone());
+                        self.top.bound.insert(g.clone());
+                    }
+                    self.depth += 1;
+                    walk_stmt(self, stmt);
+                    self.depth -= 1;
+                }
+                Stmt::ClassDef(c) => {
+                    if self.depth == 0 {
+                        self.top.bound.insert(c.name.id.to_string());
+                    }
+                    self.depth += 1;
+                    walk_stmt(self, stmt);
+                    self.depth -= 1;
+                }
+                Stmt::Import(i) if self.depth == 0 => {
+                    for a in &i.names {
+                        self.top.bound.insert(a.asname.as_ref().map_or_else(
+                            || a.name.id.split('.').next().unwrap_or("").to_owned(),
+                            |n| n.id.to_string(),
+                        ));
+                    }
+                }
+                Stmt::ImportFrom(f) if self.depth == 0 => {
+                    for a in &f.names {
+                        self.top
+                            .bound
+                            .insert(a.asname.as_ref().unwrap_or(&a.name).id.to_string());
+                    }
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Name(n) if n.ctx == ast::ExprContext::Load => {
+                    self.top.reads.insert(n.id.to_string());
+                    if self.depth > 0 {
+                        self.top.fn_reads.insert(n.id.to_string());
+                    }
+                }
+                Expr::Name(n) if self.depth == 0 && self.comprehension == 0 => {
+                    self.top.values.insert(n.id.to_string());
+                    self.top.bound.insert(n.id.to_string());
+                }
+                Expr::Attribute(a) => {
+                    if let Expr::Name(n) = a.value.as_ref() {
+                        self.top.reads.insert(format!("{}.{}", n.id, a.attr.id));
+                    }
+                }
+                Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
+                    self.comprehension += 1;
+                    walk_expr(self, expr);
+                    self.comprehension -= 1;
+                    return;
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let tops: BTreeMap<&str, Vec<Top>> = modules
+        .iter()
+        .map(|(name, m)| {
+            let all = m
+                .ast
+                .body
+                .iter()
+                .map(|stmt| {
+                    let mut top = Top::default();
+                    V {
+                        top: &mut top,
+                        depth: 0,
+                        comprehension: 0,
+                    }
+                    .visit_stmt(stmt);
+                    top
+                })
+                .collect();
+            (name.as_str(), all)
+        })
+        .collect();
+    // name -> top-level statements binding it, by module.
+    let binders: BTreeMap<&str, HashMap<&str, Vec<usize>>> = tops
+        .iter()
+        .map(|(m, all)| {
+            let mut by: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (i, t) in all.iter().enumerate() {
+                for n in &t.bound {
+                    by.entry(n.as_str()).or_default().push(i);
+                }
+            }
+            (*m, by)
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    for (module, all) in &tops {
+        let read_in_functions: HashSet<&str> = all
+            .iter()
+            .flat_map(|t| t.fn_reads.iter().map(String::as_str))
+            .collect();
+        let candidates: BTreeSet<&str> = all
+            .iter()
+            .flat_map(|t| t.values.iter().map(String::as_str))
+            .filter(|n| read_in_functions.contains(n) && !known(&format!("{module}.{n}")))
+            .collect();
+        let empty = BTreeMap::new();
+        let aliases_of = |m: &str| -> &BTreeMap<String, String> {
+            all_aliases
+                .iter()
+                .find(|(k, _)| k.as_str() == m)
+                .map_or(&empty, |(_, a)| a)
+        };
+        'names: for name in candidates {
+            let mut seen: BTreeSet<(&str, usize)> = BTreeSet::new();
+            let mut work: Vec<(&str, usize)> = binders[module][name]
+                .iter()
+                .map(|&i| (*module, i))
+                .collect();
+            while let Some((m, i)) = work.pop() {
+                if !seen.insert((m, i)) {
+                    continue;
+                }
+                if seen.len() > MAX_BOUND_STATEMENTS {
+                    continue 'names;
+                }
+                let aliases = aliases_of(m);
+                for r in &tops[m][i].reads {
+                    let mut add = |owner: &str, n: &str| {
+                        if let Some((key, by)) = binders.get_key_value(owner)
+                            && let Some(js) = by.get(n)
+                        {
+                            work.extend(js.iter().map(|&j| (*key, j)));
+                        }
+                    };
+                    let (head, attr) = match r.split_once('.') {
+                        Some((h, a)) => (h, Some(a)),
+                        None => (r.as_str(), None),
+                    };
+                    if attr.is_none() {
+                        add(m, head);
+                    }
+                    let Some(full) = aliases.get(head) else {
+                        continue;
+                    };
+                    match attr {
+                        Some(a) if analyzed.contains(full) => add(full, a),
+                        Some(_) => {}
+                        None => {
+                            if let Some((owner, n)) = full.rsplit_once('.')
+                                && analyzed.contains(owner)
+                            {
+                                add(owner, n);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for (m, i) in &seen {
+                let module = &modules[*m];
+                let r = ruff_text_size::Ranged::range(&module.ast.body[*i]);
+                for b in m
+                    .bytes()
+                    .chain(module.text[usize::from(r.start())..usize::from(r.end())].bytes())
+                {
+                    hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            out.insert(format!("{module}.{name}"), format!("{:08x}", hash as u32));
+        }
+    }
+    out
+}
+
 /// The names an assignment target binds (`a`, `a, (b, *c)`).
 fn target_names(target: &Expr, out: &mut Vec<String>) {
     match target {
@@ -2023,13 +2299,51 @@ type ModuleState = (
     BTreeMap<String, ModuleObject>,
     BTreeMap<String, Lit>,
     BTreeMap<String, [u32; 2]>,
-    std::collections::BTreeSet<String>,
+    BTreeMap<String, String>,
     BTreeMap<String, Vec<String>>,
 );
 
 /// What some module may change at import time, by full symbol: the
 /// methods called directly on it, or `None` for any other change.
 type Changed = BTreeMap<String, Option<std::collections::BTreeSet<String>>>;
+
+/// The modules whose import-time code changes a name of [`Changed`].
+type Contributors = BTreeMap<String, std::collections::BTreeSet<String>>;
+
+/// A module of tests, examples, docs, benchmarks or stand-alone scripts
+/// (`tests.test_api`, `scripts.check_memory`, `conftest`): no module of
+/// the product imports it.
+pub(crate) fn not_imported_by_product(module: &str) -> bool {
+    module.split('.').any(|p| {
+        matches!(
+            p,
+            "tests"
+                | "test"
+                | "testing"
+                | "conftest"
+                | "examples"
+                | "example"
+                | "docs"
+                | "benchmarks"
+                | "benchmark"
+                | "scripts"
+                | "script"
+        ) || p.starts_with("test_")
+            || p.ends_with("_test")
+            || p.ends_with("_tests")
+    })
+}
+
+/// FNV-1a digest of some texts, as hex.
+fn text_digest<'t>(texts: impl IntoIterator<Item = &'t str>) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for text in texts {
+        for b in text.bytes().chain(std::iter::once(0)) {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
+}
 
 /// How an attribute stored on a module-level name at import time is
 /// written among the methods called on it in [`Changed`].
@@ -2054,7 +2368,7 @@ fn module_state(
     let mut objects = BTreeMap::new();
     let mut initials = BTreeMap::new();
     let mut exprs = BTreeMap::new();
-    let mut skipped = std::collections::BTreeSet::new();
+    let mut skipped = BTreeMap::new();
     let mut stored_attrs = BTreeMap::new();
     let lit = |e: &Expr| {
         const_eval(e, constants, aliases)
@@ -2131,7 +2445,7 @@ fn module_state(
             // A logger configured or used then (`logger.setLevel()`,
             // `logger.info()`) is still the same opaque logger.
             Some(o) if is_changed && o.class != "logging.getLogger" => {
-                skipped.insert(name.to_owned());
+                skipped.insert(name.to_owned(), o.class);
             }
             Some(o) => {
                 objects.insert(name.to_owned(), o);
@@ -2140,7 +2454,7 @@ fn module_state(
                 exprs.insert(name.to_owned(), range);
             }
             None if is_changed => {
-                skipped.insert(name.to_owned());
+                skipped.insert(name.to_owned(), String::new());
             }
             None => {}
         }
@@ -2397,7 +2711,7 @@ impl EnumIndex {
             .iter()
             .map(|(name, m)| (name, module_aliases(name, m)))
             .collect();
-        let changed = changed_everywhere(modules, &all_aliases, &index.modules);
+        let (changed, contributors) = changed_everywhere(modules, &all_aliases, &index.modules);
         for (name, m) in modules {
             let aliases = all_aliases[name].clone();
             let constants = module_constants(m, &aliases);
@@ -2458,8 +2772,28 @@ impl EnumIndex {
             }
             let (objects, initials, exprs, skipped, stored) =
                 module_state(name, m, &aliases, &constants, &changed);
-            for k in skipped {
-                index.module_changed.insert(format!("{name}.{k}"));
+            for (k, class) in skipped {
+                let full = format!("{name}.{k}");
+                // The module of the object's class, when it is analyzed.
+                let class_module = (1..class.split('.').count())
+                    .rev()
+                    .map(|n| class.split('.').take(n).collect::<Vec<_>>().join("."))
+                    .find(|m| modules.contains_key(m));
+                let mut sources: std::collections::BTreeSet<&String> =
+                    contributors.get(&full).into_iter().flatten().collect();
+                sources.insert(name);
+                if let Some(c) = &class_module
+                    && let Some((key, _)) = modules.get_key_value(c)
+                {
+                    sources.insert(key);
+                }
+                let digest = text_digest(
+                    sources
+                        .iter()
+                        .flat_map(|m| [m.as_str(), modules[*m].text.as_str()]),
+                );
+                index.module_changed_digest.insert(full.clone(), digest);
+                index.module_changed.insert(full);
             }
             for (k, attrs) in stored {
                 index.module_stored.insert(format!("{name}.{k}"), attrs);
@@ -2504,6 +2838,29 @@ impl EnumIndex {
                     })
             })
             .collect();
+        for (name, base) in &stars {
+            let inside = index.modules.iter().any(|m| {
+                m == base
+                    || m.starts_with(&format!("{base}."))
+                    || base.starts_with(&format!("{m}."))
+            });
+            if !inside {
+                index
+                    .star_outside
+                    .entry(name.clone())
+                    .or_default()
+                    .push(base.clone());
+            }
+        }
+        let known = |full: &str| {
+            index.constants.contains_key(full)
+                || index.module_objects.contains_key(full)
+                || index.global_initials.contains_key(full)
+                || index.module_exprs.contains_key(full)
+                || index.module_external.contains_key(full)
+        };
+        let bound = module_bound(modules, &all_aliases, &index.modules, &known);
+        index.module_bound = bound;
         for _ in 0..3 {
             for (name, base) in &stars {
                 let Some(source) = index.aliases.get(base).cloned() else {
@@ -3534,9 +3891,12 @@ impl EnumIndex {
             global_initials: self.global_initials.clone(),
             module_exprs: self.module_exprs.clone(),
             module_changed: self.module_changed.clone(),
+            module_changed_digest: self.module_changed_digest.clone(),
             module_updates: self.module_updates.clone(),
             module_stored: self.module_stored.clone(),
             module_external: self.module_external.clone(),
+            module_bound: self.module_bound.clone(),
+            star_outside: self.star_outside.clone(),
             modules: self.modules.clone(),
         }
     }

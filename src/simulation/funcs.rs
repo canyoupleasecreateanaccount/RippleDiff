@@ -33,11 +33,22 @@ pub fn same_behavior(
     cx.same(x, y, 0)
 }
 
-/// Whether two runs got the same values from outside the analyzed code in
-/// the same order (`None`: a run got more than it keeps).
+/// Whether two runs got the values from outside the analyzed code that
+/// their results `x` (before) and `y` (after) hold after the same outside
+/// calls, in the same order (`None` log: a run got more than it keeps).
+///
+/// Only what a run did outside up to the last access that concerns a
+/// held value counts: the call that gave it, those that gave what it was
+/// read from, and calls made on it later (`data.pop(k)` changes it). An
+/// outside call made after that cannot change what the run already got
+/// (`requests.get(url).json()`, then a new `requests.post(...)` that logs
+/// the result). Calls that only read (see [`changes_outside`]) are left
+/// out of the comparison.
 pub fn same_outside_accesses(
     b: Option<&[Value]>,
     a: Option<&[Value]>,
+    x: &Value,
+    y: &Value,
     before: &dyn SimEnv,
     after: &dyn SimEnv,
 ) -> bool {
@@ -51,6 +62,7 @@ pub fn same_outside_accesses(
         classes: BTreeSet::new(),
         classes_failed: BTreeSet::new(),
     };
+    let (b, a) = (&b[..relevant_prefix(b, x)], &a[..relevant_prefix(a, y)]);
     let (b, a): (Vec<&Value>, Vec<&Value>) = (
         b.iter().filter(|v| changes_outside(v)).collect(),
         a.iter().filter(|v| changes_outside(v)).collect(),
@@ -61,23 +73,247 @@ pub fn same_outside_accesses(
             .all(|(x, y)| cx.same(x, y, 0) == Some(true))
 }
 
-/// Whether getting this value from outside may have changed what later
-/// outside values are: a call or an `await`. Attribute and item reads do
-/// not, nor do calls of standard-library functions that only compute
-/// (`hashlib.sha256(data)`, `pathlib.Path(p)`); what they give is
-/// compared where it is used.
-fn changes_outside(v: &Value) -> bool {
-    let Value::Object(o) = v else {
-        return true;
+/// How much of a run's outside log concerns the outside values `result`
+/// holds: up to the last entry that gave one of them, one they were read
+/// from, or a call or read made on one. The whole log when a held value
+/// is not in it (it came from elsewhere, so its history is not known).
+fn relevant_prefix(log: &[Value], result: &Value) -> usize {
+    let held = value::held_externals(result);
+    if held.is_empty() {
+        return log.len();
+    }
+    let names: Vec<String> = held.iter().filter_map(outside_name).collect();
+    if names.len() < held.len() {
+        return log.len();
+    }
+    let related = |entry: &str, name: &str| {
+        let below = |long: &str, short: &str| {
+            long.strip_prefix(short)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+        };
+        below(entry, name) || below(name, entry)
     };
-    let Some(name) = value::assigned_attrs(o)
+    let mut found = vec![false; held.len()];
+    let mut end = 0;
+    for (i, entry) in log.iter().enumerate() {
+        let entry_name = outside_name(entry);
+        for (k, (v, name)) in held.iter().zip(&names).enumerate() {
+            let same = value::same_object(entry, v);
+            if same || entry_name.as_deref().is_some_and(|e| related(e, name)) {
+                end = i + 1;
+                found[k] |= same || entry_name.as_deref() == Some(name.as_str());
+            }
+        }
+    }
+    if found.iter().all(|f| *f) {
+        end
+    } else {
+        log.len()
+    }
+}
+
+/// The name a value from outside the analyzed code is known by
+/// (`requests.get()#1.json()#1`).
+fn outside_name(v: &Value) -> Option<String> {
+    let Value::Object(o) = v else {
+        return None;
+    };
+    value::assigned_attrs(o)
         .into_iter()
         .find(|(k, _)| k == "(name)")
         .and_then(|(_, v)| match v {
             Value::Str(s) => Some(s.to_string()),
             _ => None,
         })
-    else {
+}
+
+/// Module functions of the standard library that compute from their
+/// arguments or only ask about the system (the time, the environment, the
+/// disk): calling them does not change what later outside calls give.
+/// A name ending in `.` stands for every function of that module.
+const PURE: &[&str] = &[
+    "hashlib.",
+    "base64.",
+    "binascii.",
+    "pathlib.Path",
+    "pathlib.PurePath",
+    "pathlib.PurePosixPath",
+    "uuid.UUID",
+    "json.dumps",
+    "json.loads",
+    "re.compile",
+    "re.escape",
+    "urllib.parse.",
+    "shlex.quote",
+    "shlex.split",
+    "html.escape",
+    "html.unescape",
+    "os.path.",
+    "posixpath.",
+    "os.getcwd",
+    "os.getenv",
+    "os.environ.get",
+    "os.getpid",
+    "os.cpu_count",
+    "os.listdir",
+    "os.stat",
+    "time.time",
+    "time.time_ns",
+    "time.monotonic",
+    "time.perf_counter",
+    "time.strftime",
+    "time.localtime",
+    "time.gmtime",
+    "datetime.datetime.now",
+    "datetime.datetime.utcnow",
+    "datetime.datetime.today",
+    "datetime.datetime.fromtimestamp",
+    "datetime.datetime.fromisoformat",
+    "datetime.datetime.strptime",
+    "datetime.date.today",
+    "datetime.date.fromisoformat",
+    "platform.",
+    "shutil.which",
+    "socket.gethostname",
+    "getpass.getuser",
+    "typing.get_args",
+    "typing.get_origin",
+    "typing.get_type_hints",
+    "inspect.",
+    "copy.copy",
+    "copy.deepcopy",
+    "dataclasses.asdict",
+    "dataclasses.astuple",
+    "dataclasses.fields",
+    "dataclasses.is_dataclass",
+    "math.",
+    "hmac.new",
+    "hmac.compare_digest",
+    "unicodedata.",
+    "textwrap.",
+    "fnmatch.",
+    "glob.glob",
+    "mimetypes.guess_type",
+    "zlib.crc32",
+    "struct.pack",
+    "struct.unpack",
+    "ipaddress.",
+    "email.utils.",
+    "calendar.",
+    "importlib.util.find_spec",
+    "importlib.metadata.version",
+    "sys.getsizeof",
+];
+
+/// Methods that only read the object they are called on, whatever it is
+/// (`r.raise_for_status()`, `h.hexdigest()`, `p.exists()`).
+const READING: &[&str] = &[
+    "raise_for_status",
+    "hexdigest",
+    "digest",
+    "isoformat",
+    "strftime",
+    "timestamp",
+    "total_seconds",
+    "lower",
+    "upper",
+    "strip",
+    "lstrip",
+    "rstrip",
+    "split",
+    "rsplit",
+    "splitlines",
+    "startswith",
+    "endswith",
+    "casefold",
+    "encode",
+    "decode",
+    "exists",
+    "is_file",
+    "is_dir",
+    "is_absolute",
+    "as_posix",
+    "resolve",
+    "absolute",
+    "with_suffix",
+    "with_name",
+    "relative_to",
+    "joinpath",
+    "read_text",
+    "read_bytes",
+    "stat",
+    "json",
+    "model_dump",
+    "model_dump_json",
+    "to_dict",
+    "dict",
+    "groupdict",
+];
+
+/// Methods of plain data (dicts and lists) that only read it.
+const DATA_READING: &[&str] = &[
+    "get",
+    "keys",
+    "items",
+    "values",
+    "copy",
+    "count",
+    "index",
+    "__contains__",
+    "__getitem__",
+    "__len__",
+];
+
+/// Whether an outside value is plain data: what `json()`, `json.loads()`
+/// or a model's `dict()` gave, or an item or `get()` of it.
+fn plain_data(name: &str) -> bool {
+    let mut name = name;
+    loop {
+        if let Some(rest) = name.strip_suffix(']')
+            && let Some(open) = rest.rfind('[')
+        {
+            name = &rest[..open];
+            continue;
+        }
+        if let Some((head, n)) = name.rsplit_once('#')
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && let Some(head) = head.strip_suffix(".get()")
+        {
+            name = head;
+            continue;
+        }
+        break;
+    }
+    let Some((head, n)) = name.rsplit_once('#') else {
+        return false;
+    };
+    n.bytes().all(|b| b.is_ascii_digit())
+        && [
+            ".json()",
+            ".model_dump()",
+            ".dict()",
+            ".to_dict()",
+            ".groupdict()",
+        ]
+        .iter()
+        .any(|s| head.ends_with(s))
+        || [
+            "json.loads()",
+            "yaml.safe_load()",
+            "tomllib.loads()",
+            "tomli.loads()",
+        ]
+        .contains(&head)
+}
+
+/// Whether getting this value from outside may have changed what later
+/// outside values are: a call or an `await`. Attribute and item reads do
+/// not, nor do calls of standard-library functions that only compute or
+/// ask (`hashlib.sha256(data)`, `pathlib.Path(p)`, `time.time()`), nor
+/// methods that only read (`r.raise_for_status()`, `data.get(k)` of
+/// what `r.json()` gave); what they give is compared where it is used.
+fn changes_outside(v: &Value) -> bool {
+    let Some(name) = outside_name(v) else {
         return true;
     };
     if name.starts_with("(await ") {
@@ -91,28 +327,17 @@ fn changes_outside(v: &Value) -> bool {
         // Not a call: an attribute or an item read from an outside value.
         return false;
     };
-    const PURE: [&str; 14] = [
-        "hashlib.",
-        "base64.",
-        "binascii.",
-        "pathlib.Path",
-        "pathlib.PurePath",
-        "pathlib.PurePosixPath",
-        "uuid.UUID",
-        "json.dumps",
-        "json.loads",
-        "re.compile",
-        "re.escape",
-        "urllib.parse.",
-        "shlex.quote",
-        "html.escape",
-    ];
     let module_function = !head.contains(['(', ')', '[', '#']);
-    !(module_function
-        && PURE.iter().any(|p| {
+    if module_function {
+        return !PURE.iter().any(|p| {
             head.strip_prefix(p)
                 .is_some_and(|rest| (p.ends_with('.') && !rest.contains('.')) || rest.is_empty())
-        }))
+        });
+    }
+    let Some((receiver, method)) = head.rsplit_once('.') else {
+        return true;
+    };
+    !(READING.contains(&method) || (DATA_READING.contains(&method) && plain_data(receiver)))
 }
 
 struct Cx<'a> {

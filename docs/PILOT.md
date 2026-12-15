@@ -797,3 +797,382 @@ dataclass with its own `__init__`) are gone, and some of those cases now
 run on and stop at an unknown value. Counted over everything each build
 explored in its 60 s budget the share is 27.3% and 27.4%, since the two
 builds did not explore quite the same functions.
+
+## Rerun after 0.7.0: 2,097 projects, 3,821 commits
+
+The 3,491 commits of the full rerun for 0.7.0 and 330 commits of the
+new pilot base (`research/pilot-base`, one per repository), against
+their parents with `--explore`, 150 s per run, four runs at a time and
+one Explore thread per run, as in the earlier reruns. The first column
+is the build with the fixes for the bugs of the jarvis report (the
+baseline of this round), the second the build with the narrower
+comparison rules, writes into parameters, the import-time digest,
+several call targets, `--patch`, secrets and YAML configuration
+changes, the third the build with what that run showed missing (a dict
+made up for an object, both versions rejecting a generated value, items
+added to a parameter's object, item stores into what a call returned;
+see the changelog).
+
+The last build was run on 1,766 of the commits: the 1,360 partial only
+for writes, the 209 with changed errors and 300 complete ones picked at
+random; the others keep the second build's result. Its changes only
+touch writes and cases whose two versions differ, and none of the 300
+complete commits changed.
+
+| On the 3,491 commits | Baseline | Second build | Last build |
+|---|---|---|---|
+| Finished (exit code 0) | 3,446 | 3,446 | 3,444 |
+| Timeouts at 150 s | 36 | 37 | 39 |
+| Killed (out of memory) | 9 | 8 | 8 |
+| Complete | 1,224 (35.5%) | 1,231 (35.7%) | 1,248 (36.2%) |
+| Median / 90th percentile | 3.7 s / 39 s | 3.7 s / 41 s | 3.7 s / 40 s |
+| Functions explored | 62,388 | 63,576 | 63,609 |
+| Explored cases | 3,050,112 | 3,104,812 | 3,107,203 |
+| UNKNOWN share | 28.8% | 27.2% | 27.3% |
+| Same / same-error cases | 921,108 / 1,226,999 | 970,018 / 1,263,382 | 970,284 / 1,263,009 |
+| Output / error changed cases | 8,667 / 4,687 | 8,772 / 4,775 | 8,769 / 4,231 |
+| Runs with output or error findings | 396 | 402 | 390 |
+
+The two runs the last build timed out on took 148 and 150 s before. By
+pilot, UNKNOWN went from 23.2% to 22.8% on the FastAPI and ML commits,
+28.8% to 26.8% on the 500-repository pilot, 33.0% to 32.0% on the
+regression suite, 29.9% to 28.9% on the 110 libraries and 28.1% to 26.6%
+on the 1,000-repository pilot. On the 330 new commits, the 0.7.0 release
+and the two builds leave 160, 156 and 162 complete, 25.8%, 24.3% and
+24.4% UNKNOWN of about 194,000 cases, and 181, 164 and 159 changed
+errors; output changes (441) and runs with findings (27) are the same.
+
+Partial runs: of the 3,446 commits the second and last builds finished,
+1,996 and 1,979 are partial for writes the flow does not follow, 1,252
+and 1,235 only for them; 790 for unresolved calls by a changed name. The
+second build made 28 partial commits complete and 20 complete ones
+partial, 19 of them for writes such as `args.append(v)` into a
+parameter's object that could not be followed back to a caller
+(pdf2image, molten-nvim); the last build makes 23 commits complete, with none going
+the other way. On the 561 commits whose places changed, the writes the
+flow does not follow went from 93,854 places in 39,582 functions to
+90,704 in 38,007; 42 of them have more places, because the flow now goes
+on past a store into a new container to code that writes further.
+
+UNKNOWN by first cause, on 353 commits both of the first two builds
+finished with cases: "may be changed at import time" went from 3,623
+cases to none, "the versions call different outside functions" fell by
+1,178, "N possible call targets" by 787 and "the versions ask about
+different outside values" by 894. Some of those cases now run on and
+stop later ("results hold outside values computed from code", 832 more;
+"needs an object", 597 more). The largest cause left is a callee that
+stops after it receives a mutable object (about 11,800).
+
+The findings the second build added, all checked against the code:
+
+- Real: ChatRWKV's `run_rnn` (an `UnboundLocalError` on empty tokens
+  after the new chunking loop), rssant's `_gen_urlpatterns` (a new
+  `docs/daily-digest.md` route), twine's `dep_versions` and
+  `list_dependencies_and_versions` (versions from `packaging`, not
+  `pkginfo`), blombooru's `create_tag` (a `TagRating` entry), pip-tools'
+  `filter_deprecated_pip_args` (drops `--use-pep517`) and
+  `get_pip_request_failed_exception_types` (more exception types),
+  werkzeug's `Response.make_conditional` (`Response(None).response` is
+  now the class default `()` instead of `[]`), and proxmox-mcp-server's
+  `firewall.handle`, whose new `int(args["pos"])` raises `ValueError` on
+  text.
+- False, and fixed in the last build: WeasyPrint's `split_first_line`
+  (new code reads `style.font_config` from a dict made up for `style`)
+  and tenacity's `Retrying.call` (both versions reject a made-up `int`
+  field, each with its own message).
+
+The last build loses 18 entries in 15 runs (12 of them have no finding
+left), all changed errors only and all of these two kinds: tenacity, WeasyPrint, MokioMind, certbot,
+so3lr, langgraph-swarm, cerberus, jinja's `auto_aiter` (`'int' object is
+not iterable` in both), boltons, django-filter, qtpylib, brainrender,
+langmem, datam8 and ComfyUI-DynamiCrafterWrapper. No output change is
+lost.
+
+Writes left: a debug build printed why each write a changed value
+reaches is not followed, on 519 of the commits partial for writes. Item
+stores into a local name the function did not make (374 places in 221
+runs; a module-level dict, what a call or an attribute returned) lead,
+then attributes of objects other code shares (98), items of items
+(110), writes into a parameter's object whose
+caller passes an object it does not own (45), global names (40),
+attributes of `self` set through nested or dynamic access (72) and
+parameters of functions no analyzed code calls (14). What a call
+returned is followed now when the call returns a new container; the
+rest is in BACKLOG.md.
+
+Secrets and configuration: 92 secrets in 46 of the 3,821 runs (88 in
+the 3,491), most of them in tests, documentation and `.env.example`
+files (test fixtures, `sk-...` examples in a README), a few false
+(translated UI text such as "Contraseña" in a translation file, a
+`you_...` placeholder); one private key, a CA key a network simulator
+ships on purpose. 2,260 configuration changes in 161 runs: environment
+variables (1,342), timeouts and retries (356), resources (320), images
+(139), probes (94) and replicas (9).
+
+## Writes into module-level names and objects callees change: 747 commits
+
+A rerun after the changes the rerun above pointed to: callees that stop
+after receiving a mutable object, writes into module-level names, into
+objects held by attributes, `del` of items, made-up values for inputs
+the code iterates, and secrets in tests, documentation and translation
+files (see the changelog). The 747 commits are the 583 partial for
+writes that the debug build measured, the 140 with the most cases of a
+callee that stops after receiving a mutable object (14 are in both) and
+the 38 others with secrets; the baseline is the last build of the rerun
+above. Same settings: 150 s per run, four runs at a time, one Explore
+thread. The last build was run on the 262 commits whose write places
+changed with the build before it; the others keep that build's result.
+
+| On the 747 commits | Baseline | This build |
+|---|---|---|
+| Finished (exit code 0) | 747 | 747 |
+| Complete | 48 (6.4%) | 60 (8.0%) |
+| Median / 90th percentile | 3.9 s / 46 s | 3.6 s / 43 s |
+| Functions explored | 17,087 | 17,333 |
+| Explored cases | 849,635 | 858,619 |
+| UNKNOWN share | 32.1% | 30.3% |
+| Same / same-error cases | 256,681 / 313,773 | 271,116 / 320,540 |
+| Output / error changed cases | 2,353 / 1,024 | 2,369 / 947 |
+| Runs with output or error findings | 100 | 101 |
+| Secrets | 92 | 74 |
+
+Callees that stop: a function that stops before it finishes after it
+was given a list, dict, set or object marks what it may have changed as
+of unknown state, and its caller goes on until it reads one of them.
+Measured alone on the 140 commits chosen for it, the cases of this
+cause went from 99,304 to 70,747 and UNKNOWN from 39.3% to 36.5% of
+about 409,000 cases; 83 runs have fewer UNKNOWN cases, 11 more by over
+30 (datasette's come from functions now explored that were not
+before). On the 747, the cases of this cause, by what stopped the
+callee, went from about 79,300 to 58,100: an unknown branch from 48,700
+to 38,800, an unknown item or attribute store from 15,700 to 8,900, an
+unknown loop from 8,200 to 5,800. Some of the cases that go on stop
+later: more for several call targets (+1,700) and for `issubclass` on an
+outside value (+2,400 on six commits).
+
+Writes: 12 partial runs became complete (Tkinter-Designer, DreamO,
+InkTime, import-linter, idacode, pyRANSAC-3D, more-itertools, talonhub
+community and four more), all for writes the flow now follows, and no
+complete run became partial. The places of writes the flow does not
+follow went from 42,693 in 17,560 functions to 40,113 in 16,598; 154
+runs have fewer, 61 more, as the flow now goes past a module-level
+name or an attribute's object into code that writes further. Following
+a write by the attribute's name alone to up to 200 reads took a value
+written in `CinderException.__init__` across all of cinder (from 2
+write places to 960), and four runs stopped at 100,000 nodes; with the
+limit kept at 20 for those, the only new run that stops there is a mypy
+commit that had 1,731 places before (hydrus stopped there already).
+
+The findings that changed, checked against the code:
+
+- New: Orbital's `process_write` (it writes other text, real),
+  Skill_Seekers' `DocToSkillConverter.__init__`, BiSeNet's
+  `tools.evaluate.evaluate` and multical's `draw_board_detections`
+  (different errors on made-up inputs, such as a `str` for a config
+  field that BiSeNet's new code raises to a power).
+- Lost: pySCENIC's `binarize` and `append_auc_mtx` (both versions got
+  an `int` for a DataFrame field and failed differently; with a list
+  they fail the same way), BiSeNet's `BiSeNetV2.get_params` (a stub
+  item of `named_parameters()` against `named_children()`; the
+  constructor's `init_weights` now stops with `self` of unknown state)
+  and gcsa's `GoogleCalendar.get_events`, a real change from a list to
+  a generator: a stub question new in this build (`pickle.load().valid`)
+  took the case that showed it out of the 64.
+
+Secrets: rerun on the 46 commits with any, 74 are left of 92, 57 of them
+with confidence `low` (tests, documentation, examples); 10 are `high`,
+among them passwords in a `docker-compose.prod.yml` and the CA key of a
+network simulator. The 18 left out are translated labels (`"password":
+"Contraseña"` in translation files of two Home Assistant integrations)
+and placeholders (`you_...`, `not-a-secret`, `must-...`,
+`local-dev-...`); DevnorsAI's `devn...` key is still found.
+
+## Items of items, parameter objects, module names, stub rounds: 747 commits
+
+The same 747 commits and settings as the rerun above, after the changes
+it pointed to: writes into items of items and into entries of an
+attribute's container, the objects a parameter gives when a caller
+passes an object it does not own, functions no analyzed code calls,
+module-level names read through the module, other names and
+`nonlocal`, properties with a setter, a finer state after a callee
+stops, `issubclass` and `isinstance` with outside classes, numbers for
+inputs used in arithmetic, and stub rounds (see the changelog). The
+baseline is the last build of the rerun above.
+
+| On the 747 commits | Baseline | This build |
+|---|---|---|
+| Finished (exit code 0) | 747 | 746 |
+| Complete | 60 (8.0%) | 83 (11.1%) |
+| Median / 90th percentile | 3.6 s / 43 s | 4.5 s / 47 s |
+| Analysis time | 2.9 h | 3.3 h |
+| Functions explored | 17,333 | 17,371 |
+| Explored cases | 858,619 | 852,609 |
+| UNKNOWN share | 30.3% | 31.0% |
+| Same / same-error cases | 271,116 / 320,540 | 271,672 / 309,900 |
+| Output / error changed cases | 2,369 / 947 | 2,542 / 907 |
+| Runs with output or error findings | 101 | 102 |
+| Secrets | 74 | 74 |
+
+The baseline's secrets are those of its separate rerun on the 46
+commits with any; this build finds the same 74.
+
+Writes: 23 partial runs became complete (pdfannots, molecule,
+aiofiles, daphne, pokeapi, crawlee-python, microk8s, dcspy and 15
+more), all for writes the flow now follows, and no complete run became
+partial. Among those checked: reads of `self` in a class unrelated to
+the writer no longer count (pdfannots, aiofiles), a property with only
+a getter in another class no longer stops a write of that name
+(molecule), writes into the parameters of functions no analyzed code
+calls are outputs (a PLY rule of jmespath, `jwt.encode` of jose), an
+entry of a dict the code makes (`self.connections[p][k]` in daphne),
+and `nonlocal` names (HPI, diffrax). The places of writes the flow does
+not follow went from 40,111 in 16,596 functions to 37,198 in 15,239;
+193 runs have fewer, 15 more, as the flow goes on into code that writes
+further (xed's `master_list[s] = True` from 2 places to 48, huey from 1
+to 23).
+
+UNKNOWN: the issubclass cases (2,557 on six commits) are gone. The
+share went up from 30.3% to 31.0%, as cases now run further and stop
+later: on a callee that stops at an unknown branch after receiving a
+mutable object (+900), on several call targets (+700), on methods that
+need an object (+400). Made-up values that both versions reject, each
+in its own way, run again without stubs and are UNKNOWN rather than a
+changed error (keyring's `'int' / 'str'`, about 450 cases). An input
+whose constructor changed cannot be built in one version (+700).
+
+The findings that changed, checked against the code:
+
+- New: VM-UNet's `utils.save_imgs`, a bug the commit adds: with
+  `datasets == 'retinal'`, `att_msk` is never assigned and the function
+  raises `UnboundLocalError`. sabnzbd's `del_from_section` returns
+  `True` for the new `indexers` section. BiSeNet's `BiSeNetV1.__init__`
+  makes other layers (`aux_mode` instead of `output_aux`), gcsa's
+  `Event.__init__` and `get_events` (the finding the rerun above lost,
+  back), IvyeaOps' `console_session_list` (a new `running` key),
+  lol-audio-unpack's two path resolvers (a lobby directory), OpenDirector's
+  `adapter_for` (a new adapter), oasis' `search_tweets` (more fields),
+  datam8's `set_table_tags` (a check removed), agentic-dev-team's and
+  Multi-Agent's texts, and python-control's `point_to_point`, which
+  takes new keywords and raised `TypeError` with them before. nltk's
+  `val_dump` and Skill_Seekers' `execute_scraping_and_building` give
+  other errors on made-up inputs (the code reads its inputs in another
+  order).
+- Lost: spectre's 58 changed errors, exrex's `sre_to_string` and
+  BiSeNet's `tools.evaluate` came from made-up values of the wrong kind
+  and are UNKNOWN or the same error now. detect-secrets' `_perform_scan`
+  and library-skills' `_scan_context` each lost one real case (a
+  warning dropped, a baseline option renamed) that left the 64 cases
+  when Explore sampled others.
+- python-lsp-server's `m_initialize` lost all 43 changed outputs with
+  the first build of this round: a stub round that reached a deeper
+  question settled 4 cases where the round before settled 5 and was
+  dropped. Rounds that lead to new questions are now kept when they
+  settle up to 2 of 64 cases fewer, and 39 are back.
+
+Time: with the first build of this round five runs reached 150 s.
+Following a write back to the callers that pass an attribute's or a
+module-level name's object looked up the call sites of every function
+in all flow links for each write; an index of argument links by
+function brought the run of one commit from 27.9 s back to 9.3 s (12.5
+s in the baseline) with the same result. What is left (1.16 times the
+baseline for the median run, 1.12 in all) is more work rather than
+slower work: the static phase takes as long as before, and the cases
+that went on past `issubclass` or a callee's stop, and the wrong-kind
+retries, run longer. One run (AiSOC, 116 s in the baseline) reaches 150
+s.
+
+The call graphs kept with `RD_CACHE` took about 5.8 GB for the 747
+commits (1 MB for the median commit, 133 MB for the largest) and filled
+the disk in the first run of this round; the runs it broke ran again.
+
+## Full rerun with the changes since 0.7.0: 3,821 commits
+
+All 3,821 commits of the rerun after 0.7.0, with the same settings,
+after the changes of the two reruns of 747 above and those they pointed
+to (a function behind a decorator from outside the analyzed code run as
+written, a keyword only the new constructor takes left out of an input;
+see the changelog). The baseline is the result of the rerun after 0.7.0.
+Two runs ran again alone: one whose fetch failed (jmespath, the
+connection was reset) and one killed for memory with four runs at a
+time (cinder, 132 s alone).
+
+| On the 3,821 commits | Baseline | This build |
+|---|---|---|
+| Finished (exit code 0) | 3,774 | 3,769 |
+| Timeouts at 150 s | 39 | 48 |
+| Killed (out of memory) | 8 | 4 |
+
+| On the 3,769 commits both finished | Baseline | This build |
+|---|---|---|
+| Complete | 1,410 (37.4%) | 1,452 (38.5%) |
+| Median / 90th percentile | 3.3 s / 34 s | 4.2 s / 41 s |
+| Analysis time | 12.2 h | 14.2 h |
+| Functions explored | 67,448 | 67,880 |
+| Explored cases | 3,293,364 | 3,277,467 |
+| UNKNOWN share | 27.1% | 25.7% |
+| Same / same-error cases | 1,040,111 / 1,332,760 | 1,095,091 / 1,311,643 |
+| Output / error changed cases | 9,165 / 4,389 | 9,724 / 4,584 |
+| Runs with output or error findings | 415 | 436 |
+| Secrets | 92 | 74 |
+
+Writes: 43 partial runs became complete, all for writes the flow now
+follows, and one complete run became partial (BrainCog, where the flow
+goes on to 51 places in learning rules it does not follow). The places
+of writes the flow does not follow went from 236,657 in 104,326
+functions to 213,499 in 93,035, fewer in 1,151 runs and more in 229.
+Writes are still what keeps most partial runs partial (2,062 of 2,317),
+687 of them with more than 50 places.
+
+UNKNOWN: from 973,939 cases to 926,611. Decorators from outside the
+analyzed code went from 19,400 cases to 1,700 and inputs a constructor
+could not take with a new keyword from 6,500 to none; callees that stop
+after receiving a mutable object went from 138,000 to 114,000 cases
+(at an unknown branch from 105,900 to 88,200). Cases that ran further
+stop later: on several call targets (+5,600), names that are neither
+locals nor module constants (+2,900), unresolved call targets (+2,500),
+methods that need an object (+2,100) and `type.__init__` (+1,900).
+
+Secrets: the 18 fewer are matches in documentation (`.md`, `.rst`),
+translation files and tests (magic-python, connectlife-ha,
+mopidy-spotify, AutoCVE's test fixtures), left out or kept as `low`
+since the first rerun of 747; the high-confidence ones (passwords in
+connection URLs of AutoCVE's compose files) are all still found.
+
+Findings: 71 entries have output or error findings only in this build
+and 28 only in the baseline. 18 and 7 of them came with the two reruns
+of 747 above and were checked there; the others, checked against the
+code:
+
+- New: a bug VideoSys' commit adds: `scripts/cogvideo/sample.py` now
+  calls `CogVideoConfig(world_size=1)`, and `CogVideoConfig.__init__`
+  takes no `world_size`, so the script raises `TypeError`. Traviorel's
+  four validators reject stations that start with `-`; gators'
+  `_btf_output_columns` no longer adds the `__` columns; inflect's
+  `number_to_words` groups digits another way (on made-up values
+  for a stub); qikly's, haiku.rag's, ui-ux-pro-max's, daiv's and
+  iPhone-use's results gain fields; dbt-score's parse error moved to
+  `dbt_utils`; causal-ts' `plot` and `evaluate` (click commands, run as
+  written now) check their options before reading the context, and
+  kvpress' presses drop a `NotImplementedError`. Changed errors on
+  made-up inputs make up most of the rest (tcrm, hypothesis, yapf,
+  stardist, websocket-client, AutoSwarm, and typer's enum tutorial,
+  given a number for its enum).
+- Wrong: prometheus-async's `start_http_server` (36 changed outputs)
+  moves from `@asyncio.coroutine` with `yield from` to `async def`: run
+  as written, the old version gave its generator object. A generator
+  function behind such a decorator stays unknown now (36 to none).
+- Lost: Sniffles' `unpack_phase` (48 changed outputs, `(0, 0)` to
+  `(0, '.')` for a number): Explore gave the input only lists, as the
+  code unpacks it, though it catches the `TypeError` a number raises.
+  An unpacking in a `try` that catches `TypeError` no longer narrows the
+  input to lists (48 again). The other lost ones came from made-up
+  values that run another way or are UNKNOWN now (bottle, HAP-python,
+  AFC-Klipper, virtualenv, AutoSwarm) or left the 64 sampled cases
+  (flights, ChatRWKV, vision-agent, streaming, boltons, werkzeug).
+
+Time: 1.27 times the baseline for the median run and 1.16 in all, the
+same in each part of the run, close to the 1.16 and 1.12 of the second
+rerun of 747. Nine more runs reach 150 s: five that took 127 to 145 s in
+the baseline and four the baseline lost for memory. The runs `timeout` stopped had left their copies of the
+commits in `/tmp` (2,305 by then, about 40 GB): a run stopped by a
+signal now removes them.

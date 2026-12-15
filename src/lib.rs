@@ -18,6 +18,8 @@ pub mod languages;
 pub mod model;
 #[cfg(feature = "cli")]
 pub mod report;
+#[cfg(feature = "cli")]
+pub mod scan;
 pub mod simulation;
 
 #[cfg(feature = "cli")]

@@ -419,6 +419,125 @@ impl GenState {
     }
 }
 
+/// Most containers [`poison_all`] marks and [`poisoned_in`] looks at.
+const MAX_POISON_WALK: usize = 50_000;
+
+/// The state each container in `v` and in what it reaches (`v` itself
+/// excluded when it is not one), without reading it: `Err` when it reaches
+/// state that cannot be marked (a generator or a coroutine, which a callee
+/// may advance, a module or a class, whose attributes it may set) or too
+/// much of it.
+fn reached(v: &Value, mut each: impl FnMut(&Value) -> bool) -> Result<(), ()> {
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<Value> = vec![v.clone()];
+    while let Some(v) = stack.pop() {
+        let key = match &v {
+            Value::List(l) => Some(address(l)),
+            Value::Dict(d) => Some(address(d)),
+            Value::Object(o) => Some(address(o)),
+            Value::Set(items, _) => Some(address(items)),
+            Value::Func(f) => Some(address(f)),
+            Value::Gen(_) | Value::Coro(_) | Value::Module(_) | Value::Class(_) => return Err(()),
+            Value::Tuple(_) | Value::View(..) | Value::Slice(_) | Value::New(_) => None,
+            _ => continue,
+        };
+        if let Some(k) = key {
+            if !seen.insert(k) {
+                continue;
+            }
+            if seen.len() > MAX_POISON_WALK {
+                return Err(());
+            }
+            if !each(&v) {
+                return Ok(());
+            }
+        }
+        match &v {
+            Value::List(l) => stack.extend(l.quiet().iter().cloned()),
+            Value::Dict(d) => {
+                if let DictKind::Default(f) = &d.kind {
+                    stack.push(f.clone());
+                }
+                for (k, x) in d.quiet().iter() {
+                    stack.push(k.clone());
+                    stack.push(x.clone());
+                }
+            }
+            Value::Set(items, _) => stack.extend(items.quiet().iter().cloned()),
+            Value::Object(o) => stack.extend(o.attrs.quiet().iter().map(|(_, x)| x.clone())),
+            Value::Func(f) => {
+                stack.extend(f.attrs.quiet().iter().map(|(_, x)| x.clone()));
+                stack.extend(f.captured.iter().filter_map(|(_, x)| x.clone()));
+                stack.extend(f.bound.iter().cloned());
+                stack.extend(f.partial.iter().flatten().cloned());
+                stack.extend(f.partial_kwargs.iter().filter_map(|(_, x)| x.clone()));
+            }
+            Value::Tuple(items) | Value::View(_, items) => stack.extend(items.iter().cloned()),
+            Value::Slice(items) => stack.extend(items.iter().cloned()),
+            Value::New(n) => stack.extend(n.args.iter().map(|(_, x)| x.clone())),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Mark the state of `values` and of everything they reach as unknown (see
+/// [`Tracked::poison`]): a function that stopped before finishing
+/// received it and may have changed any of it. False, with nothing
+/// marked, when that is not possible (see [`reached`]).
+pub fn poison_all(values: &[Value], why: &str) -> bool {
+    let mut found = Vec::new();
+    for v in values {
+        if reached(v, |x| {
+            found.push(x.clone());
+            true
+        })
+        .is_err()
+        {
+            return false;
+        }
+    }
+    for x in &found {
+        match x {
+            Value::List(l) => l.poison(why),
+            Value::Dict(d) => d.poison(why),
+            Value::Set(items, _) => items.poison(why),
+            Value::Object(o) => o.attrs.poison(why),
+            Value::Func(f) => f.attrs.poison(why),
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Why some state `v` holds is not known (see [`poison_all`]), without
+/// reading it.
+pub fn poisoned_in(v: &Value) -> Option<String> {
+    if !watch::any_poisoned() {
+        return None;
+    }
+    let mut why = None;
+    let r = reached(v, |x| {
+        let serial = match x {
+            Value::List(l) if l.poisoned() => l.serial(),
+            Value::Dict(d) if d.poisoned() => d.serial(),
+            Value::Set(items, _) if items.poisoned() => items.serial(),
+            Value::Object(o) if o.attrs.poisoned() => o.attrs.serial(),
+            Value::Func(f) if f.attrs.poisoned() => f.attrs.serial(),
+            _ => return true,
+        };
+        why = Some(watch::poisoned_reason(serial));
+        false
+    });
+    match (why, r) {
+        (Some(w), _) => Some(w),
+        // Too much to look at, or state that cannot be marked: whether
+        // it holds such state is not known.
+        (None, Err(())) => Some(watch::poisoned_reason(0)),
+        (None, Ok(())) => None,
+    }
+}
+
 /// Serials of the containers and objects in `v` (nested ones too, a few
 /// levels deep).
 pub fn container_serials(v: &Value) -> Vec<u64> {
@@ -952,6 +1071,12 @@ pub const MAX_WALK: u64 = 2_000_000;
 /// The reason for a value nested deeper than the walks over values go.
 pub const TOO_DEEP: &str = "nesting too deep for the simulation subset";
 
+/// Most items one run may compare in looking up set items and dict keys.
+/// The simulation finds them by comparing with each item in turn, where
+/// CPython hashes: `len(set(items))` in a loop that grows `items` is
+/// quadratic work in every step, which the step budget does not see.
+pub const MAX_LOOKUPS: u64 = 20_000_000;
+
 /// Why the walks over values stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -959,6 +1084,8 @@ pub enum Stop {
     Items,
     /// Nested deeper than `MAX_DEPTH`.
     Depth,
+    /// More than [`MAX_LOOKUPS`] items compared in set and dict lookups.
+    Lookups,
 }
 
 impl Stop {
@@ -968,6 +1095,9 @@ impl Stop {
                 "copying, comparing or printing more than {MAX_WALK} nested items is outside the subset"
             ),
             Stop::Depth => TOO_DEEP.to_owned(),
+            Stop::Lookups => format!(
+                "comparing more than {MAX_LOOKUPS} items in set and dict lookups is outside the subset"
+            ),
         }
     }
 }
@@ -977,12 +1107,15 @@ struct Walk {
     /// A run is counting.
     on: bool,
     walked: u64,
+    /// Items compared in set and dict lookups.
+    looked: u64,
     stop: Option<Stop>,
 }
 
 const IDLE: Walk = Walk {
     on: false,
     walked: 0,
+    looked: 0,
     stop: None,
 };
 
@@ -1025,6 +1158,26 @@ pub fn visit(n: usize) -> bool {
             m.walked += n as u64;
             if m.walked > MAX_WALK {
                 m.stop = Some(Stop::Items);
+            }
+            w.set(m);
+        }
+        m.stop.is_none()
+    })
+}
+
+/// Count a lookup among `n` set items or dict keys; false once the run
+/// compared too many (the run then stops and the lookup's result is not
+/// used).
+fn lookup(n: usize) -> bool {
+    WALK.with(|w| {
+        let mut m = w.get();
+        if !m.on {
+            return true;
+        }
+        if m.stop.is_none() {
+            m.looked += n as u64;
+            if m.looked > MAX_LOOKUPS {
+                m.stop = Some(Stop::Lookups);
             }
             w.set(m);
         }
@@ -1857,17 +2010,21 @@ fn repr_at(v: &Value, depth: usize) -> String {
         Value::Object(o) if is_external(&o.class) => {
             format!("<external {}>", placeholder_label(&o.class))
         }
-        Value::Object(o) if is_synthesized(&o.class) => format!(
-            "<{}: {}>",
-            synthesized_label(&o.class),
-            o.attrs
+        Value::Object(o) if is_synthesized(&o.class) => {
+            let attrs = o
+                .attrs
                 .borrow()
                 .iter()
                 .filter(|(k, v)| !is_grown_child(o, k, v))
                 .map(|(k, v)| format!("{k}={}", repr_at(v, depth + 1)))
                 .collect::<Vec<_>>()
-                .join(", ")
-        ),
+                .join(", ");
+            if attrs.is_empty() {
+                format!("<{}>", synthesized_label(&o.class))
+            } else {
+                format!("<{}: {attrs}>", synthesized_label(&o.class))
+            }
+        }
         Value::Object(o) if o.class.starts_with(EXCEPTION_PREFIX) => match o.get("args") {
             Some(Value::Tuple(args)) if args.len() == 1 => {
                 format!("{}({})", o.class_name(), repr_at(&args[0], depth + 1))
@@ -2652,6 +2809,80 @@ pub fn is_outside_dict(o: &Object) -> bool {
 }
 
 /// Whether a value is or holds an external value.
+/// The values from outside the analyzed code that `v` holds (itself, or
+/// in its items and attributes), each once; not those read from them.
+pub fn held_externals(v: &Value) -> Vec<Value> {
+    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>, out: &mut Vec<Value>) {
+        if depth > 32 {
+            return;
+        }
+        let mut first = |p: usize| {
+            if seen.contains(&p) {
+                false
+            } else {
+                seen.push(p);
+                true
+            }
+        };
+        match v {
+            Value::Object(o) => {
+                if !first(Rc::as_ptr(o) as *const u8 as usize) {
+                    return;
+                }
+                if is_external(&o.class) {
+                    out.push(v.clone());
+                    return;
+                }
+                for (_, x) in o.attrs.borrow().iter() {
+                    walk(x, depth + 1, seen, out);
+                }
+            }
+            Value::List(l) => {
+                if first(Rc::as_ptr(l) as *const u8 as usize) {
+                    for x in l.borrow().iter() {
+                        walk(x, depth + 1, seen, out);
+                    }
+                }
+            }
+            Value::Dict(d) => {
+                if first(Rc::as_ptr(d) as *const u8 as usize) {
+                    for (k, x) in d.borrow().iter() {
+                        walk(k, depth + 1, seen, out);
+                        walk(x, depth + 1, seen, out);
+                    }
+                }
+            }
+            Value::Tuple(items) | Value::View(_, items) => {
+                for x in items.iter() {
+                    walk(x, depth + 1, seen, out);
+                }
+            }
+            Value::Set(items, _) => {
+                for x in items.borrow().iter() {
+                    walk(x, depth + 1, seen, out);
+                }
+            }
+            Value::Gen(g) => {
+                for x in g.borrow().items.iter() {
+                    walk(x, depth + 1, seen, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, 0, &mut Vec::new(), &mut out);
+    out
+}
+
+/// Whether `a` and `b` are the same object (not only equal).
+pub fn same_object(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => Rc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
 pub fn holds_external(v: &Value) -> bool {
     fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> bool {
         if depth > 32 {
@@ -4774,7 +5005,7 @@ pub fn too_long() -> Flow {
 
 fn container_binop(op: BinOp, a: &Value, b: &Value) -> Option<Flow> {
     if (!is_container(a) && !is_container(b))
-        || (matches!(op, BinOp::Mod) && matches!(a, Value::Str(_)))
+        || (matches!(op, BinOp::Mod) && matches!(a, Value::Str(_) | Value::Bytes(_)))
     {
         return None;
     }
@@ -5092,6 +5323,9 @@ fn hashable_at(v: &Value, depth: usize) -> Result<(), Flow> {
 /// Index of `key` in dict items (Python `==` on hashable keys).
 pub fn dict_find(items: &[(Value, Value)], key: &Value) -> Result<Option<usize>, Flow> {
     check_hashable(key)?;
+    if !lookup(items.len()) {
+        return Ok(None);
+    }
     for (i, (k, _)) in items.iter().enumerate() {
         if let Flow::Value(Value::Bool(true)) = identical(k, key) {
             return Ok(Some(i));
@@ -5106,6 +5340,9 @@ pub fn dict_find(items: &[(Value, Value)], key: &Value) -> Result<Option<usize>,
 /// Index of `x` among set items (Python `==` on hashable items).
 pub fn set_find(items: &[Value], x: &Value) -> Result<Option<usize>, Flow> {
     check_hashable(x)?;
+    if !lookup(items.len()) {
+        return Ok(None);
+    }
     for (i, item) in items.iter().enumerate() {
         if let Flow::Value(Value::Bool(true)) = identical(item, x) {
             return Ok(Some(i));

@@ -164,7 +164,10 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `collections.abc` class raise CPython's `TypeError` when instantiated
   while abstract methods are left. An Explore input that cannot be built
   in one version (an abstract class, a constructor argument the version
-  does not have) makes the case unknown: the entry never runs there.
+  does not have) makes the case unknown: the entry never runs there. A
+  keyword only the other version's constructor takes (one Explore copied
+  from a call site) is left out in both versions instead, so that both
+  build the same object, the other version with its default.
 - Inherited methods, fields and abstract methods follow Python's method
   resolution order (C3) over the classes of the analyzed code. Explore
   builds `self` for a method of an abstract class from the nearest
@@ -184,6 +187,14 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
 - The `six` package as on Python 3: `ensure_binary`, `ensure_str`,
   `ensure_text`, `b`, `u`, `iteritems`/`iterkeys`/`itervalues` and the
   `PY2`/`PY3`/type constants.
+- Version checks are decided for Python 3.8 or later: `sys.version_info`
+  against a tuple or its major version (`[0]`, `.major`), also through a
+  module name bound to it (`py = sys.version_info`, `from sys import
+  version_info`), with the version on either side or in a chain
+  (`(2, 6) <= sys.version_info < (3,)`), and module constants bound to
+  such a check (`py3k = py.major > 2`). Only the branch Python 3 takes
+  binds names at module level. A check of a later minor version
+  (`>= (3, 11)`) is a question about the environment.
 - In-memory streams: `io.StringIO` and `io.BytesIO` (`write`,
   `writelines`, `getvalue`, `read`, `readline`, `readlines`, `seek`,
   `tell`, `truncate`, `close`, `with`), with CPython's errors.
@@ -243,7 +254,12 @@ something imported from outside the analyzed code,
 call a class of the analyzed code with literal arguments,
 `highlighter=ReprHighlighter()`, one object per run that every call using
 the default shares, as the object the `def` made is, or name a function or
-a class, `key=len`, `factory=dict`, `lock=threading.Lock`);
+a class, `key=len`, `factory=dict`, `lock=threading.Lock`; any other
+default of a function or method defined at module level, `seen=[]`,
+`cfg={}`, `size=1 << 18`, is computed in the module's scope the first time
+a call uses it, and the calls of the run share it, so a list one call
+appends to is longer for the next; a method's default that reads a name of
+its class body is not computed);
 call-site unpacking; decorators defined in
 the analyzed code and identity decorators (`functools.wraps`,
 `lru_cache`, ...). An entry's inputs go to its decorators' wrapper as
@@ -284,12 +300,29 @@ receiver is a module-level `name = FastAPI(...)`, `APIRouter(...)`,
 `MCPServer(...)`. `torch.no_grad`, `torch.inference_mode`,
 `torch.enable_grad`, `numba.njit` and `numba.jit` count as identity
 decorators (they change how the body runs, not what it computes). A click
-command is not: click replaces the function with a command object.
+command is not: click replaces the function with a command object, so
+a call of it from the analyzed code is unknown.
+The function a scenario or Explore calls, behind a decorator from outside
+the analyzed code that the run cannot apply (a click command,
+`@frappe.whitelist()`), runs as written in both versions, without
+what the decorator adds around it; the run says so in its diagnostics. A
+call of such a function from the analyzed code stays unknown, and so does
+a generator function behind such a decorator (`@asyncio.coroutine`,
+`@types.coroutine`): the decorator changes how it is called, and the
+generator object it gives as written is not what its callers get.
 
 `raise helper(...)`, where `helper` is a function of the analyzed code,
 calls it and raises the exception it returns; an exception it cannot name
 makes the run UNKNOWN. Exception objects are values: `ValueError("bad",
-n)` has its `args`, `str()`, `repr()` and type.
+n)` has its `args`, `str()`, `repr()` and type. A message the run cannot
+know is shown as the code writes it: an f-string with values from outside
+keeps its text, with its plain local names filled in and the other fields
+as in the source (`ValueError: bad id -1 from {resp.url}`), and another
+expression is written in braces. `HTTPException(status_code, detail)`
+(FastAPI, Starlette) reads `404: detail` as its `str()` does, with the
+standard phrase when there is no detail (`403: Forbidden`) and the code
+read from `status.HTTP_404_NOT_FOUND`. Such a message is shown, not known:
+a handler that reads it gets no text.
 
 A class decorator other than those listed below may replace the methods
 of its class (`for k, v in vars(cls).items(): setattr(cls, k, wrap(v))`),
@@ -481,7 +514,10 @@ returns raises it after its items) runs again with an object
 placeholder for that stub; only if it still fails that way is it UNKNOWN.
 Iterating, indexing or calling such a number or None, or using it as an
 index (`TypeError: 'int' object is not iterable`, `slice indices must be
-integers`), counts the same way. When a stub the case used still has, or
+integers`), counts the same way, and so do unpacking or measuring one, or
+unpacking a stub tuple of another size (`cannot unpack non-iterable int
+object`, `object of type 'NoneType' has no len()`, `not enough values to
+unpack`). When a stub the case used still has, or
 holds, a value of the type the error names (a made-up text, a clock
 reading, a stubbed helper's dict of numbers), the case runs once more
 without those stubs (their calls are outside values, or the real call of
@@ -509,6 +545,30 @@ of the wrong kind) says which rule applied in `unknown_reason`. Two
 result objects of one class where the new one only has more attributes,
 the shared ones equal, are the same result (the change added a field);
 a missing or different attribute is a change.
+
+An input or a field the code uses in arithmetic with a number (`p ** 2`,
+`p - 1`, `range(p)`, `p > 0`), in the function or in one it passes the
+field to (`single_scale(net, dl, cfg.n_cats)`), gets ints and floats; one
+it iterates gets a list whose items are of the kind the code uses them as
+(`for c in p: x, y = c`, `zip(ids, p)`, `enumerate(p)`). One it unpacks
+(`a, b = p`) in the body of a `try` that catches `TypeError` keeps the
+other kinds too: the code expects values that do not unpack. `issubclass()`
+with a made-up value where a class is needed counts as a stub of the
+wrong kind. A class of the analyzed code is a subclass of a class from
+outside when built from it and is not when built from classes of the
+analyzed code alone, unless that outside class is an ABC; an outside
+class (`field.annotation`) against another is a question.
+
+When a stub round gives a stub its answers, the cases of the round before
+that stopped at its question run first with each answer, their other
+values unchanged, and only then new samples: a question asked deep in the
+code no longer takes the place of the cases that reach it.
+
+A function no analyzed code calls or names (a route, a hook) may leave
+its result in the dict, list or set it was given: each such argument is
+compared after the call too, and a difference makes the case a changed
+output with the assumption `the function leaves its argument 'payload'
+different: before ... vs after ...`.
 
 Explore spends at most `--explore-seconds` (default 60) in all: when the
 time is up, no new function or stub round starts and the functions left
@@ -667,8 +727,11 @@ called in the run so far. A method of a standard-library class
 (`Path.home()`, `Path.cwd()`) is such a call too. A standard-library call
 given a list, dict or object of the analyzed code needs a stub, since the
 library often changes what it is given (`heapq.heappush`), except calls
-known to only read it (`subprocess.run(cmd)`, `random.choice(items)`,
-`urllib.parse`, `shlex`, `hashlib`). A standard-library module named as a
+known to only read it or keep a reference to it (`subprocess.run(cmd)`,
+`random.choice(items)`, `json.dump(data, f)`, `pickle`, `os.replace`
+and the other file-system calls of `os` and `shutil`, `os.path`,
+`urllib.parse`, `shlex`, `hashlib`, `csv` readers and writers, `logging`
+handlers). A standard-library module named as a
 value (`if fcntl is None:` after a guarded import) is the module, as on
 Linux. The text of an input Explore made up for a class outside the
 analyzed code (`str(task_id)` for `task_id: UUID`) is an outside text,
@@ -778,9 +841,21 @@ ImportError`; `_FLAVOR = "2"` there and `_FLAVOR = _VERSION_1` in the
 module is imported in. Read in a function, it is an external value named
 after it (`<external m.HAS_REDIS>`), the same in both versions while the
 top-level statements that bind it, and those that bind the names they
-read (`URL`, the imports), are unchanged. A name bound in a loop, by a
-function's `global` or by other statements stays UNKNOWN, and so does
-one rebound only to literals (`LEVEL = 1` then `LEVEL = 2`).
+read (`URL`, the imports), are unchanged.
+
+Any other module name a function reads that is bound by code the run does
+not cover is an external value named after it too: one rebound by a
+function's `global`, bound more than once at import time in other ways
+(`LEVEL = 1` then `LEVEL = 2`, a loop), by a tuple target (`QAS, DOCS =
+read_squad(path)`) or in the `if __name__ == "__main__":` block (`args =
+parser.parse_args()`). Its digest covers the top-level statements that
+bind it (a function that assigns it through `global` is one) and,
+following the names they read, the top-level statements of the analyzed
+modules those names lead to, up to 400; a name whose binding code reaches
+more stays UNKNOWN. A name the module binds nowhere, with an `import *`
+of one module outside the analyzed code (`from colorama import *`, then
+`Fore.RED`), is that module's name (`<external colorama.Fore>`), or its
+constant for a standard-library module.
 
 A decision about an external value is a *question*: its truth
 (`if resp.ok`), `is None`, `==`, `<` or `in` against a literal,
@@ -792,8 +867,11 @@ question both ways (a stub dimension with two values), for up to six
 rounds, since an answer often leads to the next question. Each round takes
 up to four questions and calls, those that held up the most cases first.
 A round is kept when it settles more of its own cases than the one before,
-or no smaller a share of them while something not seen before holds them
-up (the answers led further). A round held up by questions its own
+or, while something not seen before holds them up (the answers led
+further), a share of them at most 2 in 64 smaller: rounds sample other
+cases, so one case more or less says little. The round that settled the
+most cases stays aside and is used when no later round settles as many.
+A round held up by questions its own
 answers raised (`"verified" in cols` answered true skips a call, so the
 next `execute()` has another number) gets one more round with those
 answered too. Otherwise it is left behind and the next
@@ -855,7 +933,10 @@ with (`not x`, but `x != ""`) would need another type (`0`, `None`) that
 the outside code may never return, so such answers do not count as
 fitting. Answers no value fits in both versions (`x == "dev"`
 true in one, `x == "prod"` true in the other) are no input, and Explore
-drops such a combination. Otherwise, when the two versions ask different
+drops such a combination. A case lists the answers the runs used, not the
+stubs' (with `x == 'auto'` true, `x == 'multinomial'` is listed false),
+leaves out questions no run asked, and a combination that is then the
+same as a case already run is counted once. Otherwise, when the two versions ask different
 questions about the same value, or about a value read from it (`v` and
 `v.strip().lower()`), the case is UNKNOWN: a difference there may come
 from such a pair. So is a
@@ -880,7 +961,31 @@ and integer literals give integers, comparisons and `isinstance()`
 booleans, f-strings and `str(...)` strings, displays and `list(...)`
 containers, a missing `return` `None`. Where one `return` is not that
 plain (a name, an outside call, `a or b`) or the function is a generator,
-any value may come back and the choice stays as before.
+any value may come back and the choice stays as before. How the code uses
+the result shapes the values: a result unpacked into names (`a, b =
+load_pair(name)`, also through a name it is assigned to) gets tuples of
+that size, with items of the kinds the function's own `return left,
+len(name)` gives and, where it says nothing, objects that stand for
+values from outside (`<load_pair()[0]>`: attributes, calls and operators
+on them give outside values, so no made-up number raises an error the code
+never raises); a function that returns tuples gets tuples of that size,
+not `()`. With nothing else to go on, a result the code measures or loops
+over gets lists (`[]`, `[<f()[0]>]`) and one it reads attributes of an
+object that stands for an outside value.
+
+A standard-library call Explore stubs gets values of the type it returns,
+as typeshed gives it (`Path.read_text` text, `Path.is_file` a bool,
+`shutil.which` text or `None`, `glob.glob` a list of text, `tempfile.mkstemp`
+an `(int, str)` pair; about 100 functions of `pathlib`, `shutil`,
+`subprocess`, `socket`, `platform`, `random`, `secrets`, `base64`,
+`urllib.parse`, `shlex`, `glob`, `fnmatch`, `tempfile`, `mimetypes` and a
+few more). An exception class from outside the analyzed code
+(`fastapi.HTTPException`) is not stubbed: `raise` names it by its class.
+
+A parameter without an annotation passed to `Path()` or `open()` gets
+text, and one the code checks with `isinstance()` gets values of each type
+checked (`isinstance(x, str)` and `isinstance(x, (list, tuple))` give text
+and lists), so every branch runs.
 
 A stub value Explore makes up may still be of the wrong kind for the call (a
 number where the code goes on to call a method of the result). A run that
@@ -987,8 +1092,19 @@ them with the known or with the unknown cases as your use requires.
 A value that depends on an unknown value is unknown. A container changed
 with an unknown value (`out.append(x)` with `x` unknown), a statement call
 with an unknown result, and a function that stops early after receiving a
-mutable object make the function's or the run's result unknown: state
-that may be stale is never read as a known value.
+mutable object leave state that may be stale, and it is never read as a
+known value.
+
+Where that state can be told apart, it is marked as unknown instead of
+stopping the run: the objects a callee that stopped may have changed (the
+arguments the analysis below names, and all they hold), and the receiver
+of `out.append(x)` when it is a local or an attribute an object holds
+itself. The caller goes on; reading such an object through any name,
+returning it or passing it to a stub makes the case UNKNOWN with the
+callee's reason (`m.fill stopped before finishing (...) after receiving a
+mutable object, so that object's state is unknown`), and a caller that
+does not read it (`fill(d); return n + 1`) gets its value. A callee that
+may also change module state still stops the run there.
 
 A callee that stops early is checked first: a conservative analysis of
 its code (and of the code it calls) says which parameters it may change
@@ -1009,7 +1125,10 @@ become unknown and the caller goes on: reading one of them is unknown,
 the object's other attributes stay known, and a later assignment makes
 the attribute known again. Changes through another name, a nested
 attribute (`state.items[0] = 1`), a method or a call still stop the
-caller.
+caller. A method of the analyzed code that stops makes unknown only the
+objects its attributes held that it may still change (the list
+`self.items` holds after `self.items.append(x)`), not the object it ran
+on: its other attributes stay known (`h.size`).
 
 The reason of an UNKNOWN result names where the run stopped and, when
 that came from an earlier unknown value (a callee that stopped, a
@@ -1049,6 +1168,10 @@ changes a result that fits.
   they visit (a comparison counts one for every 8 items it compares), and
   a run that visits more than 2,000,000 stops. A result with more than
   100,000 nested items is unknown.
+- Lookups: a set item or a dict key is found by comparing it with each
+  item in turn, where CPython hashes, so a step can be as much work as
+  the set is large (`len(set(xs))` in a loop that grows `xs`). A run that
+  compares more than 20,000,000 items in such lookups stops.
 - Source: a file whose expressions or blocks nest deeper than 200 levels
   is not analyzed at all (diagnostic `RD103`, counted with the files that
   do not parse); CPython itself refuses 200 nested brackets and 100

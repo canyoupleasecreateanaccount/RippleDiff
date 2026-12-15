@@ -384,6 +384,11 @@ impl Interp<'_> {
                         Value::None => Ok(None),
                         Value::Int(i) if *i >= 0 => Ok(Some(*i)),
                         Value::Bool(b) => Ok(Some(*b as i64)),
+                        // A value from outside may be an int: not known.
+                        _ if v.type_name() == value::EXTERNAL_TYPE => Err(type_error(format!(
+                            "'{}' object cannot be interpreted as an integer",
+                            v.type_name()
+                        ))),
                         _ => Err(value_error(format!(
                             "{what} argument for islice() must be None or an integer: 0 <= x <= sys.maxsize."
                         ))),
@@ -2772,10 +2777,10 @@ impl Interp<'_> {
                 op_type_name(r)
             )))
         };
-        // `|` of dicts: the left items updated with the right ones, of the
-        // class whose `__or__`/`__ror__` answers (OrderedDict and
-        // defaultdict have both, Counter only `__or__` with a Counter).
-        if special(lk) || special(rk) {
+        // `|` of dicts (Python 3.9): the left items updated with the right
+        // ones, of the class whose `__or__`/`__ror__` answers (OrderedDict
+        // and defaultdict have both, Counter only `__or__` with a Counter).
+        if special(lk) || special(rk) || (lk.is_some() && rk.is_some()) {
             return match (lk, rk) {
                 (Some(a), Some(b)) if matches!(op, ast::Operator::BitOr) => {
                     let (Value::Dict(x), Value::Dict(y)) = (l, r) else {

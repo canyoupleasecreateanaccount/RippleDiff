@@ -362,6 +362,9 @@ pub struct Interp<'s> {
     notes: std::collections::BTreeSet<String>,
     /// The next `invoke` calls the `def` itself (not its decorated form).
     raw_next: bool,
+    /// The entry a scenario calls next: decorators outside the analyzed
+    /// code that it cannot apply are left out for it.
+    entry_next: Option<String>,
     /// Closure variables for the next `invoke`.
     pending_capture: Option<Vec<(String, Val)>>,
     /// Call depth of the function being evaluated (for dunder calls).
@@ -420,6 +423,9 @@ pub struct Interp<'s> {
     /// The last invoked function returned an unknown result without being
     /// able to change state its caller reads.
     contained_unknown: bool,
+    /// Calls of functions that returned an unknown result and may have
+    /// changed state their caller reads (a count).
+    uncontained_invokes: u64,
     /// `with` statements of `@contextmanager` generators being run.
     cm_hooks: Vec<Option<CmHook<'s>>>,
     /// Managers made by calling a `@contextmanager` function outside a
@@ -1371,6 +1377,114 @@ impl<'s> Interp<'s> {
             .then(|| builtin_func(&full))
     }
 
+    /// Any other default of a function or method defined at module level
+    /// (`config={}`, `block=1 << 18`, `errors=[ConnectionError]`,
+    /// `path=Path(__file__).parent / "cfg.yaml"`): computed in the module's
+    /// scope, as the `def` does at import time, once per run, so the calls
+    /// that use it share one object (a list one call appends to is longer
+    /// for the next). `Err` with why when it cannot be computed, `Ok(None)`
+    /// when the default is not one of these: a nested function's default
+    /// may read its maker's names, and a method's may read names its class
+    /// body binds.
+    fn expr_default(
+        &mut self,
+        f: &Frame<'s>,
+        d: &Expr,
+        symbol: &str,
+        name: &str,
+        depth: usize,
+    ) -> R<Result<Option<Value>, String>> {
+        let snap = self.snap;
+        let Some(rest) = symbol
+            .strip_prefix(f.module_name.as_str())
+            .and_then(|r| r.strip_prefix('.'))
+        else {
+            return Ok(Ok(None));
+        };
+        match rest.split_once('.') {
+            None => {}
+            Some((class, method)) if !method.contains('.') && snap.is_method(symbol) => {
+                let Some(r) = snap
+                    .enums()
+                    .record_def(&format!("{}.{class}", f.module_name))
+                else {
+                    return Ok(Ok(None));
+                };
+                let in_body = |n: &str| {
+                    r.methods.contains_key(n)
+                        || r.class_attrs.contains_key(n)
+                        || r.class_exprs.contains_key(n)
+                        || r.fields.iter().any(|fd| fd.name == n)
+                };
+                if ruff_python_ast::helpers::any_over_expr(
+                    d,
+                    |e: &Expr| matches!(e, Expr::Name(n) if in_body(n.id.as_str())),
+                ) {
+                    return Ok(Ok(None));
+                }
+            }
+            Some(_) => return Ok(Ok(None)),
+        }
+        let key = format!("{symbol}({name})=");
+        if let Some(v) = self.call_defaults.get(&key) {
+            return Ok(match v {
+                Some(v) => Ok(Some(v.clone())),
+                None => Err(self.module_reasons.get(&key).cloned().unwrap_or_default()),
+            });
+        }
+        let Some(module) = snap.parsed_module(&f.module_name) else {
+            return Ok(Ok(None));
+        };
+        if depth >= self.limits.max_depth || !self.module_init.insert(key.clone()) {
+            return Ok(Err("it is being computed".into()));
+        }
+        let mut frame = Frame {
+            symbol: f.module_name.clone(),
+            root: AnyNodeRef::from(&module.ast),
+            module,
+            module_name: f.module_name.clone(),
+            locals: Default::default(),
+            imports: HashMap::new(),
+            handling: None,
+            env: HashMap::new(),
+            blocked: None,
+            current_stmt: None,
+            globals: Default::default(),
+            cells: HashMap::new(),
+            yields: None,
+            watch: None,
+            cm: None,
+        };
+        let saved = self.reason.take();
+        let r = self.eval(&mut frame, d, depth + 1);
+        self.module_init.remove(&key);
+        let v = match r {
+            Ok(v) => v,
+            // CPython would fail when the `def` runs.
+            Err(Abort::Raise { exc, .. }) => {
+                self.set_reason(format!("computing it raised {exc}"));
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        let why = if v.is_none() {
+            self.reason
+                .take()
+                .unwrap_or_else(|| "its value is unknown".into())
+        } else {
+            String::new()
+        };
+        self.reason = saved;
+        self.call_defaults.insert(key.clone(), v.clone());
+        Ok(match v {
+            Some(v) => Ok(Some(v)),
+            None => {
+                self.module_reasons.insert(key, why.clone());
+                Err(why)
+            }
+        })
+    }
+
     fn module_object_default(&mut self, f: &Frame<'s>, d: &Expr, depth: usize) -> Option<Value> {
         let parts = dotted(d)?;
         let full = self.snap.enums().resolve(&f.module_name, &parts)?;
@@ -1425,6 +1539,7 @@ impl<'s> Interp<'s> {
             path_cache: HashMap::new(),
             notes: std::collections::BTreeSet::new(),
             raw_next: false,
+            entry_next: None,
             pending_capture: None,
             depth_now: 0,
             unknown_calls: Vec::new(),
@@ -1449,6 +1564,7 @@ impl<'s> Interp<'s> {
             user_raise: None,
             mutation: Default::default(),
             contained_unknown: false,
+            uncontained_invokes: 0,
             cm_hooks: Vec::new(),
             deferred_cms: Vec::new(),
             cm_pending: None,
@@ -1526,7 +1642,12 @@ impl<'s> Interp<'s> {
                     self.invoke(entry, Binding::Named(ready), 0)
                 }
                 Some(Err(why)) => Ok(self.unknown(why)),
-                None => self.invoke(entry, Binding::Named(ready), 0),
+                None => {
+                    self.entry_next = Some(entry.to_owned());
+                    let ran = self.invoke(entry, Binding::Named(ready), 0);
+                    self.entry_next = None;
+                    ran
+                }
             },
         };
         // An `async def` entry's result is what awaiting it gives.
@@ -1566,7 +1687,7 @@ impl<'s> Interp<'s> {
             Ok(Some(v)) => match value::measure(&v, RESULT_ITEMS) {
                 Ok(_) => Ok(Some(v)),
                 Err(value::Stop::Depth) => Err(Abort::Budget(value::TOO_DEEP.to_owned())),
-                Err(value::Stop::Items) => Err(Abort::Budget(format!(
+                Err(value::Stop::Items | value::Stop::Lookups) => Err(Abort::Budget(format!(
                     "results with more than {RESULT_ITEMS} nested items are outside the subset"
                 ))),
             },
@@ -1614,6 +1735,33 @@ impl<'s> Interp<'s> {
             Some(stop) => (Err(Abort::Budget(stop.reason())), None),
             None => (result, result_repr),
         };
+        // State a callee that stopped may have changed: the run stops
+        // where it read it, and a result that holds it is not known.
+        let poisoned = watch::poison_hit().or_else(|| match &result {
+            Ok(Some(v)) => value::poisoned_in(v),
+            _ => None,
+        });
+        let (result, result_repr) = match poisoned {
+            Some(why) => (
+                Err(Abort::Budget(match &self.first_cause {
+                    Some(first) if !why.contains(first.as_str()) => {
+                        format!("{why} (first unknown value: {first})")
+                    }
+                    _ => why,
+                })),
+                None,
+            ),
+            None => (result, result_repr),
+        };
+        // Outside values whose state is not known: the order of outside
+        // accesses is then not known to be the same as the other run's.
+        if self
+            .external_log
+            .iter()
+            .any(|v| value::poisoned_in(v).is_some())
+        {
+            self.external_log_full = true;
+        }
         RunResult {
             result,
             result_repr,
@@ -1641,6 +1789,10 @@ impl<'s> Interp<'s> {
         if !self.trace_values {
             return Ok(None);
         }
+        // Copying it would read it (see `value::poison_all`).
+        if let Some(why) = value::poisoned_in(x) {
+            return Err(format!("not recorded: its state is not known ({why})"));
+        }
         let cap = TRACE_VALUE_ITEMS.min(self.trace_left);
         match value::measure(x, cap) {
             Ok(n) => {
@@ -1654,7 +1806,7 @@ impl<'s> Interp<'s> {
                     "not recorded: the trace of this run already holds {TRACE_ITEMS} nested items"
                 ))
             }
-            Err(value::Stop::Items) => {
+            Err(value::Stop::Items | value::Stop::Lookups) => {
                 // Measuring is work too: values this large fill the trace
                 // even though they are not kept.
                 self.trace_left -= cap / 16;
@@ -3121,6 +3273,10 @@ impl<'s> Interp<'s> {
         if let Some(stop) = value::stopped() {
             return Err(Abort::Budget(stop.reason()));
         }
+        // The run read state that is not known (see `value::poison_all`).
+        if let Some(why) = watch::poison_hit() {
+            return Err(Abort::Budget(why));
+        }
         Ok(())
     }
 
@@ -3318,7 +3474,8 @@ impl<'s> Interp<'s> {
                     // argument is a plain object, those attributes become
                     // unknown and the rest of it stays known.
                     let mut lazy: Vec<(std::rc::Rc<value::Object>, &BTreeSet<String>)> = Vec::new();
-                    let mut whole = false;
+                    // Objects it may have changed in any way.
+                    let mut changed_whole: Vec<Value> = Vec::new();
                     for (name, v) in &mutable_params {
                         // An object only this call held (`f(argv[1:])`):
                         // nothing can read its state afterwards.
@@ -3326,23 +3483,42 @@ impl<'s> Interp<'s> {
                             continue;
                         }
                         let Some(name) = name else {
-                            whole = true;
+                            changed_whole.push(v.clone());
                             continue;
                         };
+                        let (attrs, held) = (changed.attrs.get(name), changed.held.get(name));
                         if changed.whole.contains(name) {
-                            whole = true;
-                        } else if let Some(attrs) = changed.attrs.get(name) {
+                            changed_whole.push(v.clone());
+                        } else if attrs.is_some() || held.is_some() {
                             match v {
                                 Value::Object(o)
                                     if o.kind == value::ObjectKind::Plain
                                         && !self.snap.enums().is_custom(&o.class)
-                                        && attrs.iter().all(|a| {
+                                        && attrs.into_iter().flatten().all(|a| {
                                             self.snap.enums().property_setter(&o.class, a).is_none()
+                                        })
+                                        // Objects held in attributes it
+                                        // stores itself (not a property's).
+                                        && held.into_iter().flatten().all(|a| {
+                                            self.snap.enums().find_method(&o.class, a).is_none()
                                         }) =>
                                 {
-                                    lazy.push((o.clone(), attrs));
+                                    if let Some(attrs) = attrs {
+                                        lazy.push((o.clone(), attrs));
+                                    }
+                                    // `self.items.append(x)`: the list
+                                    // `self.items` holds may change, and
+                                    // `self` keeps its other attributes.
+                                    let stored = o.attrs.quiet();
+                                    for a in held.into_iter().flatten() {
+                                        if let Some((_, x)) = stored.iter().find(|(k, _)| k == a)
+                                            && is_mutable(x)
+                                        {
+                                            changed_whole.push(x.clone());
+                                        }
+                                    }
                                 }
-                                _ => whole = true,
+                                _ => changed_whole.push(v.clone()),
                             }
                         }
                     }
@@ -3353,6 +3529,12 @@ impl<'s> Interp<'s> {
                         && !changed.whole.contains(name)
                         && o.kind == value::ObjectKind::Plain
                         && !self.snap.enums().is_custom(&o.class)
+                        && changed
+                            .held
+                            .get(name)
+                            .into_iter()
+                            .flatten()
+                            .all(|a| self.snap.enums().find_method(&o.class, a).is_none())
                     {
                         let attrs = changed.attrs.get(name);
                         if attrs.is_none_or(|attrs| {
@@ -3364,8 +3546,33 @@ impl<'s> Interp<'s> {
                             if let Some(attrs) = attrs {
                                 lazy.push((o.clone(), attrs));
                             }
+                            // The objects its attributes held at the stop
+                            // that it may still change.
+                            let stored = o.attrs.quiet();
+                            for a in changed.held.get(name).into_iter().flatten() {
+                                if let Some((_, x)) = stored.iter().find(|(k, _)| k == a)
+                                    && is_mutable(x)
+                                {
+                                    changed_whole.push(x.clone());
+                                }
+                            }
                         }
                     }
+                    let changes_module = changed.whole.contains(super::mutation::EXTERNAL);
+                    // The state of those objects, and of all they reach,
+                    // is unknown from here on: the caller goes on, and
+                    // stops only where it reads them (which also keeps it
+                    // from reading them through other names).
+                    let whole = !changed_whole.is_empty()
+                        && (depth == 0
+                            || changes_module
+                            || !value::poison_all(
+                                &changed_whole,
+                                &format!(
+                                    "{symbol} stopped before finishing ({}) after receiving a mutable object, so that object's state is unknown",
+                                    self.reason.clone().unwrap_or_default()
+                                ),
+                            ));
                     if !whole {
                         self.init_kept = kept;
                         let why = format!(
@@ -3378,7 +3585,7 @@ impl<'s> Interp<'s> {
                             }
                         }
                     }
-                    (whole, changed.whole.contains(super::mutation::EXTERNAL))
+                    (whole, changes_module)
                 }
             }
         } else {
@@ -3387,6 +3594,9 @@ impl<'s> Interp<'s> {
         // An unknown result whose side effects are all known: the caller
         // may go on after a statement call.
         self.contained_unknown = matches!(r, Ok(None)) && !changes_args && !changes_module;
+        if matches!(r, Ok(None)) && !self.contained_unknown {
+            self.uncontained_invokes += 1;
+        }
         // A function of the analyzed code that stopped on its own, not
         // because of a deeper unknown call: a stub for the whole call can
         // fill it (a stub returns a value and changes nothing).
@@ -3551,6 +3761,44 @@ impl<'s> Interp<'s> {
                 )
             })
         })
+    }
+
+    /// Whether the decorator of `symbol` written `text` is not a function
+    /// or class of the analyzed code (`@click.pass_context`, `@app.route`,
+    /// `@cli.command()` of a group made by code from elsewhere).
+    fn outside_decorator(&self, symbol: &str, text: &str) -> bool {
+        let Some((def, _, module)) = self.snap.function(symbol) else {
+            return false;
+        };
+        // Over a generator function such a decorator changes how it is
+        // called (`@asyncio.coroutine`, `@types.coroutine`, a test fixture):
+        // the generator object the function gives as written is not what
+        // its callers get.
+        if is_generator(&def.body) {
+            return false;
+        }
+        let Some(d) = def
+            .decorator_list
+            .iter()
+            .find(|d| &module.text[d.expression.range()] == text)
+        else {
+            return false;
+        };
+        let head = match &d.expression {
+            Expr::Call(c) => c.func.as_ref(),
+            other => other,
+        };
+        let Some(parts) = dotted(head) else {
+            return false;
+        };
+        let module_name = self.snap.module_of(symbol).unwrap_or_default();
+        !self
+            .snap
+            .enums()
+            .resolve(module_name, &parts)
+            .is_some_and(|full| {
+                self.snap.function(&full).is_some() || self.snap.enums().record_def(&full).is_some()
+            })
     }
 
     fn hands_back(&self, module: &str, expr: &Expr) -> bool {
@@ -3743,6 +3991,7 @@ impl<'s> Interp<'s> {
             return Ok(self.unknown(why));
         }
         let raw = std::mem::take(&mut self.raw_next);
+        let entry = depth == 0 && self.entry_next.take().is_some_and(|e| e == symbol);
         let captured = self.pending_capture.take();
         let Some((def, root, module)) = self.snap.function(symbol) else {
             return Ok(self.unknown(format!("no source for {symbol}")));
@@ -3811,6 +4060,11 @@ impl<'s> Interp<'s> {
                 .any(|d| !is_method_kind_decorator(&d.expression))
         {
             // Call what the decorators made of the function.
+            let marks = (
+                self.first_cause.clone(),
+                self.unknown_calls.len(),
+                self.external_log.len(),
+            );
             let value = match self.decorated(symbol, depth)? {
                 Ok(v) => v,
                 Err(text) => {
@@ -3818,6 +4072,23 @@ impl<'s> Interp<'s> {
                         Some(r) => format!("decorator @{text} could not be applied ({r})"),
                         None => format!("decorator @{text} is outside the simulation subset"),
                     };
+                    // The function a scenario calls, behind a decorator from
+                    // outside the analyzed code (`@click.pass_context`,
+                    // `@app.route(...)`): both versions run it as written,
+                    // what the decorator adds around it left out.
+                    if entry && self.outside_decorator(symbol, &text) {
+                        // Applying it happened at import time, no part of
+                        // this run.
+                        let (first, calls, logged) = marks;
+                        self.first_cause = first;
+                        self.unknown_calls.truncate(calls);
+                        self.external_log.truncate(logged);
+                        self.notes.insert(format!(
+                            "{why}: {symbol} ran as written, without what the decorator adds around it"
+                        ));
+                        self.raw_next = true;
+                        return self.invoke_body(symbol, binding, depth);
+                    }
                     return Ok(self.unknown(why));
                 }
             };
@@ -4099,23 +4370,39 @@ impl<'s> Interp<'s> {
                         Some(_) if evaluated.is_some() => {
                             bound.push((name, evaluated, Provenance::Default, None))
                         }
-                        Some(d) => match self
-                            .default_value(&frame, d)
-                            .or_else(|| self.module_object_default(&frame, d, depth))
-                            .or_else(|| self.outside_default(&frame, d))
-                            .or_else(|| self.call_default(&frame, d, symbol, &name, depth))
-                            .or_else(|| self.ref_default(&frame, d))
-                        {
-                            Some(v) => bound.push((name, Some(v), Provenance::Default, None)),
-                            None => bound.push((
-                                name.clone(),
-                                None,
-                                Provenance::Default,
-                                Some(format!(
-                                    "the default of '{name}' is not a literal or a constant"
+                        Some(d) => {
+                            let known = self
+                                .default_value(&frame, d)
+                                .or_else(|| self.module_object_default(&frame, d, depth))
+                                .or_else(|| self.outside_default(&frame, d))
+                                .or_else(|| self.call_default(&frame, d, symbol, &name, depth))
+                                .or_else(|| self.ref_default(&frame, d));
+                            let computed = match known {
+                                Some(v) => Ok(Some(v)),
+                                None => self.expr_default(&frame, d, symbol, &name, depth)?,
+                            };
+                            match computed {
+                                Ok(Some(v)) => {
+                                    bound.push((name, Some(v), Provenance::Default, None))
+                                }
+                                Ok(None) => bound.push((
+                                    name.clone(),
+                                    None,
+                                    Provenance::Default,
+                                    Some(format!(
+                                        "the default of '{name}' is not a literal or a constant"
+                                    )),
                                 )),
-                            )),
-                        },
+                                Err(why) => bound.push((
+                                    name.clone(),
+                                    None,
+                                    Provenance::Default,
+                                    Some(format!(
+                                        "the default of '{name}' could not be computed ({why})"
+                                    )),
+                                )),
+                            }
+                        }
                         None => {
                             let kind = if keyword_only
                                 .iter()
@@ -5771,6 +6058,35 @@ impl<'s> Interp<'s> {
                     return Err(Abort::Raise { exc, msg });
                 }
                 Stmt::Raise(r) => {
+                    // A value that is not an exception class or object
+                    // (`raise NotImplemented`, meant as NotImplementedError;
+                    // `raise "text"` from Python 2): CPython raises TypeError.
+                    let builtin = |e: &Expr, names: &[&str]| matches!(e, Expr::Name(n) if names.contains(&n.id.as_str()) && !shadowed(f, n.id.as_str()));
+                    let not_exception = match r.exc.as_deref() {
+                        Some(Expr::Call(c)) if builtin(&c.func, &["NotImplemented"]) => {
+                            Some("'NotImplementedType' object is not callable")
+                        }
+                        Some(e) if builtin(e, &["NotImplemented", "Ellipsis"]) => {
+                            Some("exceptions must derive from BaseException")
+                        }
+                        Some(
+                            Expr::NoneLiteral(_)
+                            | Expr::BooleanLiteral(_)
+                            | Expr::NumberLiteral(_)
+                            | Expr::StringLiteral(_)
+                            | Expr::BytesLiteral(_)
+                            | Expr::FString(_)
+                            | Expr::EllipsisLiteral(_),
+                        ) => Some("exceptions must derive from BaseException"),
+                        _ => None,
+                    };
+                    if let Some(msg) = not_exception {
+                        self.user_raise = Some(("TypeError".into(), msg.into(), None));
+                        return Err(Abort::Raise {
+                            exc: "TypeError".into(),
+                            msg: msg.into(),
+                        });
+                    }
                     let mut msg_known = true;
                     let mut obj = None;
                     // A class held in a variable (`raise error_type(...)`,
@@ -5848,7 +6164,18 @@ impl<'s> Interp<'s> {
                                     .filter(|full| self.snap.enums().records.contains_key(full))
                                     .unwrap_or(text)
                             });
+                            // `HTTPException(404, detail=...)` (FastAPI,
+                            // Starlette) reads as `404: detail`, as its
+                            // str() does.
+                            let http = name
+                                .rsplit('.')
+                                .next()
+                                .is_some_and(|n| n.ends_with("HTTPException"));
                             let msg = match c.arguments.args.first() {
+                                _ if http => {
+                                    msg_known = false;
+                                    self.http_exception_text(f, c, depth)?
+                                }
                                 Some(Expr::StringLiteral(s)) => s.value.to_str().to_owned(),
                                 // The message only shows in reasons and str(e).
                                 Some(e) => match self.eval(f, e, depth)? {
@@ -5856,11 +6183,14 @@ impl<'s> Interp<'s> {
                                     // repr(e) would differ for a non-str argument.
                                     Some(v) => {
                                         msg_known = false;
-                                        value::to_str(&v).unwrap_or_default()
+                                        match value::to_str(&v) {
+                                            Some(t) if !is_placeholder_value(&v) => t,
+                                            _ => self.message_shown(f, e),
+                                        }
                                     }
                                     None => {
                                         msg_known = false;
-                                        String::new()
+                                        self.message_shown(f, e)
                                     }
                                 },
                                 None => String::new(),
@@ -6073,12 +6403,18 @@ impl<'s> Interp<'s> {
             }
             Expr::Name(n) if f.globals.contains(n.id.as_str()) => {
                 let Some(full) = self.snap.enums().resolve(&f.module_name, &[n.id.as_str()]) else {
+                    if let Some((full, digest)) = self.bound_elsewhere(f, n.id.as_str()) {
+                        return Ok(self.environment_name(&full, &digest));
+                    }
                     return Ok(
                         self.unknown(format!("global '{}' is not defined at module level", n.id))
                     );
                 };
                 match self.module_value(&full, depth)? {
                     Some(v) => Ok(v),
+                    None if let Some((full, digest)) = self.bound_elsewhere(f, n.id.as_str()) => {
+                        Ok(self.environment_name(&full, &digest))
+                    }
                     None => Ok(self.unknown(format!("global '{}' has no known value", n.id))),
                 }
             }
@@ -6202,6 +6538,15 @@ impl<'s> Interp<'s> {
                         ));
                         Ok(None)
                     }
+                    // Built and changed at import time by code that is
+                    // not run: one value from outside the run, the same in
+                    // both versions when that code is the same.
+                    None if let Some(full) = self.resolve_in(f, &[n.id.as_str()])
+                        && let Some(digest) =
+                            self.snap.enums().module_changed_digest.get(&full).cloned() =>
+                    {
+                        Ok(self.environment_name(&full, &digest))
+                    }
                     None if self.resolve_in(f, &[n.id.as_str()])
                         .is_some_and(|full| self.snap.enums().module_changed.contains(&full)) =>
                     {
@@ -6243,6 +6588,16 @@ impl<'s> Interp<'s> {
                     }) =>
                     {
                         Ok(self.environment_name(&full, &digest))
+                    }
+                    // Bound by code this run does not cover (another
+                    // binding at import time, `global` in a function).
+                    None if let Some((full, digest)) = self.bound_elsewhere(f, n.id.as_str()) => {
+                        Ok(self.environment_name(&full, &digest))
+                    }
+                    // `from colorama import *`: a name bound nowhere in the
+                    // module comes from the one module outside it.
+                    None if let Some(full) = self.star_name(f, n.id.as_str()) => {
+                        Ok(stdlib_constant(&full).or_else(|| self.external_name(&full)))
                     }
                     None => Ok(self.unknown(format!(
                         "name '{}' is not a local of {} or a module constant",
@@ -6349,7 +6704,7 @@ impl<'s> Interp<'s> {
             // `sys.version_info >= (3, 8)` in a function: decided for
             // Python 3 as at module level (docs/SIMULATION.md).
             Expr::Compare(c)
-                if mentions_version_info(&c.operands[0])
+                if c.operands.iter().any(mentions_version_info)
                     && !shadowed(f, "sys")
                     && let Some(b) = super::version_truth(expr, &f.module.ast.body, 0) =>
             {
@@ -8390,6 +8745,115 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// The text of an exception message whose value is not known: an
+    /// f-string with values from outside the analyzed code keeps its text,
+    /// with the plain local names it holds filled in and every other field
+    /// written as in the source (`bad id -1 from {resp.url}`); any other
+    /// expression is written as in the source, in braces.
+    fn message_shown(&self, f: &Frame<'s>, e: &Expr) -> String {
+        let Expr::FString(fs) = e else {
+            return format!("{{{}}}", &f.module.text[e.range()]);
+        };
+        let mut out = String::new();
+        for part in fs.value.iter() {
+            let elements = match part {
+                ast::FStringPartRef::Literal(l) => {
+                    out.push_str(l.value.as_ref());
+                    continue;
+                }
+                ast::FStringPartRef::FString(x) => &x.elements,
+            };
+            for el in elements {
+                match el {
+                    ast::InterpolatedStringElement::Literal(l) => out.push_str(&l.value),
+                    ast::InterpolatedStringElement::Interpolation(i) => {
+                        let plain = match i.expression.as_ref() {
+                            Expr::Name(n)
+                                if i.conversion == ast::ConversionFlag::None
+                                    && i.format_spec.is_none()
+                                    && i.debug_text.is_none() =>
+                            {
+                                match f.env.get(n.id.as_str()) {
+                                    Some(Some(
+                                        v @ (Value::Str(_)
+                                        | Value::Int(_)
+                                        | Value::BigInt(_)
+                                        | Value::Float(_)
+                                        | Value::Bool(_)
+                                        | Value::None),
+                                    )) => value::to_str(v),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        match plain {
+                            Some(t) => out.push_str(&t),
+                            None => out.push_str(&f.module.text[i.range()]),
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The message of `HTTPException(status_code, detail)` as its str()
+    /// gives it (`404: Not Found`): the status code (also read from a
+    /// `status.HTTP_404_NOT_FOUND` name) and the detail, or the code's
+    /// standard phrase without one. Each argument is evaluated once, as
+    /// the call would.
+    fn http_exception_text(
+        &mut self,
+        f: &mut Frame<'s>,
+        c: &ast::ExprCall,
+        depth: usize,
+    ) -> R<String> {
+        let arg = |i: usize, kw: &str| -> Option<&Expr> {
+            c.arguments.args.get(i).or_else(|| {
+                c.arguments
+                    .keywords
+                    .iter()
+                    .find(|k| k.arg.as_ref().is_some_and(|a| a.as_str() == kw))
+                    .map(|k| &k.value)
+            })
+        };
+        let Some(code) = arg(0, "status_code") else {
+            return Ok(String::new());
+        };
+        let named = match code {
+            Expr::Attribute(a) => Some(a.attr.id.as_str()),
+            Expr::Name(n) => Some(n.id.as_str()),
+            _ => None,
+        }
+        .and_then(|n| n.strip_prefix("HTTP_"))
+        .and_then(|rest| rest.get(..3))
+        .and_then(|digits| digits.parse::<u16>().ok());
+        let status = match named {
+            Some(n) => n.to_string(),
+            None => match self.eval(f, code, depth)? {
+                Some(v @ (Value::Int(_) | Value::Str(_))) => value::to_str(&v).unwrap_or_default(),
+                _ => self.message_shown(f, code),
+            },
+        };
+        let detail = match arg(1, "detail") {
+            Some(e) => match self.eval(f, e, depth)? {
+                Some(Value::Str(s)) => s.to_string(),
+                Some(v) if !is_placeholder_value(&v) => {
+                    value::to_str(&v).unwrap_or_else(|| self.message_shown(f, e))
+                }
+                _ => self.message_shown(f, e),
+            },
+            None => status
+                .parse::<u16>()
+                .ok()
+                .and_then(http_phrase)
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        Ok(format!("{status}: {detail}"))
+    }
+
     /// `raise C(...)` where `C` is an exception class of the analyzed code or
     /// a builtin exception with known arguments: the raised object.
     /// `raise helper(...)` where `helper` is a function of the analyzed code
@@ -8802,6 +9266,39 @@ impl<'s> Interp<'s> {
     /// A name read in a module-level function or method that neither the
     /// module nor the builtins define, in a module that binds no names
     /// dynamically: Python raises `NameError`.
+    /// A module name of `f`'s module bound by code the run does not cover,
+    /// with the digest of that code (see `EnumIndex::module_bound`).
+    fn bound_elsewhere(&self, f: &Frame<'s>, name: &str) -> Option<(String, String)> {
+        if f.module_name.is_empty() {
+            return None;
+        }
+        let full = format!("{}.{name}", f.module_name);
+        let digest = self.snap.enums().module_bound.get(&full)?;
+        Some((full, digest.clone()))
+    }
+
+    /// `name` from the one module outside the analyzed code that `f`'s
+    /// module imports with `*`, when the module binds it nowhere else.
+    fn star_name(&self, f: &Frame<'s>, name: &str) -> Option<String> {
+        if PY_BUILTIN_NAMES.contains(&name) || f.locals.contains(name) {
+            return None;
+        }
+        let [base] = self
+            .snap
+            .enums()
+            .star_outside
+            .get(&f.module_name)?
+            .as_slice()
+        else {
+            return None;
+        };
+        let module = self.snap.parsed_module(&f.module_name)?;
+        if module_binds(module, name) {
+            return None;
+        }
+        Some(format!("{base}.{name}"))
+    }
+
     fn undefined_global(&mut self, f: &Frame<'s>, name: &str) -> bool {
         // A name the function binds itself (an import inside the body,
         // `global`) is not an undefined module name.
@@ -11802,6 +12299,30 @@ impl<'s> Interp<'s> {
                     };
                     let mut any = false;
                     for t in &targets {
+                        // A class of the analyzed code against one from
+                        // outside it: true when it is built from it.
+                        if let Value::Object(t) = t
+                            && value::is_external(&t.class)
+                        {
+                            let label = value::question_label(t);
+                            let bases = self.outside_bases(c);
+                            if bases.contains(&label) {
+                                any = true;
+                                continue;
+                            }
+                            // Built from classes of the analyzed code alone:
+                            // not one of an outside class, unless that class
+                            // decides by the methods it has (an ABC).
+                            let abstract_ = ["collections.abc.", "typing.", "abc.", "numbers.", "os.PathLike"]
+                                .iter()
+                                .any(|p| label.starts_with(p));
+                            if bases.is_empty() && !abstract_ {
+                                continue;
+                            }
+                            return Ok(self.unknown(format!(
+                                "issubclass({c}, {label}) is not known: {label} comes from outside the analyzed code"
+                            )));
+                        }
                         let Value::Class(t) = t else {
                             return Err(Abort::Raise {
                                 exc: "TypeError".into(),
@@ -11815,6 +12336,40 @@ impl<'s> Interp<'s> {
                         }
                     }
                     Ok(Some(Value::Bool(any)))
+                }
+                // A class from outside the analyzed code (`field.annotation`,
+                // `type(obj)` of an outside value): a question both answers
+                // of which can be followed.
+                ("issubclass", [Value::Object(o), b]) if value::is_placeholder(&o.class) => {
+                    let targets: Vec<Value> = match b {
+                        Value::Tuple(t) => t.to_vec(),
+                        other => vec![other.clone()],
+                    };
+                    let mut names = Vec::new();
+                    for t in &targets {
+                        match t {
+                            Value::Class(c) => names.push(c.to_string()),
+                            Value::Object(t) if value::is_external(&t.class) => {
+                                names.push(value::question_label(t))
+                            }
+                            _ => {
+                                return Err(Abort::Raise {
+                                    exc: "TypeError".into(),
+                                    msg: "issubclass() arg 2 must be a class, a tuple of classes, or a union".into(),
+                                });
+                            }
+                        }
+                    }
+                    let question = format!(
+                        "issubclass({}, {})",
+                        value::question_label(o),
+                        names.join(" | ")
+                    );
+                    let about = [value::placeholder_label(&o.class).to_owned()];
+                    match self.decide(&about, &question) {
+                        Some(answer) => Ok(Some(Value::Bool(answer))),
+                        None => Ok(self.unknown(unanswered(&question))),
+                    }
                 }
                 ("issubclass", [other, _]) => Err(Abort::Raise {
                     exc: "TypeError".into(),
@@ -12595,21 +13150,41 @@ impl<'s> Interp<'s> {
             self.consumed_whole = Some(call.arguments.args[0].range());
         }
         self.consume_stack.push(whole);
+        let uncontained = self.uncontained_invokes;
         let v = self.call_inner(f, &id, call, depth);
         self.consume_stack.pop();
         self.consumed_whole = None;
         // `out.append(x)` with an unknown `x` (or an unmodeled mutation):
         // the receiver's contents are no longer known, so the function stops
         // at the next statement instead of reading stale contents.
+        // When the receiver can be found without running code, its state
+        // (and what it holds) is unknown instead, and the function stops
+        // only where it reads it.
         if matches!(v, Ok(None))
             && let Expr::Attribute(a) = call.func.as_ref()
             && MUTATING_METHODS.contains(&a.attr.id.as_str())
             && f.blocked.is_none()
+            // A method of the analyzed code (`box.add(x)`) said itself what
+            // it may change.
+            && !self.plain_receiver(f, &a.value).is_some_and(|r| {
+                matches!(&r, Value::Object(o)
+                    if self.snap.enums().find_method(&o.class, a.attr.as_str()).is_some())
+            })
         {
-            f.blocked = Some(format!(
+            let why = format!(
                 "{} changed a container with an unknown value; its contents are unknown",
                 f.module.text[call.func.range()].to_owned()
-            ));
+            );
+            // Not when a function it called may have changed other state.
+            let poisoned = self.uncontained_invokes == uncontained
+                && self
+                    .plain_receiver(f, &a.value)
+                    .is_some_and(|r| is_mutable(&r) && value::poison_all(&[r], &why));
+            if poisoned {
+                self.contained_unknown = true;
+            } else {
+                f.blocked = Some(why);
+            }
         }
         let prov = if self.stub_calls.last().is_some_and(|s| s.callsite == id)
             && v.as_ref().is_ok_and(|x| x.is_some())
@@ -12621,6 +13196,36 @@ impl<'s> Interp<'s> {
         self.last_call_stubbed = matches!(prov, Provenance::Stub);
         self.record(f, id, NodeKind::Callsite, label, &v, prov);
         v
+    }
+
+    /// The object `e` names, found without running code: a local, or an
+    /// attribute an object holds itself (no method or property of its
+    /// class has that name).
+    fn plain_receiver(&self, f: &Frame<'s>, e: &Expr) -> Option<Value> {
+        match e {
+            Expr::Name(n) if !f.cells.contains_key(n.id.as_str()) => {
+                f.env.get(n.id.as_str()).cloned().flatten()
+            }
+            Expr::Attribute(a) => match self.plain_receiver(f, &a.value)? {
+                Value::Object(o)
+                    if o.kind == value::ObjectKind::Plain
+                        && !self.snap.enums().is_custom(&o.class)
+                        && self
+                            .snap
+                            .enums()
+                            .find_method(&o.class, a.attr.as_str())
+                            .is_none() =>
+                {
+                    let attrs = o.attrs.quiet();
+                    attrs
+                        .iter()
+                        .find(|(k, _)| k == a.attr.as_str())
+                        .map(|(_, v)| v.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Builtins that read an iterable to its end at once.
@@ -12649,6 +13254,158 @@ impl<'s> Interp<'s> {
             }
             _ => false,
         }
+    }
+
+    /// The call targets that can run at this call, of several the call
+    /// graph gives: test doubles left out of product code (`FakeClient.get`
+    /// beside `Client.get`), callbacks tied to a method of another name,
+    /// the definition that is in effect of a function defined more than
+    /// once (`if PY2: def f... else: def f...`, or simply redefined), and
+    /// the Python 3 module of a compatibility import (`urlparse` beside
+    /// `urllib.parse.urlparse`).
+    fn narrow_targets(
+        &self,
+        f: &Frame<'s>,
+        call: &ast::ExprCall,
+        targets: Vec<String>,
+    ) -> Vec<String> {
+        let mut t = targets;
+        let keep = |t: &mut Vec<String>, pred: &dyn Fn(&str) -> bool| {
+            let kept: Vec<String> = t.iter().filter(|x| pred(x)).cloned().collect();
+            if !kept.is_empty() && kept.len() < t.len() {
+                *t = kept;
+            }
+        };
+        let module_of = |symbol: &str| -> Option<String> {
+            self.snap.module_of(symbol).map(str::to_owned).or_else(|| {
+                let parts: Vec<&str> = symbol.split('.').collect();
+                (1..parts.len())
+                    .rev()
+                    .map(|n| parts[..n].join("."))
+                    .find(|m| self.snap.enums().modules.contains(m))
+            })
+        };
+        if !super::enums::not_imported_by_product(&f.module_name) {
+            keep(&mut t, &|x| {
+                module_of(x).is_none_or(|m| !super::enums::not_imported_by_product(&m))
+            });
+        }
+        if let Expr::Attribute(a) = call.func.as_ref() {
+            let method = a.attr.as_str();
+            keep(&mut t, &|x| target_name(x) == method);
+        }
+        // One function defined several times (`f`, `f#2`): the definition
+        // that runs last at import.
+        let base = |x: &str| x.rsplit_once('#').map_or(x, |(b, _)| b).to_owned();
+        // A definition inside a statement the import may or may not run
+        // (`if HAS_NUMPY:`, `try:`) leaves the question open.
+        if t.len() > 1 && t.iter().all(|x| base(x) == base(&t[0])) {
+            let mut effective: Vec<(u32, &String)> = Vec::new();
+            let mut open = false;
+            for x in &t {
+                let Some((def, _, m)) = self.snap.function(x) else {
+                    open = true;
+                    break;
+                };
+                let body = super::effective_body(&m.ast.body);
+                if body
+                    .iter()
+                    .any(|s| matches!(s, Stmt::FunctionDef(d) if std::ptr::eq(d, def)))
+                {
+                    effective.push((u32::from(def.range.start()), x));
+                } else if body.iter().any(|s| {
+                    !matches!(s, Stmt::FunctionDef(_) | Stmt::ClassDef(_))
+                        && s.range().contains_range(def.range)
+                }) {
+                    open = true;
+                }
+            }
+            if !open && let Some((_, x)) = effective.iter().max_by_key(|(at, _)| *at) {
+                return vec![(*x).clone()];
+            }
+        }
+        // Names outside the analyzed code, one of them in a Python 3
+        // standard-library module.
+        if t.iter()
+            .all(|x| self.snap.function(x).is_none() && !x.starts_with("<builtin>."))
+        {
+            keep(&mut t, &|x| {
+                x.contains('.')
+                    && super::stdlib_names::STDLIB_MODULES
+                        .contains(&x.split('.').next().unwrap_or_default())
+            });
+        }
+        t
+    }
+
+    /// The result of a call with several possible targets, when each is a
+    /// function of the analyzed code that changes neither its arguments
+    /// nor module state, and all give the same value for these arguments
+    /// without calling outside code. `None` when they do not.
+    fn agreeing_targets(
+        &mut self,
+        targets: &[String],
+        args: &[Val],
+        kwargs: &[(String, Val)],
+        depth: usize,
+    ) -> R<Option<Value>> {
+        const MAX_TARGETS: usize = 8;
+        if targets.len() > MAX_TARGETS
+            || args.iter().any(Option::is_none)
+            || kwargs.iter().any(|(_, v)| v.is_none())
+        {
+            return Ok(None);
+        }
+        for t in targets {
+            let plain = self.snap.function(t).is_some()
+                && (!self.snap.is_method(t)
+                    || t.rsplit_once('.').is_some_and(|(owner, name)| {
+                        self.snap
+                            .enums()
+                            .record_def(owner)
+                            .and_then(|r| r.methods.get(name))
+                            .is_some_and(|k| k == "staticmethod")
+                    }));
+            if !plain
+                || self.stubs.contains_key(t)
+                || self.mutation.mutated_any(self.snap, t) != Some(false)
+            {
+                return Ok(None);
+            }
+        }
+        let (logged, stubbed, reason) = (
+            self.external_log.len(),
+            self.stub_calls.len(),
+            self.reason.clone(),
+        );
+        let mut agreed: Option<Value> = None;
+        for t in targets {
+            let a = args
+                .iter()
+                .map(|v| v.as_ref().map(Value::deep_copy))
+                .collect();
+            let k = kwargs
+                .iter()
+                .map(|(n, v)| (n.clone(), v.as_ref().map(Value::deep_copy)))
+                .collect();
+            let v = match self.invoke(t, Binding::Call { args: a, kwargs: k }, depth + 1) {
+                Ok(Some(v)) => v,
+                Ok(None) | Err(Abort::Raise { .. }) => {
+                    self.reason = reason;
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
+            if self.external_log.len() != logged
+                || self.stub_calls.len() != stubbed
+                || agreed.as_ref().is_some_and(|w| !w.same(&v))
+            {
+                self.reason = reason;
+                return Ok(None);
+            }
+            agreed.get_or_insert(v);
+        }
+        Ok(agreed)
     }
 
     fn call_inner(
@@ -13313,10 +14070,16 @@ impl<'s> Interp<'s> {
         // method is not outside code, whatever the receiver is.
         // A value one outside call made from plain data is not an object
         // of the analyzed code: the call graph's guess is not what runs.
-        let modeled = |me: &Self, o: &value::Object| {
+        // A target of the analyzed code with another name than the method
+        // is a callback the call graph tied to it (`Process(target=work)`,
+        // then `proc.start()`): not what this call runs.
+        let modeled = |me: &Self, o: &value::Object, method: &str| {
             me.snap.call_targets(id).is_some_and(|targets| {
                 !targets.is_empty()
-                    && ((targets.iter().any(|t| me.snap.function(t).is_some()) && !made_outside(o))
+                    && ((targets
+                        .iter()
+                        .any(|t| me.snap.function(t).is_some() && target_name(t) == method)
+                        && !made_outside(o))
                         || targets.iter().all(|t| {
                             me.stubs.contains_key(t)
                                 || gettext_kind(t).is_some()
@@ -13326,7 +14089,9 @@ impl<'s> Interp<'s> {
             })
         };
         if let Some((Some(Value::Object(o)), method)) = &receiver
-            && !(value::is_placeholder(&o.class) && o.get(method).is_none() && modeled(self, o))
+            && !(value::is_placeholder(&o.class)
+                && o.get(method).is_none()
+                && modeled(self, o, method))
         {
             if let Some(why) = o.unknown_reason(method) {
                 return Ok(self.unknown_attr(method, &why));
@@ -13906,6 +14671,11 @@ impl<'s> Interp<'s> {
             },
             None => targets,
         };
+        let targets = if targets.len() > 1 {
+            self.narrow_targets(f, call, targets)
+        } else {
+            targets
+        };
         let callee = match targets.as_slice() {
             [] => {
                 // Nothing in the analyzed code is called here: the result
@@ -13929,6 +14699,9 @@ impl<'s> Interp<'s> {
             }
             [one] => one.clone(),
             many => {
+                if let Some(v) = self.agreeing_targets(many, &args, &kwargs, depth)? {
+                    return Ok(Some(v));
+                }
                 return Ok(self.unknown(format!(
                     "{} possible call targets ({})",
                     many.len(),
@@ -14256,10 +15029,7 @@ impl<'s> Interp<'s> {
                             && value::is_external(&o.class)
                             && !value::has_opaque_args(o)
                             && callee.rsplit('.').next() == Some(method.as_str())
-                            && matches!(
-                                self.snap.call_targets(id).map(Vec::as_slice),
-                                Some([t]) if *t == callee
-                            ) =>
+                            && matches!(targets.as_slice(), [t] if *t == callee) =>
                     {
                         let mut all = vec![Some(obj.clone())];
                         all.extend(args);
@@ -14999,9 +15769,17 @@ pub(crate) const PY_BUILTIN_NAMES: &[&str] = &[
 /// `for` and `with` blocks), or None when it may bind names in ways the
 /// source does not show (`import *`, `globals()`, `exec`, builtins edits).
 fn module_bindings(module: &ParsedModule) -> Option<std::collections::HashSet<String>> {
-    use ruff_python_ast::visitor::{Visitor, walk_except_handler, walk_expr, walk_stmt};
-    let text = &module.text;
-    if [
+    if binds_dynamically(module) {
+        return None;
+    }
+    let (names, dynamic) = module_names(module);
+    (!dynamic).then_some(names)
+}
+
+/// Whether the module may bind names in ways its statements do not show
+/// (`globals()`, `exec`, builtins edits).
+fn binds_dynamically(module: &ParsedModule) -> bool {
+    [
         "globals()",
         "exec(",
         "__builtins__",
@@ -15011,10 +15789,18 @@ fn module_bindings(module: &ParsedModule) -> Option<std::collections::HashSet<St
         "locals()",
     ]
     .iter()
-    .any(|t| text.contains(t))
-    {
-        return None;
-    }
+    .any(|t| module.text.contains(t))
+}
+
+/// Whether the module may bind `name` (see `module_names`).
+fn module_binds(module: &ParsedModule, name: &str) -> bool {
+    binds_dynamically(module) || module_names(module).0.contains(name)
+}
+
+/// Names a module binds by its statements, and whether it also has an
+/// `import *`, a `match` or a `type` statement.
+fn module_names(module: &ParsedModule) -> (std::collections::HashSet<String>, bool) {
+    use ruff_python_ast::visitor::{Visitor, walk_except_handler, walk_expr, walk_stmt};
     struct V {
         names: std::collections::HashSet<String>,
         dynamic: bool,
@@ -15088,7 +15874,7 @@ fn module_bindings(module: &ParsedModule) -> Option<std::collections::HashSet<St
         dynamic: false,
     };
     v.visit_body(&module.ast.body);
-    (!v.dynamic).then_some(v.names)
+    (v.names, v.dynamic)
 }
 
 /// Names bound by an assignment target.
@@ -15661,6 +16447,8 @@ fn made_outside(o: &value::Object) -> bool {
     level == 1
 }
 
+/// Standard-library calls that do not change the containers given to them
+/// (they may read them or keep references to them).
 fn keeps_arguments(callee: &str) -> bool {
     const CALLS: &[&str] = &[
         "subprocess.run",
@@ -15678,7 +16466,74 @@ fn keeps_arguments(callee: &str) -> bool {
         "pathlib.PurePosixPath",
         "threading.Event",
         "json.dumps",
+        "json.dump",
+        "json.load",
+        "json.loads",
+        "pickle.dump",
+        "pickle.dumps",
+        "pickle.load",
+        "pickle.loads",
         "html.escape",
+        "os.replace",
+        "os.rename",
+        "os.renames",
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "os.mkdir",
+        "os.makedirs",
+        "os.stat",
+        "os.lstat",
+        "os.chmod",
+        "os.chown",
+        "os.utime",
+        "os.symlink",
+        "os.link",
+        "os.listdir",
+        "os.scandir",
+        "os.walk",
+        "os.execv",
+        "os.execve",
+        "os.execvp",
+        "os.execvpe",
+        "shutil.copy",
+        "shutil.copy2",
+        "shutil.copyfile",
+        "shutil.copytree",
+        "shutil.move",
+        "shutil.rmtree",
+        "shutil.which",
+        "concurrent.futures.as_completed",
+        "concurrent.futures.wait",
+        "getopt.getopt",
+        "getopt.gnu_getopt",
+        "bisect.bisect",
+        "bisect.bisect_left",
+        "bisect.bisect_right",
+        "select.select",
+        "argparse.Namespace",
+        "urllib.request.Request",
+        "urllib.request.ProxyHandler",
+        "logging.StreamHandler",
+        "logging.FileHandler",
+        "logging.LoggerAdapter",
+        "weakref.ref",
+        "weakref.proxy",
+        "zipfile.ZipFile",
+        "tarfile.open",
+        "csv.reader",
+        "csv.writer",
+        "csv.DictReader",
+        "csv.DictWriter",
+        "copy.copy",
+        "copy.deepcopy",
+        "ast.literal_eval",
+        "ast.parse",
+        "ast.walk",
+        "yaml.safe_load",
+        "yaml.safe_load_all",
+        "yaml.safe_dump",
+        "yaml.dump",
     ];
     const MODULES: &[&str] = &[
         "urllib.parse.",
@@ -15686,6 +16541,13 @@ fn keeps_arguments(callee: &str) -> bool {
         "hashlib.",
         "base64.",
         "textwrap.",
+        "os.path.",
+        "itertools.",
+        "difflib.",
+        "struct.",
+        "fnmatch.",
+        "zlib.",
+        "unicodedata.",
     ];
     CALLS.contains(&callee) || MODULES.iter().any(|m| callee.starts_with(m))
 }
@@ -15815,6 +16677,37 @@ fn number_method(v: &Value, method: &str) -> Option<Flow> {
 
 /// Messages of exceptions the evaluator raises itself that are verified to
 /// match CPython's wording, so a handler can bind the exception object.
+/// An object that stands for a value the run does not know (from outside
+/// the analyzed code, or an input made up from the attributes read).
+fn is_placeholder_value(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if value::is_placeholder(&o.class))
+}
+
+/// The standard phrase of an HTTP status code, where it is the same in
+/// every Python version.
+fn http_phrase(code: u16) -> Option<&'static str> {
+    Some(match code {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => return None,
+    })
+}
+
 fn trusted_message(exc: &str, msg: &str) -> bool {
     matches!(
         (exc, msg),
@@ -16765,7 +17658,7 @@ fn is_mutable(v: &Value) -> bool {
 const GENERATOR_STEPS: u64 = 200_000;
 
 /// The function body yields (not in nested functions): a generator.
-fn is_generator(body: &[Stmt]) -> bool {
+pub(super) fn is_generator(body: &[Stmt]) -> bool {
     use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
     struct V(bool);
     impl Visitor<'_> for V {
@@ -17475,4 +18368,11 @@ fn operator_symbol(op: Operator) -> Option<&'static str> {
         Operator::LShift => "<<",
         Operator::RShift => ">>",
     })
+}
+
+/// The name a call target is defined under, without the number a second
+/// definition of the same name gets (`pkg.mod.f#2` is `f`).
+fn target_name(target: &str) -> &str {
+    let name = target.rsplit('.').next().unwrap_or(target);
+    name.split('#').next().unwrap_or(name)
 }

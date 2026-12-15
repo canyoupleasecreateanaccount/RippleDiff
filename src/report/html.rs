@@ -324,6 +324,7 @@ pub(super) mod tests {
                 base_sha: "0123456789abcdef".to_owned(),
                 head_sha: "fedcba9876543210".to_owned(),
                 requested_base_sha: "0123456789abcdef".to_owned(),
+                patch: None,
             },
             snapshots: Snapshots {
                 before: SnapshotGraph::default(),
@@ -338,6 +339,8 @@ pub(super) mod tests {
             scenario_runs: Vec::new(),
             change_sets: Vec::new(),
             explorations: Vec::new(),
+            secrets: Vec::new(),
+            config_changes: Vec::new(),
             diagnostics: vec![Diagnostic {
                 code: "RD102",
                 severity: Severity::Warning,

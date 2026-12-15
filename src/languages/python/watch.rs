@@ -12,7 +12,7 @@
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 
 use super::value::{GenEnd, GenState};
 
@@ -22,12 +22,22 @@ thread_local! {
     /// Whether any watch exists (fast path for every access).
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static WATCHES: RefCell<Watches> = RefCell::new(Watches::default());
+    /// Why the state of each poisoned container is unknown (by serial).
+    static POISON: RefCell<HashMap<u64, Rc<str>>> = RefCell::new(HashMap::new());
+    /// The first read of a poisoned container in this run, if any.
+    static HIT: RefCell<Option<Rc<str>>> = const { RefCell::new(None) };
+    static HIT_ANY: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Why a container's state is unknown when no reason was kept.
+const POISON_WHY: &str = "a function that stopped before finishing may have changed it";
 
 /// A `RefCell` with a serial number whose reads and writes are logged
 /// for the generators being watched.
 pub struct Tracked<T> {
     serial: u64,
+    /// Its state is not known (see [`Tracked::poison`]).
+    poisoned: Cell<bool>,
     cell: RefCell<T>,
 }
 
@@ -40,6 +50,7 @@ impl<T> Tracked<T> {
         });
         Tracked {
             serial,
+            poisoned: Cell::new(false),
             cell: RefCell::new(v),
         }
     }
@@ -49,13 +60,37 @@ impl<T> Tracked<T> {
     }
 
     pub fn borrow(&self) -> Ref<'_, T> {
+        if self.poisoned.get() {
+            hit(self.serial);
+        }
         read(self.serial);
         self.cell.borrow()
     }
 
     pub fn borrow_mut(&self) -> RefMut<'_, T> {
+        // A change may read the state too (`pop`): only a read is logged.
+        if self.poisoned.get() {
+            hit(self.serial);
+        }
         write(self.serial, None);
         self.cell.borrow_mut()
+    }
+
+    /// Its state is not known from now on, for reason `why` (a function
+    /// that stopped before finishing received it and may have changed it).
+    /// The run goes on; once something reads it, the run stops (see
+    /// [`poison_hit`]).
+    pub fn poison(&self, why: &str) {
+        // Generators that read it ahead of time are out of date.
+        write(self.serial, None);
+        if !self.poisoned.replace(true) {
+            POISON.with(|p| p.borrow_mut().insert(self.serial, Rc::from(why)));
+        }
+    }
+
+    /// Whether its state is not known.
+    pub fn poisoned(&self) -> bool {
+        self.poisoned.get()
     }
 
     /// A read the caller logs itself (or that is not a read of the value).
@@ -77,8 +112,48 @@ impl<T: Default> Default for Tracked<T> {
 
 impl<T: Clone> Clone for Tracked<T> {
     fn clone(&self) -> Self {
-        Tracked::new(self.cell.borrow().clone())
+        let copy = Tracked::new(self.cell.borrow().clone());
+        // A copy of what is not known is not known either.
+        if self.poisoned.get() {
+            copy.poison(&poison_reason(self.serial));
+        }
+        copy
     }
+}
+
+fn poison_reason(serial: u64) -> Rc<str> {
+    POISON
+        .with(|p| p.borrow().get(&serial).cloned())
+        .unwrap_or_else(|| Rc::from(POISON_WHY))
+}
+
+/// A read of the poisoned container with `serial`.
+fn hit(serial: u64) {
+    if HIT_ANY.with(Cell::get) {
+        return;
+    }
+    let why = poison_reason(serial);
+    HIT.with(|h| *h.borrow_mut() = Some(why));
+    HIT_ANY.with(|a| a.set(true));
+}
+
+/// Why the run read a container whose state is not known, once it has:
+/// values computed after that are not to be used, and the run stops.
+pub fn poison_hit() -> Option<String> {
+    if !HIT_ANY.with(Cell::get) {
+        return None;
+    }
+    HIT.with(|h| h.borrow().as_ref().map(|r| r.to_string()))
+}
+
+/// Whether this run poisoned any container (see [`Tracked::poison`]).
+pub fn any_poisoned() -> bool {
+    POISON.with(|p| !p.borrow().is_empty())
+}
+
+/// Why `serial` is poisoned, when it is.
+pub fn poisoned_reason(serial: u64) -> String {
+    poison_reason(serial).to_string()
 }
 
 impl<T: fmt::Debug> fmt::Debug for Tracked<T> {
@@ -388,4 +463,9 @@ pub fn pending_all(serial: u64) -> Vec<(String, String)> {
 pub fn reset() {
     WATCHES.with(|w| w.borrow_mut().list.clear());
     refresh_active();
+    // Containers poisoned by earlier runs keep their flag (and the
+    // generic reason); only this run's reads stop this run.
+    POISON.with(|p| p.borrow_mut().clear());
+    HIT.with(|h| *h.borrow_mut() = None);
+    HIT_ANY.with(|a| a.set(false));
 }

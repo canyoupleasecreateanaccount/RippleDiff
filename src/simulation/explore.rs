@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::Result;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, Number, Operator, Stmt, StmtFunctionDef};
+use ruff_python_ast::{self as ast, Expr, Number, Operator, Stmt, StmtFunctionDef};
 
 use crate::languages::python::dates::{Date, DateTime, TimeDelta};
 use crate::languages::python::decimal::Dec;
@@ -54,6 +54,7 @@ pub const HARD_MAX_CASES: usize = 4096;
 const MAX_VALUES_PER_INPUT: usize = 10;
 const MAX_VALUES_PER_STUB: usize = 4;
 
+#[derive(Default)]
 struct Literals {
     ints: BTreeSet<i64>,
     floats: Vec<f64>,
@@ -269,9 +270,18 @@ fn boundaries(
                 || crate::languages::python::eval::MATH_CALLS.contains(&t.as_str())
                 || crate::languages::python::eval::OPERATOR_CALLS.contains(&t.as_str())
                 || STDLIB_METHODS.contains(&t.as_str());
-            let exception = t.strip_prefix("<builtin>.").is_some_and(|n| {
-                n.ends_with("Error") || n.ends_with("Exception") || n.ends_with("Warning")
-            });
+            // An exception class (`ValueError`, `fastapi.HTTPException`):
+            // `raise` names it by the class, and a made-up value for the
+            // call would only multiply the cases.
+            let exception = t
+                .strip_prefix("<builtin>.")
+                .or_else(|| (env.function(t).is_none()).then(|| t.rsplit('.').next().unwrap_or(t)))
+                .is_some_and(|n| {
+                    n.starts_with(|c: char| c.is_ascii_uppercase())
+                        && (n.ends_with("Error")
+                            || n.ends_with("Exception")
+                            || n.ends_with("Warning"))
+                });
             let record_method = t.rsplit_once('.').is_some_and(|(owner, _)| {
                 env.enums()
                     .record_def(owner)
@@ -296,6 +306,137 @@ fn boundaries(
         }
     }
     out
+}
+
+/// Return types of standard-library calls Explore stubs (as typeshed gives
+/// them), as type tags (see [`candidates`]): a stub of `Path.read_text`
+/// is a str and of `Path.is_file` a bool, never a made-up number.
+const STDLIB_RETURNS: &[(&str, &str)] = &[
+    ("pathlib.Path.read_text", "str"),
+    ("pathlib.Path.read_bytes", "bytes"),
+    ("pathlib.Path.write_text", "int"),
+    ("pathlib.Path.write_bytes", "int"),
+    ("pathlib.Path.is_file", "bool"),
+    ("pathlib.Path.is_dir", "bool"),
+    ("pathlib.Path.exists", "bool"),
+    ("pathlib.Path.is_symlink", "bool"),
+    ("pathlib.Path.is_absolute", "bool"),
+    ("pathlib.Path.is_mount", "bool"),
+    ("pathlib.Path.is_relative_to", "bool"),
+    ("pathlib.Path.is_socket", "bool"),
+    ("pathlib.Path.is_fifo", "bool"),
+    ("pathlib.Path.match", "bool"),
+    ("pathlib.Path.full_match", "bool"),
+    ("pathlib.Path.samefile", "bool"),
+    ("pathlib.Path.as_posix", "str"),
+    ("pathlib.Path.as_uri", "str"),
+    ("pathlib.Path.owner", "str"),
+    ("pathlib.Path.group", "str"),
+    ("pathlib.Path.mkdir", "None"),
+    ("pathlib.Path.touch", "None"),
+    ("pathlib.Path.unlink", "None"),
+    ("pathlib.Path.rmdir", "None"),
+    ("pathlib.Path.chmod", "None"),
+    ("pathlib.Path.symlink_to", "None"),
+    ("shutil.which", "optional:str"),
+    ("shutil.copy", "str"),
+    ("shutil.copy2", "str"),
+    ("shutil.copyfile", "str"),
+    ("shutil.copytree", "str"),
+    ("shutil.move", "str"),
+    ("shutil.rmtree", "None"),
+    ("subprocess.call", "int"),
+    ("subprocess.check_call", "int"),
+    ("subprocess.getoutput", "str"),
+    ("subprocess.getstatusoutput", r#"tuple:["int","str"]"#),
+    ("socket.gethostname", "str"),
+    ("socket.gethostbyname", "str"),
+    ("socket.getfqdn", "str"),
+    ("platform.system", "str"),
+    ("platform.machine", "str"),
+    ("platform.node", "str"),
+    ("platform.release", "str"),
+    ("platform.version", "str"),
+    ("platform.platform", "str"),
+    ("platform.processor", "str"),
+    ("platform.python_version", "str"),
+    ("platform.python_implementation", "str"),
+    ("getpass.getuser", "str"),
+    ("random.random", "float"),
+    ("random.uniform", "float"),
+    ("random.gauss", "float"),
+    ("random.randint", "int"),
+    ("random.randrange", "int"),
+    ("random.getrandbits", "int"),
+    ("secrets.token_hex", "str"),
+    ("secrets.token_urlsafe", "str"),
+    ("secrets.token_bytes", "bytes"),
+    ("secrets.randbelow", "int"),
+    ("base64.b64encode", "bytes"),
+    ("base64.b64decode", "bytes"),
+    ("base64.urlsafe_b64encode", "bytes"),
+    ("base64.urlsafe_b64decode", "bytes"),
+    ("base64.b32encode", "bytes"),
+    ("base64.b32decode", "bytes"),
+    ("base64.b16encode", "bytes"),
+    ("base64.b16decode", "bytes"),
+    ("urllib.parse.quote", "str"),
+    ("urllib.parse.quote_plus", "str"),
+    ("urllib.parse.unquote", "str"),
+    ("urllib.parse.unquote_plus", "str"),
+    ("urllib.parse.urlencode", "str"),
+    ("urllib.parse.urljoin", "str"),
+    ("urllib.parse.urlunparse", "str"),
+    ("shlex.quote", "str"),
+    ("shlex.join", "str"),
+    ("shlex.split", "list:str"),
+    ("glob.glob", "list:str"),
+    ("glob.escape", "str"),
+    ("fnmatch.fnmatch", "bool"),
+    ("fnmatch.fnmatchcase", "bool"),
+    ("fnmatch.filter", "list:str"),
+    ("tempfile.mkdtemp", "str"),
+    ("tempfile.gettempdir", "str"),
+    ("tempfile.mkstemp", r#"tuple:["int","str"]"#),
+    (
+        "mimetypes.guess_type",
+        r#"tuple:["optional:str","optional:str"]"#,
+    ),
+    ("mimetypes.guess_extension", "optional:str"),
+    ("html.escape", "str"),
+    ("html.unescape", "str"),
+    ("zlib.compress", "bytes"),
+    ("zlib.decompress", "bytes"),
+    ("zlib.crc32", "int"),
+    ("zlib.adler32", "int"),
+    ("gzip.compress", "bytes"),
+    ("gzip.decompress", "bytes"),
+    ("binascii.hexlify", "bytes"),
+    ("binascii.unhexlify", "bytes"),
+    ("binascii.crc32", "int"),
+    ("unicodedata.normalize", "str"),
+    ("unicodedata.category", "str"),
+    ("unicodedata.name", "str"),
+    ("locale.getpreferredencoding", "str"),
+    ("webbrowser.open", "bool"),
+];
+
+/// The type tag [`STDLIB_RETURNS`] gives for a standard-library call; a
+/// method of any `pathlib` path class is looked up on `Path`.
+fn stdlib_return(callee: &str) -> Option<&'static str> {
+    let lookup = |name: &str| {
+        STDLIB_RETURNS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, ty)| *ty)
+    };
+    lookup(callee).or_else(|| {
+        let rest = callee.strip_prefix("pathlib.")?;
+        let (class, method) = rest.split_once('.')?;
+        (class.ends_with("Path") && !method.contains('.'))
+            .then(|| lookup(&format!("pathlib.Path.{method}")))
+            .flatten()
+    })
 }
 
 /// Standard library modules: their unmodeled calls are never stubbed by
@@ -928,6 +1069,20 @@ fn candidates(
             }
         }
         Some("None") => out = vec![Value::None],
+        // Used in arithmetic: both numeric kinds, no text.
+        Some("number") => {
+            let (mut i, mut f) = (Vec::new(), Vec::new());
+            ints(&mut i);
+            floats(&mut f);
+            for k in 0..i.len().max(f.len()) {
+                if let Some(v) = i.get(k) {
+                    push(&mut out, v.clone());
+                }
+                if let Some(v) = f.get(k) {
+                    push(&mut out, v.clone());
+                }
+            }
+        }
         None => {
             // Unannotated: mix both numeric kinds.
             let (mut i, mut f) = (Vec::new(), Vec::new());
@@ -1339,18 +1494,29 @@ fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
 /// or string in its place would only raise an error the real code never
 /// raises.
 fn result_used_as_object(def: &StmtFunctionDef, callee: &str) -> bool {
-    let last = callee.rsplit('.').next().unwrap_or(callee);
-    fn calls(e: &Expr, last: &str) -> bool {
-        match e {
-            Expr::Await(a) => calls(&a.value, last),
-            Expr::Call(c) => match c.func.as_ref() {
-                Expr::Name(n) => n.id.as_str() == last,
-                Expr::Attribute(a) => a.attr.id.as_str() == last,
-                _ => false,
-            },
+    let (object, collection) = result_use(def, callee);
+    object || collection
+}
+
+/// Whether `e` is a call of a function named `last` (by its name or as an
+/// attribute), awaited or not.
+fn is_call_to(e: &Expr, last: &str) -> bool {
+    match e {
+        Expr::Await(a) => is_call_to(&a.value, last),
+        Expr::Call(c) => match c.func.as_ref() {
+            Expr::Name(n) => n.id.as_str() == last,
+            Expr::Attribute(a) => a.attr.id.as_str() == last,
             _ => false,
-        }
+        },
+        _ => false,
     }
+}
+
+/// How `def` uses the result of a call to `callee` (see
+/// [`result_used_as_object`]): as an object (an attribute, a call, a `with`
+/// block), and as a collection (see [`used_as_collection`]).
+fn result_use(def: &StmtFunctionDef, callee: &str) -> (bool, bool) {
+    let last = callee.rsplit('.').next().unwrap_or(callee);
     struct V<'a> {
         last: &'a str,
         names: Vec<String>,
@@ -1359,17 +1525,23 @@ fn result_used_as_object(def: &StmtFunctionDef, callee: &str) -> bool {
     impl Visitor<'_> for V<'_> {
         fn visit_stmt(&mut self, stmt: &Stmt) {
             match stmt {
-                Stmt::Assign(a) if calls(&a.value, self.last) => {
+                Stmt::Assign(a) if is_call_to(&a.value, self.last) => {
                     if let [Expr::Name(n)] = a.targets.as_slice() {
                         self.names.push(n.id.to_string());
                     }
                 }
-                Stmt::AnnAssign(a) if a.value.as_deref().is_some_and(|v| calls(v, self.last)) => {
+                Stmt::AnnAssign(a)
+                    if a.value.as_deref().is_some_and(|v| is_call_to(v, self.last)) =>
+                {
                     if let Expr::Name(n) = a.target.as_ref() {
                         self.names.push(n.id.to_string());
                     }
                 }
-                Stmt::With(w) if w.items.iter().any(|i| calls(&i.context_expr, self.last)) => {
+                Stmt::With(w)
+                    if w.items
+                        .iter()
+                        .any(|i| is_call_to(&i.context_expr, self.last)) =>
+                {
                     self.object = true;
                 }
                 _ => {}
@@ -1379,12 +1551,12 @@ fn result_used_as_object(def: &StmtFunctionDef, callee: &str) -> bool {
         fn visit_expr(&mut self, expr: &Expr) {
             match expr {
                 Expr::Attribute(a)
-                    if calls(&a.value, self.last)
+                    if is_call_to(&a.value, self.last)
                         && !BUILTIN_ATTRS.contains(&a.attr.id.as_str()) =>
                 {
                     self.object = true;
                 }
-                Expr::Call(c) if calls(&c.func, self.last) => self.object = true,
+                Expr::Call(c) if is_call_to(&c.func, self.last) => self.object = true,
                 _ => {}
             }
             walk_expr(self, expr);
@@ -1396,12 +1568,12 @@ fn result_used_as_object(def: &StmtFunctionDef, callee: &str) -> bool {
         object: false,
     };
     v.visit_body(&def.body);
-    v.object
-        || v.names.iter().any(|n| object_use(def, n).is_object())
-        || used_as_collection(def, &|e| calls(e, last))
-        || v.names
-            .iter()
-            .any(|n| used_as_collection(def, &|e| matches!(e, Expr::Name(x) if x.id.as_str() == n)))
+    let object = v.object || v.names.iter().any(|n| object_use(def, n).is_object());
+    let collection = used_as_collection(def, &|e| is_call_to(e, last))
+        || v.names.iter().any(|n| {
+            used_as_collection(def, &|e| matches!(e, Expr::Name(x) if x.id.as_str() == n))
+        });
+    (object, collection)
 }
 
 /// Whether `def` loops over, indexes, unpacks, measures or awaits an
@@ -1613,18 +1785,31 @@ fn forwarded_to<'e>(
     entry: &str,
     param: &str,
 ) -> Vec<(&'e StmtFunctionDef, String)> {
-    use crate::model::{EdgeKind, Resolution};
+    passed_to(env, entry, param)
+        .into_iter()
+        .map(|(_, def, name)| (def, name))
+        .collect()
+}
+
+/// The functions of the analyzed code `function` passes the expression
+/// `text` to as an argument (`param`, `cfg.n_cats`), with the symbol and
+/// the parameter that receives it.
+fn passed_to<'e>(
+    env: &'e dyn SimEnv,
+    function: &str,
+    text: &str,
+) -> Vec<(String, &'e StmtFunctionDef, String)> {
     let graph = env.flow();
     let mut out = Vec::new();
-    for link in &graph.links {
-        if link.kind != EdgeKind::ArgToParam || link.resolution != Resolution::Resolved {
-            continue;
-        }
+    let Some((_, _, module)) = env.function(function) else {
+        return out;
+    };
+    for link in graph.arg_links_of(function) {
         let (Some(site), Some(target)) = (graph.nodes.get(&link.from), graph.nodes.get(&link.to))
         else {
             continue;
         };
-        if site.function != entry || target.function == entry {
+        if target.function == function {
             continue;
         }
         let Some(slot) = link.slot.as_deref() else {
@@ -1633,17 +1818,42 @@ fn forwarded_to<'e>(
         let Some((_, span)) = site.args.iter().find(|(name, _)| name == slot) else {
             continue;
         };
-        let Some((_, _, module)) = env.function(entry) else {
-            continue;
-        };
-        if module.source_at(span).map(str::trim) != Some(param) {
+        if module.source_at(span).map(str::trim) != Some(text) {
             continue;
         }
         if let Some((def, _, _)) = env.function(&target.function) {
-            out.push((def, target.label.clone()));
+            out.push((target.function.clone(), def, target.label.clone()));
         }
     }
     out
+}
+
+/// A type tag for an attribute of a parameter from how the functions it
+/// is passed to use it (`single_scale(net, dl, cfg.n_cats)`, where
+/// `n_classes ** 2`): in the entry and in the functions the entry passes
+/// the parameter to.
+fn attribute_passed_usage(
+    envs: &[&dyn SimEnv],
+    entry: &str,
+    param: &str,
+    attr: &str,
+) -> Option<String> {
+    for env in envs {
+        let mut holders: Vec<(String, String)> = vec![(entry.to_owned(), param.to_owned())];
+        holders.extend(
+            passed_to(*env, entry, param)
+                .into_iter()
+                .map(|(symbol, _, name)| (symbol, name)),
+        );
+        for (function, name) in holders {
+            for (_, def, target) in passed_to(*env, &function, &format!("{name}.{attr}")) {
+                if let Some(tag) = infer_from_usage(def, &target) {
+                    return Some(tag);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Whether a constructor parameter holds an object of a class the analyzed
@@ -2108,24 +2318,130 @@ fn dict_shapes(
     unique
 }
 
+/// The `for` clauses of a comprehension.
+fn comprehensions(e: &Expr) -> &[ast::Comprehension] {
+    match e {
+        Expr::ListComp(c) => &c.generators,
+        Expr::SetComp(c) => &c.generators,
+        Expr::DictComp(c) => &c.generators,
+        Expr::Generator(c) => &c.generators,
+        _ => &[],
+    }
+}
+
 fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
+    infer_from_usage_at(def, param, 0)
+}
+
+fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option<String> {
     struct Votes<'a> {
         param: &'a str,
         str_: u32,
         bytes_: u32,
         dict: u32,
         list: u32,
+        /// Arithmetic with numbers (`p ** 2`, `p - 1`, `range(p)`, `p > 0`).
+        num: u32,
+        /// Names its items are bound to (`for x in p`, `[f(x) for x in p]`).
+        items: Vec<String>,
+        /// Types `isinstance(p, ...)` checks for, as type tags.
+        checked: Vec<String>,
+        /// Inside the body of a `try` that catches `TypeError`: the code
+        /// expects values the statement cannot take (`try: a, b = p`
+        /// `except TypeError: ...` takes a number too).
+        guarded: u32,
+    }
+    /// The type tag of a type `isinstance` checks for; `None` for a class
+    /// Explore does not generate values of (one of the analyzed code).
+    fn checked_type(e: &Expr) -> Option<&'static str> {
+        let name = match e {
+            Expr::Name(n) => n.id.as_str(),
+            Expr::Attribute(a) => a.attr.id.as_str(),
+            _ => return None,
+        };
+        Some(match name {
+            "str" => "str",
+            "bytes" | "bytearray" => "bytes",
+            "int" | "Integral" => "int",
+            "float" | "Real" | "Number" => "float",
+            "bool" => "bool",
+            "dict" | "Mapping" | "MutableMapping" => r#"dict:["str","str"]"#,
+            "list" | "tuple" | "set" | "frozenset" | "Sequence" | "MutableSequence"
+            | "Iterable" | "Collection" => "list:str",
+            _ => return None,
+        })
     }
     impl Visitor<'_> for Votes<'_> {
         fn visit_expr(&mut self, expr: &Expr) {
             let is_param = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == self.param);
             match expr {
+                // `isinstance(p, str)`, `isinstance(p, (list, tuple))`:
+                // values of each type checked, so that every branch runs.
+                Expr::Call(c)
+                    if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "isinstance")
+                        && c.arguments.args.first().is_some_and(&is_param) =>
+                {
+                    let types: Vec<&Expr> = match c.arguments.args.get(1) {
+                        Some(Expr::Tuple(t)) => t.elts.iter().collect(),
+                        Some(e) => vec![e],
+                        None => Vec::new(),
+                    };
+                    for t in types.into_iter().filter_map(checked_type) {
+                        if !self.checked.iter().any(|x| x == t) {
+                            self.checked.push(t.to_owned());
+                        }
+                    }
+                }
+                // `Path(p)`, `open(p)`: a path, given as text.
+                Expr::Call(c)
+                    if c.arguments.args.first().is_some_and(&is_param)
+                        && match c.func.as_ref() {
+                            Expr::Name(n) => matches!(
+                                n.id.as_str(),
+                                "Path" | "PurePath" | "PurePosixPath" | "open"
+                            ),
+                            Expr::Attribute(a) => {
+                                matches!(a.attr.id.as_str(), "Path" | "PurePath" | "fspath")
+                            }
+                            _ => false,
+                        } =>
+                {
+                    self.str_ += 2;
+                }
                 Expr::Call(c) => {
+                    // `range(p)`, `range(0, p)`: an int.
+                    if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "range")
+                        && c.arguments.args.iter().any(&is_param)
+                    {
+                        self.num += 2;
+                    }
                     // `len(p)`, `sorted(p)`, `list(p)`, `sum(p)`: a container.
                     if matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "len" | "sorted" | "list" | "tuple" | "sum" | "min" | "max" | "enumerate" | "reversed" | "set" | "any" | "all"))
                         && c.arguments.args.first().is_some_and(&is_param)
                     {
                         self.list += 1;
+                    }
+                    // `zip(p, q)`, `map(f, p)`, `filter(f, p)`: iterated.
+                    if matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "zip" | "map" | "filter" | "iter"))
+                        && c.arguments.args.iter().skip(usize::from(matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "map" | "filter")))).any(&is_param)
+                    {
+                        self.list += 1;
+                    }
+                    // `", ".join(p)`: a sequence of texts.
+                    if let Expr::Attribute(a) = c.func.as_ref()
+                        && a.attr.id.as_str() == "join"
+                        && matches!(a.value.as_ref(), Expr::StringLiteral(_))
+                        && c.arguments.args.first().is_some_and(&is_param)
+                    {
+                        self.list += 2;
+                    }
+                    // `f(**p)`: a mapping.
+                    if c.arguments
+                        .keywords
+                        .iter()
+                        .any(|k| k.arg.is_none() && is_param(&k.value))
+                    {
+                        self.dict += 2;
                     }
                     // `os.path.join(root, p)`, `os.path.exists(p)`,
                     // `re.match(pattern, p)`: a path or a text.
@@ -2199,6 +2515,20 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                         }
                     }
                 }
+                // `[f(x) for x in p]`: iterated.
+                Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_)
+                    if comprehensions(expr).iter().any(|g| is_param(&g.iter)) =>
+                {
+                    self.list += 2;
+                    for g in comprehensions(expr).iter().filter(|g| is_param(&g.iter)) {
+                        if let Expr::Name(n) = &g.target {
+                            self.items.push(n.id.to_string());
+                        }
+                    }
+                }
+                // `f(*p)`: a sequence.
+                Expr::Starred(s) if is_param(&s.value) => self.list += 1,
+                Expr::YieldFrom(y) if is_param(&y.value) => self.list += 1,
                 Expr::Subscript(s) if is_param(&s.value) => {
                     match s.slice.as_ref() {
                         Expr::StringLiteral(_) => self.dict += 1,
@@ -2221,6 +2551,22 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                     {
                         self.bytes_ += 3;
                     }
+                    // `p > 0`, `p <= 10`: a number.
+                    if c.operands.len() == 2
+                        && matches!(
+                            c.ops.first(),
+                            Some(
+                                ruff_python_ast::CmpOp::Lt
+                                    | ruff_python_ast::CmpOp::LtE
+                                    | ruff_python_ast::CmpOp::Gt
+                                    | ruff_python_ast::CmpOp::GtE
+                            )
+                        )
+                        && operands.iter().any(|e| is_param(e))
+                        && operands.iter().any(|e| matches!(e, Expr::NumberLiteral(_)))
+                    {
+                        self.num += 1;
+                    }
                     // `x in p`: p is a container.
                     if c.operands.len() == 2
                         && matches!(
@@ -2231,6 +2577,29 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                     {
                         self.list += 1;
                     }
+                }
+                // `p ** 2`, `p - 1`, `10 / p`, `p + 1`: a number (text and
+                // sequences take none of these with a number).
+                Expr::BinOp(b)
+                    if matches!(
+                        b.op,
+                        Operator::Pow
+                            | Operator::Sub
+                            | Operator::Div
+                            | Operator::FloorDiv
+                            | Operator::Add
+                    ) && ((is_param(&b.left)
+                        && matches!(b.right.as_ref(), Expr::NumberLiteral(_)))
+                        || (is_param(&b.right)
+                            && matches!(b.left.as_ref(), Expr::NumberLiteral(_)))) =>
+                {
+                    self.num += 2;
+                }
+                Expr::UnaryOp(u)
+                    if matches!(u.op, ast::UnaryOp::USub | ast::UnaryOp::UAdd)
+                        && is_param(&u.operand) =>
+                {
+                    self.num += 1;
                 }
                 // `p + "..."`, `"..." + p`: a str.
                 Expr::BinOp(b)
@@ -2258,6 +2627,59 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
                 && matches!(f.iter.as_ref(), Expr::Name(n) if n.id.as_str() == self.param)
             {
                 self.list += 2;
+                if let Expr::Name(n) = f.target.as_ref() {
+                    self.items.push(n.id.to_string());
+                }
+            }
+            // `for i, c in zip(ids, p)`, `for k, c in enumerate(p)`: the
+            // name at its position takes its items.
+            if let Stmt::For(f) = stmt
+                && let Expr::Call(c) = f.iter.as_ref()
+                && let Expr::Name(func) = c.func.as_ref()
+                && matches!(func.id.as_str(), "zip" | "enumerate")
+                && let Expr::Tuple(t) = f.target.as_ref()
+            {
+                let shift = usize::from(func.id.as_str() == "enumerate");
+                for (k, arg) in c.arguments.args.iter().enumerate() {
+                    if matches!(arg, Expr::Name(n) if n.id.as_str() == self.param)
+                        && let Some(Expr::Name(n)) = t.elts.get(k + shift)
+                    {
+                        self.items.push(n.id.to_string());
+                    }
+                }
+            }
+            if let Stmt::Try(t) = stmt
+                && t.handlers.iter().any(catches_type_error)
+            {
+                self.guarded += 1;
+                self.visit_body(&t.body);
+                self.guarded -= 1;
+                for h in &t.handlers {
+                    self.visit_except_handler(h);
+                }
+                self.visit_body(&t.orelse);
+                self.visit_body(&t.finalbody);
+                return;
+            }
+            // `a, b = p`: unpacked.
+            if let Stmt::Assign(a) = stmt
+                && self.guarded == 0
+                && matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.param)
+                && a.targets
+                    .iter()
+                    .any(|t| matches!(t, Expr::Tuple(_) | Expr::List(_)))
+            {
+                self.list += 1;
+                for t in &a.targets {
+                    if let Expr::Tuple(ast::ExprTuple { elts, .. })
+                    | Expr::List(ast::ExprList { elts, .. }) = t
+                    {
+                        self.items.extend(elts.iter().filter_map(|e| match e {
+                            Expr::Name(n) => Some(n.id.to_string()),
+                            _ => None,
+                        }));
+                    }
+                }
             }
             walk_stmt(self, stmt);
         }
@@ -2268,10 +2690,33 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
         bytes_: 0,
         dict: 0,
         list: 0,
+        num: 0,
+        items: Vec::new(),
+        checked: Vec::new(),
+        guarded: 0,
     };
     v.visit_body(&def.body);
+    match v.checked.len() {
+        0 => {}
+        1 => return v.checked.pop(),
+        _ => return Some(format!("union:{}", serde_json::to_string(&v.checked).ok()?)),
+    }
     let best = v.str_.max(v.dict).max(v.list);
-    if v.bytes_ > 0 && v.bytes_ >= best {
+    // Items used in a way that says their kind (`for c in p: x, y = c`).
+    let items = || {
+        let item = (depth < 2)
+            .then(|| {
+                v.items
+                    .iter()
+                    .find_map(|n| infer_from_usage_at(def, n, depth + 1))
+            })
+            .flatten()
+            .filter(|t| !t.starts_with("union:"));
+        Some(format!("list:{}", item.as_deref().unwrap_or("str")))
+    };
+    if v.num > 0 && v.num > best && v.bytes_ == 0 {
+        Some("number".into())
+    } else if v.bytes_ > 0 && v.bytes_ >= best {
         // `p.decode()` and `p == b"..."` beat the methods str shares.
         Some("bytes".into())
     } else if best == 0 {
@@ -2281,7 +2726,7 @@ fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
     } else if best == v.dict && v.dict > v.list {
         Some(r#"dict:["str","str"]"#.into())
     } else if best == v.list {
-        Some("list:str".into())
+        items()
     } else {
         None
     }
@@ -2390,8 +2835,20 @@ fn explore_unguarded(
     // round, as long as the stub cannot hide the change itself.
     let mut extra: BTreeSet<String> = BTreeSet::new();
     let mut found = Vec::new();
+    // The cases of the best round held up by a name, with the values they
+    // ran on: a round that answers the name runs them again first.
+    let mut held: Vec<Held> = Vec::new();
     SPENT.with(|s| s.set(0));
-    let mut best = explore_round(before, after, entry, &options, &extra, &mut found)?;
+    let mut best = explore_round(
+        before,
+        after,
+        entry,
+        &options,
+        &extra,
+        &[],
+        &mut found,
+        &mut held,
+    )?;
     // What held up the cases of the best round so far, and the names a
     // round already tried.
     let mut candidates = std::mem::take(&mut found);
@@ -2401,6 +2858,8 @@ fn explore_unguarded(
     // Rounds left behind one after another: after two, or once a quarter
     // of the steps are spent, the time goes to the other functions.
     let mut failed = 0;
+    // A round left for one with fewer settled cases that led further.
+    let mut top: Option<Exploration> = None;
     for _ in 0..MAX_STUB_ROUNDS {
         let spent = SPENT.with(|s| s.get());
         if best.skipped.is_some()
@@ -2441,7 +2900,17 @@ fn explore_unguarded(
         tried.extend(new.iter().cloned());
         let mut trial = extra.clone();
         trial.extend(new);
-        let mut next = explore_round(before, after, entry, &options, &trial, &mut found)?;
+        let mut next_held = Vec::new();
+        let mut next = explore_round(
+            before,
+            after,
+            entry,
+            &options,
+            &trial,
+            &held,
+            &mut found,
+            &mut next_held,
+        )?;
         // More settled cases (rounds can differ in their number of cases).
         let settled = |e: &Exploration| e.cases.len() - e.counts.unknown as usize;
         // An answered question or a stubbed call often leads to the next
@@ -2458,9 +2927,15 @@ fn explore_unguarded(
             out
         };
         let mut surfaced = fresh(&found, &tried);
+        // Rounds sample other cases, so a round that leads on to new names
+        // is kept with a few settled cases fewer: the questions of a path
+        // deep in the code come one round after another, and the cases
+        // settle once they are all answered. The round with the most
+        // settled cases is kept for the end (`top`).
         let better = |next: &Exploration, surfaced: &[(String, usize)]| {
             settled(next) > settled(&best)
-                || ((questions || !surfaced.is_empty()) && share(next) >= share(&best))
+                || (questions && share(next) >= share(&best))
+                || (!surfaced.is_empty() && share(next) + ROUND_SLACK >= share(&best))
         };
         // An answer can move the questions after it: `"verified" in cols`
         // answered true skips a call, so the next `execute()` has another
@@ -2479,12 +2954,32 @@ fn explore_unguarded(
                 trial.extend(follow);
                 left.extend(next.cases);
                 found.clear();
-                next = explore_round(before, after, entry, &options, &trial, &mut found)?;
+                let earlier = std::mem::take(&mut next_held);
+                next = explore_round(
+                    before,
+                    after,
+                    entry,
+                    &options,
+                    &trial,
+                    &earlier,
+                    &mut found,
+                    &mut next_held,
+                )?;
                 surfaced = fresh(&found, &tried);
             }
         }
         if better(&next, &surfaced) {
-            left.extend(std::mem::replace(&mut best, next).cases);
+            let replaced = std::mem::replace(&mut best, next);
+            if settled(&replaced) > settled(&best)
+                && top.as_ref().is_none_or(|t| settled(&replaced) > settled(t))
+            {
+                if let Some(t) = top.replace(replaced) {
+                    left.extend(t.cases);
+                }
+            } else {
+                left.extend(replaced.cases);
+            }
+            held = next_held;
             extra = trial;
             candidates = std::mem::take(&mut found);
             failed = 0;
@@ -2494,6 +2989,14 @@ fn explore_unguarded(
             left.extend(next.cases);
             found.clear();
             failed += 1;
+        }
+    }
+    if let Some(t) = top {
+        let settled = |e: &Exploration| e.cases.len() - e.counts.unknown as usize;
+        if settled(&t) > settled(&best) {
+            left.extend(std::mem::replace(&mut best, t).cases);
+        } else {
+            left.extend(t.cases);
         }
     }
     carry_changed(&mut best, left);
@@ -2537,12 +3040,28 @@ fn new_code_notes(e: &Exploration) -> Vec<String> {
         let reason = c.after.reason.as_deref().unwrap_or("an exception");
         let kind = reason.split(':').next().unwrap_or(reason).trim().to_owned();
         let entry = raised.entry(kind).or_insert_with(|| {
-            let inputs: Vec<String> = c
+            // The arguments, then the values the case made up for calls and
+            // questions: a function without parameters is still shown with
+            // what it ran on.
+            let mut shown: Vec<String> = c
                 .inputs
                 .iter()
                 .map(|(k, v)| format!("{k}={}", v.repr))
                 .collect();
-            (0, format!("{reason} with {}", inputs.join(", ")))
+            let stubs: Vec<String> = c
+                .stubs
+                .iter()
+                .map(|(k, v)| format!("{k} -> {}", v.repr))
+                .collect();
+            if !stubs.is_empty() {
+                shown.push(format!("stubs {}", stubs.join(", ")));
+            }
+            let with = if shown.is_empty() {
+                "no arguments".to_owned()
+            } else {
+                shown.join(", ")
+            };
+            (0, format!("{reason} with {with}"))
         });
         entry.0 += 1;
     }
@@ -2686,6 +3205,9 @@ fn past_round_deadline() -> bool {
 
 /// Rounds of stubbing calls whose result was unknown.
 const MAX_STUB_ROUNDS: usize = 6;
+/// The share of settled cases a stub round may lose and still be kept when
+/// it led to names not seen before (2 of 64 cases).
+const ROUND_SLACK: f64 = 1.0 / 32.0;
 /// At most this many unknown calls are stubbed per round.
 const MAX_UNKNOWN_STUBS: usize = 4;
 
@@ -2730,58 +3252,222 @@ fn returned_literals(def: &StmtFunctionDef) -> Vec<Value> {
     r.0
 }
 
-/// The kinds of value a function can return, read from its `return`
-/// statements: `int(...)`, `len(...)` and int literals are `int`, a
-/// comparison is `bool`, an f-string is `str` and so on. `None` when one of
-/// them is not plain (a name, an outside call, `a or b`) or the function is
-/// a generator: then anything may come back.
-fn return_kinds(def: &StmtFunctionDef) -> Option<BTreeSet<&'static str>> {
-    fn kind(e: &Expr) -> Option<&'static str> {
-        Some(match e {
-            Expr::NoneLiteral(_) => "None",
-            Expr::BooleanLiteral(_) | Expr::Compare(_) => "bool",
-            Expr::UnaryOp(u) if u.op == ruff_python_ast::UnaryOp::Not => "bool",
-            Expr::UnaryOp(u)
-                if matches!(
-                    u.op,
-                    ruff_python_ast::UnaryOp::USub | ruff_python_ast::UnaryOp::UAdd
-                ) && matches!(u.operand.as_ref(), Expr::NumberLiteral(_)) =>
-            {
-                kind(&u.operand)?
-            }
-            Expr::NumberLiteral(n) => match n.value {
-                ruff_python_ast::Number::Int(_) => "int",
-                ruff_python_ast::Number::Float(_) => "float",
-                ruff_python_ast::Number::Complex { .. } => return None,
-            },
-            Expr::StringLiteral(_) | Expr::FString(_) => "str",
-            Expr::List(_) | Expr::ListComp(_) => "list",
-            Expr::Tuple(_) => "tuple",
-            Expr::Dict(_) | Expr::DictComp(_) => "dict",
-            Expr::Call(c) => match c.func.as_ref() {
-                Expr::Name(n) => match n.id.as_str() {
-                    "int" | "len" | "hash" | "ord" => "int",
-                    "float" => "float",
-                    "str" | "repr" | "chr" | "hex" | "oct" | "bin" => "str",
-                    "bool" | "isinstance" | "issubclass" | "callable" | "hasattr" | "any"
-                    | "all" => "bool",
-                    "list" | "sorted" => "list",
-                    "tuple" => "tuple",
-                    "dict" => "dict",
-                    _ => return None,
-                },
-                // `"…".join(...)`, `"…".format(...)`.
-                Expr::Attribute(a)
-                    if matches!(a.value.as_ref(), Expr::StringLiteral(_))
-                        && matches!(a.attr.id.as_str(), "join" | "format") =>
-                {
-                    "str"
+/// The element kinds of the tuples a function returns as a display
+/// (`return name, len(rows)` gives `[None, Some("int")]`, see
+/// [`expr_kind`]): one list per such `return` without a starred item.
+fn returned_tuples(def: &StmtFunctionDef) -> Vec<Vec<Option<&'static str>>> {
+    struct Returns(Vec<Vec<Option<&'static str>>>);
+    impl Visitor<'_> for Returns {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                Stmt::Return(r) => {
+                    if let Some(Expr::Tuple(t)) = r.value.as_deref()
+                        && !t.elts.iter().any(|e| matches!(e, Expr::Starred(_)))
+                    {
+                        self.0.push(t.elts.iter().map(expr_kind).collect());
+                    }
                 }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+    }
+    let mut r = Returns(Vec::new());
+    r.visit_body(&def.body);
+    r.0
+}
+
+/// An `except` clause that catches `TypeError`: by name, in a tuple, as
+/// `Exception` or `BaseException`, or bare.
+fn catches_type_error(h: &ast::ExceptHandler) -> bool {
+    let ast::ExceptHandler::ExceptHandler(h) = h;
+    let named = |e: &Expr| {
+        matches!(e, Expr::Name(n)
+            if matches!(n.id.as_str(), "TypeError" | "Exception" | "BaseException"))
+    };
+    match h.type_.as_deref() {
+        None => true,
+        Some(Expr::Tuple(t)) => t.elts.iter().any(named),
+        Some(e) => named(e),
+    }
+}
+
+/// The numbers of names `def` unpacks the result of a call to `callee`
+/// (matched by its last name) into: `a, b = callee(...)`, also through a
+/// name the call is assigned to (`pair = callee(...)`, then `a, b = pair`).
+fn unpack_counts(def: &StmtFunctionDef, callee: &str) -> BTreeSet<usize> {
+    fn unpacked(targets: &[Expr]) -> Option<usize> {
+        let [target] = targets else { return None };
+        let elts = match target {
+            Expr::Tuple(t) => &t.elts,
+            Expr::List(l) => &l.elts,
+            _ => return None,
+        };
+        (!elts.iter().any(|e| matches!(e, Expr::Starred(_)))).then_some(elts.len())
+    }
+    struct Calls<'a> {
+        last: &'a str,
+        names: Vec<String>,
+        counts: BTreeSet<usize>,
+    }
+    impl Visitor<'_> for Calls<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let Stmt::Assign(a) = stmt
+                && is_call_to(&a.value, self.last)
+            {
+                match (unpacked(&a.targets), a.targets.as_slice()) {
+                    (Some(n), _) => {
+                        self.counts.insert(n);
+                    }
+                    (None, [Expr::Name(n)]) => self.names.push(n.id.to_string()),
+                    _ => {}
+                }
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    struct Names<'a> {
+        names: &'a [String],
+        counts: BTreeSet<usize>,
+    }
+    impl Visitor<'_> for Names<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let Stmt::Assign(a) = stmt
+                && matches!(a.value.as_ref(), Expr::Name(n) if self.names.iter().any(|x| x == n.id.as_str()))
+                && let Some(n) = unpacked(&a.targets)
+            {
+                self.counts.insert(n);
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let mut calls = Calls {
+        last: callee.rsplit('.').next().unwrap_or(callee),
+        names: Vec::new(),
+        counts: BTreeSet::new(),
+    };
+    calls.visit_body(&def.body);
+    if !calls.names.is_empty() {
+        let mut names = Names {
+            names: &calls.names,
+            counts: BTreeSet::new(),
+        };
+        names.visit_body(&def.body);
+        let found = names.counts;
+        calls.counts.extend(found);
+    }
+    calls.counts
+}
+
+/// An object that stands for a value from outside the analyzed code in a
+/// stub (an item of what `helper()` returns): attributes, calls and
+/// operators on it give such values too, so no made-up number raises an
+/// error the code never raises.
+fn outside_stub(label: &str) -> Value {
+    crate::languages::python::value::synthesized_object(label, Vec::new())
+}
+
+/// Stub values for a call to `callee` whose result is unpacked into `n`
+/// names: tuples of `n` items, of the kinds that the function's own
+/// `return a, b` statements of that size give where they say (see
+/// [`returned_tuples`]), otherwise objects that stand for values from
+/// outside (see [`outside_stub`]).
+fn tuple_stubs(
+    n: usize,
+    shapes: &[Vec<Option<&'static str>>],
+    callee: &str,
+    lits: &Literals,
+    envs: &[&dyn SimEnv],
+) -> Vec<Value> {
+    let name = callee.rsplit('.').next().unwrap_or(callee);
+    let sized: Vec<&Vec<Option<&'static str>>> = shapes.iter().filter(|s| s.len() == n).collect();
+    let mut per: Vec<Vec<Value>> = Vec::new();
+    for i in 0..n {
+        let kinds: BTreeSet<&'static str> = sized
+            .iter()
+            .filter_map(|s| s[i])
+            .filter(|k| *k != "tuple")
+            .collect();
+        let mut values = if kinds.is_empty() {
+            Vec::new()
+        } else {
+            values_of_kinds(&kinds, lits, envs)
+        };
+        if kinds.is_empty() || sized.iter().any(|s| s[i].is_none_or(|k| k == "tuple")) {
+            values.insert(0, outside_stub(&format!("{name}()[{i}]")));
+        }
+        values.truncate(3);
+        per.push(values);
+    }
+    let base: Vec<Value> = per.iter().map(|c| c[0].clone()).collect();
+    let mut out = vec![Value::tuple(base.clone())];
+    for (i, c) in per.iter().enumerate() {
+        for v in c.iter().skip(1) {
+            let mut items = base.clone();
+            items[i] = v.clone();
+            push(&mut out, Value::tuple(items));
+        }
+    }
+    out.truncate(MAX_VALUES_PER_STUB);
+    out
+}
+
+/// The kind of value an expression gives when it is plain: `int(...)`,
+/// `len(...)` and int literals are `int`, a comparison is `bool`, an
+/// f-string is `str` and so on. `None` when it is not plain (a name, an
+/// outside call, `a or b`).
+fn expr_kind(e: &Expr) -> Option<&'static str> {
+    Some(match e {
+        Expr::NoneLiteral(_) => "None",
+        Expr::BooleanLiteral(_) | Expr::Compare(_) => "bool",
+        Expr::UnaryOp(u) if u.op == ruff_python_ast::UnaryOp::Not => "bool",
+        Expr::UnaryOp(u)
+            if matches!(
+                u.op,
+                ruff_python_ast::UnaryOp::USub | ruff_python_ast::UnaryOp::UAdd
+            ) && matches!(u.operand.as_ref(), Expr::NumberLiteral(_)) =>
+        {
+            expr_kind(&u.operand)?
+        }
+        Expr::NumberLiteral(n) => match n.value {
+            ruff_python_ast::Number::Int(_) => "int",
+            ruff_python_ast::Number::Float(_) => "float",
+            ruff_python_ast::Number::Complex { .. } => return None,
+        },
+        Expr::StringLiteral(_) | Expr::FString(_) => "str",
+        Expr::List(_) | Expr::ListComp(_) => "list",
+        Expr::Tuple(_) => "tuple",
+        Expr::Dict(_) | Expr::DictComp(_) => "dict",
+        Expr::Call(c) => match c.func.as_ref() {
+            Expr::Name(n) => match n.id.as_str() {
+                "int" | "len" | "hash" | "ord" => "int",
+                "float" => "float",
+                "str" | "repr" | "chr" | "hex" | "oct" | "bin" => "str",
+                "bool" | "isinstance" | "issubclass" | "callable" | "hasattr" | "any" | "all" => {
+                    "bool"
+                }
+                "list" | "sorted" => "list",
+                "tuple" => "tuple",
+                "dict" => "dict",
                 _ => return None,
             },
+            // `"…".join(...)`, `"…".format(...)`.
+            Expr::Attribute(a)
+                if matches!(a.value.as_ref(), Expr::StringLiteral(_))
+                    && matches!(a.attr.id.as_str(), "join" | "format") =>
+            {
+                "str"
+            }
             _ => return None,
-        })
-    }
+        },
+        _ => return None,
+    })
+}
+
+/// The kinds of value a function can return, read from its `return`
+/// statements (see [`expr_kind`]). `None` when one of them is not plain or
+/// the function is a generator: then anything may come back.
+fn return_kinds(def: &StmtFunctionDef) -> Option<BTreeSet<&'static str>> {
     /// Whether the end of `body` cannot be reached (it returns or raises).
     fn ends(body: &[Stmt]) -> bool {
         match body.last() {
@@ -2805,7 +3491,7 @@ fn return_kinds(def: &StmtFunctionDef) -> Option<BTreeSet<&'static str>> {
         fn visit_stmt(&mut self, stmt: &Stmt) {
             match stmt {
                 Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
-                Stmt::Return(r) => match r.value.as_deref().map_or(Some("None"), kind) {
+                Stmt::Return(r) => match r.value.as_deref().map_or(Some("None"), expr_kind) {
                     Some(k) => {
                         self.kinds.insert(k);
                     }
@@ -2901,6 +3587,7 @@ fn accepts_new_input(annotation: Option<&str>, value: &Value) -> bool {
             .strip_prefix("union:")
             .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok())
             .is_some_and(|types| types.iter().any(|ty| accepts_new_input(Some(ty), value))),
+        Some("number") => matches!(value, Value::Int(_) | Value::Float(_)),
         Some(ty) => matches!(ty, "int" | "bool" | "str") && ty == value.type_tag(),
     }
 }
@@ -2952,13 +3639,76 @@ fn prefer_inputs(
     vectors
 }
 
+/// A case a name held up: the index of the value it ran on in each
+/// dimension (by kind and name), and the names.
+type Held = (BTreeMap<(&'static str, String), usize>, BTreeSet<String>);
+
+/// Cases of an earlier round held up by names this round gives values to,
+/// run again with each value of those names and the rest as before: the
+/// path to a question asked deep in the code (after other answers and
+/// inputs that reach it) is rare among the sampled combinations, and a
+/// question would otherwise take the place of the cases that reach it.
+fn follow_vectors(dims: &[Dimension], earlier: &[Held], limit: usize) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for (at, names) in earlier {
+        if out.len() >= limit {
+            break;
+        }
+        let answered: Vec<usize> = dims
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, kind, _))| {
+                *kind == "stub" && names.contains(name) && !at.contains_key(&(*kind, name.clone()))
+            })
+            .map(|(d, _)| d)
+            .collect();
+        if answered.is_empty() {
+            continue;
+        }
+        let mut base = Vec::with_capacity(dims.len());
+        let mut fits = true;
+        for (name, kind, values) in dims {
+            match at.get(&(*kind, name.clone())) {
+                Some(&i) if i < values.len() => base.push(i),
+                Some(_) => fits = false,
+                None => base.push(0),
+            }
+        }
+        if !fits {
+            continue;
+        }
+        // Each value of the first answered name, the others at their first.
+        let mut vectors = vec![base];
+        for &d in answered.iter().take(2) {
+            let mut grown = Vec::new();
+            for v in &vectors {
+                for i in 0..dims[d].2.len() {
+                    let mut w = v.clone();
+                    w[d] = i;
+                    grown.push(w);
+                }
+            }
+            vectors = grown;
+        }
+        for v in vectors {
+            if out.len() < limit && !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn explore_round(
     before: &dyn SimEnv,
     after: &dyn SimEnv,
     entry: &str,
     options: &ExploreOptions<'_>,
     unknown_stubs: &BTreeSet<String>,
+    earlier: &[Held],
     found: &mut Vec<(String, usize)>,
+    held: &mut Vec<Held>,
 ) -> Result<Exploration> {
     let &ExploreOptions {
         fixed_stubs,
@@ -3339,7 +4089,8 @@ fn explore_round(
                 }
                 let tag = users
                     .iter()
-                    .find_map(|(d, p)| infer_attribute_usage(d, p, attr));
+                    .find_map(|(d, p)| infer_attribute_usage(d, p, attr))
+                    .or_else(|| attribute_passed_usage(&[after, before], entry, name, attr));
                 let deep = users
                     .iter()
                     .any(|(d, p)| object_use(d, p).deep.contains(attr));
@@ -3482,6 +4233,75 @@ fn explore_round(
         }
         (any && !all.is_empty()).then_some(all)
     };
+    // How the explored functions use the result of a call to `s`: the
+    // number of names they unpack it into when they agree, and whether they
+    // use it as an object or a collection.
+    let unpacked_into = |s: &str| -> Option<usize> {
+        let mut counts = BTreeSet::new();
+        for e in [after, before] {
+            for f in &fns {
+                if let Some((d, _, _)) = e.function(f) {
+                    counts.extend(unpack_counts(d, s));
+                }
+            }
+        }
+        if counts.len() == 1 {
+            counts.into_iter().next()
+        } else {
+            None
+        }
+    };
+    let used_as = |s: &str| -> (bool, bool) {
+        let (mut object, mut collection) = (false, false);
+        for e in [after, before] {
+            for f in &fns {
+                if let Some((d, _, _)) = e.function(f) {
+                    let (o, c) = result_use(d, s);
+                    object |= o;
+                    collection |= c;
+                }
+            }
+        }
+        (object, collection)
+    };
+    // Stub values for a call to `s` shaped as the code uses its result:
+    // tuples of the size it is unpacked into, or of the size of the tuples
+    // the function returns where an empty tuple stood for them. A value
+    // that cannot be unpacked so would only raise an error the code never
+    // raises.
+    let shaped = |s: &str, values: Vec<Value>| -> Vec<Value> {
+        let mut shapes = Vec::new();
+        for e in [after, before] {
+            if let Some((d, _, _)) = e.function(s) {
+                shapes.extend(returned_tuples(d));
+            }
+        }
+        let sizes: BTreeSet<usize> = shapes.iter().map(Vec::len).collect();
+        let empty_tuple = values
+            .iter()
+            .any(|v| matches!(v, Value::Tuple(t) if t.is_empty()));
+        let size = unpacked_into(s).or_else(|| {
+            if empty_tuple && sizes.len() == 1 {
+                sizes.iter().next().copied()
+            } else {
+                None
+            }
+        });
+        let Some(n) = size else { return values };
+        let mut out: Vec<Value> = values
+            .into_iter()
+            .filter(|v| match v {
+                Value::Tuple(t) => t.len() == n,
+                Value::List(l) => l.borrow().len() == n,
+                _ => false,
+            })
+            .collect();
+        for v in tuple_stubs(n, &shapes, s, &lits, &[after, before]) {
+            push(&mut out, v);
+        }
+        out.truncate(MAX_VALUES_PER_STUB);
+        out
+    };
     // Calls whose result was unknown in an earlier round: the values they
     // return literally, then values for their return annotation.
     let mut real_call: HashSet<usize> = HashSet::new();
@@ -3511,11 +4331,14 @@ fn explore_round(
                         }
                     }
                 }
-                let ret = [after, before].iter().find_map(|e| {
-                    let (d, _, _) = e.function(s)?;
-                    let module = e.module_of(s).unwrap_or_default();
-                    annotation_type(*e, module, d.returns.as_deref())
-                });
+                let ret = [after, before]
+                    .iter()
+                    .find_map(|e| {
+                        let (d, _, _) = e.function(s)?;
+                        let module = e.module_of(s).unwrap_or_default();
+                        annotation_type(*e, module, d.returns.as_deref())
+                    })
+                    .or_else(|| stdlib_return(s).map(str::to_owned));
                 if let Some(more) = ret
                     .as_deref()
                     .and_then(|r| candidates(Some(r), &lits, MAX_VALUES_PER_STUB, &[after, before]))
@@ -3535,17 +4358,31 @@ fn explore_round(
                         push(&mut values, v);
                     }
                 }
-                // Nothing to go on: None, then numbers and strings the code
-                // compares against, as for an unannotated parameter.
-                if values.is_empty() {
-                    values.push(Value::None);
-                    for v in candidates(None, &lits, MAX_VALUES_PER_STUB - 1, &[after, before])
-                        .unwrap_or_default()
-                    {
-                        push(&mut values, v);
+                // Nothing to go on: what the code does with the result
+                // (a list it measures or loops over, an object it reads
+                // attributes of), otherwise None, then numbers and strings
+                // the code compares against, as for an unannotated
+                // parameter.
+                if values.is_empty() && unpacked_into(s).is_none() {
+                    let name = s.rsplit('.').next().unwrap_or(s);
+                    match used_as(s) {
+                        (_, true) => {
+                            values.push(Value::list(Vec::new()));
+                            values.push(Value::list(vec![outside_stub(&format!("{name}()[0]"))]));
+                        }
+                        (true, false) => values.push(outside_stub(&format!("{name}()"))),
+                        (false, false) => {
+                            values.push(Value::None);
+                            for v in
+                                candidates(None, &lits, MAX_VALUES_PER_STUB - 1, &[after, before])
+                                    .unwrap_or_default()
+                            {
+                                push(&mut values, v);
+                            }
+                        }
                     }
                 }
-                values
+                shaped(s, values)
             }
         };
         values.truncate(MAX_VALUES_PER_STUB);
@@ -3587,21 +4424,29 @@ fn explore_round(
                     let module = e.module_of(&s).unwrap_or_default();
                     Some(annotation_type(*e, module, d.returns.as_deref()))
                 });
-                let ret = ret.flatten();
-                match kinds_of(&s).filter(|_| ret.is_none()) {
+                let ret = ret
+                    .flatten()
+                    .or_else(|| stdlib_return(&s).map(str::to_owned));
+                let values = match kinds_of(&s).filter(|_| ret.is_none()) {
                     Some(kinds) => values_of_kinds(&kinds, &lits, &[after, before]),
                     None => {
                         candidates(ret.as_deref(), &lits, MAX_VALUES_PER_STUB, &[after, before])
                             .unwrap_or_else(|| vec![Value::Float(0.0), Value::Float(1.0)])
                     }
-                }
+                };
+                shaped(&s, values)
             }
         };
         dims.push((s, "stub", values));
     }
     // Reserve at most a quarter of the existing budget for caller replay.
     let preferred = &preferred[..preferred.len().min(max_cases / 4)];
-    let preferred_vectors = prefer_inputs(&mut dims, &params, preferred);
+    let mut preferred_vectors = prefer_inputs(&mut dims, &params, preferred);
+    for v in follow_vectors(&dims, earlier, max_cases / 4) {
+        if !preferred_vectors.contains(&v) {
+            preferred_vectors.push(v);
+        }
+    }
     let sizes: Vec<usize> = dims.iter().map(|d| d.2.len()).collect();
     let total = sizes
         .iter()
@@ -3623,11 +4468,14 @@ fn explore_round(
         let mut spec_inputs = BTreeMap::new();
         let mut spec_stubs = BTreeMap::new();
         let mut scalar_stubs: Vec<String> = Vec::new();
+        // Inputs and fields given a dict (shaped like the code reads it).
+        let mut dict_inputs = false;
         for (d, ((name, kind, values), &i)) in dims.iter().zip(&idx).enumerate() {
             if i + 1 == values.len() && real_call.contains(&d) {
                 continue;
             }
             let v = values[i].clone();
+            dict_inputs |= matches!(*kind, "field" | "input") && matches!(v, Value::Dict(_));
             if *kind == "field" {
                 field_values.insert(name.clone(), typed(&v));
             } else if *kind == "input" {
@@ -3706,6 +4554,33 @@ fn explore_round(
         // outside the analyzed code (or, for a function of the analyzed
         // code, its real call).
         let mut current = spec;
+        // A keyword the constructor of one version does not take (a
+        // parameter the change added, passed by a call site Explore copied
+        // the input from): both versions get the object built without it,
+        // the one that has it with its default, so that they run on the
+        // same input.
+        for _ in 0..8 {
+            let Some((param, key)) = [&run.before, &run.after]
+                .iter()
+                .find_map(|r| unexpected_keyword(r))
+            else {
+                break;
+            };
+            let Some(spec) = current.inputs.get_mut(&param) else {
+                break;
+            };
+            let removed = spec
+                .get_mut("args")
+                .and_then(serde_json::Value::as_object_mut)
+                .and_then(|args| args.remove(&key));
+            let (Some(_), Ok(v)) = (removed, super::json_value(spec, "input")) else {
+                break;
+            };
+            field_values.remove(&format!("{param}.{key}"));
+            inputs.insert(param, typed(&v));
+            run = super::run_summary(&current, before, after)?;
+            SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
+        }
         if !scalar_stubs.is_empty()
             && (wrong_kind_error(&run.before) || wrong_kind_error(&run.after))
         {
@@ -3739,6 +4614,15 @@ fn explore_round(
             .iter()
             .chain(&run.after.unknown_calls)
             .collect();
+        if !names.is_empty() {
+            held.push((
+                dims.iter()
+                    .zip(&idx)
+                    .map(|((name, kind, _), &i)| ((*kind, name.clone()), i))
+                    .collect(),
+                names.iter().map(|n| (*n).clone()).collect(),
+            ));
+        }
         for s in names {
             match found.iter_mut().find(|(n, _)| n == s) {
                 Some((_, count)) => *count += 1,
@@ -3825,6 +4709,45 @@ fn explore_round(
         if contradicting {
             continue;
         }
+        // A run answers a question about an outside value the other way
+        // when the stub's answer cannot fit the answers it already used
+        // about that value (`x == 'auto'` true, then `x == 'multinomial'`
+        // must be false): the case is the one with the answers the runs
+        // used. A question neither run asked is no part of it.
+        let mut used_answers: BTreeMap<&String, bool> = BTreeMap::new();
+        for f in run.before.facts.iter().chain(&run.after.facts) {
+            used_answers.entry(&f.key).or_insert(f.answer);
+        }
+        let asked_keys: BTreeSet<&String> = run
+            .before
+            .questions
+            .iter()
+            .chain(&run.after.questions)
+            .map(|(k, _)| k)
+            .collect();
+        let question_keys: Vec<String> = stub_values
+            .keys()
+            .filter(|k| k.starts_with('?') && !fixed_stubs.contains_key(*k))
+            .cloned()
+            .collect();
+        for key in question_keys {
+            match used_answers.get(&key) {
+                Some(&answer) => {
+                    stub_values.insert(key, typed(&Value::Bool(answer)));
+                }
+                None if !asked_keys.contains(&key) => {
+                    stub_values.remove(&key);
+                }
+                None => {}
+            }
+        }
+        // The same case as one already counted (the answers fit only one
+        // way): counted once.
+        if cases.iter().any(|c: &ExploreCase| {
+            c.inputs == inputs && c.fields == field_values && c.stubs == stub_values
+        }) {
+            continue;
+        }
         // Each version relying on answers the other never asks for: one
         // outside dependency took the place of another (`search` before,
         // `finditer` after), and how their answers relate is not known.
@@ -3885,10 +4808,54 @@ fn explore_round(
         };
         let stub_guess =
             wrong_stub(&run.before, &used_before) || wrong_stub(&run.after, &used_after);
+        // A dict given to an input that the code also reads as an object
+        // (`style["font_size"]`, then `style.font_config` in a callee):
+        // the code expects another kind of object, so the error says
+        // nothing about the code (WeasyPrint's `split_first_line`).
+        let dict_as_object = |r: &crate::model::SideRun| {
+            dict_inputs
+                && side_exception(r).is_some_and(|e| {
+                    e.starts_with("AttributeError: 'dict' object has no attribute")
+                })
+        };
+        let input_guess = dict_as_object(&run.before) || dict_as_object(&run.after);
+        // Both versions fail on a generated value of the wrong kind, each
+        // in its own way (`'int' object is not subscriptable` before,
+        // `'int' object has no attribute 'messages'` after): neither takes
+        // such a value, so how they fail says nothing about the change.
+        let both_reject = wrong_kind_error(&run.before) && wrong_kind_error(&run.after);
+        // Where both versions do the same with these values (return the
+        // same value or raise the same exception, through the same
+        // branches), assumptions that may not fit both runs made no
+        // difference: whatever the outside values really are, inputs like
+        // these behave the same. A difference still needs both runs to
+        // stand on the same assumptions.
+        let agree = !run.comparisons.iter().any(|c| {
+            (c.kind == NodeKind::Condition && c.comparison == Comparison3::Different)
+                || c.status_changed
+        }) && ((returned && run.result.comparison == Comparison3::Same)
+            || (run.before.status == RunStatus::Error
+                && run.after.status == RunStatus::Error
+                && run
+                    .before
+                    .reason
+                    .as_deref()
+                    .map(|r| r.split(':').next().unwrap_or(r))
+                    == run
+                        .after
+                        .reason
+                        .as_deref()
+                        .map(|r| r.split(':').next().unwrap_or(r))));
+        let unpaired_stubs = unpaired_stubs && !agree;
+        let unpaired_questions = unpaired_questions && !agree;
+        let input_guess = input_guess && !agree;
+        let both_reject = both_reject && !agree;
         let incomplete = !same_build_error
             && (unpaired_stubs
                 || unpaired_questions
                 || stub_guess
+                || input_guess
+                || both_reject
                 || unsure_error
                 || matches!(run.before.status, RunStatus::Unknown | RunStatus::Absent)
                 || matches!(run.after.status, RunStatus::Unknown | RunStatus::Absent));
@@ -3954,9 +4921,13 @@ fn explore_round(
             .then(|| {
                 if stub_guess {
                     "a generated stub value of the wrong kind: an attribute was looked up on a number or None that a stubbed call returned"
+                } else if input_guess {
+                    "a generated input of the wrong kind: the code reads an attribute of a dict made up for an input, so it expects another object"
+                } else if both_reject {
+                    "both versions fail on a generated value of the wrong kind, each in its own way"
                 } else if unpaired_stubs {
                     "the versions call different functions outside the analyzed code, so generated stub values do not fit both"
-                } else if replaced || renamed {
+                } else if unpaired_questions && (replaced || renamed) {
                     "the versions ask about different values from outside the analyzed code"
                 } else if unpaired_questions {
                     "the versions ask different questions about a value from outside the analyzed code"
@@ -4019,6 +4990,20 @@ fn explore_round(
 
 /// An AttributeError for a method a number, a bool, None, a str or a
 /// container lacks: what a made-up stub value of the wrong kind gives.
+/// The input and the keyword its constructor rejected in this version
+/// (`input 'style' cannot be built in this version (TypeError: __init__()
+/// got an unexpected keyword argument 'font_config')`).
+fn unexpected_keyword(r: &crate::model::SideRun) -> Option<(String, String)> {
+    if r.status != RunStatus::Unknown {
+        return None;
+    }
+    let rest = r.reason.as_deref()?.strip_prefix("input '")?;
+    let (param, rest) = rest.split_once("' cannot be built in this version (TypeError: ")?;
+    let (_, key) = rest.split_once("unexpected keyword argument '")?;
+    let (key, _) = key.split_once('\'')?;
+    Some((param.to_owned(), key.to_owned()))
+}
+
 fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
     side_exception(r).is_some_and(|reason| {
         let scalar = ["'int'", "'float'", "'bool'", "'NoneType'"];
@@ -4042,6 +5027,24 @@ fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
                 reason.starts_with("TypeError: ")
                     && reason.ends_with(&format!("indices must be integers or slices, not {t}"))
             })
+            // A number or None unpacked or measured (`a, b = helper()`,
+            // `len(rows)`), or a stub tuple of another size unpacked.
+            || ["int", "float", "bool", "NoneType"].iter().any(|t| {
+                reason.starts_with(&format!("TypeError: cannot unpack non-iterable {t} object"))
+                    || reason.starts_with(&format!("TypeError: object of type '{t}' has no len()"))
+            })
+            || reason.starts_with("ValueError: not enough values to unpack")
+            || reason.starts_with("ValueError: too many values to unpack")
+            // Text, a container or None in arithmetic with a number
+            // (`'str' ** 'int'`, `None + 1`).
+            || reason.starts_with("TypeError: unsupported operand type(s) for ")
+            || reason.starts_with("TypeError: can only concatenate ")
+            || reason.starts_with("TypeError: can't multiply sequence by non-int")
+            || reason.starts_with("TypeError: bad operand type for unary ")
+            // A made-up value where a class is needed (`issubclass(cls, X)`).
+            || reason.starts_with("TypeError: issubclass() arg 1 must be a class")
+            || reason.starts_with("TypeError: isinstance() arg 2 must be a type")
+            || reason.starts_with("TypeError: issubclass() arg 2 must be a class")
     })
 }
 
@@ -4092,6 +5095,28 @@ fn wrong_kind_type(reason: &str) -> Option<&str> {
     if let Some((_, ty)) = reason.rsplit_once("indices must be integers or slices, not ") {
         return Some(ty);
     }
+    if let Some(rest) = reason.strip_prefix("TypeError: cannot unpack non-iterable ") {
+        return rest.strip_suffix(" object");
+    }
+    if let Some(rest) = reason.strip_prefix("TypeError: object of type '") {
+        return rest.split_once('\'').map(|(ty, _)| ty);
+    }
+    if reason.starts_with("ValueError: not enough values to unpack")
+        || reason.starts_with("ValueError: too many values to unpack")
+    {
+        return Some("tuple|list");
+    }
+    // `unsupported operand type(s) for **: 'str' and 'int'`: either side.
+    if let Some(rest) = reason.strip_prefix("TypeError: unsupported operand type(s) for ") {
+        let mut quoted = rest.split('\'').skip(1).step_by(2);
+        return match (quoted.next(), quoted.next()) {
+            (Some(a), Some(b)) if a != b => {
+                [a, b].into_iter().find(|t| *t != "int" && *t != "float")
+            }
+            (Some(a), _) => Some(a),
+            _ => None,
+        };
+    }
     let rest = reason
         .strip_prefix("AttributeError: '")
         .or_else(|| reason.strip_prefix("TypeError: '"))?;
@@ -4101,7 +5126,7 @@ fn wrong_kind_type(reason: &str) -> Option<&str> {
 /// Whether `v` is, or holds among its items, a value of the Python type
 /// `ty`. Objects may hold anything.
 fn holds_type(v: &Value, ty: &str, depth: usize) -> bool {
-    if v.type_name() == ty {
+    if ty.split('|').any(|t| v.type_name() == t) {
         return true;
     }
     if depth > 8 {
@@ -4316,6 +5341,106 @@ fn questions_differ(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inputs_iterated_or_unpacked_are_containers() {
+        let kind = |body: &str| {
+            let src = format!("def f(p, g):\n{body}\n");
+            let parsed = ruff_python_parser::parse_module(&src).unwrap();
+            let Stmt::FunctionDef(def) = &parsed.syntax().body[0] else {
+                unreachable!()
+            };
+            infer_from_usage(def, "p")
+        };
+        assert_eq!(
+            kind("    return [x + 1 for x in p]").as_deref(),
+            Some("list:number")
+        );
+        for body in [
+            "    return {k: 1 for k in p if k}",
+            "    return ', '.join(p)",
+            "    return list(zip(p, g))",
+            "    return sum(map(abs, p))",
+            "    a, b = p\n    return a + b",
+            "    return g(*p)",
+        ] {
+            assert_eq!(kind(body).as_deref(), Some("list:str"), "{body}");
+        }
+        assert_eq!(
+            kind("    return g(**p)").as_deref(),
+            Some(r#"dict:["str","str"]"#)
+        );
+        assert_eq!(kind("    return g(p)"), None);
+        // Unpacked where a `TypeError` is caught: a number is expected too
+        // (Sniffles' `unpack_phase`), so the kind is left open.
+        for body in [
+            "    try:\n        a, b = p\n    except TypeError:\n        a, b = p, '.'\n    return a, b",
+            "    try:\n        a, b = p\n    except (ValueError, TypeError):\n        return None\n    return a",
+        ] {
+            assert_eq!(kind(body), None, "{body}");
+        }
+        assert_eq!(
+            kind("    try:\n        a, b = p\n    except ValueError:\n        return None\n    return a")
+                .as_deref(),
+            Some("list:str")
+        );
+        // Arithmetic with numbers, `range`, comparisons with numbers.
+        for body in [
+            "    return g(minlength=p ** 2)",
+            "    return [g(i) for i in range(p)]",
+            "    if p > 0:\n        return p - 1",
+        ] {
+            assert_eq!(kind(body).as_deref(), Some("number"), "{body}");
+        }
+        // Items unpacked: a list of sequences.
+        assert_eq!(
+            kind("    for c in p:\n        x, y = c\n        g(x, y)").as_deref(),
+            Some("list:list:str")
+        );
+        assert_eq!(
+            kind("    for i, c in zip(g, p):\n        x, y = c\n        g(x + 2)").as_deref(),
+            Some("list:list:number")
+        );
+        let lits = Literals::default();
+        let numbers = candidates(Some("number"), &lits, 8, &[]).unwrap();
+        assert!(
+            numbers
+                .iter()
+                .all(|v| matches!(v, Value::Int(_) | Value::Float(_)))
+        );
+    }
+
+    #[test]
+    fn the_rejected_keyword_of_an_input_is_read_from_the_reason() {
+        let mut side = crate::model::SideRun {
+            status: RunStatus::Unknown,
+            result: None,
+            reason: None,
+            bindings: Vec::new(),
+            cells: Vec::new(),
+            stub_calls: Vec::new(),
+            diagnostics: Vec::new(),
+            unknown_calls: Vec::new(),
+            steps: 0,
+            questions: Vec::new(),
+            facts: Vec::new(),
+        };
+        side.reason = Some(
+            "input 'self' cannot be built in this version (TypeError: __init__() got an unexpected keyword argument 'font_config')"
+                .into(),
+        );
+        assert_eq!(
+            unexpected_keyword(&side),
+            Some(("self".to_owned(), "font_config".to_owned()))
+        );
+        side.reason = Some(
+            "input 'self' cannot be built in this version (TypeError: __init__() missing 1 required positional argument: 'size')"
+                .into(),
+        );
+        assert_eq!(unexpected_keyword(&side), None);
+        side.status = RunStatus::Error;
+        assert_eq!(unexpected_keyword(&side), None);
+    }
 
     #[test]
     fn a_generator_that_raises_a_wrong_kind_error_counts_as_one() {

@@ -186,6 +186,8 @@ const TOO_DEEP: &str = "UNKNOWN nesting too deep for the simulation subset";
 const STR: &str = "UNKNOWN strings longer than 10000 bytes are outside the subset";
 const BYTES: &str = "UNKNOWN bytes longer than 10000 are outside the subset";
 const ITEMS: &str = "UNKNOWN containers with more than 10000 items are outside the subset";
+const LOOKUPS: &str =
+    "UNKNOWN comparing more than 20000000 items in set and dict lookups is outside the subset";
 
 /// `a = [a, a]` in a loop: 25 objects that print, compare and copy as a
 /// tree of 2**25 lists.
@@ -494,6 +496,25 @@ fn comparing_shared_flat_containers_is_counted() {
     assert_eq!(after(&r[1]), WALK);
     assert_eq!(after(&r[2]), "VALUE (True, False, False)");
     assert_eq!(after(&r[3]), "VALUE True");
+}
+
+/// Set items and dict keys are found by comparing with each in turn, where
+/// CPython hashes: `len(set(xs))` in a loop that grows `xs` is quadratic
+/// work in each step (found by the differential fuzzer, it ran for hours).
+/// The comparisons are counted.
+#[test]
+fn set_and_dict_lookups_are_counted() {
+    let r = runs(
+        "",
+        &[
+            "    xs = [0]\n    for v in xs:\n        xs.append(len(set(xs)))\n    return x",
+            "    d = {}\n    for v in range(9999):\n        d[v] = v in d\n    return x",
+            "    s = set(range(3000))\n    d = dict.fromkeys(range(3000))\n    return len(s), 2999 in s, 0 in d",
+        ],
+    );
+    assert_eq!(after(&r[0]), LOOKUPS);
+    assert_eq!(after(&r[1]), LOOKUPS);
+    assert_eq!(after(&r[2]), "VALUE (3000, True, True)");
 }
 
 /// Counts and sizes at the end of the 64-bit ints: refused or computed,

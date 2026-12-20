@@ -1013,6 +1013,239 @@ pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u
     truth
 }
 
+/// A value a module-level test computes from the environment and the
+/// platform (`import_env_truth`).
+#[derive(Clone, Debug, PartialEq)]
+enum EnvLit {
+    None,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+}
+
+impl EnvLit {
+    fn truthy(&self) -> bool {
+        match self {
+            EnvLit::None => false,
+            EnvLit::Bool(b) => *b,
+            EnvLit::Int(i) => *i != 0,
+            EnvLit::Str(s) => !s.is_empty(),
+        }
+    }
+}
+
+/// Whether a module-level test is true when the program runs on Linux with
+/// the environment variables it reads unset (`if os.getenv("DEBUG"):`,
+/// `if int(os.environ.get("X", "0")) > 0:`, `if sys.platform == "win32":`).
+/// `None` for a test that reads anything else.
+pub(crate) fn import_env_truth(e: &ruff_python_ast::Expr) -> Option<bool> {
+    let mut reads = false;
+    let v = env_value(e, &mut reads, 0)?;
+    reads.then(|| v.truthy())
+}
+
+fn env_value(e: &ruff_python_ast::Expr, reads: &mut bool, depth: u8) -> Option<EnvLit> {
+    use ruff_python_ast::{BoolOp, CmpOp, Expr, Number, UnaryOp};
+    if depth > 8 {
+        return None;
+    }
+    let path = |e: &Expr| -> Option<String> {
+        let mut parts = Vec::new();
+        let mut cur = e;
+        loop {
+            match cur {
+                Expr::Attribute(a) => {
+                    parts.push(a.attr.as_str().to_owned());
+                    cur = &a.value;
+                }
+                Expr::Name(n) => {
+                    parts.push(n.id.as_str().to_owned());
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        parts.reverse();
+        Some(parts.join("."))
+    };
+    let lit = |e: &Expr| -> Option<EnvLit> {
+        Some(match e {
+            Expr::NoneLiteral(_) => EnvLit::None,
+            Expr::BooleanLiteral(b) => EnvLit::Bool(b.value),
+            Expr::StringLiteral(s) => EnvLit::Str(s.value.to_str().to_owned()),
+            Expr::NumberLiteral(n) => match &n.value {
+                Number::Int(i) => EnvLit::Int(i.as_i64()?),
+                _ => return None,
+            },
+            _ => return None,
+        })
+    };
+    if let Some(v) = lit(e) {
+        return Some(v);
+    }
+    let sub = |e: &Expr, reads: &mut bool| env_value(e, reads, depth + 1);
+    match e {
+        Expr::Attribute(_) => match path(e)?.as_str() {
+            "sys.platform" => {
+                *reads = true;
+                Some(EnvLit::Str("linux".into()))
+            }
+            "os.name" => {
+                *reads = true;
+                Some(EnvLit::Str("posix".into()))
+            }
+            _ => None,
+        },
+        Expr::Call(c) => {
+            let args = &c.arguments.args;
+            let kw = &c.arguments.keywords;
+            if let Expr::Attribute(a) = c.func.as_ref() {
+                let method = a.attr.as_str();
+                let receiver = path(&a.value);
+                if matches!(method, "get" | "getenv")
+                    && matches!(receiver.as_deref(), Some("os.environ" | "os"))
+                {
+                    // os.environ.get(NAME[, default]) / os.getenv(NAME[, default])
+                    if !matches!(args.first(), Some(Expr::StringLiteral(_))) || args.len() > 2 {
+                        return None;
+                    }
+                    let default = match (args.get(1), kw.as_ref()) {
+                        (Some(d), []) => lit(d)?,
+                        (None, [k]) if k.arg.as_ref().is_some_and(|n| n.as_str() == "default") => {
+                            lit(&k.value)?
+                        }
+                        (None, []) => EnvLit::None,
+                        _ => return None,
+                    };
+                    *reads = true;
+                    return Some(default);
+                }
+                if receiver.as_deref() == Some("platform") && method == "system" && args.is_empty()
+                {
+                    *reads = true;
+                    return Some(EnvLit::Str("Linux".into()));
+                }
+                if !kw.is_empty() {
+                    return None;
+                }
+                let EnvLit::Str(s) = sub(&a.value, reads)? else {
+                    return None;
+                };
+                return match (method, args.as_slice()) {
+                    ("lower", []) => Some(EnvLit::Str(s.to_lowercase())),
+                    ("upper", []) => Some(EnvLit::Str(s.to_uppercase())),
+                    ("strip", []) => Some(EnvLit::Str(s.trim().to_owned())),
+                    ("startswith" | "endswith", [x]) => {
+                        let EnvLit::Str(x) = sub(x, reads)? else {
+                            return None;
+                        };
+                        Some(EnvLit::Bool(if method == "startswith" {
+                            s.starts_with(&x)
+                        } else {
+                            s.ends_with(&x)
+                        }))
+                    }
+                    _ => None,
+                };
+            }
+            let Expr::Name(n) = c.func.as_ref() else {
+                return None;
+            };
+            let ([x], []) = (args.as_ref(), kw.as_ref()) else {
+                return None;
+            };
+            let v = sub(x, reads)?;
+            match (n.id.as_str(), v) {
+                ("bool", v) => Some(EnvLit::Bool(v.truthy())),
+                ("int", EnvLit::Int(i)) => Some(EnvLit::Int(i)),
+                ("int", EnvLit::Bool(b)) => Some(EnvLit::Int(i64::from(b))),
+                ("int", EnvLit::Str(s)) => s.trim().parse().ok().map(EnvLit::Int),
+                ("str", EnvLit::Str(s)) => Some(EnvLit::Str(s)),
+                _ => None,
+            }
+        }
+        Expr::UnaryOp(u) if u.op == UnaryOp::Not => {
+            Some(EnvLit::Bool(!sub(&u.operand, reads)?.truthy()))
+        }
+        Expr::BoolOp(b) => {
+            let mut last = None;
+            for v in &b.values {
+                let x = sub(v, reads)?;
+                let stop = match b.op {
+                    BoolOp::And => !x.truthy(),
+                    BoolOp::Or => x.truthy(),
+                };
+                last = Some(x);
+                if stop {
+                    break;
+                }
+            }
+            last
+        }
+        Expr::Compare(c) => {
+            let mut left = sub(&c.operands[0], reads)?;
+            for (op, right) in c.ops.iter().zip(c.operands[1..].iter()) {
+                // `"NAME" in os.environ`: not when it is unset.
+                if matches!(op, CmpOp::In | CmpOp::NotIn)
+                    && path(right).as_deref() == Some("os.environ")
+                    && matches!(left, EnvLit::Str(_))
+                {
+                    *reads = true;
+                    if matches!(op, CmpOp::NotIn) {
+                        return Some(EnvLit::Bool(true));
+                    }
+                    return Some(EnvLit::Bool(false));
+                }
+                let ok = if matches!(op, CmpOp::In | CmpOp::NotIn) {
+                    let items: Vec<EnvLit> = match right {
+                        Expr::Tuple(t) => t
+                            .elts
+                            .iter()
+                            .map(|x| sub(x, reads))
+                            .collect::<Option<_>>()?,
+                        Expr::List(t) => t
+                            .elts
+                            .iter()
+                            .map(|x| sub(x, reads))
+                            .collect::<Option<_>>()?,
+                        Expr::Set(t) => t
+                            .elts
+                            .iter()
+                            .map(|x| sub(x, reads))
+                            .collect::<Option<_>>()?,
+                        _ => return None,
+                    };
+                    matches!(op, CmpOp::In) == items.contains(&left)
+                } else {
+                    let r = sub(right, reads)?;
+                    let order = match (&left, &r) {
+                        (EnvLit::Int(a), EnvLit::Int(b)) => Some(a.cmp(b)),
+                        (EnvLit::Str(a), EnvLit::Str(b)) => Some(a.cmp(b)),
+                        _ => None,
+                    };
+                    match op {
+                        CmpOp::Eq => left == r,
+                        CmpOp::NotEq => left != r,
+                        CmpOp::Is => left == EnvLit::None && r == EnvLit::None,
+                        CmpOp::IsNot => !(left == EnvLit::None && r == EnvLit::None),
+                        CmpOp::Lt => order? == std::cmp::Ordering::Less,
+                        CmpOp::LtE => order? != std::cmp::Ordering::Greater,
+                        CmpOp::Gt => order? == std::cmp::Ordering::Greater,
+                        CmpOp::GtE => order? != std::cmp::Ordering::Less,
+                        _ => return None,
+                    }
+                };
+                if !ok {
+                    return Some(EnvLit::Bool(false));
+                }
+                left = sub(right, reads).unwrap_or(EnvLit::None);
+            }
+            Some(EnvLit::Bool(true))
+        }
+        _ => None,
+    }
+}
+
 /// Whether `def` is a `typing.overload` stub: `@overload` or
 /// `@typing.overload` where the module imports that name from `typing` or
 /// `typing_extensions`. Python replaces such a declaration by the

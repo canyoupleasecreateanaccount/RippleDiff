@@ -13295,3 +13295,177 @@ fn an_error_change_past_outside_code_has_low_confidence() {
     assert!(!changed.is_empty(), "{e:#}");
     assert!(changed.iter().all(|c| c["confidence"] == "low"), "{e:#}");
 }
+
+/// Each str parameter is tried first with the literals it is compared
+/// with, here or in a callee it is passed to: `strength` reaches the
+/// `"paraphrase"` branch even when another parameter is compared with many
+/// more literals first (watermarks-remover `rewrite`).
+#[test]
+fn explore_tries_the_literals_each_parameter_is_compared_with() {
+    let providers = [
+        "http", "https", "ollama", "openai", "azure", "local", "vllm", "groq", "mistral", "gemini",
+        "claude", "bedrock",
+    ];
+    let mut before =
+        String::from("def rewrite(text: str, provider: str, strength: str):\n    p = 0\n");
+    for (i, name) in providers.iter().enumerate() {
+        before.push_str(&format!(
+            "    if provider == \"{name}\":\n        p = {}\n",
+            i + 1
+        ));
+    }
+    before.push_str("    return wrap_prompt(text, strength), p\n\n\ndef wrap_prompt(text: str, strength: str) -> str:\n    if strength == \"paraphrase\":\n        return \"P:\" + text\n    if strength == \"humanize\":\n        return \"H:\" + text\n    raise ValueError(\"unknown strength: \" + strength)\n");
+    let after = before.replace("\"P:\"", "\"PARA:\"");
+    let data = explore_files(&[("m.py", &before, &after)]);
+    let e = exploration(&data, "m.rewrite");
+    let changed: Vec<&Value> = e["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["output_changed"] == true)
+        .collect();
+    assert!(!changed.is_empty(), "{e:#}");
+    assert!(
+        changed
+            .iter()
+            .all(|c| c["inputs"]["strength"]["text"] == "paraphrase"),
+        "{e:#}"
+    );
+    // The literals of the other parameter are still tried for it.
+    assert!(
+        e["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["inputs"]["strength"]["text"] == "http"),
+        "{e:#}"
+    );
+}
+
+/// A function defined in both branches of a module-level `if` that reads
+/// the environment at import (`if int(os.getenv("DEBUG", "0")) > 0:`) is
+/// the definition for Linux with the variable unset, with a note, instead
+/// of two possible call targets (uwsm `print_debug`).
+#[test]
+fn explore_picks_the_import_time_definition_for_an_unset_environment() {
+    let before = "import os\nimport sys\n\nif int(os.getenv(\"APP_DEBUG\", \"0\")) > 0:\n\n    def log(msg):\n        print(msg, file=sys.stderr)\n        return msg\n\nelse:\n\n    def log(msg):\n        return None\n\n\nif sys.platform == \"win32\":\n\n    def sep():\n        return \"\\\\\"\n\nelse:\n\n    def sep():\n        return \"/\"\n\n\ndef total(x):\n    log(x)\n    return sep() + str(x + 1)\n";
+    let after = before.replace("x + 1", "x + 2");
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.total");
+    assert_eq!(e["counts"]["unknown"], 0, "{e:#}");
+    let changed: Vec<&Value> = e["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["output_changed"] == true)
+        .collect();
+    assert!(!changed.is_empty(), "{e:#}");
+    let c = changed
+        .iter()
+        .find(|c| c["inputs"]["x"]["repr"] == "1")
+        .unwrap_or_else(|| panic!("{e:#}"));
+    assert_eq!(c["before"]["result"]["repr"], "'/2'", "{c}");
+    // A scenario run says which definition it called.
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let s = write_scenario(
+        out.path(),
+        "t.json",
+        &serde_json::json!({"scenario_version": "0.1", "id": "t", "entry": "m.total", "inputs": {"x": 1}}),
+    );
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &[s]);
+    let run = &r["scenario_runs"][0];
+    assert_eq!(run["after"]["result"]["repr"], "'/3'", "{run}");
+    assert!(
+        run["after"]["diagnostics"].to_string().contains(
+            "log is defined in the branches of an `if` that reads the environment or the platform at import"
+        ),
+        "{run}"
+    );
+}
+
+/// `urllib.parse.quote`, `quote_plus`, `unquote` and `unquote_plus` are
+/// computed as CPython does, for text and for bytes (python-lsp-server
+/// `uris.urlparse`).
+#[test]
+fn explore_computes_percent_quoting() {
+    let before = "from urllib.parse import quote, quote_plus, unquote, unquote_plus\n\n\ndef encode(name):\n    return quote(name) + \"|\" + quote_plus(name, safe=\"/\") + \"|\" + unquote(name) + \"|\" + unquote_plus(name) + \"|\" + unquote(b\"a%20b%C3%BC\") + \"|\" + quote(b\"a b\\xff\")\n";
+    let after = before.replace("return quote(name)", "return \"[\" + quote(name)");
+    let test =
+        "from m import encode\n\n\ndef test_encode():\n    assert encode(\"a b/\\u00fc%2F+x\")\n";
+    let data = explore_files(&[("m.py", before, &after), ("test_m.py", test, test)]);
+    let e = exploration(&data, "m.encode");
+    let c = e["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["inputs"]["name"]["text"] == "a b/\u{fc}%2F+x")
+        .unwrap_or_else(|| panic!("{e:#}"));
+    assert_eq!(
+        c["before"]["result"]["repr"],
+        "'a%20b/%C3%BC%252F%2Bx|a+b/%C3%BC%252F%2Bx|a b/\u{fc}/+x|a b/\u{fc}/ x|a b\u{fc}|a%20b%FF'",
+        "{c}"
+    );
+    assert_eq!(c["output_changed"], true, "{c}");
+}
+
+/// `pathlib` paths made from known text are computed as CPython does on
+/// Linux (`name`, `suffix`, `stem`, `parent`, `parts`, `/`, `with_suffix`,
+/// `relative_to`, `str()`, `repr()`, `==`), and a path is never None and
+/// always true; what reads the file system stays outside (claude-obsidian
+/// `validate_wiki_route`).
+#[test]
+fn scenarios_compute_pure_pathlib_paths() {
+    let before = "import os\nfrom pathlib import Path, PurePosixPath\n\n\ndef kind(p):\n    path = Path(p)\n    if path is None or not path:\n        return \"none\"\n    if path.suffix.lower() == \".md\":\n        return \"markdown:\" + path.stem\n    if path.parent == Path(\"docs\"):\n        return \"doc:\" + str(path.with_suffix(\".txt\"))\n    if len(PurePosixPath(p).parts) < 2:\n        return \"short:\" + os.path.join(path, \"x\")\n    return f\"{path.name}|{PurePosixPath(p).parts}|{path / 'x'}|{repr(path)}|{path.relative_to('a')}\"\n";
+    let after = before.replace("\"markdown:\"", "\"md:\"");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let cases = [
+        ("a/README.MD", "'markdown:README'", "'md:README'"),
+        ("docs/x.rst", "'doc:docs/x.txt'", "'doc:docs/x.txt'"),
+        (
+            "a/b/c.tar.gz",
+            "\"c.tar.gz|('a', 'b', 'c.tar.gz')|a/b/c.tar.gz/x|PosixPath('a/b/c.tar.gz')|b/c.tar.gz\"",
+            "\"c.tar.gz|('a', 'b', 'c.tar.gz')|a/b/c.tar.gz/x|PosixPath('a/b/c.tar.gz')|b/c.tar.gz\"",
+        ),
+        ("top", "'short:top/x'", "'short:top/x'"),
+    ];
+    let scenarios: Vec<PathBuf> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _, _))| {
+            write_scenario(
+                out.path(),
+                &format!("s{i}.json"),
+                &serde_json::json!({"scenario_version": "0.1", "id": format!("s{i}"), "entry": "m.kind", "inputs": {"p": p}}),
+            )
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &scenarios);
+    for (i, (_, before, after)) in cases.iter().enumerate() {
+        let run = &r["scenario_runs"][i];
+        assert_eq!(run["before"]["result"]["repr"], *before, "{run}");
+        assert_eq!(run["after"]["result"]["repr"], *after, "{run}");
+    }
+}
+
+/// Code that makes `pathlib` paths from an input and checks their parts
+/// and suffix is explored with a relative path made of the names and the
+/// suffix it compares against (`wiki/page.md`), which passes the checks.
+#[test]
+fn explore_builds_paths_from_compared_names_and_suffixes() {
+    let before = "from pathlib import PurePosixPath\n\n\ndef route(value):\n    if not isinstance(value, str):\n        raise ValueError(\"not text\")\n    parsed = PurePosixPath(value)\n    if len(parsed.parts) < 2 or parsed.parts[0] != \"wiki\" or parsed.suffix.lower() != \".md\":\n        raise ValueError(\"not a wiki page\")\n    return parsed.stem\n";
+    let after = before.replace("return parsed.stem", "return parsed.name");
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.route");
+    assert_eq!(e["counts"]["unknown"], 0, "{e:#}");
+    let c = e["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["output_changed"] == true)
+        .unwrap_or_else(|| panic!("{e:#}"));
+    assert_eq!(c["inputs"]["value"]["text"], "wiki/page.md", "{c}");
+    assert_eq!(c["before"]["result"]["repr"], "'page'", "{c}");
+    assert_eq!(c["after"]["result"]["repr"], "'page.md'", "{c}");
+}

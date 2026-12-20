@@ -264,6 +264,49 @@ impl Literals {
         }
     }
 
+    /// For code that makes `pathlib` paths: the names and suffixes the
+    /// code compares against (`parsed.parts[0] != "wiki"`, `p.suffix ==
+    /// ".md"`) joined into relative paths (`wiki/page.md`), so that a path
+    /// made from the input can pass such checks.
+    fn add_paths(&mut self) {
+        let compared = &self.strs[..self.compared];
+        let simple = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 30
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        };
+        let dirs: Vec<&String> = compared.iter().filter(|s| simple(s)).take(2).collect();
+        let suffixes: Vec<&String> = compared
+            .iter()
+            .filter(|s| s.len() <= 10 && s.strip_prefix('.').is_some_and(simple))
+            .take(2)
+            .collect();
+        let mut paths: Vec<String> = Vec::new();
+        match (dirs.first(), suffixes.is_empty()) {
+            (Some(d), false) => {
+                for x in &suffixes {
+                    paths.push(format!("{d}/page{x}"));
+                }
+            }
+            (Some(d), true) => paths.push(format!("{d}/page")),
+            (None, false) => {
+                for x in &suffixes {
+                    paths.push(format!("docs/page{x}"));
+                }
+            }
+            (None, true) => {}
+        }
+        // First: an input that passes the checks reaches the code after
+        // them, where the other texts only reach the first check.
+        for (i, path) in paths.into_iter().enumerate() {
+            if !self.strs.contains(&path) {
+                self.strs.insert(i, path);
+                self.compared += 1;
+            }
+        }
+    }
+
     fn add(&mut self, v: &Value) {
         match v {
             Value::Int(i) => {
@@ -753,6 +796,114 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
         }
         _ => "?".into(),
     })
+}
+
+/// Literals a parameter is compared with where it is used, in order:
+/// `p == "x"`, `p != 3`, `p in ("a", "b")`, `p.lower() == "x"` and the
+/// `case "x":` of a `match p`. Explore tries them first for that
+/// parameter, where the function-wide literals are shared by all.
+fn compared_with(def: &StmtFunctionDef, param: &str) -> Vec<Value> {
+    struct Finder<'a> {
+        param: &'a str,
+        out: Vec<Value>,
+    }
+    impl Finder<'_> {
+        /// The parameter, or a case change of it (`p.lower()`).
+        fn is_param(&self, e: &Expr) -> bool {
+            match e {
+                Expr::Name(n) => n.id.as_str() == self.param,
+                Expr::Call(c) if c.arguments.args.is_empty() && c.arguments.keywords.is_empty() => {
+                    matches!(c.func.as_ref(), Expr::Attribute(a)
+                        if matches!(a.attr.as_str(), "lower" | "upper" | "strip" | "casefold")
+                            && self.is_param(&a.value))
+                }
+                _ => false,
+            }
+        }
+        fn take(&mut self, e: &Expr, many: bool) {
+            let items: Vec<&Expr> = match e {
+                Expr::Tuple(t) if many => t.elts.iter().collect(),
+                Expr::List(t) if many => t.elts.iter().collect(),
+                Expr::Set(t) if many => t.elts.iter().collect(),
+                other => vec![other],
+            };
+            for item in items {
+                let v = match item {
+                    Expr::StringLiteral(s) if s.value.to_str().len() <= 200 => {
+                        Value::str(s.value.to_str())
+                    }
+                    Expr::NumberLiteral(_) => match literal_default(item) {
+                        Some(v) => v,
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                if !self.out.iter().any(|x| x.same(&v)) {
+                    self.out.push(v);
+                }
+            }
+        }
+    }
+    impl Visitor<'_> for Finder<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let Stmt::Match(m) = stmt
+                && self.is_param(&m.subject)
+            {
+                fn values<'p>(p: &'p ast::Pattern, out: &mut Vec<&'p Expr>) {
+                    match p {
+                        ast::Pattern::MatchValue(v) => out.push(&v.value),
+                        ast::Pattern::MatchOr(o) => {
+                            for q in &o.patterns {
+                                values(q, out);
+                            }
+                        }
+                        ast::Pattern::MatchAs(a) => {
+                            if let Some(q) = &a.pattern {
+                                values(q, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for case in &m.cases {
+                    let mut found = Vec::new();
+                    values(&case.pattern, &mut found);
+                    for e in found {
+                        self.take(e, false);
+                    }
+                }
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Expr::Compare(c) = expr {
+                let mut left: &Expr = &c.operands[0];
+                for (op, right) in c.ops.iter().zip(c.operands[1..].iter()) {
+                    match op {
+                        ast::CmpOp::Eq | ast::CmpOp::NotEq => {
+                            if self.is_param(left) {
+                                self.take(right, false);
+                            } else if self.is_param(right) {
+                                self.take(left, false);
+                            }
+                        }
+                        ast::CmpOp::In | ast::CmpOp::NotIn if self.is_param(left) => {
+                            self.take(right, true);
+                        }
+                        _ => {}
+                    }
+                    left = right;
+                }
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut f = Finder {
+        param,
+        out: Vec::new(),
+    };
+    f.visit_body(&def.body);
+    f.out
 }
 
 fn push(list: &mut Vec<Value>, v: Value) {
@@ -3907,6 +4058,7 @@ fn explore_round(
     let mut clocks: BTreeSet<String> = BTreeSet::new();
     let mut functions: BTreeSet<String> = BTreeSet::new();
     let mut parses_urls = false;
+    let mut makes_paths = false;
     let mut documented_urls: Vec<String> = Vec::new();
     for env in [before, after] {
         for f in closure(env, entry) {
@@ -3938,6 +4090,15 @@ fn explore_round(
                         ) {
                             parses_urls = true;
                         }
+                        if matches!(
+                            full.as_str(),
+                            "pathlib.Path"
+                                | "pathlib.PurePath"
+                                | "pathlib.PosixPath"
+                                | "pathlib.PurePosixPath"
+                        ) {
+                            makes_paths = true;
+                        }
                         if CLOCK_CALLS.contains(&full.as_str())
                             || ENVIRONMENT_CALLS.iter().any(|(n, _)| *n == full)
                         {
@@ -3968,6 +4129,9 @@ fn explore_round(
     }
     if parses_urls {
         lits.add_urls(&documented_urls);
+    }
+    if makes_paths {
+        lits.add_paths();
     }
     let mut dims: Vec<(String, &'static str, Vec<Value>)> = Vec::new();
     // Record parameters are explored field by field (`order.status`, ...),
@@ -4282,10 +4446,26 @@ fn explore_round(
                 ty.as_deref().map_or("?", |t| t.trim_start_matches("enum:"))
             )));
         }
+        // Literals the parameter itself is compared with, here or in a
+        // callee it is passed to (`strength == "paraphrase"`), of the kinds
+        // generated for it.
+        let mut own: Vec<Value> = Vec::new();
+        if let Some(generated) = &generated {
+            for (d, p) in &users {
+                for v in compared_with(d, p) {
+                    if generated.iter().any(|g| g.type_name() == v.type_name())
+                        && !own.iter().any(|x| x.same(&v))
+                    {
+                        own.push(v);
+                    }
+                }
+            }
+        }
         let mut values: Vec<Value> = Vec::new();
         for v in default
             .iter()
             .chain(seen.iter())
+            .chain(own.iter())
             .chain(generated.iter().flatten())
         {
             if !values.iter().any(|x| x.same(v)) {

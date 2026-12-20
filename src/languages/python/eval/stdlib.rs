@@ -29,6 +29,10 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "urllib.parse.urlparse",
     "urllib.parse.urlunsplit",
     "urllib.parse.urlunparse",
+    "urllib.parse.quote",
+    "urllib.parse.quote_plus",
+    "urllib.parse.unquote",
+    "urllib.parse.unquote_plus",
     "inspect.isclass",
     "inspect.signature",
     "inspect.getfullargspec",
@@ -180,6 +184,8 @@ impl Interp<'_> {
             ],
             "dataclasses.replace" => &["*"],
             "urllib.parse.urlsplit" | "urllib.parse.urlparse" => &["scheme", "allow_fragments"],
+            "urllib.parse.quote" | "urllib.parse.quote_plus" => &["safe", "encoding", "errors"],
+            "urllib.parse.unquote" | "urllib.parse.unquote_plus" => &["encoding", "errors"],
             "copy.deepcopy" => &[],
             _ => &[],
         };
@@ -198,13 +204,12 @@ impl Interp<'_> {
             )))
         };
         // Without a leading `~` the path comes back as it is; with one it
-        // reads the home directory.
+        // reads the home directory: a value from outside, the same for the
+        // same path.
         if matches!(name, "os.path.expanduser" | "posixpath.expanduser") {
             return Ok(match args.as_slice() {
                 [Value::Str(p)] if !p.starts_with('~') => Some(Value::Str(p.clone())),
-                [Value::Str(_)] => self.unknown(
-                    "os.path.expanduser of a path starting with ~ reads the home directory",
-                ),
+                [p @ Value::Str(_)] => self.external_call(name, &[Some(p.clone())], &[]),
                 _ => self.unknown(format!(
                     "{name}() with these arguments is outside the simulation subset"
                 )),
@@ -2997,6 +3002,10 @@ pub const URL_CALLS: &[&str] = &[
     "urllib.parse.urlparse",
     "urllib.parse.urlunsplit",
     "urllib.parse.urlunparse",
+    "urllib.parse.quote",
+    "urllib.parse.quote_plus",
+    "urllib.parse.unquote",
+    "urllib.parse.unquote_plus",
 ];
 
 const SPLIT_RESULT: &str = "urllib.parse.SplitResult";
@@ -3083,6 +3092,142 @@ fn url_object(class: &str, fields: Vec<(&str, Value)>) -> Value {
     }))
 }
 
+/// `quote`, `quote_plus`, `unquote` and `unquote_plus` of a str, with the
+/// default encoding (UTF-8; `unquote` replaces what does not decode), as
+/// CPython computes them. `Err(why)` for a call the evaluator does not
+/// compute.
+fn percent_call(func: &str, args: &[Value], kwargs: &[(String, Value)]) -> Result<Value, String> {
+    let outside = |what: &str| {
+        Err(format!(
+            "urllib.parse.{func}() {what} is outside the simulation subset"
+        ))
+    };
+    let quoting = func.starts_with("quote");
+    // quote(string, safe='/', encoding=None, errors=None)
+    // unquote(string, encoding='utf-8', errors='replace')
+    let names: &[&str] = if quoting {
+        &["string", "safe", "encoding", "errors"]
+    } else {
+        &["string", "encoding", "errors"]
+    };
+    let mut slots: Vec<Option<&Value>> = vec![None; names.len()];
+    if args.len() > names.len() {
+        return outside("with these arguments");
+    }
+    for (i, a) in args.iter().enumerate() {
+        slots[i] = Some(a);
+    }
+    for (k, v) in kwargs {
+        match names.iter().position(|n| n == k) {
+            Some(i) if slots[i].is_none() => slots[i] = Some(v),
+            _ => return outside("with these arguments"),
+        }
+    }
+    // `quote(b"..")` quotes the bytes and `unquote(b"..")` decodes them
+    // (Python 3.9 and later); `unquote_plus` takes only text.
+    let (text, raw): (String, Vec<u8>) = match slots[0] {
+        Some(Value::Str(t)) => (t.to_string(), t.as_bytes().to_vec()),
+        Some(Value::Bytes(b)) if func != "unquote_plus" => {
+            if quoting && !matches!(slots[2], None | Some(Value::None)) {
+                return outside("of bytes with an encoding");
+            }
+            (String::from_utf8_lossy(b).into_owned(), b.to_vec())
+        }
+        _ => return outside("of a value that is not a str"),
+    };
+    let is_bytes = matches!(slots[0], Some(Value::Bytes(_)));
+    let at = |name: &str| names.iter().position(|n| *n == name).and_then(|i| slots[i]);
+    let utf8 = |v: Option<&Value>| match v {
+        None | Some(Value::None) => true,
+        Some(Value::Str(e)) => {
+            matches!(
+                e.to_ascii_lowercase().replace('_', "-").as_str(),
+                "utf-8" | "utf8"
+            )
+        }
+        _ => false,
+    };
+    if !utf8(at("encoding")) {
+        return outside("with another encoding");
+    }
+    if quoting {
+        if !matches!(at("errors"), None | Some(Value::None)) {
+            return outside("with an errors argument");
+        }
+        let plus = func == "quote_plus";
+        let mut safe = match at("safe") {
+            None if plus => String::new(),
+            None => "/".to_owned(),
+            Some(Value::Str(s)) => s.to_string(),
+            Some(_) => return outside("with a safe argument that is not a str"),
+        };
+        if plus && raw.contains(&b' ') {
+            safe.push(' ');
+        }
+        let mut out = String::with_capacity(raw.len());
+        for &b in &raw {
+            if b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'.' | b'-' | b'~')
+                || (b.is_ascii() && safe.as_bytes().contains(&b))
+            {
+                out.push(if plus && b == b' ' { '+' } else { b as char });
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        return Ok(Value::str(&out));
+    }
+    if !matches!(at("errors"), None | Some(Value::None))
+        && !matches!(at("errors"), Some(Value::Str(e)) if &**e == "replace")
+    {
+        return outside("with an errors argument");
+    }
+    let text = if func == "unquote_plus" {
+        text.replace('+', " ")
+    } else {
+        text.to_string()
+    };
+    // Runs of ASCII are percent-decoded and decoded as UTF-8; other
+    // characters stay as they are.
+    let mut out = String::with_capacity(text.len());
+    let mut run: Vec<u8> = Vec::new();
+    let flush = |run: &mut Vec<u8>, out: &mut String| {
+        let mut bytes = Vec::with_capacity(run.len());
+        let mut i = 0;
+        while i < run.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if run[i] == b'%'
+                && i + 2 < run.len()
+                && let (Some(h), Some(l)) = (hex(run[i + 1]), hex(run[i + 2]))
+            {
+                bytes.push((h * 16 + l) as u8);
+                i += 3;
+            } else {
+                bytes.push(run[i]);
+                i += 1;
+            }
+        }
+        out.push_str(&String::from_utf8_lossy(&bytes));
+        run.clear();
+    };
+    if is_bytes {
+        // Bytes are percent-decoded whole, then decoded.
+        let mut run = raw;
+        flush(&mut run, &mut out);
+        return Ok(Value::str(&out));
+    }
+    for c in text.chars() {
+        if c.is_ascii() {
+            run.push(c as u8);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    Ok(Value::str(&out))
+}
+
 /// `urlsplit`, `urlparse`, `urlunsplit` and `urlunparse` of str values, as
 /// CPython 3.13 computes them. `Ok(Err(why))` for a call the evaluator does
 /// not compute.
@@ -3092,6 +3237,9 @@ fn url_call(func: &str, args: &[Value], kwargs: &[(String, Value)]) -> R<Result<
             "urllib.parse.{func}() {what} is outside the simulation subset"
         )))
     };
+    if matches!(func, "quote" | "quote_plus" | "unquote" | "unquote_plus") {
+        return Ok(percent_call(func, args, kwargs));
+    }
     if matches!(func, "urlunsplit" | "urlunparse") {
         let n = if func == "urlunsplit" { 5 } else { 6 };
         let [parts] = args else {

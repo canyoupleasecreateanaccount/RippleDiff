@@ -51,20 +51,30 @@ From the full rerun after 0.8.0, largest first:
 - [ ] UNKNOWN: functions that return a closure whose code changed (13,200
       cases in 209 runs): call both closures with the same generated
       arguments.
-- [ ] Module-level definitions chosen at import time (`if
+- [x] Module-level definitions chosen at import time (`if
       os.getenv(...): def f(...)` / `else:`) give several call targets
-      (uwsm's `main`, 64 cases).
-- [ ] Explore gives the many `str` parameters of a large function the
+      (uwsm's `main`, 64 cases). Done for tests that read the
+      environment or the platform directly; a test on a class attribute
+      computed from the environment (uwsm 5d216ec4's `DebugFlag.debug`)
+      still gives two targets.
+- [x] Explore gives the many `str` parameters of a large function the
       same first candidate (guillaumemeyer's `rewrite`); vary it by the
-      values each parameter is compared with.
-- [ ] Inputs hold the parameters of both versions, so a renamed parameter
-      lands in the other version's `**kwargs` (rlm's `PrimeREPL`).
-- [ ] `PurePosixPath.parts` and the other `pathlib` items of BACKLOG
+      values each parameter is compared with. `rewrite` now has 12
+      changed cases.
+- [x] Inputs hold the parameters of both versions, so a renamed parameter
+      lands in the other version's `**kwargs` (rlm's `PrimeREPL`). Kept
+      as it is: a caller that passes the new name does reach the old
+      version's `**kwargs`.
+- [x] `PurePosixPath.parts` and the other `pathlib` items of BACKLOG
       (claude-obsidian; PocketFlow's stubs about a `Path` of known text).
+      Pure paths of known text are computed; a path is never None and
+      always true; Explore tries `wiki/page.md`-like inputs for code that
+      makes paths; `os.path.expanduser("~...")` is an outside value.
 - [ ] Real findings still lost since 0.8.0: python-lsp-server's
-      `m_initialize` (a question about `bool(unquote(...))`),
-      watermarks-remover's `rewrite` (checks its base URL before using
-      it), stocking-texture-tool's `export` (left the sampled cases).
+      `m_initialize` (`unquote` is computed now; next it stops at
+      `pkg_resources.iter_entry_points()` having items, a question
+      Explore leaves unanswered), stocking-texture-tool's `export` (left
+      the sampled cases). Watermarks-remover's `rewrite` is found again.
 - [ ] Precision: 20 findings that differ only for made-up values remain
       (13 low, 7 medium). Decide whether `summary.md` and `--strict` hide
       low-confidence findings by default.

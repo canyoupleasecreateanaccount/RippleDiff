@@ -28,6 +28,7 @@ use ruff_text_size::{Ranged, TextRange};
 mod asyncprim;
 mod iobuf;
 mod matching;
+mod pathlib;
 mod re_calls;
 mod signature;
 mod stdlib;
@@ -391,6 +392,9 @@ pub struct Interp<'s> {
     unknown_calls: Vec<String>,
     /// How often each origin outside the analyzed code was called.
     external_calls: HashMap<String, u32>,
+    /// Values from outside the analyzed code that are `pathlib` paths, by
+    /// their class: see [`PathInfo`].
+    paths: HashMap<String, PathInfo>,
     /// Callees outside the analyzed code that returned an external value.
     external_origins: Vec<String>,
     /// Names from outside the analyzed code read in this run: one value per name.
@@ -1586,6 +1590,7 @@ impl<'s> Interp<'s> {
             depth_now: 0,
             unknown_calls: Vec::new(),
             external_calls: HashMap::new(),
+            paths: HashMap::new(),
             external_origins: Vec::new(),
             external_names: HashMap::new(),
             external_log: Vec::new(),
@@ -1949,6 +1954,93 @@ impl<'s> Interp<'s> {
         self.external_call_as(origin, origin, None, args, kwargs)
     }
 
+    /// The path `v` stands for, when it is a `pathlib` path.
+    fn path_info(&self, v: &Value) -> Option<&PathInfo> {
+        match v {
+            Value::Object(o) if value::is_external(&o.class) => self.paths.get(&o.class),
+            _ => None,
+        }
+    }
+
+    /// The text of the path `v`, when it is a path whose text is known.
+    fn path_text(&self, v: &Value) -> Option<String> {
+        self.path_info(v).and_then(|p| p.text.clone())
+    }
+
+    /// Records that the external value `v` is a path.
+    fn note_path(&mut self, v: &Val, text: Option<String>, pure: bool) {
+        if let Some(Value::Object(o)) = v
+            && value::is_external(&o.class)
+        {
+            self.paths.insert(o.class.clone(), PathInfo { text, pure });
+        }
+    }
+
+    /// A method of a path whose result only depends on the texts of the
+    /// path and of its arguments (`p.with_suffix(".md")`, `p.as_posix()`).
+    fn path_method(
+        &mut self,
+        o: &value::Object,
+        method: &str,
+        args: &[Val],
+        kwargs: &[(String, Val)],
+    ) -> Option<R<Val>> {
+        let info = self.paths.get(&o.class)?.clone();
+        let text = info.text.clone()?;
+        if !kwargs.is_empty() {
+            return None;
+        }
+        let vals: Vec<&Value> = args.iter().map(Option::as_ref).collect::<Option<_>>()?;
+        let known = |v: &Value| self.path_text(v);
+        let texts = pathlib::segments(vals.iter().copied(), &known)?;
+        let call = pathlib::method(&text, method, &texts, info.class_name())?;
+        Some(match call {
+            pathlib::Call::Text(t) => Ok(Some(Value::str(&t))),
+            pathlib::Call::Bool(b) => Ok(Some(Value::Bool(b))),
+            pathlib::Call::Raise(exc, msg) => Err(Abort::Raise {
+                exc: exc.into(),
+                msg,
+            }),
+            pathlib::Call::Path(p) => {
+                let r = self.external_on(o, &format!(".{method}"), args, kwargs);
+                self.note_path(&r, Some(p), info.pure);
+                Ok(r)
+            }
+        })
+    }
+
+    /// Attribute `attr` of a path that only depends on its text (`name`,
+    /// `suffix`, `parent`...). `None` for another attribute.
+    fn path_attribute(&mut self, o: &value::Object, attr: &str) -> Option<Val> {
+        let info = self.paths.get(&o.class)?.clone();
+        let read = match info.text.as_deref() {
+            Some(t) => pathlib::attribute(t, attr)?,
+            // The parent of a path whose text is not known is a path too.
+            None if attr == "parent" => pathlib::Read::Path(String::new()),
+            None => return None,
+        };
+        Some(match read {
+            pathlib::Read::Text(t) => Some(Value::str(&t)),
+            pathlib::Read::Parts(parts) => {
+                let items: Vec<Value> = parts.iter().map(|p| Value::str(p)).collect();
+                if attr == "parts" {
+                    Some(Value::tuple(items))
+                } else {
+                    Some(Value::list(items))
+                }
+            }
+            pathlib::Read::Path(p) => {
+                let child = o.grow(attr)?;
+                let child = Some(child);
+                self.note_path(&child, info.text.is_some().then_some(p), info.pure);
+                if let Some(c) = &child {
+                    self.external_seen(c);
+                }
+                child
+            }
+        })
+    }
+
     /// A call of an external value or of one of its methods (`suffix` is
     /// empty or `.method`).
     fn external_on(
@@ -1971,7 +2063,67 @@ impl<'s> Interp<'s> {
             (None, Some(w)) => Some(w),
             (Some(kept), Some(w)) => Some(Value::tuple(vec![kept, w])),
         };
-        self.external_call_as(&shown, &name, inherited, args, kwargs)
+        let result = self.external_call_as(&shown, &name, inherited, args, kwargs);
+        self.note_path_call(o, suffix, &result);
+        result
+    }
+
+    /// Records the path a path's method makes whose text is not computed
+    /// here (`p.resolve()`).
+    fn note_path_call(&mut self, o: &value::Object, suffix: &str, result: &Val) {
+        let label = value::placeholder_label(&o.class);
+        if suffix.is_empty() || pathlib::FROM_SYSTEM.contains(&format!("{label}{suffix}").as_str())
+        {
+            // Recorded by `external_call_as`.
+            return;
+        }
+        let Some(info) = self.paths.get(&o.class).cloned() else {
+            return;
+        };
+        let method = suffix.strip_prefix('.').unwrap_or("");
+        if pathlib::SYSTEM_PATH_METHODS.contains(&method)
+            || matches!(
+                method,
+                "joinpath" | "with_name" | "with_stem" | "with_suffix" | "relative_to"
+            )
+        {
+            // Unless `path_method` computed it already.
+            if let Some(Value::Object(r)) = result
+                && !self.paths.contains_key(&r.class)
+            {
+                self.note_path(result, None, info.pure);
+            }
+        }
+    }
+
+    /// Records the path a call of a path class makes (`shown` is
+    /// `pathlib.Path`...), or that the working or home directory gives.
+    fn note_path_class_call(
+        &mut self,
+        shown: &str,
+        args: &[Val],
+        kwargs: &[(String, Val)],
+        result: &Val,
+    ) {
+        if pathlib::CONSTRUCTORS.contains(&shown) {
+            // `Path(5)` raises in CPython: only texts and paths.
+            let fits = |a: &Val| match a {
+                Some(Value::Str(_)) => true,
+                Some(Value::Object(x)) => value::is_external(&x.class),
+                _ => false,
+            };
+            if !kwargs.is_empty() || !args.iter().all(fits) {
+                return;
+            }
+            let vals: Option<Vec<&Value>> = args.iter().map(Option::as_ref).collect();
+            let known = |v: &Value| self.path_text(v);
+            let text = vals
+                .and_then(|v| pathlib::segments(v, &known))
+                .map(|s| pathlib::from_segments(&s));
+            self.note_path(result, text, shown.contains("Pure"));
+        } else if pathlib::FROM_SYSTEM.contains(&shown) {
+            self.note_path(result, None, false);
+        }
     }
 
     /// `shown` is the origin with the arguments of earlier calls, `name`
@@ -2031,7 +2183,11 @@ impl<'s> Interp<'s> {
             value::set_opaque_args(&result, kept);
         }
         self.external_seen(&result);
-        Some(result)
+        let result = Some(result);
+        if shown.starts_with("pathlib.") {
+            self.note_path_class_call(shown, args, kwargs, &result);
+        }
+        result
     }
 
     /// The text of values from outside the analyzed code: `str(x)`,
@@ -3126,6 +3282,62 @@ impl<'s> Interp<'s> {
         Ok(())
     }
 
+    /// A comparison with a path (`p == q`, `p is None`): two paths whose
+    /// texts are known compare by their parts; a path is never equal to,
+    /// nor the same object as, a plain value. `None` when it is a question.
+    fn path_compare(&self, op: ast::CmpOp, l: &Value, r: &Value) -> Option<Flow> {
+        let (lp, rp) = (self.path_info(l), self.path_info(r));
+        let negate = matches!(op, ast::CmpOp::NotEq | ast::CmpOp::IsNot);
+        let equality = matches!(
+            op,
+            ast::CmpOp::Eq | ast::CmpOp::NotEq | ast::CmpOp::Is | ast::CmpOp::IsNot
+        );
+        match (lp, rp) {
+            (Some(a), Some(b)) => {
+                let (Some(x), Some(y)) = (&a.text, &b.text) else {
+                    return None;
+                };
+                // Two path objects: `is` holds only for the same one.
+                if matches!(op, ast::CmpOp::Is | ast::CmpOp::IsNot) {
+                    return Some(Flow::Value(Value::Bool(negate)));
+                }
+                let parts = |t: &str| match pathlib::attribute(t, "parts") {
+                    Some(pathlib::Read::Parts(p)) => p,
+                    _ => Vec::new(),
+                };
+                let order = parts(x).cmp(&parts(y));
+                let answer = match op {
+                    ast::CmpOp::Eq => order.is_eq(),
+                    ast::CmpOp::NotEq => order.is_ne(),
+                    ast::CmpOp::Lt => order.is_lt(),
+                    ast::CmpOp::LtE => order.is_le(),
+                    ast::CmpOp::Gt => order.is_gt(),
+                    ast::CmpOp::GtE => order.is_ge(),
+                    _ => return None,
+                };
+                Some(Flow::Value(Value::Bool(answer)))
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                let other = if lp.is_some() { r } else { l };
+                let plain = matches!(
+                    other,
+                    Value::None
+                        | Value::Bool(_)
+                        | Value::Int(_)
+                        | Value::BigInt(_)
+                        | Value::Float(_)
+                        | Value::Str(_)
+                        | Value::Tuple(_)
+                        | Value::List(_)
+                        | Value::Dict(_)
+                        | Value::Set(..)
+                );
+                (equality && plain).then(|| Flow::Value(Value::Bool(negate)))
+            }
+            (None, None) => None,
+        }
+    }
+
     /// A comparison with a value from outside the analyzed code: the same
     /// object is itself; otherwise a question, when the other side is a
     /// plain value that can be written down.
@@ -3197,6 +3409,9 @@ impl<'s> Interp<'s> {
                     "ordering a value from outside the analyzed code against itself".into(),
                 ),
             };
+        }
+        if let Some(answer) = self.path_compare(op, l, r) {
+            return answer;
         }
         let (Some(a), Some(b)) = (text(l), text(r)) else {
             return Flow::Unknown(
@@ -6342,6 +6557,25 @@ impl<'s> Interp<'s> {
         // values (`Path(p) / "data"`, `arr * 2`): not known, but the same
         // operator on the same values gives the same value.
         let outside = |v: &Value| matches!(v, Value::Object(o) if value::is_external(&o.class));
+        // `path / "x"` and `"x" / path`: a path, whose text is known when
+        // both sides' are.
+        if op == Operator::Div
+            && let Some(info) = self.path_info(&l).or_else(|| self.path_info(&r)).cloned()
+            && (matches!(l, Value::Str(_)) || outside(&l))
+            && (matches!(r, Value::Str(_)) || outside(&r))
+        {
+            let text = |v: &Value| match v {
+                Value::Str(s) => Some(s.to_string()),
+                other => self.path_text(other),
+            };
+            let joined = match (text(&l), text(&r)) {
+                (Some(a), Some(b)) => Some(pathlib::join(&a, &b)),
+                _ => None,
+            };
+            let result = self.external_operator("/", l, r);
+            self.note_path(&result, joined, info.pure);
+            return Ok(result);
+        }
         if (outside(&l) || outside(&r))
             && plain_operand(&l)
             && plain_operand(&r)
@@ -7219,6 +7453,9 @@ impl<'s> Interp<'s> {
                         )) {
                             return Ok(Some(Value::Int(code)));
                         }
+                        if let Some(v) = self.path_attribute(o, attr) {
+                            return Ok(v);
+                        }
                         return Ok(match o.grow(attr) {
                             Some(v) => {
                                 self.external_seen(&v);
@@ -7261,6 +7498,11 @@ impl<'s> Interp<'s> {
                             exc: "AttributeError".into(),
                             msg: format!("'_thread._local' object has no attribute '{attr}'"),
                         });
+                    }
+                    // `writer(log.debug)`: a logging method held in a value
+                    // logs nothing the run follows, as when called.
+                    if o.class == "logging.Logger" && LOGGER_NOOPS.contains(&attr) {
+                        return Ok(Some(builtin_func(&format!("logging.Logger.{attr}"))));
                     }
                     if is_opaque_stdlib_object(&o.class) {
                         return Ok(self.unknown(format!(
@@ -8501,6 +8743,10 @@ impl<'s> Interp<'s> {
     /// The truth of a value, calling `__bool__` or `__len__` of objects.
     fn truth_value(&mut self, v: Val) -> R<Val> {
         let Some(v) = v else { return Ok(None) };
+        // A path is always true.
+        if self.path_info(&v).is_some() {
+            return Ok(Some(Value::Bool(true)));
+        }
         if let Value::Object(o) = &v
             && value::is_external(&o.class)
         {
@@ -9136,6 +9382,15 @@ impl<'s> Interp<'s> {
             self.unknown("the text of an object with an unknown attribute is not known");
             return Ok(None);
         }
+        if let Some(info) = self.path_info(v)
+            && let Some(text) = &info.text
+        {
+            return Ok(Some(if repr {
+                format!("{}({})", info.class_name(), Value::str(text))
+            } else {
+                text.clone()
+            }));
+        }
         // CPython shows functions, generators and coroutines with their
         // address, which is not reproducible.
         if value::text_from_external(v) {
@@ -9766,6 +10021,9 @@ impl<'s> Interp<'s> {
                 self.call_lambda(func, args, kwargs, depth)
             }
             // A builtin function held in a value (`key=len`, `map(str.strip, xs)`).
+            Value::Func(func) if func.symbol.starts_with("<builtin>.logging.Logger.") => {
+                Ok(Some(Value::None))
+            }
             Value::Func(func) if func.symbol.starts_with("<builtin>.") => {
                 if args.iter().any(Option::is_none) {
                     return Ok(None);
@@ -12268,6 +12526,9 @@ impl<'s> Interp<'s> {
                     Ok(Some(Value::Int(self.iterate(v).map_or(0, |m| m.len() as i64))))
                 }
                 ("len", [v]) => self.flow(value::length(v)),
+                ("str" | "repr", [v]) if self.path_text(v).is_some() => {
+                    Ok(self.str_of(v, builtin == "repr")?.map(|t| Value::str(&t)))
+                }
                 ("str" | "repr", [v]) if value::text_from_external(v) => {
                     Ok(self.external_text(builtin, vec![v.clone()]))
                 }
@@ -13132,6 +13393,21 @@ impl<'s> Interp<'s> {
                         let Some(v) = self.eval(f, &i.expression, depth)? else {
                             return Ok(None);
                         };
+                        // `f"{path}"` and `f"{path!s}"`: its text (a format
+                        // spec raises in CPython).
+                        let v = match self.path_text(&v) {
+                            Some(t)
+                                if i.debug_text.is_none()
+                                    && spec.is_empty()
+                                    && matches!(
+                                        i.conversion,
+                                        ast::ConversionFlag::None | ast::ConversionFlag::Str
+                                    ) =>
+                            {
+                                Value::str(&t)
+                            }
+                            _ => v,
+                        };
                         if value::text_from_external(&v) {
                             if !out.is_empty() {
                                 pieces.push(Value::str(&std::mem::take(&mut out)));
@@ -13362,6 +13638,60 @@ impl<'s> Interp<'s> {
     /// once (`if PY2: def f... else: def f...`, or simply redefined), and
     /// the Python 3 module of a compatibility import (`urlparse` beside
     /// `urllib.parse.urlparse`).
+    /// Definitions of one name in the branches of one module-level `if`
+    /// whose test reads only the environment or the platform (`if
+    /// os.getenv("DEBUG"): def log(...)` / `else: def log(...)`): the one
+    /// the import binds on Linux with those variables unset, and a note
+    /// that says so.
+    fn import_choice(&self, targets: &[String]) -> Option<(String, String)> {
+        let mut stmt: Option<&ast::StmtIf> = None;
+        let mut placed: Vec<(usize, &String)> = Vec::new();
+        for x in targets {
+            let (def, _, m) = self.snap.function(x)?;
+            let s = m.ast.body.iter().find_map(|st| match st {
+                Stmt::If(s) if s.range.contains_range(def.range) => Some(s),
+                _ => None,
+            })?;
+            if stmt.is_some_and(|prev| !std::ptr::eq(prev, s)) {
+                return None;
+            }
+            stmt = Some(s);
+            let direct = |body: &[Stmt]| {
+                body.iter()
+                    .any(|st| matches!(st, Stmt::FunctionDef(d) if std::ptr::eq(d, def)))
+            };
+            let clause = if direct(&s.body) {
+                0
+            } else {
+                1 + s.elif_else_clauses.iter().position(|c| direct(&c.body))?
+            };
+            placed.push((clause, x));
+        }
+        let s = stmt?;
+        let taken = if super::import_env_truth(&s.test)? {
+            0
+        } else {
+            let mut taken = None;
+            for (i, c) in s.elif_else_clauses.iter().enumerate() {
+                let runs = match &c.test {
+                    None => true,
+                    Some(t) => super::import_env_truth(t)?,
+                };
+                if runs {
+                    taken = Some(i + 1);
+                    break;
+                }
+            }
+            taken?
+        };
+        let (_, one) = placed.iter().find(|(c, _)| *c == taken)?;
+        let note = format!(
+            "{} is defined in the branches of an `if` that reads the environment or the platform at import: the definition for Linux with those environment variables unset is called",
+            target_name(one)
+        );
+        Some(((*one).clone(), note))
+    }
+
     fn narrow_targets(
         &self,
         f: &Frame<'s>,
@@ -14051,6 +14381,21 @@ impl<'s> Interp<'s> {
                 return Ok(None);
             }
             let args: Vec<Value> = args.into_iter().flatten().collect();
+            // `os.path.join(path, "x")`: a path whose text is known is
+            // that text there.
+            let args: Vec<Value> = if name.starts_with("os.path.")
+                || name.starts_with("posixpath.")
+                || name == "os.fspath"
+            {
+                args.into_iter()
+                    .map(|a| match self.path_text(&a) {
+                        Some(t) => Value::str(&t),
+                        None => a,
+                    })
+                    .collect()
+            } else {
+                args
+            };
             // Paths and escapes of text from outside the analyzed code: a
             // value named by the call, like the text of such values.
             let outside = |v: &Value| matches!(v, Value::Object(o) if value::is_external(&o.class));
@@ -14287,6 +14632,11 @@ impl<'s> Interp<'s> {
                         let named = format!("{}.{method}", value::question_label(o));
                         let pieces = args.iter().flatten().cloned().collect();
                         Ok(self.external_text_as(&shown, &named, pieces))
+                    }
+                    None if value::is_placeholder(&o.class)
+                        && let Some(r) = self.path_method(o, method, &args, &kwargs) =>
+                    {
+                        r
                     }
                     None if value::is_placeholder(&o.class) => {
                         // The names a stub can replace this call under.
@@ -14803,6 +15153,14 @@ impl<'s> Interp<'s> {
         };
         let targets = if targets.len() > 1 {
             self.narrow_targets(f, call, targets)
+        } else {
+            targets
+        };
+        let targets = if targets.len() > 1
+            && let Some((one, note)) = self.import_choice(&targets)
+        {
+            self.notes.insert(note);
+            vec![one]
         } else {
             targets
         };
@@ -18595,6 +18953,26 @@ fn assigned_value(body: Vec<&Stmt>, range: TextRange) -> Option<&Expr> {
 /// take as the other operand: a scalar, an external value or a tuple or
 /// set of these (not a list, dict or object of the analyzed code, whose
 /// own methods may apply).
+/// A `pathlib` path the run made (`Path(p)`, `p / "x"`, `p.parent`): a
+/// value from outside the analyzed code, so that what reads the file
+/// system stays a question, with the text of the path when it is known.
+#[derive(Clone)]
+struct PathInfo {
+    text: Option<String>,
+    /// `PurePosixPath` rather than `PosixPath`.
+    pure: bool,
+}
+
+impl PathInfo {
+    fn class_name(&self) -> &'static str {
+        if self.pure {
+            "PurePosixPath"
+        } else {
+            "PosixPath"
+        }
+    }
+}
+
 fn plain_operand(v: &Value) -> bool {
     match v {
         Value::None

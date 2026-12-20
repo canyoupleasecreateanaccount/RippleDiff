@@ -13417,6 +13417,81 @@ fn explore_counts_a_branch_the_input_decides_before_different_outside_calls() {
     assert!(texture.iter().all(|c| c["error_changed"] == true), "{e:#}");
 }
 
+/// A loop that checks each key of a dict from outside the analyzed code
+/// (`if key in data:` for every default) asks one question per key: one
+/// answer for the whole family ("every key is there", "none is") settles
+/// the run, where one question per round never reached the last key
+/// (cfnb `load_config`).
+#[test]
+fn explore_answers_a_family_of_membership_questions_at_once() {
+    let keys: Vec<String> = (1..=30).map(|i| format!("\"k{i:02}\": {i}")).collect();
+    let before = format!(
+        "import json\n\nDEFAULTS = {{{}}}\n\n\ndef load_config(path):\n    with open(path) as fh:\n        data = json.load(fh)\n    cfg = {{}}\n    for key, default in DEFAULTS.items():\n        if key in data:\n            cfg[key] = data[key]\n        else:\n            cfg[key] = default\n    return cfg\n",
+        keys.join(", ")
+    );
+    let after = before.replace("\"k30\": 30", "\"k30\": 31");
+    let data = explore_files(&[("m.py", &before, &after)]);
+    let e = exploration(&data, "m.load_config");
+    assert_eq!(e["counts"]["unknown"], 0, "{e:#}");
+    let cases = e["cases"].as_array().unwrap();
+    let family = |c: &Value, answer: &str| c["stubs"]["?* in json.load()#1"]["repr"] == answer;
+    // With no key in the file, the new default is returned.
+    assert!(
+        cases
+            .iter()
+            .any(|c| family(c, "False") && c["output_changed"] == true),
+        "{e:#}"
+    );
+    // With every key in the file, the defaults are not read.
+    assert!(
+        cases
+            .iter()
+            .filter(|c| family(c, "True"))
+            .all(|c| c["output_changed"] == false),
+        "{e:#}"
+    );
+}
+
+/// A `for` over a display that spreads a value from outside (`for folder
+/// in (here, *here.parents)`) follows it as iteration does: a question
+/// decides whether it has items (factoid `find_root`).
+#[test]
+fn explore_follows_a_loop_over_a_display_spreading_an_outside_value() {
+    let before = "from pathlib import Path\n\n\ndef find_root(marker: str):\n    here = Path.cwd().resolve()\n    for folder in (here, *here.parents):\n        if (folder / marker).is_file():\n            return folder\n    return None\n";
+    let after = before.replace("    return None", "    return False");
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.find_root");
+    assert_eq!(e["counts"]["unknown"], 0, "{e:#}");
+    assert!(e["counts"]["output_changed"].as_u64().unwrap() > 0, "{e:#}");
+    assert!(
+        e["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["stubs"]["?pathlib.Path.cwd()#1.resolve()#1.parents has items"].is_object()),
+        "{e:#}"
+    );
+}
+
+/// Code that runs at import (`CFG = load_config()` looping over a changed
+/// dict of defaults) is not a branch of the functions that read its
+/// result: only the function's own conditions are compared.
+#[test]
+fn explore_does_not_count_import_time_conditions_as_branches() {
+    let before = "DEFAULTS = {\"a\": 1, \"b\": 5}\n\n\ndef load_config():\n    cfg = {}\n    for key, value in DEFAULTS.items():\n        if value > 1:\n            cfg[key] = value\n    return cfg\n\n\nCFG = load_config()\n\n\ndef limit(n: int):\n    return min(n, CFG.get(\"b\", 0))\n";
+    let after = before
+        .replace("\"b\": 5}", "\"b\": 5, \"c\": 0}")
+        .replace("min(n, CFG.get(\"b\", 0))", "min(CFG.get(\"b\", 0), n)");
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.limit");
+    assert_eq!(e["counts"]["unknown"], 0, "{e:#}");
+    assert_eq!(e["counts"]["branch_changed"], 0, "{e:#}");
+    assert!(e["counts"]["same"].as_u64().unwrap() > 0, "{e:#}");
+    // Called by the function, its conditions are the function's own.
+    let e = exploration(&data, "m.load_config");
+    assert!(e["counts"]["branch_changed"].as_u64().unwrap() > 0, "{e:#}");
+}
+
 /// A function defined in both branches of a module-level `if` that reads
 /// the environment at import (`if int(os.getenv("DEBUG", "0")) > 0:`) is
 /// the definition for Linux with the variable unset, with a note, instead

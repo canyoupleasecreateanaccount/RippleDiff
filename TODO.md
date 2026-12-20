@@ -47,7 +47,19 @@ From the full rerun after 0.8.0, largest first:
       left).
 - [ ] UNKNOWN: callees that stop at a branch on an unknown value (first
       cause of 56,700 cases), mostly questions about outside values
-      Explore did not answer within its budget.
+      Explore did not answer within its budget. Done so far: questions
+      that differ only in a plain value (`'K' in cfg` for each key a loop
+      checks, `x == 'a'` / `x == 'b'`) are also asked as one family
+      ("every key is there") once two of them come up (cfnb: unknown
+      cases 498 to 134 and 394 to 146); conditions run at import (`CFG =
+      load_config()`) no longer count as branches of the functions that
+      read the result; a `for` over `(here, *here.parents)` follows the
+      outside value as iteration does (factoid: 801 to 607); the round
+      Explore keeps at the end is the one with the smaller share of
+      unknown cases (stocking's `destination` kept its first round,
+      5 unknown, over a last round that settled all 54 cases). Left: the
+      long question chains of python-lsp-server's `m_initialize`
+      (pluggy), and `bool(...)` of outside values (22,600 cases).
 - [ ] UNKNOWN: functions that return a closure whose code changed (13,200
       cases in 209 runs): call both closures with the same generated
       arguments.
@@ -73,8 +85,11 @@ From the full rerun after 0.8.0, largest first:
 - [ ] Real findings still lost since 0.8.0: python-lsp-server's
       `m_initialize` (`unquote` is computed now; next it stops at
       `pkg_resources.iter_entry_points()` having items, a question
-      Explore leaves unanswered). Found again: watermarks-remover's
-      `rewrite`, and stocking-texture-tool's `export` (the items of a
+      Explore leaves unanswered: answered, the cases stop at the next
+      questions about pluggy's results, and a round with the question
+      alone settles fewer cases, 36 of 64 against 44). Found again:
+      watermarks-remover's `rewrite`, and stocking-texture-tool's
+      `export` (the items of a
       module constant a parameter is looked up in are tried for it; a
       branch the input decides before the versions call different
       outside functions is a branch change, no longer unknown).

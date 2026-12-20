@@ -3253,7 +3253,12 @@ fn explore_unguarded(
     }
     if let Some(t) = top {
         let settled = |e: &Exploration| e.cases.len() - e.counts.unknown as usize;
-        if settled(&t) > settled(&best) {
+        // Rounds sample different numbers of combinations: the share of
+        // unknown cases decides, then the number settled (a last round
+        // that settles every case it ran is kept).
+        let unknown_share = |e: &Exploration| (e.counts.unknown as usize, e.cases.len().max(1));
+        let ((tu, tn), (bu, bn)) = (unknown_share(&t), unknown_share(&best));
+        if tu * bn < bu * tn || (tu * bn == bu * tn && settled(&t) > settled(&best)) {
             left.extend(std::mem::replace(&mut best, t).cases);
         } else {
             left.extend(t.cases);

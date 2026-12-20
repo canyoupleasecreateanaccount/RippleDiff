@@ -424,6 +424,10 @@ pub struct Interp<'s> {
     ids: Vec<Value>,
     /// Questions about external values no stub answered (`?bool(x.ok)`).
     questions: Vec<String>,
+    /// The questions asked of each family (see `external_compare`): a
+    /// family becomes a question of its own once two of its members are
+    /// asked.
+    family_members: HashMap<String, Vec<String>>,
     /// See [`RunResult::questions`].
     answered: Vec<(String, Vec<String>)>,
     /// See [`RunResult::facts`].
@@ -477,6 +481,15 @@ pub struct Interp<'s> {
     module_reasons: HashMap<String, String>,
     /// Module names whose expression is being computed (cycle guard).
     module_init: std::collections::HashSet<String>,
+    /// Above 0 while code that runs at import time is computed (a
+    /// module-level `cfg = load_config()`, a class-level name, a default
+    /// made by a call): its cells and the functions it enters belong to
+    /// the import, not to the run's own branches.
+    importing: u32,
+    /// Set while the iterable of a `for` that is a display with `*xs`
+    /// (`for d in (here, *here.parents)`) is computed: a value from
+    /// outside spreads there as iteration follows it.
+    loop_spread: bool,
     /// Names each module binds at its top level (None: it may bind names
     /// dynamically), by module path.
     module_names: HashMap<String, Option<std::sync::Arc<std::collections::HashSet<String>>>>,
@@ -829,6 +842,13 @@ impl<'s> Interp<'s> {
     /// `global` (from its initial value) or a module-level object (built
     /// once per run). `None` when the symbol is neither.
     fn module_value(&mut self, full: &str, depth: usize) -> R<Option<Val>> {
+        self.importing += 1;
+        let r = self.module_value_at_import(full, depth);
+        self.importing -= 1;
+        r
+    }
+
+    fn module_value_at_import(&mut self, full: &str, depth: usize) -> R<Option<Val>> {
         if let Some(v) = self.module_state.get(full).cloned() {
             if v.is_none()
                 && let Some(r) = self.module_reasons.get(full).cloned()
@@ -1081,6 +1101,19 @@ impl<'s> Interp<'s> {
     /// kept. `None` when the class has no such name. Read through an
     /// instance, a function would be bound to it: that is not modeled.
     fn class_expr_value(
+        &mut self,
+        class: &str,
+        name: &str,
+        instance: bool,
+        depth: usize,
+    ) -> R<Option<Val>> {
+        self.importing += 1;
+        let r = self.class_expr_value_at_import(class, name, instance, depth);
+        self.importing -= 1;
+        r
+    }
+
+    fn class_expr_value_at_import(
         &mut self,
         class: &str,
         name: &str,
@@ -1369,12 +1402,15 @@ impl<'s> Interp<'s> {
             .iter()
             .map(|k| Some((k.arg.as_ref()?.id.to_string(), Some(literal(&k.value)?))))
             .collect::<Option<_>>()?;
-        let made = match self.call_value(
+        self.importing += 1;
+        let made = self.call_value(
             &Value::Class(class.as_str().into()),
             args,
             kwargs,
             depth + 1,
-        ) {
+        );
+        self.importing -= 1;
+        let made = match made {
             Ok(Some(v)) => Some(v),
             _ => None,
         };
@@ -1440,6 +1476,20 @@ impl<'s> Interp<'s> {
     /// may read its maker's names, and a method's may read names its class
     /// body binds.
     fn expr_default(
+        &mut self,
+        f: &Frame<'s>,
+        d: &Expr,
+        symbol: &str,
+        name: &str,
+        depth: usize,
+    ) -> R<Result<Option<Value>, String>> {
+        self.importing += 1;
+        let r = self.expr_default_at_import(f, d, symbol, name, depth);
+        self.importing -= 1;
+        r
+    }
+
+    fn expr_default_at_import(
         &mut self,
         f: &Frame<'s>,
         d: &Expr,
@@ -1608,6 +1658,7 @@ impl<'s> Interp<'s> {
             external_log_full: false,
             ids: Vec::new(),
             questions: Vec::new(),
+            family_members: HashMap::new(),
             answered: Vec::new(),
             facts: Vec::new(),
             known_equal: HashMap::new(),
@@ -1628,6 +1679,8 @@ impl<'s> Interp<'s> {
             call_defaults: HashMap::new(),
             module_reasons: HashMap::new(),
             module_init: Default::default(),
+            importing: 0,
+            loop_spread: false,
             module_names: HashMap::new(),
             cell_store: Vec::new(),
             cell_bound: Vec::new(),
@@ -3109,6 +3162,47 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// [`Interp::decide`] for a question of a family (see
+    /// `external_compare`): a stub for the question itself answers it,
+    /// then one for the whole family (or for the same family about an
+    /// earlier call). Unanswered, the question is listed, and the family
+    /// too once two of its questions were asked.
+    fn decide_in(
+        &mut self,
+        about: &[String],
+        question: &str,
+        family: Option<&str>,
+    ) -> Option<bool> {
+        let Some(family) = family else {
+            return self.decide(about, question);
+        };
+        let members = self.family_members.entry(family.to_owned()).or_default();
+        if !members.iter().any(|m| m == question) && members.len() < 2 {
+            members.push(question.to_owned());
+        }
+        let several = members.len() > 1;
+        let key = format!("?{question}");
+        if self.stubs.contains_key(&key) || self.earlier_answer(&key).is_some() {
+            return self.decide(about, question);
+        }
+        let family_key = format!("?{family}");
+        let answer = match self.stubs.get(&family_key) {
+            Some(v) => Some((family_key.clone(), v.truthy())),
+            None => self.earlier_answer(&family_key),
+        };
+        if let Some((k, answer)) = answer {
+            self.answered_about(about, k);
+            return Some(answer);
+        }
+        let answer = self.decide(about, question);
+        // One question alone is no family: listing it would take a place
+        // of the questions Explore tries next.
+        if answer.is_none() && several && !self.questions.contains(&family_key) {
+            self.questions.push(family_key);
+        }
+        answer
+    }
+
     /// The answer to the same question about an earlier call at the same
     /// place (the same text but for the `#n` call counts), and its key.
     fn earlier_answer(&self, key: &str) -> Option<(String, bool)> {
@@ -3526,7 +3620,20 @@ impl<'s> Interp<'s> {
                 return Flow::Value(Value::Bool(answer != negate));
             }
         }
-        match self.decide(&about, &question) {
+        // The family the question belongs to, where questions differ only
+        // in a plain value: `'K' in cfg` for each key a loop checks,
+        // `action == 'x'` for each case of a dispatch. One answer for all
+        // of them ("every key is there", "none is"; "equal to the first
+        // value compared") reaches past the next question.
+        let family = match (word, label(l), label(r)) {
+            ("in", None, Some(_)) if matches!(l, Value::Str(_) | Value::Int(_)) => {
+                Some(format!("* in {b}"))
+            }
+            ("==", Some(_), None) if plain.is_some() => Some(format!("{a} == *")),
+            ("==", None, Some(_)) if plain.is_some() => Some(format!("{b} == *")),
+            _ => None,
+        };
+        match self.decide_in(&about, &question, family.as_deref()) {
             Some(answer) => {
                 let mut answer = answer;
                 if let Some((x, v)) = plain {
@@ -3612,8 +3719,9 @@ impl<'s> Interp<'s> {
         v: &R<Val>,
         provenance: Provenance,
     ) {
-        // A module-level expression's own cells belong to no function.
-        if matches!(f.root, AnyNodeRef::ModModule(_)) {
+        // A module-level expression's own cells belong to no function,
+        // and what the import runs is not the run's own branches.
+        if matches!(f.root, AnyNodeRef::ModModule(_)) || self.importing > 0 {
             return;
         }
         let n = self.occurrences.entry(id.clone()).or_insert(0);
@@ -4512,7 +4620,9 @@ impl<'s> Interp<'s> {
             watch: None,
             cm: None,
         };
-        self.entered.entry(symbol.to_owned()).or_insert(false);
+        if self.importing == 0 {
+            self.entered.entry(symbol.to_owned()).or_insert(false);
+        }
         let p = &def.parameters;
         let positional: Vec<&ast::ParameterWithDefault> =
             p.posonlyargs.iter().chain(p.args.iter()).collect();
@@ -4757,7 +4867,7 @@ impl<'s> Interp<'s> {
         };
         self.frame_blocked = frame.blocked.is_some();
         self.frame_stop = frame.blocked.as_ref().and(frame.current_stmt);
-        if frame.blocked.is_some() {
+        if frame.blocked.is_some() && self.importing == 0 {
             self.entered.insert(symbol.to_owned(), true);
         }
         out
@@ -5874,8 +5984,16 @@ impl<'s> Interp<'s> {
                             "async for is outside the simulation subset".into(),
                         ));
                     }
-                    let iterable = self.eval(f, &s.iter, depth)?;
-                    let Some(iterable) = iterable else {
+                    self.loop_spread = match &*s.iter {
+                        Expr::Tuple(ast::ExprTuple { elts, .. })
+                        | Expr::List(ast::ExprList { elts, .. }) => {
+                            elts.iter().any(Expr::is_starred_expr)
+                        }
+                        _ => false,
+                    };
+                    let iterable = self.eval(f, &s.iter, depth);
+                    self.loop_spread = false;
+                    let Some(iterable) = iterable? else {
                         return Ok(Ctl::Blocked(
                             "unknown iterable: the loop cannot be followed".into(),
                         ));
@@ -9806,6 +9924,9 @@ impl<'s> Interp<'s> {
         elts: &[Expr],
         depth: usize,
     ) -> R<Option<Vec<Value>>> {
+        // Only the display a `for` iterates, not the ones computed for
+        // its items.
+        let spread = std::mem::take(&mut self.loop_spread);
         let mut items = Vec::new();
         for e in elts {
             if let Expr::Starred(st) = e {
@@ -9813,9 +9934,11 @@ impl<'s> Interp<'s> {
                     return Ok(None);
                 };
                 // `[*rows]` of a value from outside: how many items is not
-                // known (iteration follows it with at most one).
+                // known (iteration follows it with at most one, and so
+                // does a `for` over the display).
                 if let Value::Object(o) = &it
                     && value::is_external(&o.class)
+                    && !spread
                 {
                     let label = value::placeholder_label(&o.class).to_owned();
                     self.unknown(format!(

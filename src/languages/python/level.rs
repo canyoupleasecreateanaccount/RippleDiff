@@ -319,6 +319,30 @@ impl<'a> Levels<'a> {
             .readers(snap, full, class)
     }
 
+    /// The functions that read a name a changed module or class body sets
+    /// (the new version's readers; the old one's for a removed name):
+    /// Explore runs them with the changed value, as it runs the callers of
+    /// a changed function.
+    pub fn changed_readers(&self, symbol: &str, kind: NodeKind) -> Vec<String> {
+        let (old, new) = (
+            body_of(self.before, symbol, kind).unwrap_or_default(),
+            body_of(self.after, symbol, kind).unwrap_or_default(),
+        );
+        let names: BTreeSet<&String> = old.names.keys().chain(new.names.keys()).collect();
+        let mut out = BTreeSet::new();
+        for name in names
+            .into_iter()
+            .filter(|n| old.names.get(*n) != new.names.get(*n))
+            .take(MAX_NAMES)
+        {
+            let full = format!("{symbol}.{name}");
+            let class = (kind == NodeKind::Class).then_some((symbol, name.as_str()));
+            let after = new.names.contains_key(name);
+            out.extend(self.readers(after, &full, class).0);
+        }
+        out.into_iter().collect()
+    }
+
     /// What a changed module or class body sets: each changed name with
     /// its old and new value and the functions that read it, then the
     /// other statements that were added or removed.

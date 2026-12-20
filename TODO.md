@@ -73,8 +73,14 @@ From the full rerun after 0.8.0, largest first:
 - [ ] Real findings still lost since 0.8.0: python-lsp-server's
       `m_initialize` (`unquote` is computed now; next it stops at
       `pkg_resources.iter_entry_points()` having items, a question
-      Explore leaves unanswered), stocking-texture-tool's `export` (left
-      the sampled cases). Watermarks-remover's `rewrite` is found again.
+      Explore leaves unanswered). Found again: watermarks-remover's
+      `rewrite`, and stocking-texture-tool's `export` (the items of a
+      module constant a parameter is looked up in are tried for it; a
+      branch the input decides before the versions call different
+      outside functions is a branch change, no longer unknown).
+- [x] Readers of a changed module or class value were only named in the
+      notes; Explore now runs them, as near as the callers of a changed
+      function (BACKLOG).
 - [ ] Precision: 20 findings that differ only for made-up values remain
       (13 low, 7 medium). Decide whether `summary.md` and `--strict` hide
       low-confidence findings by default.

@@ -13342,6 +13342,81 @@ fn explore_tries_the_literals_each_parameter_is_compared_with() {
     );
 }
 
+/// `kind not in KINDS` with `KINDS` a module constant: the items of the
+/// constant in either version are tried for `kind`, the one the change
+/// adds among them (stocking-texture-tool's `export`).
+#[test]
+fn explore_tries_the_items_of_a_module_constant_a_parameter_is_looked_up_in() {
+    let mut before = String::from(
+        "KINDS = (\"png\", \"cutout\", \"guides\")\n\n\ndef export(path: str, kind: str, mode: str, lang: str):\n    if kind not in KINDS:\n        raise ValueError(\"unknown kind\")\n    n = 0\n",
+    );
+    for (i, name) in [
+        "fast", "slow", "draft", "final", "print", "screen", "web", "mail", "zh", "en", "fr", "de",
+    ]
+    .iter()
+    .enumerate()
+    {
+        before.push_str(&format!(
+            "    if mode == \"{name}\" or lang == \"{name}\":\n        n = {}\n",
+            i + 1
+        ));
+    }
+    before.push_str("    return path + \".\" + kind, n\n");
+    let after = before.replace(
+        "\"cutout\", \"guides\")",
+        "\"cutout\", \"texture\", \"guides\")",
+    );
+    let data = explore_files(&[("m.py", &before, &after)]);
+    let e = exploration(&data, "m.export");
+    let changed: Vec<&Value> = e["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["error_changed"] == true)
+        .collect();
+    assert!(!changed.is_empty(), "{e:#}");
+    assert!(
+        changed
+            .iter()
+            .all(|c| c["inputs"]["kind"]["text"] == "texture"),
+        "{e:#}"
+    );
+}
+
+/// The versions take another branch at a condition the input alone
+/// decides (`kind not in KINDS`), and past it call different functions
+/// outside the analyzed code (a clock read before the condition, another
+/// one only on the new branch): the paths differ whatever those calls
+/// return, so the case is a branch change, not unknown.
+#[test]
+fn explore_counts_a_branch_the_input_decides_before_different_outside_calls() {
+    let before = "import time\n\n\ndef export(kind: str):\n    t0 = time.perf_counter()\n    if kind not in (\"png\", \"guides\"):\n        raise ValueError(\"unknown kind\")\n    if kind == \"png\":\n        return \"png\", t0\n    return \"guides\", t0\n";
+    let after = before
+        .replace("(\"png\", \"guides\")", "(\"png\", \"guides\", \"texture\")")
+        .replace(
+            "    if kind == \"png\":",
+            "    if kind == \"texture\":\n        return \"texture\", time.time() - t0\n    if kind == \"png\":",
+        );
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.export");
+    let texture: Vec<&Value> = e["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["inputs"]["kind"]["text"] == "texture")
+        .collect();
+    assert!(!texture.is_empty(), "{e:#}");
+    assert!(
+        texture
+            .iter()
+            .all(|c| c["unknown"] == false && c["branch_changed"] == true),
+        "{e:#}"
+    );
+    // The new version's outcome rests on made-up clock readings and the
+    // old one's does not: the error change is reported too.
+    assert!(texture.iter().all(|c| c["error_changed"] == true), "{e:#}");
+}
+
 /// A function defined in both branches of a module-level `if` that reads
 /// the environment at import (`if int(os.getenv("DEBUG", "0")) > 0:`) is
 /// the definition for Linux with the variable unset, with a note, instead

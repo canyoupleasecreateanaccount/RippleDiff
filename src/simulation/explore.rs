@@ -11,7 +11,7 @@
 //! combinations.
 
 use crate::languages::python::watch::Tracked;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
@@ -800,11 +800,18 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
 
 /// Literals a parameter is compared with where it is used, in order:
 /// `p == "x"`, `p != 3`, `p in ("a", "b")`, `p.lower() == "x"` and the
-/// `case "x":` of a `match p`. Explore tries them first for that
-/// parameter, where the function-wide literals are shared by all.
-fn compared_with(def: &StmtFunctionDef, param: &str) -> Vec<Value> {
+/// `case "x":` of a `match p`, and the items of a module constant it is
+/// looked up in (`kind not in KINDS`; `constant` gives a name's value).
+/// Explore tries them first for that parameter, where the function-wide
+/// literals are shared by all.
+fn compared_with(
+    def: &StmtFunctionDef,
+    param: &str,
+    constant: &dyn Fn(&str) -> Option<Value>,
+) -> Vec<Value> {
     struct Finder<'a> {
         param: &'a str,
+        constant: &'a dyn Fn(&str) -> Option<Value>,
         out: Vec<Value>,
     }
     impl Finder<'_> {
@@ -821,6 +828,30 @@ fn compared_with(def: &StmtFunctionDef, param: &str) -> Vec<Value> {
             }
         }
         fn take(&mut self, e: &Expr, many: bool) {
+            // `p in KINDS` of a module constant: its items (a dict's keys).
+            if many
+                && let Expr::Name(n) = e
+                && let Some(v) = (self.constant)(n.id.as_str())
+            {
+                let items: Vec<Value> = match &v {
+                    Value::Tuple(t) => t.to_vec(),
+                    Value::List(l) => l.borrow().iter().cloned().collect(),
+                    Value::Set(items, _) => items.borrow().iter().cloned().collect(),
+                    Value::Dict(d) => d.borrow().iter().map(|(k, _)| k.clone()).collect(),
+                    _ => Vec::new(),
+                };
+                for v in items {
+                    let fits = match &v {
+                        Value::Str(s) => s.len() <= 200,
+                        Value::Int(_) | Value::Float(_) => true,
+                        _ => false,
+                    };
+                    if fits && !self.out.iter().any(|x| x.same(&v)) {
+                        self.out.push(v);
+                    }
+                }
+                return;
+            }
             let items: Vec<&Expr> = match e {
                 Expr::Tuple(t) if many => t.elts.iter().collect(),
                 Expr::List(t) if many => t.elts.iter().collect(),
@@ -900,6 +931,7 @@ fn compared_with(def: &StmtFunctionDef, param: &str) -> Vec<Value> {
     }
     let mut f = Finder {
         param,
+        constant,
         out: Vec::new(),
     };
     f.visit_body(&def.body);
@@ -4451,8 +4483,29 @@ fn explore_round(
         // generated for it.
         let mut own: Vec<Value> = Vec::new();
         if let Some(generated) = &generated {
-            for (d, p) in &users {
-                for v in compared_with(d, p) {
+            // The functions with their modules, for the constants they read.
+            let entry_module = after.module_of(entry).or_else(|| before.module_of(entry));
+            let mut owners: Vec<(&StmtFunctionDef, String, Option<String>)> = entry_defs
+                .iter()
+                .map(|d| (*d, name.clone(), entry_module.map(str::to_owned)))
+                .collect();
+            for env in [after, before] {
+                for (sym, d, p) in passed_to(env, entry, name) {
+                    owners.push((d, p, env.module_of(&sym).map(str::to_owned)));
+                }
+            }
+            for ((d, p, module), env) in owners
+                .iter()
+                .flat_map(|o| [after, before].map(|env| (o, env)))
+            {
+                // A constant of either version: the items the change adds
+                // are the ones to try.
+                let constant = |n: &str| -> Option<Value> {
+                    let m = module.as_deref()?;
+                    let full = env.enums().resolve(m, &[n])?;
+                    env.enums().constant(&full)
+                };
+                for v in compared_with(d, p, &constant) {
                     if generated.iter().any(|g| g.type_name() == v.type_name())
                         && !own.iter().any(|x| x.same(&v))
                     {
@@ -4736,6 +4789,11 @@ fn explore_round(
             .into_iter()
             .filter(|idx| !preferred_vectors.contains(idx)),
     );
+    // The conditions each version decides for an input with no value given
+    // for outside code (see `known_split`), by input.
+    type Outcome = (RunStatus, Option<String>, Option<String>);
+    type Decided = (Vec<(String, bool)>, Vec<(String, bool)>, Outcome, Outcome);
+    let mut decided_alone: HashMap<String, Decided> = HashMap::new();
     for (k, idx) in vectors.take(max_cases.max(1)).enumerate() {
         let mut inputs = BTreeMap::new();
         let mut stub_values = BTreeMap::new();
@@ -5123,8 +5181,68 @@ fn explore_round(
                         .reason
                         .as_deref()
                         .map(|r| r.split(':').next().unwrap_or(r))));
-        let unpaired_stubs = unpaired_stubs && !agree;
-        let unpaired_questions = unpaired_questions && !agree;
+        // The versions take another branch at a condition both decided
+        // before taking any value given for outside code, after the same
+        // decisions until then (`kind not in KINDS` true before, false
+        // after): the paths differ whatever the outside code does, so
+        // stubs and questions the versions do not share do not hide it.
+        let splits = |b: &[(String, bool)], a: &[(String, bool)]| {
+            b.iter()
+                .zip(a)
+                .find(|(x, y)| x != y)
+                .is_some_and(|(x, y)| x.0 == y.0)
+        };
+        let outcome = |r: &crate::model::SideRun| -> Outcome {
+            (
+                r.status,
+                r.reason.clone(),
+                r.result.as_ref().map(|v| v.repr.clone()),
+            )
+        };
+        let mut known_split = splits(&run.before.known_conditions, &run.after.known_conditions);
+        // Whether each version's outcome follows from the input alone.
+        let mut certain = (run.before.assumes_nothing, run.after.assumes_nothing);
+        // A value given for outside code early on (a clock read first):
+        // the conditions come from a run of the same input with none, where
+        // a condition that needs one stops the run instead. A version that
+        // ends the same way there ends so whatever the outside code does.
+        if (unpaired_stubs || unpaired_questions) && !agree {
+            let key = serde_json::to_string(&current.inputs).unwrap_or_default();
+            if !decided_alone.contains_key(&key) {
+                let mut alone = current.clone();
+                for stubs in [
+                    &mut alone.stubs,
+                    &mut alone.stubs_before,
+                    &mut alone.stubs_after,
+                ] {
+                    stubs.retain(|name, _| fixed_stubs.contains_key(name));
+                }
+                let r = super::run_summary(&alone, before, after)?;
+                SPENT.with(|s| s.set(s.get() + r.before.steps + r.after.steps));
+                let ends = (outcome(&r.before), outcome(&r.after));
+                decided_alone.insert(
+                    key.clone(),
+                    (
+                        r.before.known_conditions,
+                        r.after.known_conditions,
+                        ends.0,
+                        ends.1,
+                    ),
+                );
+            }
+            if let Some((b, a, end_b, end_a)) = decided_alone.get(&key) {
+                known_split = known_split || splits(b, a);
+                let settled = |end: &Outcome, r: &crate::model::SideRun| {
+                    matches!(end.0, RunStatus::Value | RunStatus::Error) && *end == outcome(r)
+                };
+                certain.0 |= settled(end_b, &run.before);
+                certain.1 |= settled(end_a, &run.after);
+            }
+        }
+        let split_past_assumptions =
+            known_split && (unpaired_stubs || unpaired_questions) && !agree;
+        let unpaired_stubs = unpaired_stubs && !agree && !known_split;
+        let unpaired_questions = unpaired_questions && !agree && !known_split;
         let input_guess = input_guess && !agree;
         let both_reject = both_reject && !agree;
         let incomplete = !same_build_error
@@ -5141,12 +5259,19 @@ fn explore_round(
         // A run that stops at an unknown value has no path to compare: what
         // happens after that point is not known.
         let branch_changed = !incomplete
-            && run.comparisons.iter().any(|c| {
-                (c.kind == NodeKind::Condition && c.comparison == Comparison3::Different)
-                    || c.status_changed
-            });
-        let output_changed =
-            !incomplete && returned && run.result.comparison == Comparison3::Different;
+            && (known_split
+                || run.comparisons.iter().any(|c| {
+                    (c.kind == NodeKind::Condition && c.comparison == Comparison3::Different)
+                        || c.status_changed
+                }));
+        // Past such a split, outcomes that both rest on values made up for
+        // different outside calls say nothing about each other; one that
+        // rests on none is certain, and the other is compared with it.
+        let outcomes_compare = !split_past_assumptions || certain.0 || certain.1;
+        let output_changed = !incomplete
+            && outcomes_compare
+            && returned
+            && run.result.comparison == Comparison3::Different;
         // The exception type, not its message, decides an error change; a
         // version where the function is absent or unknown is not compared.
         let exc_type = |r: &Option<String>| {
@@ -5154,6 +5279,7 @@ fn explore_round(
                 .map(|s| s.split(':').next().unwrap_or(s).to_owned())
         };
         let error_changed = !incomplete
+            && outcomes_compare
             && match (run.before.status, run.after.status) {
                 (RunStatus::Error, RunStatus::Error) => {
                     exc_type(&run.before.reason) != exc_type(&run.after.reason)
@@ -5165,6 +5291,7 @@ fn explore_round(
             || (run.before.status == RunStatus::Error
                 && run.after.status == RunStatus::Error
                 && !error_changed
+                && outcomes_compare
                 && !incomplete);
         // The outcome was reached past code outside the repository.
         let external = !unknown
@@ -5804,6 +5931,8 @@ mod tests {
             steps: 0,
             questions: Vec::new(),
             facts: Vec::new(),
+            known_conditions: Vec::new(),
+            assumes_nothing: false,
         };
         side.reason = Some(
             "input 'self' cannot be built in this version (TypeError: __init__() got an unexpected keyword argument 'font_config')"
@@ -5841,6 +5970,8 @@ mod tests {
             steps: 0,
             questions: Vec::new(),
             facts: Vec::new(),
+            known_conditions: Vec::new(),
+            assumes_nothing: false,
         };
         let raising = side(GenEnd::Raise(
             "TypeError".into(),

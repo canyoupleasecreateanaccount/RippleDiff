@@ -229,6 +229,11 @@ pub struct RunResult {
     pub result_reason: Option<String>,
     pub cells: Vec<Cell>,
     pub stub_calls: Vec<StubCall>,
+    /// The number of cells recorded when the run first took a value it
+    /// was given for something outside the analyzed code (a stub's value
+    /// or a question's answer); `None` when it took none. The cells
+    /// before it hold only what the inputs and the code decide.
+    pub assumed_at: Option<usize>,
     /// Function symbol -> blocked in at least one invocation.
     pub entered: BTreeMap<String, bool>,
     pub notes: std::collections::BTreeSet<String>,
@@ -372,6 +377,8 @@ pub struct Interp<'s> {
     trace_values: bool,
     cells: Vec<Cell>,
     stub_calls: Vec<StubCall>,
+    /// See [`RunResult::assumed_at`].
+    assumed_at: Option<usize>,
     entered: BTreeMap<String, bool>,
     occurrences: HashMap<String, u32>,
     /// Why the most recent unknown value is unknown.
@@ -994,7 +1001,7 @@ impl<'s> Interp<'s> {
             }
             return Ok(Some(match self.stubs.get(full) {
                 Some(v) => {
-                    self.stub_calls.push(StubCall {
+                    self.stub_used(StubCall {
                         callsite: full.to_owned(),
                         callee: full.to_owned(),
                         args: Vec::new(),
@@ -1579,6 +1586,7 @@ impl<'s> Interp<'s> {
             trace_values: true,
             cells: Vec::new(),
             stub_calls: Vec::new(),
+            assumed_at: None,
             entered: BTreeMap::new(),
             occurrences: HashMap::new(),
             reason: None,
@@ -1822,6 +1830,7 @@ impl<'s> Interp<'s> {
             result_reason,
             cells: self.cells,
             stub_calls: self.stub_calls,
+            assumed_at: self.assumed_at,
             entered: self.entered,
             notes: self.notes,
             unknown_calls: self.unknown_calls,
@@ -3140,8 +3149,23 @@ impl<'s> Interp<'s> {
     /// Note that the run relied on the answer to `key`, a question about
     /// the values `about`.
     fn answered_about(&mut self, about: &[String], key: String) {
+        self.assumed();
         if !self.answered.iter().any(|(k, _)| *k == key) {
             self.answered.push((key, about.to_vec()));
+        }
+    }
+
+    /// A stub's value taken in place of an outside call.
+    fn stub_used(&mut self, call: StubCall) {
+        self.assumed();
+        self.stub_calls.push(call);
+    }
+
+    /// The run takes a value given for something outside the analyzed
+    /// code (see [`RunResult::assumed_at`]).
+    fn assumed(&mut self) {
+        if self.assumed_at.is_none() {
+            self.assumed_at = Some(self.cells.len());
         }
     }
 
@@ -14365,7 +14389,7 @@ impl<'s> Interp<'s> {
             if CLOCK_CALLS.contains(&name.as_str()) {
                 return match self.stubs.get(&name) {
                     Some(v) => {
-                        self.stub_calls.push(StubCall {
+                        self.stub_used(StubCall {
                             callsite: id.to_owned(),
                             callee: name.clone(),
                             args: Vec::new(),
@@ -14425,7 +14449,7 @@ impl<'s> Interp<'s> {
                             ));
                         }
                     };
-                    self.stub_calls.push(StubCall {
+                    self.stub_used(StubCall {
                         callsite: id.to_owned(),
                         callee: "os.getcwd".into(),
                         args: Vec::new(),
@@ -14575,7 +14599,7 @@ impl<'s> Interp<'s> {
             {
                 let mut all_args = args.clone();
                 all_args.extend(kwargs.iter().map(|(_, v)| v.clone()));
-                self.stub_calls.push(StubCall {
+                self.stub_used(StubCall {
                     callsite: id.to_owned(),
                     callee: symbol.clone(),
                     args: all_args,
@@ -15200,7 +15224,7 @@ impl<'s> Interp<'s> {
         if let Some(v) = self.stubs.get(&callee) {
             let mut all_args = args.clone();
             all_args.extend(kwargs.iter().map(|(_, v)| v.clone()));
-            self.stub_calls.push(StubCall {
+            self.stub_used(StubCall {
                 callsite: id.to_owned(),
                 callee: callee.clone(),
                 args: all_args,

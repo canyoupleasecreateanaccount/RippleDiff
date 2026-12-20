@@ -985,6 +985,17 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 }
             }
         }
+        // The functions that read a value a changed module or class body
+        // sets, as near as the callers of a changed function.
+        let levels = crate::languages::python::level::Levels::new(&before, &after);
+        for c in changed
+            .iter()
+            .filter(|c| matches!(c.kind, model::NodeKind::Class | model::NodeKind::Module))
+        {
+            for r in levels.changed_readers(&c.symbol, c.kind) {
+                include(&r, (1, 1));
+            }
+        }
         // A nested function runs only inside its enclosing call: explore the
         // outermost enclosing function instead (same priority).
         let nested_owner = |symbol: &str| -> Option<String> {
@@ -1020,7 +1031,6 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             let current = relevant.entry(owner).or_insert(priority);
             *current = (*current).min(priority);
         }
-        let levels = crate::languages::python::level::Levels::new(&before, &after);
         let changed_here = |s: &str| changed_functions.contains(s);
         let mut entries = Vec::new();
         for (entry, priority) in relevant {
@@ -1067,9 +1077,13 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             .filter(|c| matches!(c.kind, model::NodeKind::Class | model::NodeKind::Module))
         {
             let prefix = format!("{}.", c.symbol);
+            let read_here: BTreeSet<String> = levels
+                .changed_readers(&c.symbol, c.kind)
+                .into_iter()
+                .collect();
             let through = entries
                 .iter()
-                .filter(|(e, _)| e.starts_with(&prefix))
+                .filter(|(e, _)| e.starts_with(&prefix) || read_here.contains(e))
                 .count();
             let what = if c.kind == model::NodeKind::Class {
                 "class"
@@ -1078,7 +1092,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             };
             let reason = if through > 0 {
                 format!(
-                    "a {what}-level change: explored through {through} function(s) defined in it"
+                    "a {what}-level change: explored through {through} function(s) defined in it or reading what it changed"
                 )
             } else {
                 format!(

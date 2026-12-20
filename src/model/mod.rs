@@ -560,6 +560,17 @@ pub struct SideRun {
     /// answers of both versions fit one value.
     #[serde(skip)]
     pub facts: Vec<QuestionFact>,
+    /// The conditions the run decided, in order, before it took any value
+    /// given for something outside the analyzed code (a stub's value or a
+    /// question's answer): each node (without the snapshot prefix of its
+    /// id) and its truth value. They follow from the inputs and the code
+    /// alone.
+    #[serde(skip)]
+    pub known_conditions: Vec<(String, bool)>,
+    /// The run took no value given for something outside the analyzed
+    /// code: its outcome follows from the inputs and the code alone.
+    #[serde(skip)]
+    pub assumes_nothing: bool,
 }
 
 /// A plain value that a question compares a value from outside with.

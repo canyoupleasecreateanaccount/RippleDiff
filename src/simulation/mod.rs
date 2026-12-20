@@ -665,6 +665,8 @@ impl SideOutcome {
                 unknown_calls: Vec::new(),
                 questions: Vec::new(),
                 facts: Vec::new(),
+                known_conditions: Vec::new(),
+                assumes_nothing: false,
                 steps: 0,
             },
             raw: Vec::new(),
@@ -739,6 +741,8 @@ fn run_side_unguarded(
                 unknown_calls: Vec::new(),
                 questions: Vec::new(),
                 facts: Vec::new(),
+                known_conditions: Vec::new(),
+                assumes_nothing: false,
                 steps: 0,
             },
             raw: Vec::new(),
@@ -1025,6 +1029,25 @@ fn run_side_unguarded(
     cells.sort_by(|a, b| {
         (&a.function, &a.id, a.occurrence).cmp(&(&b.function, &b.id, b.occurrence))
     });
+    let known_conditions: Vec<(String, bool)> = out.cells[..out
+        .assumed_at
+        .unwrap_or(out.cells.len())
+        .min(out.cells.len())]
+        .iter()
+        .filter(|c| {
+            c.kind == crate::model::NodeKind::Condition
+                && matches!(c.status, eval::CellStatus::Value)
+        })
+        .filter_map(|c| match &c.value {
+            Some(crate::languages::python::value::Value::Bool(b)) => Some((
+                c.id.split_once(':')
+                    .map_or(c.id.as_str(), |(_, rest)| rest)
+                    .to_owned(),
+                *b,
+            )),
+            _ => None,
+        })
+        .collect();
     let stub_calls = out
         .stub_calls
         .iter()
@@ -1062,6 +1085,8 @@ fn run_side_unguarded(
             unknown_calls: out.unknown_calls.clone(),
             questions: out.questions.clone(),
             facts: out.facts.clone(),
+            known_conditions,
+            assumes_nothing: out.assumed_at.is_none(),
             steps: out.steps,
         },
         raw: out.cells,

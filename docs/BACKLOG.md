@@ -249,10 +249,9 @@ one service), whose main risks were outside the Python code:
 100 repositories (51 FastAPI, 28 ML, 21 both), two commits each; the
 numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
 
-- Readers of a changed module or class value are named in the notes,
-  but only explored when they are in scope for another reason. Add them
-  to Explore (a changed constant run through each function that reads
-  it), as callers of a changed function are.
+- Readers of a changed module or class value are named in the notes.
+  Done in 0.9.0: Explore runs them too, as near as the callers of a
+  changed function.
 - Changed values written to an attribute or item: writes into a
   container the function made and writes to attributes of `self` in a
   closed class family are followed now. What stays partial are writes

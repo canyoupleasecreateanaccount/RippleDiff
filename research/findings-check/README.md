@@ -67,4 +67,4 @@ build explores through the function returning it (dm-haiku's
 should keep `REAL` and `BUG` and lose `ARTIFACT` and `WRONG`. The labels
 describe the cases as that rerun reported them: when a build reports
 other cases for a function, read them again (docs/PILOT.md, "Precision of
-findings", has the results of the build after 0.8.0).
+findings", has the results of the builds after 0.8.0 and for 0.9.0).

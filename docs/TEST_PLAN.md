@@ -31,14 +31,15 @@ Annotated edges: precision=TP/(TP+FP), recall=TP/(TP+FN), report unknown separat
 Line coverage of the Rust code is measured with
 [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) over the whole
 test suite (`cargo llvm-cov --release --summary-only`); the CI job summary
-shows it. At v0.5: 77% of lines overall; at v0.7: 80.5%. At v0.8: 85.0%
-of lines and 91% of functions over 48,600 lines: the value model
-(`value.rs`) 87%, exploration 90%, Decimal 90%, dates 95%, the evaluator
-(`eval.rs`) 81%, the standard library models 80%, `match` 68%, `re` 71%,
-analysis, diff and report modules above 90%, the CLI 88%. Two table-like
-modules stay lowest: attributes of builtin values (`builtin_attrs.rs`,
-50%) and comparison of function values (`simulation/funcs.rs`, 66%), long
-tables of cases that the tests reach only in part.
+shows it. At v0.5: 77% of lines overall; at v0.7: 80.5%; at v0.8: 85.0%
+over 48,600 lines. At v0.9: 85.3% of lines and 91% of functions over
+52,100 lines: the value model (`value.rs`) 87%, exploration 90%, Decimal
+90%, dates 95%, `pathlib` 93%, the evaluator (`eval.rs`) 81%, the
+standard library models 82%, `match` 69%, `re` 71%, analysis, diff and
+report modules above 90%, the CLI 91%. Two table-like modules stay
+lowest: attributes of builtin values (`builtin_attrs.rs`, 50%) and
+comparison of function values (`simulation/funcs.rs`, 68%), long tables
+of cases that the tests reach only in part.
 
 Semantics of the evaluator are checked case by case against CPython: the
 `*_match_cpython` tests and `tests/batteries/*.py`. A battery is a Python

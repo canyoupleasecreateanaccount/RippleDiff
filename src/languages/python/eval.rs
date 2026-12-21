@@ -1766,7 +1766,53 @@ impl<'s> Interp<'s> {
                     None => Err(Flow::Unknown(unanswered(&format!("{label} has items")))),
                 }
             }
+            // An object of the analyzed code: what its `__iter__` returns,
+            // run to the end through `__next__` when that is an object.
+            Value::Object(_) if has_method(self.snap, v, "__iter__") => {
+                let it = self.dunder_value(v, "__iter__")?;
+                match &it {
+                    Value::Object(_) if has_method(self.snap, &it, "__next__") => {
+                        let mut items = Vec::new();
+                        loop {
+                            match self.call_dunder(&it, "__next__", Vec::new()) {
+                                Err(Abort::Raise { exc, .. }) if exc == "StopIteration" => {
+                                    return Ok(items);
+                                }
+                                r => items.push(self.dunder_result(r)?),
+                            }
+                            if items.len() > value::MAX_ITEMS {
+                                return Err(value::too_long());
+                            }
+                        }
+                    }
+                    Value::Object(_) => Err(value::raise(
+                        "TypeError",
+                        &format!("iter() returned non-iterator of type '{}'", it.type_name()),
+                    )),
+                    _ => self.iterate(&it),
+                }
+            }
+            Value::Object(_) if has_method(self.snap, v, "__getitem__") => Err(Flow::Unknown(
+                "iterating an object through its __getitem__ is outside the simulation subset"
+                    .into(),
+            )),
             _ => value::iterate(v),
+        }
+    }
+
+    /// What a dunder method of an object of the analyzed code returned, as
+    /// a `Flow` error when it raised, stopped or returned an unknown value.
+    fn dunder_value(&mut self, v: &Value, name: &str) -> Result<Value, Flow> {
+        let r = self.call_dunder(v, name, Vec::new());
+        self.dunder_result(r)
+    }
+
+    fn dunder_result(&mut self, r: R<Val>) -> Result<Value, Flow> {
+        match r {
+            Ok(Some(x)) => Ok(x),
+            Ok(None) => Err(Flow::Unknown(self.reason.clone().unwrap_or_default())),
+            Err(Abort::Raise { exc, msg }) => Err(Flow::Raise { exc, msg }),
+            Err(Abort::Budget(m)) => Err(Flow::Unknown(m)),
         }
     }
 

@@ -27,15 +27,18 @@ the release steps are in [docs/RELEASING.md](docs/RELEASING.md).
       it up there), inflect's `number_to_words` came back with the
       annotation fixes, and dbt-score's `cli.lint` (low, an error class
       that changes) is lost: `Config.load` runs further and stops at a
-      longer chain of questions about `tomllib.load()`.
+      longer chain of questions about `tomllib.load()`. The build for
+      0.9.0 keeps 89: dbt-score's `lint` is found again, and
+      stocking-texture-tool's `export` is a branch change only in the
+      cases it samples (PILOT.md).
 - [x] Check every function that gains or loses findings in the full
       rerun against the code, as for 0.8.0. 218 gained and 13 lost
       output or error findings: 192 gained are real, the false ones that
       a rule tells apart are fixed, the rest are in BACKLOG ("From the
       full rerun for 0.9.0").
-- [ ] Numbers in the changelog's "Unreleased" section, README status and
-      numbers, coverage.
-- [ ] Release steps of RELEASING.md: version `0.9.0` in `Cargo.toml`, the
+- [x] Numbers in the changelog's 0.9.0 section, README status and
+      numbers, coverage (85.3% of lines, 91% of functions).
+- [x] Release steps of RELEASING.md: version `0.9.0` in `Cargo.toml`, the
       lockfiles (`cargo build`, `cd wasm && cargo update -p ripplediff`),
       `scripts/build-report-assets.sh`, changelog heading `## 0.9.0`, the
       pinned version in `examples/ci/`.
@@ -135,17 +138,17 @@ From the full rerun after 0.8.0, largest first:
       Pure paths of known text are computed; a path is never None and
       always true; Explore tries `wiki/page.md`-like inputs for code that
       makes paths; `os.path.expanduser("~...")` is an outside value.
-- [ ] Real findings still lost since 0.8.0: python-lsp-server's
-      `m_initialize` (`unquote` is computed now; next it stops at
-      `pkg_resources.iter_entry_points()` having items, a question
-      Explore leaves unanswered: answered, the cases stop at the next
-      questions about pluggy's results, and a round with the question
-      alone settles fewer cases, 36 of 64 against 44). Found again:
+- [x] Real findings still lost since 0.8.0: python-lsp-server's
+      `m_initialize`, found again with the 0.9.0 build (the new version
+      adds `foldingRangeProvider`, 7 cases, medium). Found again before:
       watermarks-remover's `rewrite`, and stocking-texture-tool's
-      `export` (the items of a
-      module constant a parameter is looked up in are tried for it; a
-      branch the input decides before the versions call different
-      outside functions is a branch change, no longer unknown).
+      `export` (the items of a module constant a parameter is looked up
+      in are tried for it; a branch the input decides before the
+      versions call different outside functions is a branch change, no
+      longer unknown). In the run of the 120 labelled commits, `export`
+      is a branch change only: the case that reached a different
+      exception type was not sampled (PILOT.md, "Precision of
+      findings").
 - [x] Readers of a changed module or class value were only named in the
       notes; Explore now runs them, as near as the callers of a changed
       function (BACKLOG).

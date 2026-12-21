@@ -5567,6 +5567,19 @@ fn explore_round(
                 .find(|(x, y)| x != y)
                 .is_some_and(|(x, y)| x.0 == y.0)
         };
+        // When one version's outcome follows from the input alone and the
+        // other's does not, the paths also part where the other decides,
+        // from the input alone, a condition the first does not: a branch
+        // added before the `raise` the old version reaches
+        // (Qwen-MM-Plugins' `backend == "serply"`), or another condition at
+        // the same point.
+        let parts = |b: &[(String, bool)], a: &[(String, bool)], certain: (bool, bool)| {
+            certain.0 != certain.1
+                && match b.iter().zip(a).find(|(x, y)| x != y) {
+                    Some((x, y)) => x.0 != y.0,
+                    None => (b.len() < a.len() && certain.0) || (a.len() < b.len() && certain.1),
+                }
+        };
         let outcome = |r: &crate::model::SideRun| -> Outcome {
             (
                 r.status,
@@ -5574,9 +5587,9 @@ fn explore_round(
                 r.result.as_ref().map(|v| v.repr.clone()),
             )
         };
-        let mut known_split = splits(&run.before.known_conditions, &run.after.known_conditions);
         // Whether each version's outcome follows from the input alone.
         let mut certain = (run.before.assumes_nothing, run.after.assumes_nothing);
+        let mut known_split = splits(&run.before.known_conditions, &run.after.known_conditions);
         // A value given for outside code early on (a clock read first):
         // the conditions come from a run of the same input with none, where
         // a condition that needs one stops the run instead. A version that
@@ -5606,14 +5619,30 @@ fn explore_round(
                 );
             }
             if let Some((b, a, end_b, end_a)) = decided_alone.get(&key) {
-                known_split = known_split || splits(b, a);
                 let settled = |end: &Outcome, r: &crate::model::SideRun| {
                     matches!(end.0, RunStatus::Value | RunStatus::Error) && *end == outcome(r)
                 };
                 certain.0 |= settled(end_b, &run.before);
                 certain.1 |= settled(end_a, &run.after);
+                known_split = known_split || splits(b, a) || parts(b, a, certain);
             }
+            known_split = known_split
+                || parts(
+                    &run.before.known_conditions,
+                    &run.after.known_conditions,
+                    certain,
+                );
         }
+        // Paths that part at a condition the input alone decides, where
+        // the version that raises took no value from outside: the other
+        // went another way whatever the unknown value it passed did, so
+        // that value no longer leaves the error change in doubt.
+        let raising_certain = if run.before.status == RunStatus::Error {
+            certain.0
+        } else {
+            certain.1
+        };
+        let unsure_error = unsure_error && !(known_split && raising_certain);
         let split_past_assumptions =
             known_split && (unpaired_stubs || unpaired_questions) && !agree;
         let unpaired_stubs = unpaired_stubs && !agree && !known_split;

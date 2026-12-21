@@ -41,14 +41,28 @@ Left:
 - Rated low as designed, on made-up values of the wrong kind: cashews
   (a number for `func_args`), spleeter (argparse choices), insights (a
   text stub where a dict is read), DeeZy (`enum_class=[]`),
-  django-extensions' `get_jupyterlab` and `get_notebook`
-  (`options=0`). hydrus' `ResizeNumPyImage` is rated high on text
+  connectlife-ha's `async_step_configure_device`. django-extensions'
+  `get_jupyterlab` and `get_notebook` (`options=0`) are gone since a
+  nested function reads the names its enclosing one imports. hydrus' `ResizeNumPyImage` is rated high on text
   dimensions because only a stub's result is involved; the change is
   real for numbers too.
 - Questions a round raises on the way down are not all asked:
   ui-ux-pro-max-skill's `generate_design_system` (three copies) was found
   on `query=' '` in 0.8.0 and is UNKNOWN now, at an equality of two
   fields of the same CSV rows two calls deeper.
+- The minor version alone (`sys.version_info[1] < 6`) is a question
+  about the environment, though Python 3.8 or later decides it: yapf's
+  `FormatFiles` has 16 low error changes on a `True` answer, which makes
+  the `_CheckPythonVersion()` the commit removes raise.
+- A made-up dict input lacks keys every producer of it sets:
+  RedditVideoMakerBot's `imagemaker` raises `KeyError: 'thread_title'`
+  in the old version only (low); the change is real (the title image is
+  no longer drawn), but not in what the function returns.
+- Explore samples the cases of a round, so a case that shows a change
+  can be left out: stocking-texture-tool's `export` reached a
+  `TypeError` once when the made-up `os.path.isdir` was true, and is a
+  branch change only in the 0.9.0 build's cases (the error is told by
+  the type, and both versions raise `ValueError` in them).
 - Explore stops rounds at a time limit (`--explore-seconds`), so a
   loaded machine can end a function's rounds earlier: codex-autoresearch's
   `status` had 39 changed cases in one run and 10 in another of the same

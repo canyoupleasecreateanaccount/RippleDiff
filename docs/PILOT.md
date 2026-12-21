@@ -1340,6 +1340,198 @@ reached the 60 s Explore limit. Four runs that reached 150 s in the
 baseline finish (SkillEvaluator 138 s, agent-foundation 149 s,
 experiential 145 s, PraisonAI 116 s), none the other way.
 
+## Full rerun for 0.9.0: 3,821 commits
+
+All 3,821 commits again, with the same settings, after this round's
+changes (the changelog's 0.9.0 up to the fixes this rerun led
+to): a case can call what the entry returned (`then_call`), questions
+about an outside value are asked as families, the flow follows writes
+through objects of a known class and containers that stay the
+function's own, Explore keeps one order and stops a round early when
+every case ends UNKNOWN for one reason, and the memory and speed work.
+The baseline is the full rerun after 0.8.0 above. With four runs at a
+time, 5 were killed for memory, all of which had reached 150 s in the
+baseline; run again alone, all five reach 150 s again (skylos at a
+peak of 5.0 GB, the two lcm-x commits at 3.8 and 3.9 GB).
+
+| On the 3,821 commits | Baseline | This build |
+|---|---|---|
+| Finished (exit code 0) | 3,774 | 3,772 |
+| Timeouts at 150 s | 47 | 42 |
+| Killed (out of memory) | 0 | 5 |
+
+| On the 3,768 commits both finished | Baseline | This build |
+|---|---|---|
+| Complete | 1,452 (38.5%) | 1,467 (38.9%) |
+| Median / 90th percentile | 3.2 s / 34 s | 2.9 s / 28 s |
+| Analysis time | 12.5 h | 10.8 h |
+| Functions explored | 68,246 | 69,211 |
+| Explored cases | 3,297,511 | 3,259,686 |
+| UNKNOWN share | 25.1% | 23.4% |
+| Same / same-error cases | 1,102,673 / 1,338,031 | 1,117,898 / 1,340,795 |
+| Output / error changed cases | 9,459 / 4,578 | 15,280 / 4,792 |
+| Runs with output or error findings | 432 | 548 |
+| Runs Explore did not run in | 419 | 382 |
+| Secrets | 74 | 74 |
+
+Writes: the places of writes the flow does not follow went from 214,024
+in 93,095 functions to 206,158 in 90,207, fewer in 740 runs and more in
+84; 15 runs became complete and none partial. A partial report now says
+how much of the changed flow it follows (`completeness.flow`).
+
+UNKNOWN: from 829,500 cases to 764,800. By first cause:
+
+| First cause | Baseline | This build |
+|---|---:|---:|
+| Results not comparable by a rule (returned functions among them) | 72,220 | 64,244 |
+| Callees that stop at a branch on an unknown value | 56,738 | 51,792 |
+| Several call targets | 22,024 | 19,970 |
+| Unresolved call targets | 10,562 | 8,885 |
+| Methods that need an object | 5,462 | 4,375 |
+| Step budget | 4,332 | 4,544 |
+
+Findings: 218 functions have output or error findings only in this
+build (127 rated high, 79 medium, 12 low) and 13 only in the baseline;
+another 201 gained and 52 lost only branch changes. Most of the new ones
+come from comparing what a method leaves in `self` (130 functions),
+which the last rerun tried on 232 commits only. All were checked against
+the code:
+
+- Lost (13 functions): four had been found only on made-up values of
+  the wrong kind (claude-obsidian's three approval checks, typer's
+  `tutorial002`), and pyelftools' two `get_top_DIE` only on what two
+  values that print alike held, a made-up `{}` and an `OrderedDict()`.
+  dm-haiku's `wrapped_init_fn` is found through the function that
+  returns it. dbt-score's `lint`, IvyeaOps' `console_session_list` and
+  MonkeyOCR's `choose_example` are found again after the fixes below.
+  ui-ux-pro-max-skill's `generate_design_system` (three copies) stays
+  UNKNOWN at an equality of two fields of the same CSV rows (BACKLOG).
+  Of the 52 functions that lost only branch changes, PasteMD's dialogs
+  are found again after the fixes below, and Princess-connection-farm's
+  six `goto_*` had been branch changes only because the baseline built
+  more objects at import (BACKLOG).
+- New, an attribute one version does not set (59 functions): 46 real
+  (an attribute removed, renamed in public, or moved to another object:
+  oauthlib's `enable_jsonp`, django-filter's `order_by`, pysat's
+  `conf_limit` to `confl_limit`, Gooey's `option_stings` typo fixed). 13
+  were not changes of the object: the new class or its base gives the
+  attribute as a property, a method or a class attribute (tenacity's
+  `stop`, gunicorn's `headers`, ParallelSSH's `hosts` in a base class
+  of another module, dwave's `embedding`), a private attribute renamed
+  with the same value (urllib3, seaborn, PyDMD, artifacts,
+  micropython-mqtt, a `_provider_sems` to `_brakes`), and deptry's
+  dataclass field renamed, which made the `self` Explore gave the
+  method differ before it ran.
+- New, other findings (159 functions, of which 158 checked; the other
+  is not in the analysis under the name the comparison lists): 146
+  real (rerankers' provider `isaacus` added, faugus-launcher's
+  `runtime` key, open-parse's new `CombineSlicedImages` step,
+  spectre's `groupby` prefixed with `date,`, supermimic's state size 51
+  to 49). 2 are a change of type alone: flask-restx's `marshal_with`
+  defaults to `HTTPStatus.OK` instead of `200`, which counts as `1` and
+  `1.0` do. 6 rest on made-up values of the wrong kind and are rated
+  low (cashews, spleeter, insights, DeeZy, django-extensions' two,
+  whose old version also failed to read a name its enclosing function
+  imports, fixed below). 4 were false: artifacts' validator holds a
+  registry whose private attribute was renamed (fixed below);
+  Autovisor's input is built from a test double the commit changed;
+  DreamO now passes an outside constructor its own defaults; and
+  Semantic-VAE replaced an outside function with a local copy, whose
+  result differs from the made-up one (BACKLOG).
+
+Time: 0.86 times the baseline in all (10.8 h against 12.5 h on the
+commits both finished) and 0.91 for the median run. Four commits that
+reached 150 s in the baseline finish (WyckoffTradingAgent, AiSOC,
+javis-os and passivbot, at 138 to 145 s); four reached it only in this
+build: gaia's and agent-foundation's had taken 149 s, and BlackSheep's
+and Memento-Skills' 22 s and 45 s. Those two compared objects that
+refer to each other along every path (fixed below).
+
+The fixes (the last items of the changelog's 0.9.0): what the new
+class or a base in another module gives as a property, a method or a
+class attribute is no attribute "not set"; a private attribute renamed
+with the same value is no change of its object, nor of one that holds
+it; an input each version makes differently before a method runs is
+compared only on what the method changes; objects that refer to each
+other are compared once per pair; a function defined inside another
+reads the names its enclosing function imports. Explore tries first the
+literals only one version compares with, gives a `Callable` parameter
+of a constructor a function from outside, and goes on from a round left
+behind once the best round has nothing left to try.
+
+They were run on 575 of the commits: the 232 of the earlier sample and
+343 whose findings of any kind changed in the full rerun, that reached
+150 s, or in which Explore newly left constructors out (the five killed
+left out). What this run gained and lost was checked against the code,
+and led to two more fixes, run again on the commits they concern (169
+commits with unknown cases the first rule can settle, 8 that iterate an
+object of the analyzed code):
+
+- A branch added before a `raise` the input alone decides is a branch
+  and error change: Qwen-MM-Plugins' new `backend == "serply"` calls
+  `requests.get` where the old version raises `ValueError`. The rule
+  for different outside calls this round added had made four such
+  functions UNKNOWN, as only one version went past a value from
+  outside. The rule found 16 more functions, 13 of them changes of the
+  commit (the other three are below): oauthlib's
+  `prepare_token_revocation_request` raises `TypeError` for a
+  `callback` now, gemini-skills' `upload_file` raises without
+  `GEMINI_API_KEY`, rerankers and Windows-Use accept a new provider,
+  waitress' `HTTPChannel.service` raises `IndexError` for an empty
+  list of requests, and Semantic-VAE's copied `AudioPathDataset`
+  misses its `import glob`, a real `NameError`.
+- A `for`, `list()` or unpacking of an object of the analyzed code goes
+  through its `__iter__`; it raised a made-up `TypeError`. The rule
+  above made it an error change in werkzeug's `get_wsgi_headers`; it is
+  an output change now (the new version leaves `self.response` empty).
+
+| On the 533 commits every run finished | Full rerun | With the fixes |
+|---|---|---|
+| UNKNOWN share | 23.4% | 23.1% |
+| Output / error changed cases | 8,529 / 1,146 | 8,413 / 1,342 |
+| Runs with output or error findings | 218 | 221 |
+| Complete | 147 | 147 |
+| Median / 90th percentile | 5.5 s / 42 s | 7.4 s / 60 s |
+| Analysis time | 2.2 h | 2.9 h |
+
+Findings, against the full rerun (on the 529 commits both finished):
+19 functions lost output or error findings and 33 gained them, and all
+were checked against the code.
+
+- Lost: 17 are the false findings the fixes are for (tenacity,
+  gunicorn, ParallelSSH's two, urllib3, seaborn, PyDMD, artifacts' two,
+  micropython-mqtt's `_publishTimeout`, dwave, deptry's two,
+  django-extensions' two, the internship list's `HostLimiter`, and
+  werkzeug's `freeze`, whose `content_length` is a property of a base
+  class in another module). stocking-texture-tool's `export` is a
+  branch change only in the cases sampled (see "Precision of
+  findings"), and nltk's `val_dump` lost a low error change made of a
+  made-up value. The others the sample lost came back with the fixes or
+  in a second run (codex-autoresearch's `status` and ui-ux-pro-max's
+  two `generate`, cut by the time limit in the first).
+- Gained: 27 are real. dbt-score's `lint`, IvyeaOps'
+  `console_session_list` and MonkeyOCR's `choose_example` were found
+  again (above); python-lsp-server's `m_initialize` adds
+  `foldingRangeProvider`, reolink-fw-archive's `add_and_clean` adds
+  `model_id` and `hw_ver_id` to live firmware, werkzeug's
+  `get_wsgi_headers` clears the body for a status without one,
+  findatapy's `download_daily` was a stub returning `None` and now
+  downloads, pypykatz's `asreproast` now calls itself where it meant
+  the imported function and fails, and shortlist's `whats_new_seen`
+  accepts the version the commit bumps to. 6 rest on made-up values:
+  of the wrong kind (spleeter, connectlife-ha, django-cms'
+  `validate_path` given a list), an answer no supported Python gives
+  (yapf's `FormatFiles` with `sys.version_info[1] < 6` true), an input
+  without a key its only producer always sets (RedditVideoMakerBot's
+  `imagemaker`), and a copied outside function (Semantic-VAE's
+  `AudioLoader`, BACKLOG). None is false.
+
+The sample's time grew with the load: it ran three commits at a time
+beside another run. Run alone, the three commits whose time grew most
+in it (1.6 to 2.1 times: conan, resin, pyelftools) take 70 s, 48 s and
+26 s with this build, 76 s, 48 s and 26 s with the build before the
+last fixes, and took 64 s, 53 s and 25 s in the full rerun.
+
 ## Precision of findings: 120 findings checked by hand
 
 How many of the cases whose output or error changed are real changes of
@@ -1419,3 +1611,28 @@ earlier build also made a case UNKNOWN when both versions raise
 different errors and one went past an unknown value: it lost 11 real
 findings (dm-haiku's `NonEmptyStateError`, lean-explore's `typer.Exit`)
 and 9 artifacts, and was left out.
+
+The build for 0.9.0 (`precision.py` on the run of the 120 commits: real
+87 kept and 1 gone, bug 2, artifact 21, wrong 4 kept and 5 gone) keeps 89
+of the 90 real findings. stocking-texture-tool's `export` is a branch
+change only: in the cases this build samples, the old version rejects
+`kind='texture'` and the new one goes on and raises `ValueError` for a
+folder the made-up `os.path.isdir` says is missing, and an error change is
+told by the exception type, not the message. The case where
+`os.path.isdir` is true and the new version reached a `TypeError` was not
+sampled (it went the same way once after 0.8.0 and came back).
+reolink-fw-archive's `add_and_clean`, labelled wrong for the `dict | dict`
+fixed in 0.8.0, has another finding now, and it is real: given
+`source='live'` and an info without `sha256`, the new version adds
+`model_id` and `hw_ver_id` to the firmware (high). Counting it, wandb's
+and gcsa's as real:
+
+| Confidence | Findings | Real |
+|---|---:|---:|
+| high | 34 | 34 (100%) |
+| medium | 55 | 47 (85%) |
+| low | 25 | 11 (44%) |
+| All | 114 | 92 (81%) |
+
+The wrong findings left are PocketFlow's and authlib's (above); of the 20
+artifacts, 13 are low and 7 medium, as before.

@@ -13916,6 +13916,47 @@ fn explore_counts_a_branch_the_input_decides_before_different_outside_calls() {
     assert!(texture.iter().all(|c| c["error_changed"] == true), "{e:#}");
 }
 
+/// The new version adds a branch before the `raise` the old one reaches
+/// on the input alone (Qwen-MM-Plugins' `backend == "serply"`), and the
+/// branch asks about what a call outside the analyzed code returned: the
+/// old version decides no condition there, so the paths part whatever
+/// that call returns, and the case is a branch and error change.
+#[test]
+fn explore_counts_a_branch_added_before_a_raise_the_input_decides() {
+    let before = "import requests\n\n\ndef search(query: str, backend: str):\n    if backend == \"serper\":\n        return [query]\n    if backend == \"exa\":\n        return [query, query]\n    raise ValueError(\"unsupported backend \" + backend)\n";
+    let after = before.replace(
+        "    raise ValueError",
+        "    if backend == \"serply\":\n        data = requests.get(\"https://api.serply.io\", params={\"q\": query}).json()\n        return [d for d in (data or {}).get(\"results\", [])]\n    raise ValueError",
+    );
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.search");
+    // Cases where the new version itself stops at a question no round
+    // answered stay unknown.
+    let serply: Vec<&Value> = e["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["inputs"]["backend"]["text"] == "serply" && c["after"]["status"] != "UNKNOWN")
+        .collect();
+    assert!(!serply.is_empty(), "{e:#}");
+    assert!(
+        serply.iter().all(|c| c["unknown"] == false
+            && c["branch_changed"] == true
+            && c["error_changed"] == true),
+        "{e:#}"
+    );
+    // The backends both versions know are the same.
+    assert!(
+        e["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["inputs"]["backend"]["text"] == "exa")
+            .all(|c| c["branch_changed"] == false && c["error_changed"] == false),
+        "{e:#}"
+    );
+}
+
 /// A loop that checks each key of a dict from outside the analyzed code
 /// (`if key in data:` for every default) asks one question per key: one
 /// answer for the whole family ("every key is there", "none is") settles

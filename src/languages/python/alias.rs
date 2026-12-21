@@ -1,0 +1,5313 @@
+//! Where a write into an object is read, through every reference the
+//! analyzed code has to it.
+//!
+//! The flow builder follows a write into an object by rules about one name
+//! or one attribute (see `flow` and `self_attributes`). A write it does not
+//! follow (`FlowGraph::escapes`) is asked about here: which other names,
+//! attributes, parameters and containers may hold the written object, and
+//! which expressions read from it there. Only the writes the changed values
+//! reach are asked about, and only the functions that mention what may hold
+//! the object are read.
+//!
+//! A *place* is a local name, a module-level name, an attribute (by its name
+//! and the family of its class) or what a function returns. A *path* says
+//! where in the place's object something is: `[k][*]` is an item of the
+//! item `k`. The object is looked for backward (what was assigned to the
+//! place, what callers passed, what was put into the container it came
+//! from) and from each place found forward (what else was assigned from
+//! it). Order of statements is not taken into account, so every read found
+//! is POSSIBLE.
+//!
+//! What code outside the analyzed code does with an object it gave or was
+//! given is not known, as for any value passed to it.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::{
+    AnyNodeRef, BoolOp, CmpOp, Comprehension, ExceptHandler, Expr, ExprContext, ExprLambda,
+    Operator, Parameters, Pattern, Stmt, StmtFunctionDef,
+};
+use ruff_text_size::{Ranged, TextRange};
+
+use super::{ModuleBindings, NameTarget, ParsedModule, Scope, body_range, enums, flow, scope_root};
+use crate::analysis::value::{FlowGraph, FlowLink};
+use crate::model::{EdgeKind, NodeKind, Resolution, SnapshotGraph, Span};
+
+/// States one question (where is what a write puts there read, what may a
+/// call call) may go through, with the searches it starts, and
+/// those of all questions about a snapshot. A big repository would take
+/// minutes otherwise.
+const MAX_QUESTION_STEPS: usize = 500_000;
+const MAX_STEPS: usize = 2_000_000;
+
+/// Starts the text of an integer key: no name or usual string does.
+const INT: char = '\u{1}';
+/// Paths followed in one place before they are cut short.
+const MANY_PATHS: usize = 16;
+/// States a search for the calls of one function value may visit, and how
+/// many of them may be inside each other.
+const MAX_VALUE_STATES: usize = 2_500;
+const MAX_CALLEE_STATES: usize = 1_000;
+/// Most states of the search for what an unresolved call calls.
+const MAX_ASKED_STATES: usize = 4_000;
+const MAX_HANDED_STATES: usize = 200;
+const MAX_INSIDE: usize = 200;
+/// Most (place, path) states one question may visit.
+const MAX_STATES: usize = 30_000;
+/// Most functions and modules that may mention one place.
+const MAX_UNITS: usize = 300;
+/// Most reads one write is linked to.
+const MAX_READS: usize = 2_000;
+/// Most functions a method call the call graph does not resolve may call,
+/// by the method's name.
+const MAX_BY_NAME: usize = 8;
+
+/// Most steps of a path.
+const DEPTH: usize = 5;
+
+/// Any item.
+const ANY: u32 = 0;
+/// Any number of steps, or none: the end of a path too long to keep.
+const DEEP: u32 = ATTR - 1;
+/// Set in the keys that are attribute names.
+const ATTR: u32 = 1 << 31;
+
+/// Where in an object something is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+struct Path {
+    len: u8,
+    keys: [u32; DEPTH],
+}
+
+/// What is left of a path after another one is taken off its start.
+enum Rest {
+    /// The path goes through the other one and on.
+    Past(Path),
+    /// It ends inside the other one, which goes on.
+    Within(Path),
+    /// They differ.
+    No,
+}
+
+/// `x.a` and `x["a"]` may be the same: some objects give both.
+fn same_key(a: u32, b: u32) -> bool {
+    a == b || a == ANY || b == ANY || a ^ b == ATTR
+}
+
+impl Path {
+    /// The first `DEPTH` steps, with `DEEP` for the rest.
+    fn of(keys: &[u32]) -> Path {
+        let mut p = Path::default();
+        for (i, k) in keys.iter().enumerate() {
+            if i + 1 == DEPTH && keys.len() > DEPTH || *k == DEEP {
+                p.keys[i] = DEEP;
+                p.len = i as u8 + 1;
+                return p;
+            }
+            p.keys[i] = *k;
+            p.len = i as u8 + 1;
+        }
+        p
+    }
+    fn one(key: u32) -> Path {
+        Path::of(&[key])
+    }
+    fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+    fn is_deep(&self) -> bool {
+        self.keys().last() == Some(&DEEP)
+    }
+    /// The number of steps there are at least.
+    fn least(&self) -> usize {
+        self.len() - usize::from(self.is_deep())
+    }
+    /// The path may have at least `n` steps.
+    fn may_have(&self, n: usize) -> bool {
+        self.is_deep() || self.len() >= n
+    }
+    fn keys(&self) -> &[u32] {
+        &self.keys[..self.len()]
+    }
+    fn then(&self, next: &Path) -> Path {
+        let mut keys = self.keys().to_vec();
+        keys.extend_from_slice(next.keys());
+        Path::of(&keys)
+    }
+    fn after(&self, n: usize) -> Path {
+        Path::of(&self.keys()[n..])
+    }
+    fn strip(&self, start: &Path) -> Rest {
+        for (a, b) in self.keys().iter().zip(start.keys()) {
+            if *a == DEEP {
+                return Rest::Past(Path::one(DEEP));
+            }
+            if *b == DEEP {
+                return Rest::Past(Path::one(DEEP));
+            }
+            if !same_key(*a, *b) {
+                return Rest::No;
+            }
+        }
+        if self.len() >= start.len() {
+            Rest::Past(self.after(start.len()))
+        } else if start.keys()[self.len()] == DEEP {
+            Rest::Past(Path::default())
+        } else {
+            Rest::Within(start.after(self.len()))
+        }
+    }
+    /// The path goes through `start`: the rest of it.
+    fn past(&self, start: &Path) -> Option<Path> {
+        match self.strip(start) {
+            Rest::Past(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+/// A place an object may be held in.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum Place {
+    /// Not known.
+    Unknown,
+    /// A name of a function (its unit), or one bound by the comprehension
+    /// or lambda at an offset (0: the function's own).
+    Name(u32, u32, String),
+    /// A module-level name of the analyzed code or a name of code outside
+    /// it (`os.environ`); with `()`, what calling it gives.
+    Global(String),
+    /// An attribute, by the family of its class (0: not known).
+    Attr(u32, String),
+    /// What a function returns; what it yields is in it.
+    Return(u32),
+    /// The instances of a family of classes.
+    Instance(u32),
+    /// What a call of a function held in a variable gives (see `ValueCall`).
+    Called(u32),
+    /// A module as an object: it holds its names (`globals()`, `vars(m)`,
+    /// `getattr(m, name)`). `*`: one imported by a computed name.
+    Module(String),
+    /// The names of a function as an object (`locals()`).
+    Names(u32),
+    /// A method taken from an object (`callback = x.handle`), by its name
+    /// and the family of the object (0: not known). With `*`, by the start
+    /// of a computed name (`getattr(self, "visit_" + kind)`).
+    Method(u32, String),
+    /// What code outside the analyzed code gives when it is given a class
+    /// (`session.query(User).first()`, `Entry.objects.all()`): instances of
+    /// its family, or a container of them.
+    Given(u32),
+}
+
+/// The object at `from` in the place `at` may be the one at `to` in the
+/// value of an expression.
+#[derive(Clone, Copy, Debug)]
+struct Source {
+    at: u32,
+    from: Path,
+    to: Path,
+}
+
+/// The object at `from_path` in one place may be the one at `to_path` in
+/// another.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Move {
+    from: u32,
+    from_path: Path,
+    to: u32,
+    to_path: Path,
+    /// Put into the object the place holds (`d[k] = x`, `d.append(x)`),
+    /// which other places may hold too.
+    into: bool,
+}
+
+/// What a read of a place does with the object.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Use {
+    /// Uses it.
+    Read,
+    /// Passes the object on to another place: a `Move` says where to.
+    Pass,
+    /// Looks at the object, not into it (`x is None`, `if x:`, `len(x)`).
+    Look,
+}
+
+/// A read of a place.
+#[derive(Clone, Copy)]
+struct Load {
+    unit: u32,
+    offset: u32,
+    /// The attribute read, when the place is one (an index into `texts`).
+    attr: Option<u32>,
+    /// What of the object is read.
+    path: Path,
+    does: Use,
+}
+
+/// The code of a function (without the functions in it), or the code of a
+/// module outside its functions.
+struct Unit<'m> {
+    symbol: String,
+    module: &'m str,
+    code: &'m ParsedModule,
+    def: Option<&'m StmtFunctionDef>,
+    scope: Option<usize>,
+    /// The function it is defined in.
+    parent: Option<u32>,
+    nested: Vec<u32>,
+    /// The family of the class it is a method of, and whether its first
+    /// parameter is bound by the call (not a static method).
+    family: u32,
+    bound: bool,
+    generator: bool,
+    locals: BTreeSet<String>,
+    /// Names bound by imports in the function, with what they stand for.
+    imports: HashMap<String, String>,
+    /// In tests, examples, docs or benchmarks.
+    outside_scope: bool,
+}
+
+/// A place in the source where a value is written into an object.
+#[derive(Clone)]
+struct Target {
+    /// Where the written object is.
+    objects: Vec<(u32, Path)>,
+    /// The family of its class (0: not known).
+    family: u32,
+    /// Where in it the value goes; `None`: the value takes the whole place
+    /// (`global X; X = v`).
+    key: Option<u32>,
+}
+
+/// Called for each state a search comes to, with the places it is about.
+type Visit<'v, 'm> = &'v mut dyn FnMut(&mut Aliases<'m>, &State, &[u32]) -> Result<(), Stop>;
+
+/// Flow nodes that read something, and the slots they read it into.
+type Users = Vec<(String, Option<String>)>;
+
+/// The reads and writes of one function's flow by source position.
+struct UnitFlow {
+    names: HashMap<u32, Users>,
+    attrs: HashMap<(u32, String), Users>,
+    calls: HashMap<u32, Users>,
+    written: HashMap<String, Vec<TextRange>>,
+}
+
+/// What a name (or a dotted name) of a module stands for.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Ref {
+    /// A module-level name of the analyzed code, or a name outside it.
+    Name(String),
+    /// A module of the analyzed code.
+    Module(String),
+    Builtin,
+    /// Bound in more than one way, or perhaps by a `from m import *`.
+    Unknown,
+}
+
+/// How far back the object was put into the container a state is about:
+/// how a state goes on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Way {
+    /// Where the object came from. What was put into a container at least
+    /// this many steps above the object is followed.
+    Back(u8),
+    /// Where it goes; with the same number, what other places put into the
+    /// container is followed back too.
+    On(Option<u8>),
+}
+
+/// What a call the call graph has no target for calls, as its function sees
+/// it (see `Aliases::callees`).
+#[derive(Clone, Default)]
+struct Asked<'m> {
+    /// Functions and classes the callee names.
+    units: Vec<u32>,
+    families: BTreeSet<u32>,
+    /// Where the callee is held, or for a method the object.
+    held: Vec<(u32, Path)>,
+    method: Option<&'m str>,
+    unknown: bool,
+}
+
+/// What a call the call graph has no target for may call.
+#[derive(Default)]
+pub(super) struct Callees {
+    /// Functions and classes of the analyzed code.
+    pub(super) symbols: BTreeSet<String>,
+    /// All of them are found: without any, the callee comes from code
+    /// outside the analyzed code.
+    pub(super) known: bool,
+    /// The object may be an argument of a function nothing in the analyzed
+    /// code calls.
+    pub(super) given: bool,
+}
+
+/// Where a search is: a place, a path in what it holds, and how it goes on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct State {
+    at: u32,
+    path: Path,
+    way: Way,
+    /// The object came out of a call of this function: what the same call
+    /// holds of it does not go to the function's other callers.
+    call: Option<u32>,
+}
+
+/// A call of a function the callee expression holds as a value
+/// (`HANDLERS[name](payload)`, `callback(x)`).
+struct ValueCall<'m> {
+    /// A function given to code outside the analyzed code, which may call
+    /// it with any of the other arguments.
+    handed: bool,
+    /// A method called on an object: more methods have the name than are
+    /// all taken for the callee.
+    method: Option<&'m str>,
+    unit: u32,
+    /// Where each argument is read (its offset and attribute), when it is a
+    /// name or an attribute.
+    seen: Vec<Option<(u32, Option<u32>)>>,
+    values: Vec<(bool, Vec<Source>)>,
+    named: Vec<(Option<&'m str>, Vec<Source>)>,
+    /// The place of its result.
+    result: u32,
+}
+
+/// Why the reads of a written object are not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stop {
+    /// The object came from code the call graph does not resolve.
+    Unknown,
+    /// Too many places.
+    Places,
+    /// A place too many functions mention.
+    Units,
+    /// Too many reads.
+    Reads,
+    /// Read by code outside functions.
+    ModuleCode,
+    /// Held by a name that code may read by a computed name (`globals()`).
+    Computed,
+    /// Custom attribute access of the object's class.
+    Hooks,
+}
+
+/// Attributes of objects of outside code that give the same data
+/// (`df.loc[k] = v` writes into `df`).
+const SAME_DATA: [&str; 17] = [
+    "loc", "iloc", "at", "iat", "flat", "T", "values", "real", "imag", "data", "grad", "array",
+    "__dict__", "mT", "H", "buffer", "_data",
+];
+
+/// Methods of outside objects that may give the same data.
+const SAME_DATA_CALLS: [&str; 29] = [
+    "view",
+    "reshape",
+    "squeeze",
+    "unsqueeze",
+    "transpose",
+    "permute",
+    "flatten",
+    "ravel",
+    "detach",
+    "to",
+    "cpu",
+    "cuda",
+    "numpy",
+    "contiguous",
+    "expand",
+    "expand_as",
+    "view_as",
+    "float",
+    "double",
+    "long",
+    "half",
+    "int",
+    "bool",
+    "type",
+    "swapaxes",
+    "narrow",
+    "select",
+    "unbind",
+    "__enter__",
+];
+
+/// Functions that give their first argument, or a view of it.
+const SAME_ARGUMENT: [&str; 16] = [
+    "cast",
+    "asarray",
+    "asanyarray",
+    "ascontiguousarray",
+    "atleast_1d",
+    "atleast_2d",
+    "atleast_3d",
+    "ravel",
+    "reshape",
+    "squeeze",
+    "transpose",
+    "expand_dims",
+    "from_numpy",
+    "as_tensor",
+    "swapaxes",
+    "aclosing",
+];
+
+/// Functions that give a new container of their argument's items.
+const NEW_CONTAINER: [&str; 21] = [
+    "list",
+    "tuple",
+    "set",
+    "frozenset",
+    "sorted",
+    "reversed",
+    "iter",
+    "dict",
+    "OrderedDict",
+    "deque",
+    "copy",
+    "Counter",
+    "chain",
+    "islice",
+    "cycle",
+    "filter",
+    "UserDict",
+    "MappingProxyType",
+    "tee",
+    "from_iterable",
+    "tqdm",
+];
+
+/// Builtins that look at their arguments without reading what they hold.
+const LOOKS: [&str; 8] = [
+    "isinstance",
+    "len",
+    "id",
+    "type",
+    "callable",
+    "hasattr",
+    "issubclass",
+    "hash",
+];
+
+pub(super) struct Aliases<'m> {
+    modules: &'m BTreeMap<String, ParsedModule>,
+    scopes: &'m [Scope],
+    enums: &'m enums::EnumIndex,
+    graph: &'m SnapshotGraph,
+    prefix: &'static str,
+    bindings: ModuleBindings,
+    units: Vec<Unit<'m>>,
+    /// Function symbol -> unit.
+    unit_of: HashMap<String, u32>,
+    /// Module name -> the unit of its code outside functions.
+    module_unit: HashMap<&'m str, u32>,
+    module_at: HashMap<&'m str, &'m str>,
+    /// Units that mention an attribute name.
+    attr_units: HashMap<&'m str, Vec<u32>>,
+    /// Units that mention a module-level or outside name.
+    name_units: HashMap<String, Vec<u32>>,
+    /// Attributes some code stores or a class body binds.
+    stored: HashSet<&'m str>,
+    /// Properties by name.
+    properties: HashMap<&'m str, Vec<u32>>,
+    /// Functions by their own name, with the call sites nothing resolves
+    /// that call something by that name.
+    named: HashMap<&'m str, Vec<u32>>,
+    unresolved: HashMap<String, Vec<u32>>,
+    /// Attribute and function names used other than by calling them.
+    values: HashSet<&'m str>,
+    /// Units with a resolved call of each unit, and of each family's
+    /// classes.
+    callers: HashMap<u32, Vec<u32>>,
+    makers: HashMap<u32, Vec<u32>>,
+    /// Indexes of the call edges by the unit the call is in.
+    calls: HashMap<u32, Vec<usize>>,
+    /// Module-level names bound in more than one way, with what their
+    /// imports name.
+    several: BTreeMap<String, Vec<String>>,
+    /// Class -> its family (classes joined by their analyzed bases), and
+    /// the methods of each.
+    families: HashMap<String, u32>,
+    methods: HashMap<u32, Vec<u32>>,
+    /// Families with a class that has custom attribute access.
+    hooked: HashSet<u32>,
+    /// Families whose constructors may give an object made before
+    /// (`__new__`, a metaclass, a class decorator).
+    kept: HashSet<u32>,
+    /// The names of the functions of the analyzed code.
+    functions_named: HashSet<&'m str>,
+    /// Methods taken by a computed name, as in `Place::Method`, and the
+    /// units that do it.
+    taken: BTreeSet<(u32, String)>,
+    takers: Vec<(u32, &'m str)>,
+    /// Classes of each family.
+    classes: HashMap<u32, Vec<String>>,
+    /// Units that hold a module as an object, by the module.
+    held_modules: HashMap<String, Vec<u32>>,
+    /// Modules and units with names `exec` may read and bind.
+    open_modules: HashSet<String>,
+    open_units: HashSet<u32>,
+    refs: HashMap<(String, String), Ref>,
+
+    places: HashMap<Place, u32>,
+    place_list: Vec<Place>,
+    /// Attribute name -> its places.
+    attr_places: HashMap<String, Vec<u32>>,
+    texts: HashMap<String, u32>,
+    text_list: Vec<String>,
+    moves: Vec<Move>,
+    known_moves: HashSet<Move>,
+    from: HashMap<u32, Vec<u32>>,
+    to: HashMap<u32, Vec<u32>>,
+    loads: HashMap<u32, Vec<Load>>,
+    /// Places that are the instance a method is called on, or a name
+    /// annotated with a class: the family.
+    instances: HashMap<u32, u32>,
+    selves: HashMap<u32, u32>,
+    read_units: HashSet<u32>,
+    /// Names of any module that are joined (see `join_any_module`).
+    any_names: HashSet<u32>,
+    /// Places whose units are read (see `learn`).
+    learned: HashSet<(u32, bool)>,
+    targets: HashMap<(u32, TextRange), Target>,
+    unit_flows: HashMap<u32, Rc<UnitFlow>>,
+    /// Lambdas by their unit and offset.
+    lambdas: HashMap<(u32, u32), &'m ExprLambda>,
+    value_calls: Vec<Rc<ValueCall<'m>>>,
+    /// The calls that get what a place holds.
+    given_at: HashMap<u32, Vec<u32>>,
+    /// Where the callee of each is held.
+    callee_at: Vec<Vec<(u32, Path)>>,
+    /// The calls of what a place holds at a path.
+    called_at: HashMap<u32, Vec<(Path, u32)>>,
+    /// Functions and lambdas (with their offset) whose calls through
+    /// variables are bound.
+    /// (`Some`: why not).
+    by_value: HashMap<(u32, u32), Option<Stop>>,
+    /// Searches for such calls inside another search.
+    inside: usize,
+    /// Calls whose callee was looked for.
+    callees: HashSet<u32>,
+    /// Calls of methods with a common name (see `ValueCall::method`).
+    method_calls: HashMap<&'m str, Vec<u32>>,
+    /// Those with callees that may not all be found.
+    callees_lost: HashSet<u32>,
+    /// States the searches went through.
+    steps: usize,
+    /// How far they may count in the search under way.
+    until: usize,
+    /// The search under way did not find everything.
+    lost: bool,
+    /// It came to a parameter nothing in the analyzed code fills.
+    given: bool,
+    /// Calls without a target in the call graph, by unit and position, and
+    /// what their functions say of the callee.
+    open_calls: HashSet<(u32, [u64; 4])>,
+    asked: HashMap<(u32, [u64; 4]), Asked<'m>>,
+    /// `attrgetter("rate")` as a value, by unit and offset: what it reads.
+    getters: HashMap<(u32, u32), Vec<Path>>,
+    /// Units with such values, until their calls are found.
+    getter_units: Vec<u32>,
+    /// What expressions of the unit being read give (see `found_at`).
+    found: HashMap<usize, Vec<Source>>,
+    /// Reads are not counted while this is not 0 (see `found_at`).
+    quiet: usize,
+}
+
+/// The unit being read, with the names comprehensions and lambdas bind.
+struct Reader<'m> {
+    unit: u32,
+    frames: Vec<HashMap<&'m str, u32>>,
+    /// Call sites of the unit by position, with the callables called.
+    calls: Rc<HashMap<[u64; 4], Vec<&'m str>>>,
+}
+
+/// Names of the places of a lambda (besides its parameters): what it gives.
+/// The lambda itself has the empty name.
+const RESULT: &str = "return";
+
+/// Functions and methods outside the analyzed code that call a function they
+/// are given with their other arguments, or with what those hold.
+const CALLS_BACK: [&str; 32] = [
+    "Process",
+    "Thread",
+    "Timer",
+    "accumulate",
+    "add_done_callback",
+    "agg",
+    "aggregate",
+    "apply",
+    "apply_async",
+    "applymap",
+    "call_later",
+    "call_soon",
+    "call_soon_threadsafe",
+    "filter",
+    "groupby",
+    "imap",
+    "imap_unordered",
+    "map",
+    "map_async",
+    "max",
+    "min",
+    "partial",
+    "pipe",
+    "reduce",
+    "run_in_executor",
+    "sort",
+    "sorted",
+    "starmap",
+    "submit",
+    "sum",
+    "to_thread",
+    "transform",
+];
+
+/// Methods of operators both sides of which often are of the same class.
+const TAKES_OTHER: &[&str] = &[
+    "__add__",
+    "__and__",
+    "__eq__",
+    "__ge__",
+    "__gt__",
+    "__iadd__",
+    "__iand__",
+    "__ior__",
+    "__isub__",
+    "__le__",
+    "__lt__",
+    "__mul__",
+    "__ne__",
+    "__or__",
+    "__radd__",
+    "__sub__",
+    "__truediv__",
+    "__xor__",
+];
+
+/// `Load::attr` of a call that gives an object holding names (`globals()`).
+const CALL: u32 = u32::MAX;
+
+const HERE: Path = Path {
+    len: 0,
+    keys: [ANY; DEPTH],
+};
+
+/// The text of a dotted name.
+fn dotted_text(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Name(n) => Some(n.id.to_string()),
+        Expr::Attribute(a) => Some(format!("{}.{}", dotted_text(&a.value)?, a.attr)),
+        _ => None,
+    }
+}
+
+/// The module `import_module(e)` gives: `*` when the name is computed.
+fn module_named(e: Option<&Expr>) -> &str {
+    match e {
+        Some(Expr::StringLiteral(s)) if !s.value.to_str().starts_with('.') => s.value.to_str(),
+        _ => "*",
+    }
+}
+
+/// How a computed name starts (`"visit_" + kind`, `f"on_{event}"`).
+fn literal_start(e: &Expr) -> &str {
+    match e {
+        Expr::StringLiteral(s) => s.value.to_str(),
+        Expr::BinOp(b) if matches!(b.op, Operator::Add | Operator::Mod) => {
+            let start = literal_start(&b.left);
+            start.split('%').next().unwrap_or(start)
+        }
+        Expr::FString(f) => f
+            .value
+            .elements()
+            .next()
+            .and_then(|e| match e {
+                ruff_python_ast::InterpolatedStringElement::Literal(l) => Some(&*l.value),
+                _ => None,
+            })
+            .unwrap_or(""),
+        _ => "",
+    }
+}
+
+fn is_property(def: &StmtFunctionDef) -> bool {
+    def.decorator_list.iter().any(|d| match &d.expression {
+        Expr::Name(n) => matches!(n.id.as_str(), "property" | "cached_property"),
+        Expr::Attribute(a) => matches!(a.attr.as_str(), "cached_property" | "getter"),
+        Expr::Call(c) => {
+            matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "cached_property")
+        }
+        _ => false,
+    })
+}
+
+fn has_decorator(def: &StmtFunctionDef, name: &str) -> bool {
+    def.decorator_list
+        .iter()
+        .any(|d| matches!(&d.expression, Expr::Name(n) if n.id.as_str() == name))
+}
+
+/// The first parameter's name.
+fn first_param(def: &StmtFunctionDef) -> Option<&str> {
+    def.parameters
+        .posonlyargs
+        .iter()
+        .chain(&def.parameters.args)
+        .next()
+        .map(|p| p.parameter.name.id.as_str())
+}
+
+fn is_param(def: &StmtFunctionDef, name: &str) -> bool {
+    let p = &def.parameters;
+    p.posonlyargs
+        .iter()
+        .chain(&p.args)
+        .chain(&p.kwonlyargs)
+        .any(|x| x.parameter.name.id.as_str() == name)
+        || p.vararg
+            .iter()
+            .chain(&p.kwarg)
+            .any(|x| x.name.id.as_str() == name)
+}
+
+impl<'m> Aliases<'m> {
+    pub(super) fn new(
+        modules: &'m BTreeMap<String, ParsedModule>,
+        scopes: &'m [Scope],
+        enums: &'m enums::EnumIndex,
+        graph: &'m SnapshotGraph,
+        prefix: &'static str,
+    ) -> Self {
+        let mut a = Aliases {
+            modules,
+            scopes,
+            enums,
+            graph,
+            prefix,
+            bindings: ModuleBindings::of(modules),
+            units: Vec::new(),
+            unit_of: HashMap::new(),
+            module_unit: HashMap::new(),
+            module_at: HashMap::new(),
+            attr_units: HashMap::new(),
+            name_units: HashMap::new(),
+            stored: HashSet::new(),
+            properties: HashMap::new(),
+            named: HashMap::new(),
+            unresolved: HashMap::new(),
+            values: HashSet::new(),
+            callers: HashMap::new(),
+            makers: HashMap::new(),
+            calls: HashMap::new(),
+            several: BTreeMap::new(),
+            families: HashMap::new(),
+            methods: HashMap::new(),
+            hooked: HashSet::new(),
+            kept: HashSet::new(),
+            functions_named: HashSet::new(),
+            taken: BTreeSet::new(),
+            takers: Vec::new(),
+            classes: HashMap::new(),
+            held_modules: HashMap::new(),
+            open_modules: HashSet::new(),
+            open_units: HashSet::new(),
+            refs: HashMap::new(),
+            places: HashMap::new(),
+            place_list: Vec::new(),
+            attr_places: HashMap::new(),
+            texts: HashMap::new(),
+            text_list: Vec::new(),
+            moves: Vec::new(),
+            known_moves: HashSet::new(),
+            from: HashMap::new(),
+            to: HashMap::new(),
+            loads: HashMap::new(),
+            instances: HashMap::new(),
+            selves: HashMap::new(),
+            read_units: HashSet::new(),
+            learned: HashSet::new(),
+            any_names: HashSet::new(),
+            targets: HashMap::new(),
+            unit_flows: HashMap::new(),
+            lambdas: HashMap::new(),
+            value_calls: Vec::new(),
+            callee_at: Vec::new(),
+            given_at: HashMap::new(),
+            called_at: HashMap::new(),
+            by_value: HashMap::new(),
+            inside: 0,
+            callees: HashSet::new(),
+            method_calls: HashMap::new(),
+            callees_lost: HashSet::new(),
+            steps: 0,
+            until: 0,
+            lost: false,
+            given: false,
+            open_calls: HashSet::new(),
+            asked: HashMap::new(),
+            getters: HashMap::new(),
+            getter_units: Vec::new(),
+            found: HashMap::new(),
+            quiet: 0,
+        };
+        a.place(Place::Unknown);
+        a.text("");
+        a.find_several();
+        a.find_families();
+        a.find_units();
+        a.find_mentions();
+        a.find_calls();
+        a
+    }
+
+    fn place(&mut self, p: Place) -> u32 {
+        if let Some(i) = self.places.get(&p) {
+            return *i;
+        }
+        let i = self.place_list.len() as u32;
+        if let Place::Attr(_, name) = &p {
+            self.attr_places.entry(name.clone()).or_default().push(i);
+        }
+        self.places.insert(p.clone(), i);
+        self.place_list.push(p);
+        i
+    }
+
+    fn text(&mut self, t: &str) -> u32 {
+        if let Some(i) = self.texts.get(t) {
+            return *i;
+        }
+        let i = self.text_list.len() as u32;
+        self.texts.insert(t.to_owned(), i);
+        self.text_list.push(t.to_owned());
+        i
+    }
+
+    fn attr_key(&mut self, name: &str) -> u32 {
+        self.text(name) | ATTR
+    }
+
+    /// The key a subscript reads or writes: a literal, or any.
+    fn key(&mut self, e: &Expr) -> u32 {
+        match e {
+            Expr::StringLiteral(s) => self.text(s.value.to_str()),
+            Expr::NumberLiteral(n) => match &n.value {
+                ruff_python_ast::Number::Int(i) => {
+                    let t = format!("{INT}{i}");
+                    self.text(&t)
+                }
+                _ => ANY,
+            },
+            _ => ANY,
+        }
+    }
+
+    fn index_key(&mut self, i: usize) -> u32 {
+        self.text(&format!("{INT}{i}"))
+    }
+
+    /// Module-level names imported from more than one place.
+    fn find_several(&mut self) {
+        for ((module, name), found) in &self.bindings.bindings {
+            if found.len() < 2 {
+                continue;
+            }
+            let own = format!("{module}.{name}");
+            let mut targets: Vec<String> = Vec::new();
+            for b in found {
+                if let super::Binding::Import(t) = b
+                    && let NameTarget::Symbol(s) = self.bindings.follow(t, self.modules, 0)
+                    && s != own
+                    && !targets.contains(&s)
+                {
+                    targets.push(s);
+                }
+            }
+            if !targets.is_empty() {
+                self.several.insert(own, targets);
+            }
+        }
+    }
+
+    /// Classes joined through their bases of the analyzed code.
+    fn find_families(&mut self) {
+        fn root(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        let records = &self.enums.records;
+        let index: HashMap<&str, usize> = records
+            .keys()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        let mut parent: Vec<usize> = (0..index.len()).collect();
+        for (i, r) in records.values().enumerate() {
+            for b in &r.bases {
+                if let Some(j) = index.get(b.as_str()) {
+                    let (x, y) = (root(&mut parent, i), root(&mut parent, *j));
+                    parent[x] = y;
+                }
+            }
+        }
+        for (i, k) in records.keys().enumerate() {
+            // The second definition of a class by one name.
+            if let Some((first, _)) = k.split_once('#')
+                && let Some(j) = index.get(first)
+            {
+                let (x, y) = (root(&mut parent, i), root(&mut parent, *j));
+                parent[x] = y;
+            }
+        }
+        // Classes imported by one name (`if WINDOWS: from .a import A as X`
+        // with `else: from .b import B as X`): the name stands for any.
+        let mut also: Vec<(&String, usize)> = Vec::new();
+        for (own, targets) in &self.several {
+            let mut all = targets
+                .iter()
+                .chain([own])
+                .filter_map(|t| index.get(t.as_str()).copied());
+            if let Some(first) = all.next() {
+                for j in all {
+                    let (x, y) = (root(&mut parent, first), root(&mut parent, j));
+                    parent[x] = y;
+                }
+                also.push((own, first));
+            }
+        }
+        for (own, i) in also {
+            let f = root(&mut parent, i) as u32 + 1;
+            self.families.insert(own.clone(), f);
+            self.classes.entry(f).or_default().push(own.clone());
+        }
+        for (i, (k, r)) in records.iter().enumerate() {
+            let f = root(&mut parent, i) as u32 + 1;
+            self.families.insert(k.clone(), f);
+            self.classes.entry(f).or_default().push(k.clone());
+            if ["__setattr__", "__getattribute__", "__delattr__"]
+                .iter()
+                .any(|m| r.methods.contains_key(*m))
+            {
+                self.hooked.insert(f);
+            }
+            if r.methods.contains_key("__new__")
+                || !r.class_decorators.is_empty()
+                || r.opaque.as_deref().is_some_and(|o| o.contains("metaclass"))
+            {
+                self.kept.insert(f);
+            }
+        }
+    }
+
+    fn find_units(&mut self) {
+        for (name, m) in self.modules {
+            self.module_at.insert(m.path.as_str(), name.as_str());
+            let id = self.units.len() as u32;
+            self.module_unit.insert(name.as_str(), id);
+            self.units.push(Unit {
+                symbol: name.clone(),
+                module: name.as_str(),
+                code: m,
+                def: None,
+                scope: None,
+                parent: None,
+                nested: Vec::new(),
+                family: 0,
+                bound: false,
+                generator: false,
+                locals: BTreeSet::new(),
+                imports: HashMap::new(),
+                outside_scope: crate::simulation::explore::is_test_or_example(name),
+            });
+        }
+        for (i, s) in self.scopes.iter().enumerate() {
+            let Some((module, code)) = self.modules.get_key_value(&s.module) else {
+                continue;
+            };
+            let Some(AnyNodeRef::StmtFunctionDef(def)) = scope_root(&code.ast, s) else {
+                continue;
+            };
+            let base = s.symbol.split('#').next().unwrap_or(&s.symbol);
+            let class = base.rsplit_once('.').map_or("", |(c, _)| c);
+            let family = self.families.get(class).copied().unwrap_or(0);
+            let in_class = family != 0;
+            let id = self.units.len() as u32;
+            let mut imports = HashMap::new();
+            collect_imports(
+                &def.body,
+                module,
+                code.path.ends_with("__init__.py"),
+                &mut imports,
+            );
+            self.units.push(Unit {
+                symbol: s.symbol.clone(),
+                module: module.as_str(),
+                code,
+                def: Some(def),
+                scope: Some(i),
+                parent: None,
+                nested: Vec::new(),
+                family,
+                bound: in_class && !has_decorator(def, "staticmethod"),
+                generator: super::eval::is_generator(&def.body),
+                locals: flow::local_names(def),
+                imports,
+                outside_scope: crate::simulation::explore::is_test_or_example(&s.symbol),
+            });
+            self.functions_named.insert(def.name.id.as_str());
+            self.unit_of.insert(s.symbol.clone(), id);
+            self.named.entry(def.name.id.as_str()).or_default().push(id);
+            if in_class {
+                self.methods.entry(family).or_default().push(id);
+                if is_property(def) {
+                    self.properties
+                        .entry(def.name.id.as_str())
+                        .or_default()
+                        .push(id);
+                }
+            }
+        }
+    }
+
+    /// Which units mention which attributes and names.
+    fn find_mentions(&mut self) {
+        let by_body: HashMap<(&str, TextRange), u32> = self
+            .units
+            .iter()
+            .enumerate()
+            .filter_map(|(i, u)| {
+                Some(((u.module, body_range(&u.def?.body, u.def?.range)), i as u32))
+            })
+            .collect();
+        struct Scan<'m, 's> {
+            module: &'m str,
+            by_body: &'s HashMap<(&'m str, TextRange), u32>,
+            at: Vec<u32>,
+            class: bool,
+            attrs: Vec<(&'m str, u32)>,
+            names: Vec<(&'m str, u32)>,
+            /// `m.a` on a name, by the name, for names of modules.
+            dotted: Vec<(&'m Expr, u32)>,
+            stored: HashSet<&'m str>,
+            values: HashSet<&'m str>,
+            parents: Vec<(u32, u32)>,
+            /// The expression an attribute being visited is taken from.
+            base: Option<TextRange>,
+            /// Units that run computed code in their names (`exec`).
+            open: Vec<u32>,
+            /// Names and attributes used other than for one of their
+            /// attributes: modules among them are objects.
+            whole: Vec<(&'m Expr, u32)>,
+            /// Units that hold a module, by its name (`*`: any; empty: the
+            /// module they are in).
+            modules: Vec<(&'m str, u32)>,
+            getters: Vec<u32>,
+            takers: Vec<(u32, &'m str)>,
+        }
+        impl<'m> Scan<'m, '_> {
+            fn here(&self) -> u32 {
+                self.at.last().copied().unwrap_or(0)
+            }
+            fn mention(&mut self, attr: &'m str) {
+                let u = self.here();
+                if self.attrs.last() != Some(&(attr, u)) {
+                    self.attrs.push((attr, u));
+                }
+            }
+            fn class_name(&mut self, t: &'m Expr) {
+                match t {
+                    Expr::Name(n) => {
+                        self.stored.insert(n.id.as_str());
+                        self.mention(n.id.as_str());
+                    }
+                    Expr::Tuple(t) => t.elts.iter().for_each(|e| self.class_name(e)),
+                    _ => {}
+                }
+            }
+        }
+        impl<'m> Visitor<'m> for Scan<'m, '_> {
+            fn visit_stmt(&mut self, stmt: &'m Stmt) {
+                match stmt {
+                    Stmt::FunctionDef(f) => {
+                        for d in &f.decorator_list {
+                            self.visit_expr(&d.expression);
+                        }
+                        self.visit_parameters(&f.parameters);
+                        let id = self
+                            .by_body
+                            .get(&(self.module, body_range(&f.body, f.range)))
+                            .copied();
+                        let outer = std::mem::replace(&mut self.class, false);
+                        if let Some(id) = id {
+                            self.parents.push((id, self.here()));
+                            self.at.push(id);
+                        }
+                        self.visit_body(&f.body);
+                        if id.is_some() {
+                            self.at.pop();
+                        }
+                        self.class = outer;
+                    }
+                    Stmt::ClassDef(c) => {
+                        for d in &c.decorator_list {
+                            self.visit_expr(&d.expression);
+                        }
+                        if let Some(a) = &c.arguments {
+                            self.visit_arguments(a);
+                        }
+                        let outer = std::mem::replace(&mut self.class, true);
+                        self.visit_body(&c.body);
+                        self.class = outer;
+                    }
+                    _ => {
+                        if self.class {
+                            match stmt {
+                                Stmt::Assign(a) => {
+                                    a.targets.iter().for_each(|t| self.class_name(t))
+                                }
+                                Stmt::AnnAssign(a) => self.class_name(&a.target),
+                                _ => {}
+                            }
+                        }
+                        walk_stmt(self, stmt);
+                    }
+                }
+            }
+            fn visit_expr(&mut self, e: &'m Expr) {
+                match e {
+                    Expr::Name(n) => {
+                        let u = self.here();
+                        self.names.push((n.id.as_str(), u));
+                        self.values.insert(n.id.as_str());
+                        if self.base != Some(n.range()) {
+                            self.whole.push((e, u));
+                        }
+                    }
+                    Expr::Attribute(a) => {
+                        self.mention(a.attr.as_str());
+                        if a.ctx == ExprContext::Store {
+                            self.stored.insert(a.attr.as_str());
+                        } else {
+                            self.values.insert(a.attr.as_str());
+                        }
+                        if flow_dotted(&a.value) {
+                            let u = self.here();
+                            self.dotted.push((e, u));
+                        }
+                        match (a.attr.as_str(), a.value.as_ref()) {
+                            ("__dict__", v) => {
+                                let u = self.here();
+                                self.whole.push((v, u));
+                            }
+                            // `sys.modules[...]`.
+                            ("modules", Expr::Name(n)) if n.id.as_str() == "sys" => {
+                                let u = self.here();
+                                self.modules.push(("*", u));
+                                self.modules.push(("", u));
+                            }
+                            (_, v) => {
+                                if self.base != Some(a.range()) && flow_dotted(&a.value) {
+                                    let u = self.here();
+                                    self.whole.push((e, u));
+                                }
+                                self.base = Some(v.range());
+                            }
+                        }
+                    }
+                    Expr::Call(c) => {
+                        match c.func.as_ref() {
+                            Expr::Attribute(a) => {
+                                self.mention(a.attr.as_str());
+                                if flow_dotted(&a.value) {
+                                    let u = self.here();
+                                    self.dotted.push((c.func.as_ref(), u));
+                                }
+                                let u = self.here();
+                                match a.attr.as_str() {
+                                    "import_module" => self
+                                        .modules
+                                        .push((module_named(c.arguments.args.first()), u)),
+                                    "attrgetter" | "itemgetter" => self.getters.push(u),
+                                    _ => {}
+                                }
+                                self.base = Some(a.value.range());
+                                self.visit_expr(&a.value);
+                            }
+                            Expr::Name(n) => {
+                                let u = self.here();
+                                self.names.push((n.id.as_str(), u));
+                                let args = &c.arguments.args;
+                                match (n.id.as_str(), args.len()) {
+                                    ("globals", 0) => self.modules.push(("", u)),
+                                    ("eval", _) => self.modules.push(("", u)),
+                                    ("vars", 0) => self.modules.push(("", u)),
+                                    // Code run in the names of the caller.
+                                    ("exec", 1) => self.open.push(u),
+                                    ("import_module" | "__import__", _) => {
+                                        self.modules.push((module_named(args.first()), u));
+                                    }
+                                    ("attrgetter" | "itemgetter", _) => self.getters.push(u),
+                                    ("getattr", _)
+                                        if !matches!(
+                                            args.get(1),
+                                            None | Some(Expr::StringLiteral(_))
+                                        ) =>
+                                    {
+                                        self.takers.push((u, literal_start(&args[1])));
+                                    }
+                                    _ => {}
+                                }
+                                if matches!(n.id.as_str(), "getattr" | "setattr")
+                                    && let Some(Expr::StringLiteral(s)) = args.get(1)
+                                {
+                                    self.mention(s.value.to_str());
+                                    if n.id.as_str() == "setattr" {
+                                        self.stored.insert(s.value.to_str());
+                                    }
+                                }
+                            }
+                            f => self.visit_expr(f),
+                        }
+                        // `Config(rate=v)` may set the attribute `rate`.
+                        for k in &c.arguments.keywords {
+                            if let Some(n) = &k.arg {
+                                self.mention(n.id.as_str());
+                            }
+                        }
+                        self.visit_arguments(&c.arguments);
+                    }
+                    _ => walk_expr(self, e),
+                }
+                if let Expr::Attribute(a) = e {
+                    self.visit_expr(&a.value);
+                }
+            }
+        }
+        let modules = self.modules;
+        let mut parents = Vec::new();
+        for (name, m) in modules {
+            let mut scan = Scan {
+                module: name.as_str(),
+                by_body: &by_body,
+                at: vec![self.module_unit[name.as_str()]],
+                class: false,
+                attrs: Vec::new(),
+                names: Vec::new(),
+                dotted: Vec::new(),
+                stored: HashSet::new(),
+                values: HashSet::new(),
+                parents: Vec::new(),
+                open: Vec::new(),
+                whole: Vec::new(),
+                modules: Vec::new(),
+                getters: Vec::new(),
+                takers: Vec::new(),
+                base: None,
+            };
+            scan.visit_body(&m.ast.body);
+            let Scan {
+                attrs,
+                names,
+                dotted,
+                stored,
+                values,
+                parents: found,
+                open,
+                whole,
+                modules: held,
+                getters,
+                takers,
+                ..
+            } = scan;
+            self.stored.extend(stored);
+            self.values.extend(values);
+            parents.extend(found);
+            // Parents first: whether a name is one of a function around it.
+            for (u, p) in parents.drain(..) {
+                if self.units[p as usize].def.is_some() {
+                    self.units[u as usize].parent = Some(p);
+                    self.units[p as usize].nested.push(u);
+                }
+            }
+            // What tests and examples do is not followed.
+            let tests = self.units[self.module_unit[name.as_str()] as usize].outside_scope;
+            let open = open.into_iter().filter(|_| !tests);
+            let held = held.into_iter().filter(|_| !tests);
+            let whole = whole.into_iter().filter(|_| !tests);
+            for u in open {
+                self.open_modules.insert(name.clone());
+                self.open_units.insert(u);
+            }
+            for (m, u) in held {
+                let m = if m.is_empty() { name.as_str() } else { m };
+                self.held_modules.entry(m.to_owned()).or_default().push(u);
+            }
+            self.getter_units.extend(getters);
+            if !tests {
+                self.takers.extend(takers);
+            }
+            let mut known: HashMap<(String, u32), Option<String>> = HashMap::new();
+            for (e, u) in whole {
+                let Some(text) = dotted_text(e) else { continue };
+                if let Some(m) =
+                    known
+                        .entry((text, u))
+                        .or_insert_with(|| match self.dotted_ref(u, e) {
+                            Some(Ref::Module(m)) => Some(m),
+                            _ => None,
+                        })
+                {
+                    self.held_modules.entry(m.clone()).or_default().push(u);
+                }
+            }
+            for (attr, u) in attrs {
+                let v = self.attr_units.entry(attr).or_default();
+                if v.last() != Some(&u) {
+                    v.push(u);
+                }
+            }
+            let mut seen: HashSet<(&str, u32)> = HashSet::new();
+            for (n, u) in names {
+                if seen.insert((n, u))
+                    && let Some(Ref::Name(s)) = self.name_ref(u, n)
+                {
+                    self.name_units.entry(s).or_default().push(u);
+                }
+            }
+            let mut seen: HashSet<(String, u32)> = HashSet::new();
+            for (e, u) in dotted {
+                if let Some(Ref::Name(s)) = self.dotted_ref(u, e)
+                    && seen.insert((s.clone(), u))
+                {
+                    self.name_units.entry(s).or_default().push(u);
+                }
+            }
+        }
+        if let Some(us) = self.name_units.get("os.getenv").cloned() {
+            let v = self.name_units.entry("os.environ".to_owned());
+            v.or_default().extend(us);
+        }
+        // Read by the import of a name bound in several ways.
+        for (own, targets) in &self.several {
+            let m = own.rsplit_once('.').map_or("", |(m, _)| m);
+            for t in targets {
+                if let Some(u) = self.module_unit.get(m) {
+                    self.name_units.entry(t.clone()).or_default().push(*u);
+                }
+            }
+        }
+        for v in self
+            .attr_units
+            .values_mut()
+            .chain(self.name_units.values_mut())
+            .chain(self.held_modules.values_mut())
+        {
+            v.sort_unstable();
+            v.dedup();
+        }
+    }
+
+    fn find_calls(&mut self) {
+        let graph = self.graph;
+        let symbol_of: HashMap<&str, (&str, NodeKind)> = graph
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), (n.symbol.as_str(), n.kind)))
+            .collect();
+        let unit_at = |a: &Self, caller: &str, path: Option<&str>| -> Option<u32> {
+            let (symbol, _) = symbol_of.get(caller)?;
+            a.unit_of
+                .get(*symbol)
+                .copied()
+                .or_else(|| a.module_unit.get(a.module_at.get(path?).copied()?).copied())
+        };
+        for (i, e) in graph.edges.iter().enumerate() {
+            let (EdgeKind::Calls, Some(cs)) = (e.kind, &e.callsite) else {
+                continue;
+            };
+            let path = cs.source.as_ref().map(|s| s.path.as_str());
+            let Some(from) = unit_at(self, &e.from, path) else {
+                continue;
+            };
+            self.calls.entry(from).or_default().push(i);
+            let Some((to, kind)) = symbol_of.get(e.to.as_str()) else {
+                continue;
+            };
+            if let Some(u) = self.unit_of.get(*to) {
+                self.callers.entry(*u).or_default().push(from);
+                let unit = &self.units[*u as usize];
+                if unit.family != 0
+                    && unit
+                        .def
+                        .is_some_and(|d| matches!(d.name.id.as_str(), "__init__" | "__new__"))
+                {
+                    self.makers.entry(unit.family).or_default().push(from);
+                }
+            } else if *kind == NodeKind::Class
+                && let Some(f) = self.families.get(*to)
+            {
+                self.makers.entry(*f).or_default().push(from);
+            }
+        }
+        for u in &graph.unresolved_calls {
+            let path = u.callsite.source.as_ref().map(|s| s.path.as_str());
+            if let (Some(name), Some(from)) = (&u.name, unit_at(self, &u.caller, path)) {
+                self.unresolved.entry(name.clone()).or_default().push(from);
+                if let Some(s) = &u.callsite.source {
+                    self.open_calls.insert((
+                        from,
+                        [s.start_line, s.start_column, s.end_line, s.end_column],
+                    ));
+                }
+            }
+        }
+        // Classes named where the call graph has no call (a constructor it
+        // does not resolve).
+        let named: Vec<(u32, Vec<u32>)> = self
+            .families
+            .iter()
+            .filter_map(|(c, f)| Some((*f, self.name_units.get(c)?.clone())))
+            .collect();
+        for (f, units) in named {
+            self.makers.entry(f).or_default().extend(units);
+        }
+        for v in self
+            .callers
+            .values_mut()
+            .chain(self.makers.values_mut())
+            .chain(self.unresolved.values_mut())
+        {
+            v.sort_unstable();
+            v.dedup();
+        }
+    }
+
+    // ---- names ----
+
+    /// What the module-level name `name` read in a module stands for.
+    fn module_ref(&mut self, module: &str, name: &str) -> Ref {
+        let key = (module.to_owned(), name.to_owned());
+        if let Some(r) = self.refs.get(&key) {
+            return r.clone();
+        }
+        let target = match self.bindings.bindings.get(&key) {
+            Some(bs) => match bs.as_slice() {
+                [super::Binding::Import(t)] => Some(t.clone()),
+                _ => None,
+            },
+            None => None,
+        };
+        let r = match target {
+            Some(t) => self.import_ref(&t),
+            None => match self.bindings.resolve(module, name, self.modules, 0) {
+                NameTarget::Symbol(s) => Ref::Name(s),
+                NameTarget::Other => Ref::Builtin,
+                NameTarget::Unknown => self.any_of(module, name),
+            },
+        };
+        self.refs.insert(key, r.clone());
+        r
+    }
+
+    /// A module-level name bound in more than one way: a place of its own
+    /// the imports put their objects into, or the outside name when no
+    /// object of the analyzed code may be there (`try: import ujson as
+    /// json`, `except ImportError: np = None`).
+    fn any_of(&mut self, module: &str, name: &str) -> Ref {
+        let key = (module.to_owned(), name.to_owned());
+        let own = format!("{module}.{name}");
+        let (Some(found), Some(targets)) =
+            (self.bindings.bindings.get(&key), self.several.get(&own))
+        else {
+            return Ref::Unknown;
+        };
+        let imports = found
+            .iter()
+            .filter(|b| matches!(b, super::Binding::Import(_)))
+            .count();
+        let modules = found
+            .iter()
+            .any(|b| matches!(b, super::Binding::Import(t) if self.modules.contains_key(t)));
+        if modules {
+            return Ref::Unknown;
+        }
+        let defined = self.families.contains_key(&own) || self.unit_of.contains_key(&own);
+        if !defined && imports > 0 && targets.iter().all(|t| self.outside(t)) {
+            return Ref::Name(targets[0].clone());
+        }
+        Ref::Name(own)
+    }
+
+    /// The functions a name of a module stands for.
+    fn units_of(&self, symbol: &str) -> Vec<u32> {
+        self.several
+            .get(symbol)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .chain([symbol])
+            .filter_map(|s| self.unit_of.get(s).copied())
+            .collect()
+    }
+
+    /// What an imported dotted name stands for.
+    fn import_ref(&mut self, target: &str) -> Ref {
+        if self.modules.contains_key(target) {
+            return Ref::Module(target.to_owned());
+        }
+        match self.bindings.follow(target, self.modules, 0) {
+            NameTarget::Symbol(s) if self.modules.contains_key(&s) => Ref::Module(s),
+            NameTarget::Symbol(s) => Ref::Name(s),
+            NameTarget::Other => match target.rsplit_once('.') {
+                // Re-exported module.
+                Some((m, n)) if self.modules.contains_key(m) => {
+                    match self.bindings.bindings.get(&(m.to_owned(), n.to_owned())) {
+                        Some(bs) => match bs.as_slice() {
+                            [super::Binding::Import(t)] if self.modules.contains_key(t) => {
+                                Ref::Module(t.clone())
+                            }
+                            _ => Ref::Unknown,
+                        },
+                        None => Ref::Unknown,
+                    }
+                }
+                _ => Ref::Unknown,
+            },
+            NameTarget::Unknown => match target.rsplit_once('.') {
+                Some((m, n)) if self.modules.contains_key(m) => self.any_of(m, n),
+                _ => Ref::Unknown,
+            },
+        }
+    }
+
+    /// What `name` read in a unit stands for, when it is not a local name
+    /// of the unit or of a function around it.
+    fn name_ref(&mut self, unit: u32, name: &str) -> Option<Ref> {
+        let mut at = Some(unit);
+        while let Some(u) = at {
+            let x = &self.units[u as usize];
+            if let Some(t) = x.imports.get(name) {
+                let t = t.clone();
+                return Some(self.import_ref(&t));
+            }
+            if x.locals.contains(name) {
+                return None;
+            }
+            at = x.parent;
+        }
+        let module = self.units[unit as usize].module;
+        Some(self.module_ref(module, name))
+    }
+
+    /// What a dotted name read in a unit stands for: a name of a module
+    /// (`config.CACHE`, `os.environ`); `None` for an attribute of an object.
+    fn dotted_ref(&mut self, unit: u32, e: &Expr) -> Option<Ref> {
+        match e {
+            Expr::Name(n) => self.name_ref(unit, n.id.as_str()),
+            Expr::Attribute(a) => {
+                let attr = a.attr.as_str();
+                match self.dotted_ref(unit, &a.value)? {
+                    Ref::Module(m) => {
+                        let full = format!("{m}.{attr}");
+                        if self
+                            .bindings
+                            .bindings
+                            .contains_key(&(m.clone(), attr.to_owned()))
+                            || !self.modules.contains_key(&full)
+                        {
+                            Some(self.module_ref(&m, attr))
+                        } else {
+                            Some(Ref::Module(full))
+                        }
+                    }
+                    // A module outside the analyzed code.
+                    Ref::Name(s) if self.outside(&s) && self.module_like(&s, attr) => {
+                        let full = format!("{s}.{attr}");
+                        Some(if self.modules.contains_key(&full) {
+                            Ref::Module(full)
+                        } else {
+                            Ref::Name(full)
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// A dotted name of code outside the analyzed code.
+    fn outside(&self, symbol: &str) -> bool {
+        match symbol.rsplit_once('.') {
+            Some((m, _)) => {
+                !self.modules.contains_key(m)
+                    && !self.modules.contains_key(symbol)
+                    && !self.families.contains_key(symbol)
+            }
+            None => !self.modules.contains_key(symbol),
+        }
+    }
+
+    /// An outside name that is a module by its look: `os`, `torch.nn`; not
+    /// `flask.g` when `attr` is one the analyzed code stores.
+    fn module_like(&self, symbol: &str, attr: &str) -> bool {
+        match symbol.rsplit_once('.') {
+            None => true,
+            Some((_, last)) => {
+                last.chars().next().is_some_and(char::is_lowercase) && !self.stored.contains(attr)
+            }
+        }
+    }
+
+    /// The place a name read or bound in the unit is, when it is a local
+    /// name of it or of a function around it.
+    fn local(&mut self, r: &Reader<'m>, name: &str) -> Option<u32> {
+        for f in r.frames.iter().rev() {
+            if let Some(p) = f.get(name) {
+                return Some(*p);
+            }
+        }
+        let mut at = Some(r.unit);
+        while let Some(u) = at {
+            let x = &self.units[u as usize];
+            if x.locals.contains(name) {
+                if x.imports.contains_key(name) {
+                    return None;
+                }
+                return Some(self.place(Place::Name(u, 0, name.to_owned())));
+            }
+            at = x.parent;
+        }
+        None
+    }
+
+    fn class_family(&self, module: &str, e: &Expr) -> u32 {
+        let Some(text) = flow::annotated_class(e) else {
+            return 0;
+        };
+        super::instance_class(self.enums, module, &text)
+            .and_then(|c| self.families.get(c))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    // ---- what a unit does with places ----
+
+    fn add_move(&mut self, m: Move) {
+        if m.from == m.to && m.from_path == m.to_path {
+            return;
+        }
+        if !self.known_moves.insert(m) {
+            return;
+        }
+        let i = self.moves.len() as u32;
+        self.moves.push(m);
+        self.from.entry(m.from).or_default().push(i);
+        self.to.entry(m.to).or_default().push(i);
+    }
+
+    fn assign(&mut self, sources: &[Source], to: u32, at: &Path, into: bool) {
+        for s in sources {
+            let to_path = at.then(&s.to);
+            self.add_move(Move {
+                from: s.at,
+                from_path: s.from,
+                to,
+                to_path,
+                into,
+            });
+        }
+    }
+
+    /// Reads a unit once: its moves and reads.
+    fn read_unit(&mut self, unit: u32) {
+        if !self.read_units.insert(unit) {
+            return;
+        }
+        self.found.clear();
+        let graph = self.graph;
+        let mut calls: HashMap<[u64; 4], Vec<&'m str>> = HashMap::new();
+        for i in self.calls.get(&unit).into_iter().flatten() {
+            let e = &graph.edges[*i];
+            if let Some(s) = e.callsite.as_ref().and_then(|c| c.source.as_ref())
+                && !e
+                    .callsite
+                    .as_ref()
+                    .is_some_and(|c| c.construct == "decorator")
+            {
+                calls
+                    .entry([s.start_line, s.start_column, s.end_line, s.end_column])
+                    .or_default()
+                    .push(e.to.as_str());
+            }
+        }
+        let mut r = Reader {
+            unit,
+            frames: Vec::new(),
+            calls: Rc::new(calls),
+        };
+        let u = &self.units[unit as usize];
+        let (def, code, module) = (u.def, u.code, u.module);
+        match def {
+            Some(def) => {
+                let (family, bound) = (u.family, u.bound);
+                if bound && let Some(first) = first_param(def) {
+                    let p = self.place(Place::Name(unit, 0, first.to_owned()));
+                    self.selves.insert(p, family);
+                    self.instances.insert(p, family);
+                }
+                if let Some(e) = def.returns.as_deref() {
+                    let f = self.class_family(module, e);
+                    if f != 0 {
+                        let at = self.place(Place::Return(unit));
+                        self.instances.entry(at).or_insert(f);
+                    }
+                }
+                let ps = &def.parameters;
+                for p in ps.posonlyargs.iter().chain(&ps.args).chain(&ps.kwonlyargs) {
+                    let name = p.parameter.name.id.as_str();
+                    let at = self.place(Place::Name(unit, 0, name.to_owned()));
+                    if let Some(a) = p.parameter.annotation.as_deref() {
+                        let f = self.class_family(module, a);
+                        if f != 0 {
+                            self.instances.entry(at).or_insert(f);
+                        }
+                    }
+                    if let Some(d) = p.default.as_deref() {
+                        // Runs in the scope around the function.
+                        let outer = self.units[unit as usize].parent.unwrap_or_else(|| {
+                            self.module_unit.get(module).copied().unwrap_or(unit)
+                        });
+                        let mut o = Reader {
+                            unit: outer,
+                            frames: Vec::new(),
+                            calls: Rc::new(HashMap::new()),
+                        };
+                        let s = self.sources(&mut o, d, HERE, Use::Pass);
+                        self.assign(&s, at, &HERE, false);
+                    }
+                }
+                self.block(&mut r, &def.body);
+            }
+            None => self.block(&mut r, &code.ast.body),
+        }
+    }
+
+    fn block(&mut self, r: &mut Reader<'m>, body: &'m [Stmt]) {
+        for s in body {
+            self.statement(r, s);
+        }
+    }
+
+    fn read(&mut self, r: &mut Reader<'m>, e: &'m Expr) {
+        self.sources(r, e, HERE, Use::Read);
+    }
+
+    fn statement(&mut self, r: &mut Reader<'m>, stmt: &'m Stmt) {
+        match stmt {
+            Stmt::FunctionDef(f) => {
+                for d in &f.decorator_list {
+                    self.read(r, &d.expression);
+                }
+            }
+            Stmt::ClassDef(c) => self.class_body(r, c),
+            Stmt::Import(_) | Stmt::ImportFrom(_) => {
+                let u = &self.units[r.unit as usize];
+                if u.def.is_some() || self.several.is_empty() {
+                    return;
+                }
+                let package = u.code.path.ends_with("__init__.py");
+                let module = u.module;
+                for (local, target) in enums::import_aliases(module, package, stmt) {
+                    let own = format!("{module}.{local}");
+                    if self.several.contains_key(&own)
+                        && let Ref::Name(t) = self.import_ref(&target)
+                        && t != own
+                    {
+                        let from = self.place(Place::Global(t));
+                        let to = self.place(Place::Global(own));
+                        self.assign(&Self::at(from, HERE), to, &HERE, false);
+                    }
+                }
+            }
+            Stmt::Return(s) => {
+                if let Some(v) = &s.value {
+                    let from = self.sources(r, v, HERE, Use::Pass);
+                    if self.units[r.unit as usize].def.is_some() {
+                        let to = self.place(Place::Return(r.unit));
+                        self.assign(&from, to, &HERE, false);
+                    }
+                }
+            }
+            Stmt::Assign(a) => {
+                // Unpacking reads the items of the object.
+                let unpacks = a
+                    .targets
+                    .iter()
+                    .any(|t| matches!(t, Expr::Tuple(_) | Expr::List(_)));
+                let does = if unpacks && !matches!(a.value.as_ref(), Expr::Tuple(_)) {
+                    Use::Read
+                } else {
+                    Use::Pass
+                };
+                let from = self.sources(r, &a.value, HERE, does);
+                for t in &a.targets {
+                    self.bind(r, t, &from);
+                }
+                self.note_class(r, &a.targets, &a.value);
+            }
+            Stmt::AnnAssign(a) => {
+                if let Some(v) = &a.value {
+                    let from = self.sources(r, v, HERE, Use::Pass);
+                    self.bind(r, &a.target, &from);
+                }
+                if let Expr::Name(n) = a.target.as_ref()
+                    && let Some(p) = self.local(r, n.id.as_str())
+                {
+                    let module = self.units[r.unit as usize].module;
+                    let f = self.class_family(module, &a.annotation);
+                    if f != 0 {
+                        self.instances.entry(p).or_insert(f);
+                    }
+                }
+            }
+            Stmt::AugAssign(a) => {
+                let items = self.view(r, &a.value, Path::one(ANY), Path::one(ANY), HERE, Use::Read);
+                // Reads and extends the object of the target.
+                let held = self.sources(r, &a.target, HERE, Use::Read);
+                for h in held.iter().filter(|h| h.to.len() == 0) {
+                    self.assign(&items, h.at, &h.from, true);
+                }
+                self.bind(r, &a.target, &[]);
+            }
+            Stmt::For(f) => {
+                let items = self.items_of(r, &f.iter);
+                self.bind(r, &f.target, &items);
+                self.block(r, &f.body);
+                self.block(r, &f.orelse);
+            }
+            Stmt::While(w) => {
+                self.test(r, &w.test);
+                self.block(r, &w.body);
+                self.block(r, &w.orelse);
+            }
+            Stmt::If(i) => {
+                self.test(r, &i.test);
+                self.block(r, &i.body);
+                for c in &i.elif_else_clauses {
+                    if let Some(t) = &c.test {
+                        self.test(r, t);
+                    }
+                    self.block(r, &c.body);
+                }
+            }
+            Stmt::With(w) => {
+                for i in &w.items {
+                    let mut from = self.sources(r, &i.context_expr, HERE, Use::Pass);
+                    // `with manager() as x`: what the generator yields.
+                    let yielded: Vec<Source> = from
+                        .iter()
+                        .filter(|s| {
+                            matches!(self.place_list[s.at as usize], Place::Return(u)
+                                if self.units[u as usize].generator)
+                        })
+                        .map(|s| Source {
+                            from: s.from.then(&Path::one(ANY)),
+                            ..*s
+                        })
+                        .collect();
+                    from.extend(yielded);
+                    // What the `__enter__` of an analyzed class gives.
+                    let entered: Vec<u32> = from
+                        .iter()
+                        .filter_map(|s| match self.place_list[s.at as usize] {
+                            Place::Instance(f) => Some(f),
+                            _ => self.instances.get(&s.at).copied(),
+                        })
+                        .collect();
+                    for f in entered {
+                        for u in self.methods_named(f, &["__enter__", "__aenter__"]) {
+                            let at = self.place(Place::Return(u));
+                            from.push(Source {
+                                at,
+                                from: HERE,
+                                to: HERE,
+                            });
+                        }
+                    }
+                    if let Some(v) = &i.optional_vars {
+                        self.bind(r, v, &from);
+                    }
+                }
+                self.block(r, &w.body);
+            }
+            Stmt::Match(m) => {
+                let from = self.sources(r, &m.subject, HERE, Use::Read);
+                let items = self.load(&from, ANY);
+                let all: Vec<Source> = from.into_iter().chain(items).collect();
+                for case in &m.cases {
+                    self.capture(r, &case.pattern, &all);
+                    if let Some(g) = &case.guard {
+                        self.read(r, g);
+                    }
+                    self.block(r, &case.body);
+                }
+            }
+            Stmt::Raise(s) => {
+                for e in s.exc.iter().chain(&s.cause) {
+                    self.read(r, e);
+                }
+            }
+            Stmt::Try(t) => {
+                self.block(r, &t.body);
+                for h in &t.handlers {
+                    let ExceptHandler::ExceptHandler(h) = h;
+                    self.block(r, &h.body);
+                }
+                self.block(r, &t.orelse);
+                self.block(r, &t.finalbody);
+            }
+            Stmt::Assert(a) => {
+                self.test(r, &a.test);
+                if let Some(m) = &a.msg {
+                    self.read(r, m);
+                }
+            }
+            Stmt::Expr(e) => {
+                self.read(r, &e.value);
+            }
+            _ => {}
+        }
+    }
+
+    fn methods_named(&self, family: u32, names: &[&str]) -> Vec<u32> {
+        self.methods
+            .get(&family)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|u| {
+                self.units[*u as usize]
+                    .def
+                    .is_some_and(|d| names.contains(&d.name.id.as_str()))
+            })
+            .collect()
+    }
+
+    /// `x = Totals()`: the name holds an instance of the class.
+    fn note_class(&mut self, r: &Reader<'m>, targets: &'m [Expr], value: &'m Expr) {
+        if let ([Expr::Name(n)], Expr::Call(c)) = (targets, value)
+            && let Some(p) = self.local(r, n.id.as_str())
+            && let Some(Ref::Name(s)) = self.dotted_ref(r.unit, &c.func)
+            && let Some(f) = self.families.get(&s).copied()
+        {
+            self.instances.entry(p).or_insert(f);
+        }
+    }
+
+    fn class_body(&mut self, r: &mut Reader<'m>, c: &'m ruff_python_ast::StmtClassDef) {
+        for d in &c.decorator_list {
+            self.read(r, &d.expression);
+        }
+        if let Some(a) = &c.arguments {
+            for e in &a.args {
+                self.read(r, e);
+            }
+        }
+        // The class by the unit it is defined in (not nested classes).
+        let base = self.units[r.unit as usize].symbol.clone();
+        let base = base.split('#').next().unwrap_or(&base).to_owned();
+        let symbol = format!("{base}.{}", c.name.id);
+        self.class_statements(r, &c.body, &symbol);
+    }
+
+    fn class_statements(&mut self, r: &mut Reader<'m>, body: &'m [Stmt], class: &str) {
+        let family = self.families.get(class).copied().unwrap_or(0);
+        for s in body {
+            let (targets, value): (Vec<&'m Expr>, &'m Expr) = match s {
+                Stmt::Assign(a) => (a.targets.iter().collect(), &a.value),
+                Stmt::AnnAssign(a) => match &a.value {
+                    Some(v) => (vec![&a.target], v),
+                    None => continue,
+                },
+                Stmt::ClassDef(c) => {
+                    let inner = format!("{class}.{}", c.name.id);
+                    self.class_statements(r, &c.body, &inner);
+                    continue;
+                }
+                Stmt::If(i) => {
+                    self.class_statements(r, &i.body, class);
+                    for c in &i.elif_else_clauses {
+                        self.class_statements(r, &c.body, class);
+                    }
+                    continue;
+                }
+                Stmt::Expr(e) => {
+                    self.read(r, &e.value);
+                    continue;
+                }
+                Stmt::FunctionDef(f) => {
+                    for d in &f.decorator_list {
+                        self.read(r, &d.expression);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let from = self.sources(r, value, HERE, Use::Pass);
+            for t in targets {
+                if let Expr::Name(n) = t {
+                    let at = self.place(Place::Attr(family, n.id.to_string()));
+                    self.assign(&from, at, &HERE, false);
+                }
+            }
+        }
+    }
+
+    fn capture(&mut self, r: &mut Reader<'m>, p: &'m Pattern, from: &[Source]) {
+        let mut names: Vec<&'m str> = Vec::new();
+        fn walk<'m>(p: &'m Pattern, names: &mut Vec<&'m str>) {
+            match p {
+                Pattern::MatchSequence(s) => s.patterns.iter().for_each(|p| walk(p, names)),
+                Pattern::MatchMapping(m) => {
+                    m.patterns.iter().for_each(|p| walk(p, names));
+                    names.extend(m.rest.iter().map(|n| n.id.as_str()));
+                }
+                Pattern::MatchClass(c) => {
+                    c.arguments.patterns.iter().for_each(|p| walk(p, names));
+                    c.arguments
+                        .keywords
+                        .iter()
+                        .for_each(|k| walk(&k.pattern, names));
+                }
+                Pattern::MatchStar(s) => names.extend(s.name.iter().map(|n| n.id.as_str())),
+                Pattern::MatchAs(a) => {
+                    if let Some(p) = &a.pattern {
+                        walk(p, names);
+                    }
+                    names.extend(a.name.iter().map(|n| n.id.as_str()));
+                }
+                Pattern::MatchOr(o) => o.patterns.iter().for_each(|p| walk(p, names)),
+                Pattern::MatchValue(_) | Pattern::MatchSingleton(_) => {}
+            }
+        }
+        walk(p, &mut names);
+        for n in names {
+            if let Some(at) = self.name_place(r, n) {
+                self.assign(from, at, &HERE, false);
+            }
+        }
+    }
+
+    /// A test for truth looks at the object, not into it.
+    fn test(&mut self, r: &mut Reader<'m>, e: &'m Expr) {
+        match e {
+            Expr::BoolOp(b) => b.values.iter().for_each(|v| self.test(r, v)),
+            Expr::UnaryOp(u) if u.op == ruff_python_ast::UnaryOp::Not => {
+                self.test(r, &u.operand);
+            }
+            e => {
+                self.sources(r, e, HERE, Use::Look);
+            }
+        }
+    }
+
+    /// The place a name bound here is.
+    fn name_place(&mut self, r: &Reader<'m>, name: &str) -> Option<u32> {
+        if let Some(p) = self.local(r, name) {
+            return Some(p);
+        }
+        match self.name_ref(r.unit, name)? {
+            Ref::Name(s) => Some(self.place(Place::Global(s))),
+            _ => None,
+        }
+    }
+
+    /// What is at `key` in a value.
+    fn load(&self, from: &[Source], key: u32) -> Vec<Source> {
+        let k = Path::one(key);
+        from.iter()
+            .filter_map(|s| {
+                if s.to.len() == 0 {
+                    return Some(Source {
+                        from: s.from.then(&k),
+                        ..*s
+                    });
+                }
+                match s.to.strip(&k) {
+                    Rest::Past(to) => Some(Source { to, ..*s }),
+                    Rest::Within(_) | Rest::No => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Assigns a value to a target.
+    fn bind(&mut self, r: &mut Reader<'m>, target: &'m Expr, from: &[Source]) {
+        match target {
+            Expr::Name(n) => {
+                if let Some(at) = self.name_place(r, n.id.as_str()) {
+                    self.assign(from, at, &HERE, false);
+                    // `global X; X = v` and `nonlocal x; x = v`.
+                    let own = matches!(self.place_list[at as usize],
+                        Place::Name(u, _, _) if u == r.unit);
+                    if !own {
+                        self.targets.insert(
+                            (r.unit, target.range()),
+                            Target {
+                                objects: vec![(at, HERE)],
+                                family: 0,
+                                key: None,
+                            },
+                        );
+                    }
+                }
+            }
+            Expr::Starred(s) => {
+                let items: Vec<Source> = self
+                    .load(from, ANY)
+                    .into_iter()
+                    .map(|s| Source {
+                        to: Path::one(ANY).then(&s.to),
+                        ..s
+                    })
+                    .collect();
+                self.bind(r, &s.value, &items);
+            }
+            Expr::Tuple(_) | Expr::List(_) => {
+                let elts = match target {
+                    Expr::Tuple(t) => &t.elts,
+                    Expr::List(l) => &l.elts,
+                    _ => return,
+                };
+                let starred = elts.iter().any(|e| matches!(e, Expr::Starred(_)));
+                for (i, e) in elts.iter().enumerate() {
+                    if let Expr::Starred(_) = e {
+                        self.bind(r, e, from);
+                        continue;
+                    }
+                    let key = if starred { ANY } else { self.index_key(i) };
+                    let item = self.load(from, key);
+                    self.bind(r, e, &item);
+                }
+            }
+            Expr::Attribute(a) => {
+                let attr = a.attr.as_str();
+                if let Some(Ref::Name(s)) = self.dotted_ref(r.unit, target) {
+                    let at = self.place(Place::Global(s));
+                    self.assign(from, at, &HERE, false);
+                    self.targets.insert(
+                        (r.unit, target.range()),
+                        Target {
+                            objects: vec![(at, HERE)],
+                            family: 0,
+                            key: None,
+                        },
+                    );
+                    return;
+                }
+                let (family, objects) = self.owner(r, &a.value);
+                let at = self.place(Place::Attr(family, attr.to_owned()));
+                self.assign(from, at, &HERE, false);
+                let key = self.attr_key(attr);
+                self.targets.insert(
+                    (r.unit, target.range()),
+                    Target {
+                        objects,
+                        family,
+                        key: Some(key),
+                    },
+                );
+            }
+            Expr::Subscript(s) => {
+                self.read(r, &s.slice);
+                let held = self.found_at(r, &s.value);
+                let key = self.key(&s.slice);
+                let slice = matches!(s.slice.as_ref(), Expr::Slice(_));
+                let mut objects = Vec::new();
+                for h in held.iter().filter(|h| h.to.len() == 0) {
+                    objects.push((h.at, h.from));
+                    if slice {
+                        // `d[:] = items`
+                        let items: Vec<Source> = self
+                            .load(from, ANY)
+                            .into_iter()
+                            .map(|s| Source {
+                                to: Path::one(ANY).then(&s.to),
+                                ..s
+                            })
+                            .collect();
+                        self.assign(&items, h.at, &h.from, true);
+                    } else {
+                        let at = h.from.then(&Path::one(key));
+                        self.assign(from, h.at, &at, true);
+                    }
+                }
+                self.targets.insert(
+                    (r.unit, target.range()),
+                    Target {
+                        objects,
+                        family: 0,
+                        key: Some(key),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// What an expression gives, without counting its reads.
+    fn found_at(&mut self, r: &mut Reader<'m>, e: &'m Expr) -> Vec<Source> {
+        let key = std::ptr::from_ref(e) as usize;
+        if let Some(found) = self.found.get(&key) {
+            return found.clone();
+        }
+        self.quiet += 1;
+        let found = self.sources(r, e, HERE, Use::Pass);
+        self.quiet -= 1;
+        self.found.insert(key, found.clone());
+        found
+    }
+
+    /// The family of the object an attribute is taken from, and where the
+    /// object is.
+    fn owner(&mut self, r: &mut Reader<'m>, object: &'m Expr) -> (u32, Vec<(u32, Path)>) {
+        let held = self.found_at(r, object);
+        let family = self.family_of(r, object, &held);
+        (
+            family,
+            held.into_iter()
+                .filter(|h| h.to.len() == 0)
+                .map(|h| (h.at, h.from))
+                .collect(),
+        )
+    }
+
+    fn family_of(&mut self, r: &Reader<'m>, object: &Expr, held: &[Source]) -> u32 {
+        match object {
+            Expr::Name(_) | Expr::Attribute(_) => {
+                if let Some(Ref::Name(s)) = self.dotted_ref(r.unit, object)
+                    && let Some(f) = self.families.get(&s)
+                {
+                    return *f;
+                }
+            }
+            Expr::Call(c) => {
+                if let Expr::Name(n) = c.func.as_ref() {
+                    match (n.id.as_str(), c.arguments.args.first()) {
+                        ("super", _) => {
+                            let mut at = Some(r.unit);
+                            while let Some(u) = at {
+                                if self.units[u as usize].family != 0 {
+                                    return self.units[u as usize].family;
+                                }
+                                at = self.units[u as usize].parent;
+                            }
+                        }
+                        ("type", Some(e)) => return self.family_of(r, e, held),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut found = 0;
+        for h in held {
+            let f = match &self.place_list[h.at as usize] {
+                Place::Instance(f) if h.from.len() == 0 && h.to.len() == 0 => *f,
+                _ if h.from.len() == 0 && h.to.len() == 0 => {
+                    self.instances.get(&h.at).copied().unwrap_or(0)
+                }
+                _ => 0,
+            };
+            if f == 0 || (found != 0 && found != f) {
+                return 0;
+            }
+            found = f;
+        }
+        found
+    }
+
+    fn see(
+        &mut self,
+        r: &Reader<'m>,
+        at: u32,
+        offset: u32,
+        attr: Option<u32>,
+        path: Path,
+        does: Use,
+    ) {
+        if self.quiet > 0 {
+            return;
+        }
+        self.loads.entry(at).or_default().push(Load {
+            unit: r.unit,
+            offset,
+            attr,
+            path,
+            does,
+        });
+    }
+
+    fn unknown() -> Vec<Source> {
+        vec![Source {
+            at: 0,
+            from: HERE,
+            to: HERE,
+        }]
+    }
+
+    fn at(at: u32, path: Path) -> Vec<Source> {
+        vec![Source {
+            at,
+            from: path,
+            to: HERE,
+        }]
+    }
+
+    /// `e<path>` where the value of the expression made of `base` has at
+    /// `outer` what `base` has at `inner`.
+    fn view(
+        &mut self,
+        r: &mut Reader<'m>,
+        base: &'m Expr,
+        inner: Path,
+        outer: Path,
+        path: Path,
+        does: Use,
+    ) -> Vec<Source> {
+        match path.strip(&outer) {
+            Rest::Past(rest) => self.sources(r, base, inner.then(&rest), does),
+            Rest::Within(left) => self
+                .sources(r, base, inner, does)
+                .into_iter()
+                .map(|s| Source {
+                    to: left.then(&s.to),
+                    ..s
+                })
+                .collect(),
+            Rest::No => {
+                self.read(r, base);
+                Vec::new()
+            }
+        }
+    }
+
+    /// The items of an iterated expression.
+    fn items_of(&mut self, r: &mut Reader<'m>, e: &'m Expr) -> Vec<Source> {
+        self.sources(r, e, Path::one(ANY), Use::Pass)
+    }
+
+    fn all(&mut self, r: &mut Reader<'m>, exprs: impl IntoIterator<Item = &'m Expr>) {
+        for e in exprs {
+            self.read(r, e);
+        }
+    }
+
+    /// Where the object at `path` in the value of `e` may come from.
+    fn sources(&mut self, r: &mut Reader<'m>, e: &'m Expr, path: Path, does: Use) -> Vec<Source> {
+        match e {
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                let offset = n.range().start().to_u32();
+                if let Some(at) = self.local(r, name) {
+                    self.see(r, at, offset, None, path, does);
+                    return Self::at(at, path);
+                }
+                match self.name_ref(r.unit, name) {
+                    Some(Ref::Name(s)) => {
+                        let at = self.place(Place::Global(s));
+                        self.see(r, at, offset, None, path, does);
+                        Self::at(at, path)
+                    }
+                    Some(Ref::Unknown) => Self::unknown(),
+                    Some(Ref::Module(m)) => self.whole_module(r, &m, offset, None, path, does),
+                    _ => Vec::new(),
+                }
+            }
+            Expr::Attribute(a) => self.attribute(r, a, path, does),
+            Expr::Subscript(s) => {
+                self.read(r, &s.slice);
+                if matches!(s.slice.as_ref(), Expr::Slice(_)) {
+                    return self.view(r, &s.value, Path::one(ANY), Path::one(ANY), path, does);
+                }
+                if let Some(Ref::Name(n)) = self.dotted_ref(r.unit, &s.value)
+                    && n == "sys.modules"
+                {
+                    let own = self.units[r.unit as usize].module;
+                    let m = match s.slice.as_ref() {
+                        Expr::Name(n) if n.id.as_str() == "__name__" => own,
+                        e => module_named(Some(e)),
+                    };
+                    let offset = s.range().start().to_u32();
+                    let attr = Some(self.text("modules"));
+                    return self.whole_module(r, m, offset, attr, path, does);
+                }
+                let key = self.key(&s.slice);
+                self.sources(r, &s.value, Path::one(key).then(&path), does)
+            }
+            Expr::Call(c) => self.call(r, e, c, path, does),
+            Expr::Await(a) => self.sources(r, &a.value, path, does),
+            Expr::Named(n) => {
+                let from = self.sources(r, &n.value, HERE, Use::Pass);
+                self.bind(r, &n.target, &from);
+                let mut out = from;
+                for k in path.keys() {
+                    out = self.load(&out, *k);
+                }
+                out
+            }
+            Expr::If(i) => {
+                self.test(r, &i.test);
+                let mut out = self.sources(r, &i.body, path, does);
+                out.extend(self.sources(r, &i.orelse, path, does));
+                out
+            }
+            Expr::BoolOp(b) => {
+                let mut out = Vec::new();
+                let last = b.values.len().saturating_sub(1);
+                for (i, v) in b.values.iter().enumerate() {
+                    // `x and x.y`: every value but the last is a test, and
+                    // with `and` gives only what is false.
+                    if b.op == BoolOp::And && i < last {
+                        self.test(r, v);
+                    } else {
+                        out.extend(self.sources(r, v, path, does));
+                    }
+                }
+                out
+            }
+            Expr::BinOp(b) => {
+                let mut out = Vec::new();
+                for side in [&b.left, &b.right] {
+                    if matches!(b.op, Operator::Add | Operator::BitOr) {
+                        out.extend(self.view(
+                            r,
+                            side,
+                            Path::one(ANY),
+                            Path::one(ANY),
+                            path,
+                            Use::Read,
+                        ));
+                    } else {
+                        self.read(r, side);
+                    }
+                }
+                out
+            }
+            Expr::UnaryOp(u) => {
+                if u.op == ruff_python_ast::UnaryOp::Not {
+                    self.test(r, &u.operand);
+                } else {
+                    self.read(r, &u.operand);
+                }
+                Vec::new()
+            }
+            Expr::Compare(c) => {
+                let looks = c.ops.iter().all(|o| matches!(o, CmpOp::Is | CmpOp::IsNot));
+                let does = if looks { Use::Look } else { Use::Read };
+                for x in &c.operands {
+                    self.sources(r, x, HERE, does);
+                }
+                Vec::new()
+            }
+            Expr::Tuple(t) => self.display(r, &t.elts, true, path, does),
+            Expr::List(l) => self.display(r, &l.elts, false, path, does),
+            Expr::Set(l) => self.display(r, &l.elts, false, path, does),
+            Expr::Dict(d) => {
+                let mut out = Vec::new();
+                for i in &d.items {
+                    match &i.key {
+                        Some(k) => {
+                            self.read(r, k);
+                            let key = self.key(k);
+                            out.extend(self.view(r, &i.value, HERE, Path::one(key), path, does));
+                        }
+                        // `**x`
+                        None => out.extend(self.view(
+                            r,
+                            &i.value,
+                            Path::one(ANY),
+                            Path::one(ANY),
+                            path,
+                            does,
+                        )),
+                    }
+                }
+                out
+            }
+            Expr::ListComp(c) => {
+                self.generators(r, &c.generators);
+                let out = self.view(r, &c.elt, HERE, Path::one(ANY), path, does);
+                r.frames.pop();
+                out
+            }
+            Expr::SetComp(c) => {
+                self.generators(r, &c.generators);
+                let out = self.view(r, &c.elt, HERE, Path::one(ANY), path, does);
+                r.frames.pop();
+                out
+            }
+            Expr::Generator(c) => {
+                self.generators(r, &c.generators);
+                let out = self.view(r, &c.elt, HERE, Path::one(ANY), path, does);
+                r.frames.pop();
+                out
+            }
+            Expr::DictComp(c) => {
+                self.generators(r, &c.generators);
+                if let Some(k) = c.key.as_deref() {
+                    self.read(r, k);
+                }
+                let out = self.view(r, &c.value, HERE, Path::one(ANY), path, does);
+                r.frames.pop();
+                out
+            }
+            Expr::Lambda(l) => {
+                let at = l.range().start().to_u32().max(1);
+                let mut frame = HashMap::new();
+                if let Some(p) = &l.parameters {
+                    for x in p
+                        .posonlyargs
+                        .iter()
+                        .chain(&p.args)
+                        .chain(&p.kwonlyargs)
+                        .map(|x| &x.parameter)
+                        .chain(p.vararg.as_deref())
+                        .chain(p.kwarg.as_deref())
+                    {
+                        let name = x.name.id.as_str();
+                        let place = self.place(Place::Name(r.unit, at, name.to_owned()));
+                        frame.insert(name, place);
+                    }
+                }
+                r.frames.push(frame);
+                let from = self.sources(r, &l.body, HERE, Use::Pass);
+                r.frames.pop();
+                self.lambdas.insert((r.unit, at), l);
+                let out = self.place(Place::Name(r.unit, at, RESULT.to_owned()));
+                self.assign(&from, out, &HERE, false);
+                let own = self.place(Place::Name(r.unit, at, String::new()));
+                Self::at(own, path)
+            }
+            Expr::Yield(y) => {
+                if let Some(v) = &y.value {
+                    let from = self.sources(r, v, HERE, Use::Pass);
+                    let to = self.place(Place::Return(r.unit));
+                    self.assign(&from, to, &Path::one(ANY), false);
+                }
+                Vec::new()
+            }
+            Expr::YieldFrom(y) => {
+                let from = self.items_of(r, &y.value);
+                let to = self.place(Place::Return(r.unit));
+                self.assign(&from, to, &Path::one(ANY), false);
+                Vec::new()
+            }
+            Expr::Starred(s) => self.sources(r, &s.value, path, does),
+            Expr::FString(_) | Expr::TString(_) | Expr::Slice(_) => {
+                for c in flow::child_exprs(e) {
+                    self.read(r, c);
+                }
+                Vec::new()
+            }
+            Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_)
+            | Expr::NumberLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NoneLiteral(_)
+            | Expr::EllipsisLiteral(_)
+            | Expr::IpyEscapeCommand(_) => Vec::new(),
+        }
+    }
+
+    fn generators(&mut self, r: &mut Reader<'m>, gens: &'m [Comprehension]) {
+        r.frames.push(HashMap::new());
+        for g in gens {
+            let items = self.items_of(r, &g.iter);
+            let mut names = Vec::new();
+            target_names(&g.target, &mut names);
+            let at = g.target.range().start().to_u32().max(1);
+            for n in names {
+                let p = self.place(Place::Name(r.unit, at, n.to_owned()));
+                if let Some(f) = r.frames.last_mut() {
+                    f.insert(n, p);
+                }
+            }
+            self.bind(r, &g.target, &items);
+            for i in &g.ifs {
+                self.test(r, i);
+            }
+        }
+    }
+
+    fn display(
+        &mut self,
+        r: &mut Reader<'m>,
+        elts: &'m [Expr],
+        tuple: bool,
+        path: Path,
+        does: Use,
+    ) -> Vec<Source> {
+        let starred = elts.iter().any(|e| matches!(e, Expr::Starred(_)));
+        let mut out = Vec::new();
+        for (i, e) in elts.iter().enumerate() {
+            match e {
+                Expr::Starred(s) => {
+                    out.extend(self.view(r, &s.value, Path::one(ANY), Path::one(ANY), path, does))
+                }
+                e => {
+                    let key = if tuple && !starred {
+                        self.index_key(i)
+                    } else {
+                        ANY
+                    };
+                    out.extend(self.view(r, e, HERE, Path::one(key), path, does));
+                }
+            }
+        }
+        out
+    }
+
+    fn attribute(
+        &mut self,
+        r: &mut Reader<'m>,
+        a: &'m ruff_python_ast::ExprAttribute,
+        path: Path,
+        does: Use,
+    ) -> Vec<Source> {
+        let attr = a.attr.as_str();
+        let offset = a.range().start().to_u32();
+        let text = self.text(attr);
+        if flow_dotted(&a.value) {
+            // A name of a module.
+            let mut found = None;
+            if let Some(base) = self.dotted_ref(r.unit, &a.value) {
+                found = match base {
+                    Ref::Module(m) => Some(self.module_ref(&m, attr)),
+                    Ref::Name(s) if self.outside(&s) && self.module_like(&s, attr) => {
+                        Some(Ref::Name(format!("{s}.{attr}")))
+                    }
+                    _ => None,
+                };
+            }
+            match found {
+                Some(Ref::Name(s)) => {
+                    let at = self.place(Place::Global(s));
+                    self.see(r, at, offset, Some(text), path, does);
+                    return Self::at(at, path);
+                }
+                Some(Ref::Unknown) => return Self::unknown(),
+                Some(Ref::Module(m)) => {
+                    return self.whole_module(r, &m, offset, Some(text), path, does);
+                }
+                Some(_) => return Vec::new(),
+                None => {}
+            }
+        }
+        let known = self.stored.contains(attr) || self.properties.contains_key(attr);
+        if !known {
+            // An attribute only code outside the analyzed code sets.
+            if attr == "__dict__" && self.quiet == 0 {
+                let one = Path::one(ANY);
+                return self.view(r, &a.value, one, one, path, Use::Read);
+            }
+            if SAME_DATA.contains(&attr) {
+                return self.sources(r, &a.value, path, does);
+            }
+            let key = self.attr_key(attr);
+            let mut out = self.sources(r, &a.value, Path::one(key).then(&path), does);
+            if self.functions_named.contains(attr) {
+                let held = self.found_at(r, &a.value);
+                let family = self.family_of(r, &a.value, &held);
+                let at = self.place(Place::Method(family, attr.to_owned()));
+                out.extend(Self::at(at, path));
+            }
+            return out;
+        }
+        let key = self.attr_key(attr);
+        // Reads `attr` of the object; what it gives is below.
+        let p = Path::one(key).then(&path);
+        let mut held = self.sources(r, &a.value, p, Use::Read);
+        for h in &mut held {
+            // Where the object itself is.
+            if h.to.len() == 0 && h.from.len() >= p.len() {
+                h.from = Path::of(&h.from.keys()[..h.from.len() - p.len()]);
+            } else {
+                h.to = Path::one(ANY);
+            }
+        }
+        let family = self.family_of(r, &a.value, &held);
+        let at = self.place(Place::Attr(family, attr.to_owned()));
+        self.see(r, at, offset, Some(text), path, does);
+        let mut out = Self::at(at, path);
+        // What a property gives.
+        let props: Vec<u32> = self
+            .properties
+            .get(attr)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|u| family == 0 || self.units[*u as usize].family == family)
+            .collect();
+        for u in props {
+            let at = self.place(Place::Return(u));
+            out.extend(Self::at(at, path));
+            if let Some(first) = self.units[u as usize].def.and_then(first_param) {
+                let to = self.place(Place::Name(u, 0, first.to_owned()));
+                let object: Vec<Source> =
+                    held.iter().filter(|h| h.to.len() == 0).copied().collect();
+                self.assign(&object, to, &HERE, false);
+            }
+        }
+        out
+    }
+
+    /// A module as an object.
+    fn whole_module(
+        &mut self,
+        r: &Reader<'m>,
+        module: &str,
+        offset: u32,
+        attr: Option<u32>,
+        path: Path,
+        does: Use,
+    ) -> Vec<Source> {
+        if module != "*" && !self.modules.contains_key(module) {
+            return Vec::new();
+        }
+        let at = self.place(Place::Module(module.to_owned()));
+        self.see(r, at, offset, attr, path, does);
+        Self::at(at, path)
+    }
+
+    /// The functions of the analyzed code an expression names.
+    fn functions(&mut self, r: &Reader<'m>, e: &Expr) -> Vec<u32> {
+        match e {
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                let mut at = Some(r.unit);
+                while let Some(u) = at {
+                    let x = &self.units[u as usize];
+                    if let Some(f) = x.nested.iter().find(|f| {
+                        self.units[**f as usize]
+                            .def
+                            .is_some_and(|d| d.name.id.as_str() == name)
+                    }) {
+                        return vec![*f];
+                    }
+                    if x.locals.contains(name) && !x.imports.contains_key(name) {
+                        return Vec::new();
+                    }
+                    at = x.parent;
+                }
+                match self.name_ref(r.unit, name) {
+                    Some(Ref::Name(s)) => self.units_of(&s),
+                    _ => Vec::new(),
+                }
+            }
+            Expr::Attribute(a) => {
+                if let Some(Ref::Name(s)) = self.dotted_ref(r.unit, e) {
+                    return self.units_of(&s);
+                }
+                let family = match a.value.as_ref() {
+                    Expr::Name(n) => match self.local(r, n.id.as_str()) {
+                        Some(p) => self.instances.get(&p).copied().unwrap_or(0),
+                        None => match self.name_ref(r.unit, n.id.as_str()) {
+                            Some(Ref::Name(s)) => self.families.get(&s).copied().unwrap_or(0),
+                            _ => 0,
+                        },
+                    },
+                    _ => 0,
+                };
+                if family == 0 {
+                    return Vec::new();
+                }
+                self.methods_named(family, &[a.attr.as_str()])
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn call(
+        &mut self,
+        r: &mut Reader<'m>,
+        e: &'m Expr,
+        c: &'m ruff_python_ast::ExprCall,
+        path: Path,
+        does: Use,
+    ) -> Vec<Source> {
+        let args = &c.arguments.args;
+        let keywords = &c.arguments.keywords;
+        let span = self.units[r.unit as usize].code.span(e.range());
+        let at = [
+            span.start_line,
+            span.start_column,
+            span.end_line,
+            span.end_column,
+        ];
+        // What the call graph says is called.
+        let mut called: Vec<u32> = Vec::new();
+        let mut made: BTreeSet<u32> = BTreeSet::new();
+        for id in r.calls.clone().get(&at).into_iter().flatten() {
+            let symbol = id.splitn(3, ':').nth(2).unwrap_or(id);
+            if let Some(u) = self.unit_of.get(symbol) {
+                called.push(*u);
+            } else if let Some(f) = self.families.get(symbol) {
+                made.insert(*f);
+            }
+        }
+        let method = match c.func.as_ref() {
+            Expr::Attribute(a) => Some((a.value.as_ref(), a.attr.as_str())),
+            _ => None,
+        };
+        let dotted = self.dotted_ref(r.unit, &c.func);
+        let local_name = matches!(c.func.as_ref(), Expr::Name(n)
+            if self.local(r, n.id.as_str()).is_some());
+        let builtin = match c.func.as_ref() {
+            Expr::Name(n) if dotted == Some(Ref::Builtin) && !local_name => Some(n.id.as_str()),
+            _ => None,
+        };
+        if let Some(Ref::Name(s)) = &dotted
+            && !local_name
+        {
+            if let Some(f) = self.families.get(s) {
+                made.insert(*f);
+            } else if called.is_empty() {
+                called.extend(self.units_of(s));
+            }
+        }
+        if called.is_empty() && made.is_empty() {
+            called = self.functions(r, &c.func);
+        }
+        let init = |d: &StmtFunctionDef| matches!(d.name.id.as_str(), "__init__" | "__new__");
+        let explicit = method.is_some_and(|(_, m)| matches!(m, "__init__" | "__new__"));
+        for u in &called {
+            let unit = &self.units[*u as usize];
+            if unit.def.is_some_and(init) && !explicit {
+                made.insert(unit.family);
+            }
+        }
+        made.remove(&0);
+        if self.open_calls.contains(&(r.unit, at)) && !self.asked.contains_key(&(r.unit, at)) {
+            let asked = self.ask(r, c, method, dotted.as_ref(), &called, &made);
+            self.asked.insert((r.unit, at), asked);
+        }
+        // A method call nothing resolves: the methods by that name.
+        let mut by_name = false;
+        if called.is_empty()
+            && made.is_empty()
+            && !matches!(dotted, Some(Ref::Name(_) | Ref::Builtin | Ref::Module(_)))
+            && let Some((_, m)) = method
+            && let Some(us) = self.named.get(m)
+        {
+            let us: Vec<u32> = us
+                .iter()
+                .copied()
+                .filter(|u| {
+                    self.units[*u as usize].family != 0 && !self.units[*u as usize].outside_scope
+                })
+                .collect();
+            if us.len() <= MAX_BY_NAME {
+                called = us;
+                by_name = true;
+            }
+        }
+        if !called.is_empty() || !made.is_empty() {
+            let outside = by_name;
+            let mut out = self.analyzed_call(r, c, method, &called, &made, path, outside);
+            self.result_read(r, c, &out, does);
+            if by_name {
+                out.extend(self.outside_method(r, c, method, path, does, true));
+            }
+            return out;
+        }
+        // Outside the analyzed code.
+        if let Some(keys) = self.getter(e) {
+            // A function: its calls read what it names (see `bind_getters`).
+            self.all(r, args);
+            let at = e.range().start().to_u32();
+            self.getters.insert((r.unit, at), keys);
+            let own = self.place(Place::Name(r.unit, at, String::new()));
+            return Self::at(own, path);
+        }
+        if let Some(keys) = self.getter(&c.func) {
+            // `attrgetter("rate")(x)`.
+            let mut out = Vec::new();
+            for a in args {
+                for k in &keys {
+                    out.extend(self.sources(r, a, k.then(&path), Use::Read));
+                }
+            }
+            self.read(r, &c.func);
+            return out;
+        }
+        let given = |a: &mut Self, r: &mut Reader<'m>| -> Vec<Vec<Source>> {
+            method
+                .iter()
+                .map(|(o, _)| *o)
+                .chain(args.iter())
+                .chain(keywords.iter().map(|k| &k.value))
+                .map(|e| a.found_at(r, e))
+                .collect()
+        };
+        let mut out = Vec::new();
+        // Functions handed to it may be called with the other arguments.
+        let handed: Vec<(u32, u32)> = args
+            .iter()
+            .chain(keywords.iter().map(|k| &k.value))
+            .flat_map(|a| match a {
+                Expr::Lambda(l) => vec![(r.unit, l.range().start().to_u32().max(1))],
+                a => self.functions(r, a).into_iter().map(|u| (u, 0)).collect(),
+            })
+            .collect();
+        if !handed.is_empty() {
+            let values = given(self, r);
+            for (u, frame) in &handed {
+                self.hand(*u, *frame, &values);
+                let at = self.result_of(*u, *frame);
+                out.extend(Self::at(at, path));
+                if path.len() > 0 {
+                    out.extend(Self::at(at, path.after(1)));
+                }
+            }
+        }
+        // The same through a variable: `submit(callback, row)`.
+        let callee = match c.func.as_ref() {
+            Expr::Name(n) => n.id.as_str(),
+            Expr::Attribute(a) => a.attr.as_str(),
+            _ => "",
+        };
+        if CALLS_BACK.contains(&callee)
+            && handed.is_empty()
+            && args.len() + keywords.len() + method.iter().count() > 1
+        {
+            let mut held: Vec<(u32, Path)> = Vec::new();
+            for a in args.iter().chain(keywords.iter().map(|k| &k.value)) {
+                if flow_dotted(a) || matches!(a, Expr::Subscript(_)) {
+                    let found = self.found_at(r, a);
+                    held.extend(
+                        found
+                            .iter()
+                            .filter(|h| h.at != 0 && h.to.len() == 0)
+                            .map(|h| (h.at, h.from)),
+                    );
+                }
+            }
+            if !held.is_empty() {
+                let values = given(self, r).into_iter().map(|v| (false, v)).collect();
+                let seen = method
+                    .iter()
+                    .map(|(o, _)| *o)
+                    .chain(args.iter())
+                    .chain(keywords.iter().map(|k| &k.value))
+                    .map(|e| self.seen_at(e))
+                    .collect();
+                let result = self.value_called(ValueCall {
+                    handed: true,
+                    method: None,
+                    unit: r.unit,
+                    seen,
+                    values,
+                    named: Vec::new(),
+                    result: 0,
+                });
+                let i = self.value_calls.len() as u32 - 1;
+                self.callee_at[i as usize].clone_from(&held);
+                for (at, p) in held {
+                    self.called_at.entry(at).or_default().push((p, i));
+                }
+                out.extend(Self::at(result, path));
+                if path.len() > 0 {
+                    out.extend(Self::at(result, path.after(1)));
+                }
+            }
+        }
+        // `sorted(rows, key=attrgetter("rate"))`.
+        for a in args.iter().chain(keywords.iter().map(|k| &k.value)) {
+            let Some(keys) = self.getter(a) else { continue };
+            let others = method
+                .iter()
+                .map(|(o, _)| *o)
+                .chain(args.iter().filter(|x| !std::ptr::eq(*x, a)));
+            for o in others {
+                for k in &keys {
+                    self.sources(r, o, Path::one(ANY).then(k), Use::Read);
+                }
+            }
+        }
+        if let Some(name) = builtin {
+            out.extend(self.builtin_call(r, c, name, path, does));
+            return out;
+        }
+        for f in self.classes_given(r, c) {
+            let at = self.place(Place::Given(f));
+            out.extend(Self::at(at, path));
+        }
+        if let Some(Ref::Name(s)) = &dotted {
+            let last = s.rsplit('.').next().unwrap_or(s).to_owned();
+            let s = s.clone();
+            out.extend(self.outside_function(r, c, &s, &last, path, does));
+            return out;
+        }
+        out.extend(self.outside_method(r, c, method, path, does, false));
+        let given = self.value_call(r, c, method, path);
+        self.result_read(r, c, &given, does);
+        out.extend(given);
+        out
+    }
+
+    /// What a call without a target in the call graph calls.
+    fn ask(
+        &mut self,
+        r: &mut Reader<'m>,
+        c: &'m ruff_python_ast::ExprCall,
+        method: Option<(&'m Expr, &'m str)>,
+        dotted: Option<&Ref>,
+        called: &[u32],
+        made: &BTreeSet<u32>,
+    ) -> Asked<'m> {
+        let mut out = Asked {
+            units: called.to_vec(),
+            families: made.clone(),
+            method: method.map(|m| m.1),
+            ..Asked::default()
+        };
+        let local =
+            matches!(c.func.as_ref(), Expr::Name(n) if self.local(r, n.id.as_str()).is_some());
+        match dotted {
+            Some(Ref::Unknown) if !local => {
+                out.unknown = true;
+                return out;
+            }
+            // A name of code outside the analyzed code, or one the analyzed
+            // code defines.
+            Some(Ref::Name(s)) if !local => {
+                if self.outside(s) || !called.is_empty() || !made.is_empty() {
+                    return out;
+                }
+            }
+            Some(Ref::Builtin | Ref::Module(_)) if !local => return out,
+            _ => {}
+        }
+        let object = method.map_or(c.func.as_ref(), |m| m.0);
+        if let (Some((_, m)), Expr::Name(n)) = (method, object)
+            && let Some(p) = self.local(r, n.id.as_str())
+            && let Some(f) = self.selves.get(&p).copied()
+            && !self.stored.contains(m)
+        {
+            // `self.run()`.
+            out.units.extend(self.methods_named(f, &[m]));
+            return out;
+        }
+        for h in self.found_at(r, object) {
+            if h.at == 0 {
+                out.unknown = true;
+            } else if h.to.len() == 0 {
+                out.held.push((h.at, h.from));
+            }
+        }
+        out
+    }
+
+    /// The families of the classes a call of code outside the analyzed code
+    /// is given: `session.query(User).filter(x).first()`,
+    /// `Entry.objects.get(pk=1)`, `Item.parse_obj(d)`.
+    fn classes_given(&mut self, r: &Reader<'m>, c: &'m ruff_python_ast::ExprCall) -> BTreeSet<u32> {
+        let mut out = BTreeSet::new();
+        let mut at: Option<&Expr> = None;
+        let mut call = Some(c);
+        loop {
+            if let Some(c) = call {
+                let given = c
+                    .arguments
+                    .args
+                    .iter()
+                    .chain(c.arguments.keywords.iter().map(|k| &k.value));
+                for a in given {
+                    if flow_dotted(a)
+                        && let Some(Ref::Name(s)) = self.dotted_ref(r.unit, a)
+                        && let Some(f) = self.families.get(&s)
+                    {
+                        out.insert(*f);
+                    }
+                }
+                at = Some(&c.func);
+            }
+            let Some(e) = at else { break };
+            call = None;
+            at = match e {
+                Expr::Attribute(a) => Some(&a.value),
+                Expr::Subscript(s) => Some(&s.value),
+                Expr::Await(a) => Some(&a.value),
+                Expr::Call(c) => {
+                    call = Some(c);
+                    continue;
+                }
+                Expr::Name(n) => {
+                    let name = n.id.as_str();
+                    if let Some(Ref::Name(s)) = self.dotted_ref(r.unit, e) {
+                        out.extend(self.families.get(&s));
+                    } else if let Some(p) = self.local(r, name)
+                        && let Some(f) = self.selves.get(&p)
+                        && let Place::Name(u, _, _) = &self.place_list[p as usize]
+                        && self.units[*u as usize]
+                            .def
+                            .is_some_and(|d| has_decorator(d, "classmethod"))
+                    {
+                        out.insert(*f);
+                    }
+                    None
+                }
+                _ => None,
+            };
+        }
+        out
+    }
+
+    /// `make()["v"]` reads the object the call gives.
+    fn result_read(
+        &mut self,
+        r: &Reader<'m>,
+        c: &ruff_python_ast::ExprCall,
+        given: &[Source],
+        does: Use,
+    ) {
+        for s in given.iter().filter(|s| s.to.len() == 0) {
+            if s.from.len() > 0 || does != Use::Pass {
+                let at = c.range().start().to_u32();
+                self.see(r, s.at, at, Some(CALL), s.from, does);
+            }
+        }
+    }
+
+    /// What `attrgetter("rate")` or `itemgetter(0)` reads of an object.
+    fn getter(&mut self, e: &Expr) -> Option<Vec<Path>> {
+        let Expr::Call(c) = e else { return None };
+        let name = match c.func.as_ref() {
+            Expr::Name(n) => n.id.as_str(),
+            Expr::Attribute(a) => a.attr.as_str(),
+            _ => return None,
+        };
+        if !matches!(name, "attrgetter" | "itemgetter") {
+            return None;
+        }
+        let keys = c.arguments.args.iter().map(|a| match a {
+            Expr::StringLiteral(s) if name == "attrgetter" => {
+                let keys: Vec<u32> = s
+                    .value
+                    .to_str()
+                    .split('.')
+                    .map(|p| self.attr_key(p))
+                    .collect();
+                Path::of(&keys)
+            }
+            a if name == "itemgetter" => Path::one(self.key(a)),
+            _ => Path::one(ANY),
+        });
+        Some(keys.collect())
+    }
+
+    /// A call of a function that a variable, an item or an attribute holds:
+    /// bound to the functions found there later (see `find_value_calls`).
+    fn value_call(
+        &mut self,
+        r: &mut Reader<'m>,
+        c: &'m ruff_python_ast::ExprCall,
+        method: Option<(&'m Expr, &'m str)>,
+        path: Path,
+    ) -> Vec<Source> {
+        // A method of the analyzed code by a common name: which one it is
+        // depends on the object.
+        let typed = method.is_some_and(|(_, m)| {
+            self.named.get(m).is_some_and(|us| {
+                us.iter()
+                    .filter(|u| self.units[**u as usize].family != 0)
+                    .count()
+                    > MAX_BY_NAME
+            })
+        });
+        if !typed && method.is_some_and(|(_, m)| !self.stored.contains(m)) {
+            return Vec::new();
+        }
+        let held = match method {
+            Some((o, _)) if typed => self.found_at(r, o),
+            _ => self.found_at(r, &c.func),
+        };
+        let held: Vec<(u32, Path)> = held
+            .iter()
+            .filter(|h| h.at != 0 && h.to.len() == 0)
+            .map(|h| (h.at, h.from))
+            .collect();
+        if held.is_empty() {
+            return Vec::new();
+        }
+        let values = c
+            .arguments
+            .args
+            .iter()
+            .map(|a| match a {
+                Expr::Starred(s) => (true, self.found_at(r, &s.value)),
+                a => (false, self.found_at(r, a)),
+            })
+            .collect();
+        let named = c
+            .arguments
+            .keywords
+            .iter()
+            .map(|k| {
+                (
+                    k.arg.as_ref().map(|n| n.id.as_str()),
+                    self.found_at(r, &k.value),
+                )
+            })
+            .collect();
+        let seen = c.arguments.args.iter().map(|a| self.seen_at(a)).collect();
+        let result = self.value_called(ValueCall {
+            handed: false,
+            method: typed.then(|| method.map(|m| m.1)).flatten(),
+            unit: r.unit,
+            seen,
+            values,
+            named,
+            result: 0,
+        });
+        let i = self.value_calls.len() as u32 - 1;
+        self.callee_at[i as usize].clone_from(&held);
+        if let (true, Some((_, m))) = (typed, method) {
+            self.method_calls.entry(m).or_default().push(i);
+        } else {
+            for (at, p) in held {
+                self.called_at.entry(at).or_default().push((p, i));
+            }
+        }
+        Self::at(result, path)
+    }
+
+    fn value_called(&mut self, call: ValueCall<'m>) -> u32 {
+        let result = self.place(Place::Called(self.value_calls.len() as u32));
+        let i = self.value_calls.len() as u32;
+        for h in call
+            .values
+            .iter()
+            .map(|v| &v.1)
+            .chain(call.named.iter().map(|v| &v.1))
+            .flatten()
+        {
+            let v = self.given_at.entry(h.at).or_default();
+            if v.last() != Some(&i) {
+                v.push(i);
+            }
+        }
+        self.value_calls.push(Rc::new(ValueCall { result, ..call }));
+        self.callee_at.push(Vec::new());
+        result
+    }
+
+    /// Where a name or an attribute is read.
+    fn seen_at(&mut self, e: &Expr) -> Option<(u32, Option<u32>)> {
+        let at = e.range().start().to_u32();
+        match e {
+            Expr::Name(_) => Some((at, None)),
+            Expr::Attribute(a) => Some((at, Some(self.text(a.attr.as_str())))),
+            _ => None,
+        }
+    }
+
+    /// Code outside the analyzed code may call the function with any of the
+    /// values, or what they hold.
+    fn hand(&mut self, unit: u32, frame: u32, values: &[Vec<Source>]) {
+        let Some((p, skip)) = self.parameters(unit, frame) else {
+            return;
+        };
+        let names: Vec<&str> = p
+            .posonlyargs
+            .iter()
+            .chain(&p.args)
+            .chain(&p.kwonlyargs)
+            .skip(skip)
+            .map(|p| p.parameter.name.id.as_str())
+            .collect();
+        for from in values {
+            let items = self.load(from, ANY);
+            for n in &names {
+                let to = self.place(Place::Name(unit, frame, (*n).to_owned()));
+                self.assign(from, to, &HERE, false);
+                self.assign(&items, to, &HERE, false);
+            }
+        }
+    }
+
+    /// The parameters of a function or a lambda (by its offset), with how
+    /// many of the first ones the call binds itself.
+    fn parameters(&self, unit: u32, frame: u32) -> Option<(&'m Parameters, usize)> {
+        if frame != 0 {
+            let l = *self.lambdas.get(&(unit, frame))?;
+            return Some((l.parameters.as_deref()?, 0));
+        }
+        let u = &self.units[unit as usize];
+        Some((&u.def?.parameters, usize::from(u.bound)))
+    }
+
+    /// The place of what a function or a lambda gives.
+    fn result_of(&mut self, unit: u32, frame: u32) -> u32 {
+        self.place(match frame {
+            0 => Place::Return(unit),
+            _ => Place::Name(unit, frame, RESULT.to_owned()),
+        })
+    }
+
+    /// The function or class may be used other than by calling it by name.
+    fn is_value(&self, name: &str, symbol: &str) -> bool {
+        self.values.contains(name)
+            || symbol
+                .rsplit_once('.')
+                .is_some_and(|(m, _)| self.held_modules.contains_key(m))
+    }
+
+    /// The functions a place holds, or an attribute of it, as the start of a
+    /// search for their calls.
+    fn holders(&mut self, unit: u32, frame: u32) -> Vec<State> {
+        let u = &self.units[unit as usize];
+        let on = |at: u32, path: Path| State {
+            at,
+            path,
+            way: Way::On(None),
+            call: None,
+        };
+        let mut start = Vec::new();
+        if frame != 0 {
+            let at = self.place(Place::Name(unit, frame, String::new()));
+            return vec![on(at, HERE)];
+        }
+        let Some(def) = u.def else { return start };
+        let name = def.name.id.as_str();
+        let (family, parent) = (u.family, u.parent);
+        // A constructor is called by calling the class.
+        if family != 0 && matches!(name, "__init__" | "__new__") {
+            for class in self.classes.get(&family).cloned().unwrap_or_default() {
+                let last = class.rsplit('.').next().unwrap_or(&class);
+                if self.is_value(last, &class) {
+                    let at = self.place(Place::Global(class));
+                    start.push(on(at, HERE));
+                }
+            }
+            return start;
+        }
+        let symbol = u.symbol.clone();
+        if is_property(def) {
+            return start;
+        }
+        if family != 0 {
+            // Taken by name from any object, or from one of its class.
+            if self.values.contains(name) {
+                for f in [0, family] {
+                    let at = self.place(Place::Method(f, name.to_owned()));
+                    start.push(on(at, HERE));
+                }
+            }
+            let takers: Vec<u32> = self
+                .takers
+                .iter()
+                .filter(|(_, s)| name.starts_with(s))
+                .map(|(u, _)| *u)
+                .collect();
+            for u in takers {
+                self.read_unit(u);
+            }
+            let taken: Vec<(u32, String)> = self
+                .taken
+                .iter()
+                .filter(|(f, s)| {
+                    (*f == 0 || *f == family) && name.starts_with(s.trim_end_matches('*'))
+                })
+                .cloned()
+                .collect();
+            for (f, s) in taken {
+                let at = self.place(Place::Method(f, s));
+                start.push(on(at, HERE));
+            }
+            return start;
+        }
+        if !self.is_value(name, &symbol) {
+            return start;
+        }
+        if let Some(p) = parent {
+            let at = self.place(Place::Name(p, 0, name.to_owned()));
+            start.push(on(at, HERE));
+        } else {
+            let at = self.place(Place::Global(symbol));
+            start.push(on(at, HERE));
+        }
+        start
+    }
+
+    /// Binds the calls of a function through the places that hold it.
+    fn find_value_calls(&mut self, unit: u32, frame: u32) -> Result<(), Stop> {
+        // Being bound by an outer search: it goes on with what is found.
+        match self.by_value.get(&(unit, frame)) {
+            Some(None) => return Ok(()),
+            Some(Some(stop)) => return Err(*stop),
+            None => {}
+        }
+        self.by_value.insert((unit, frame), None);
+        let start = self.holders(unit, frame);
+        if start.is_empty() {
+            return Ok(());
+        }
+        let (found, done) = self.calls_from(start);
+        for i in found {
+            self.bind_call(i, unit, frame);
+        }
+        self.by_value.insert((unit, frame), done.err());
+        done
+    }
+
+    /// The calls of what the states hold.
+    fn calls_from(&mut self, start: Vec<State>) -> (BTreeSet<u32>, Result<(), Stop>) {
+        let mut found: BTreeSet<u32> = BTreeSet::new();
+        // A chain of functions each given to the next.
+        if self.inside > MAX_INSIDE {
+            return (found, Err(Stop::Places));
+        }
+        self.inside += 1;
+        let done = self.walk(start, MAX_VALUE_STATES, false, &mut |a, s, places| {
+            for q in places {
+                for (p, call) in a.called_at.get(q).into_iter().flatten() {
+                    if let Some(rest) = s.path.past(p)
+                        && rest.least() == 0
+                    {
+                        found.insert(*call);
+                    }
+                }
+            }
+            Ok(())
+        });
+        self.inside -= 1;
+        (found, done)
+    }
+
+    /// Binds a call to a function its callee may be.
+    fn bind_call(&mut self, i: u32, unit: u32, frame: u32) {
+        let call = self.value_calls[i as usize].clone();
+        let u = &self.units[unit as usize];
+        let class = (frame == 0 && u.family != 0)
+            .then_some(u.def)
+            .flatten()
+            .filter(|d| matches!(d.name.id.as_str(), "__init__" | "__new__"))
+            .map(|_| u.family);
+        if call.handed {
+            let values: Vec<Vec<Source>> = call.values.iter().map(|v| v.1.clone()).collect();
+            self.hand(unit, frame, &values);
+        } else if let Some((p, skip)) = self.parameters(unit, frame) {
+            self.bind_arguments(unit, frame, p, skip, &call.values, &call.named);
+        }
+        if class.is_none() {
+            let from = self.result_of(unit, frame);
+            self.assign(&Self::at(from, HERE), call.result, &HERE, false);
+        }
+    }
+
+    /// Binds a call to a class its callee may be.
+    fn bind_class(&mut self, i: u32, class: &str, family: u32) {
+        let call = self.value_calls[i as usize].clone();
+        let own = Place::Instance(family);
+        let own = self.place(own);
+        let new = Self::at(own, HERE);
+        self.assign(&new, call.result, &HERE, false);
+        let makers = self.methods_named(family, &["__init__", "__new__"]);
+        if makers.is_empty() {
+            if !call.handed {
+                self.fields(&call.values, &call.named, class, family);
+            }
+            return;
+        }
+        for u in makers {
+            if let Some(first) = self.units[u as usize].def.and_then(first_param) {
+                let to = self.place(Place::Name(u, 0, first.to_owned()));
+                self.assign(&new, to, &HERE, false);
+            }
+            self.bind_call(i, u, 0);
+        }
+    }
+
+    /// Binds the calls of the classes of a family through the places that
+    /// hold a class.
+    fn find_class_calls(&mut self, family: u32) -> Result<(), Stop> {
+        let key = (u32::MAX, family);
+        match self.by_value.get(&key) {
+            Some(None) => return Ok(()),
+            Some(Some(stop)) => return Err(*stop),
+            None => {}
+        }
+        self.by_value.insert(key, None);
+        let mut done = Ok(());
+        for class in self.classes.get(&family).cloned().unwrap_or_default() {
+            let last = class.rsplit('.').next().unwrap_or(&class);
+            if !self.is_value(last, &class) {
+                continue;
+            }
+            let at = self.place(Place::Global(class.clone()));
+            let (found, end) = self.calls_from(vec![State {
+                at,
+                path: HERE,
+                way: Way::On(None),
+                call: None,
+            }]);
+            for i in found {
+                self.bind_class(i, &class, family);
+            }
+            done = done.and(end);
+        }
+        self.by_value.insert(key, done.err());
+        done
+    }
+
+    /// Binds a call to what its callee holds.
+    fn find_callees(&mut self, i: u32) {
+        if self.inside > MAX_INSIDE || !self.callees.insert(i) {
+            return;
+        }
+        // Few arguments of code outside the analyzed code are functions, and
+        // what it does with them is not known anyway.
+        let handed = self.value_calls[i as usize].handed;
+        let most = if handed {
+            MAX_HANDED_STATES
+        } else {
+            MAX_CALLEE_STATES
+        };
+        let start = self.callee_at[i as usize].clone();
+        // What is not found stays a call with an unresolved target, which the
+        // report counts.
+        let method = self.value_calls[i as usize].method;
+        let (functions, classes, known) = self.callees_from(&start, method, most);
+        if !known && !handed {
+            self.callees_lost.insert(i);
+        }
+        for (u, frame) in functions {
+            self.bind_call(i, u, frame);
+        }
+        for c in classes {
+            let f = self.families[&c];
+            self.bind_class(i, &c, f);
+        }
+    }
+
+    /// The functions (with the offset of a lambda) and classes that may be
+    /// at some paths of places, and whether all of them are found; with a
+    /// method, the methods by that name of the objects there.
+    fn callees_from(
+        &mut self,
+        start: &[(u32, Path)],
+        method: Option<&str>,
+        most: usize,
+    ) -> (BTreeSet<(u32, u32)>, BTreeSet<String>, bool) {
+        let start = start
+            .iter()
+            .map(|(at, path)| State {
+                at: *at,
+                path: *path,
+                way: Way::Back(0),
+                call: None,
+            })
+            .collect();
+        let mut functions: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut classes: BTreeSet<String> = BTreeSet::new();
+        self.inside += 1;
+        let around = std::mem::replace(&mut self.lost, false);
+        let done = self.walk(start, most, true, &mut |a, s, _| {
+            if a.is_parameter(s.at)
+                && !a.selves.contains_key(&s.at)
+                && a.to.get(&s.at).is_none_or(Vec::is_empty)
+            {
+                a.given = true;
+            }
+            let keys = s.path.keys();
+            let family = |a: &Self| match &a.place_list[s.at as usize] {
+                Place::Instance(f) => *f,
+                Place::Global(c) if a.families.contains_key(c) => a.families[c],
+                _ => a.instances.get(&s.at).copied().unwrap_or(0),
+            };
+            if let Some(name) = method {
+                let family = match &a.place_list[s.at as usize] {
+                    Place::Given(f) if keys.iter().all(|k| k & ATTR == 0) => *f,
+                    _ if s.path.least() == 0 => family(a),
+                    _ => 0,
+                };
+                if family != 0 {
+                    let us = a.methods_named(family, &[name]);
+                    functions.extend(us.into_iter().map(|u| (u, 0)));
+                }
+                return Ok(());
+            }
+            if let [key] = keys
+                && key & ATTR != 0
+                && *key != DEEP
+            {
+                let family = family(a);
+                if family != 0 {
+                    let name = &a.text_list[(key & !ATTR) as usize];
+                    let us = a.methods_named(family, &[name.as_str()]);
+                    functions.extend(us.into_iter().map(|u| (u, 0)));
+                }
+            }
+            if s.path.least() > 0 {
+                return Ok(());
+            }
+            match &a.place_list[s.at as usize] {
+                // A method taken from an object.
+                Place::Method(f, m) => {
+                    let us: Vec<u32> = match f {
+                        0 => a
+                            .named
+                            .get(m.as_str())
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .filter(|u| a.units[*u as usize].family != 0)
+                            .collect(),
+                        f => a.methods_named(*f, &[m.as_str()]),
+                    };
+                    if m.ends_with('*') || us.len() > MAX_BY_NAME {
+                        a.lost = true;
+                    } else {
+                        functions.extend(us.into_iter().map(|u| (u, 0)));
+                    }
+                }
+                Place::Global(n) => {
+                    if a.families.contains_key(n) {
+                        classes.insert(n.clone());
+                    } else {
+                        functions.extend(a.units_of(n).into_iter().map(|u| (u, 0)));
+                    }
+                }
+                Place::Name(u, at, n) if n.is_empty() => {
+                    functions.insert((*u, *at));
+                }
+                Place::Name(u, 0, n) => {
+                    functions.extend(
+                        a.units[*u as usize]
+                            .nested
+                            .iter()
+                            .filter(|f| {
+                                a.units[**f as usize]
+                                    .def
+                                    .is_some_and(|d| d.name.id.as_str() == n)
+                            })
+                            .map(|f| (*f, 0)),
+                    );
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+        self.inside -= 1;
+        let lost = std::mem::replace(&mut self.lost, around);
+        (functions, classes, done.is_ok() && !lost)
+    }
+
+    /// What a call without a target in the call graph may call.
+    pub(super) fn callees(&mut self, caller: &str, source: &Span) -> Option<Callees> {
+        let unit = self.unit_of.get(caller).copied().or_else(|| {
+            let module = *self.module_at.get(source.path.as_str())?;
+            self.module_unit.get(module).copied()
+        })?;
+        self.read_unit(unit);
+        let at = [
+            source.start_line,
+            source.start_column,
+            source.end_line,
+            source.end_column,
+        ];
+        let asked = self.asked.get(&(unit, at))?.clone();
+        self.given = false;
+        self.allow();
+        let (mut functions, mut classes, mut known) =
+            self.callees_from(&asked.held, asked.method, MAX_ASKED_STATES);
+        if let Some(m) = asked.method
+            && self.stored.contains(m)
+        {
+            // A function an object holds (`x.callback = f`).
+            let key = Path::one(self.attr_key(m));
+            let held: Vec<(u32, Path)> = asked
+                .held
+                .iter()
+                .map(|(at, p)| (*at, p.then(&key)))
+                .collect();
+            let (f, c, all) = self.callees_from(&held, None, MAX_ASKED_STATES);
+            functions.extend(f);
+            classes.extend(c);
+            known &= all;
+        }
+        let mut out = Callees {
+            symbols: classes,
+            known: known && !asked.unknown,
+            given: self.given,
+        };
+        let mut units = asked.units;
+        units.extend(functions.iter().filter(|(_, at)| *at == 0).map(|(u, _)| *u));
+        let made: BTreeSet<u32> = out
+            .symbols
+            .iter()
+            .filter_map(|c| self.families.get(c).copied())
+            .chain(asked.families)
+            .collect();
+        for f in made {
+            units.extend(self.methods_named(f, &["__init__", "__new__"]));
+            out.symbols
+                .extend(self.classes.get(&f).into_iter().flatten().cloned());
+        }
+        for u in units {
+            out.symbols.insert(self.units[u as usize].symbol.clone());
+        }
+        Some(out)
+    }
+
+    /// The reads of the calls of `attrgetter("rate")` held in variables.
+    fn bind_getters(&mut self) -> Result<(), Stop> {
+        let mut done = Ok(());
+        for u in std::mem::take(&mut self.getter_units) {
+            if !self.units[u as usize].outside_scope {
+                self.read_unit(u);
+            }
+        }
+        let mut getters: Vec<((u32, u32), Vec<Path>)> = self.getters.drain().collect();
+        getters.sort_unstable_by_key(|g| g.0);
+        for ((unit, offset), keys) in getters {
+            let at = self.place(Place::Name(unit, offset, String::new()));
+            let (found, end) = self.calls_from(vec![State {
+                at,
+                path: HERE,
+                way: Way::On(None),
+                call: None,
+            }]);
+            done = done.and(end);
+            for i in found {
+                let call = self.value_calls[i as usize].clone();
+                for ((_, from), seen) in call.values.iter().zip(&call.seen) {
+                    let inner = if call.handed { Path::one(ANY) } else { HERE };
+                    for h in from.iter().filter(|h| h.to.len() == 0) {
+                        for k in &keys {
+                            let path = h.from.then(&inner).then(k);
+                            let Some((offset, attr)) = *seen else {
+                                done = Err(Stop::Computed);
+                                continue;
+                            };
+                            self.loads.entry(h.at).or_default().push(Load {
+                                unit: call.unit,
+                                offset,
+                                attr,
+                                path,
+                                does: Use::Read,
+                            });
+                            self.assign(&Self::at(h.at, path), call.result, &HERE, false);
+                        }
+                    }
+                }
+            }
+        }
+        done
+    }
+
+    /// The object a call of a function outside the analyzed code gives.
+    fn outside_function(
+        &mut self,
+        r: &mut Reader<'m>,
+        c: &'m ruff_python_ast::ExprCall,
+        symbol: &str,
+        last: &str,
+        path: Path,
+        does: Use,
+    ) -> Vec<Source> {
+        let args = &c.arguments.args;
+        let first = args.first();
+        if last == "import_module" {
+            let offset = c.range().start().to_u32();
+            return self.whole_module(r, module_named(first), offset, Some(CALL), path, does);
+        }
+        if symbol == "os.getenv" {
+            let at = self.place(Place::Global("os.environ".to_owned()));
+            let key = first.map_or(ANY, |k| self.key(k));
+            let offset = c.range().start().to_u32();
+            let path = Path::one(key).then(&path);
+            self.see(r, at, offset, Some(CALL), path, Use::Read);
+            return Self::at(at, path);
+        }
+        if NEW_CONTAINER.contains(&last) {
+            let mut out = Vec::new();
+            for a in args {
+                let inner = matches!(a, Expr::Starred(_)) || last == "from_iterable";
+                let from = if inner {
+                    Path::of(&[ANY, ANY])
+                } else {
+                    Path::one(ANY)
+                };
+                out.extend(self.view(r, a, from, Path::one(ANY), path, does));
+            }
+            for k in &c.arguments.keywords {
+                self.read(r, &k.value);
+            }
+            return out;
+        }
+        if last == "defaultdict" {
+            let mut out = Vec::new();
+            if let Some(f) = first {
+                self.read(r, f);
+            }
+            for a in args.iter().skip(1) {
+                out.extend(self.view(r, a, Path::one(ANY), Path::one(ANY), path, does));
+            }
+            return out;
+        }
+        if SAME_ARGUMENT.contains(&last)
+            && let Some(a) = if last == "cast" { args.get(1) } else { first }
+        {
+            for (i, x) in args.iter().enumerate() {
+                if !std::ptr::eq(x, a) && i < 4 {
+                    self.read(r, x);
+                }
+            }
+            for k in &c.arguments.keywords {
+                self.read(r, &k.value);
+            }
+            return self.sources(r, a, path, does);
+        }
+        // `heappush(heap, item)`, `insort(items, x)`.
+        if matches!(
+            last,
+            "heappush" | "heappushpop" | "insort" | "insort_left" | "insort_right"
+        ) && let (Some(to), Some(item)) = (first, args.get(1))
+        {
+            let from = self.sources(r, item, HERE, Use::Read);
+            for h in self.sources(r, to, HERE, Use::Read) {
+                if h.to.len() == 0 {
+                    let at = h.from.then(&Path::one(ANY));
+                    self.assign(&from, h.at, &at, true);
+                }
+            }
+            return Vec::new();
+        }
+        if matches!(last, "heappop" | "choice" | "gather")
+            && let Some(a) = first
+        {
+            if last == "gather" {
+                let starred = args.iter().any(|a| matches!(a, Expr::Starred(_)));
+                let mut out = Vec::new();
+                for (i, a) in args.iter().enumerate() {
+                    out.extend(match a {
+                        Expr::Starred(s) => {
+                            self.view(r, &s.value, Path::one(ANY), Path::one(ANY), path, does)
+                        }
+                        a => {
+                            let key = if starred { ANY } else { self.index_key(i) };
+                            self.view(r, a, HERE, Path::one(key), path, does)
+                        }
+                    });
+                }
+                return out;
+            }
+            return self.sources(r, a, Path::one(ANY).then(&path), does);
+        }
+        self.all(r, args);
+        self.all(r, c.arguments.keywords.iter().map(|k| &k.value));
+        // A function that by its name gives an object it keeps
+        // (`get_settings()`, `logging.getLogger(name)`): every call of it
+        // may give the same one. Others make a new object.
+        let lower = last.to_ascii_lowercase();
+        let class = last.chars().next().is_some_and(char::is_uppercase);
+        let keeps = [
+            "get", "current", "active", "default", "instance", "shared", "gcf", "gca",
+        ]
+        .iter()
+        .any(|w| lower.starts_with(w));
+        if keeps && !class {
+            let at = self.place(Place::Global(format!("{symbol}()")));
+            return Self::at(at, path);
+        }
+        Vec::new()
+    }
+
+    /// What a method of an object that is not one of the analyzed code's
+    /// gives, and what it puts into the object.
+    fn outside_method(
+        &mut self,
+        r: &mut Reader<'m>,
+        c: &'m ruff_python_ast::ExprCall,
+        method: Option<(&'m Expr, &'m str)>,
+        path: Path,
+        does: Use,
+        args_done: bool,
+    ) -> Vec<Source> {
+        let args = &c.arguments.args;
+        let Some((object, name)) = method else {
+            self.read(r, &c.func);
+            if !args_done {
+                self.all(r, args);
+                self.all(r, c.arguments.keywords.iter().map(|k| &k.value));
+            }
+            return Vec::new();
+        };
+        let mut done = args_done;
+        let out = match name {
+            "get" | "pop" | "setdefault" | "popleft" | "popitem" | "get_nowait" | "__getitem__"
+            | "getlist" | "result" | "__next__" | "scalar" => {
+                let keyed = matches!(name, "get" | "pop" | "setdefault" | "__getitem__");
+                let key = match args.first() {
+                    Some(k) if keyed => self.key(k),
+                    _ => ANY,
+                };
+                let mut out = Vec::new();
+                out.extend(self.sources(r, object, Path::one(key).then(&path), does));
+                if name == "popitem" {
+                    out = self.view(r, object, Path::one(ANY), Path::one(ANY), path, does);
+                }
+                if name == "result" {
+                    out.extend(self.sources(r, object, path, does));
+                }
+                if let (true, Some(d)) = (keyed && !done, args.get(1)) {
+                    let default = self.sources(r, d, HERE, Use::Pass);
+                    if name == "setdefault" {
+                        for h in self.found_at(r, object) {
+                            if h.to.len() == 0 {
+                                let at = h.from.then(&Path::one(key));
+                                self.assign(&default, h.at, &at, true);
+                            }
+                        }
+                    }
+                    let mut d = default;
+                    for k in path.keys() {
+                        d = self.load(&d, *k);
+                    }
+                    out.extend(d);
+                    if let Some(k) = args.first() {
+                        self.read(r, k);
+                    }
+                    done = true;
+                }
+                out
+            }
+            "items" => {
+                let to = {
+                    let one = self.index_key(1);
+                    Path::of(&[ANY, one])
+                };
+                self.view(r, object, Path::one(ANY), to, path, does)
+            }
+            "keys" => {
+                self.sources(r, object, HERE, Use::Look);
+                Vec::new()
+            }
+            "values" | "copy" | "union" | "intersection" | "difference" | "elements"
+            | "most_common" | "all" => {
+                self.view(r, object, Path::one(ANY), Path::one(ANY), path, does)
+            }
+            "append" | "add" | "appendleft" | "put" | "put_nowait" | "insert" | "push" | "send"
+            | "add_all" => {
+                if !done {
+                    let item = if name == "insert" {
+                        args.get(1)
+                    } else {
+                        args.first()
+                    };
+                    if let Some(i) = item {
+                        // Kept as a read too: outside code may use it.
+                        let from = self.sources(r, i, HERE, Use::Read);
+                        for h in self.sources(r, object, HERE, Use::Look) {
+                            if h.to.len() == 0 {
+                                let at = h.from.then(&Path::one(ANY));
+                                self.assign(&from, h.at, &at, true);
+                            }
+                        }
+                    }
+                }
+                done = true;
+                Vec::new()
+            }
+            "extend" | "update" | "extendleft" => {
+                if !done {
+                    let held = self.sources(r, object, HERE, Use::Look);
+                    for a in args {
+                        let from = self.view(r, a, Path::one(ANY), Path::one(ANY), HERE, Use::Read);
+                        for h in held.iter().filter(|h| h.to.len() == 0) {
+                            self.assign(&from, h.at, &h.from, true);
+                        }
+                    }
+                    for k in &c.arguments.keywords {
+                        let from = self.sources(r, &k.value, HERE, Use::Pass);
+                        let key = match &k.arg {
+                            Some(n) => self.text(n.id.as_str()),
+                            None => continue,
+                        };
+                        for h in held.iter().filter(|h| h.to.len() == 0) {
+                            let at = h.from.then(&Path::one(key));
+                            self.assign(&from, h.at, &at, true);
+                        }
+                    }
+                }
+                done = true;
+                Vec::new()
+            }
+            n if SAME_DATA_CALLS.contains(&n) => self.sources(r, object, path, does),
+            _ => {
+                self.read(r, object);
+                Vec::new()
+            }
+        };
+        if !done {
+            self.all(r, args);
+            self.all(r, c.arguments.keywords.iter().map(|k| &k.value));
+        }
+        out
+    }
+
+    fn builtin_call(
+        &mut self,
+        r: &mut Reader<'m>,
+        c: &'m ruff_python_ast::ExprCall,
+        name: &str,
+        path: Path,
+        does: Use,
+    ) -> Vec<Source> {
+        let args = &c.arguments.args;
+        let one = Path::one(ANY);
+        if NEW_CONTAINER.contains(&name) || name == "map" {
+            let mut out = Vec::new();
+            for a in args {
+                out.extend(self.view(r, a, one, one, path, does));
+            }
+            for k in &c.arguments.keywords {
+                match &k.arg {
+                    Some(n) if name == "dict" => {
+                        let key = self.text(n.id.as_str());
+                        out.extend(self.view(r, &k.value, HERE, Path::one(key), path, does));
+                    }
+                    None => out.extend(self.view(r, &k.value, one, one, path, does)),
+                    _ => self.read(r, &k.value),
+                }
+            }
+            return out;
+        }
+        match (name, args.first()) {
+            ("enumerate", Some(a)) => {
+                let k = self.index_key(1);
+                let to = Path::of(&[ANY, k]);
+                let out = self.view(r, a, one, to, path, does);
+                self.all(r, args.iter().skip(1));
+                out
+            }
+            ("zip", _) => {
+                let mut out = Vec::new();
+                let starred = args.iter().any(|a| matches!(a, Expr::Starred(_)));
+                for (i, a) in args.iter().enumerate() {
+                    let k = if starred { ANY } else { self.index_key(i) };
+                    let to = Path::of(&[ANY, k]);
+                    out.extend(self.view(r, a, one, to, path, does));
+                }
+                out
+            }
+            ("next" | "min" | "max", Some(a)) => {
+                let mut out = Vec::new();
+                out.extend(self.sources(r, a, one.then(&path), does));
+                for x in args.iter().skip(1) {
+                    out.extend(self.sources(r, x, path, does));
+                }
+                self.all(r, c.arguments.keywords.iter().map(|k| &k.value));
+                out
+            }
+            ("getattr", Some(object)) => {
+                let mut out = match args.get(1) {
+                    Some(Expr::StringLiteral(s)) => {
+                        let attr = s.value.to_str();
+                        let text = self.text(attr);
+                        let key = text | ATTR;
+                        let held = self.sources(r, object, HERE, Use::Look);
+                        self.sources(r, object, Path::one(key).then(&path), Use::Read);
+                        let family = self.family_of(r, object, &held);
+                        let at = self.place(Place::Attr(family, attr.to_owned()));
+                        self.see(r, at, c.range().start().to_u32(), Some(text), path, does);
+                        Self::at(at, path)
+                    }
+                    // Any attribute of the object.
+                    name => {
+                        let start = name.map_or("", |n| literal_start(n));
+                        let own = self.found_at(r, object);
+                        let family = self.family_of(r, object, &own);
+                        let mut out = self.sources(r, object, one.then(&path), Use::Read);
+                        if family != 0 || !start.is_empty() {
+                            let named = (family, format!("{start}*"));
+                            let at = self.place(Place::Method(family, named.1.clone()));
+                            out.extend(Self::at(at, path));
+                            self.taken.insert(named);
+                        }
+                        out
+                    }
+                };
+                if let Some(d) = args.get(2) {
+                    out.extend(self.sources(r, d, path, does));
+                }
+                out
+            }
+            ("setattr", Some(object)) => {
+                let from = args
+                    .get(2)
+                    .map(|v| self.sources(r, v, HERE, Use::Pass))
+                    .unwrap_or_default();
+                let (family, objects) = self.owner(r, object);
+                match args.get(1) {
+                    Some(Expr::StringLiteral(s)) => {
+                        let at = self.place(Place::Attr(family, s.value.to_str().to_owned()));
+                        self.assign(&from, at, &HERE, false);
+                    }
+                    name => {
+                        if let Some(n) = name {
+                            self.read(r, n);
+                        }
+                        for (at, p) in objects {
+                            self.assign(&from, at, &p.then(&one), true);
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            ("globals", None) => {
+                let own = self.units[r.unit as usize].module;
+                let offset = c.range().start().to_u32();
+                self.whole_module(r, own, offset, Some(CALL), path, does)
+            }
+            ("locals" | "vars", None) => {
+                let offset = c.range().start().to_u32();
+                if self.units[r.unit as usize].def.is_none() {
+                    let own = self.units[r.unit as usize].module;
+                    return self.whole_module(r, own, offset, Some(CALL), path, does);
+                }
+                let at = self.place(Place::Names(r.unit));
+                self.see(r, at, offset, Some(CALL), path, does);
+                Self::at(at, path)
+            }
+            // What a name, or anything it holds, is.
+            ("eval", Some(a)) => {
+                self.read(r, a);
+                self.all(r, args.iter().skip(1));
+                let offset = c.range().start().to_u32();
+                let own = self.units[r.unit as usize].module;
+                let deep = Path::of(&[ANY, DEEP]).then(&path);
+                let mut out = self.whole_module(r, own, offset, Some(CALL), deep, Use::Read);
+                if self.units[r.unit as usize].def.is_some() {
+                    let at = self.place(Place::Names(r.unit));
+                    self.see(r, at, offset, Some(CALL), deep, Use::Read);
+                    out.extend(Self::at(at, deep));
+                }
+                out
+            }
+            ("__import__", Some(a)) => {
+                let offset = c.range().start().to_u32();
+                self.whole_module(r, module_named(Some(a)), offset, Some(CALL), path, does)
+            }
+            ("super", _) => {
+                let mut at = Some(r.unit);
+                while let Some(u) = at {
+                    let x = &self.units[u as usize];
+                    if x.bound
+                        && let Some(first) = x.def.and_then(first_param)
+                    {
+                        let p = self.place(Place::Name(u, 0, first.to_owned()));
+                        return Self::at(p, path);
+                    }
+                    at = x.parent;
+                }
+                Vec::new()
+            }
+            ("vars", Some(a)) => {
+                if self.quiet > 0 {
+                    self.sources(r, a, path, does)
+                } else {
+                    self.view(r, a, one, one, path, Use::Read)
+                }
+            }
+            (n, _) if LOOKS.contains(&n) => {
+                for a in args {
+                    self.sources(r, a, HERE, Use::Look);
+                }
+                Vec::new()
+            }
+            _ => {
+                self.all(r, args);
+                self.all(r, c.arguments.keywords.iter().map(|k| &k.value));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Binds the arguments of a call to the parameters of the functions of
+    /// the analyzed code it may call.
+    #[allow(clippy::too_many_arguments)]
+    fn analyzed_call(
+        &mut self,
+        r: &mut Reader<'m>,
+        c: &'m ruff_python_ast::ExprCall,
+        method: Option<(&'m Expr, &'m str)>,
+        called: &[u32],
+        made: &BTreeSet<u32>,
+        path: Path,
+        outside_too: bool,
+    ) -> Vec<Source> {
+        let args = &c.arguments.args;
+        let keywords = &c.arguments.keywords;
+        let does = if outside_too { Use::Read } else { Use::Pass };
+        // A class called: its constructors, when the call graph names only
+        // the class.
+        let mut functions = called.to_vec();
+        let mut fields: Vec<(String, u32)> = Vec::new();
+        if called.is_empty() {
+            for f in made {
+                let symbol = match self.dotted_ref(r.unit, &c.func) {
+                    Some(Ref::Name(s)) => s,
+                    _ => String::new(),
+                };
+                match self.unit_of.get(&format!("{symbol}.__init__")) {
+                    Some(u) => functions.push(*u),
+                    None => {
+                        let us = self.methods_named(*f, &["__init__", "__new__"]);
+                        if us.len() <= MAX_BY_NAME {
+                            functions.extend(us);
+                        }
+                        // Fields set by a generated constructor.
+                        fields.push((symbol, *f));
+                    }
+                }
+            }
+        }
+        // `Base.run(self, x)`: the instance is the first argument.
+        let through_class = method.is_some_and(|(o, _)| {
+            matches!(self.dotted_ref(r.unit, o), Some(Ref::Name(s)) if self.families.contains_key(&s))
+        });
+        let new: Vec<Source> = made
+            .iter()
+            .map(|f| Source {
+                at: self.place(Place::Instance(*f)),
+                from: HERE,
+                to: HERE,
+            })
+            .collect();
+        let receiver = match method {
+            Some((o, _)) if made.is_empty() => {
+                if through_class {
+                    self.read(r, o);
+                    Vec::new()
+                } else {
+                    self.sources(r, o, HERE, Use::Pass)
+                }
+            }
+            _ => {
+                if functions.is_empty() || !matches!(c.func.as_ref(), Expr::Name(_)) {
+                    self.sources(r, &c.func, HERE, Use::Look);
+                }
+                Vec::new()
+            }
+        };
+        let values: Vec<(bool, Vec<Source>)> = args
+            .iter()
+            .map(|a| match a {
+                Expr::Starred(s) => (true, self.sources(r, &s.value, HERE, Use::Read)),
+                a => (false, self.sources(r, a, HERE, does)),
+            })
+            .collect();
+        let named: Vec<(Option<&'m str>, Vec<Source>)> = keywords
+            .iter()
+            .map(|k| {
+                let does = if k.arg.is_none() { Use::Read } else { does };
+                (
+                    k.arg.as_ref().map(|n| n.id.as_str()),
+                    self.sources(r, &k.value, HERE, does),
+                )
+            })
+            .collect();
+        let mut out: Vec<Source> = Vec::new();
+        for s in &new {
+            out.extend(path.keys().iter().fold(vec![*s], |x, k| self.load(&x, *k)));
+        }
+        for u in functions {
+            let unit = &self.units[u as usize];
+            let Some(def) = unit.def else { continue };
+            let bound = unit.bound;
+            let constructor = matches!(def.name.id.as_str(), "__init__" | "__new__");
+            let class_method = has_decorator(def, "classmethod");
+            let p = &def.parameters;
+            let skip = usize::from(bound && (!through_class || class_method));
+            if bound && let Some(first) = first_param(def) {
+                let to = self.place(Place::Name(u, 0, first.to_owned()));
+                let from = if constructor && !made.is_empty() {
+                    new.clone()
+                } else {
+                    receiver.clone()
+                };
+                self.assign(&from, to, &HERE, false);
+            }
+            self.bind_arguments(u, 0, p, skip, &values, &named);
+            if !(constructor && !made.is_empty()) {
+                let at = self.place(Place::Return(u));
+                out.extend(Self::at(at, path));
+            }
+        }
+        out
+    }
+
+    /// Binds the arguments of a call to the parameters of a function or a
+    /// lambda (`frame`), after the first `skip`.
+    fn bind_arguments(
+        &mut self,
+        u: u32,
+        frame: u32,
+        p: &'m Parameters,
+        skip: usize,
+        values: &[(bool, Vec<Source>)],
+        named: &[(Option<&'m str>, Vec<Source>)],
+    ) {
+        let positional: Vec<&str> = p
+            .posonlyargs
+            .iter()
+            .chain(&p.args)
+            .map(|x| x.parameter.name.id.as_str())
+            .collect();
+        let by_keyword: Vec<&str> = positional
+            .iter()
+            .copied()
+            .chain(p.kwonlyargs.iter().map(|x| x.parameter.name.id.as_str()))
+            .collect();
+        let rest = p.vararg.as_ref().map(|v| v.name.id.as_str());
+        let others = p.kwarg.as_ref().map(|v| v.name.id.as_str());
+        let any = Path::one(ANY);
+        for (i, (starred, from)) in values.iter().enumerate() {
+            if *starred {
+                let items = self.load(from, ANY);
+                for n in positional.iter().skip(skip + i) {
+                    let to = self.place(Place::Name(u, frame, (*n).to_owned()));
+                    self.assign(&items, to, &HERE, false);
+                }
+                if let Some(v) = rest {
+                    let to = self.place(Place::Name(u, frame, v.to_owned()));
+                    self.assign(&items, to, &any, false);
+                }
+            } else if let Some(n) = positional.get(skip + i) {
+                let to = self.place(Place::Name(u, frame, (*n).to_owned()));
+                self.assign(from, to, &HERE, false);
+            } else if let Some(v) = rest {
+                let to = self.place(Place::Name(u, frame, v.to_owned()));
+                self.assign(from, to, &any, false);
+            }
+        }
+        for (name, from) in named {
+            match name {
+                Some(n) if by_keyword.contains(n) => {
+                    let to = self.place(Place::Name(u, frame, (*n).to_owned()));
+                    self.assign(from, to, &HERE, false);
+                }
+                Some(n) => {
+                    if let Some(v) = others {
+                        let key = self.text(n);
+                        let to = self.place(Place::Name(u, frame, v.to_owned()));
+                        self.assign(from, to, &Path::one(key), false);
+                    }
+                }
+                None => {
+                    for n in &by_keyword {
+                        let key = self.text(n);
+                        let item = self.load(from, key);
+                        let to = self.place(Place::Name(u, frame, (*n).to_owned()));
+                        self.assign(&item, to, &HERE, false);
+                    }
+                    if let Some(v) = others {
+                        let items = self.load(from, ANY);
+                        let to = self.place(Place::Name(u, frame, v.to_owned()));
+                        self.assign(&items, to, &any, false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `Config(rate=v)` where the class has no constructor of its own (a
+    /// dataclass, a model): the arguments become attributes.
+    fn fields(
+        &mut self,
+        values: &[(bool, Vec<Source>)],
+        named: &[(Option<&'m str>, Vec<Source>)],
+        class: &str,
+        family: u32,
+    ) {
+        let order: Vec<String> = self
+            .enums
+            .records
+            .get(class)
+            .map(|d| d.fields.iter().map(|f| f.name.clone()).collect())
+            .unwrap_or_default();
+        for ((_, from), n) in values.iter().zip(&order) {
+            let at = self.place(Place::Attr(family, n.clone()));
+            self.assign(from, at, &HERE, false);
+        }
+        for (n, from) in named {
+            if let Some(n) = n {
+                let at = self.place(Place::Attr(family, (*n).to_owned()));
+                self.assign(from, at, &HERE, false);
+            }
+        }
+    }
+
+    // ---- questions ----
+
+    /// Reads the units that may give a place what it holds (`back`), or take
+    /// it from there.
+    fn learn(&mut self, at: u32, back: bool) -> Result<(), Stop> {
+        match self.place_list[at as usize].clone() {
+            // Who calls a function matters for where its parameters come
+            // from and where its result goes.
+            Place::Return(u) if !back => self.find_value_calls(u, 0)?,
+            Place::Name(u, 0, _) if back && self.is_parameter(at) => {
+                self.find_value_calls(u, 0)?;
+            }
+            Place::Instance(f) if !back => self.find_class_calls(f)?,
+            Place::Called(i) if back => {
+                self.find_callees(i);
+                self.lost |= self.callees_lost.contains(&i);
+            }
+            Place::Name(u, frame, n) if frame != 0 && !n.is_empty() => {
+                self.read_unit(u);
+                if self.lambdas.contains_key(&(u, frame)) && back == (n != RESULT) {
+                    self.find_value_calls(u, frame)?;
+                }
+            }
+            _ => {}
+        }
+        if self.learned.contains(&(at, back)) {
+            self.find_calls_given(at, back);
+            return Ok(());
+        }
+        let units: Vec<u32> = match &self.place_list[at as usize] {
+            Place::Unknown | Place::Called(_) | Place::Given(_) => Vec::new(),
+            Place::Names(u) => vec![*u],
+            Place::Method(_, m) => match m.strip_suffix('*') {
+                Some(_) => Vec::new(),
+                None => self.attr_units.get(m.as_str()).cloned().unwrap_or_default(),
+            },
+            Place::Module(m) => {
+                let mut found = self.held_modules.get(m).cloned().unwrap_or_default();
+                found.extend(self.module_unit.get(m.as_str()));
+                found
+            }
+            Place::Name(u, frame, name) => {
+                let u = *u;
+                let unit = &self.units[u as usize];
+                let mut found = vec![u];
+                let mut inner = unit.nested.clone();
+                while let Some(n) = inner.pop() {
+                    found.push(n);
+                    inner.extend(&self.units[n as usize].nested);
+                }
+                if let Some(def) = unit.def
+                    && back
+                    && *frame == 0
+                    && is_param(def, name)
+                {
+                    found.extend(self.callers_of(u));
+                }
+                found
+            }
+            Place::Global(s) => {
+                let s = s.strip_suffix("()").unwrap_or(s);
+                let mut found = self.name_units.get(s).cloned().unwrap_or_default();
+                if let Some((m, _)) = s.rsplit_once('.')
+                    && let Some(u) = self.module_unit.get(m)
+                {
+                    found.push(*u);
+                }
+                found
+            }
+            Place::Attr(_, name) => {
+                let mut found = self
+                    .attr_units
+                    .get(name.as_str())
+                    .cloned()
+                    .unwrap_or_default();
+                found.extend(self.properties.get(name.as_str()).into_iter().flatten());
+                found
+            }
+            Place::Return(u) if back => vec![*u],
+            Place::Return(u) => {
+                let mut found = vec![*u];
+                found.extend(self.callers_of(*u));
+                if let Some(d) = self.units[*u as usize].def
+                    && is_property(d)
+                {
+                    found.extend(
+                        self.attr_units
+                            .get(d.name.id.as_str())
+                            .into_iter()
+                            .flatten(),
+                    );
+                }
+                found
+            }
+            Place::Instance(f) => {
+                let mut found = self.makers.get(f).cloned().unwrap_or_default();
+                found.extend(self.methods.get(f).into_iter().flatten());
+                found
+            }
+        };
+        let mut units: Vec<u32> = units
+            .into_iter()
+            .filter(|u| !self.units[*u as usize].outside_scope)
+            .collect();
+        units.sort_unstable();
+        units.dedup();
+        if units.len() > MAX_UNITS {
+            return Err(Stop::Units);
+        }
+        for u in units {
+            self.read_unit(u);
+        }
+        self.join_names(at);
+        self.learned.insert((at, back));
+        self.find_calls_given(at, back);
+        // Calls by the name of a method many classes have.
+        let method = match self.place_list[at as usize] {
+            Place::Return(u) if !back => Some(u),
+            Place::Name(u, 0, _)
+                if back && self.is_parameter(at) && !self.selves.contains_key(&at) =>
+            {
+                Some(u)
+            }
+            _ => None,
+        };
+        if let Some(d) = method.and_then(|u| self.units[u as usize].def)
+            && let Some(calls) = self.method_calls.get(d.name.id.as_str()).cloned()
+        {
+            if calls.len() > MAX_UNITS {
+                return Err(Stop::Units);
+            }
+            for i in calls {
+                self.find_callees(i);
+                self.lost |= self.callees_lost.contains(&i);
+            }
+        }
+        Ok(())
+    }
+
+    /// Binds the calls of values that get what the place holds.
+    fn find_calls_given(&mut self, at: u32, back: bool) {
+        if back {
+            return;
+        }
+        for i in self.given_at.get(&at).cloned().unwrap_or_default() {
+            self.find_callees(i);
+        }
+    }
+
+    /// Names of modules and functions read through an object that holds them
+    /// all (`globals()[name]`).
+    fn join_names(&mut self, at: u32) {
+        let join = |a: &mut Self, name: u32, all: Place, text: &str| {
+            let key = Path::one(a.text(text));
+            let all = a.place(all);
+            a.assign(&Self::at(name, HERE), all, &key, false);
+            a.assign(&Self::at(all, key), name, &HERE, false);
+        };
+        match self.place_list[at as usize].clone() {
+            Place::Global(s) => {
+                let Some((m, name)) = s.rsplit_once('.') else {
+                    return;
+                };
+                for m in [m, "*"] {
+                    if self.held_modules.contains_key(m) {
+                        join(self, at, Place::Module(m.to_owned()), name);
+                    }
+                }
+            }
+            Place::Module(m) => {
+                let names: Vec<String> = self.module_names(&m);
+                for n in names {
+                    let one = self.place(Place::Global(format!("{m}.{n}")));
+                    join(self, one, Place::Module(m.clone()), &n);
+                }
+            }
+            Place::Name(u, 0, n) if self.names_held(u) => {
+                join(self, at, Place::Names(u), &n);
+            }
+            Place::Names(u) => {
+                let unit = &self.units[u as usize];
+                let mut names: Vec<String> = unit.locals.iter().cloned().collect();
+                if let Some(d) = unit.def {
+                    names.extend(d.parameters.iter().map(|p| p.name().id.to_string()));
+                }
+                for n in names {
+                    let one = self.place(Place::Name(u, 0, n.clone()));
+                    join(self, one, Place::Names(u), &n);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `import_module(name).CACHE`: that name of any module.
+    fn join_any_module(&mut self, at: u32, path: &Path) {
+        let Some(key) = path.keys().first().copied() else {
+            return;
+        };
+        if !matches!(&self.place_list[at as usize], Place::Module(m) if m == "*")
+            || !self.any_names.insert(key & !ATTR)
+        {
+            return;
+        }
+        let name = self.text_list[(key & !ATTR) as usize].clone();
+        let mut modules: Vec<String> = self
+            .bindings
+            .bindings
+            .keys()
+            .filter(|(_, n)| *n == name)
+            .map(|(m, _)| m.clone())
+            .collect();
+        modules.sort_unstable();
+        let to = Path::one(self.text(&name));
+        for m in modules {
+            let one = self.place(Place::Global(format!("{m}.{name}")));
+            self.assign(&Self::at(one, HERE), at, &to, false);
+        }
+    }
+
+    /// The function reads its names through an object that holds them.
+    fn names_held(&self, unit: u32) -> bool {
+        self.places.contains_key(&Place::Names(unit))
+    }
+
+    fn module_names(&self, module: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .bindings
+            .bindings
+            .keys()
+            .filter(|(m, _)| m == module)
+            .map(|(_, n)| n.clone())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    fn callers_of(&self, unit: u32) -> Vec<u32> {
+        let mut found = self.callers.get(&unit).cloned().unwrap_or_default();
+        let u = &self.units[unit as usize];
+        if let Some(d) = u.def {
+            let name = d.name.id.as_str();
+            if u.family != 0 {
+                if matches!(name, "__init__" | "__new__") {
+                    found.extend(self.makers.get(&u.family).into_iter().flatten());
+                }
+                found.extend(self.unresolved.get(name).into_iter().flatten());
+            }
+            // Handed to other code as a value.
+            if self.values.contains(name) {
+                found.extend(self.name_units.get(&u.symbol).into_iter().flatten());
+                if u.family != 0
+                    && let Some(us) = self.attr_units.get(name)
+                    && us.len() <= MAX_UNITS / 4
+                {
+                    found.extend(us);
+                }
+                found.extend(u.parent);
+            }
+        }
+        found
+    }
+
+    /// The places that may be the same one: an attribute of any class may
+    /// be one of an object whose class is not known.
+    fn same(&self, at: u32) -> Vec<u32> {
+        match &self.place_list[at as usize] {
+            Place::Attr(f, name) => self
+                .attr_places
+                .get(name)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|p| {
+                    *f == 0
+                        || matches!(self.place_list[*p as usize], Place::Attr(g, _)
+                            if g == 0 || g == *f)
+                })
+                .collect(),
+            _ => vec![at],
+        }
+    }
+
+    /// A parameter of the function of `unit`.
+    fn is_parameter(&self, at: u32) -> bool {
+        matches!(&self.place_list[at as usize], Place::Name(u, 0, n)
+            if self.units[*u as usize].def.is_some_and(|d| is_param(d, n)))
+    }
+
+    /// The function gives an object it keeps: a cache holds its results.
+    fn keeps_result(&self, unit: u32) -> bool {
+        let Some(def) = self.units[unit as usize].def else {
+            return true;
+        };
+        def.decorator_list.iter().any(|d| {
+            let e = match &d.expression {
+                Expr::Call(c) => c.func.as_ref(),
+                e => e,
+            };
+            let name = match e {
+                Expr::Name(n) => n.id.as_str(),
+                Expr::Attribute(a) => a.attr.as_str(),
+                _ => return true,
+            };
+            let lower = name.to_ascii_lowercase();
+            // A decorator of the analyzed code may do anything.
+            self.functions_named.contains(name)
+                || ["cache", "memo", "once", "lazy", "singleton", "shared"]
+                    .iter()
+                    .any(|w| lower.contains(w))
+        })
+    }
+
+    /// The call an object found in one place still belongs to in another
+    /// one it came from.
+    fn same_call(&self, from: u32, to: u32, call: Option<u32>) -> Option<u32> {
+        let u = call?;
+        match &self.place_list[to as usize] {
+            Place::Name(v, _, _) if *v == u && !self.is_parameter(from) => call,
+            _ => None,
+        }
+    }
+
+    /// Starts the count of steps of a question.
+    fn allow(&mut self) {
+        self.until = MAX_STEPS.min(self.steps + MAX_QUESTION_STEPS);
+    }
+
+    /// Visits the places that may hold the objects of `start`: where they
+    /// came from, and everywhere they go from there (with `origins`, only
+    /// where the objects themselves came from).
+    fn walk(
+        &mut self,
+        start: Vec<State>,
+        most: usize,
+        origins: bool,
+        visit: Visit<'_, 'm>,
+    ) -> Result<(), Stop> {
+        let mut seen: HashSet<State> = HashSet::new();
+        let mut queue: VecDeque<State> = start.into();
+        // States of each place: an object that holds itself, or one put into
+        // another in a loop, gives endless paths.
+        let mut paths: HashMap<u32, usize> = HashMap::new();
+        while let Some(mut s) = queue.pop_front() {
+            if seen.contains(&State {
+                path: Path::one(DEEP),
+                ..s
+            }) {
+                continue;
+            }
+            match paths.get(&s.at).copied().unwrap_or(0) {
+                0..MANY_PATHS => {}
+                n if n < 2 * MANY_PATHS && s.path.len() > 1 => {
+                    s.path = Path::of(&[s.path.keys()[0], DEEP]);
+                }
+                n if n >= 2 * MANY_PATHS && s.path.len() > 0 => s.path = Path::one(DEEP),
+                _ => {}
+            }
+            if !seen.insert(s) {
+                continue;
+            }
+            self.steps += 1;
+            if self.steps > self.until {
+                return Err(Stop::Places);
+            }
+            let State {
+                at,
+                path: p,
+                way,
+                call,
+            } = s;
+            *paths.entry(at).or_default() += 1;
+            if seen.len() > most {
+                return Err(Stop::Places);
+            }
+            if at == 0 && self.inside > 0 {
+                self.lost = true;
+                continue;
+            }
+            if at == 0 {
+                return Err(Stop::Unknown);
+            }
+            // Inside the search for the calls of a function value: what is
+            // not found is a call with an unresolved target, which the
+            // report counts.
+            match self.learn(at, matches!(way, Way::Back(_))) {
+                Err(_) if self.inside > 0 => self.lost = true,
+                done => done?,
+            }
+            let places = self.same(at);
+            let moves = |a: &Self, index: &HashMap<u32, Vec<u32>>| -> Vec<Move> {
+                places
+                    .iter()
+                    .flat_map(|q| index.get(q).into_iter().flatten())
+                    .map(|i| a.moves[*i as usize])
+                    .collect()
+            };
+            match way {
+                Way::Back(c) => {
+                    let on = Way::On((p.len() > 0).then_some(c));
+                    // The result of a call: other calls of the function give
+                    // other objects, unless it keeps the one it gives.
+                    let result = match &self.place_list[at as usize] {
+                        Place::Return(u) if !self.keeps_result(*u) => Some(*u),
+                        _ => None,
+                    };
+                    let call = result.or(call);
+                    if result.is_none() && !(origins && on == Way::On(None)) {
+                        queue.push_back(State { way: on, call, ..s });
+                    }
+                    // Any name of any module: like an object from outside.
+                    let any = matches!(&self.place_list[at as usize], Place::Module(m) if m == "*")
+                        && p.keys().first().is_none_or(|k| matches!(*k, ANY | DEEP));
+                    if any {
+                        self.lost = true;
+                    } else {
+                        self.join_any_module(at, &p);
+                    }
+                    for m in moves(self, &self.to) {
+                        let Some(rest) = p.past(&m.to_path) else {
+                            continue;
+                        };
+                        if any && !m.into {
+                            continue;
+                        }
+                        if !rest.may_have(usize::from(c)) {
+                            continue;
+                        }
+                        let path = m.from_path.then(&rest);
+                        if let Place::Instance(f) = self.place_list[m.from as usize]
+                            && !self.kept.contains(&f)
+                            && !(origins && path.len() == 0)
+                        {
+                            // The object is made here: its methods get it,
+                            // and what they do with it is all others hold.
+                            let on = Way::On((path.len() > 0).then_some(c));
+                            for at in self.instance_names(f) {
+                                queue.push_back(State {
+                                    at,
+                                    path,
+                                    way: on,
+                                    call: None,
+                                });
+                            }
+                            continue;
+                        }
+                        queue.push_back(State {
+                            at: m.from,
+                            path,
+                            way,
+                            call: self.same_call(at, m.from, call),
+                        });
+                    }
+                    if let Some(f) = self.selves.get(&at) {
+                        let i = Place::Instance(*f);
+                        let at = self.place(i);
+                        for way in [way, on] {
+                            queue.push_back(State {
+                                at,
+                                path: p,
+                                way,
+                                call: None,
+                            });
+                        }
+                    }
+                }
+                Way::On(c) => {
+                    let module = matches!(self.place_list[at as usize], Place::Module(_));
+                    let class = p.len() == 0 && self.is_class(at);
+                    for m in moves(self, &self.from) {
+                        let Some(rest) = p.past(&m.from_path) else {
+                            continue;
+                        };
+                        // A subclass has the attributes of the class, but is
+                        // another object. A module kept in a table of them
+                        // is not followed.
+                        if class && self.is_class(m.to) || module && m.into {
+                            continue;
+                        }
+                        // A function called through a module imported by a
+                        // computed name: a call with an unresolved target,
+                        // which the report counts.
+                        if self.inside > 0
+                            && matches!(&self.place_list[m.to as usize], Place::Module(n) if n == "*")
+                        {
+                            continue;
+                        }
+                        let next = match &self.place_list[m.to as usize] {
+                            Place::Return(u) if call == Some(*u) => continue,
+                            // Handed to another call of the function.
+                            Place::Name(u, _, _) if call == Some(*u) && self.is_parameter(m.to) => {
+                                None
+                            }
+                            Place::Name(..) | Place::Return(_) | Place::Called(_) => call,
+                            _ => None,
+                        };
+                        let path = m.to_path.then(&rest);
+                        let keep = c.filter(|c| rest.may_have(usize::from(*c)) && path.len() > 0);
+                        let (way, call) = if m.into {
+                            (
+                                Way::Back(keep.unwrap_or(rest.least() as u8 + 1)),
+                                self.same_call(at, m.to, call),
+                            )
+                        } else {
+                            (Way::On(keep), next)
+                        };
+                        queue.push_back(State {
+                            at: m.to,
+                            path,
+                            way,
+                            call,
+                        });
+                    }
+                    if let Some(c) = c {
+                        for m in moves(self, &self.to).iter().filter(|m| m.into) {
+                            if let Some(rest) = p.past(&m.to_path)
+                                && rest.may_have(usize::from(c))
+                            {
+                                queue.push_back(State {
+                                    at: m.from,
+                                    path: m.from_path.then(&rest),
+                                    way: Way::Back(c),
+                                    call: self.same_call(at, m.from, call),
+                                });
+                            }
+                        }
+                    }
+                    if let Place::Instance(f) = self.place_list[at as usize] {
+                        for at in self.instance_names(f) {
+                            queue.push_back(State {
+                                at,
+                                path: p,
+                                way,
+                                call: None,
+                            });
+                        }
+                    }
+                }
+            }
+            visit(self, &s, &places)?;
+        }
+        Ok(())
+    }
+
+    fn is_class(&self, at: u32) -> bool {
+        matches!(&self.place_list[at as usize], Place::Global(s) if self.families.contains_key(s))
+    }
+
+    /// The first parameters (`self`) of the methods of a family, and the
+    /// other operand of its operators (`a == b`).
+    fn instance_names(&mut self, family: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        for u in self.methods.get(&family).cloned().unwrap_or_default() {
+            let unit = &self.units[u as usize];
+            if unit.bound
+                && !unit.outside_scope
+                && let Some(d) = unit.def
+            {
+                let ps = &d.parameters;
+                let both = TAKES_OTHER.contains(&d.name.id.as_str());
+                let names = ps.posonlyargs.iter().chain(&ps.args);
+                for p in names.take(1 + usize::from(both)) {
+                    let name = p.parameter.name.id.to_string();
+                    out.push(self.place(Place::Name(u, 0, name)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Code may read the name of the place by a computed name.
+    fn open(&self, at: u32) -> bool {
+        match &self.place_list[at as usize] {
+            Place::Name(u, _, _) => self.open_units.contains(u),
+            Place::Global(s) => s
+                .rsplit_once('.')
+                .is_some_and(|(m, _)| self.open_modules.contains(m)),
+            _ => false,
+        }
+    }
+
+    /// The reads of what is written at `target`. Those with `Use::Pass` only
+    /// give the object away: from a function no analyzed code calls, a
+    /// `return` gives it to other code.
+    fn readers(&mut self, target: &Target) -> Result<Vec<Load>, Stop> {
+        let way = match target.key {
+            Some(_) => Way::Back(0),
+            None => Way::On(None),
+        };
+        let start = target
+            .objects
+            .iter()
+            .map(|(at, path)| State {
+                at: *at,
+                path: *path,
+                way,
+                call: None,
+            })
+            .collect();
+        self.bind_getters()?;
+        let key = target.key.map_or(HERE, Path::one);
+        let attribute = target.key.is_some_and(|k| k & ATTR != 0);
+        let mut found: Vec<Load> = Vec::new();
+        let mut known: HashSet<(u32, u32, Option<u32>, bool)> = HashSet::new();
+        let mut holders: HashSet<(u32, Path, bool)> = HashSet::new();
+        self.walk(start, MAX_STATES, false, &mut |a, s, places| {
+            let (at, p) = (s.at, s.path);
+            // The units that use a place are read when a search goes on from
+            // it.
+            if !holders.insert((at, p, matches!(s.way, Way::Back(_)))) {
+                return Ok(());
+            }
+            if a.open(at)
+                || p.len() == 0
+                    && target.key.is_some()
+                    && matches!(
+                        a.place_list[at as usize],
+                        Place::Module(_) | Place::Names(_)
+                    )
+            {
+                return Err(Stop::Computed);
+            }
+            // Custom attribute access may store the value elsewhere.
+            if p.len() == 0
+                && matches!(s.way, Way::Back(_))
+                && attribute
+                && let Some(f) = match &a.place_list[at as usize] {
+                    Place::Instance(f) => Some(*f),
+                    _ => a.instances.get(&at).copied(),
+                }
+                && a.hooked.contains(&f)
+            {
+                return Err(Stop::Hooks);
+            }
+            let full = p.then(&key);
+            for q in places {
+                for l in a.loads.get(q).into_iter().flatten() {
+                    if matches!(full.strip(&l.path), Rest::No) {
+                        continue;
+                    }
+                    let skip = !l.path.is_deep()
+                        && match l.does {
+                            // Other code that uses an object does not read
+                            // an attribute set here by name.
+                            Use::Read => attribute && l.path.len() <= p.least(),
+                            Use::Pass => l.path.len() <= p.least(),
+                            Use::Look => l.path.len() < full.least(),
+                        };
+                    let l = match skip {
+                        false => Load {
+                            does: Use::Read,
+                            ..*l
+                        },
+                        true if l.does == Use::Pass => *l,
+                        true => continue,
+                    };
+                    if known.insert((l.unit, l.offset, l.attr, l.does == Use::Pass)) {
+                        found.push(l);
+                    }
+                }
+            }
+            if found.len() > MAX_READS * 8 {
+                return Err(Stop::Reads);
+            }
+            Ok(())
+        })?;
+        // Objects of the same class other code gives to functions nothing
+        // calls: the reads of the attribute of that class.
+        if attribute
+            && target.family != 0
+            && let Some(k) = target.key
+        {
+            let name = self.text_list[(k & !ATTR) as usize].clone();
+            let at = self.place(Place::Attr(target.family, name));
+            if self.learn(at, false).is_ok()
+                && let Some(ls) = self.loads.get(&at)
+                && ls.len() <= MAX_READS
+            {
+                for l in ls {
+                    if known.insert((l.unit, l.offset, l.attr, false)) {
+                        found.push(Load {
+                            does: Use::Read,
+                            ..*l
+                        });
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn flow_of(&mut self, unit: u32) -> Option<Rc<UnitFlow>> {
+        if let Some(f) = self.unit_flows.get(&unit) {
+            return Some(f.clone());
+        }
+        let u = &self.units[unit as usize];
+        let scope = &self.scopes[u.scope?];
+        let root = scope_root(&u.code.ast, scope)?;
+        let f = flow::build_recorded(&u.symbol, u.def?, root, u.code, self.prefix);
+        let mut out = UnitFlow {
+            names: HashMap::new(),
+            attrs: HashMap::new(),
+            calls: HashMap::new(),
+            written: HashMap::new(),
+        };
+        for (offset, node, slot) in f.name_uses {
+            out.names.entry(offset).or_default().push((node, slot));
+        }
+        for r in f.attr_reads {
+            if let Some(c) = r.consumer {
+                out.attrs
+                    .entry((r.offset, r.attr))
+                    .or_default()
+                    .push((c, r.slot));
+            }
+        }
+        for (node, range) in f.written {
+            out.written.entry(node).or_default().push(range);
+        }
+        for (offset, node) in f.calls_at {
+            out.calls.entry(offset).or_default().push((node, None));
+        }
+        for v in out.names.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+        let out = Rc::new(out);
+        self.unit_flows.insert(unit, out.clone());
+        Some(out)
+    }
+
+    /// The links from a written value to the reads of the object it was
+    /// written into.
+    pub(super) fn follow(&mut self, g: &FlowGraph, node: &str) -> Result<Vec<FlowLink>, Stop> {
+        let function = &g.nodes.get(node).ok_or(Stop::Unknown)?.function;
+        let unit = *self.unit_of.get(function).ok_or(Stop::Unknown)?;
+        self.read_unit(unit);
+        let flow = self.flow_of(unit).ok_or(Stop::Unknown)?;
+        let targets: Vec<Target> = flow
+            .written
+            .get(node)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| self.targets.get(&(unit, *r)).cloned())
+            .collect();
+        if targets.is_empty() {
+            return Err(Stop::Unknown);
+        }
+        self.allow();
+        let mut links: BTreeSet<FlowLink> = BTreeSet::new();
+        for t in &targets {
+            for l in self.readers(t)? {
+                let u = &self.units[l.unit as usize];
+                if u.outside_scope {
+                    continue;
+                }
+                if u.def.is_none() {
+                    // The names of a module are read by its own code when it
+                    // is imported or run as a script.
+                    if t.key.is_none() {
+                        return Err(Stop::ModuleCode);
+                    }
+                    continue;
+                }
+                let given = l.does == Use::Pass;
+                if given
+                    && self
+                        .callers_of(l.unit)
+                        .iter()
+                        .any(|c| !self.units[*c as usize].outside_scope)
+                {
+                    continue;
+                }
+                let Some(f) = self.flow_of(l.unit) else {
+                    continue;
+                };
+                let users = match l.attr {
+                    None => f.names.get(&l.offset),
+                    Some(CALL) => f.calls.get(&l.offset),
+                    Some(a) => f.attrs.get(&(l.offset, self.text_list[a as usize].clone())),
+                };
+                for (to, slot) in users.into_iter().flatten() {
+                    let other = given
+                        && l.attr != Some(CALL)
+                        && g.nodes.get(to).is_none_or(|n| n.kind != NodeKind::Return);
+                    if to != node && !other {
+                        links.insert(FlowLink {
+                            from: node.to_owned(),
+                            to: to.clone(),
+                            kind: EdgeKind::DefUse,
+                            slot: slot.clone(),
+                            resolution: Resolution::Possible,
+                        });
+                    }
+                }
+            }
+            if links.len() > MAX_READS {
+                return Err(Stop::Reads);
+            }
+        }
+        Ok(links.into_iter().collect())
+    }
+}
+
+/// `x`, `x.y`, `x.y.z`.
+fn flow_dotted(e: &Expr) -> bool {
+    match e {
+        Expr::Name(_) => true,
+        Expr::Attribute(a) => flow_dotted(&a.value),
+        _ => false,
+    }
+}
+
+fn target_names<'m>(t: &'m Expr, out: &mut Vec<&'m str>) {
+    match t {
+        Expr::Name(n) => out.push(n.id.as_str()),
+        Expr::Tuple(t) => t.elts.iter().for_each(|e| target_names(e, out)),
+        Expr::List(l) => l.elts.iter().for_each(|e| target_names(e, out)),
+        Expr::Starred(s) => target_names(&s.value, out),
+        _ => {}
+    }
+}
+
+/// Names imports in a function bind, not those in the functions and classes
+/// in it.
+fn collect_imports(body: &[Stmt], module: &str, package: bool, out: &mut HashMap<String, String>) {
+    use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+    struct Imports<'o> {
+        module: &'o str,
+        package: bool,
+        out: &'o mut HashMap<String, String>,
+    }
+    impl<'a> StatementVisitor<'a> for Imports<'_> {
+        fn visit_stmt(&mut self, s: &'a Stmt) {
+            match s {
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                Stmt::Import(_) | Stmt::ImportFrom(_) => {
+                    self.out
+                        .extend(enums::import_aliases(self.module, self.package, s));
+                }
+                _ => walk_stmt(self, s),
+            }
+        }
+    }
+    let mut v = Imports {
+        module,
+        package,
+        out,
+    };
+    v.visit_body(body);
+}

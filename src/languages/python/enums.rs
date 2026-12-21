@@ -2516,7 +2516,7 @@ fn module_object(
 }
 
 /// A module's `__all__` when it is a literal list or tuple of strings.
-fn literal_all(m: &ParsedModule) -> Option<Vec<String>> {
+pub(super) fn literal_all(m: &ParsedModule) -> Option<Vec<String>> {
     m.ast.body.iter().rev().find_map(|stmt| {
         let Stmt::Assign(a) = stmt else { return None };
         let [Expr::Name(n)] = a.targets.as_slice() else {
@@ -2545,7 +2545,12 @@ fn is_package(m: &ParsedModule) -> bool {
 }
 
 /// Absolute module of `from <level dots><module> import ...` in `current`.
-fn absolute(current: &str, package: bool, level: u32, module: Option<&str>) -> Option<String> {
+pub(super) fn absolute(
+    current: &str,
+    package: bool,
+    level: u32,
+    module: Option<&str>,
+) -> Option<String> {
     let mut base: Vec<&str> = current.split('.').collect();
     if level > 0 {
         // A module's package is its parent; a package is its own.

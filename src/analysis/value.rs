@@ -130,6 +130,10 @@ pub struct FlowGraph {
     /// code outside the analyzed code may read the attribute too.
     #[serde(skip)]
     pub by_name: BTreeSet<String>,
+    /// Value nodes the flow builder stopped at, followed to the reads of
+    /// the written object through the analyzed code's references to it.
+    #[serde(skip)]
+    pub by_reference: BTreeSet<String>,
     /// Nodes that only pass a value on: links through them stand for links
     /// from each of their sources to each of their targets (writes into
     /// attributes to reads of attributes by computed name). Not reached.
@@ -171,6 +175,15 @@ impl FlowGraph {
     pub fn escape(&mut self, node: String, kind: WriteGap) {
         self.escape_kinds.entry(node.clone()).or_insert(kind);
         self.escapes.insert(node);
+    }
+
+    /// Adds links to a complete graph.
+    pub fn add_links(&mut self, links: impl IntoIterator<Item = FlowLink>) {
+        self.links.extend(links);
+        self.links.sort();
+        self.links.dedup();
+        // Indexes into `links`.
+        self.args_by_function = std::sync::OnceLock::new();
     }
 
     /// The nodes of one function, in id order. Simulation asks this for
@@ -242,95 +255,124 @@ pub struct Traversal {
 }
 
 pub fn traverse(g: &FlowGraph, seeds: &[String], max_nodes: usize) -> Traversal {
-    let mut out_edges: HashMap<&str, Vec<&FlowLink>> = HashMap::new();
-    for l in &g.links {
-        out_edges.entry(l.from.as_str()).or_default().push(l);
-    }
-    // State: (node, slot it was entered through). A call entered through an
-    // argument slot follows ARG_TO_PARAM for that slot only.
-    let mut seen: BTreeSet<(String, Option<String>)> = BTreeSet::new();
-    let mut reached: BTreeMap<String, Reached> = BTreeMap::new();
-    let mut queue: VecDeque<(String, Option<String>, u32, Resolution)> = VecDeque::new();
-    for s in seeds {
-        queue.push_back((s.clone(), None, 0, Resolution::Resolved));
-    }
-    let mut truncated = false;
-    while let Some((node, slot, dist, res)) = queue.pop_front() {
-        if !seen.insert((node.clone(), slot.clone())) {
-            continue;
-        }
-        if g.hubs.contains(&node) {
-            for l in out_edges.get(node.as_str()).into_iter().flatten() {
-                if l.kind == EdgeKind::DefUse {
-                    let next = res.max(l.resolution).max(Resolution::Possible);
-                    queue.push_back((l.to.clone(), l.slot.clone(), dist, next));
-                }
-            }
-            continue;
-        }
-        if reached.len() >= max_nodes && !reached.contains_key(&node) {
-            truncated = true;
-            continue;
-        }
-        let is_call = g
-            .nodes
-            .get(&node)
-            .is_some_and(|n| n.kind == NodeKind::Callsite);
-        let opaque = g.opaque_calls.contains(&node);
-        let entry = reached.entry(node.clone()).or_insert(Reached {
-            distance: dist,
-            resolution: res,
-            boundary: false,
-            via_value: false,
-        });
-        if dist < entry.distance || (dist == entry.distance && res < entry.resolution) {
-            entry.distance = dist;
-            entry.resolution = res;
-        }
-        entry.via_value |= !is_call || slot.is_some();
-        entry.boundary |= is_call && opaque && slot.is_some();
+    Walker::new(g).walk(seeds, max_nodes, &mut |_| Vec::new())
+}
 
-        for l in out_edges.get(node.as_str()).into_iter().flatten() {
-            let next_res = res.max(l.resolution);
-            match l.kind {
-                EdgeKind::DefUse => {
-                    if is_call && slot.is_some() {
-                        // A call entered through an argument: its own result
-                        // consumers only if the callee is opaque.
-                        if opaque {
-                            queue.push_back((
-                                l.to.clone(),
-                                l.slot.clone(),
-                                dist + 1,
-                                next_res.max(Resolution::Possible),
-                            ));
-                        }
-                    } else {
-                        queue.push_back((l.to.clone(), l.slot.clone(), dist + 1, next_res));
+/// A graph with its links by the node they leave.
+pub struct Walker<'g> {
+    g: &'g FlowGraph,
+    out_edges: HashMap<&'g str, Vec<&'g FlowLink>>,
+}
+
+impl<'g> Walker<'g> {
+    pub fn new(g: &'g FlowGraph) -> Walker<'g> {
+        let mut out_edges: HashMap<&str, Vec<&FlowLink>> = HashMap::new();
+        for l in &g.links {
+            out_edges.entry(l.from.as_str()).or_default().push(l);
+        }
+        Walker { g, out_edges }
+    }
+
+    /// Everything reached from the seeds; `more` gives further links from a
+    /// node, asked once when it is reached first.
+    pub fn walk(
+        &self,
+        seeds: &[String],
+        max_nodes: usize,
+        more: &mut dyn FnMut(&str) -> Vec<FlowLink>,
+    ) -> Traversal {
+        let (g, out_edges) = (self.g, &self.out_edges);
+        let mut further: HashMap<String, Vec<FlowLink>> = HashMap::new();
+        // State: (node, slot it was entered through). A call entered through an
+        // argument slot follows ARG_TO_PARAM for that slot only.
+        let mut seen: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+        let mut reached: BTreeMap<String, Reached> = BTreeMap::new();
+        let mut queue: VecDeque<(String, Option<String>, u32, Resolution)> = VecDeque::new();
+        for s in seeds {
+            queue.push_back((s.clone(), None, 0, Resolution::Resolved));
+        }
+        let mut truncated = false;
+        while let Some((node, slot, dist, res)) = queue.pop_front() {
+            if !seen.insert((node.clone(), slot.clone())) {
+                continue;
+            }
+            if g.hubs.contains(&node) {
+                for l in out_edges.get(node.as_str()).into_iter().flatten() {
+                    if l.kind == EdgeKind::DefUse {
+                        let next = res.max(l.resolution).max(Resolution::Possible);
+                        queue.push_back((l.to.clone(), l.slot.clone(), dist, next));
                     }
                 }
-                EdgeKind::ControlDep | EdgeKind::ReturnToCall => {
-                    if !(is_call && slot.is_some()) {
-                        // A RETURN_TO_CALL with a slot comes from an implicit
-                        // call inside an argument of `to`.
-                        let slot = if l.kind == EdgeKind::ReturnToCall {
-                            l.slot.clone()
+                continue;
+            }
+            if reached.len() >= max_nodes && !reached.contains_key(&node) {
+                truncated = true;
+                continue;
+            }
+            let is_call = g
+                .nodes
+                .get(&node)
+                .is_some_and(|n| n.kind == NodeKind::Callsite);
+            let opaque = g.opaque_calls.contains(&node);
+            let entry = reached.entry(node.clone()).or_insert(Reached {
+                distance: dist,
+                resolution: res,
+                boundary: false,
+                via_value: false,
+            });
+            if dist < entry.distance || (dist == entry.distance && res < entry.resolution) {
+                entry.distance = dist;
+                entry.resolution = res;
+            }
+            entry.via_value |= !is_call || slot.is_some();
+            entry.boundary |= is_call && opaque && slot.is_some();
+
+            if !further.contains_key(&node) {
+                further.insert(node.clone(), more(&node));
+            }
+            let own = out_edges.get(node.as_str()).into_iter().flatten().copied();
+            for l in own.chain(&further[&node]) {
+                let next_res = res.max(l.resolution);
+                match l.kind {
+                    EdgeKind::DefUse => {
+                        if is_call && slot.is_some() {
+                            // A call entered through an argument: its own result
+                            // consumers only if the callee is opaque.
+                            if opaque {
+                                queue.push_back((
+                                    l.to.clone(),
+                                    l.slot.clone(),
+                                    dist + 1,
+                                    next_res.max(Resolution::Possible),
+                                ));
+                            }
                         } else {
-                            None
-                        };
-                        queue.push_back((l.to.clone(), slot, dist + 1, next_res));
+                            queue.push_back((l.to.clone(), l.slot.clone(), dist + 1, next_res));
+                        }
                     }
-                }
-                EdgeKind::ArgToParam => {
-                    if slot.is_some() && l.slot == slot {
-                        queue.push_back((l.to.clone(), None, dist + 1, next_res));
+                    EdgeKind::ControlDep | EdgeKind::ReturnToCall => {
+                        if !(is_call && slot.is_some()) {
+                            // A RETURN_TO_CALL with a slot comes from an implicit
+                            // call inside an argument of `to`.
+                            let slot = if l.kind == EdgeKind::ReturnToCall {
+                                l.slot.clone()
+                            } else {
+                                None
+                            };
+                            queue.push_back((l.to.clone(), slot, dist + 1, next_res));
+                        }
                     }
+                    EdgeKind::ArgToParam => {
+                        if slot.is_some() && l.slot == slot {
+                            queue.push_back((l.to.clone(), None, dist + 1, next_res));
+                        }
+                    }
+                    EdgeKind::Calls => {}
                 }
-                EdgeKind::Calls => {}
             }
         }
+        Traversal { reached, truncated }
     }
-    Traversal { reached, truncated }
 }
 
 /// Functions where the value was found in code, not only as an unused call result.

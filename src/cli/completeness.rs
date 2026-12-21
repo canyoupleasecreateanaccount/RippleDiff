@@ -487,6 +487,22 @@ fn may_call(
     }
 }
 
+/// Whether an unresolved call may be one of `candidate` by what it passes
+/// and by the annotation of its receiver.
+pub(super) fn fits(snap: &PythonSnapshot, u: &UnresolvedCall, candidate: &str) -> bool {
+    let modules = snap.modules_by_path();
+    let Some(call) = shape(&modules, u) else {
+        return true;
+    };
+    let receiver = snap
+        .graph
+        .nodes
+        .iter()
+        .find(|n| n.id == u.caller)
+        .and_then(|n| receiver_class(snap, &n.symbol, &call));
+    may_call(snap, &call, receiver.as_ref(), None, candidate)
+}
+
 /// Up to five names in backticks.
 fn listed(names: &BTreeSet<String>) -> String {
     let mut text: Vec<String> = names.iter().take(5).map(|n| format!("`{n}`")).collect();
@@ -560,6 +576,8 @@ impl Coverage {
         let mut outside_in_changed: BTreeSet<String> = BTreeSet::new();
         let mut other: BTreeSet<String> = BTreeSet::new();
         let mut named_out_of_scope: BTreeSet<String> = BTreeSet::new();
+        let mut from_outside: BTreeSet<String> = BTreeSet::new();
+        let mut outside_as: BTreeSet<String> = BTreeSet::new();
         let mut resolved: HashSet<&str> = HashSet::new();
         for (snap, _) in [before, after] {
             let modules = snap.modules_by_path();
@@ -572,6 +590,13 @@ impl Coverage {
                 .collect();
             for u in &snap.graph.unresolved_calls {
                 let id = site(&u.callsite.id);
+                // Where the called object comes from is known.
+                let traced = snap.traced_calls.get(&u.callsite.id);
+                if traced == Some(&false) {
+                    from_outside.insert(id);
+                    outside_as.extend(u.name.clone());
+                    continue;
+                }
                 let caller = symbol_of.get(u.caller.as_str()).copied();
                 let name = u
                     .name
@@ -586,53 +611,57 @@ impl Coverage {
                             .get(n.as_str())
                             .is_none_or(|all| all.iter().all(|c| is_test_or_example(c)))
                 });
-                let name = name.filter(|_| !out_of_scope).filter(|n| {
-                    // Generic names (`get`, `run`) match many calls on
-                    // values a framework fills: keep those that fit.
-                    let Some(call) = shape(&modules, u) else {
-                        return true;
-                    };
-                    let receiver = caller.and_then(|caller| receiver_class(snap, caller, &call));
-                    // A call through the first parameter of a method, or
-                    // through a parameter annotated with a class of the
-                    // analyzed code.
-                    let class = caller
-                        .filter(|c| snap.is_method(c))
-                        .and_then(|caller| {
-                            let (def, _, _) = snap.function(caller)?;
-                            let first = def
-                                .parameters
-                                .posonlyargs
-                                .iter()
-                                .chain(&def.parameters.args)
-                                .next()?;
-                            (!is_static(def)
-                                && call.receiver.as_deref()
-                                    == Some(first.parameter.name.id.as_str()))
-                            .then(|| caller.rsplit_once('.').map(|(c, _)| c.to_owned()))
-                            .flatten()
-                        })
-                        .or_else(|| match &receiver {
-                            Some(Receiver::Analyzed(c)) => Some(c.clone()),
-                            _ => None,
+                let name = name
+                    .filter(|_| !out_of_scope && traced.is_none())
+                    .filter(|n| {
+                        // Generic names (`get`, `run`) match many calls on
+                        // values a framework fills: keep those that fit.
+                        let Some(call) = shape(&modules, u) else {
+                            return true;
+                        };
+                        let receiver =
+                            caller.and_then(|caller| receiver_class(snap, caller, &call));
+                        // A call through the first parameter of a method, or
+                        // through a parameter annotated with a class of the
+                        // analyzed code.
+                        let class = caller
+                            .filter(|c| snap.is_method(c))
+                            .and_then(|caller| {
+                                let (def, _, _) = snap.function(caller)?;
+                                let first = def
+                                    .parameters
+                                    .posonlyargs
+                                    .iter()
+                                    .chain(&def.parameters.args)
+                                    .next()?;
+                                (!is_static(def)
+                                    && call.receiver.as_deref()
+                                        == Some(first.parameter.name.id.as_str()))
+                                .then(|| caller.rsplit_once('.').map(|(c, _)| c.to_owned()))
+                                .flatten()
+                            })
+                            .or_else(|| match &receiver {
+                                Some(Receiver::Analyzed(c)) => Some(c.clone()),
+                                _ => None,
+                            });
+                        let classes = class.and_then(|c| {
+                            families
+                                .entry(c.clone())
+                                .or_insert_with(|| self_classes(snap, &c))
+                                .clone()
                         });
-                    let classes = class.and_then(|c| {
-                        families
-                            .entry(c.clone())
-                            .or_insert_with(|| self_classes(snap, &c))
-                            .clone()
-                    });
-                    let stored = stored.get_or_init(|| stored_attributes(snap));
-                    let self_reach = classes.as_ref().zip(stored.as_ref());
-                    candidates.get(n.as_str()).is_none_or(|all| {
-                        all.iter().filter(|c| !is_test_or_example(c)).any(|c| {
-                            [before.0, after.0].iter().any(|s| {
-                                s.callables.contains_key(c.split('#').next().unwrap_or(c))
-                                    && may_call(s, &call, receiver.as_ref(), self_reach, c)
+                        let stored = stored.get_or_init(|| stored_attributes(snap));
+                        let self_reach = classes.as_ref().zip(stored.as_ref());
+                        candidates.get(n.as_str()).is_none_or(|all| {
+                            all.iter().filter(|c| !is_test_or_example(c)).any(|c| {
+                                // In a snapshot without the function nothing
+                                // calls it.
+                                snap.callables
+                                    .contains_key(c.split('#').next().unwrap_or(c))
+                                    && may_call(snap, &call, receiver.as_ref(), self_reach, c)
                             })
                         })
-                    })
-                });
+                    });
                 if let Some(n) = name {
                     named_as.insert(n.clone());
                     named.insert(id);
@@ -661,6 +690,7 @@ impl Coverage {
         }
         for set in [
             &mut named_out_of_scope,
+            &mut from_outside,
             &mut in_changed,
             &mut outside_in_changed,
             &mut other,
@@ -683,6 +713,13 @@ impl Coverage {
             reasons.push(format!(
                 "{} call site(s) in changed functions have targets PyCG could not narrow down: what they call is not known",
                 in_changed.len()
+            ));
+        }
+        if !from_outside.is_empty() {
+            notes.push(format!(
+                "{} call site(s) use the name of a changed function or of one of its callers ({}) on an object that comes from code outside the analyzed code; as far as the analysis sees, none of the analyzed code's functions by that name gets there",
+                from_outside.len(),
+                listed(&outside_as)
             ));
         }
         if !named_out_of_scope.is_empty() {

@@ -512,8 +512,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         head_sha,
         before_snap,
         after_snap,
-        before,
-        after,
+        mut before,
+        mut after,
         cap_note,
         patched,
     } = load_from(
@@ -577,6 +577,18 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         }
         changed.retain(|c| &c.symbol == symbol);
     }
+    let ids = |side: fn(&crate::model::ChangedSymbol) -> &Option<String>| -> Vec<String> {
+        changed.iter().filter_map(|c| side(c).clone()).collect()
+    };
+    let (of_before, of_after) = (ids(|c| &c.before_id), ids(|c| &c.after_id));
+    std::thread::scope(|s| {
+        s.spawn(|| before.find_callers(&of_before, &completeness::fits));
+        after.find_callers(&of_after, &completeness::fits);
+    });
+    for (counts, snap) in [(&mut before_counts, &before), (&mut after_counts, &after)] {
+        counts.call_edges = snap.counts.call_edges;
+        counts.unresolved_calls = snap.counts.unresolved_calls;
+    }
     let mut impacts = Vec::new();
     for c in &changed {
         let b = c.before_id.as_deref().map(|id| (&before.graph, id));
@@ -593,36 +605,59 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let mut reached_nodes: BTreeSet<String> = BTreeSet::new();
     let mut scope_after: BTreeSet<String> = BTreeSet::new();
     let mut flow_truncated = false;
-    for (c, impact) in changed.iter().zip(impacts.iter_mut()) {
-        // Seeds (SDD §7.3 step 1): the returns of the changed function plus every
-        // node of it that changed, so a changed value passed on to a callee is
-        // followed too, not only what the function returns.
-        let aligned = if c.before_id.is_some() && c.after_id.is_some() {
-            diff::align_flow(&c.symbol, &before.flow, &after.flow)
-        } else {
-            Vec::new()
-        };
-        let changed_nodes = |side: Side| -> Vec<String> {
-            aligned
-                .iter()
-                .filter(|m| m.status != ChangeStatus::Unchanged)
-                .filter_map(|m| match side {
-                    Side::Before => m.before_id.clone(),
-                    Side::After => m.after_id.clone(),
+    // Seeds (SDD §7.3 step 1): the returns of the changed function plus every
+    // node of it that changed, so a changed value passed on to a callee is
+    // followed too, not only what the function returns.
+    let seeds: Vec<[Option<Vec<String>>; 2]> = changed
+        .iter()
+        .map(|c| {
+            let aligned = if c.before_id.is_some() && c.after_id.is_some() {
+                diff::align_flow(&c.symbol, &before.flow, &after.flow)
+            } else {
+                Vec::new()
+            };
+            let of = |snap: &python::PythonSnapshot, present: bool, side: Side| {
+                present.then(|| {
+                    let mut seeds = snap.flow.returns_of(&c.symbol);
+                    seeds.extend(
+                        aligned
+                            .iter()
+                            .filter(|m| m.status != ChangeStatus::Unchanged)
+                            .filter_map(|m| match side {
+                                Side::Before => m.before_id.clone(),
+                                Side::After => m.after_id.clone(),
+                            }),
+                    );
+                    seeds.sort();
+                    seeds.dedup();
+                    seeds
                 })
-                .collect()
+            };
+            [
+                of(&before, c.before_id.is_some(), Side::Before),
+                of(&after, c.after_id.is_some(), Side::After),
+            ]
+        })
+        .collect();
+    let [all_before, all_after] = [0, 1].map(|i| -> Vec<String> {
+        seeds
+            .iter()
+            .flat_map(|s| s[i].iter().flatten())
+            .cloned()
+            .collect()
+    });
+    std::thread::scope(|s| {
+        s.spawn(|| before.follow_writes(&all_before, args.max_nodes));
+        after.follow_writes(&all_after, args.max_nodes);
+    });
+    let walkers = [&before, &after].map(|s| value::Walker::new(&s.flow));
+    for ((c, impact), seeds) in changed.iter().zip(impacts.iter_mut()).zip(&seeds) {
+        let run = |side: usize| {
+            seeds[side]
+                .as_ref()
+                .map(|s| walkers[side].walk(s, args.max_nodes, &mut |_| Vec::new()))
         };
-        let run = |snap: &python::PythonSnapshot, present: bool, side: Side| {
-            present.then(|| {
-                let mut seeds = snap.flow.returns_of(&c.symbol);
-                seeds.extend(changed_nodes(side));
-                seeds.sort();
-                seeds.dedup();
-                value::traverse(&snap.flow, &seeds, args.max_nodes)
-            })
-        };
-        let tb = run(&before, c.before_id.is_some(), Side::Before);
-        let ta = run(&after, c.after_id.is_some(), Side::After);
+        let (tb, ta) = (run(0), run(1));
         flow_truncated |=
             tb.as_ref().is_some_and(|t| t.truncated) || ta.as_ref().is_some_and(|t| t.truncated);
         let proven_b = tb
@@ -811,34 +846,41 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let mut written_out_of_scope = 0usize;
     // Why the flow does not follow them, with the number of places.
     let mut gaps: BTreeMap<value::WriteGap, usize> = BTreeMap::new();
+    // Followed by an attribute's name, and through references to the object.
     let mut by_name = 0usize;
+    let mut by_reference = 0usize;
     // A place both versions have counts once.
     let after_of: BTreeMap<&str, &str> = node_matches
         .iter()
         .filter_map(|m| Some((m.before_id.as_deref()?, m.after_id.as_deref()?)))
         .collect();
     let mut counted: BTreeSet<&str> = BTreeSet::new();
-    let mut counted_by_name: BTreeSet<&str> = BTreeSet::new();
+    let mut counted_followed: BTreeSet<&str> = BTreeSet::new();
     for (snap, side) in [(&after, Side::After), (&before, Side::Before)] {
         let prefix = format!("{}:", side.prefix());
-        for id in reached_nodes
-            .iter()
-            .filter(|id| id.starts_with(&prefix) && snap.flow.by_name.contains(*id))
-        {
-            if after_of
-                .get(id.as_str())
-                .is_some_and(|a| counted_by_name.contains(a))
+        for (followed, count) in [
+            (&snap.flow.by_name, &mut by_name),
+            (&snap.flow.by_reference, &mut by_reference),
+        ] {
+            for id in reached_nodes
+                .iter()
+                .filter(|id| id.starts_with(&prefix) && followed.contains(*id))
             {
-                continue;
-            }
-            counted_by_name.insert(id.as_str());
-            if snap
-                .flow
-                .nodes
-                .get(id)
-                .is_none_or(|n| !simulation::explore::is_test_or_example(&n.function))
-            {
-                by_name += 1;
+                if after_of
+                    .get(id.as_str())
+                    .is_some_and(|a| counted_followed.contains(a))
+                {
+                    continue;
+                }
+                counted_followed.insert(id.as_str());
+                if snap
+                    .flow
+                    .nodes
+                    .get(id)
+                    .is_none_or(|n| !simulation::explore::is_test_or_example(&n.function))
+                {
+                    *count += 1;
+                }
             }
         }
         for id in reached_nodes
@@ -920,6 +962,11 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     if by_name > 0 {
         notes.push(format!(
             "changed values are written to an attribute at {by_name} place(s) of an object whose class is not known or may be read by code outside the analyzed code (a base class from elsewhere, a dataclass); they are followed to every read of an attribute of that name in the analyzed code"
+        ));
+    }
+    if by_reference > 0 {
+        notes.push(format!(
+            "changed values are written into objects at {by_reference} place(s) where other code may hold the same object; they are followed to the reads of the object through every reference the analyzed code has to it, and what code outside the analyzed code does with the object is not known"
         ));
     }
     if written_out_of_scope > 0 {

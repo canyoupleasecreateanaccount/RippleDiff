@@ -103,17 +103,16 @@ items; an early stop for rounds whose cases all end UNKNOWN for one
 reason; a faster Explore and less memory on large commits;
 `--explore-seconds 0` for the same results on every run. Left:
 
-- Writes. Of 21,800 places on the 300 commits, 6,400 are attributes read
-  through more than 20 other objects by name, 5,400 objects the code got
-  from elsewhere and 3,800 objects attributes hold that other code may
-  hold too. Reads through other objects could be narrowed by what the
-  receiver is known to be (`x = Foo()`, `def f(x: Foo)`, `isinstance`),
-  as reads through `self` are by class family. Objects the code got
-  from elsewhere include loop variables over the function's own
-  containers (`for row in rows: row["k"] = v`, 74 places in 18 runs),
-  results of the analyzed code's functions that return a new container
-  (`header = self.load_payload(...)`), and objects passed to a call
-  before (a callee that keeps none of its arguments could say so).
+- Writes. A write into an object is now followed by asking, for each
+  place the object can be named from, what else can hold it
+  ([ADR 0005](adr/0005-object-references.md)); before, 21,800 places on
+  the 300 commits were left. What stays partial: attribute hooks
+  (`__getattr__`, `__setattr__`), code that names attributes by a text it
+  computes (`getattr(obj, name)`, `importlib.import_module(text)`), and
+  searches that reach their limit on large code bases (Tautulli, pipenv,
+  get-physics-done). A class or function taken by its name in a text or
+  a configuration file (`hydra.utils.get_class("pkg.Model")`, Django's
+  `import_string`) is not found: no note says so yet.
 - One place keeps a run partial: 31 of the 199 runs partial only for
   writes have one place left, 61 at most three. A report could say how
   much of the changed flow it follows instead of only partial or not.
@@ -192,11 +191,8 @@ takes is left out of an input; an input unpacked in a `try` that
 catches `TypeError` is not only given lists; a run stopped by a signal
 removes its copies of the commits. Left, from the full rerun:
 
-- Writes still keep most runs partial (2,062 of the 2,317 partial
-  ones), and a run stays partial while one place is left: 687 of them
-  have more than 50. Following the receiver's class family before the
-  attribute's name alone would narrow writes by name to more than 20
-  reads.
+- Writes kept most runs partial (2,062 of the 2,317 partial ones). Done:
+  see "Writes" above.
 - A callee that stops after receiving a mutable object is still the
   largest cause of UNKNOWN (about 114,000 cases, 88,200 of them at an
   unknown branch in 1,267 runs). The first unknown value behind the stop
@@ -346,27 +342,14 @@ numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
 - Readers of a changed module or class value are named in the notes.
   Done in 0.9.0: Explore runs them too, as near as the callers of a
   changed function.
-- Changed values written to an attribute or item: writes into a
-  container the function made and writes to attributes of `self` in a
-  closed class family are followed now. What stays partial are writes
-  into objects that came from elsewhere (`row.status = v` on a
-  parameter, `self.client.config[k] = v`, `cache[k] = v` on a module
-  global) and `self` attributes of classes with bases, decorators or
-  attribute hooks from elsewhere (an ORM model, a `threading.Thread`, a
-  pydantic model). Following them needs to know which objects the write
-  can reach: the receiver's class from annotations or constructors, and
-  what else holds the object. A weak update through any name made whole
-  objects "changed" and grew one graph from 2.8k to 38k nodes.
-- Names of unresolved calls (`partial` in 76 runs; 26% fewer call sites
-  after narrowing by signature and receiver class; calls in tests,
-  examples, docs and benchmarks and unresolved `self.m()` with a known
-  class are handled now): what is left are calls on receivers with no
-  annotation (`self.client.select(...)`, `model.fit(x)`): duck-typed
-  names the analysis cannot tell apart without the types of attributes.
-  Also left: `obj = cls()` in a classmethod then `obj.m()` (the receiver
-  is an instance of the class or a subclass), pytest fixtures that give
-  an object of a known class, and classes whose base comes through a
-  star import (`from .base import *`), which PyCG does not resolve.
+- Changed values written to an attribute or item: done, see "Writes"
+  above.
+- Names of unresolved calls (`partial` in 76 runs): the class of the
+  receiver is looked up now, from what is assigned to it anywhere it can
+  come from. An argument of a function that no analyzed code calls
+  counts as an object of at most three classes with a method of that
+  name. Left: pytest fixtures that give an object of a known class, and
+  receivers that come out of a container of mixed objects.
 - More explored functions (new code, framework-typed parameters,
   factory routes) use more of the Explore budget: it stopped
   exploration in 11 runs, 7 before. Give new code a share of its own.

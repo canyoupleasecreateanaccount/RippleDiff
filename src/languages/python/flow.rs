@@ -163,6 +163,14 @@ pub struct FunctionFlow {
     /// offsets of every read of each in the whole body, nested functions
     /// included.
     pub nonlocal_names: BTreeMap<String, Vec<u32>>,
+    /// Only in a recorded flow (see `build_recorded`): every read of a name
+    /// whose value a node uses (offset, that node, argument slot).
+    pub name_uses: Vec<(u32, String, Option<String>)>,
+    /// Only in a recorded flow: calls by their offset.
+    pub calls_at: Vec<(u32, String)>,
+    /// Only in a recorded flow: what each node is written to (node, source
+    /// range of the assignment target), and each value node's own range.
+    pub written: Vec<(String, TextRange)>,
 }
 
 /// A read of a name that is not local to the function.
@@ -314,7 +322,7 @@ impl<'a> Visitor<'a> for ChildExprs<'a> {
     }
 }
 
-fn child_exprs(expr: &Expr) -> Vec<&Expr> {
+pub(super) fn child_exprs(expr: &Expr) -> Vec<&Expr> {
     let mut c = ChildExprs(Vec::new());
     walk_expr(&mut c, expr);
     c.0
@@ -1382,6 +1390,9 @@ struct Builder<'a> {
     /// Values that escape for another reason than a container given only
     /// to calls (see `FunctionFlow::kept_escapes`).
     other_escapes: std::collections::HashSet<String>,
+    /// Record the uses of names and the targets written to (see
+    /// `build_recorded`).
+    record: bool,
 }
 
 /// Outcome of a block: the state at its normal end (`None` if every path
@@ -1453,7 +1464,7 @@ impl<'a> Builder<'a> {
 
     fn expr_node(&mut self, expr: &Expr, label: String) -> String {
         let path = self.path(expr.range(), &|_| true);
-        self.node(
+        let id = self.node(
             FlowKind::Expression,
             "expr",
             path,
@@ -1461,7 +1472,11 @@ impl<'a> Builder<'a> {
             label,
             hash_of(ComparableExpr::from(expr)),
             false,
-        )
+        );
+        if self.record {
+            self.flow.written.push((id.clone(), expr.range()));
+        }
+        id
     }
 
     fn cond_node(&mut self, test: &Expr) -> String {
@@ -1496,6 +1511,13 @@ impl<'a> Builder<'a> {
     ) {
         let name = n.id.as_str();
         let offset = n.range().start().to_u32();
+        if self.record
+            && let Some(c) = consumer
+        {
+            self.flow
+                .name_uses
+                .push((offset, c.to_owned(), slot.clone()));
+        }
         if self.closure_names.contains(name) {
             self.flow.closure_reads.push(GlobalRead {
                 name: name.to_owned(),
@@ -1569,6 +1591,10 @@ impl<'a> Builder<'a> {
                     receiver,
                 );
                 self.call_ids.insert(expr.range(), id.clone());
+                if self.record {
+                    let at = expr.range().start().to_u32();
+                    self.flow.calls_at.push((at, id.clone()));
+                }
                 let mut arg_spans = Vec::new();
                 match call.func.as_ref() {
                     Expr::Attribute(a) => {
@@ -1795,6 +1821,9 @@ impl<'a> Builder<'a> {
 
     /// Bind assignment targets to the node that produced the value.
     fn bind(&mut self, target: &Expr, node: &str, state: &mut State) {
+        if self.record {
+            self.flow.written.push((node.to_owned(), target.range()));
+        }
         match target {
             Expr::Name(n) => {
                 if self.globals.contains(n.id.as_str()) {
@@ -3170,6 +3199,31 @@ pub(super) fn build(
     module: &ParsedModule,
     prefix: &str,
 ) -> FunctionFlow {
+    build_with(symbol, def, root, module, prefix, false)
+}
+
+/// The same flow with what nodes read and write by source position (see
+/// `FunctionFlow::name_uses`): built again for the few functions whose
+/// reads of an object are asked for (see `alias`), as keeping it for every
+/// function would take more memory than the flow itself.
+pub(super) fn build_recorded(
+    symbol: &str,
+    def: &StmtFunctionDef,
+    root: AnyNodeRef<'_>,
+    module: &ParsedModule,
+    prefix: &str,
+) -> FunctionFlow {
+    build_with(symbol, def, root, module, prefix, true)
+}
+
+fn build_with(
+    symbol: &str,
+    def: &StmtFunctionDef,
+    root: AnyNodeRef<'_>,
+    module: &ParsedModule,
+    prefix: &str,
+    record: bool,
+) -> FunctionFlow {
     let mut b = Builder {
         symbol,
         prefix,
@@ -3194,6 +3248,7 @@ pub(super) fn build(
         types: std::collections::HashMap::new(),
         item_alias: std::collections::HashMap::new(),
         other_escapes: std::collections::HashSet::new(),
+        record,
     };
     b.flow.locals = local_names(def);
     b.flow.nonlocal_names = nested_nonlocals(&def.body);

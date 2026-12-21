@@ -887,7 +887,7 @@ fn values_follow_the_bound_argument_only() {
 #[test]
 fn methods_bind_self_and_unknown_flow_is_reported() {
     let repo = Repo::new();
-    let src = "import operator\n\nCOUNT = 0\n\n\nclass Cart:\n    def subtotal(self, n):\n        return n * 10\n\n    def total(self, n):\n        s = self.subtotal(n)\n        return s + 1\n\n    def store(self, n):\n        self.cached = self.subtotal(n)\n\n\ndef ignore():\n    cart = Cart()\n    cart.subtotal(1)\n    return 0\n\n\ndef ignore_global():\n    global COUNT\n    cart = Cart()\n    cart.subtotal(1)\n    COUNT = COUNT + 1\n\n\ndef peek(cart, name):\n    return operator.attrgetter(name)(cart)\n";
+    let src = "COUNT = 0\n\n\nclass Cart:\n    def __setattr__(self, name, value):\n        object.__setattr__(self, name, [value])\n\n    def subtotal(self, n):\n        return n * 10\n\n    def total(self, n):\n        s = self.subtotal(n)\n        return s + 1\n\n    def store(self, n):\n        self.cached = self.subtotal(n)\n\n\ndef ignore():\n    cart = Cart()\n    cart.subtotal(1)\n    return 0\n\n\ndef ignore_global():\n    global COUNT\n    cart = Cart()\n    cart.subtotal(1)\n    COUNT = COUNT + 1\n";
     repo.write("m.py", src);
     repo.commit("before");
     repo.write("m.py", &src.replace("n * 10", "n * 20"));
@@ -902,7 +902,7 @@ fn methods_bind_self_and_unknown_flow_is_reported() {
     assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.Cart.total"), "PROVEN");
     // store writes the value to an attribute: the value is used (PROVEN), and the
     // write itself is a possible effect that is not tracked further (RD401):
-    // `peek` reads attributes by a computed name through `attrgetter`.
+    // the class stores attributes in its own way.
     assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.Cart.store"), "PROVEN");
     assert!(
         r["diagnostics"].as_array().unwrap().iter().any(
@@ -11123,9 +11123,19 @@ fn only_unresolved_calls_that_may_reach_the_change_make_it_partial() {
     assert!(
         c["notes"]
             .to_string()
-            .contains("1 other call site(s) have unresolved targets"),
+            .contains("(`predict`) on an object that comes from code outside"),
         "{c}"
     );
+    // Nothing of the analyzed code calls `serve` or gives it an object.
+    let c = completeness(&format!("{other}\n\n{serve}"));
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(
+        c["notes"]
+            .to_string()
+            .contains("(`predict`) on an object that comes from code outside"),
+        "{c}"
+    );
+    let serve = "import sys\n\n\ndef serve(name, n):\n    return sys.modules[name].predict(n)\n";
     let c = completeness(&format!("{other}\n\n{serve}"));
     assert_eq!(c["static_status"], "partial", "{c}");
     let reasons = c["reasons"].to_string();
@@ -11160,7 +11170,9 @@ fn unresolved_calls_by_a_generic_name_count_only_when_they_fit() {
     );
     assert_eq!(c["static_status"], "complete", "{c}");
     // A call that fits stays a possible caller.
-    let c = completeness("def route(store):\n    return store.get('x', default=2)\n");
+    let c = completeness(
+        "import sys\n\n\ndef route(name):\n    return sys.modules[name].get('x', default=2)\n",
+    );
     assert_eq!(c["static_status"], "partial", "{c}");
     assert!(c["reasons"].to_string().contains("(`get`)"), "{c}");
 }
@@ -11191,15 +11203,27 @@ fn only_attribute_writes_of_changed_values_make_flow_partial() {
             .contains("value flow approximated or not fully modeled in 1 function(s)"),
         "{c}"
     );
-    // The changed value itself is written into an object from elsewhere.
+    // The changed value itself is written into an object from elsewhere:
+    // followed to what the analyzed code does with the object.
     let c = completeness(
         "def store(n, cache: dict):\n    cache[n] = predict(n)\n    return 0\n\n\ndef run(n, caches):\n    return store(n, caches[0])\n",
+    );
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(
+        c["notes"].to_string().contains(
+            "changed values are written into objects at 1 place(s) where other code may hold the same object"
+        ),
+        "{c}"
+    );
+    // A class that stores attributes in its own way.
+    let c = completeness(
+        "class Record:\n    def __setattr__(self, k, v):\n        object.__setattr__(self, k, [v])\n\n    def store(self, n):\n        self.v = predict(n)\n        return 0\n\n\ndef run(n):\n    return Record().store(n)\n",
     );
     assert_eq!(c["static_status"], "partial", "{c}");
     assert!(
         c["reasons"]
             .to_string()
-            .contains("changed values are written to an attribute, an item or a global name at 1 place(s) in 1 function(s) (m.store)"),
+            .contains("changed values are written to an attribute, an item or a global name at 1 place(s) in 1 function(s) (m.Record.store)"),
         "{c}"
     );
     // How much of the changed flow is followed: `predict` fully, `store`
@@ -11218,8 +11242,8 @@ fn partial_status_says_how_much_of_the_changed_flow_is_followed() {
     let src = |k: i32| {
         format!(
             "def predict(n):\n    return n + {k}\n\n\n\
-             def store(n, cache: dict):\n    cache[n] = predict(n)\n    return 0\n\n\n\
-             def run(n, caches):\n    return store(n, caches[0])\n\n\n\
+             class Record:\n    def __setattr__(self, k, v):\n        object.__setattr__(self, k, [v])\n\n    def store(self, n):\n        self.v = predict(n)\n        return 0\n\n\n\
+             def run(n):\n    return Record().store(n)\n\n\n\
              def double(n):\n    return predict(n) * 2\n\n\n\
              def total(n):\n    return double(n) + 1\n"
         )
@@ -11282,7 +11306,7 @@ fn attribute_writes_follow_reads_narrowed_by_the_class_of_the_object() {
         }
         s
     };
-    let completeness = |typed: bool| {
+    let run = |typed: bool| {
         let repo = scenario_repo(&src(1, typed), &src(2, typed));
         let out = tempfile::tempdir().unwrap();
         let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
@@ -11291,19 +11315,19 @@ fn attribute_writes_follow_reads_narrowed_by_the_class_of_the_object() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        report(out.path())["completeness"].clone()
+        report(out.path())
     };
-    let c = completeness(true);
-    assert_eq!(c["static_status"], "complete", "{c}");
-    // Objects of no known class: every read of `value` may read the write.
-    let c = completeness(false);
-    assert_eq!(c["static_status"], "partial", "{c}");
-    assert!(
-        c["reasons"]
-            .to_string()
-            .contains("to attributes read through many other objects"),
-        "{c}"
-    );
+    for typed in [true, false] {
+        // Objects of no known class: every read of `value` may read the
+        // write, too many to link. The object is followed instead: only the
+        // functions that may get it read it.
+        let r = run(typed);
+        let c = &r["completeness"];
+        assert_eq!(c["static_status"], "complete", "{c}");
+        let reached = reached_functions(&r, "m.rate");
+        assert!(reached.iter().any(|f| f == "m.show"), "{reached:?}");
+        assert!(!reached.iter().any(|f| f == "m.gauge1"), "{reached:?}");
+    }
 }
 
 /// Whether the static flow of a change to `rate` (`n + 1` to `n + 2`) in
@@ -11336,15 +11360,19 @@ fn writes_into_containers_given_to_calls_that_keep_none_are_followed() {
              async def build(n):\n    d = {{\"a\": 1}}\n{body}    d[\"x\"] = rate(n)\n    return d\n"
         )
     };
-    for (body, complete) in [
-        ("    count(d)\n", true),
-        ("    await look(d)\n", true),
-        ("    keep(d)\n", false),
-        ("    c = look(d)\n    await c\n", false),
+    // Kept by a call: followed to the reads of what keeps it.
+    for (body, kept) in [
+        ("    count(d)\n", false),
+        ("    await look(d)\n", false),
+        ("    keep(d)\n", true),
+        ("    c = look(d)\n    await c\n", true),
     ] {
         let c = rate_change_completeness(&src(body));
-        let want = if complete { "complete" } else { "partial" };
-        assert_eq!(c["static_status"], want, "{body}{c}");
+        assert_eq!(c["static_status"], "complete", "{body}{c}");
+        let followed = c["notes"]
+            .to_string()
+            .contains("where other code may hold the same object");
+        assert_eq!(followed, kept, "{body}{c}");
     }
 }
 
@@ -11379,24 +11407,31 @@ fn writes_through_the_target_of_a_loop_over_an_own_container_are_followed() {
              def build(n):\n    rows = [{{\"a\": i}} for i in range(3)]\n{body}    return rows\n"
         )
     };
-    for (body, complete) in [
-        ("    for row in rows:\n        row[\"r\"] = rate(n)\n", true),
+    // Also when something else holds the items.
+    for (body, shared) in [
+        (
+            "    for row in rows:\n        row[\"r\"] = rate(n)\n",
+            false,
+        ),
         (
             "    for i, row in enumerate(rows):\n        row[\"r\"] = rate(n) + i\n",
-            true,
+            false,
         ),
         (
             "    for row in rows:\n        row[\"r\"] = rate(n)\n        SEEN.append(row)\n",
-            false,
+            true,
         ),
         (
             "    for row in rows:\n        row[\"r\"] = rate(n)\n    for other in rows:\n        SEEN.append(other)\n",
-            false,
+            true,
         ),
     ] {
         let c = rate_change_completeness(&src(body));
-        let want = if complete { "complete" } else { "partial" };
-        assert_eq!(c["static_status"], want, "{body}{c}");
+        assert_eq!(c["static_status"], "complete", "{body}{c}");
+        let followed = c["notes"]
+            .to_string()
+            .contains("where other code may hold the same object");
+        assert_eq!(followed, shared, "{body}{c}");
     }
     let c = rate_change_completeness(
         "def rate(n):\n    return n + 1\n\n\n\
@@ -11447,16 +11482,17 @@ fn gaps_in_tests_and_examples_do_not_make_a_change_partial() {
     assert_eq!(c["static_status"], "complete", "{c}");
     let notes = c["notes"].to_string();
     for note in [
-        "3 call site(s) with unresolved targets use the name of a changed function or of one of its callers in tests, examples, docs or benchmarks, or can only call functions of them",
+        "2 call site(s) with unresolved targets use the name of a changed function or of one of its callers in tests, examples, docs or benchmarks, or can only call functions of them",
         "1 Python file(s) in tests, examples, docs or benchmarks could not be analyzed and use the name of a changed function",
         "changed values are written to an attribute, an item or a global name at 1 place(s) in tests, examples, docs or benchmarks",
     ] {
         assert!(notes.contains(note), "{note}: {c}");
     }
-    // The same call in product code may be a caller.
+    // The same call in product code may be a caller: here the object is
+    // looked up by a computed name.
     let c = run(&[(
         "serve.py",
-        "def serve(model):\n    return model.predict(1)\n",
+        "import sys\n\n\ndef serve(name):\n    return sys.modules[name].predict(1)\n",
     )]);
     assert_eq!(c["static_status"], "partial", "{c}");
     assert!(c["reasons"].to_string().contains("(`predict`)"), "{c}");
@@ -11471,7 +11507,7 @@ fn writes_in_added_functions_make_a_change_partial() {
     repo.commit("before");
     repo.write(
         "m.py",
-        "def predict(n):\n    return n + 2\n\n\ndef keep(store, n):\n    store[n] = predict(n)\n\n\ndef run(stores, n):\n    keep(stores[0], n)\n",
+        "def predict(n):\n    return n + 2\n\n\nclass Record:\n    def __setattr__(self, k, v):\n        object.__setattr__(self, k, [v])\n\n    def keep(self, n):\n        self.v = predict(n)\n\n\ndef run(n):\n    Record().keep(n)\n",
     );
     repo.commit("after");
     let out = tempfile::tempdir().unwrap();
@@ -11484,7 +11520,7 @@ fn writes_in_added_functions_make_a_change_partial() {
     let c = report(out.path())["completeness"].clone();
     assert_eq!(c["static_status"], "partial", "{c}");
     assert!(
-        c["reasons"].to_string().contains("written to an attribute, an item or a global name at 1 place(s) in 1 function(s) (m.keep)"),
+        c["reasons"].to_string().contains("written to an attribute, an item or a global name at 1 place(s) in 1 function(s) (m.Record.keep)"),
         "{c}"
     );
 }
@@ -11546,12 +11582,17 @@ fn calls_of_methods_through_self_are_resolved_by_the_class() {
             ("h:fn:m.Meter.add".to_owned(), "POSSIBLE".to_owned()),
         ]
     );
-    // An attribute stored by that name may hide the method.
+    // An attribute stored by that name may hide the method: the method is
+    // one of the possible callees.
     let r = run("\n\ndef patch(meter):\n    meter.add = print\n");
     assert_eq!(
-        r["completeness"]["static_status"], "partial",
+        r["completeness"]["static_status"], "complete",
         "{}",
         r["completeness"]
+    );
+    assert_eq!(
+        callers(&r, "m.predict", "TRANSITIVE"),
+        vec!["m.Meter.extend"]
     );
 }
 
@@ -11701,20 +11742,30 @@ fn writes_into_new_containers_and_self_attributes_are_followed() {
         .replace(
             "self._seen.append(predict(n))",
             "self._seen[0] = predict(n)",
-        ));
-    assert_eq!(
-        r["completeness"]["static_status"], "partial",
-        "{}",
-        r["completeness"]
+        )
+        .replace("len(self._seen)", "sum(self._seen)"));
+    let outside = "where other code may hold the same object";
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(c["notes"].to_string().contains(outside), "{c}");
+    assert!(
+        reached_functions(&r, "m.predict")
+            .iter()
+            .any(|f| f == "m.Counter.seen"),
+        "{c}"
     );
     // A container passed on before it gets the changed value.
     let r = run(
-        "def build(n, registry):\n    out = {}\n    registry.add(out)\n    out['v'] = predict(n)\n    return 0\n",
+        "def build(n, registry):\n    out = {}\n    registry.add(out)\n    out['v'] = predict(n)\n    return 0\n\n\ndef run(n):\n    seen = set()\n    build(n, seen)\n    return [r['v'] for r in seen]\n",
     );
-    assert_eq!(
-        r["completeness"]["static_status"], "partial",
-        "{}",
-        r["completeness"]
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(c["notes"].to_string().contains(outside), "{c}");
+    assert!(
+        reached_functions(&r, "m.predict")
+            .iter()
+            .any(|f| f == "m.run"),
+        "{c}"
     );
 }
 
@@ -11854,8 +11905,9 @@ fn match_global_and_nonlocal_keep_the_flow_complete() {
     );
     let reached = reached_functions(&r, "m.predict");
     assert!(reached.iter().any(|f| f == "m.report"), "{reached:?}");
-    // Read through the module as well: followed there too; rebound
-    // through the module, it leaves the function.
+    // Read through the module as well: followed there too, also when it is
+    // rebound through the module, but not when code run by `exec` may read
+    // it.
     let run = |extra: &str| {
         let repo = scenario_repo(
             &format!("{}{extra}", src(1, "predict(n)")),
@@ -11875,6 +11927,14 @@ fn match_global_and_nonlocal_keep_the_flow_complete() {
     let reached = reached_functions(&r, "m.predict");
     assert!(reached.iter().any(|f| f == "m.peek"), "{reached:?}");
     let r = run("\n\nimport m as self_module\n\n\ndef reset():\n    self_module.COUNT = 0\n");
+    assert_eq!(
+        r["completeness"]["static_status"], "complete",
+        "{}",
+        r["completeness"]
+    );
+    let reached = reached_functions(&r, "m.predict");
+    assert!(reached.iter().any(|f| f == "m.report"), "{reached:?}");
+    let r = run("\n\ndef script(code):\n    exec(code)\n");
     let reasons = r["completeness"]["reasons"].to_string();
     assert!(
         reasons.contains("written to an attribute, an item or a global name"),
@@ -12299,11 +12359,12 @@ fn writes_to_attributes_of_other_objects_are_followed_by_name() {
     );
     // A getter by computed name reads where it is called.
     let r = run(&format!(
-        "{base}\n\nimport operator\n\n\ndef getter(name):\n    return operator.attrgetter(name)\n"
+        "{base}\n\nimport operator\n\n\ndef getter(name):\n    return operator.attrgetter(name)\n\n\ndef show(state, n):\n    update(state, n)\n    get = getter('total')\n    return get(state)\n"
     ));
     let c = &r["completeness"];
-    assert_eq!(c["static_status"], "partial", "{c}");
-    assert!(c["reasons"].to_string().contains("m.update"), "{c}");
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let reached = reached_functions(&r, "m.predict");
+    assert!(reached.iter().any(|f| f == "m.show"), "{reached:?}");
     // A class with a custom `__setattr__` may store the value elsewhere.
     let r = run(
         "class Record:\n    def __setattr__(self, k, v):\n        object.__setattr__(self, k, [v])\n\n    def put(self, n):\n        self.v = predict(n)\n\n    def get(self):\n        return self.v\n",
@@ -12364,27 +12425,44 @@ fn writes_into_module_level_names_are_followed() {
     for f in ["m.get", "m.last"] {
         assert!(reached.iter().any(|r| r == f), "{f}: {reached:?}");
     }
-    for (extra, writer) in [
+    for (extra, reader) in [
         // Another name for the same dict, bound to something else too.
-        ("\nALIAS = CACHE\nif predict(0):\n    ALIAS = {}\n", "m.put"),
+        (
+            "\nALIAS = CACHE\nif predict(0):\n    ALIAS = {}\n\n\ndef peek():\n    return ALIAS[0]\n",
+            "m.peek",
+        ),
         // Names read by computed name.
         (
             "\n\ndef lookup(name):\n    return globals()[name]\n",
-            "m.put",
+            "m.lookup",
         ),
+        (
+            "\n\nimport m\n\n\ndef lookup(name):\n    return getattr(m, name)\n",
+            "m.lookup",
+        ),
+        ("\n\ndef lookup(text):\n    return eval(text)\n", "m.lookup"),
         // A dict that came from elsewhere.
-        ("\nimport os\n\nCACHE = os.environ\n", "m.put"),
+        (
+            "\nimport os\n\nCACHE = os.environ\n\n\ndef env():\n    return os.getenv('X')\n",
+            "m.env",
+        ),
         // A function of a closure: not the module-level name.
         (
             "\n\ndef outer(n):\n    CACHE = {}\n\n    def inner():\n        CACHE[n] = predict(n)\n\n    inner()\n    return CACHE\n",
-            "m.outer.inner",
+            "m.outer",
         ),
     ] {
         let r = run(&format!("{base}{extra}"));
         let c = &r["completeness"];
-        assert_eq!(c["static_status"], "partial", "{extra}: {c}");
-        assert!(c["reasons"].to_string().contains(writer), "{extra}: {c}");
+        assert_eq!(c["static_status"], "complete", "{extra}: {c}");
+        let reached = reached_functions(&r, "m.predict");
+        assert!(reached.iter().any(|r| r == reader), "{extra}: {reached:?}");
     }
+    // Code run from a text may read the names in any way.
+    let r = run(&format!("{base}\n\ndef script(code):\n    exec(code)\n"));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(c["reasons"].to_string().contains("m.put"), "{c}");
 }
 
 /// `self.save()` that PyCG left unresolved runs a method of the class, its
@@ -12421,17 +12499,21 @@ fn calls_through_self_reach_only_the_class_family() {
     assert_eq!(callers(&r, "m.Store.save", "DIRECT"), ["m.Report.go"]);
     let r = run(&format!("{base}\n\ndef wire(r, s):\n    r.save = s.save\n"));
     let c = &r["completeness"];
-    assert_eq!(c["static_status"], "partial", "{c}");
-    assert!(c["reasons"].to_string().contains("(`save`)"), "{c}");
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert_eq!(callers(&r, "m.Store.save", "DIRECT"), ["m.Report.go"]);
     // A parameter annotated with a class of the analyzed code holds an
     // instance of that class or of a subclass.
     let cache = "\n\nclass Cache:\n    def save(self, n):\n        return n\n\n\ndef flush(c: Cache, n):\n    return c.save(n)\n";
     let r = run(&format!("{base}{cache}"));
     let c = &r["completeness"];
     assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(callers(&r, "m.Store.save", "DIRECT").is_empty());
+    // Without it, the object of a function nothing calls may be of any
+    // class with the method.
     let r = run(&format!("{base}{}", cache.replace("c: Cache", "c")));
     let c = &r["completeness"];
-    assert_eq!(c["static_status"], "partial", "{c}");
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert_eq!(callers(&r, "m.Store.save", "DIRECT"), ["m.flush"]);
 }
 
 /// The explorations of a report by entry.
@@ -12721,18 +12803,20 @@ fn writes_into_parameters_are_followed_back_to_the_callers() {
     assert_eq!(c["static_status"], "complete", "{c}");
     let reached = reached_functions(&r, "m.predict");
     assert!(reached.iter().any(|f| f == "m.Cache.get"), "{reached:?}");
-    // An object handed to the class from elsewhere: others may read it.
+    // An object handed to the class from elsewhere: followed as well.
     let extra = extra.replace(
         "__init__(self):\n        self.store = {}",
         "__init__(self, store):\n        self.store = store",
     );
     let r = static_report(&src(1, &extra), &src(2, &extra));
     let c = &r["completeness"];
-    assert_eq!(c["static_status"], "partial", "{c}");
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let reached = reached_functions(&r, "m.predict");
+    assert!(reached.iter().any(|f| f == "m.Cache.get"), "{reached:?}");
     assert!(
-        c["reasons"]
+        c["notes"]
             .to_string()
-            .contains("written to an attribute, an item or a global name at 1 place(s) in 1 function(s) (m.fill)"),
+            .contains("where other code may hold the same object"),
         "{c}"
     );
     // `args.append(v)` into such an object stays what a method call on any
@@ -12767,12 +12851,16 @@ fn writes_into_parameters_are_followed_back_to_the_callers() {
         let c = &r["completeness"];
         assert_eq!(c["static_status"], "complete", "{arg}: {c}");
     }
-    // An object in one the caller got from elsewhere still is not.
+    // An object in one the caller got from elsewhere: a note says that code
+    // outside the analyzed code may read it.
     let r = static_report(&fresh(1, "extra['p']"), &fresh(2, "extra['p']"));
-    assert_eq!(
-        r["completeness"]["static_status"], "partial",
-        "{}",
-        r["completeness"]
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(
+        c["notes"]
+            .to_string()
+            .contains("where other code may hold the same object"),
+        "{c}"
     );
 }
 
@@ -12801,23 +12889,28 @@ fn writes_into_items_of_items_are_followed() {
         nodes.iter().any(|n| n.0 == "RETURN" && n.1 == "m.group"),
         "{nodes:?}"
     );
-    for (extra, writer) in [
-        // An object from elsewhere stored as an item.
+    for (extra, reader) in [
+        // An object from elsewhere stored as an item: read where it came
+        // from too.
         (
-            "\n\ndef adopt(t, k, d):\n    t.rows[k] = d\n",
-            "m.Table.put",
+            "\n\ndef adopt(t: Table, k):\n    d = {}\n    t.rows[k] = d\n    return d\n",
+            "m.adopt",
         ),
-        ("\n\ndef share(x):\n    CACHE[1] = x\n", "m.remember"),
+        (
+            "\n\ndef share(x):\n    CACHE[1] = x\n\n\ndef hand():\n    d = {}\n    share(d)\n    return d[1]\n",
+            "m.hand",
+        ),
         // A reference to an item of a function's own dict.
         (
-            "\n\ndef regroup(rows):\n    out = {}\n    for r in rows:\n        out[r] = {}\n        x = out[r]\n        out[r][r] = predict(r)\n        print(x)\n    return out\n",
+            "\n\ndef regroup(rows):\n    out = {}\n    for r in rows:\n        out[r] = {}\n        x = out[r]\n        out[r][r] = predict(r)\n        print(x[r])\n    return 0\n",
             "m.regroup",
         ),
     ] {
         let r = static_report(&src(1, extra), &src(2, extra));
         let c = &r["completeness"];
-        assert_eq!(c["static_status"], "partial", "{extra}: {c}");
-        assert!(c["reasons"].to_string().contains(writer), "{extra}: {c}");
+        assert_eq!(c["static_status"], "complete", "{extra}: {c}");
+        let reached = reached_functions(&r, "m.predict");
+        assert!(reached.iter().any(|r| r == reader), "{extra}: {reached:?}");
     }
 }
 
@@ -12861,32 +12954,39 @@ fn writes_into_names_read_through_modules_aliases_and_closures_are_followed() {
         nodes.iter().any(|n| n.0 == "RETURN" && n.1 == "m.count"),
         "{nodes:?}"
     );
-    for (extra, views, writer) in [
+    for (extra, views, reader) in [
         // The module's name rebound from elsewhere.
         (
             "",
             "import m\n\n\ndef reset():\n    m.CACHE = {}\n",
-            "m.put",
+            "m.peek",
         ),
         // The alias rebound by a function.
         (
             "\n\ndef swap():\n    global ALIAS\n    ALIAS = {}\n    return ALIAS\n",
             views,
-            "m.put",
+            "m.swap",
         ),
         // The enclosing function reads its names by computed name.
         (
             "\n\ndef count2(xs):\n    total = 0\n\n    def add(v):\n        nonlocal total\n        total = predict(v)\n\n    add(xs)\n    return locals()\n",
             views,
-            "m.count2.add",
+            "m.count2",
+        ),
+        // The module found by a computed name.
+        (
+            "",
+            "import importlib\n\n\ndef load(name):\n    mod = importlib.import_module(name)\n    return mod.CACHE\n",
+            "views.load",
         ),
     ] {
         let r = run(extra, views);
         let c = &r["completeness"];
-        assert_eq!(c["static_status"], "partial", "{extra} {views}: {c}");
+        assert_eq!(c["static_status"], "complete", "{extra} {views}: {c}");
+        let reached = reached_functions(&r, "m.predict");
         assert!(
-            c["reasons"].to_string().contains(writer),
-            "{extra} {views}: {c}"
+            reached.iter().any(|r| r == reader),
+            "{extra} {views}: {reached:?}"
         );
     }
 }
@@ -12913,17 +13013,17 @@ fn writes_into_properties_and_attributes_many_classes_read_are_followed() {
         assert!(reached.iter().any(|r| r == f), "{f}: {reached:?}");
     }
     assert!(!reached.iter().any(|r| r == "m.Other0.text"), "{reached:?}");
-    // Reads through other objects than `self` still count.
+    // Reads through objects that cannot be the same one do not count.
     let readers: String = (0..25)
         .map(|i| format!("\n\ndef read{i}(x):\n    return x.message\n"))
+        .chain(["\n\ndef fail(n):\n    return read7(Failure(n))\n".to_owned()])
         .collect();
     let r = static_report(&src(1, &readers), &src(2, &readers));
     let c = &r["completeness"];
-    assert_eq!(c["static_status"], "partial", "{c}");
-    assert!(
-        c["reasons"].to_string().contains("m.Failure.__init__"),
-        "{c}"
-    );
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let reached = reached_functions(&r, "m.predict");
+    assert!(reached.iter().any(|r| r == "m.read7"), "{reached:?}");
+    assert!(!reached.iter().any(|r| r == "m.read8"), "{reached:?}");
 }
 
 /// A write into the object a parameter gives, in a function no analyzed
@@ -12939,11 +13039,15 @@ fn writes_into_parameters_of_uncalled_functions_are_outputs() {
     let r = static_report(&src(1, ""), &src(2, ""));
     let c = &r["completeness"];
     assert_eq!(c["static_status"], "complete", "{c}");
-    // Named by other code: it may get an object others hold.
-    let extra = "\n\nHANDLERS = [handle]\n";
+    // Named by other code: it gets the objects the calls of the values it
+    // is held in give it.
+    let extra = "\n\nHANDLERS = [handle]\n\n\ndef run(p, n):\n    for h in HANDLERS:\n        h(p, n)\n    return p['v']\n\n\ndef other(p):\n    return p['v']\n";
     let r = static_report(&src(1, extra), &src(2, extra));
     let c = &r["completeness"];
-    assert_eq!(c["static_status"], "partial", "{c}");
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let reached = reached_functions(&r, "m.predict");
+    assert!(reached.iter().any(|f| f == "m.run"), "{reached:?}");
+    assert!(!reached.iter().any(|f| f == "m.other"), "{reached:?}");
     let out = explore_ok(&src(1, ""), &src(2, ""));
     let entry = explored(out.path(), "m.handle");
     let c = &entry["counts"];
@@ -12987,24 +13091,21 @@ fn writes_into_new_containers_returned_by_calls_are_followed() {
             "{f}: {nodes:?}"
         );
     }
-    // A cache entry, a cached result, a container kept before the write.
-    let extra = "\n\nCACHE = {'a': {}}\n\n\ndef entry(key):\n    return CACHE[key]\n\n\ndef touch(key, n):\n    e = entry(key)\n    e['score'] = predict(n)\n    return e\n\n\nimport functools\n\n\n@functools.lru_cache\ndef conf():\n    return {}\n\n\ndef tune(n):\n    c = conf()\n    c['score'] = predict(n)\n\n\ndef keep(n, out):\n    d = make_row(n)\n    out.append(d)\n    d['score'] = predict(n)\n";
+    // A cache entry, a cached result, a container kept before the write:
+    // followed to the other reads of the same object.
+    let extra = "\n\nCACHE = {'a': {}}\n\n\ndef entry(key):\n    return CACHE[key]\n\n\ndef touch(key, n):\n    e = entry(key)\n    e['score'] = predict(n)\n    return e\n\n\nimport functools\n\n\n@functools.lru_cache\ndef conf():\n    return {}\n\n\ndef tune(n):\n    c = conf()\n    c['score'] = predict(n)\n\n\ndef tuned():\n    return conf()['score']\n\n\ndef keep(n, out):\n    d = make_row(n)\n    out.append(d)\n    d['score'] = predict(n)\n\n\ndef kept(n):\n    out = []\n    keep(n, out)\n    return out[0]\n\n\ndef other(n):\n    row = make_row(n)\n    return row['score']\n";
     let r = static_report(&src(1, extra), &src(2, extra));
     let c = &r["completeness"];
-    assert_eq!(c["static_status"], "partial", "{c}");
-    let reasons = c["reasons"].to_string();
-    for f in ["m.touch", "m.tune", "m.keep"] {
-        assert!(reasons.contains(f), "{f}: {c}");
-    }
-    assert!(!reasons.contains("m.build"), "{c}");
-    // The flow stops at such a write: the cache entry is not taken as
-    // changed.
+    assert_eq!(c["static_status"], "complete", "{c}");
     let nodes = value_nodes(&r, "m.predict", "after");
-    assert!(
-        !nodes.iter().any(|n| n.0 == "RETURN" && n.1 == "m.touch"),
-        "{nodes:?}"
-    );
-    assert!(nodes.iter().any(|n| n.0 == "RETURN" && n.1 == "m.build"));
+    for f in ["m.touch", "m.tuned", "m.kept", "m.build"] {
+        assert!(
+            nodes.iter().any(|n| n.0 == "RETURN" && n.1 == f),
+            "{f}: {nodes:?}"
+        );
+    }
+    // Another call of the function makes another object.
+    assert!(!nodes.iter().any(|n| n.1 == "m.other"), "{nodes:?}");
 }
 
 /// Reads of attributes by computed name are readers of every attribute
@@ -14265,4 +14366,304 @@ fn explore_builds_paths_from_compared_names_and_suffixes() {
     assert_eq!(c["inputs"]["value"]["text"], "wiki/page.md", "{c}");
     assert_eq!(c["before"]["result"]["repr"], "'page'", "{c}");
     assert_eq!(c["after"]["result"]["repr"], "'page.md'", "{c}");
+}
+
+/// Analyzes modules with `predict(n)` changed, one for each case: the report
+/// is complete, and the functions with a changed return value are those of
+/// the case.
+fn static_cases(cases: &[(&str, &str, &[&str])]) {
+    std::thread::scope(|s| {
+        for (name, code, expected) in cases {
+            s.spawn(move || {
+                let src = |k: i32| format!("def predict(n):\n    return n + {k}\n\n\n{code}");
+                let r = static_report(&src(1), &src(2));
+                let c = &r["completeness"];
+                assert_eq!(c["static_status"], "complete", "{name}: {c}");
+                let returned: std::collections::BTreeSet<String> =
+                    value_nodes(&r, "m.predict", "after")
+                        .into_iter()
+                        .filter(|n| n.0 == "RETURN" && n.1 != "m.predict")
+                        .map(|n| n.1)
+                        .collect();
+                assert_eq!(
+                    returned.iter().map(String::as_str).collect::<Vec<_>>(),
+                    *expected,
+                    "{name}"
+                );
+            });
+        }
+    });
+}
+
+// Functions kept in lists, tables and attributes, given to other functions, and methods and classes taken by a computed name.
+#[test]
+fn writes_are_followed_into_functions_taken_as_values() {
+    static_cases(&[
+        (
+            "value-list",
+            "def handle(payload: dict, n: int):\n    payload['v'] = predict(n)\n\nHANDLERS = [handle]\n\ndef run(p):\n    for h in HANDLERS:\n        h(p, 1)\n    return p['v']\n\ndef other(p):\n    return p['v']\n",
+            &["m.run"],
+        ),
+        (
+            "dispatch-dict",
+            "def handle(payload, n):\n    payload['v'] = predict(n)\n\nHANDLERS = {'a': handle}\n\ndef run(p, k):\n    fn = HANDLERS.get(k)\n    fn(p, 1)\n    return show(p)\n\ndef show(q):\n    return q['v']\n",
+            &["m.run", "m.show"],
+        ),
+        (
+            "registry-append",
+            "HANDLERS = []\n\ndef register(f):\n    HANDLERS.append(f)\n    return f\n\n@register\ndef handle(payload, n):\n    payload['v'] = predict(n)\n\ndef run(p):\n    for h in HANDLERS:\n        h(p, 1)\n    return p['v']\n",
+            &["m.run"],
+        ),
+        (
+            "callback-attr",
+            "class Job:\n    def __init__(self, cb):\n        self.cb = cb\n    def go(self, p):\n        self.cb(p, 1)\n        return p['v']\n\ndef handle(payload, n):\n    payload['v'] = predict(n)\n\ndef make():\n    return Job(handle)\n",
+            &["m.Job.go"],
+        ),
+        (
+            "method-value",
+            "class Work:\n    def __init__(self):\n        self.steps = [self.first]\n    def first(self, d):\n        d['v'] = predict(1)\n    def go(self, d):\n        for s in self.steps:\n            s(d)\n        return d['v']\n",
+            &["m.Work.go"],
+        ),
+        (
+            "lambda-reader",
+            "def fill(d, n):\n    d['v'] = predict(n)\n\ndef use(d):\n    f = lambda x: x['v'] + 1\n    fill(d, 1)\n    return f(d)\n",
+            &["m.use"],
+        ),
+        (
+            "class-map",
+            "class Foo:\n    def __init__(self, d):\n        self.d = d\n    def fill(self, n):\n        self.d['v'] = predict(n)\n\nKINDS = {'foo': Foo}\n\ndef run(k):\n    d = {}\n    f = KINDS[k](d)\n    f.fill(1)\n    return d['v']\n",
+            &["m.run"],
+        ),
+        (
+            "class-map-obj",
+            "class Foo:\n    def fill(self, n):\n        self.v = {}\n        self.v['x'] = predict(n)\n    def show(self):\n        return self.v['x']\n\nKINDS = {'foo': Foo}\n\ndef run(k):\n    f = KINDS[k]()\n    f.fill(1)\n    return f.v['x']\n",
+            &["m.Foo.show", "m.run"],
+        ),
+        (
+            "value-call-arg",
+            "def grab(d):\n    return d['v']\n\ndef use(n, cbs):\n    d = {}\n    d['v'] = predict(n)\n    return cbs[0](d)\n\ndef start():\n    return use(1, [grab])\n",
+            &["m.grab", "m.start", "m.use"],
+        ),
+        (
+            "map-param",
+            "def rate(row):\n    return row['v']\n\ndef apply(fn, rows):\n    return list(map(fn, rows))\n\ndef run(n):\n    rows = [{}]\n    rows[0]['v'] = predict(n)\n    return apply(rate, rows)\n",
+            &["m.apply", "m.run"],
+        ),
+        (
+            "decorated",
+            "def deco(fn):\n    def wrapper(d):\n        fn(d)\n        return d['v']\n    return wrapper\n\n@deco\ndef fill(d):\n    d['v'] = predict(1)\n",
+            &["m.deco.wrapper"],
+        ),
+        (
+            "lambda-dict",
+            "def fill(d, n):\n    d['v'] = predict(n)\n\nOPS = {'v': lambda d: d['v'], 'w': lambda d: d['w']}\n\ndef run(k):\n    d = {}\n    fill(d, 1)\n    return OPS[k](d)\n",
+            &["m.run"],
+        ),
+        (
+            "visitor",
+            "class V:\n    def visit(self, node, kind):\n        fn = getattr(self, 'visit_' + kind)\n        return fn(node)\n    def visit_add(self, node):\n        return node['v']\n\ndef run(n, kind):\n    d = {}\n    d['v'] = predict(n)\n    V().visit(d, kind)\n",
+            &["m.V.visit", "m.V.visit_add"],
+        ),
+        (
+            "eval-class",
+            "class Foo:\n    def __init__(self, d):\n        self.d = d\n    def fill(self, n):\n        self.d['v'] = predict(n)\n\ndef go(name):\n    d = {}\n    f = eval(name)(d)\n    f.fill(1)\n    return d['v']\n",
+            &["m.go"],
+        ),
+        (
+            "getter-global",
+            "from operator import itemgetter\n\nKEY = itemgetter('v')\n\ndef rank(rows):\n    for r in rows:\n        r['v'] = predict(1)\n    return sorted(rows, key=KEY)\n",
+            &["m.rank"],
+        ),
+        (
+            "getter-returned",
+            "import operator\n\ndef update(state, n):\n    state.total = predict(n)\n\ndef getter(name):\n    return operator.attrgetter(name)\n\ndef use(state, n):\n    update(state, n)\n    g = getter('total')\n    return g(state)\n",
+            &["m.use"],
+        ),
+        (
+            "result-of-value-call",
+            "def make():\n    return {}\n\nMAKERS = [make]\n\ndef use(n):\n    d = MAKERS[0]()\n    d['v'] = predict(n)\n    return d\n",
+            &["m.use"],
+        ),
+    ]);
+}
+
+// A function that makes a new object gives another one at each call, unless it keeps it (a cache, a module-level container).
+#[test]
+fn objects_made_by_different_calls_are_kept_apart() {
+    static_cases(&[
+        (
+            "factory-two-calls",
+            "def make(n):\n    row = {'n': n}\n    return row\n\ndef a(n):\n    r = make(n)\n    r['v'] = predict(n)\n    return 0\n\ndef b(n):\n    r = make(n)\n    return r['v']\n",
+            &[],
+        ),
+        (
+            "factory-cached",
+            "import functools\n\n@functools.lru_cache\ndef make(n):\n    return {}\n\ndef a(n):\n    r = make(n)\n    r['v'] = predict(n)\n    return 0\n\ndef b(n):\n    r = make(n)\n    return r['v']\n",
+            &["m.b"],
+        ),
+        (
+            "factory-global",
+            "STATE = {}\n\ndef make(n):\n    s = STATE.setdefault(n, {})\n    return s\n\ndef a(n):\n    r = make(n)\n    r['v'] = predict(n)\n    return 0\n\ndef b(n):\n    r = make(n)\n    return r['v']\n",
+            &["m.b"],
+        ),
+        (
+            "ident",
+            "def ident(d):\n    return d\n\ndef a(d, n):\n    x = ident(d)\n    x['v'] = predict(n)\n    y = ident(d)\n    return y['v']\n",
+            &["m.a"],
+        ),
+        (
+            "new-objects",
+            "class Box:\n    def __init__(self):\n        self.d = {}\n    def show(self):\n        return self.items['v']\n\ndef a(n):\n    b = Box()\n    b.items = {}\n    b.items['v'] = predict(n)\n    return b.show()\n",
+            &["m.Box.show", "m.a"],
+        ),
+    ]);
+}
+
+// `globals()`, `vars(m)`, `getattr(m, name)` and `import_module(name)`.
+#[test]
+fn writes_into_module_names_read_through_modules_as_objects_are_followed() {
+    static_cases(&[
+        (
+            "globals",
+            "CACHE = {}\n\ndef put(n):\n    CACHE[n] = predict(n)\n\ndef lookup(name):\n    return globals()[name]\n",
+            &["m.lookup"],
+        ),
+        (
+            "module-getattr",
+            "import m as me\n\nCACHE = {}\n\ndef put(n):\n    CACHE[n] = predict(n)\n\ndef lookup(name):\n    return getattr(me, name)\n",
+            &["m.lookup"],
+        ),
+        (
+            "vars-module",
+            "import m\n\nCACHE = {}\n\ndef put(n):\n    CACHE[n] = predict(n)\n\ndef lookup(name):\n    for k, v in vars(m).items():\n        return v\n",
+            &["m.lookup"],
+        ),
+        (
+            "import-module",
+            "import importlib\n\nCACHE = {}\n\ndef put(n):\n    CACHE[n] = predict(n)\n\ndef lookup(name):\n    mod = importlib.import_module(name)\n    return mod.CACHE\n",
+            &["m.lookup"],
+        ),
+        (
+            "locals",
+            "def outer(xs):\n    total = 0\n\n    def add(v):\n        nonlocal total\n        total = predict(v)\n\n    add(xs)\n    return locals()\n",
+            &["m.outer"],
+        ),
+        (
+            "environ",
+            "import os\n\ndef put(n):\n    os.environ['V'] = str(predict(n))\n\ndef read():\n    return os.getenv('V')\n\ndef other():\n    return os.getenv('W')\n",
+            &["m.read"],
+        ),
+    ]);
+}
+
+#[test]
+fn code_that_names_things_by_text_keeps_a_change_partial() {
+    for (code, reason) in [
+        (
+            // Code run in the names of the module.
+            "CACHE = {}\n\n\ndef put(n):\n    CACHE[n] = predict(n)\n\n\ndef run(code):\n    exec(code)\n",
+            "changed values are written to an attribute, an item or a global name at 1 place(s)",
+        ),
+        (
+            // A function of a module with a computed name.
+            "import importlib\n\n\ndef plugin(d, n):\n    d['v'] = predict(n)\n\n\ndef run(name, d):\n    mod = importlib.import_module(name)\n    mod.plugin(d, 1)\n    return d['v']\n",
+            "(`plugin`)",
+        ),
+    ] {
+        let src = |k: i32| format!("def predict(n):\n    return n + {k}\n\n\n{code}");
+        let r = static_report(&src(1), &src(2));
+        let c = &r["completeness"];
+        assert_eq!(c["static_status"], "partial", "{c}");
+        assert!(c["reasons"].to_string().contains(reason), "{c}");
+    }
+}
+
+/// Calls PyCG gives no target: found by where the object of the call comes
+/// from.
+#[test]
+fn callers_are_found_by_the_class_of_the_object() {
+    let callers_of = |code: &str| {
+        let src = |k: i32| {
+            format!(
+                "class Model:\n    def predict(self, n):\n        return n + {k}\n\n\nclass Other:\n    def predict(self, n):\n        return n\n\n\n{code}"
+            )
+        };
+        let r = static_report(&src(1), &src(2));
+        (
+            callers(&r, "m.Model.predict", "DIRECT"),
+            r["completeness"].clone(),
+        )
+    };
+    // Through a table of classes, a list of objects, a class given to
+    // outside code, `==` with another object.
+    for (code, expected) in [
+        (
+            "KINDS = {'a': Model}\n\n\ndef run(k, n):\n    m = KINDS[k]()\n    return m.predict(n)\n",
+            &["m.run"][..],
+        ),
+        (
+            "KINDS = {'a': Other}\n\n\ndef run(k, n):\n    m = KINDS[k]()\n    return m.predict(n)\n",
+            &[],
+        ),
+        (
+            "class Pool:\n    def __init__(self):\n        self.models = []\n\n    def add(self):\n        self.models.append(Model())\n\n    def run(self, n):\n        return [m.predict(n) for m in self.models]\n",
+            &["m.Pool.run"],
+        ),
+        (
+            "def run(session, n):\n    m = session.query(Model).first()\n    return m.predict(n)\n",
+            &["m.run"],
+        ),
+        (
+            "def run(session, n):\n    m = session.query(Other).first()\n    return m.predict(n)\n",
+            &[],
+        ),
+        // Nothing calls the function: an object of any class with the
+        // method may be given.
+        ("def run(m, n):\n    return m.predict(n)\n", &["m.run"]),
+        (
+            "def run(m, n):\n    return m.predict(n)\n\n\ndef start(n):\n    return run(Other(), n)\n",
+            &[],
+        ),
+    ] {
+        let (found, c) = callers_of(code);
+        assert_eq!(found, expected, "{code}");
+        assert_eq!(c["static_status"], "complete", "{code}: {c}");
+    }
+}
+
+/// `from m import *`: what a name refers to depends on the modules and their
+/// `__all__`.
+#[test]
+fn names_of_star_imports_are_resolved() {
+    let run = |lib: &str, extra: &str| {
+        let repo = Repo::new();
+        let app = format!(
+            "import os\nfrom lib import *\nfrom more import *\n\n\ndef run(k, n):\n    m = KINDS[k]()\n    return m.predict(n)\n{extra}"
+        );
+        let more = "class Model:\n    def predict(self, n):\n        return n + 1\n\n\nKINDS = {'a': Model}\n";
+        repo.write("lib.py", lib);
+        repo.write("more.py", more);
+        repo.write("app.py", &app);
+        repo.commit("before");
+        repo.write("more.py", &more.replace("n + 1", "n + 2"));
+        repo.commit("after");
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let r = report(out.path());
+        (
+            callers(&r, "more.Model.predict", "DIRECT"),
+            r["completeness"]["static_status"].clone(),
+        )
+    };
+    // The last module with the name.
+    let (found, status) = run("KINDS = {}\n", "");
+    assert_eq!(
+        (found, status),
+        (vec!["app.run".to_owned()], "complete".into())
+    );
 }

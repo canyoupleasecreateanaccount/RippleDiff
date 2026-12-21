@@ -52,7 +52,7 @@ the release steps are in [docs/RELEASING.md](docs/RELEASING.md).
 
 From the full rerun after 0.8.0, largest first:
 
-- [ ] Writes the flow does not follow (21,800 places on the 300 commits
+- [x] Writes the flow does not follow (21,800 places on the 300 commits
       with the most): narrow attributes read through other objects by
       what the receiver is known to be (`x = Foo()`, `def f(x: Foo)`,
       `isinstance`); loop variables over the function's own containers;
@@ -76,10 +76,12 @@ From the full rerun after 0.8.0, largest first:
       a write into its items, unless the items are kept elsewhere. On the
       300 commits: 21,847 places to 21,136, fewer in 94 runs and more in
       5 (writes followed further, to callers), 4 runs complete (none
-      before). Left: `f(d); d[k][j] = v` (needs what the callee may put
-      into `d`, about 225 places), loop variables over what a call
-      returned or a parameter gives, results of the analyzed code's
-      functions that return a new container.
+      before). Then a search from each such
+      write to every place the object can be reached from replaced most of
+      these rules (`docs/adr/0005-object-references.md`), and the callers
+      of a changed method are found by the class of the object: of 63
+      random partial commits 51 are complete, of 48 with unresolved call
+      names 15 (none before), of the 48 largest 14 (4 before).
 - [x] Say how much of the changed flow a report follows instead of only
       partial or complete (31 runs partial only for writes have one place
       left). Done: `completeness.flow`, and the partial status says it.

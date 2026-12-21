@@ -8,6 +8,7 @@
 //!   indexed scope whose *body* contains the site, so decorators and default
 //!   values belong to the enclosing scope, as in Python.
 
+mod alias;
 pub mod builtin_attrs;
 pub mod bundle;
 pub mod bytes;
@@ -28,7 +29,7 @@ pub mod unicode;
 pub mod value;
 pub mod watch;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(feature = "cli")]
 use std::ffi::OsString;
 #[cfg(feature = "cli")]
@@ -44,7 +45,7 @@ use ruff_python_ast::{AnyNodeRef, ModModule, Stmt};
 use ruff_source_file::{LineIndex, OneIndexed};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use crate::analysis::value::{FlowGraph, FlowLink, FlowNodeInfo, WriteGap};
+use crate::analysis::value::{FlowGraph, FlowLink, FlowNodeInfo, Traversal, Walker, WriteGap};
 use crate::model::{
     Callsite, Counts, Diagnostic, Edge, EdgeKind, Node, NodeKind, Resolution, Severity,
     SnapshotGraph, Span, UnresolvedCall,
@@ -109,6 +110,10 @@ pub struct PythonSnapshot {
     pub(crate) mutations: mutation::SharedMutations,
     pub(crate) module_bindings: eval::ModuleBindings,
     pub(crate) lookups: eval::SharedLookups,
+    /// Calls without a target in the call graph that use the name of a
+    /// changed function or of one of its callers, by callsite id: whether
+    /// the analyzed code gives them something to call (see `find_callers`).
+    pub(crate) traced_calls: HashMap<String, bool>,
 }
 
 /// Explore threads share the two snapshots (`cli::explore_entries`).
@@ -2664,6 +2669,7 @@ impl Staged {
             mutations: Default::default(),
             module_bindings: Default::default(),
             lookups: Default::default(),
+            traced_calls: HashMap::new(),
         }
     }
 }
@@ -2755,7 +2761,267 @@ impl eval::SimEnv for PythonSnapshot {
     }
 }
 
+/// How far a followed write may lead when it doesn't close all the gaps on
+/// its way: nodes looked at, and functions the value did not reach before.
+const MAX_FURTHER_NODES: usize = 5_000;
+const MAX_FURTHER_FUNCTIONS: usize = 20;
+
 impl PythonSnapshot {
+    /// Looks for callers of the changed functions among the calls the call
+    /// graph has no target for: what the called object may be, by where the
+    /// analyzed code got it. Those found become POSSIBLE calls of the graph.
+    /// So do calls on an argument of a function nothing in the analyzed code
+    /// calls, when few classes have a method by the name and the call `fits`
+    /// it (the symbol of a function).
+    pub fn find_callers(
+        &mut self,
+        changed: &[String],
+        fits: &dyn Fn(&PythonSnapshot, &UnresolvedCall, &str) -> bool,
+    ) {
+        let (added, traced) = self.traced_callers(changed, fits);
+        self.traced_calls = traced;
+        if added.is_empty() {
+            return;
+        }
+        let found: std::collections::HashSet<&str> = added
+            .iter()
+            .filter_map(|e| e.callsite.as_ref().map(|c| c.id.as_str()))
+            .collect();
+        self.graph
+            .unresolved_calls
+            .retain(|u| !found.contains(u.callsite.id.as_str()));
+        drop(found);
+        self.graph.edges.extend(added);
+        self.graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
+        self.graph.edges.dedup_by(|a, b| a.id == b.id);
+        self.counts.call_edges = self.graph.edges.len() as u64;
+        self.counts.unresolved_calls = self.graph.unresolved_calls.len() as u64;
+        let side = if self.prefix == Side::Before.prefix() {
+            Side::Before
+        } else {
+            Side::After
+        };
+        self.flow = build_flow(
+            &self.modules,
+            &self.scopes,
+            &self.callables,
+            &self.graph,
+            &self.enums,
+            side,
+        );
+    }
+
+    fn traced_callers(
+        &self,
+        changed: &[String],
+        fits: &dyn Fn(&PythonSnapshot, &UnresolvedCall, &str) -> bool,
+    ) -> (Vec<Edge>, HashMap<String, bool>) {
+        use std::collections::{BTreeSet, HashSet};
+        let symbol_of: HashMap<&str, &str> = self
+            .graph
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.symbol.as_str()))
+            .collect();
+        let mut callers: HashMap<String, Vec<String>> = HashMap::new();
+        for e in self
+            .graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+        {
+            callers
+                .entry(e.to.clone())
+                .or_default()
+                .push(e.from.clone());
+        }
+        // Changed functions and their callers, by name and by symbol.
+        let mut names: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut known: HashSet<String> = HashSet::new();
+        let mut queue: Vec<String> = changed.to_vec();
+        let mut aliases: Option<alias::Aliases> = None;
+        let mut tried: HashSet<usize> = HashSet::new();
+        let mut added: Vec<Edge> = Vec::new();
+        let mut traced: HashMap<String, bool> = HashMap::new();
+        while !queue.is_empty() {
+            while let Some(id) = queue.pop() {
+                if !known.insert(id.clone()) {
+                    continue;
+                }
+                queue.extend(callers.get(&id).into_iter().flatten().cloned());
+                let Some(symbol) = symbol_of.get(id.as_str()) else {
+                    continue;
+                };
+                let bare = symbol.split('#').next().unwrap_or(symbol);
+                if self
+                    .callables
+                    .get(bare)
+                    .is_none_or(|c| c.kind == NodeKind::Module)
+                {
+                    continue;
+                }
+                let mut parts = bare.rsplit('.');
+                let last = parts.next().unwrap_or(bare);
+                if matches!(last, "__init__" | "__new__")
+                    && let Some(owner) = parts.next()
+                {
+                    names
+                        .entry(owner.to_owned())
+                        .or_default()
+                        .insert(id.clone());
+                }
+                names.entry(last.to_owned()).or_default().insert(id.clone());
+            }
+            for (i, u) in self.graph.unresolved_calls.iter().enumerate() {
+                let Some(targets) = u.name.as_ref().and_then(|n| names.get(n)) else {
+                    continue;
+                };
+                let (Some(caller), Some(source)) =
+                    (symbol_of.get(u.caller.as_str()), &u.callsite.source)
+                else {
+                    continue;
+                };
+                if crate::simulation::explore::is_test_or_example(caller) || !tried.insert(i) {
+                    continue;
+                }
+                let a = aliases.get_or_insert_with(|| {
+                    alias::Aliases::new(
+                        &self.modules,
+                        &self.scopes,
+                        &self.enums,
+                        &self.graph,
+                        self.prefix,
+                    )
+                });
+                let found = a.callees(caller, source);
+                let Some(found) = found else { continue };
+                let mut hit = false;
+                let name = u.name.as_deref().unwrap_or("");
+                let by_name = found.known
+                    && found.given
+                    && !BUILTIN_METHODS.contains(&name)
+                    && owners_of(self, name) <= MAX_OWNERS;
+                for to in targets {
+                    let symbol = symbol_of[to.as_str()];
+                    if !found.symbols.contains(symbol)
+                        && !(by_name && self.is_method(symbol) && fits(self, u, symbol))
+                    {
+                        continue;
+                    }
+                    hit = true;
+                    added.push(Edge {
+                        id: format!("{}->{to}", u.callsite.id),
+                        kind: EdgeKind::Calls,
+                        from: u.caller.clone(),
+                        to: to.clone(),
+                        resolution: Resolution::Possible,
+                        callsite: Some(u.callsite.clone()),
+                        slot: None,
+                    });
+                    if !known.contains(&u.caller) {
+                        queue.push(u.caller.clone());
+                    }
+                }
+                if hit || found.known {
+                    traced.insert(u.callsite.id.clone(), hit || !found.symbols.is_empty());
+                }
+            }
+        }
+        (added, traced)
+    }
+
+    /// Follow the writes the values of `seeds` reach that the flow stops at
+    /// (see `FlowGraph::escapes`) to the reads of the written objects
+    /// through every reference the analyzed code has to them (see `alias`).
+    /// Those it can follow are escapes no more.
+    pub fn follow_writes(&mut self, seeds: &[String], max_nodes: usize) {
+        if self.flow.escapes.is_empty() {
+            return;
+        }
+        let mut aliases: Option<alias::Aliases> = None;
+        let mut followed: HashMap<String, Vec<FlowLink>> = HashMap::new();
+        let mut stuck: BTreeSet<String> = BTreeSet::new();
+        let flow = &self.flow;
+        let mut follow = |node: &str| -> Vec<FlowLink> {
+            if !flow.escapes.contains(node)
+                || flow
+                    .nodes
+                    .get(node)
+                    .is_none_or(|n| crate::simulation::explore::is_test_or_example(&n.function))
+            {
+                return Vec::new();
+            }
+            let a = aliases.get_or_insert_with(|| {
+                alias::Aliases::new(
+                    &self.modules,
+                    &self.scopes,
+                    &self.enums,
+                    &self.graph,
+                    self.prefix,
+                )
+            });
+            match a.follow(flow, node) {
+                Ok(links) => {
+                    followed.insert(node.to_owned(), links.clone());
+                    links
+                }
+                Err(_) => {
+                    stuck.insert(node.to_owned());
+                    Vec::new()
+                }
+            }
+        };
+        let walker = Walker::new(flow);
+        let plain = walker.walk(seeds, max_nodes, &mut |_| Vec::new());
+        walker.walk(seeds, max_nodes, &mut follow);
+        stuck.retain(|n| !plain.reached.contains_key(n));
+        let mut taken: BTreeSet<String> = BTreeSet::new();
+        if stuck.is_empty() {
+            taken.extend(followed.keys().cloned());
+        } else {
+            // Following a write to one that can't be followed spreads the
+            // value over other functions and the report stays partial: only
+            // a short way is worth it.
+            let functions = |t: &Traversal| -> BTreeSet<&str> {
+                t.reached
+                    .keys()
+                    .filter_map(|n| flow.nodes.get(n).map(|n| n.function.as_str()))
+                    .collect()
+            };
+            let own = functions(&plain);
+            for node in plain.reached.keys() {
+                let Some(links) = followed.get(node) else {
+                    continue;
+                };
+                let mut through: Vec<&str> = vec![node];
+                let to: Vec<String> = links.iter().map(|l| l.to.clone()).collect();
+                let t = walker.walk(
+                    &to,
+                    max_nodes.min(MAX_FURTHER_NODES),
+                    &mut |n| match followed.get_key_value(n) {
+                        Some((n, links)) => {
+                            through.push(n);
+                            links.clone()
+                        }
+                        None => Vec::new(),
+                    },
+                );
+                let closed = !t.truncated && t.reached.keys().all(|n| !stuck.contains(n));
+                if closed || functions(&t).difference(&own).count() <= MAX_FURTHER_FUNCTIONS {
+                    taken.extend(through.into_iter().map(str::to_owned));
+                }
+            }
+        }
+        let mut added = Vec::new();
+        for node in taken {
+            added.extend(followed.remove(&node).into_iter().flatten());
+            self.flow.escapes.remove(&node);
+            self.flow.escape_kinds.remove(&node);
+            self.flow.by_reference.insert(node);
+        }
+        self.flow.add_links(added);
+    }
+
     /// The `def` of a function symbol, its AST root (for paths) and module.
     pub(crate) fn function(
         &self,
@@ -2803,6 +3069,79 @@ impl PythonSnapshot {
             .is_some_and(|c| c.kind == NodeKind::Class)
     }
 }
+
+/// Most classes with a method by the name of a call for the call to be
+/// a possible one of each (see `PythonSnapshot::find_callers`).
+const MAX_OWNERS: usize = 3;
+
+/// How many classes outside tests and examples have a method by the name.
+fn owners_of(snap: &PythonSnapshot, name: &str) -> usize {
+    snap.callables
+        .keys()
+        .filter(|s| {
+            s.rsplit_once('.').is_some_and(|(_, n)| n == name)
+                && snap.is_method(s)
+                && !crate::simulation::explore::is_test_or_example(s)
+        })
+        .count()
+}
+
+/// Methods of builtin containers, strings, files and threads: a call by
+/// one of the names is seldom one of a class of the analyzed code.
+const BUILTIN_METHODS: &[&str] = &[
+    "acquire",
+    "add",
+    "append",
+    "cancel",
+    "clear",
+    "close",
+    "copy",
+    "count",
+    "decode",
+    "discard",
+    "encode",
+    "endswith",
+    "extend",
+    "find",
+    "flush",
+    "format",
+    "get",
+    "index",
+    "insert",
+    "items",
+    "join",
+    "keys",
+    "lower",
+    "next",
+    "open",
+    "pop",
+    "popitem",
+    "put",
+    "read",
+    "readline",
+    "readlines",
+    "release",
+    "remove",
+    "replace",
+    "result",
+    "reverse",
+    "seek",
+    "set",
+    "setdefault",
+    "sort",
+    "split",
+    "start",
+    "startswith",
+    "strip",
+    "tell",
+    "union",
+    "update",
+    "upper",
+    "values",
+    "wait",
+    "write",
+    "writelines",
+];
 
 struct FnInfo {
     params: Vec<(String, String, flow::ParamKind)>,
@@ -4839,8 +5178,12 @@ enum NameTarget {
 struct ModuleBindings {
     /// (module, name) -> what binds it at module level.
     bindings: HashMap<(String, String), Vec<Binding>>,
-    /// Modules with `from m import *`.
-    star: std::collections::HashSet<String>,
+    /// The modules a module imports every name of (`from m import *`), in
+    /// order; empty text: one it cannot name.
+    star: HashMap<String, Vec<String>>,
+    /// `__all__` of the modules where it is a literal list; `None` where it
+    /// is made in another way.
+    all: HashMap<String, Option<Vec<String>>>,
     /// Imports inside functions and class bodies: (module, target).
     inner_imports: Vec<(String, String)>,
     /// Module -> names bound by imports anywhere in it.
@@ -4900,7 +5243,17 @@ impl ModuleBindings {
                             && self.depth == 0
                             && f.names.iter().any(|a| a.name.id.as_str() == "*")
                         {
-                            self.out.star.insert(self.module.to_owned());
+                            let from = enums::absolute(
+                                self.module,
+                                self.package,
+                                f.level,
+                                f.module.as_ref().map(|x| x.id.as_str()),
+                            );
+                            self.out
+                                .star
+                                .entry(self.module.to_owned())
+                                .or_default()
+                                .push(from.unwrap_or_default());
                         }
                         for (local, target) in
                             enums::import_aliases(self.module, self.package, stmt)
@@ -4971,8 +5324,72 @@ impl ModuleBindings {
                 out: &mut out,
             };
             scan.visit_body(&m.ast.body);
+            if out
+                .bindings
+                .contains_key(&(name.clone(), "__all__".to_owned()))
+            {
+                out.all.insert(name.clone(), enums::literal_all(m));
+            }
         }
         out
+    }
+
+    /// What a name a module does not bind itself refers to when it has
+    /// `from m import *`.
+    fn starred(
+        &self,
+        module: &str,
+        name: &str,
+        modules: &BTreeMap<String, ParsedModule>,
+        depth: usize,
+    ) -> NameTarget {
+        let mut elsewhere = None;
+        for from in self.star.get(module).into_iter().flatten().rev() {
+            if !modules.contains_key(from) {
+                if from.is_empty() {
+                    return NameTarget::Unknown;
+                }
+                elsewhere.get_or_insert(from);
+                continue;
+            }
+            let public = match self.all.get(from) {
+                Some(Some(all)) => all.iter().any(|n| n == name),
+                Some(None) => return NameTarget::Unknown,
+                None => !name.starts_with('_'),
+            };
+            if !public || depth >= 8 {
+                if depth >= 8 {
+                    return NameTarget::Unknown;
+                }
+                continue;
+            }
+            let found = if self.bindings.contains_key(&(from.clone(), name.to_owned())) {
+                self.resolve(from, name, modules, depth + 1)
+            } else if modules.contains_key(&format!("{from}.{name}")) {
+                // A submodule the package imports somewhere.
+                NameTarget::Unknown
+            } else if self.star.contains_key(from) {
+                match self.starred(from, name, modules, depth + 1) {
+                    // Not one of its names.
+                    NameTarget::Other => continue,
+                    found => found,
+                }
+            } else {
+                continue;
+            };
+            // A module outside the analyzed code imported later may have
+            // the name too.
+            return match elsewhere {
+                Some(_) => NameTarget::Unknown,
+                None => found,
+            };
+        }
+        match elsewhere {
+            Some(from) if !eval::PY_BUILTIN_NAMES.contains(&name) => {
+                NameTarget::Symbol(format!("{from}.{name}"))
+            }
+            _ => NameTarget::Other,
+        }
     }
 
     /// What `name` read in `module` (outside any function that binds it)
@@ -5003,7 +5420,7 @@ impl ModuleBindings {
                 }
                 found.map_or(NameTarget::Unknown, NameTarget::Symbol)
             }
-            None if self.star.contains(module) => NameTarget::Unknown,
+            None if self.star.contains_key(module) => self.starred(module, name, modules, depth),
             None if eval::PY_BUILTIN_NAMES.contains(&name) => NameTarget::Other,
             None => NameTarget::Symbol(format!("{module}.{name}")),
         }
@@ -5256,7 +5673,7 @@ fn name_sites(
                 }
                 Expr::Call(c) => match c.func.as_ref() {
                     Expr::Name(f) => match f.id.as_str() {
-                        "globals" => {
+                        "globals" | "eval" | "exec" => {
                             self.out.dynamic_modules.insert(self.module.to_owned());
                         }
                         "vars" if c.arguments.args.is_empty() => {

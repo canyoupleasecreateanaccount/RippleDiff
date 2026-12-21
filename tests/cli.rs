@@ -10930,6 +10930,159 @@ fn only_attribute_writes_of_changed_values_make_flow_partial() {
     );
 }
 
+/// A write into an attribute of an object whose class is known (`m:
+/// Meter`, `g = Gauge()`) is followed to the reads from instances of that
+/// class: reads of the same name from instances of unrelated classes do not
+/// count as its readers, so a common name does not leave it unfollowed.
+#[test]
+fn attribute_writes_follow_reads_narrowed_by_the_class_of_the_object() {
+    let src = |k: i32, typed: bool| {
+        let mut s = format!(
+            "from dataclasses import dataclass\n\n\ndef rate(n):\n    return n + {k}\n\n\n\
+             @dataclass\nclass Meter:\n    value: int = 0\n\n\n\
+             @dataclass\nclass Gauge:\n    value: int = 0\n\n\n\
+             def update(m: Meter, n):\n    m.value = rate(n)\n\n\n\
+             def show(m: Meter):\n    return m.value * 2\n\n\n"
+        );
+        for i in 0..24 {
+            if typed && i % 2 == 0 {
+                s.push_str(&format!(
+                    "def gauge{i}(g: Gauge):\n    return g.value + {i}\n\n\n"
+                ));
+            } else if typed {
+                s.push_str(&format!(
+                    "def gauge{i}(n):\n    g = Gauge()\n    g.value = n\n    return g.value + {i}\n\n\n"
+                ));
+            } else {
+                s.push_str(&format!("def gauge{i}(g):\n    return g.value + {i}\n\n\n"));
+            }
+        }
+        s
+    };
+    let completeness = |typed: bool| {
+        let repo = scenario_repo(&src(1, typed), &src(2, typed));
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(out.path())["completeness"].clone()
+    };
+    let c = completeness(true);
+    assert_eq!(c["static_status"], "complete", "{c}");
+    // Objects of no known class: every read of `value` may read the write.
+    let c = completeness(false);
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(
+        c["reasons"]
+            .to_string()
+            .contains("to attributes read through many other objects"),
+        "{c}"
+    );
+}
+
+/// Whether the static flow of a change to `rate` (`n + 1` to `n + 2`) in
+/// a one-module repository is followed completely, and the reasons.
+fn rate_change_completeness(src: &str) -> Value {
+    let repo = scenario_repo(src, &src.replace("n + 1", "n + 2"));
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    report(out.path())["completeness"].clone()
+}
+
+/// A container given to a function of the analyzed code (`count(d)`)
+/// stays the function's own when that function keeps no reference to it:
+/// a later write into it is followed. A function that keeps it (`SEEN.
+/// append(d)`), or a coroutine that is not awaited before the write (it
+/// may run later), leaves the write unfollowed.
+#[test]
+fn writes_into_containers_given_to_calls_that_keep_none_are_followed() {
+    let src = |body: &str| {
+        format!(
+            "SEEN = []\n\n\ndef rate(n):\n    return n + 1\n\n\n\
+             def count(d):\n    return len(d)\n\n\n\
+             def keep(d):\n    SEEN.append(d)\n\n\n\
+             async def look(d):\n    return len(d)\n\n\n\
+             async def build(n):\n    d = {{\"a\": 1}}\n{body}    d[\"x\"] = rate(n)\n    return d\n"
+        )
+    };
+    for (body, complete) in [
+        ("    count(d)\n", true),
+        ("    await look(d)\n", true),
+        ("    keep(d)\n", false),
+        ("    c = look(d)\n    await c\n", false),
+    ] {
+        let c = rate_change_completeness(&src(body));
+        let want = if complete { "complete" } else { "partial" };
+        assert_eq!(c["static_status"], want, "{body}{c}");
+    }
+}
+
+/// What makes a container the function's own is read finer: an item
+/// that is a plain value (`len(...)`, a joined string), names bound from
+/// a tuple of new containers (`rows, conf = [], {...}`), and containers
+/// only iterated over (`next(... for ...)`, `enumerate(items)`).
+#[test]
+fn writes_into_own_containers_after_plain_values_tuples_and_iteration_are_followed() {
+    let src = "def rate(n):\n    return n + 1\n\n\n\
+               def build(n, items):\n    out = {\"sub\": {\"v\": 0}}\n    out[\"count\"] = len(items)\n    \
+               out[\"name\"] = \",\".join(items).strip()\n    out[\"sub\"][\"v\"] = rate(n)\n    return out\n\n\n\
+               def pair(n):\n    rows, conf = [], {\"a\": {}}\n    conf[\"a\"][\"v\"] = rate(n)\n    rows.append(1)\n    \
+               return rows, conf\n\n\n\
+               def first(n):\n    items = {\"a\": 0, \"b\": 1}\n    k = next(k for k, v in items.items() if v)\n    \
+               items[k] = rate(n)\n    return items\n\n\n\
+               def walk(n):\n    items = [0, 1]\n    total = 0\n    for i, v in enumerate(items):\n        \
+               total += v + i\n    items[0] = rate(n)\n    return items, total\n";
+    let c = rate_change_completeness(src);
+    assert_eq!(c["static_status"], "complete", "{c}");
+}
+
+/// `for row in rows: row[k] = v` on a container the function made is a
+/// write into an item of it, followed as `rows[i][k] = v`, unless the
+/// items may be held elsewhere (`SEEN.append(row)`, another loop that
+/// keeps them).
+#[test]
+fn writes_through_the_target_of_a_loop_over_an_own_container_are_followed() {
+    let src = |body: &str| {
+        format!(
+            "SEEN = []\n\n\ndef rate(n):\n    return n + 1\n\n\n\
+             def build(n):\n    rows = [{{\"a\": i}} for i in range(3)]\n{body}    return rows\n"
+        )
+    };
+    for (body, complete) in [
+        ("    for row in rows:\n        row[\"r\"] = rate(n)\n", true),
+        (
+            "    for i, row in enumerate(rows):\n        row[\"r\"] = rate(n) + i\n",
+            true,
+        ),
+        (
+            "    for row in rows:\n        row[\"r\"] = rate(n)\n        SEEN.append(row)\n",
+            false,
+        ),
+        (
+            "    for row in rows:\n        row[\"r\"] = rate(n)\n    for other in rows:\n        SEEN.append(other)\n",
+            false,
+        ),
+    ] {
+        let c = rate_change_completeness(&src(body));
+        let want = if complete { "complete" } else { "partial" };
+        assert_eq!(c["static_status"], want, "{body}{c}");
+    }
+    let c = rate_change_completeness(
+        "def rate(n):\n    return n + 1\n\n\n\
+         def build(n):\n    rows = {\"x\": {\"a\": 1}}\n    for key, row in rows.items():\n        \
+         row[\"r\"] = rate(n)\n    return rows\n",
+    );
+    assert_eq!(c["static_status"], "complete", "{c}");
+}
+
 /// Tests, examples, docs and benchmarks are outside the scope, as for
 /// Explore: an unresolved call there or one that can only call a function
 /// of them, a test file that cannot be analyzed, and a write of a changed

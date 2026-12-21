@@ -37,6 +37,10 @@ pub struct Sharing {
     /// keep a reference to (`row = d[k]`, `f(d[k])`). A write into such an
     /// object is seen through that reference too, even before the write.
     pub refs: HashMap<String, usize>,
+    /// The same for the references `for` loops over the name keep in
+    /// their targets (`for row in rows`), with the loops (by the offset of
+    /// the target).
+    pub loop_refs: HashMap<String, (usize, std::collections::BTreeSet<u32>)>,
 }
 
 impl Sharing {
@@ -51,6 +55,19 @@ impl Sharing {
     pub fn local_ok(&self, name: &str, depth: usize) -> bool {
         self.names.get(name).is_none_or(|d| *d > depth)
             && self.refs.get(name).is_none_or(|d| *d > depth)
+            && self.loop_refs.get(name).is_none_or(|(d, _)| *d > depth)
+    }
+
+    /// The same for a write through the target of the one loop over the
+    /// name (`for row in rows: row[k] = v`): that reference is the one
+    /// written through.
+    pub fn loop_item_ok(&self, name: &str, depth: usize) -> bool {
+        self.names.get(name).is_none_or(|d| *d > depth)
+            && self.refs.get(name).is_none_or(|d| *d > depth)
+            && self
+                .loop_refs
+                .get(name)
+                .is_none_or(|(d, loops)| *d > depth || loops.len() <= 1)
     }
 
     /// Scan the statements of module bodies (module-level names are
@@ -306,10 +323,12 @@ const COPYING: &[&str] = &[
 /// 1 when it is a new container whose items may be, `ALL` when every
 /// object in it is new (a literal, an empty container).
 pub fn fresh_depth(e: &Expr) -> usize {
-    if is_literal(e) {
+    if is_literal(e) || scalar(e) {
         return ALL;
     }
     match e {
+        // `sum(rows, [])` makes a new list of the rows' items.
+        Expr::Call(c) if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "sum") => 1,
         Expr::List(_)
         | Expr::Tuple(_)
         | Expr::Set(_)
@@ -393,6 +412,83 @@ pub fn fresh_depth(e: &Expr) -> usize {
     }
 }
 
+/// Builtins that give a number, a string or a bool.
+const SCALAR_CALLS: &[&str] = &[
+    "len",
+    "round",
+    "int",
+    "float",
+    "bool",
+    "str",
+    "repr",
+    "abs",
+    "hash",
+    "id",
+    "ord",
+    "chr",
+    "format",
+    "ascii",
+    "isinstance",
+    "issubclass",
+    "callable",
+    "hasattr",
+    "any",
+    "all",
+];
+
+/// Methods of strings and dates that give a string, a number or a bool.
+const SCALAR_METHODS: &[&str] = &[
+    "join",
+    "format",
+    "strip",
+    "lstrip",
+    "rstrip",
+    "lower",
+    "upper",
+    "title",
+    "capitalize",
+    "casefold",
+    "startswith",
+    "endswith",
+    "isdigit",
+    "isalpha",
+    "isalnum",
+    "isspace",
+    "encode",
+    "decode",
+    "hexdigest",
+    "isoformat",
+    "strftime",
+    "total_seconds",
+];
+
+/// A value that is a number, a string or a bool whatever its operands
+/// are (or a new array of numbers): no code can put objects in it.
+fn scalar(e: &Expr) -> bool {
+    use ruff_python_ast::UnaryOp;
+    match e {
+        Expr::Compare(_) | Expr::FString(_) => true,
+        Expr::UnaryOp(u) => u.op == UnaryOp::Not || scalar(&u.operand),
+        // `a and b` gives one of them.
+        Expr::BoolOp(b) => b.values.iter().all(|v| is_literal(v) || scalar(v)),
+        Expr::BinOp(b) => match b.op {
+            // `[x] + items`, `a | b` (dicts), `[row] * n` hold the operands'
+            // items.
+            Operator::Add => [&b.left, &b.right].iter().any(|o| {
+                matches!(o.as_ref(), Expr::StringLiteral(_) | Expr::NumberLiteral(_)) || scalar(o)
+            }),
+            Operator::BitOr | Operator::Mult => false,
+            _ => true,
+        },
+        Expr::Call(c) => match c.func.as_ref() {
+            Expr::Name(n) => SCALAR_CALLS.contains(&n.id.as_str()),
+            Expr::Attribute(a) => SCALAR_METHODS.contains(&a.attr.as_str()),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// How deep the items of a display or comprehension are new (`ALL` for a
 /// literal, whose items are new or immutable).
 fn items_depth(e: &Expr) -> usize {
@@ -426,6 +522,8 @@ struct Scan {
     grew: bool,
     /// Record depths (the last pass); earlier passes only find aliases.
     record: bool,
+    /// The target offset of the `for` loop whose aliases are being made.
+    loop_target: Option<u32>,
     out: Sharing,
 }
 
@@ -437,6 +535,7 @@ impl Scan {
             aliases: HashMap::new(),
             grew: false,
             record: false,
+            loop_target: None,
             out: Sharing::default(),
         }
     }
@@ -554,6 +653,16 @@ impl Scan {
             return;
         }
         if let Root::Name(n) = root {
+            if let Some(at) = self.loop_target {
+                let (d, loops) = self
+                    .out
+                    .loop_refs
+                    .entry(n.clone())
+                    .or_insert((depth, Default::default()));
+                *d = (*d).min(depth);
+                loops.insert(at);
+                return;
+            }
             let d = self.out.refs.entry(n.clone()).or_insert(depth);
             *d = (*d).min(depth);
         }
@@ -615,6 +724,15 @@ impl Scan {
     /// The names a loop or comprehension target binds hold items of what
     /// `iter` gives (also through `enumerate`, `zip`, `sorted`, ...).
     fn alias_items(&mut self, target: &Expr, iter: &Expr) {
+        // `for i, row in enumerate(rows)`: the index is a number.
+        if let (Expr::Tuple(t), Expr::Call(c)) = (target, iter)
+            && let (Expr::Name(f), [_, item], Some(rows)) =
+                (c.func.as_ref(), t.elts.as_slice(), c.arguments.args.first())
+            && f.id.as_str() == "enumerate"
+            && !matches!(rows, Expr::Starred(_))
+        {
+            return self.alias_items(item, rows);
+        }
         let sources: Vec<&Expr> = match iter {
             Expr::Call(c) if matches!(c.func.as_ref(), Expr::Name(n) if COPYING.contains(&n.id.as_str())) => {
                 c.arguments.args.iter().collect()
@@ -745,9 +863,18 @@ impl<'a> Visitor<'a> for Scan {
                     self.escape(&a.value);
                 }
                 for t in &a.targets {
-                    match t {
-                        Expr::Tuple(_) | Expr::List(_) => self.store(t, None),
-                        t => self.store(t, Some(&a.value)),
+                    match (t, a.value.as_ref()) {
+                        // `rows, seen = [], {}`: each name its own value.
+                        (Expr::Tuple(t), Expr::Tuple(v))
+                            if t.elts.len() == v.elts.len()
+                                && !t.elts.iter().any(|e| matches!(e, Expr::Starred(_))) =>
+                        {
+                            for (t, v) in t.elts.iter().zip(&v.elts) {
+                                self.store(t, Some(v));
+                            }
+                        }
+                        (Expr::Tuple(_) | Expr::List(_), _) => self.store(t, None),
+                        (t, v) => self.store(t, Some(v)),
                     }
                 }
                 walk_stmt(self, stmt);
@@ -777,9 +904,23 @@ impl<'a> Visitor<'a> for Scan {
                 walk_stmt(self, stmt);
             }
             Stmt::For(f) => {
+                self.loop_target = Some(f.target.range().start().to_u32());
                 self.alias_items(&f.target, &f.iter);
+                // `enumerate(rows)`: the references to the items it gives
+                // are the loop's.
+                let copying = matches!(f.iter.as_ref(), Expr::Call(c)
+                    if matches!(c.func.as_ref(), Expr::Name(n) if COPYING.contains(&n.id.as_str()))
+                        && c.arguments.keywords.is_empty()
+                        && c.arguments.args.iter().all(|a| matches!(a, Expr::Name(_))));
+                if !copying {
+                    self.loop_target = None;
+                }
+                self.visit_expr(&f.iter);
+                self.loop_target = None;
                 self.store(&f.target, None);
-                walk_stmt(self, stmt);
+                self.visit_expr(&f.target);
+                self.visit_body(&f.body);
+                self.visit_body(&f.orelse);
             }
             Stmt::With(w) => {
                 for i in &w.items {

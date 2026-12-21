@@ -129,6 +129,15 @@ pub struct FunctionFlow {
     /// (see `fresh_return`); otherwise the flow stops at them, as at
     /// `escapes`.
     pub held_writes: Vec<HeldWrite>,
+    /// Escapes written into a container a reference to which was given only
+    /// to calls (`f(d); d[k] = v`), with the write and those calls (`call
+    /// id\tslot\tawaited`): followed when no callee keeps one (see
+    /// `param_keeps`).
+    pub kept_escapes: Vec<(String, String, BTreeSet<String>)>,
+    /// Parameter nodes, each with the calls (as in `kept_escapes`) it is
+    /// given to when only they may keep a reference to its object after
+    /// the function returns, or `None` when other code may.
+    pub param_keeps: Vec<(String, Option<BTreeSet<String>>)>,
     /// Reads of names that are not local to the function (module-level
     /// names, or names of an enclosing function in a nested one).
     pub global_reads: Vec<GlobalRead>,
@@ -235,6 +244,9 @@ pub struct SelfWrite {
     /// the object itself (`self.items[k] = v`), 1 for an item or attribute
     /// of it (`self.items[k][j] = v`), and so on.
     pub depth: usize,
+    /// Written through another object whose class is known (`x.total = v`
+    /// after `x = Totals()`, or with `x: Totals`): that class, as written.
+    pub receiver: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -247,6 +259,9 @@ pub struct AttrRead {
     /// The node that uses the value read, with the argument slot.
     pub consumer: Option<String>,
     pub slot: Option<String>,
+    /// The class the object read from is an instance of, as written where
+    /// the name was bound (see `annotated_class`, `constructed_class`).
+    pub receiver: Option<String>,
 }
 
 /// The attribute of a read by computed name (`vars(x)`, `getattr(x, name)`):
@@ -411,6 +426,84 @@ pub(super) enum Fresh {
     Array,
 }
 
+/// The class an annotation names, as written (`Foo`, `models.Foo`, also
+/// `Optional[Foo]`, `Foo | None` and `"Foo"`): a name so annotated holds an
+/// instance of it. Whether the text names a class of the analyzed code is
+/// decided with the whole code (see `self_attributes` in the adapter).
+pub(super) fn annotated_class(e: &Expr) -> Option<String> {
+    use ruff_python_ast::Operator;
+    let none = |e: &Expr| matches!(e, Expr::NoneLiteral(_));
+    match e {
+        Expr::Name(_) | Expr::Attribute(_) => Some(super::enums::dotted(e)?.join(".")),
+        Expr::StringLiteral(s) => {
+            let text = s.value.to_str();
+            let part = |p: &str| {
+                p.chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic() || c == '_')
+                    && p.chars().all(|c| c.is_alphanumeric() || c == '_')
+            };
+            text.split('.').all(part).then(|| text.to_owned())
+        }
+        Expr::Subscript(s) if super::enums::dotted(&s.value)?.last() == Some(&"Optional") => {
+            annotated_class(&s.slice)
+        }
+        Expr::BinOp(b) if b.op == Operator::BitOr => match (none(&b.left), none(&b.right)) {
+            (true, false) => annotated_class(&b.right),
+            (false, true) => annotated_class(&b.left),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The container a `for` loop goes over the items of, and the name of
+/// its target that holds an item: `for row in rows` (also `sorted(rows)`,
+/// `reversed(rows)`, `list(rows)`, `rows.values()`), `for i, row in
+/// enumerate(rows)`, `for k, row in rows.items()`.
+fn loop_item_target<'e>(target: &'e Expr, iter: &'e Expr) -> Option<(&'e str, &'e str)> {
+    let name = |e: &'e Expr| match e {
+        Expr::Name(n) => Some(n.id.as_str()),
+        _ => None,
+    };
+    // The item is the whole target, or the second of two names.
+    let (source, pair) = match iter {
+        Expr::Name(n) => (n.id.as_str(), false),
+        Expr::Call(c) if c.arguments.keywords.is_empty() => {
+            match (c.func.as_ref(), c.arguments.args.as_ref()) {
+                (Expr::Name(f), [arg]) => match f.id.as_str() {
+                    "sorted" | "reversed" | "list" => (name(arg)?, false),
+                    "enumerate" => (name(arg)?, true),
+                    _ => return None,
+                },
+                (Expr::Attribute(a), []) => match a.attr.as_str() {
+                    "values" => (name(&a.value)?, false),
+                    "items" => (name(&a.value)?, true),
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let row = match (target, pair) {
+        (Expr::Name(n), false) => n.id.as_str(),
+        (Expr::Tuple(t), true) => match t.elts.as_slice() {
+            [_, e] => name(e)?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((source, row))
+}
+
+/// What a call names (`Foo(...)`, `models.Foo(...)`), as written: the class
+/// of the object it makes when it names a class.
+fn constructed_class(e: &Expr) -> Option<String> {
+    let Expr::Call(c) = e else { return None };
+    Some(super::enums::dotted(&c.func)?.join("."))
+}
+
 pub(super) fn fresh_kind(e: &Expr) -> Option<Fresh> {
     use ruff_python_ast::Operator;
     match e {
@@ -502,11 +595,77 @@ enum Use<'e> {
     Keep,
     /// An item is read (`d[k]`).
     Item,
-    /// A method is called (`d.get(k)`); whether the result is used up.
-    Method(&'e str, bool),
+    /// A method is called (`d.get(k)`); whether the result is used up, and
+    /// the call (the object is its receiver).
+    Method(&'e str, bool, CallArg<'e>),
     /// An attribute is read without a call.
     Attr(&'e str),
+    /// The object is given to a call as an argument: the callee may keep a
+    /// reference to it.
+    Arg(CallArg<'e>),
 }
+
+/// An argument of a call: the call expression's range, the argument
+/// (`args[0]`, `kw:x`, `receiver`), and whether the call is awaited right
+/// away (a coroutine not awaited holds its arguments).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CallArg<'e> {
+    call: TextRange,
+    slot: Slot<'e>,
+    awaited: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot<'e> {
+    Pos(usize),
+    Kw(&'e str),
+    Receiver,
+}
+
+impl Slot<'_> {
+    /// As in the slots of call nodes (see `FlowNode::args`).
+    fn name(&self) -> String {
+        match self {
+            Slot::Pos(i) => format!("args[{i}]"),
+            Slot::Kw(k) => format!("kw:{k}"),
+            Slot::Receiver => "receiver".into(),
+        }
+    }
+}
+
+/// A cause of a kept mark (see `kept_key`) other than a call of the
+/// analyzed code (`call id\tslot\tawaited`).
+const KEPT_ELSEWHERE: &str = "*";
+
+/// Methods that store their arguments in their receiver (`out.append(d)`):
+/// a reference to them is kept, whatever the receiver is.
+const STORING_METHODS: &[&str] = &[
+    "append",
+    "appendleft",
+    "add",
+    "insert",
+    "extend",
+    "extendleft",
+    "update",
+    "setdefault",
+    "put",
+    "put_nowait",
+    "push",
+    "__setitem__",
+];
+
+/// Logging methods: they format their arguments and keep no reference to
+/// them.
+const LOG_METHODS: &[&str] = &[
+    "debug",
+    "info",
+    "warning",
+    "warn",
+    "error",
+    "exception",
+    "critical",
+    "log",
+];
 
 /// Builtins that read their arguments without keeping them.
 const PURE_BUILTINS: &[&str] = &[
@@ -541,6 +700,10 @@ const PURE_BUILTINS: &[&str] = &[
     "callable",
     "bytes",
 ];
+
+/// Builtins that give an iterator over their arguments: used up where it
+/// is made (a loop, `list(...)`), they keep no reference to them.
+const LAZY_WRAPPERS: &[&str] = &["enumerate", "zip", "reversed", "iter", "map", "filter"];
 
 /// Methods of dicts, lists, sets and their `collections` relatives that
 /// keep no reference to the container (views excepted, see `VIEWS`).
@@ -618,33 +781,11 @@ fn name_uses<'e>(expr: &'e Expr, ctx: Ctx, out: &mut Vec<(&'e str, Use<'e>)>) {
             Expr::Name(n) => out.push((n.id.as_str(), Use::Attr(a.attr.as_str()))),
             v => name_uses(v, Ctx::Value, out),
         },
-        Expr::Call(c) => {
-            let consumed = match c.func.as_ref() {
-                Expr::Attribute(a) => {
-                    match a.value.as_ref() {
-                        Expr::Name(n) => out.push((
-                            n.id.as_str(),
-                            Use::Method(a.attr.as_str(), ctx != Ctx::Value),
-                        )),
-                        v => name_uses(v, Ctx::Value, out),
-                    }
-                    // `", ".join(parts)` uses its argument up.
-                    a.attr.as_str() == "join" && matches!(a.value.as_ref(), Expr::StringLiteral(_))
-                }
-                Expr::Name(f) => PURE_BUILTINS.contains(&f.id.as_str()),
-                f => {
-                    name_uses(f, Ctx::Value, out);
-                    false
-                }
-            };
-            let actx = if consumed { Ctx::Consumed } else { Ctx::Value };
-            for a in &c.arguments.args {
-                name_uses(a, actx, out);
-            }
-            for k in &c.arguments.keywords {
-                name_uses(&k.value, actx, out);
-            }
-        }
+        Expr::Call(c) => call_uses(c, ctx, false, out),
+        Expr::Await(a) => match a.value.as_ref() {
+            Expr::Call(c) => call_uses(c, ctx, true, out),
+            v => name_uses(v, ctx, out),
+        },
         Expr::Compare(c) => {
             for e in &c.operands {
                 name_uses(e, Ctx::Consumed, out);
@@ -698,6 +839,151 @@ fn name_uses<'e>(expr: &'e Expr, ctx: Ctx, out: &mut Vec<(&'e str, Use<'e>)>) {
         _ => {
             for c in child_exprs(expr) {
                 name_uses(c, Ctx::Value, out);
+            }
+        }
+    }
+}
+
+/// The uses of names in a call (see `name_uses`), awaited right away or not.
+fn call_uses<'e>(
+    c: &'e ruff_python_ast::ExprCall,
+    ctx: Ctx,
+    awaited: bool,
+    out: &mut Vec<(&'e str, Use<'e>)>,
+) {
+    let at = |slot| CallArg {
+        call: c.range(),
+        slot,
+        awaited,
+    };
+    let consumed = match c.func.as_ref() {
+        Expr::Attribute(a) => {
+            match a.value.as_ref() {
+                Expr::Name(n) => out.push((
+                    n.id.as_str(),
+                    Use::Method(a.attr.as_str(), ctx != Ctx::Value, at(Slot::Receiver)),
+                )),
+                v => name_uses(v, Ctx::Value, out),
+            }
+            // `", ".join(parts)` uses its argument up, and `log.info("%s",
+            // d)` formats it.
+            (a.attr.as_str() == "join" && matches!(a.value.as_ref(), Expr::StringLiteral(_)))
+                || (LOG_METHODS.contains(&a.attr.as_str())
+                    && super::enums::dotted(&a.value).is_some_and(|parts| {
+                        parts.last().is_some_and(|r| {
+                            let r = r.to_ascii_lowercase();
+                            r == "logging" || r.ends_with("log") || r.ends_with("logger")
+                        })
+                    }))
+        }
+        Expr::Name(f) => {
+            PURE_BUILTINS.contains(&f.id.as_str())
+                // `for i, x in enumerate(items)`: an iterator over the
+                // argument, used up here.
+                || (ctx != Ctx::Value && LAZY_WRAPPERS.contains(&f.id.as_str()))
+        }
+        f => {
+            name_uses(f, Ctx::Value, out);
+            false
+        }
+    };
+    let actx = if consumed { Ctx::Consumed } else { Ctx::Value };
+    let storing =
+        matches!(c.func.as_ref(), Expr::Attribute(a) if STORING_METHODS.contains(&a.attr.as_str()));
+    // `next(k for k, v in d.items() if v)`, `next(it)`: the iterator is
+    // used here and not kept (a default is given back).
+    let next = matches!(c.func.as_ref(), Expr::Name(f) if f.id.as_str() == "next");
+    let mut starred = false;
+    for (i, a) in c.arguments.args.iter().enumerate() {
+        let ctx = if next && i == 0 { Ctx::Consumed } else { actx };
+        starred |= matches!(a, Expr::Starred(_));
+        match a {
+            // After `*xs` the position of an argument is not known.
+            Expr::Name(n) if ctx == Ctx::Value && !starred && n.ctx == ExprContext::Load => {
+                let u = if storing {
+                    Use::Keep
+                } else {
+                    Use::Arg(at(Slot::Pos(i)))
+                };
+                out.push((n.id.as_str(), u))
+            }
+            a => name_uses(a, ctx, out),
+        }
+    }
+    for k in &c.arguments.keywords {
+        match (&k.arg, &k.value) {
+            (Some(kw), Expr::Name(n)) if actx == Ctx::Value && n.ctx == ExprContext::Load => {
+                let u = if storing {
+                    Use::Keep
+                } else {
+                    Use::Arg(at(Slot::Kw(kw.as_str())))
+                };
+                out.push((n.id.as_str(), u))
+            }
+            (_, v) => name_uses(v, actx, out),
+        }
+    }
+}
+
+/// The uses of names in a statement's own expressions (see `name_uses`):
+/// its value, test, iterable, context managers; the objects and keys an
+/// assignment target reads.
+fn statement_uses<'s>(stmt: &'s Stmt, uses: &mut Vec<(&'s str, Use<'s>)>) {
+    match stmt {
+        Stmt::If(i) => name_uses(&i.test, Ctx::Test, uses),
+        Stmt::While(w) => name_uses(&w.test, Ctx::Test, uses),
+        Stmt::Assert(a) => {
+            name_uses(&a.test, Ctx::Test, uses);
+            if let Some(m) = &a.msg {
+                name_uses(m, Ctx::Value, uses);
+            }
+        }
+        Stmt::For(f) => name_uses(&f.iter, Ctx::Consumed, uses),
+        Stmt::Assign(a) => {
+            name_uses(&a.value, Ctx::Value, uses);
+            for t in &a.targets {
+                target_uses(t, uses);
+            }
+        }
+        Stmt::AnnAssign(a) => {
+            if let Some(v) = &a.value {
+                name_uses(v, Ctx::Value, uses);
+            }
+            target_uses(&a.target, uses);
+        }
+        Stmt::AugAssign(a) => {
+            name_uses(&a.value, Ctx::Value, uses);
+            target_uses(&a.target, uses);
+        }
+        Stmt::Delete(_) => {}
+        Stmt::FunctionDef(f) => {
+            for d in &f.decorator_list {
+                name_uses(&d.expression, Ctx::Value, uses);
+            }
+            for p in f.parameters.iter_non_variadic_params() {
+                if let Some(d) = &p.default {
+                    name_uses(d, Ctx::Value, uses);
+                }
+            }
+        }
+        Stmt::ClassDef(c) => {
+            for d in &c.decorator_list {
+                name_uses(&d.expression, Ctx::Value, uses);
+            }
+            if let Some(a) = &c.arguments {
+                for e in a.args.iter().chain(a.keywords.iter().map(|k| &k.value)) {
+                    name_uses(e, Ctx::Value, uses);
+                }
+            }
+        }
+        Stmt::Raise(r) => {
+            for e in r.exc.iter().chain(r.cause.iter()) {
+                name_uses(e, Ctx::Value, uses);
+            }
+        }
+        _ => {
+            for e in own_exprs(stmt) {
+                name_uses(e, Ctx::Value, uses);
             }
         }
     }
@@ -1087,6 +1373,15 @@ struct Builder<'a> {
     literals: BTreeSet<String>,
     /// Names whose reads are `closure_reads`.
     closure_names: BTreeSet<String>,
+    /// Definitions of names that hold an instance of a class, with the
+    /// class as written (see `annotated_class`, `constructed_class`).
+    types: std::collections::HashMap<String, String>,
+    /// Definitions of `for` targets that hold an item of a container named
+    /// by the loop (`for row in rows`), with the name and how deep in it.
+    item_alias: std::collections::HashMap<String, (String, usize)>,
+    /// Values that escape for another reason than a container given only
+    /// to calls (see `FunctionFlow::kept_escapes`).
+    other_escapes: std::collections::HashSet<String>,
 }
 
 /// Outcome of a block: the state at its normal end (`None` if every path
@@ -1337,6 +1632,7 @@ impl<'a> Builder<'a> {
                             offset: a.range().start().to_u32(),
                             consumer: Some(id.clone()),
                             slot: Some("func".into()),
+                            receiver: self.receiver_class(&a.value, state),
                         });
                         self.uses(&a.value, Some(&id), Some("receiver".into()), state)
                     }
@@ -1357,6 +1653,7 @@ impl<'a> Builder<'a> {
                         offset: expr.range().start().to_u32(),
                         consumer: Some(id.clone()),
                         slot: None,
+                        receiver: self.receiver_class(object, state),
                     });
                 }
                 if let Expr::Name(f) = call.func.as_ref() {
@@ -1372,6 +1669,7 @@ impl<'a> Builder<'a> {
                             offset: expr.range().start().to_u32(),
                             consumer: Some(id.clone()),
                             slot: None,
+                            receiver: None,
                         });
                     }
                 }
@@ -1413,6 +1711,7 @@ impl<'a> Builder<'a> {
                     offset: a.range().start().to_u32(),
                     consumer: consumer.map(str::to_owned),
                     slot: slot.clone(),
+                    receiver: self.receiver_class(&a.value, state),
                 });
                 self.uses(&a.value, consumer, slot, state);
             }
@@ -1538,6 +1837,7 @@ impl<'a> Builder<'a> {
                         via_self: true,
                         param: None,
                         depth,
+                        receiver: self.first_param_class(),
                     });
                     return;
                 }
@@ -1560,7 +1860,31 @@ impl<'a> Builder<'a> {
                         }
                         _ => false,
                     };
-                if !self.container_write(target, object, &values, &reads, state) && !local_nested {
+                // `for row in rows: row[k] = v`: as `rows[i][k] = v`.
+                let loop_item = matches!(target, Expr::Subscript(_))
+                    .then(|| self.loop_item(object, state))
+                    .flatten();
+                if let Some((rows, alias)) = &loop_item {
+                    let w = self.expr_node(target, self.snippet(target.range()));
+                    self.def_use(node, &w, None);
+                    for r in &reads {
+                        self.uses(r, Some(&w), None, state);
+                    }
+                    if let Some(k) = self.own_container(rows, state) {
+                        self.containers.insert(w.clone(), k);
+                    }
+                    self.item_alias.insert(w.clone(), alias.clone());
+                    let row = base_name(object).map(|(n, _)| n.to_owned());
+                    for n in std::iter::once(rows.as_str()).chain(row.as_deref()) {
+                        if let Some(defs) = state.get_mut(n) {
+                            defs.insert(w.clone());
+                        }
+                    }
+                }
+                if loop_item.is_none()
+                    && !self.container_write(target, object, &values, &reads, state)
+                    && !local_nested
+                {
                     // An attribute of another object (`state.total = v`), or
                     // the object one holds (`cfg.items[k] = v`) or an object
                     // in it (`cfg.items[k][j] = v`): whether the reads of the
@@ -1622,6 +1946,16 @@ impl<'a> Builder<'a> {
                         },
                         _ => None,
                     };
+                    // `x.total = v` or `x.items[k] = v` on an instance of a
+                    // known class.
+                    let receiver = match target {
+                        Expr::Attribute(a) => self.receiver_class(&a.value, state),
+                        Expr::Subscript(s) if !via_self => match s.value.as_ref() {
+                            Expr::Attribute(a) => self.receiver_class(&a.value, state),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
                     match (named, global) {
                         (Some((attr, into, depth)), _) => self.flow.self_writes.push(SelfWrite {
                             attr,
@@ -1631,6 +1965,7 @@ impl<'a> Builder<'a> {
                             via_self,
                             param,
                             depth,
+                            receiver,
                         }),
                         (None, Some((name, depth))) => {
                             let w = self.expr_node(target, self.snippet(target.range()));
@@ -1650,6 +1985,7 @@ impl<'a> Builder<'a> {
                         (None, None) => {
                             self.flow.incomplete.insert(ATTRIBUTE_WRITE.into());
                             self.flow.escapes.insert(node.to_owned());
+                            self.other_escapes.insert(node.to_owned());
                         }
                     }
                 }
@@ -1673,6 +2009,55 @@ impl<'a> Builder<'a> {
             && state
                 .get(first)
                 .is_some_and(|d| d.len() == 1 && d.contains(id))
+    }
+
+    /// The class (as written) of the instance `e` gives, when it is a name
+    /// every definition of which here holds an instance of that class.
+    fn receiver_class(&self, e: &Expr, state: &State) -> Option<String> {
+        let Expr::Name(n) = e else { return None };
+        if self.outer.contains(n.id.as_str()) {
+            return None;
+        }
+        let mut found: Option<&String> = None;
+        for d in state.get(n.id.as_str())? {
+            let t = self.types.get(d)?;
+            match found {
+                Some(f) if f != t => return None,
+                _ => found = Some(t),
+            }
+        }
+        found.cloned()
+    }
+
+    /// `row` (or `row[k]`) where every definition of `row` is the target
+    /// of a loop over a container the function made and no other code
+    /// holds (`for row in rows`): the container's name and the alias.
+    fn loop_item(&self, object: &Expr, state: &State) -> Option<(String, (String, usize))> {
+        let (name, depth) = name_chain(object)?;
+        if self.outer.contains(name) || self.captured.contains(name) {
+            return None;
+        }
+        let mut found: Option<&(String, usize)> = None;
+        for d in state.get(name)? {
+            let a = self.item_alias.get(d)?;
+            match found {
+                Some(f) if f != a => return None,
+                _ => found = Some(a),
+            }
+        }
+        let (rows, d) = found?;
+        (rows != name
+            && self.own_container(rows, state).is_some()
+            && self.params_of(rows, state).is_empty()
+            && self.items.loop_item_ok(rows, d + depth))
+        .then(|| (rows.clone(), (rows.clone(), *d)))
+    }
+
+    /// The class (as written) the first parameter is annotated with
+    /// (`def update(m: Meter, n)`): for writes through it (see `is_self`).
+    fn first_param_class(&self) -> Option<String> {
+        let (_, id, _) = self.flow.params.first()?;
+        self.types.get(id).cloned()
     }
 
     /// `e` is the first parameter, or a display or starred value with it.
@@ -1728,10 +2113,15 @@ impl<'a> Builder<'a> {
     /// that reaches is a container made in this function and no reference
     /// to it may have been kept elsewhere.
     fn own_container(&self, name: &str, state: &State) -> Option<Fresh> {
-        if self.outer.contains(name)
-            || self.captured.contains(name)
-            || state.contains_key(&kept_key(name))
-        {
+        if state.contains_key(&kept_key(name)) {
+            return None;
+        }
+        self.container_kind(name, state)
+    }
+
+    /// The same, whether or not a reference may have been kept.
+    fn container_kind(&self, name: &str, state: &State) -> Option<Fresh> {
+        if self.outer.contains(name) || self.captured.contains(name) {
             return None;
         }
         let defs = state.get(name)?;
@@ -1751,10 +2141,15 @@ impl<'a> Builder<'a> {
     /// returned (and nothing kept it since): the container is new if each
     /// call returns a new one (see `FunctionFlow::held_writes`).
     fn call_held(&self, name: &str, state: &State) -> Option<BTreeSet<String>> {
-        if self.outer.contains(name)
-            || self.captured.contains(name)
-            || state.contains_key(&kept_key(name))
-        {
+        if state.contains_key(&kept_key(name)) {
+            return None;
+        }
+        self.calls_held(name, state)
+    }
+
+    /// The same, whether or not a reference may have been kept.
+    fn calls_held(&self, name: &str, state: &State) -> Option<BTreeSet<String>> {
+        if self.outer.contains(name) || self.captured.contains(name) {
             return None;
         }
         let mut calls = BTreeSet::new();
@@ -1926,33 +2321,124 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Mark the names whose container a reference may now be kept to.
+    /// Why a use of a container of kind `kind` may keep a reference to it:
+    /// `KEPT_ELSEWHERE`, or the call it is given to (see `call_cause`).
+    fn kept_cause(&self, u: Use<'_>, kind: Fresh) -> Option<String> {
+        let elsewhere = || Some(KEPT_ELSEWHERE.to_owned());
+        match (u, kind) {
+            (Use::Keep, _) => elsewhere(),
+            (Use::Arg(a), _) => Some(self.call_cause(a)),
+            (Use::Item, k) => (k == Fresh::Array).then(|| KEPT_ELSEWHERE.to_owned()),
+            (Use::Method(m, consumed, a), Fresh::Builtin) => (!(BUILTIN_SAFE.contains(&m)
+                || (consumed && VIEWS.contains(&m))))
+            .then(|| self.call_cause(a)),
+            (Use::Method(m, _, a), Fresh::Array) => {
+                (!ARRAY_SAFE.contains(&m)).then(|| self.call_cause(a))
+            }
+            (Use::Attr(a), Fresh::Array) => (!matches!(a, "shape" | "dtype" | "size" | "ndim"))
+                .then(|| KEPT_ELSEWHERE.to_owned()),
+            (Use::Attr(_), Fresh::Builtin) => elsewhere(),
+        }
+    }
+
+    /// `call id\tslot\tawaited` of a call argument: the call node of the
+    /// call (see `Builder::node`).
+    fn call_cause(&self, a: CallArg<'_>) -> String {
+        let path = self.path(a.call, &|n| matches!(n, AnyNodeRef::ExprCall(_)));
+        format!(
+            "{}:call:{}@{path}\t{}\t{}",
+            self.prefix,
+            self.symbol,
+            a.slot.name(),
+            u8::from(a.awaited)
+        )
+    }
+
+    /// Mark the names whose container a reference may now be kept to, with
+    /// why (see `kept_cause`).
     fn mark_kept(&mut self, uses: Vec<(&str, Use<'_>)>, state: &mut State) {
         for (name, u) in uses {
             let Some(kind) = self
-                .own_container(name, state)
-                .or_else(|| self.call_held(name, state).map(|_| Fresh::Builtin))
+                .container_kind(name, state)
+                .or_else(|| self.calls_held(name, state).map(|_| Fresh::Builtin))
             else {
                 continue;
             };
-            let kept = match (u, kind) {
-                (Use::Keep, _) => true,
-                (Use::Item, k) => k == Fresh::Array,
-                (Use::Method(m, consumed), Fresh::Builtin) => {
-                    !(BUILTIN_SAFE.contains(&m) || (consumed && VIEWS.contains(&m)))
-                }
-                (Use::Method(m, _), Fresh::Array) => !ARRAY_SAFE.contains(&m),
-                (Use::Attr(a), Fresh::Array) => !matches!(a, "shape" | "dtype" | "size" | "ndim"),
-                (Use::Attr(_), Fresh::Builtin) => true,
-            };
-            if kept {
+            if let Some(cause) = self.kept_cause(u, kind) {
                 let key = kept_key(name);
                 if !state.contains_key(&key) {
                     self.marked_now.insert(key.clone());
                 }
-                state.insert(key, BTreeSet::new());
+                state.entry(key).or_default().insert(cause);
             }
         }
+    }
+
+    /// For each parameter, the calls it is given to when only they may keep
+    /// a reference to its object (see `FunctionFlow::param_keeps`): every
+    /// other use reads it (items, attributes, methods that keep nothing,
+    /// iteration, builtins). A generator holds its arguments.
+    fn param_keeps(&self, def: &StmtFunctionDef) -> Vec<(String, Option<BTreeSet<String>>)> {
+        use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+        struct Uses<'s>(Vec<(&'s str, Use<'s>)>);
+        impl<'s> StatementVisitor<'s> for Uses<'s> {
+            fn visit_stmt(&mut self, stmt: &'s Stmt) {
+                statement_uses(stmt, &mut self.0);
+                match stmt {
+                    // Their bodies run elsewhere: names they use are
+                    // captured (see `Builder::captured`).
+                    Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                    Stmt::Match(m) => {
+                        for case in &m.cases {
+                            if let Some(g) = &case.guard {
+                                name_uses(g, Ctx::Test, &mut self.0);
+                            }
+                            self.visit_body(&case.body);
+                        }
+                    }
+                    _ => walk_stmt(self, stmt),
+                }
+            }
+        }
+        let generator = super::eval::is_generator(&def.body);
+        let mut uses = Uses(Vec::new());
+        uses.visit_body(&def.body);
+        self.flow
+            .params
+            .iter()
+            .map(|(name, id, kind)| {
+                let mut calls = Some(BTreeSet::new());
+                if generator
+                    || matches!(kind, ParamKind::VarArgs | ParamKind::VarKwargs)
+                    || self.captured.contains(name)
+                    || self.outer.contains(name)
+                {
+                    calls = None;
+                }
+                for (_, u) in uses.0.iter().filter(|(n, _)| n == name) {
+                    let Some(c) = calls.as_mut() else { break };
+                    // An attribute read gives the attribute's object.
+                    if matches!(u, Use::Attr(_)) {
+                        continue;
+                    }
+                    match self.kept_cause(*u, Fresh::Builtin) {
+                        Some(k) if k == KEPT_ELSEWHERE => calls = None,
+                        Some(k) => {
+                            c.insert(k);
+                        }
+                        None => {}
+                    }
+                }
+                (id.clone(), calls)
+            })
+            .collect()
+    }
+
+    /// The calls (see `call_cause`) a reference to what `name` holds was
+    /// given to, when it was kept only by them.
+    fn kept_by_calls(&self, name: &str, state: &State) -> Option<BTreeSet<String>> {
+        let causes = state.get(&kept_key(name))?;
+        (!causes.is_empty() && !causes.contains(KEPT_ELSEWHERE)).then(|| causes.clone())
     }
 
     /// Mark what a statement's own expressions may keep references to,
@@ -1960,64 +2446,7 @@ impl<'a> Builder<'a> {
     fn mark_statement(&mut self, stmt: &Stmt, state: &mut State) {
         self.marked_now.clear();
         let mut uses = Vec::new();
-        match stmt {
-            Stmt::If(i) => name_uses(&i.test, Ctx::Test, &mut uses),
-            Stmt::While(w) => name_uses(&w.test, Ctx::Test, &mut uses),
-            Stmt::Assert(a) => {
-                name_uses(&a.test, Ctx::Test, &mut uses);
-                if let Some(m) = &a.msg {
-                    name_uses(m, Ctx::Value, &mut uses);
-                }
-            }
-            Stmt::For(f) => name_uses(&f.iter, Ctx::Consumed, &mut uses),
-            Stmt::Assign(a) => {
-                name_uses(&a.value, Ctx::Value, &mut uses);
-                for t in &a.targets {
-                    target_uses(t, &mut uses);
-                }
-            }
-            Stmt::AnnAssign(a) => {
-                if let Some(v) = &a.value {
-                    name_uses(v, Ctx::Value, &mut uses);
-                }
-                target_uses(&a.target, &mut uses);
-            }
-            Stmt::AugAssign(a) => {
-                name_uses(&a.value, Ctx::Value, &mut uses);
-                target_uses(&a.target, &mut uses);
-            }
-            Stmt::Delete(_) => {}
-            Stmt::FunctionDef(f) => {
-                for d in &f.decorator_list {
-                    name_uses(&d.expression, Ctx::Value, &mut uses);
-                }
-                for p in f.parameters.iter_non_variadic_params() {
-                    if let Some(d) = &p.default {
-                        name_uses(d, Ctx::Value, &mut uses);
-                    }
-                }
-            }
-            Stmt::ClassDef(c) => {
-                for d in &c.decorator_list {
-                    name_uses(&d.expression, Ctx::Value, &mut uses);
-                }
-                if let Some(a) = &c.arguments {
-                    for e in a.args.iter().chain(a.keywords.iter().map(|k| &k.value)) {
-                        name_uses(e, Ctx::Value, &mut uses);
-                    }
-                }
-            }
-            Stmt::Raise(r) => {
-                for e in r.exc.iter().chain(r.cause.iter()) {
-                    name_uses(e, Ctx::Value, &mut uses);
-                }
-            }
-            _ => {
-                for e in own_exprs(stmt) {
-                    name_uses(e, Ctx::Value, &mut uses);
-                }
-            }
-        }
+        statement_uses(stmt, &mut uses);
         self.mark_kept(uses, state);
     }
 
@@ -2044,12 +2473,25 @@ impl<'a> Builder<'a> {
         if self.outer.contains(name) || matches!(name, "self" | "cls") {
             return false;
         }
+        // `f(d); d[k] = v`: a container a reference to which was given only
+        // to calls is followed as one made here, and an escape unless no
+        // callee keeps it (see `FunctionFlow::kept_escapes`).
+        let kept_by = (direct && matches!(at, Expr::Subscript(_)) && !values.is_empty())
+            .then(|| self.kept_by_calls(name, state))
+            .flatten();
+        let unkept = kept_by.is_some();
         // A container made here, or what a call returned: followed as one
         // made here, an escape unless the call returns a new container.
-        let (kind, held) = match self.own_container(name, state) {
+        let own = self
+            .own_container(name, state)
+            .or_else(|| unkept.then(|| self.container_kind(name, state)).flatten());
+        let (kind, held) = match own {
             Some(k) => (k, None),
             // An attribute of it is followed by name (see `SelfWrite`).
-            None => match self.call_held(name, state) {
+            None => match self
+                .call_held(name, state)
+                .or_else(|| unkept.then(|| self.calls_held(name, state)).flatten())
+            {
                 Some(calls) if !matches!(at, Expr::Attribute(_)) => (Fresh::Builtin, Some(calls)),
                 _ => return false,
             },
@@ -2092,6 +2534,15 @@ impl<'a> Builder<'a> {
                 }
             }
             self.param_of.insert(w.clone(), p);
+        }
+        if let Some(calls) = kept_by {
+            self.flow.incomplete.insert(ATTRIBUTE_WRITE.into());
+            for v in values {
+                self.flow.escapes.insert(v.clone());
+                self.flow
+                    .kept_escapes
+                    .push((v.clone(), w.clone(), calls.clone()));
+            }
         }
         if let Some(defs) = state.get_mut(name) {
             defs.insert(w);
@@ -2218,6 +2669,9 @@ impl<'a> Builder<'a> {
                     if let [Expr::Name(_)] = a.targets.as_slice() {
                         self.hold_call_result(&a.value, &id);
                         self.note_attr_alias(&a.value, &id, &s);
+                        if let Some(t) = constructed_class(&a.value) {
+                            self.types.insert(id.clone(), t);
+                        }
                     }
                     for t in &a.targets {
                         self.bind(t, &id, &mut s);
@@ -2233,6 +2687,11 @@ impl<'a> Builder<'a> {
                         if let Expr::Name(_) = a.target.as_ref() {
                             self.hold_call_result(v, &id);
                             self.note_attr_alias(v, &id, &s);
+                            if let Some(t) =
+                                annotated_class(&a.annotation).or_else(|| constructed_class(v))
+                            {
+                                self.types.insert(id.clone(), t);
+                            }
                         }
                         self.bind(&a.target, &id, &mut s);
                     }
@@ -2272,6 +2731,7 @@ impl<'a> Builder<'a> {
                             offset: t.range().start().to_u32(),
                             consumer: Some(id.clone()),
                             slot: None,
+                            receiver: self.receiver_class(&t.value, &s),
                         });
                     }
                     self.bind(&a.target, &id, &mut s);
@@ -2307,6 +2767,7 @@ impl<'a> Builder<'a> {
                                 via_self: true,
                                 param: None,
                                 depth,
+                                receiver: self.first_param_class(),
                             });
                         } else if !self.container_write(&e.value, &a.value, &[], &reads, &mut s)
                             && let Expr::Name(n) = a.value.as_ref()
@@ -2429,6 +2890,11 @@ impl<'a> Builder<'a> {
                     let it = self.expr_node(&f.iter, label);
                     self.uses(&f.iter, Some(&it), None, &s);
                     self.bind(&f.target, &it, &mut s);
+                    if let Some((source, row)) = loop_item_target(&f.target, &f.iter) {
+                        for d in s.get(row).into_iter().flatten() {
+                            self.item_alias.insert(d.clone(), (source.to_owned(), 1));
+                        }
+                    }
                     self.guards.push(it.clone());
                     // Iterating a container sees what the body adds to it.
                     let live = match f.iter.as_ref() {
@@ -2603,6 +3069,7 @@ impl<'a> Builder<'a> {
                             if self.outer.contains(name) {
                                 self.flow.incomplete.insert(GLOBAL_WRITE.into());
                                 self.flow.escapes.insert(subject.clone());
+                                self.other_escapes.insert(subject.clone());
                                 self.flow
                                     .escape_kinds
                                     .insert(subject.clone(), WriteGap::Enclosing);
@@ -2724,6 +3191,9 @@ pub(super) fn build(
         globals: global_names(&def.body),
         literals: BTreeSet::new(),
         closure_names: BTreeSet::new(),
+        types: std::collections::HashMap::new(),
+        item_alias: std::collections::HashMap::new(),
+        other_escapes: std::collections::HashSet::new(),
     };
     b.flow.locals = local_names(def);
     b.flow.nonlocal_names = nested_nonlocals(&def.body);
@@ -2768,6 +3238,9 @@ pub(super) fn build(
         b.containers.insert(id.clone(), Fresh::Builtin);
         if matches!(kind, ParamKind::Positional | ParamKind::KeywordOnly) {
             b.param_of.insert(id.clone(), id.clone());
+            if let Some(t) = param.annotation.as_deref().and_then(annotated_class) {
+                b.types.insert(id.clone(), t);
+            }
         }
         state.insert(name, BTreeSet::from([id]));
     };
@@ -2784,6 +3257,9 @@ pub(super) fn build(
         add(&mut b, k, ParamKind::VarKwargs, &mut state);
     }
     b.block(&def.body, state);
+    b.flow.param_keeps = b.param_keeps(def);
+    let other = std::mem::take(&mut b.other_escapes);
+    b.flow.kept_escapes.retain(|(v, _, _)| !other.contains(v));
     // A generator returns a new generator, whatever its `return` gives.
     if super::eval::is_generator(&def.body) {
         b.flow.fresh_return = None;

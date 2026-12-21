@@ -41,7 +41,29 @@ From the full rerun after 0.8.0, largest first:
       what the receiver is known to be (`x = Foo()`, `def f(x: Foo)`,
       `isinstance`); loop variables over the function's own containers;
       results of the analyzed code's functions that return a new
-      container; callees that keep none of their arguments.
+      container; callees that keep none of their arguments. Done so far
+      (for the changelog): an attribute written through an object of a
+      known class (`m: Meter`, `g = Gauge()`, `Optional[Meter]`) is
+      followed to the reads through objects of its class family and of
+      no known class, not through those of unrelated classes (an object
+      of a class with `__getattr__`/`__setattr__` stays by name); a
+      container given to functions of the analyzed code that keep no
+      reference to their parameter (through the calls they make in turn;
+      a coroutine only once awaited) stays the function's own, so a
+      later `d[k] = v` is followed; an item that is a plain value
+      (`len(x)`, `",".join(...)`, a comparison, an f-string), names bound
+      from a tuple of new containers (`rows, conf = [], {}`), and a
+      container only iterated (`next(... for ...)`, `enumerate(rows)`,
+      `zip`, a logging call, `"".join(rows)`) no longer make a container
+      shared; `for row in rows: row[k] = v` (also `enumerate(rows)`,
+      `rows.values()`, `rows.items()`) on the function's own container is
+      a write into its items, unless the items are kept elsewhere. On the
+      300 commits: 21,847 places to 21,136, fewer in 94 runs and more in
+      5 (writes followed further, to callers), 4 runs complete (none
+      before). Left: `f(d); d[k][j] = v` (needs what the callee may put
+      into `d`, about 225 places), loop variables over what a call
+      returned or a parameter gives, results of the analyzed code's
+      functions that return a new container.
 - [ ] Say how much of the changed flow a report follows instead of only
       partial or complete (31 runs partial only for writes have one place
       left).

@@ -2967,6 +2967,13 @@ fn build_flow(
     // Arguments that give an attribute's or a module-level name's object,
     // with the calling function (see `flow::FunctionFlow::attr_args`).
     let mut attr_args: BTreeMap<(String, String), (flow::ArgObject, String)> = BTreeMap::new();
+    // Parameter node -> the calls only which may keep its object, and
+    // whether its function is a coroutine function (see
+    // `flow::FunctionFlow::param_keeps`); escapes that follow when no callee
+    // keeps a container (see `flow::FunctionFlow::kept_escapes`).
+    let mut param_keeps: HashMap<String, (Option<std::collections::BTreeSet<String>>, bool)> =
+        HashMap::new();
+    let mut kept_escapes: Vec<(String, String, std::collections::BTreeSet<String>)> = Vec::new();
     for scope in scopes {
         let Some(module) = modules.get(&scope.module) else {
             continue;
@@ -2996,6 +3003,7 @@ fn build_flow(
             g.escape(e.clone(), kind);
         }
         g.param_writes.append(&mut f.param_writes);
+        kept_escapes.append(&mut f.kept_escapes);
         g.added_writes.append(&mut f.added_writes);
         g.held_writes.append(&mut f.held_writes);
         g.owned_args.append(&mut f.owned_args);
@@ -3019,6 +3027,10 @@ fn build_flow(
         {
             fresh_returns.insert(c.id.clone(), calls);
         }
+        // A decorator may keep the arguments (a cache).
+        for (p, calls) in std::mem::take(&mut f.param_keeps) {
+            param_keeps.insert(p, (calls.filter(|_| !decorated), def.is_async));
+        }
         let instance_method =
             in_class && !is_static && !decorator_names.iter().any(|d| d == "classmethod");
         selves.push(MethodSelf {
@@ -3026,6 +3038,7 @@ fn build_flow(
             class: instance_method
                 .then(|| base.rsplit_once('.').map(|(c, _)| c.to_owned()))
                 .flatten(),
+            module: scope.module.clone(),
             path: module.path.clone(),
             writes: std::mem::take(&mut f.self_writes),
             reads: std::mem::take(&mut f.attr_reads),
@@ -3268,6 +3281,7 @@ fn build_flow(
         }
     }
     g.links.extend(new_links);
+    let kept = free_kept_escapes(&mut g, &param_keeps, &kept_escapes);
     g.opaque_calls = g
         .nodes
         .iter()
@@ -3305,6 +3319,14 @@ fn build_flow(
     let attr_sites: std::collections::HashSet<(String, String)> = attr_args.into_keys().collect();
     let uncalled = uncalled_functions(modules, callables, graph);
     param_write_back(&mut g, &attr_sites, &uncalled);
+    // A write into a parameter's object that a call may keep is one place
+    // the flow does not follow, not two (the call, and the callers).
+    for (v, w) in kept {
+        if g.escapes.contains(&v) {
+            g.escapes.remove(&w);
+            g.escape_kinds.remove(&w);
+        }
+    }
     held_writes(&mut g, &fresh_returns, &call_targets);
     g.links.sort();
     g.links.dedup();
@@ -3440,6 +3462,7 @@ fn held_param_writes(
                         via_self,
                         param: None,
                         depth,
+                        receiver: None,
                     });
                 }
             }
@@ -3528,6 +3551,80 @@ fn uncalled_functions(
 /// Most (write, parameter) pairs followed back to callers in one graph;
 /// writes past it stay escapes.
 const MAX_PARAM_WRITE_BACK: usize = 20_000;
+
+/// Follow the writes into a container a reference to which was given only
+/// to calls of the analyzed code (see `flow::FunctionFlow::kept_escapes`)
+/// when no callee may keep one: each call's argument goes to parameters
+/// only calls may keep (see `flow::FunctionFlow::param_keeps`), and so on
+/// through the calls those are given to. A coroutine's arguments are held
+/// until it is awaited, so its call is awaited right away. Returns the
+/// escapes left, each with its write.
+fn free_kept_escapes(
+    g: &mut FlowGraph,
+    param_keeps: &HashMap<String, (Option<std::collections::BTreeSet<String>>, bool)>,
+    kept_escapes: &[(String, String, std::collections::BTreeSet<String>)],
+) -> Vec<(String, String)> {
+    if kept_escapes.is_empty() {
+        return Vec::new();
+    }
+    // (call node, slot) -> the parameters the argument binds to.
+    let mut params_of: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+    for l in &g.links {
+        if let (EdgeKind::ArgToParam, Some(slot)) = (l.kind, l.slot.as_deref()) {
+            params_of
+                .entry((l.from.as_str(), slot))
+                .or_default()
+                .push(l.to.as_str());
+        }
+    }
+    // Parameters assumed to keep nothing, until a call they are given to
+    // may keep them (the greatest solution: recursion keeps nothing).
+    let mut free: HashMap<&str, bool> = param_keeps
+        .iter()
+        .map(|(p, (calls, _))| (p.as_str(), calls.is_some()))
+        .collect();
+    let keeps_none = |cause: &str, free: &HashMap<&str, bool>| -> bool {
+        let mut parts = cause.split('\t');
+        let (Some(call), Some(slot), Some(awaited)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let params = params_of.get(&(call, slot)).map_or(&[][..], Vec::as_slice);
+        !params.is_empty()
+            && params.iter().all(|p| {
+                free.get(p).copied().unwrap_or(false)
+                    && param_keeps
+                        .get(*p)
+                        .is_some_and(|(_, coroutine)| !coroutine || awaited == "1")
+            })
+    };
+    loop {
+        let mut changed = false;
+        for (p, (calls, _)) in param_keeps {
+            if !free.get(p.as_str()).copied().unwrap_or(false) {
+                continue;
+            }
+            let ok = calls.iter().flatten().all(|c| keeps_none(c, &free));
+            if !ok {
+                free.insert(p.as_str(), false);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut kept = Vec::new();
+    for (v, w, calls) in kept_escapes {
+        if calls.iter().all(|c| keeps_none(c, &free)) {
+            g.escapes.remove(v);
+            g.escape_kinds.remove(v);
+        } else {
+            kept.push((v.clone(), w.clone()));
+        }
+    }
+    kept
+}
 
 /// Follow writes into the object a parameter gives (see
 /// `FlowGraph::param_writes`) back to the callers, to the definitions of the
@@ -3627,6 +3724,8 @@ fn param_write_back(
 struct MethodSelf {
     symbol: String,
     class: Option<String>,
+    /// The module's name, for the classes its code names.
+    module: String,
     path: String,
     writes: Vec<flow::SelfWrite>,
     reads: std::collections::BTreeSet<flow::AttrRead>,
@@ -4057,6 +4156,17 @@ struct Family<'r> {
     by_name: bool,
 }
 
+/// The class of the analyzed code that `text` (as written in `module`,
+/// `Foo` or `models.Foo`) names, whose instances are instances of it or
+/// of its subclasses: not a protocol, which any class may match.
+fn instance_class<'r>(enums: &'r enums::EnumIndex, module: &str, text: &str) -> Option<&'r str> {
+    let parts: Vec<&str> = text.split('.').collect();
+    let full = enums.resolve(module, &parts)?;
+    let (k, r) = enums.records.get_key_value(&full)?;
+    let protocol = |b: &String| b.rsplit('.').next() == Some("Protocol");
+    (!r.bases.iter().any(protocol)).then_some(k.as_str())
+}
+
 /// Follow writes into attributes of `self` (`self.total = v`,
 /// `self.items[k] = v`, `self.items.append(v)`) to the reads of the
 /// attribute (POSSIBLE: any instance) when those reads are all the analyzed
@@ -4102,13 +4212,27 @@ fn self_attributes(
         .filter_map(|e| e.callsite.as_ref().map(|c| c.id.as_str()))
         .collect();
     let mut by_class: HashMap<&str, Vec<&MethodSelf>> = HashMap::new();
-    let mut reads_of: HashMap<&str, Vec<(&MethodSelf, &flow::AttrRead)>> = HashMap::new();
+    // Attribute -> its reads, each with the class of the object read from
+    // when known: `self`'s in a method, or the class a name was annotated
+    // with or made by (`x: Foo`, `x = Foo()`).
+    type ClassRead<'r> = (&'r MethodSelf, &'r flow::AttrRead, Option<&'r str>);
+    let mut reads_of: HashMap<&str, Vec<ClassRead>> = HashMap::new();
     for m in selves {
         if let Some(c) = &m.class {
             by_class.entry(c.as_str()).or_default().push(m);
         }
         for r in &m.reads {
-            reads_of.entry(r.attr.as_str()).or_default().push((m, r));
+            // Through the first parameter of a function that is not a
+            // method too, by its annotation.
+            let class = m.class.as_deref().filter(|_| r.via_self).or_else(|| {
+                r.receiver
+                    .as_deref()
+                    .and_then(|t| instance_class(enums, &m.module, t))
+            });
+            reads_of
+                .entry(r.attr.as_str())
+                .or_default()
+                .push((m, r, class));
         }
     }
     // Reads by computed name (`vars(x)`, `x.__dict__`, `getattr(x, name)`)
@@ -4117,7 +4241,7 @@ fn self_attributes(
     // written, and do not stop the writes from being followed.
     let mut dynamic_reads: Vec<&flow::AttrRead> = Vec::new();
     let mut dynamic_covered: HashSet<(&str, u32)> = HashSet::new();
-    for (reader, r) in [flow::ANY_ATTRIBUTE, "__dict__"]
+    for (reader, r, _) in [flow::ANY_ATTRIBUTE, "__dict__"]
         .iter()
         .flat_map(|a| reads_of.get(a).into_iter().flatten())
     {
@@ -4222,10 +4346,21 @@ fn self_attributes(
         .flat_map(|m| &m.writes)
         .any(|w| w.into == flow::WriteInto::Nested)
         .then(|| sharing::Sharing::of_modules(product_statements(modules)));
-    let mut families: HashMap<&str, Family> = HashMap::new();
+    // The class of the object each write writes into, when known: `self`'s
+    // in a method, or the class of another object (see
+    // `flow::SelfWrite::receiver`).
+    let written_class = |m: &MethodSelf, w: &flow::SelfWrite| -> Option<String> {
+        m.class.clone().filter(|_| w.via_self).or_else(|| {
+            let t = w.receiver.as_deref()?;
+            instance_class(enums, &m.module, t).map(str::to_owned)
+        })
+    };
+    let mut families: HashMap<String, Family> = HashMap::new();
     for m in selves.iter().filter(|m| !m.writes.is_empty()) {
-        if let Some(c) = &m.class {
-            families.entry(c.as_str()).or_insert_with(|| family(c));
+        for w in &m.writes {
+            if let Some(c) = written_class(m, w) {
+                families.entry(c).or_insert_with_key(|c| family(c));
+            }
         }
     }
     // Properties and property setters of any class: a write by that name
@@ -4264,14 +4399,20 @@ fn self_attributes(
     let mut attr_hubs: HashMap<String, String> = HashMap::new();
     let mut still_written: BTreeSet<&str> = BTreeSet::new();
     for m in selves {
-        let fam = m.class.as_deref().and_then(|c| families.get(c));
         for w in &m.writes {
             let attr = w.attr.as_str();
             let dunder = attr.starts_with("__") && attr.ends_with("__");
             let private = attr.starts_with('_') && !dunder;
             let all_reads = reads_of.get(attr).map_or(&[][..], Vec::as_slice);
-            // The family of the written object's class, when it is `self`.
-            let fam = fam.filter(|_| w.via_self);
+            // The family of the written object's class, when it is known.
+            // An object other than `self` of a class with attribute hooks
+            // is as one of no known class: its writes are followed by name
+            // as before its class was known.
+            let mut class = written_class(m, w);
+            let mut fam = class.as_deref().and_then(|c| families.get(c));
+            if !(w.via_self && m.class.is_some()) && fam.is_some_and(|f| !f.by_name) {
+                (class, fam) = (None, None);
+            }
             // A property of the family with a setter: the value written is
             // the setter's parameter.
             if w.into == flow::WriteInto::Attribute
@@ -4297,21 +4438,19 @@ fn self_attributes(
                     continue;
                 }
             }
-            // Reads through `self` in methods of classes unrelated to the
-            // family read other objects' attributes.
-            let narrowed: Vec<(&MethodSelf, &flow::AttrRead)>;
+            // Reads from instances of classes unrelated to the family
+            // (through `self` in their methods, or a name annotated with or
+            // made by one) read other objects' attributes.
+            let narrowed: Vec<(&MethodSelf, &flow::AttrRead, Option<&str>)>;
             let reads = match fam {
                 Some(fam)
-                    if all_reads.iter().any(|(reader, r)| {
-                        r.via_self && reader.class.as_deref().is_some_and(|c| unrelated(fam, c))
-                    }) =>
+                    if all_reads
+                        .iter()
+                        .any(|(_, _, c)| c.is_some_and(|c| unrelated(fam, c))) =>
                 {
                     narrowed = all_reads
                         .iter()
-                        .filter(|(reader, r)| {
-                            !(r.via_self
-                                && reader.class.as_deref().is_some_and(|c| unrelated(fam, c)))
-                        })
+                        .filter(|(_, _, c)| !c.is_some_and(|c| unrelated(fam, c)))
                         .copied()
                         .collect();
                     &narrowed[..]
@@ -4319,26 +4458,20 @@ fn self_attributes(
                 _ => all_reads,
             };
             let hub_key = if reads.len() < all_reads.len() {
-                format!("{attr}@{}", m.class.as_deref().unwrap_or_default())
+                format!("{attr}@{}", class.as_deref().unwrap_or_default())
             } else {
                 attr.to_owned()
             };
             // An attribute of an instance: reads of the attribute through a
             // class (`Config.attr`, `cls.attr`, `super().attr`) read the
             // class's own attribute, not this one.
-            let instance = w.via_self && m.class.is_some();
-            // Reads through other objects than `self` in the family's
-            // methods (all reads when the class is not known).
+            let instance = class.is_some();
+            // Reads from objects not known to be instances of the family
+            // (all reads when the class is not known).
             let other_reads = reads
                 .iter()
-                .filter(|(reader, r)| {
-                    !(r.via_self
-                        && fam.is_some_and(|fam| {
-                            reader
-                                .class
-                                .as_deref()
-                                .is_some_and(|c| fam.classes.contains(c))
-                        }))
+                .filter(|(_, _, c)| {
+                    !fam.is_some_and(|fam| c.is_some_and(|c| fam.classes.contains(c)))
                 })
                 .count();
             let common = (w.into != flow::WriteInto::Nested
@@ -4350,7 +4483,7 @@ fn self_attributes(
                 && *covered.entry((attr, instance)).or_insert_with(|| {
                     let at: HashSet<(&str, u32)> = all_reads
                         .iter()
-                        .map(|(reader, r)| (reader.path.as_str(), r.offset))
+                        .map(|(reader, r, _)| (reader.path.as_str(), r.offset))
                         .collect();
                     sites.loads.get(attr).is_none_or(|all| {
                         all.iter()
@@ -4399,7 +4532,7 @@ fn self_attributes(
                 let dynamic = dynamic_reads
                     .iter()
                     .filter(|_| dynamic_followed && hub.is_none());
-                let readers = reads.iter().map(|(_, r)| *r).chain(dynamic.copied());
+                let readers = reads.iter().map(|(_, r, _)| *r).chain(dynamic.copied());
                 // Many reads: every write of the attribute reaches them
                 // through one hub.
                 let from = if reads.len() > MAX_DIRECT_READS {

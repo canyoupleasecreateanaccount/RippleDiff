@@ -61,11 +61,27 @@ leaves in `self` compared. Left:
   caller passes both names.
 - Memory: the heaviest runs peak at 4 to 7.7 GB (1Cat-vLLM, cinder,
   PraisonAI), so four at a time on 15 GB are killed; 8 of those 12
-  reach 150 s alone.
-- Explore could stop a function early when its first cases all end
-  UNKNOWN with the same reason (Sakura's UI methods spend seconds per
-  case), but the cases in the report are not in the order they ran, so
-  how many findings that would lose was not measured.
+  reach 150 s alone. Since: 1Cat-vLLM 7.97 GB to 7.2 GB (syntax hashes
+  instead of copies of every definition, both call graphs before either
+  flow). Left, on 1Cat-vLLM (58 MB of Python): each snapshot's flow
+  graph holds 928,000 nodes and 1.78 million links, whose ids take
+  550 MB as separate strings (interned, about 0.25 GB less a snapshot);
+  PyCG's peak is 3.1 GB above the parse; and the allocator keeps 1.4 GB
+  more than the heap in use at the peak.
+- `analysis.json` of 1Cat-vLLM is 236 MB: the new version's graph has
+  31,800 nodes and 141,000 edges, and there are 265,000 node matches,
+  since value impacts reach 393 functions and the call targets of their
+  call sites add about 15,000 function nodes. The graph could keep the
+  call targets of call sites on the impact paths only.
+- Module-level values a run reads are computed again in every run
+  (`import_time_value`: 28% of the instructions of a jinja run, whose
+  lexer builds its tables at import). Keeping them per snapshot needs a
+  copy for each run that keeps which names share an object, and values
+  that threads can share.
+- Explore stops a round early when all its cases end UNKNOWN for one
+  reason (SIMULATION.md); a function whose cases are UNKNOWN for a few
+  different reasons, or whose dimensions have many values (pairs of two
+  10-value inputs alone take more than 64 cases), still runs every case.
 
 ## From the rerun after 0.7.0
 

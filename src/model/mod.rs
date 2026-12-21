@@ -887,7 +887,7 @@ pub struct Exploration {
     /// What is known about the entry besides its cases: what new code
     /// raises, the old and new values of names a module- or class-level
     /// change sets and the functions that read them, what a changed test
-    /// checks differently.
+    /// checks differently, why Explore stopped before the case limit.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     pub dimensions: Vec<ExploreDimension>,

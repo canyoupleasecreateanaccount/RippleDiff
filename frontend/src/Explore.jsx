@@ -252,7 +252,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                     </td>
                   ) : (
                     <>
-                      <td title={ex.combinations > ex.cases.length ? `${ex.cases.length} sampled cases out of ${ex.combinations} combinations of the input and stub values` : 'every combination was run'}>
+                      <td title={[ex.combinations > ex.cases.length ? `${ex.cases.length} sampled cases out of ${ex.combinations} combinations of the input and stub values` : 'every combination was run', ...(ex.notes || [])].join('\n')}>
                         {ex.cases.length}{ex.combinations > ex.cases.length ? ` of ${ex.combinations}` : ''}
                       </td>
                       <td>{sameCount(ex)}</td>

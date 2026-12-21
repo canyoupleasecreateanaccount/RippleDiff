@@ -3621,11 +3621,49 @@ const MAX_STUB_ROUNDS: usize = 6;
 const MAX_RETURNED_FUNCTIONS: usize = 3;
 /// Fewest cases for a returned function, however few cases made it.
 const MIN_RETURNED_CASES: usize = 8;
+/// A round stops after this many cases when every one of them ended UNKNOWN
+/// for the same reason and every pair of values of two dimensions was in
+/// one of them: the rest would almost surely end the same way (see
+/// `same_unknown_reason`). Every single value was not enough: a stub
+/// round of uwsm's `append_to_cleanup_file` settled a case in five only
+/// for some answers together.
+const EARLY_STOP_CASES: usize = 8;
 /// The share of settled cases a stub round may lose and still be kept when
 /// it led to names not seen before (2 of 64 cases).
 const ROUND_SLACK: f64 = 1.0 / 32.0;
 /// At most this many unknown calls are stubbed per round.
 const MAX_UNKNOWN_STUBS: usize = 4;
+
+/// The reason every case ended UNKNOWN for, when there are at least
+/// `EARLY_STOP_CASES` cases and it is one reason: the rule that made them
+/// unknown, or why one version stopped in each of them (a version that
+/// cannot build `self` from any value). Returned functions are called
+/// after the rounds (`call_returned_functions`), which settles such cases:
+/// every one of them counts.
+fn same_unknown_reason(cases: &[ExploreCase]) -> Option<String> {
+    if cases.len() < EARLY_STOP_CASES
+        || cases
+            .iter()
+            .any(|c| !c.unknown || c.unknown_reason.as_deref() == Some(RETURNED_FUNCTIONS))
+    {
+        return None;
+    }
+    fn one<'a>(
+        cases: &'a [ExploreCase],
+        get: impl Fn(&'a ExploreCase) -> Option<&'a str>,
+    ) -> Option<&'a str> {
+        let first = get(cases.first()?)?;
+        cases.iter().all(|c| get(c) == Some(first)).then_some(first)
+    }
+    one(cases, |c| c.unknown_reason.as_deref())
+        .map(str::to_owned)
+        .or_else(|| {
+            one(cases, |c| c.before.reason.as_deref()).map(|r| format!("the old version: {r}"))
+        })
+        .or_else(|| {
+            one(cases, |c| c.after.reason.as_deref()).map(|r| format!("the new version: {r}"))
+        })
+}
 
 /// The function has the same source in both versions (or exists in one).
 fn unchanged(before: &dyn SimEnv, after: &dyn SimEnv, symbol: &str) -> bool {
@@ -4964,6 +5002,20 @@ fn explore_round(
     type Outcome = (RunStatus, Option<String>, Option<String>);
     type Decided = (Vec<(String, bool)>, Vec<(String, bool)>, Outcome, Outcome);
     let mut decided_alone: HashMap<String, Decided> = HashMap::new();
+    // The values, and pairs of values of two dimensions, the cases so far
+    // were run with, and how many there are.
+    let mut tried: HashSet<(usize, usize, usize, usize)> = HashSet::new();
+    let pairs: usize = (0..sizes.len())
+        .flat_map(|a| (a..sizes.len()).map(move |b| (a, b)))
+        .map(|(a, b)| {
+            if a == b {
+                sizes[a]
+            } else {
+                sizes[a] * sizes[b]
+            }
+        })
+        .sum();
+    let mut notes = Vec::new();
     for (k, idx) in vectors.take(max_cases.max(1)).enumerate() {
         let mut inputs = BTreeMap::new();
         let mut stub_values = BTreeMap::new();
@@ -5622,12 +5674,28 @@ fn explore_round(
             case.confidence_reason = Some(why.to_owned());
         }
         cases.push(case);
+        for a in 0..idx.len() {
+            for b in a..idx.len() {
+                tried.insert((a, idx[a], b, idx[b]));
+            }
+        }
+        let more = k + 1 < max_cases.max(1) && ((k + 1) as u64) < total;
+        if more
+            && tried.len() >= pairs
+            && let Some(reason) = same_unknown_reason(&cases)
+        {
+            notes.push(format!(
+                "Explore stopped after {} cases: every pair of input values was in one of them and all of them ended UNKNOWN for the same reason ({reason})",
+                cases.len()
+            ));
+            break;
+        }
     }
     Ok(Exploration {
         entry: entry.to_owned(),
         skipped: None,
         new_code: false,
-        notes: Vec::new(),
+        notes,
         dimensions: dims
             .into_iter()
             .enumerate()

@@ -21,6 +21,7 @@
 
 use crate::languages::python::watch::Tracked;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::RwLock;
 
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Number, Operator, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
@@ -68,6 +69,19 @@ pub trait SimEnv {
     fn module_bindings(&self) -> Option<&ModuleBindings> {
         None
     }
+    fn lookups(&self) -> Option<&SharedLookups> {
+        None
+    }
+}
+
+/// What runs on one snapshot look up about its code alone, kept for the
+/// next runs: the paths of nodes (`Interp::path`) and the names re-exports
+/// lead to (`Interp::resolve_dotted`). Each run found them again, a third
+/// of the time Explore took on some repositories.
+#[derive(Default)]
+pub struct SharedLookups {
+    paths: RwLock<HashMap<(String, u32, u32, u8), String>>,
+    names: RwLock<HashMap<String, String>>,
 }
 
 /// Names each module binds (`module_bindings`), by module path, for the
@@ -3796,6 +3810,17 @@ impl<'s> Interp<'s> {
         if let Some(p) = self.path_cache.get(&key) {
             return p.clone();
         }
+        let shared = self.snap.lookups();
+        if let Some(p) = shared.and_then(|s| {
+            s.paths
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned()
+        }) {
+            self.path_cache.insert(key, p.clone());
+            return p;
+        }
         let p = match tag {
             b'c' => find_path(f.root, range, &|n| matches!(n, AnyNodeRef::ExprCall(_))),
             b'r' => find_path(f.root, range, &|n| matches!(n, AnyNodeRef::StmtReturn(_))),
@@ -3805,6 +3830,12 @@ impl<'s> Interp<'s> {
             _ => find_path(f.root, range, &|_| true),
         }
         .unwrap_or_else(|| "?".into());
+        if let Some(s) = shared {
+            s.paths
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone(), p.clone());
+        }
         self.path_cache.insert(key, p.clone());
         p
     }
@@ -10938,9 +10969,36 @@ impl<'s> Interp<'s> {
                 .chain(parts[1..].iter().copied())
                 .collect::<Vec<_>>()
                 .join(".");
-            return Some(self.snap.enums().resolve_dotted(full));
+            return Some(self.resolve_dotted(full));
         }
-        self.snap.enums().resolve(&f.module_name, parts)
+        let base = self.snap.enums().alias(&f.module_name, parts[0])?;
+        let full = std::iter::once(base)
+            .chain(parts[1..].iter().copied())
+            .collect::<Vec<_>>()
+            .join(".");
+        Some(self.resolve_dotted(full))
+    }
+
+    /// `EnumIndex::resolve_dotted`, kept for the next runs on the snapshot.
+    fn resolve_dotted(&self, full: String) -> String {
+        let Some(shared) = self.snap.lookups() else {
+            return self.snap.enums().resolve_dotted(full);
+        };
+        if let Some(hit) = shared
+            .names
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&full)
+        {
+            return hit.clone();
+        }
+        let resolved = self.snap.enums().resolve_dotted(full.clone());
+        shared
+            .names
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(full, resolved.clone());
+        resolved
     }
 
     /// Ordering of Enum members whose class defines comparison methods

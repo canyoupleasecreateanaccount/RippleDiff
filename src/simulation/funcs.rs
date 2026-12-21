@@ -29,6 +29,7 @@ pub fn same_behavior(
         checked: BTreeSet::new(),
         classes: BTreeSet::new(),
         classes_failed: BTreeSet::new(),
+        failed: BTreeSet::new(),
     };
     cx.same(x, y, 0)
 }
@@ -61,6 +62,7 @@ pub fn same_outside_accesses(
         checked: BTreeSet::new(),
         classes: BTreeSet::new(),
         classes_failed: BTreeSet::new(),
+        failed: BTreeSet::new(),
     };
     let (b, a) = (&b[..relevant_prefix(b, x)], &a[..relevant_prefix(a, y)]);
     let (b, a): (Vec<&Value>, Vec<&Value>) = (
@@ -349,6 +351,9 @@ struct Cx<'a> {
     classes: BTreeSet<String>,
     /// Classes found changed (without a receiver).
     classes_failed: BTreeSet<String>,
+    /// Functions found changed (without a receiver): a class's methods and
+    /// the functions they call are asked about again and again.
+    failed: BTreeSet<String>,
 }
 
 const MAX_DEPTH: usize = 24;
@@ -755,7 +760,14 @@ impl Cx<'_> {
     /// module names those read have the same source in both versions, and
     /// none of those names is module state a run can change.
     fn code_unchanged(&mut self, symbol: &str) -> bool {
-        self.code_unchanged_on(symbol, None)
+        if self.failed.contains(symbol) {
+            return false;
+        }
+        let same = self.code_unchanged_on(symbol, None);
+        if !same {
+            self.failed.insert(symbol.to_owned());
+        }
+        same
     }
 
     /// `code_unchanged` for a method bound to `receivers` (the before and
@@ -774,6 +786,10 @@ impl Cx<'_> {
         while let Some(s) = todo.pop() {
             if self.checked.contains(&s) || !seen.insert(s.clone()) {
                 continue;
+            }
+            // Found changed before (the receiver only matters for `symbol`).
+            if (receivers.is_none() || s != symbol) && self.failed.contains(&s) {
+                return false;
             }
             if !unchanged_text(self.before, self.after, &s) {
                 return false;
@@ -814,8 +830,8 @@ impl Cx<'_> {
                 // of a parameter, local or captured name runs the value it
                 // holds, compared as a value; the call graph's guesses for
                 // it are not followed.
-                for (id, n) in &env.flow().nodes {
-                    if n.function != s || n.kind != NodeKind::Callsite {
+                for (id, n) in env.flow().nodes_of(&s) {
+                    if n.kind != NodeKind::Callsite {
                         continue;
                     }
                     let local_callee = is_identifier(&n.label)
@@ -1176,7 +1192,10 @@ impl Cx<'_> {
             .collect();
         methods.iter().all(|m| {
             self.before.function(m).is_none() && self.after.function(m).is_none()
-                || self.code_unchanged_on(m, receivers)
+                || match receivers {
+                    None => self.code_unchanged(m),
+                    Some(_) => self.code_unchanged_on(m, receivers),
+                }
         })
     }
 }

@@ -132,10 +132,35 @@ From the full rerun after 0.8.0, largest first:
 - [ ] Precision: 20 findings that differ only for made-up values remain
       (13 low, 7 medium). Decide whether `summary.md` and `--strict` hide
       low-confidence findings by default.
-- [ ] Explore gives different results between runs (which stub answers it
+- [x] Explore gives different results between runs (which stub answers it
       tries depends on earlier cases; ui-ux-pro-max lost and regained 5
-      cases): a deterministic mode for CI, or a fixed order.
-- [ ] Explore could stop a function early when its first cases all end
-      UNKNOWN with the same reason (Sakura's UI methods).
-- [ ] Memory: the heaviest runs peak at 4 to 7.7 GB (1Cat-vLLM, cinder,
-      PraisonAI).
+      cases): a deterministic mode for CI, or a fixed order. The order is
+      fixed already; the differences come from the two time limits (the
+      run's `--explore-seconds`, and each function's share of the time
+      left for its stub rounds). Steps do not stand in for time (the
+      median function runs 190,000 steps a second, slow ones 2,000 to
+      10,000), so `--explore-seconds 0` is the deterministic mode: two runs
+      of liesel and julep on 4 threads gave the same explorations
+      (SIMULATION.md). Explore is faster instead, so that the limits cut
+      less: on 20 commits, rounds cut by time went from 26 to 3.
+- [x] Explore could stop a function early when its first cases all end
+      UNKNOWN with the same reason (Sakura's UI methods). A round stops
+      after at least 8 cases when every pair of values of two dimensions
+      was tried and every case ended UNKNOWN for one reason (a rule, or
+      why one version stopped: Sakura's new version cannot build `self`).
+      Sakura 26.7 s to 20.4 s with the same settled cases; on the 20
+      commits only explorations whose cases were all UNKNOWN changed
+      (6 runs, 20 functions). Every single value tried was not enough: a
+      stub round of uwsm settled cases only for some answers together.
+- [x] Memory: the heaviest runs peak at 4 to 7.7 GB (1Cat-vLLM, cinder,
+      PraisonAI). 1Cat-vLLM: peak 7.97 GB to 7.2 GB (heap in use 7.1 to
+      5.8 GB): callables keep a hash of their syntax and text instead of
+      a copy of every definition, and large commits run both call graphs
+      (PyCG, the peak) before either flow graph. The flow's link ids, the
+      report's size and the allocator's fragmentation are in BACKLOG.
+- [x] Speed (found while measuring the above): whether a callee's code
+      changed was checked over every flow node, and the mutation analyses
+      a run asks for itself, the paths of nodes and the names re-exports
+      lead to were found again in every run. 20 commits 211 s to 167 s
+      with the same findings (bptk 42.7 s to 14.2 s, jinja 11.4 s to
+      7.0 s).

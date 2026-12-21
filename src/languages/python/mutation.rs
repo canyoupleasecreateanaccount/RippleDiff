@@ -278,10 +278,18 @@ type AfterKey = (String, Option<TextRange>);
 /// cut of a recursion or of a deep chain went into, which depend on the
 /// code alone. Each run of the evaluator starts a cache of its own; this
 /// spares the next ones the same analysis.
+///
+/// The questions a run asks itself (`MutationCache::mutated`,
+/// `mutated_after_detail`) are answered from nothing a run cached, so
+/// their answers depend on the code alone too, cut or not, and are kept
+/// here as well (`top_done`, `top_after`): code with recursion had them
+/// analyzed again for every case Explore ran.
 #[derive(Default)]
 pub struct SharedMutations {
     done: Mutex<HashMap<String, Option<MutationDetail>>>,
     after: Mutex<HashMap<AfterKey, Option<MutationDetail>>>,
+    top_done: Mutex<HashMap<String, Option<MutationDetail>>>,
+    top_after: Mutex<HashMap<AfterKey, Option<MutationDetail>>>,
 }
 
 impl SharedMutations {
@@ -307,9 +315,8 @@ pub struct MutationCache {
     done: HashMap<String, Option<MutationDetail>>,
     after: HashMap<AfterKey, Option<MutationDetail>>,
     /// Results a cut (a recursion, a deep chain) went into: they depend on
-    /// where the analysis started, and stay with this run.
+    /// where the analysis started, and stay with this analysis.
     cut_done: HashSet<String>,
-    cut_after: HashSet<AfterKey>,
     /// Cuts so far, and uses of results with one: a result is shared when
     /// this does not grow while it is found.
     cuts: u64,
@@ -318,8 +325,36 @@ pub struct MutationCache {
 impl MutationCache {
     /// The parameters `symbol` may change.
     pub fn mutated(&mut self, env: &dyn SimEnv, symbol: &str) -> Mutated {
-        let mut stack = Vec::new();
-        self.analyze(env, symbol, &mut stack)
+        // A run's own cache holds the answers to its questions only (the
+        // analyses behind them start from nothing).
+        if let Some(m) = self.done.get(symbol) {
+            return m.clone().map(|d| d.all());
+        }
+        if let Some(s) = env.mutations() {
+            let found = [&s.done, &s.top_done].into_iter().find_map(|m| {
+                m.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(symbol)
+                    .cloned()
+            });
+            if let Some(m) = found {
+                self.done.insert(symbol.to_owned(), m.clone());
+                return m.map(|d| d.all());
+            }
+        }
+        // From nothing this run cached (see `SharedMutations`).
+        let mut fresh = MutationCache::default();
+        let result = fresh.analyze_detail(env, symbol, &mut Vec::new());
+        if fresh.cuts > 0
+            && let Some(s) = env.mutations()
+        {
+            s.top_done
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(symbol.to_owned(), result.clone());
+        }
+        self.done.insert(symbol.to_owned(), result.clone());
+        result.map(|d| d.all())
     }
 
     /// Whether `symbol` may change any parameter or module state; `None`
@@ -345,29 +380,36 @@ impl MutationCache {
     ) -> Option<MutationDetail> {
         let key = (symbol.to_owned(), stop);
         if let Some(m) = self.after.get(&key) {
-            if self.cut_after.contains(&key) {
-                self.cuts += 1;
-            }
             return m.clone();
         }
-        if let Some(m) = env.mutations().and_then(|s| s.after(&key)) {
+        if let Some(m) = env.mutations().and_then(|s| {
+            s.after(&key).or_else(|| {
+                s.top_after
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&key)
+                    .cloned()
+            })
+        }) {
             self.after.insert(key, m.clone());
             return m;
         }
         let (def, _, _) = env.function(symbol)?;
         let module = env.module_of(symbol).unwrap_or_default().to_owned();
         let mut stack = vec![symbol.to_owned()];
-        let cuts = self.cuts;
-        let result = Analysis::run(self, env, symbol, &module, def, &mut stack, stop);
-        if self.cuts == cuts {
-            if let Some(s) = env.mutations() {
-                s.after
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(key.clone(), result.clone());
-            }
-        } else {
-            self.cut_after.insert(key.clone());
+        // From nothing this run cached (see `SharedMutations`).
+        let mut fresh = MutationCache::default();
+        let result = Analysis::run(&mut fresh, env, symbol, &module, def, &mut stack, stop);
+        if let Some(s) = env.mutations() {
+            let shared = if fresh.cuts == 0 {
+                &s.after
+            } else {
+                &s.top_after
+            };
+            shared
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key.clone(), result.clone());
         }
         self.after.insert(key, result.clone());
         result

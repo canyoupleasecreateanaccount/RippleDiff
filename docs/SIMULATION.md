@@ -617,7 +617,23 @@ difference, and an object that keeps the one it belongs to
 
 Explore spends at most `--explore-seconds` (default 60) in all: when the
 time is up, no new function or stub round starts and the functions left
-are listed as skipped with that reason.
+are listed as skipped with that reason. Each function's stub rounds also
+stop once it has used twice its share of the time left, so that one slow
+function leaves time for the others. These two time limits are the only
+part of Explore that depends on the machine: with `--explore-seconds 0`
+only the step limits apply, and two runs on the same commit give the same
+results, however many threads Explore runs on. A CI job that compares
+reports between runs should use it (and expect a slower run on large
+changes).
+
+A round of cases stops early when at least 8 cases ran, every value of
+every dimension and every pair of values of two dimensions was in one of
+them, and every case ended UNKNOWN for the same reason (the same rule, or
+the same reason one version stopped, such as a `self` the new version
+cannot build from any value). The other combinations would almost surely
+end the same way; the exploration's notes say where it stopped. Cases
+held up by a returned function do not stop a round, since those
+functions are called after the rounds.
 
 A parameter annotated with a class Explore cannot build (a class from
 outside the analyzed code such as `Request` or `FastAPI`, or `Optional`

@@ -136,7 +136,8 @@ pub struct AnalyzeArgs {
     #[arg(long, default_value_t = DEFAULT_EXPLORED_FUNCTIONS)]
     pub explore_functions: usize,
     /// Most seconds spent exploring with --explore; functions left when
-    /// the time is up are listed as skipped (0: no time limit).
+    /// the time is up are listed as skipped (0: no time limit, and the
+    /// same results on every run).
     #[arg(long, default_value_t = DEFAULT_EXPLORE_SECONDS)]
     pub explore_seconds: u64,
     /// Threads Explore runs on (default: the cores, at most 4). Functions
@@ -397,8 +398,8 @@ fn load_from(
         ),
         PycgCap::Auto => (PYCG_CAP, None),
     };
-    let analyze = |snap: &git::Snapshot, side: Side| {
-        python::analyze(
+    let stage = |snap: &git::Snapshot, side: Side| {
+        python::stage(
             snap.dir.path(),
             &snap.files,
             source_root,
@@ -407,6 +408,7 @@ fn load_from(
             cache_dir,
         )
     };
+    let analyze = |snap: &git::Snapshot, side: Side| stage(snap, side).map(python::Staged::finish);
     // The two commits are analyzed at once, unless they are large enough
     // for the memory of two call graph analyses to matter.
     let (before, after) = if largest <= PARALLEL_STATIC_BYTES {
@@ -421,10 +423,11 @@ fn load_from(
             Ok::<_, anyhow::Error>((before?, after?))
         })?
     } else {
-        (
-            analyze(&before_snap, Side::Before)?,
-            analyze(&after_snap, Side::After)?,
-        )
+        // Both call graphs first: PyCG takes the most memory, and the flow
+        // of the other snapshot is not built yet while it runs.
+        let before = stage(&before_snap, Side::Before)?;
+        let after = stage(&after_snap, Side::After)?;
+        (before.finish(), after.finish())
     };
     Ok(Loaded {
         mode,

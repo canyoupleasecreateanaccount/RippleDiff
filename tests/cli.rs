@@ -12289,6 +12289,29 @@ fn outside_calls_after_the_returned_value_do_not_make_it_unknown() {
     );
 }
 
+/// A round in which every case ends UNKNOWN for one reason stops once
+/// every pair of input values was in a case: the other cases would end
+/// the same.
+#[test]
+fn explore_stops_early_when_every_case_is_unknown_for_one_reason() {
+    let before = "def label(n: int, flag: bool, upper: bool, short: bool) -> str:\n    return f\"{n!a}\" + (\"x\" if flag else \"y\")\n";
+    let after = before.replace("else \"y\"", "else \"z\"");
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.label");
+    let cases = e["cases"].as_array().unwrap();
+    assert!(cases.iter().all(|c| c["unknown"] == true), "{e}");
+    assert!(
+        (cases.len() as u64) < e["combinations"].as_u64().unwrap(),
+        "{e}"
+    );
+    assert!(
+        e["notes"][0]
+            .as_str()
+            .is_some_and(|n| n.starts_with("Explore stopped after")),
+        "{e}"
+    );
+}
+
 const CHECKSUM_TAG: &str = r#"import zlib
 
 

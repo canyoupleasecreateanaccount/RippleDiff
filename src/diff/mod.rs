@@ -1,23 +1,17 @@
 //! Change detection between two snapshots (SDD §7.1).
 //!
 //! Symbols are matched by canonical name (with redefinition ordinals). Code
-//! status compares syntax trees without positions (`ComparableStmt`), so
+//! status compares hashes of syntax trees without positions (`ComparableStmt`), so
 //! whitespace and comment edits are UNCHANGED with `formatting_only`, while
 //! docstrings, defaults and decorators count as changes.
 
 use std::collections::BTreeSet;
 
-use ruff_python_ast::comparable::ComparableStmt;
-
 use crate::languages::python::{Callable, PythonSnapshot};
 use crate::model::{ChangeStatus, ChangedSymbol, Match};
 
 fn same_syntax(a: &Callable, b: &Callable) -> bool {
-    a.fingerprint.len() == b.fingerprint.len()
-        && a.fingerprint
-            .iter()
-            .zip(&b.fingerprint)
-            .all(|(x, y)| ComparableStmt::from(x) == ComparableStmt::from(y))
+    a.fingerprint == b.fingerprint
 }
 
 pub fn compare(

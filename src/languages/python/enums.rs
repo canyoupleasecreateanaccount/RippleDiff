@@ -4009,6 +4009,12 @@ impl EnumIndex {
         self.aliases.contains_key(module)
     }
 
+    /// What `name` imported (or bound) at the top of `module` stands for,
+    /// before re-exports are followed.
+    pub fn alias(&self, module: &str, name: &str) -> Option<&str> {
+        self.aliases.get(module)?.get(name).map(String::as_str)
+    }
+
     /// The dotted target a name chain refers to, following re-exports.
     pub fn resolve(&self, module: &str, parts: &[&str]) -> Option<String> {
         let (first, rest) = parts.split_first()?;

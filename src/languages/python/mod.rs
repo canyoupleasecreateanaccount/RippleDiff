@@ -76,12 +76,16 @@ pub struct Callable {
     pub id: String,
     pub kind: NodeKind,
     pub span: Option<Span>,
-    /// Statements whose syntax defines this symbol's code: the whole `def`
-    /// for functions; the class header and its non-def body statements for
-    /// classes; the module's non-def top-level statements for modules.
-    pub fingerprint: Vec<Stmt>,
-    /// Source text of the same statements, to tell formatting-only edits.
-    pub text: String,
+    /// A hash of the syntax, without positions, of the statements that
+    /// define this symbol's code: the whole `def` for functions; the class
+    /// header and its non-def body statements for classes; the module's
+    /// non-def top-level statements for modules (see `syntax_hash`). A hash,
+    /// not the statements: a copy of every `def` doubled the memory a large
+    /// code base takes.
+    pub fingerprint: u128,
+    /// A hash of the source text of the same statements, to tell
+    /// formatting-only edits.
+    pub text: u64,
 }
 
 pub struct PythonSnapshot {
@@ -104,6 +108,7 @@ pub struct PythonSnapshot {
     /// `mutation::SharedMutations`), and the names each module binds.
     pub(crate) mutations: mutation::SharedMutations,
     pub(crate) module_bindings: eval::ModuleBindings,
+    pub(crate) lookups: eval::SharedLookups,
 }
 
 /// Explore threads share the two snapshots (`cli::explore_entries`).
@@ -206,14 +211,14 @@ fn index_defs(
             Stmt::FunctionDef(f) => {
                 let base = format!("{scope}.{}", f.name.id);
                 let symbol = unique(&base, seen);
-                let text = module.text[stmt.range()].to_owned();
+                let text = text_hash(&module.text[stmt.range()]);
                 callables.insert(
                     symbol.clone(),
                     Callable {
                         id: format!("{}:fn:{symbol}", side.prefix()),
                         kind: NodeKind::Function,
                         span: Some(module.span(stmt.range())),
-                        fingerprint: vec![stmt.clone()],
+                        fingerprint: syntax_hash([stmt]),
                         text,
                     },
                 );
@@ -245,14 +250,14 @@ fn index_defs(
                     .filter_map(strip_defs)
                     .collect::<Vec<_>>()
                     .into();
-                let text = own_text(module, &c.body, Some(c.range), stmt.range());
+                let text = text_hash(&own_text(module, &c.body, Some(c.range), stmt.range()));
                 callables.insert(
                     symbol.clone(),
                     Callable {
                         id: format!("{}:cls:{symbol}", side.prefix()),
                         kind: NodeKind::Class,
                         span: Some(module.span(stmt.range())),
-                        fingerprint: vec![Stmt::ClassDef(header)],
+                        fingerprint: syntax_hash([&Stmt::ClassDef(header)]),
                         text,
                     },
                 );
@@ -1310,6 +1315,36 @@ fn unique(base: &str, seen: &mut HashMap<String, u32>) -> String {
 
 /// A copy of `stmt` without function and class definitions, also inside
 /// compound statements: those are separate symbols with their own status.
+/// A 128-bit hash of statements' syntax without positions, comments or
+/// formatting (`ComparableStmt`): two hashes with different keys, so that
+/// two different definitions read the same only with a chance of 2^-128.
+fn syntax_hash<'a>(stmts: impl IntoIterator<Item = &'a Stmt>) -> u128 {
+    use std::hash::{Hash, Hasher};
+    let (mut a, mut b) = (
+        std::hash::DefaultHasher::new(),
+        std::hash::DefaultHasher::new(),
+    );
+    b.write_u8(0xa5);
+    let mut n = 0usize;
+    for s in stmts {
+        let key = ruff_python_ast::comparable::ComparableStmt::from(s);
+        key.hash(&mut a);
+        key.hash(&mut b);
+        n += 1;
+    }
+    a.write_usize(n);
+    b.write_usize(n);
+    (u128::from(a.finish()) << 64) | u128::from(b.finish())
+}
+
+/// A hash of source text (see `Callable::text`).
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
 fn strip_defs(stmt: &Stmt) -> Option<Stmt> {
     fn block(body: &[Stmt]) -> Vec<Stmt> {
         body.iter().filter_map(strip_defs).collect()
@@ -2164,6 +2199,35 @@ pub fn analyze(
     cap: u32,
     cache_dir: Option<&Path>,
 ) -> Result<PythonSnapshot> {
+    Ok(stage(dir, files, source_root, side, cap, cache_dir)?.finish())
+}
+
+/// A snapshot parsed and with its call graph, before its value flow is
+/// built (`Staged::finish`). Large commits run the call graph analysis of
+/// both snapshots before either flow, so that the memory PyCG takes for one
+/// snapshot is not added to the other's whole analysis.
+#[cfg(feature = "cli")]
+pub struct Staged {
+    side: Side,
+    graph: SnapshotGraph,
+    enums: enums::EnumIndex,
+    modules: BTreeMap<String, ParsedModule>,
+    scopes: Vec<Scope>,
+    callables: BTreeMap<String, Callable>,
+    diagnostics: Vec<Diagnostic>,
+    counts: Counts,
+}
+
+/// Parse a snapshot and build its call graph (see `Staged`).
+#[cfg(feature = "cli")]
+pub fn stage(
+    dir: &Path,
+    files: &[String],
+    source_root: &str,
+    side: Side,
+    cap: u32,
+    cache_dir: Option<&Path>,
+) -> Result<Staged> {
     let root_prefix = root_prefix(source_root);
     let mut diagnostics = Vec::new();
     let mut counts = Counts::default();
@@ -2244,14 +2308,21 @@ pub fn analyze(
         if name.is_empty() {
             continue;
         }
-        let fingerprint: Vec<Stmt> = module.ast.body.iter().filter_map(strip_defs).collect();
+        let fingerprint = syntax_hash(
+            &module
+                .ast
+                .body
+                .iter()
+                .filter_map(strip_defs)
+                .collect::<Vec<_>>(),
+        );
         callables.insert(
             name.clone(),
             Callable {
                 id: format!("{}:mod:{name}", side.prefix()),
                 kind: NodeKind::Module,
                 span: None,
-                text: own_text(module, &module.ast.body, None, module.ast.range),
+                text: text_hash(&own_text(module, &module.ast.body, None, module.ast.range)),
                 fingerprint,
             },
         );
@@ -2534,39 +2605,67 @@ pub fn analyze(
     resolve_self_calls(&mut graph, &modules, &scopes, &callables, &enums);
     counts.call_edges = graph.edges.len() as u64;
     counts.unresolved_calls = graph.unresolved_calls.len() as u64;
-    let flow = build_flow(&modules, &scopes, &callables, &graph, &enums, side);
-    let symbol_of: HashMap<&str, &str> = graph
-        .nodes
-        .iter()
-        .map(|n| (n.id.as_str(), n.symbol.as_str()))
-        .collect();
-    let mut call_targets: HashMap<String, Vec<String>> = HashMap::new();
-    for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
-        if let (Some(cs), Some(to)) = (&e.callsite, symbol_of.get(e.to.as_str())) {
-            call_targets
-                .entry(cs.id.clone())
-                .or_default()
-                .push((*to).to_owned());
-        }
-    }
-    drop(symbol_of);
-    counts.flow_functions = flow.functions.len() as u64;
-    counts.flow_incomplete_functions = flow.incomplete.len() as u64;
-    Ok(PythonSnapshot {
-        prefix: side.prefix(),
+    Ok(Staged {
+        side,
         graph,
-        flow,
         enums,
         modules,
-        scope_index: index_scopes(&scopes),
         scopes,
-        call_targets,
         callables,
         diagnostics,
         counts,
-        mutations: Default::default(),
-        module_bindings: Default::default(),
     })
+}
+
+#[cfg(feature = "cli")]
+impl Staged {
+    /// Build the value flow and finish the snapshot.
+    pub fn finish(self) -> PythonSnapshot {
+        let Staged {
+            side,
+            graph,
+            enums,
+            modules,
+            scopes,
+            callables,
+            diagnostics,
+            mut counts,
+        } = self;
+        let flow = build_flow(&modules, &scopes, &callables, &graph, &enums, side);
+        let symbol_of: HashMap<&str, &str> = graph
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.symbol.as_str()))
+            .collect();
+        let mut call_targets: HashMap<String, Vec<String>> = HashMap::new();
+        for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
+            if let (Some(cs), Some(to)) = (&e.callsite, symbol_of.get(e.to.as_str())) {
+                call_targets
+                    .entry(cs.id.clone())
+                    .or_default()
+                    .push((*to).to_owned());
+            }
+        }
+        drop(symbol_of);
+        counts.flow_functions = flow.functions.len() as u64;
+        counts.flow_incomplete_functions = flow.incomplete.len() as u64;
+        PythonSnapshot {
+            prefix: side.prefix(),
+            graph,
+            flow,
+            enums,
+            modules,
+            scope_index: index_scopes(&scopes),
+            scopes,
+            call_targets,
+            callables,
+            diagnostics,
+            counts,
+            mutations: Default::default(),
+            module_bindings: Default::default(),
+            lookups: Default::default(),
+        }
+    }
 }
 
 /// Most targets one call site may have in the call graph; a site PyCG
@@ -2650,6 +2749,9 @@ impl eval::SimEnv for PythonSnapshot {
     }
     fn module_bindings(&self) -> Option<&eval::ModuleBindings> {
         Some(&self.module_bindings)
+    }
+    fn lookups(&self) -> Option<&eval::SharedLookups> {
+        Some(&self.lookups)
     }
 }
 

@@ -3290,12 +3290,16 @@ impl<'s> Interp<'s> {
     /// `external_compare`): a stub for the question itself answers it,
     /// then one for the whole family (or for the same family about an
     /// earlier call). Unanswered, the question is listed, and the family
-    /// too once two of its questions were asked.
+    /// too once two of its questions were asked. A family of `x == 'a'`
+    /// questions (`plain` is the question's value) can also be answered
+    /// with a value: `x` is that value, so the question is whether it
+    /// equals the question's.
     fn decide_in(
         &mut self,
         about: &[String],
         question: &str,
         family: Option<&str>,
+        plain: Option<&crate::model::Lit>,
     ) -> Option<bool> {
         let Some(family) = family else {
             return self.decide(about, question);
@@ -3311,10 +3315,15 @@ impl<'s> Interp<'s> {
         }
         let family_key = format!("?{family}");
         let answer = match self.stubs.get(&family_key) {
-            Some(v) => Some((family_key.clone(), v.truthy())),
-            None => self.earlier_answer(&family_key),
+            Some(v) => Some((family_key.clone(), v.clone())),
+            None => self.earlier_stub(&family_key),
         };
-        if let Some((k, answer)) = answer {
+        if let Some((k, v)) = answer {
+            let answer = match (&v, plain) {
+                (Value::Bool(b), _) => *b,
+                (v, Some(p)) => lit_of(v).and_then(|v| v.equals(p)).unwrap_or(false),
+                (v, None) => v.truthy(),
+            };
             self.answered_about(about, k);
             return Some(answer);
         }
@@ -3330,6 +3339,11 @@ impl<'s> Interp<'s> {
     /// The answer to the same question about an earlier call at the same
     /// place (the same text but for the `#n` call counts), and its key.
     fn earlier_answer(&self, key: &str) -> Option<(String, bool)> {
+        self.earlier_stub(key).map(|(k, v)| (k, v.truthy()))
+    }
+
+    /// [`Interp::earlier_answer`] as the stub's value.
+    fn earlier_stub(&self, key: &str) -> Option<(String, Value)> {
         const MAX_FOLLOWED: u32 = 8;
         // The text with each `#n` call count blanked, and the counts.
         fn family(key: &str) -> (String, Vec<u32>) {
@@ -3361,7 +3375,7 @@ impl<'s> Interp<'s> {
                 theirs == mine && their_counts.iter().zip(&counts).all(|(a, b)| a <= b)
             })
             .min_by(|a, b| a.0.cmp(b.0))
-            .map(|(k, v)| (k.clone(), v.truthy()))
+            .map(|(k, v)| (k.clone(), v.clone()))
     }
 
     /// Note that the run relied on the answer to `key`, a question about
@@ -3757,7 +3771,8 @@ impl<'s> Interp<'s> {
             ("==", None, Some(_)) if plain.is_some() => Some(format!("{b} == *")),
             _ => None,
         };
-        match self.decide_in(&about, &question, family.as_deref()) {
+        let plain_value = plain.as_ref().map(|(_, v)| v.clone());
+        match self.decide_in(&about, &question, family.as_deref(), plain_value.as_ref()) {
             Some(answer) => {
                 let mut answer = answer;
                 if let Some((x, v)) = plain {

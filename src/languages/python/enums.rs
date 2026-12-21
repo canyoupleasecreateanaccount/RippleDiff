@@ -164,6 +164,11 @@ pub struct EnumIndex {
     /// annotation text, for exploration.
     #[serde(default)]
     pub type_aliases: BTreeMap<String, String>,
+    /// Type aliases bound only for type checkers (`if TYPE_CHECKING: Word
+    /// = Annotated[str, ...]`, a class at run time): annotations mean
+    /// them, for exploration.
+    #[serde(default)]
+    pub annotation_aliases: BTreeMap<String, String>,
     #[serde(default)]
     aliases: BTreeMap<String, BTreeMap<String, String>>,
     /// Module-level objects by full symbol.
@@ -2771,6 +2776,43 @@ impl EnumIndex {
                         .insert(format!("{name}.{target}"), text_of(name, value));
                 }
             }
+            // `if TYPE_CHECKING:` bodies are left out of the module's
+            // effective body; their typing aliases are what annotations
+            // mean.
+            for stmt in &m.ast.body {
+                let Stmt::If(s) = stmt else { continue };
+                if !dotted(&s.test).is_some_and(|p| p.last() == Some(&"TYPE_CHECKING")) {
+                    continue;
+                }
+                for stmt in &s.body {
+                    let (target, value) = match stmt {
+                        Stmt::Assign(a) => match a.targets.as_slice() {
+                            [Expr::Name(n)] => (n.id.as_str(), a.value.as_ref()),
+                            _ => continue,
+                        },
+                        Stmt::AnnAssign(a) => match (a.target.as_ref(), &a.value) {
+                            (Expr::Name(n), Some(v)) => (n.id.as_str(), v.as_ref()),
+                            _ => continue,
+                        },
+                        _ => continue,
+                    };
+                    let typing = match value {
+                        Expr::Subscript(s) => dotted(&s.value).is_some_and(|p| {
+                            matches!(
+                                *p.last().unwrap_or(&""),
+                                "Annotated" | "Union" | "Optional" | "Literal"
+                            )
+                        }),
+                        Expr::BinOp(b) => b.op == ast::Operator::BitOr,
+                        _ => false,
+                    };
+                    if typing {
+                        index
+                            .annotation_aliases
+                            .insert(format!("{name}.{target}"), text_of(name, value));
+                    }
+                }
+            }
             for (k, digest) in environment_bindings(m, &aliases, &index.modules) {
                 index.module_external.insert(format!("{name}.{k}"), digest);
             }
@@ -3947,6 +3989,7 @@ impl EnumIndex {
             constants: self.constants.clone(),
             records: self.records.clone(),
             type_aliases: self.type_aliases.clone(),
+            annotation_aliases: self.annotation_aliases.clone(),
             aliases,
             module_objects: self.module_objects.clone(),
             global_initials: self.global_initials.clone(),

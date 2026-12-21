@@ -13722,6 +13722,70 @@ fn explore_answers_a_family_of_membership_questions_at_once() {
     );
 }
 
+/// Annotations Explore reads as the types they stand for: `Annotated[T,
+/// ...]` is `T`, the numeric ABCs of `numbers` are numbers, and an alias
+/// bound only for type checkers (`if TYPE_CHECKING: Word = Annotated[str,
+/// ...]`, a class at run time) is what it says (inflect's `num: Number |
+/// Word` was an object of unknown class, and every case a question).
+#[test]
+fn explore_reads_annotated_numbers_and_type_checking_aliases() {
+    let types = "from typing import TYPE_CHECKING, Annotated\n\nif TYPE_CHECKING:\n    Word = Annotated[str, \"at least one character\"]\nelse:\n    class Word:\n        pass\n";
+    let before = "from numbers import Number\nfrom typing import Annotated\n\nfrom pkg.types import Word\n\n\ndef words(num: Number | Word, sep: Annotated[str, \"x\"] = \",\") -> str:\n    return str(num) + sep\n";
+    let after = before.replace("str(num) + sep", "sep + str(num)");
+    let data = explore_files(&[
+        ("pkg/__init__.py", "", ""),
+        ("pkg/types.py", types, types),
+        ("pkg/m.py", before, &after),
+    ]);
+    let e = exploration(&data, "pkg.m.words");
+    assert_eq!(e["counts"]["unknown"], 0, "{e:#}");
+    let kinds = |name: &str| -> Vec<String> {
+        e["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["inputs"][name]["type"].as_str().unwrap_or("").to_owned())
+            .collect()
+    };
+    let num = kinds("num");
+    assert!(
+        num.iter().any(|k| k == "float") && num.iter().any(|k| k == "str"),
+        "{e:#}"
+    );
+    assert!(kinds("sep").iter().all(|k| k == "str"), "{e:#}");
+    assert!(e["counts"]["output_changed"].as_u64().unwrap() > 0, "{e:#}");
+}
+
+/// A dispatch on a value from outside that a change extends (`section in
+/// (..., "indexers")`) asks one question per value: the family of them is
+/// also answered with each value only one version compares with, so the
+/// new one is tried (sabnzbd `del_from_section`).
+#[test]
+fn explore_answers_an_equality_family_with_a_value_the_change_adds() {
+    let before = "import configobj\n\n\ndef del_from_section() -> bool:\n    section = configobj.ConfigObj().get(\"section\", \"\")\n    if section in (\"sorters\", \"servers\", \"rss\", \"categories\"):\n        return True\n    return False\n";
+    let after = before.replace("\"categories\")", "\"categories\", \"indexers\")");
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.del_from_section");
+    let cases = e["cases"].as_array().unwrap();
+    let changed: Vec<&Value> = cases
+        .iter()
+        .filter(|c| c["output_changed"] == true)
+        .collect();
+    assert!(!changed.is_empty(), "{e:#}");
+    assert!(
+        changed
+            .iter()
+            .all(|c| c["before"]["result"]["repr"] == "False"
+                && c["after"]["result"]["repr"] == "True"
+                && c["stubs"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .any(|(k, v)| k.ends_with(" == *") && v["repr"] == "'indexers'")),
+        "{e:#}"
+    );
+}
+
 /// A `for` over a display that spreads a value from outside (`for folder
 /// in (here, *here.parents)`) follows it as iteration does: a question
 /// decides whether it has items (factoid `find_root`).

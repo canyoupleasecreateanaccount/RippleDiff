@@ -32,6 +32,18 @@ def run_id(repo, commit):
     return f"{repo.replace('/', '__')}-{commit[:8]}"
 
 
+THROUGH = "a nested function: explored through "
+
+
+def entry_of(explorations, entry):
+    """The labelled function, or the one that returns it when Explore
+    explores it through that one (its cases call what it returned)."""
+    for e in explorations:
+        if e["entry"] == entry and (e.get("skipped") or "").startswith(THROUGH):
+            return e["skipped"][len(THROUGH):]
+    return entry
+
+
 def finding(run_dir, row):
     """('kept', best confidence) / ('gone', None) / ('no run', None)."""
     rid = run_id(row["repository"], row["commit"])
@@ -39,8 +51,9 @@ def finding(run_dir, row):
     if os.path.exists(full):
         with gzip.open(full) as f:
             data = json.load(f)
+        entry = entry_of(data.get("explorations", []), row["entry"])
         for e in data.get("explorations", []):
-            if e["entry"] != row["entry"]:
+            if e["entry"] != entry:
                 continue
             changed = [
                 c
@@ -61,8 +74,9 @@ def finding(run_dir, row):
         summary = json.load(f)
     if summary.get("rc") != 0:
         return "no run", None
+    entry = entry_of(summary.get("explorations", []), row["entry"])
     for e in summary.get("explorations", []):
-        if e["entry"] == row["entry"]:
+        if e["entry"] == entry:
             c = e.get("counts") or {}
             if c.get("output_changed") or c.get("error_changed"):
                 return "kept", "none"

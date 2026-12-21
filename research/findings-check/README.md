@@ -61,7 +61,9 @@ python3 research/findings-check/precision.py /tmp/check
 
 It prints, for each label, how many functions still have a changed
 output or error that is not unknown, and the share of real findings by
-the best confidence of each function's cases. A fix of the evaluator
+the best confidence of each function's cases. A nested function that a
+build explores through the function returning it (dm-haiku's
+`wrapped_init_fn`, through `add_state_to_init_fn`) is looked up there. A fix of the evaluator
 should keep `REAL` and `BUG` and lose `ARTIFACT` and `WRONG`. The labels
 describe the cases as that rerun reported them: when a build reports
 other cases for a function, read them again (docs/PILOT.md, "Precision of

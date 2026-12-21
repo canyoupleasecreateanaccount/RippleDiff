@@ -611,7 +611,31 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
     let expr = expr?;
     let named = |parts: Vec<&str>| -> String {
         match env.enums().resolve(module, &parts) {
+            // `if TYPE_CHECKING: Word = Annotated[str, ...]`, a class at
+            // run time.
+            Some(full)
+                if env.enums().annotation_aliases.contains_key(&full)
+                    && ALIAS_DEPTH.with(|d| d.get()) < 4 =>
+            {
+                let text = env.enums().annotation_aliases[&full].clone();
+                let alias_module = full.rsplit_once('.').map_or(module, |x| x.0).to_owned();
+                ALIAS_DEPTH.with(|d| d.set(d.get() + 1));
+                let tag = crate::languages::python::nesting::parse_expression(&text)
+                    .and_then(|parsed| annotation_type(env, &alias_module, Some(parsed.expr())));
+                ALIAS_DEPTH.with(|d| d.set(d.get() - 1));
+                tag.unwrap_or_else(|| "?".into())
+            }
             Some(full) if env.enums().classes.contains_key(&full) => format!("enum:{full}"),
+            // The numeric ABCs: numbers of the builtin kinds.
+            Some(full) if full == "numbers.Integral" => "int".into(),
+            Some(full)
+                if matches!(
+                    full.as_str(),
+                    "numbers.Number" | "numbers.Complex" | "numbers.Real" | "numbers.Rational"
+                ) =>
+            {
+                "float".into()
+            }
             // `String = Union[str, bytes]`: a module-level alias.
             Some(full)
                 if env.enums().type_aliases.contains_key(&full)
@@ -756,6 +780,15 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
                     .map(|e| annotation_type(env, module, Some(e)))
                     .collect();
                 format!("tuple:{}", serde_json::json!(tags?))
+            }
+        }
+        // `Annotated[str, Query()]`: the type, without what it carries.
+        Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Annotated")) => {
+            match s.slice.as_ref() {
+                Expr::Tuple(t) if !t.elts.is_empty() => {
+                    annotation_type(env, module, Some(&t.elts[0]))?
+                }
+                _ => "?".into(),
             }
         }
         Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Optional")) => {
@@ -4291,10 +4324,16 @@ fn explore_round(
     let mut parses_urls = false;
     let mut makes_paths = false;
     let mut documented_urls: Vec<String> = Vec::new();
-    for env in [before, after] {
+    // The literals each version compares with, for the values a change
+    // adds to a dispatch or takes from it (`one_sided`).
+    let mut compared: [BTreeSet<String>; 2] = Default::default();
+    for (side, env) in [before, after].into_iter().enumerate() {
         for f in closure(env, entry) {
             if let Some((def, _, _)) = env.function(&f) {
                 lits.visit_body(&def.body);
+                let mut own = Literals::default();
+                own.visit_body(&def.body);
+                compared[side].extend(own.strs.drain(..own.compared));
                 if let Some(Stmt::Expr(e)) = def.body.first()
                     && let Expr::StringLiteral(doc) = e.value.as_ref()
                 {
@@ -4358,6 +4397,14 @@ fn explore_round(
             functions.insert(f);
         }
     }
+    // Compared with in one version only, the added ones first: `section in
+    // (..., "indexers")` dispatches on a value the old version turns away.
+    let one_sided: Vec<Value> = compared[1]
+        .difference(&compared[0])
+        .chain(compared[0].difference(&compared[1]))
+        .take(MAX_VALUES_PER_STUB - 2)
+        .map(|s| Value::str(s))
+        .collect();
     if parses_urls {
         lits.add_urls(&documented_urls);
     }
@@ -4842,11 +4889,15 @@ fn explore_round(
             // The first answer is the one most cases keep: a value that
             // is there, true and has items leads further into the code.
             let first = !s.ends_with(" is None");
-            dims.push((
-                s.clone(),
-                "stub",
-                vec![Value::Bool(first), Value::Bool(!first)],
-            ));
+            let mut values = vec![Value::Bool(first), Value::Bool(!first)];
+            // A family of `x == 'a'` questions (see the evaluator's
+            // `decide_in`) also takes a value: `x` is that value, so each
+            // question compares with it. The values one version alone
+            // compares with tell the versions apart.
+            if s.ends_with(" == *") {
+                values.extend(one_sided.iter().cloned());
+            }
+            dims.push((s.clone(), "stub", values));
             continue;
         }
         let mut values = match fixed_stubs.get(s) {

@@ -19,7 +19,17 @@ that need an object from 14,800 first-cause cases to 5,500); analyses
 shared per snapshot (0.87 times the time); gzipped `--cache-dir`
 entries; directories of runs killed outright removed; `os.O_*` and
 `errno` values; URL inputs for code that splits URLs; what a method
-leaves in `self` compared. Left:
+leaves in `self` compared. Then, for 0.9.0: functions a function
+returns are called (`then_call`); question families, with values one
+version alone compares with; import-time conditions are no branches of
+the functions that read their results; definitions chosen at import by
+the environment; pure `pathlib` paths of known text; literals per
+parameter and from the module constants a parameter is looked up in;
+readers of changed module and class values explored; writes through
+objects of a known class, into the function's own containers and their
+items; an early stop for rounds whose cases all end UNKNOWN for one
+reason; a faster Explore and less memory on large commits;
+`--explore-seconds 0` for the same results on every run. Left:
 
 - Writes. Of 21,800 places on the 300 commits, 6,400 are attributes read
   through more than 20 other objects by name, 5,400 objects the code got
@@ -35,25 +45,21 @@ leaves in `self` compared. Left:
 - One place keeps a run partial: 31 of the 199 runs partial only for
   writes have one place left, 61 at most three. A report could say how
   much of the changed flow it follows instead of only partial or not.
-- Returned functions: a function whose result is a closure whose code
-  changed (a decorator's wrapper, a factory's handler) is UNKNOWN
-  (13,200 cases in 209 runs); calling both closures with the same
-  generated arguments would compare them.
-- Callees that stop at a branch on an unknown value are the first cause
-  of 56,700 UNKNOWN cases; they mostly stop at a question about an
-  outside value (`bool(args.config_file)`) that Explore did not answer
-  within its budget of questions.
-- Module-level definitions chosen at import time
-  (`if os.getenv("DEBUG"): def print_debug(...)` / `else: ...`) give
-  several call targets; uwsm's `main` is UNKNOWN in all 64 cases.
-- A `PurePosixPath`'s `parts` is still a value from outside:
-  claude-obsidian's functions that build an `os.open` flag from a
-  path's parts are UNKNOWN now that the flags are known (see the
-  `pathlib` item below).
-- Explore gives the many `str` parameters of a large function the same
-  first candidate: guillaumemeyer's `rewrite` (24 parameters) ends all
-  64 cases in `ValueError: unknown strength: http`, as `strength` never
-  gets one of the values the function checks for.
+- Returned functions: lambdas, bound methods and objects that hold
+  functions (liesel's `Var`) are still not called, nor results that
+  hold an outside value on one side and a list of it on the other.
+- Callees that stop at a branch on an unknown value: the long question
+  chains of python-lsp-server's `m_initialize` (pluggy's results), and
+  `bool(...)` of outside values (22,600 cases).
+- A definition chosen at import by a class attribute computed from the
+  environment (uwsm 5d216ec4's `DebugFlag.debug`) still gives two call
+  targets.
+- `unicodedata` has no model: 350 UNKNOWN cases in 13 runs
+  (`unidata_version`, `normalize`, `category`, `bidirectional`, `name`);
+  ui-ux-pro-max's `generate_design_system` found its added `lang` and
+  `direction` fields with a text of one space and lost them once Explore
+  tried a path-like text first, whose letters reach `unicodedata.name`.
+  The values for ASCII text are fixed and could be computed.
 - Inputs hold the parameters of both versions: a parameter only one
   version takes goes into the other one's `**kwargs`, so a renamed
   constructor parameter shows as a different `self.kwargs` (rlm's

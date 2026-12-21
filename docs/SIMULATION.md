@@ -514,6 +514,13 @@ Enum classes (`Enum`, `IntEnum`, `StrEnum`, mixins) are read without
 running them; a method an Enum class defines is that method, also on a
 member of a `str` Enum.
 
+Annotations give the kinds of values: `Annotated[T, ...]` is `T`, the
+`numbers` ABCs are numbers (`Integral` integers, `Number`, `Real` and the
+others floats), a module-level alias (`String = Union[str, bytes]`,
+`Alias: TypeAlias = "float | str"`) is what it names, and so is one bound
+only for type checkers (`if TYPE_CHECKING: Word = Annotated[str, ...]`,
+with a class of that name at run time).
+
 Values the repository itself passes come first: literal arguments of calls
 to the explored function anywhere in the after snapshot (tests and scripts
 included, through imports and re-exports) and the rows of
@@ -994,6 +1001,18 @@ a framework may hand back in its scope an object it was given). An item
 of an external value under such a key, a float or a tuple of plain
 values, and numpy-style indexes (`a[:, 0]`, `a[..., None, 1:3]`) are
 external values named by the index.
+
+Questions that differ only in a plain value make a family: `'K' in cfg`
+for each key a loop checks belongs to `?* in cfg`, and `x == 'a'`,
+`x == 'b'` to `?x == *`. Once two questions of a family come up, the
+family is a question too, and its answer settles every question of it
+that has no answer of its own: for `* in v`, true means every key is
+there and false none is; for `x == *`, true means equal to the first
+value compared, false equal to none, and a plain value means `x` is that
+value, so each question compares with it. Explore answers a `x == *`
+family with true, false and up to two texts that the code it runs
+compares with in one version only, so a value a change adds to a
+dispatch (`section in (..., "indexers")`) is tried.
 
 Explore answers each question on its own, so two questions about one
 value can get answers that do not fit together (`x == ""` and `bool(x)`

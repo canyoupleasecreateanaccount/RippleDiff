@@ -151,6 +151,9 @@ def summarize(report, max_cases):
         "mode": comp["mode"],
         "analysis": report["completeness"]["static_status"],
         "partial_reasons": report["completeness"]["reasons"],
+        # Functions the change concerns / those the value flow follows fully
+        # (absent before schema 0.8).
+        "flow_followed": report["completeness"].get("flow"),
         "changed": [
             "%s (%s, %s)" % (s["symbol"], s["kind"].lower(), s["status"].lower())
             for s in report["changed_symbols"]

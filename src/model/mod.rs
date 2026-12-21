@@ -410,8 +410,33 @@ pub struct Completeness {
     pub reasons: Vec<String>,
     /// Gaps elsewhere in the repository that cannot reach the change.
     pub notes: Vec<String>,
+    /// How much of the changed flow the analysis follows.
+    pub flow: FlowFollowed,
     pub before: Counts,
     pub after: Counts,
+}
+
+/// The functions of the analyzed code (not tests, examples, docs or
+/// benchmarks) that are changed or that the changed values reach, and how
+/// many of them the value flow follows fully: no write of a changed value
+/// it stops at and no construct it does not model. A partial report with
+/// one function of many not followed differs from one with most of them.
+#[derive(Serialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FlowFollowed {
+    pub functions: u64,
+    pub followed: u64,
+}
+
+/// `", the flow follows N of M function(s) fully"` for a partial status
+/// when some functions are followed; empty otherwise.
+pub fn followed_text(flow: &FlowFollowed) -> String {
+    if flow.functions == 0 || flow.followed == flow.functions {
+        return String::new();
+    }
+    format!(
+        ", the value flow follows {} of the {} function(s) the change concerns fully",
+        flow.followed, flow.functions
+    )
 }
 
 /// A Python value as reported: type name and `repr` (a string, so large or

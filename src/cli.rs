@@ -868,6 +868,28 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             }
         }
     }
+    // How many of the functions the change concerns the flow follows fully.
+    let flow_followed = {
+        let is_function =
+            |f: &str| before.flow.functions.contains(f) || after.flow.functions.contains(f);
+        let reach: BTreeSet<&str> = changed_symbols
+            .iter()
+            .chain(&reached_before)
+            .chain(&reached_after)
+            .map(String::as_str)
+            .chain(written_in.iter().copied())
+            .chain(flow_affecting.iter().copied())
+            .filter(|f| is_function(f) && !simulation::explore::is_test_or_example(f))
+            .collect();
+        let stopped = reach
+            .iter()
+            .filter(|f| written_in.contains(*f) || flow_affecting.contains(*f))
+            .count();
+        model::FlowFollowed {
+            functions: reach.len() as u64,
+            followed: (reach.len() - stopped) as u64,
+        }
+    };
     let coverage = completeness::Coverage::new(
         &changed,
         &impacts,
@@ -1270,6 +1292,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             },
             reasons,
             notes,
+            flow: flow_followed,
             before: before_counts,
             after: after_counts,
         },
@@ -1830,7 +1853,8 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
     match report.completeness.static_status {
         StaticStatus::Complete => println!("Analysis: complete for the supported static model"),
         StaticStatus::Partial => println!(
-            "Analysis: partial ({})",
+            "Analysis: partial{} ({})",
+            model::followed_text(&report.completeness.flow),
             report.completeness.reasons.join("; ")
         ),
     }

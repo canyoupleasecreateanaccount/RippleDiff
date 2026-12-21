@@ -250,7 +250,8 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
         StaticStatus::Partial => {
             let _ = writeln!(
                 out,
-                "Analysis: **partial** ({})  ",
+                "Analysis: **partial**{} ({})  ",
+                crate::model::followed_text(&report.completeness.flow),
                 report.completeness.reasons.join("; ")
             );
         }

@@ -179,11 +179,25 @@ mod tests {
         let young = make("ripplediff-young");
         // Not a run's directory.
         let other = make("other-dir");
-        assert_eq!(remove_dead(tmp.path()), 1);
+        // A process another test starts holds a copy of every open file
+        // between its fork and its exec, locks included: an ended run's
+        // directory goes once that copy is closed.
+        let sweep = |gone: &std::path::Path| {
+            let mut removed = 0;
+            for _ in 0..200 {
+                removed += remove_dead(tmp.path());
+                if !gone.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            removed
+        };
+        assert_eq!(sweep(&ended), 1);
         assert!(live.exists() && young.exists() && other.exists());
         assert!(!ended.exists());
         drop(held);
-        assert_eq!(remove_dead(tmp.path()), 1);
+        assert_eq!(sweep(&live), 1);
         assert!(!live.exists() && young.exists());
     }
 }

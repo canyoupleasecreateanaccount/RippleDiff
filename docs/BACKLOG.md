@@ -1,8 +1,66 @@
 # Backlog
 
-Ideas and known gaps after v0.8, roughly by priority. Each item says why
+Ideas and known gaps after v0.9, roughly by priority. Each item says why
 it matters; nothing here is promised. Pilots that found an item are in
 [PILOT.md](PILOT.md).
+
+## From the full rerun for 0.9.0
+
+The full rerun of the 3,821 commits before 0.9.0 (PILOT.md, "Full
+rerun for 0.9.0"): 38.9% complete and 23.4% of the explored cases
+UNKNOWN on the 3,768 runs both builds finished; 218 functions with new
+output or error findings and 13 lost, all checked against the code. The
+false ones that rules could tell apart were fixed before the release.
+Left:
+
+- Inputs built from classes in test code. Autovisor's `get_video_attr`
+  got a `page` of the test double `_Page` (tests/test_utils.py), and the
+  commit changed that double, so an unchanged function has a finding. A
+  change of a class from test code is not a change of the function it is
+  passed to; such inputs could be built from one version's class only,
+  or the finding marked as coming from test code.
+- Defaults of outside constructors are not known. DreamO's
+  `DreamOPipeline.__init__` now passes `None, None` to
+  `super().__init__` for `image_encoder` and `feature_extractor`, which
+  are `FluxPipeline`'s own defaults, and the made-up `(init)` arguments
+  differ (medium). A call that passes a parameter's default explicitly
+  could be the same call.
+- An outside function replaced by a local copy. Semantic-VAE's
+  `read_sources` called audiotools' `util.find_audio` (a made-up,
+  non-empty result) and now a word-for-word local copy, which returns
+  `[]` for `ext=[]` (medium). The made-up result and the computed one
+  differ only because one is made up.
+- A difference of type alone is a change (`200` and `HTTPStatus.OK`,
+  equal with `==`), as `1` and `1.0` are: flask-restx's `marshal_with`
+  changed only the type of its default code. The text could say that
+  the values are equal with `==`.
+- The text of a finding on a value from outside names that value, not
+  the items written into it: home-information's `expire_magic_code`
+  (`request.session[k] = None` replaced by `pop`) says
+  `request.session <external> vs (not set)`.
+- Rated low as designed, on made-up values of the wrong kind: cashews
+  (a number for `func_args`), spleeter (argparse choices), insights (a
+  text stub where a dict is read), DeeZy (`enum_class=[]`),
+  django-extensions' `get_jupyterlab` and `get_notebook`
+  (`options=0`). hydrus' `ResizeNumPyImage` is rated high on text
+  dimensions because only a stub's result is involved; the change is
+  real for numbers too.
+- Questions a round raises on the way down are not all asked:
+  ui-ux-pro-max-skill's `generate_design_system` (three copies) was found
+  on `query=' '` in 0.8.0 and is UNKNOWN now, at an equality of two
+  fields of the same CSV rows two calls deeper.
+- Explore stops rounds at a time limit (`--explore-seconds`), so a
+  loaded machine can end a function's rounds earlier: codex-autoresearch's
+  `status` had 39 changed cases in one run and 10 in another of the same
+  build. `--explore-seconds 0` gives the same results on every run.
+- Arguments of a stubbed call are not compared: a stub gives both versions
+  the same value whatever they pass. Princess-connection-farm's
+  `Jiaohuan.goto_menu` now calls `self.goto(HuodongMenu, ...)` instead of
+  `self.goto(HuodongMapBase, ...)` and every case is the same; the 0.8.0
+  build called it a branch change only because the module's constants
+  built more objects at import. A call whose arguments differ between the
+  versions, and whose result the function returns or drops, is a change
+  of what the function does.
 
 ## From the full rerun after 0.8.0
 

@@ -657,8 +657,9 @@ struct SideOutcome {
     /// The dicts, lists, sets and objects given as inputs, as the run left
     /// them (`None`: what is in one is not known).
     args_after: Vec<(String, Option<Value>)>,
-    /// The objects built for `{"new": ...}` inputs as the run started
-    /// (`None`: their state was not known then).
+    /// The objects built for `{"new": ...}` inputs, and the other inputs
+    /// in `args_after` whose state was known, as the run started (`None`:
+    /// their state was not known then).
     built_before: Vec<(String, Option<Value>)>,
 }
 
@@ -942,10 +943,20 @@ fn run_side_unguarded(
             _ => None,
         })
         .collect();
+    // A copy of each given value as the run starts: an input each version
+    // makes differently (deptry's dataclass field renamed) differs before
+    // the function runs, which is no change of the function's own.
+    let given_before: Vec<(String, Option<Value>)> = given
+        .iter()
+        .filter_map(|(n, v)| {
+            v.snapshot(eval::TRACE_VALUE_ITEMS)
+                .map(|s| (n.clone(), Some(s)))
+        })
+        .collect();
     let mut out = interp.run(&spec.entry, params);
     crate::languages::python::value::begin_run();
     // The objects the run built for `{"new": ...}` inputs (`self`).
-    let (built, built_before): (Vec<_>, Vec<_>) = std::mem::take(&mut out.built)
+    let (built, mut built_before): (Vec<_>, Vec<_>) = std::mem::take(&mut out.built)
         .into_iter()
         .filter(|(n, v, _)| {
             !packed.contains(n)
@@ -953,6 +964,7 @@ fn run_side_unguarded(
         })
         .map(|(n, v, start)| ((n.clone(), v), (n, start)))
         .unzip();
+    built_before.extend(given_before);
     let args_after: Vec<(String, Option<Value>)> = given
         .into_iter()
         .chain(built)
@@ -1226,6 +1238,12 @@ fn holds_code(v: &Value, opaque: bool) -> bool {
 /// such objects.
 type AttrDiff = (String, Option<Value>, Option<Value>);
 fn differing_attrs(b: &Value, a: &Value) -> Option<Vec<AttrDiff>> {
+    differing_attrs_within(b, a, &[])
+}
+
+/// [`differing_attrs`] of objects held, through attributes, by the
+/// objects at the addresses of `outer`.
+fn differing_attrs_within(b: &Value, a: &Value, outer: &[(usize, usize)]) -> Option<Vec<AttrDiff>> {
     let (Value::Object(x), Value::Object(y)) = (b, a) else {
         return None;
     };
@@ -1238,7 +1256,8 @@ fn differing_attrs(b: &Value, a: &Value) -> Option<Vec<AttrDiff>> {
     let (xs, ys) = (assigned_attrs(x), assigned_attrs(y));
     // An attribute that holds the object itself (`AddHashes(self)` keeps
     // its controller) differs only if something else in it does.
-    let outer = [(address(x), address(y))];
+    let mut outer = outer.to_vec();
+    outer.push((address(x), address(y)));
     let mut out = Vec::new();
     for (k, vx) in xs.iter() {
         let vy = ys.iter().find(|(n, _)| n == k).map(|(_, v)| v);
@@ -1249,17 +1268,62 @@ fn differing_attrs(b: &Value, a: &Value) -> Option<Vec<AttrDiff>> {
             )
             .0 == Comparison3::Different
                 && same_but_added_attrs_within(vx, vy, &outer) == Some(false)
+                // An object it holds differs as this one does: a private
+                // attribute renamed in it is no change (artifacts' registry
+                // held by its validator).
+                && !(outer.len() < 4
+                    && differing_attrs_within(vx, vy, &outer).is_some_and(|d| d.is_empty()))
         });
         if differs {
             out.push((k.clone(), Some(vx.clone()), vy.cloned()));
         }
     }
+    // A private attribute renamed inside the class (`self._data` to
+    // `self._first_try_data`, with the same value): code outside the class
+    // reads neither, and the methods that do are compared on their own.
+    let private = |k: &str| k.starts_with('_') && !k.starts_with("__");
+    let mut renamed: Vec<String> = Vec::new();
+    out.retain(|(k, vx, vy)| {
+        let (Some(vx), None) = (vx, vy) else {
+            return true;
+        };
+        if !private(k) {
+            return true;
+        }
+        let new = ys.iter().find(|(n, w)| {
+            private(n)
+                && !renamed.contains(n)
+                && !xs.iter().any(|(m, _)| m == n)
+                && compare(
+                    Some((CellStatus::Value, Some(vx.clone()))),
+                    Some((CellStatus::Value, Some(w.clone()))),
+                )
+                .0 == Comparison3::Same
+        });
+        match new {
+            Some((n, _)) => {
+                renamed.push(n.clone());
+                false
+            }
+            None => true,
+        }
+    });
     Some(out)
 }
 
 /// What differs between what each version left in an argument, for the
 /// finding's text: the differing attributes of an object, at most three.
 fn left_difference(name: &str, b: &Value, a: &Value, diffs: Option<&[AttrDiff]>) -> String {
+    attr_difference(name, b, a, diffs, 0)
+}
+
+fn attr_difference(
+    name: &str,
+    b: &Value,
+    a: &Value,
+    diffs: Option<&[AttrDiff]>,
+    depth: usize,
+) -> String {
     if let Some(diffs) = diffs.filter(|d| !d.is_empty()) {
         let show = |v: &Option<Value>| {
             v.as_ref().map_or("(not set)".to_owned(), |v| {
@@ -1273,7 +1337,27 @@ fn left_difference(name: &str, b: &Value, a: &Value, diffs: Option<&[AttrDiff]>)
         let mut parts: Vec<String> = diffs
             .iter()
             .take(3)
-            .map(|(k, vx, vy)| format!("{name}.{k} {} vs {}", show(vx), show(vy)))
+            .map(|(k, vx, vy)| {
+                // Two objects that print alike (`<pkg.Client object>`): the
+                // attributes inside them that differ.
+                if depth < 3
+                    && let (Some(x), Some(y)) = (vx, vy)
+                    && show(vx) == show(vy)
+                    && let Some(inner) = differing_attrs(x, y).filter(|d| !d.is_empty())
+                {
+                    return attr_difference(&format!("{name}.{k}"), x, y, Some(&inner), depth + 1);
+                }
+                // The hidden attribute with what a base class from outside
+                // was given.
+                if k == "(init)" {
+                    return format!(
+                        "the arguments {name} gives the constructor of its base class from outside {} vs {}",
+                        show(vx),
+                        show(vy)
+                    );
+                }
+                format!("{name}.{k} {} vs {}", show(vx), show(vy))
+            })
             .collect();
         if diffs.len() > 3 {
             parts.push(format!("{} more", diffs.len() - 3));
@@ -1626,9 +1710,16 @@ fn paired(
                 }
                 _ => Vec::new(),
             };
+            // An attribute the new class gives as a property, a method or
+            // a class attribute (`self.stop` became a `cached_property`):
+            // reading it still gives a value, which is not compared.
+            let provided = |k: &str| match va {
+                Value::Object(o) => funcs::class_binds(after, &o.class, k),
+                _ => false,
+            };
             let diffs = differing_attrs(vb, va).map(|d| {
                 d.into_iter()
-                    .filter(|(k, _, _)| !skip.contains(k))
+                    .filter(|(k, _, vy)| !skip.contains(k) && (vy.is_some() || !provided(k)))
                     .collect::<Vec<_>>()
             });
             let differs = match &diffs {

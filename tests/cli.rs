@@ -9373,6 +9373,186 @@ fn what_methods_leave_in_self_is_compared() {
     assert_eq!(keep["counts"]["output_changed"], 0, "{keep}");
 }
 
+/// An attribute that holds an object prints alike in both versions
+/// (`<m.Proxy object>`): the finding names the attribute inside it that
+/// differs (parallel-ssh `_connect_proxy`).
+#[test]
+fn a_difference_inside_an_attribute_object_is_named() {
+    let before = "class Proxy:\n    def __init__(self, port: int):\n        self.port = port\n\n\nclass Client:\n    def __init__(self):\n        self.proxy = None\n\n    def connect(self, n: int):\n        self.proxy = Proxy(n + 1)\n";
+    let after = before.replace("Proxy(n + 1)", "Proxy(n + 2)");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.Client.connect");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["output_changed"] == true)
+        .unwrap_or_else(|| panic!("{entry}"));
+    let text = case["difference"].as_str().unwrap();
+    assert!(text.contains("self.proxy.port "), "{case}");
+}
+
+/// An attribute the new class gives as a property (tenacity's `self.stop`
+/// became a `cached_property`) is not "not set", and a private attribute
+/// renamed with the same value (urllib3's `self._data`) is no change of
+/// the object. A public attribute that becomes private still is.
+#[test]
+fn attributes_moved_to_a_property_or_renamed_privately_are_no_state_change() {
+    let before = "class Retry:\n    def __init__(self, stop: int):\n        self.stop = stop\n\n\nclass Decoder:\n    def __init__(self):\n        self._data = b''\n        self.n = 0\n\n\nclass Plugins:\n    def __init__(self):\n        self.plugins = {}\n";
+    let after = before
+        .replace(
+            "        self.stop = stop\n",
+            "        self._stop = stop\n\n    @property\n    def stop(self):\n        return self._stop\n",
+        )
+        .replace("self._data = b''", "self._first_data = b''")
+        .replace("self.plugins = {}", "self._plugins = {}");
+    let out = explore_ok(before, &after);
+    for name in ["m.Retry.__init__", "m.Decoder.__init__"] {
+        let entry = explored(out.path(), name);
+        assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    }
+    let entry = explored(out.path(), "m.Plugins.__init__");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["output_changed"] == true)
+        .unwrap_or_else(|| panic!("{entry}"));
+    assert!(
+        case["difference"]
+            .as_str()
+            .unwrap()
+            .contains("self.plugins {} vs (not set)"),
+        "{case}"
+    );
+}
+
+/// A name the enclosing function imports itself is bound in the closure
+/// that reads it (django-extensions' `run_jupyterlab` raised `NameError`
+/// on `LabApp` in every case).
+#[test]
+fn closures_read_names_their_enclosing_function_imports() {
+    let before = "def make(options: int):\n    try:\n        from jupyterlab.labapp import LabApp\n    except ImportError:\n        return None\n\n    def run():\n        app = LabApp\n        return options + 1\n\n    return run\n";
+    let after = before.replace("options + 1", "options + 2");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.make");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    assert!(!entry.to_string().contains("free variable"), "{entry}");
+}
+
+/// A private attribute renamed in an object held by another is no change
+/// of either (artifacts' registry, held by its validator).
+#[test]
+fn private_attributes_renamed_in_held_objects_are_no_state_change() {
+    let before = "class Registry:\n    def __init__(self):\n        self._defs = {}\n        self.names = set()\n\n\nclass Validator:\n    def __init__(self):\n        self._registry = Registry()\n        self.n = 0\n";
+    let after = before.replace("self._defs = {}", "self._defs_by_name = {}");
+    let out = explore_ok(before, &after);
+    for name in ["m.Registry.__init__", "m.Validator.__init__"] {
+        let entry = explored(out.path(), name);
+        assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    }
+    let changed = before.replace("self.names = set()", "self.names = {'x'}");
+    let out = explore_ok(before, &changed);
+    let entry = explored(out.path(), "m.Validator.__init__");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+}
+
+/// A property the base class in another module now has stands for the
+/// attribute it set (ParallelSSH's `hosts` moved behind a property of
+/// `BaseParallelSSHClient`).
+#[test]
+fn attributes_moved_to_a_property_of_a_base_class_in_another_module_are_no_state_change() {
+    let base = "class Base:\n    def __init__(self, hosts):\n        self.hosts = hosts\n        self.n = 0\n";
+    let moved = base.replace(
+        "        self.hosts = hosts\n        self.n = 0\n",
+        "        self._hosts = hosts\n        self.n = 0\n\n    @property\n    def hosts(self):\n        return self._hosts\n",
+    );
+    let client = "from .base import Base\n\n\nclass Client(Base):\n    def __init__(self, hosts, port: int = 22):\n        Base.__init__(self, hosts)\n        self.port = port\n";
+    let data = explore_files(&[
+        ("pkg/__init__.py", "", ""),
+        ("pkg/base.py", base, &moved),
+        ("pkg/client.py", client, client),
+    ]);
+    for name in ["pkg.base.Base.__init__", "pkg.client.Client.__init__"] {
+        let e = exploration(&data, name);
+        assert_eq!(e["counts"]["output_changed"], 0, "{e}");
+    }
+}
+
+/// An input each version makes differently (a dataclass field renamed)
+/// differs before the method runs: only what the method changes in it
+/// counts (deptry's `pep621_dev_dependency_groups` was reported for every
+/// method that reads it).
+#[test]
+fn attributes_that_differed_before_the_method_ran_are_not_its_change() {
+    let before = "from dataclasses import dataclass\n\n\n@dataclass\nclass Getter:\n    dev_groups: tuple = ()\n    n: int = 0\n\n    def get(self, k: int):\n        if self.dev_groups:\n            return 0\n        return k\n\n    def bump(self, k: int):\n        self.n = k + 1\n        return len(self.dev_groups)\n";
+    let after = before
+        .replace("dev_groups", "optional_dev_groups")
+        .replace("k + 1", "k + 2");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.Getter.get");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    let entry = explored(out.path(), "m.Getter.bump");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["output_changed"] == true)
+        .unwrap_or_else(|| panic!("{entry}"));
+    let text = case["difference"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("self.n") && !text.contains("dev_groups"),
+        "{case}"
+    );
+}
+
+/// A value from outside with other items written into it prints alike in
+/// both versions (`<external json.load(...)>`): the difference names the
+/// items (cfnb's `load_config` changed the defaults it sets).
+#[test]
+fn values_that_print_alike_name_the_items_that_differ() {
+    let before = "import json\n\n\ndef load_config(path: str):\n    cfg = json.load(open(path))\n    cfg.setdefault('TCP_PROBES', 3)\n    cfg['MAX_WORKERS'] = 200\n    return cfg\n";
+    let after = before.replace("200", "300");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.load_config");
+    let case = entry["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["output_changed"] == true)
+        .unwrap_or_else(|| panic!("{entry}"));
+    let text = case["difference"].as_str().unwrap_or_default();
+    assert!(
+        text.starts_with("the returned values print alike and differ in")
+            && text.contains("['MAX_WORKERS'] 200 vs 300"),
+        "{case}"
+    );
+}
+
+/// Objects that refer to each other are compared once per pair: two
+/// objects that hold each other twice have 2^32 paths 32 levels deep, which
+/// the comparison of values holding values from outside walked one by one
+/// (BlackSheep's and Memento-Skills' runs took more than 300 s).
+#[test]
+fn objects_that_refer_to_each_other_are_compared_once_per_pair() {
+    let before = "import time\n\n\nclass Node:\n    def __init__(self):\n        self.t = time.time()\n        self.a = None\n        self.b = None\n\n\nclass Holder:\n    def __init__(self):\n        self.n = None\n        self.k = 0\n\n    def fill(self, k: int):\n        x = Node()\n        y = Node()\n        x.a = y\n        x.b = y\n        y.a = x\n        y.b = x\n        self.n = x\n        self.k = k + 1\n";
+    let after = before.replace("k + 1", "k + 2");
+    let start = std::time::Instant::now();
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.Holder.fill");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
 /// An object that keeps the one being built (`Feat(self)`) is not
 /// different for an attribute only the new version sets: only what else
 /// differs counts.
@@ -11021,6 +11201,55 @@ fn only_attribute_writes_of_changed_values_make_flow_partial() {
             .to_string()
             .contains("changed values are written to an attribute, an item or a global name at 1 place(s) in 1 function(s) (m.store)"),
         "{c}"
+    );
+    // How much of the changed flow is followed: `predict` fully, `store`
+    // not (its write).
+    assert_eq!(
+        c["flow"],
+        serde_json::json!({"functions": 2, "followed": 1}),
+        "{c}"
+    );
+}
+
+/// The summary says how many of the functions the change concerns the
+/// value flow follows fully, so one write left differs from many.
+#[test]
+fn partial_status_says_how_much_of_the_changed_flow_is_followed() {
+    let src = |k: i32| {
+        format!(
+            "def predict(n):\n    return n + {k}\n\n\n\
+             def store(n, cache: dict):\n    cache[n] = predict(n)\n    return 0\n\n\n\
+             def run(n, caches):\n    return store(n, caches[0])\n\n\n\
+             def double(n):\n    return predict(n) * 2\n\n\n\
+             def total(n):\n    return double(n) + 1\n"
+        )
+    };
+    let repo = scenario_repo(&src(1), &src(2));
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let r = report(out.path());
+    assert_eq!(
+        r["completeness"]["flow"],
+        serde_json::json!({"functions": 4, "followed": 3}),
+        "{}",
+        r["completeness"]
+    );
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        stdout.contains(
+            "Analysis: partial, the value flow follows 3 of the 4 function(s) the change concerns fully ("
+        ),
+        "{stdout}"
+    );
+    let summary = std::fs::read_to_string(out.path().join("summary.md")).unwrap();
+    assert!(
+        summary.contains("Analysis: **partial**, the value flow follows 3 of the 4 function(s)"),
+        "{summary}"
     );
 }
 
@@ -13782,6 +14011,49 @@ fn explore_answers_an_equality_family_with_a_value_the_change_adds() {
                     .unwrap()
                     .iter()
                     .any(|(k, v)| k.ends_with(" == *") && v["repr"] == "'indexers'")),
+        "{e:#}"
+    );
+}
+
+/// A constructor parameter typed `Callable[[str], None]` is a function from
+/// outside the analyzed code, as the entry's own parameters are: the methods
+/// of the class are explored instead of skipped (PasteMD `HotkeyDialog`).
+#[test]
+fn explore_builds_objects_whose_constructor_takes_a_callable() {
+    let before = "from typing import Callable, Optional\n\n\nclass Dialog:\n    def __init__(self, hotkey: str, on_save: Callable[[str], None], on_close: Optional[Callable[[], None]] = None):\n        self.hotkey = hotkey\n        self.on_save = on_save\n        self.on_close = on_close\n\n    def label(self, n: int) -> str:\n        if n > 1:\n            return \"many\"\n        return \"one\"\n";
+    let after = before.replace("\"many\"", "\"several\"");
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.Dialog.label");
+    assert!(e["skipped"].is_null(), "{e:#}");
+    assert!(e["counts"]["output_changed"].as_u64().unwrap() > 0, "{e:#}");
+}
+
+/// A parameter compared with many literals keeps the first few: the one
+/// only the new version compares with comes first, so the branch the change
+/// adds is run (Osintgram `estimate_command`, past a dozen names of a
+/// module constant).
+#[test]
+fn explore_tries_first_the_literal_only_one_version_compares_with() {
+    let free: Vec<String> = (1..=12).map(|i| format!("\"free{i}\"")).collect();
+    let before = format!(
+        "_FREE = ({})\n\n\ndef estimate(name: str) -> tuple:\n    if name in _FREE:\n        return (0, 0)\n    if name == \"search\":\n        return (2, 2)\n    return (1, 1)\n",
+        free.join(", ")
+    );
+    let after = before.replace(
+        "    if name == \"search\":",
+        "    if name == \"comments\":\n        return (5, 7)\n    if name == \"search\":",
+    );
+    let data = explore_files(&[("m.py", &before, &after)]);
+    let e = exploration(&data, "m.estimate");
+    assert!(
+        e["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["output_changed"] == true
+                && c["inputs"]["name"]["repr"] == "'comments'"
+                && c["before"]["result"]["repr"] == "(1, 1)"
+                && c["after"]["result"]["repr"] == "(5, 7)"),
         "{e:#}"
     );
 }

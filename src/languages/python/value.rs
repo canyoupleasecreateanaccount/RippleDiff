@@ -2967,8 +2967,17 @@ pub fn holds_external(v: &Value) -> bool {
 /// may not be equal (`resp.text` against `resp.content`, or an external
 /// value against a known one).
 pub fn same_known_parts(a: &Value, b: &Value) -> Option<bool> {
-    // (a known part differs, an external part differs)
-    fn walk(a: &Value, b: &Value, depth: usize, out: &mut (bool, bool)) {
+    // (a known part differs, an external part differs). `seen`: the pairs
+    // of containers and objects already compared, so that objects that
+    // refer to each other are walked once, not along every path to them.
+    type Seen = HashSet<(usize, usize)>;
+    fn walk(a: &Value, b: &Value, depth: usize, out: &mut (bool, bool), seen: &mut Seen) {
+        // Too many items for the run: it stops, and this result is not used.
+        if !visit(1) {
+            out.1 = true;
+            return;
+        }
+        let first = |seen: &mut Seen, x: usize, y: usize| seen.insert((x, y));
         let external = |v: &Value| matches!(v, Value::Object(o) if is_external(&o.class));
         // The same outside dict (`dict(row)`) with items written into it:
         // what both versions wrote under one key is known and compared as
@@ -2980,11 +2989,14 @@ pub fn same_known_parts(a: &Value, b: &Value) -> Option<bool> {
             && !y.has_unknown()
             && depth <= 32
         {
+            if !first(seen, address(x), address(y)) {
+                return;
+            }
             let (wx, wy) = (assigned_attrs(x), assigned_attrs(y));
             let written = |k: &str| k.starts_with('[');
             for (k, va) in &wx {
                 match wy.iter().find(|(kb, _)| kb == k) {
-                    Some((_, vb)) if written(k) => walk(va, vb, depth + 1, out),
+                    Some((_, vb)) if written(k) => walk(va, vb, depth + 1, out, seen),
                     Some((_, vb)) => {
                         if !va.same(vb) {
                             out.1 = true;
@@ -3010,30 +3022,40 @@ pub fn same_known_parts(a: &Value, b: &Value) -> Option<bool> {
             }
             return;
         }
-        let mut seq = |x: &[Value], y: &[Value]| {
+        let mut seq = |x: &[Value], y: &[Value], seen: &mut Seen| {
             if x.len() != y.len() {
                 out.0 = true;
                 return;
             }
             for (p, q) in x.iter().zip(y) {
-                walk(p, q, depth + 1, out);
+                walk(p, q, depth + 1, out, seen);
             }
         };
         match (a, b) {
-            (Value::List(x), Value::List(y)) if x.kind == y.kind => seq(&x.borrow(), &y.borrow()),
-            (Value::Tuple(x), Value::Tuple(y)) => seq(x, y),
+            (Value::List(x), Value::List(y)) if x.kind == y.kind => {
+                if first(seen, address(x), address(y)) {
+                    seq(&x.borrow(), &y.borrow(), seen);
+                }
+            }
+            (Value::Tuple(x), Value::Tuple(y)) => seq(x, y, seen),
             (Value::Dict(x), Value::Dict(y)) => {
+                if !first(seen, address(x), address(y)) {
+                    return;
+                }
                 let (x, y) = (x.borrow(), y.borrow());
                 if x.len() != y.len() {
                     out.0 = true;
                     return;
                 }
                 for ((ka, va), (kb, vb)) in x.iter().zip(y.iter()) {
-                    walk(ka, kb, depth + 1, out);
-                    walk(va, vb, depth + 1, out);
+                    walk(ka, kb, depth + 1, out, seen);
+                    walk(va, vb, depth + 1, out, seen);
                 }
             }
             (Value::Object(x), Value::Object(y)) if x.class == y.class => {
+                if !first(seen, address(x), address(y)) {
+                    return;
+                }
                 // What was assigned: an attribute only read from a made-up
                 // object (`dep.page` of an input) is no change of it.
                 let (x, y) = (assigned_attrs(x), assigned_attrs(y));
@@ -3044,7 +3066,7 @@ pub fn same_known_parts(a: &Value, b: &Value) -> Option<bool> {
                 // By name: the order attributes were set in does not matter.
                 for (ka, va) in x.iter() {
                     match y.iter().find(|(kb, _)| kb == ka) {
-                        Some((_, vb)) => walk(va, vb, depth + 1, out),
+                        Some((_, vb)) => walk(va, vb, depth + 1, out, seen),
                         None => {
                             out.0 = true;
                             return;
@@ -3061,7 +3083,7 @@ pub fn same_known_parts(a: &Value, b: &Value) -> Option<bool> {
         }
     }
     let mut out = (false, false);
-    walk(a, b, 0, &mut out);
+    walk(a, b, 0, &mut out, &mut HashSet::new());
     match out {
         (true, _) => Some(false),
         (false, true) => None,
@@ -3103,6 +3125,10 @@ pub fn same_but_added_attrs_within(
     // Objects that refer back to them (`AddHashes(self)` keeps its
     // controller) are the same there unless something else differs.
     fn walk(b: &Value, a: &Value, depth: usize, pairs: &mut Vec<(usize, usize)>) -> Option<bool> {
+        // Too many items for the run: it stops, and this result is not used.
+        if !visit(1) {
+            return None;
+        }
         if depth > 32 {
             return same_known_parts(b, a);
         }

@@ -3280,6 +3280,9 @@ fn explore_rounds(
     let mut failed = 0;
     // A round left for one with fewer settled cases that led further.
     let mut top: Option<Exploration> = None;
+    // The last round left behind, with the names that held it up: once the
+    // best round has nothing left to try, the rounds go on from it.
+    let mut behind: Option<LeftBehind> = None;
     for _ in 0..MAX_STUB_ROUNDS {
         let spent = SPENT.with(|s| s.get());
         if best.skipped.is_some()
@@ -3292,27 +3295,42 @@ fn explore_rounds(
         {
             break;
         }
-        let dims: BTreeSet<&str> = best.dimensions.iter().map(|d| d.name.as_str()).collect();
-        // The names that hold up the most cases first.
-        candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
-        let new: Vec<String> = candidates
-            .iter()
-            .map(|(s, _)| s)
-            .filter(|s| {
-                s.as_str() != entry
-                    // `__init__` and other dunders shape objects: a stub
-                    // would leave them half-built.
-                    && !s.rsplit('.').next().is_some_and(|n| n.starts_with("__"))
-                    && !tried.contains(*s)
-                    && !dims.contains(s.as_str())
-                    // A question about an external value, or a function
-                    // the change left alone. A call outside the analyzed
-                    // code gets no made-up value: it stays external.
-                    && (s.starts_with('?') || unchanged(before, after, s))
-            })
-            .take(MAX_UNKNOWN_STUBS)
-            .cloned()
-            .collect();
+        let dims: BTreeSet<String> = best.dimensions.iter().map(|d| d.name.clone()).collect();
+        let pick = |candidates: &mut Vec<(String, usize)>, tried: &BTreeSet<String>| {
+            // The names that hold up the most cases first.
+            candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
+            candidates
+                .iter()
+                .map(|(s, _)| s)
+                .filter(|s| {
+                    s.as_str() != entry
+                        // `__init__` and other dunders shape objects: a stub
+                        // would leave them half-built.
+                        && !s.rsplit('.').next().is_some_and(|n| n.starts_with("__"))
+                        && !tried.contains(*s)
+                        && !dims.contains(s.as_str())
+                        // A question about an external value, or a function
+                        // the change left alone. A call outside the analyzed
+                        // code gets no made-up value: it stays external.
+                        && (s.starts_with('?') || unchanged(before, after, s))
+                })
+                .take(MAX_UNKNOWN_STUBS)
+                .cloned()
+                .collect::<Vec<String>>()
+        };
+        let mut new = pick(&mut candidates, &tried);
+        // Nothing left to try from the best round: a round left behind
+        // settled fewer cases but asked new questions on the way down
+        // (IvyeaOps' `console_session_list` answers three questions about
+        // a session before its cases settle), so the rounds go on from it.
+        if new.is_empty()
+            && let Some((trial, found_there, held_there)) = behind.take()
+        {
+            extra = trial;
+            candidates = found_there;
+            held = held_there;
+            new = pick(&mut candidates, &tried);
+        }
         if new.is_empty() {
             break;
         }
@@ -3402,12 +3420,13 @@ fn explore_rounds(
             held = next_held;
             extra = trial;
             candidates = std::mem::take(&mut found);
+            behind = None;
             failed = 0;
         } else {
             // Left behind: the next names that held up the best round
             // get their turn. A difference it showed still counts.
             left.extend(next.cases);
-            found.clear();
+            behind = Some((trial, std::mem::take(&mut found), next_held));
             failed += 1;
         }
     }
@@ -4134,6 +4153,10 @@ fn prefer_inputs(
 /// dimension (by kind and name), and the names.
 type Held = (BTreeMap<(&'static str, String), usize>, BTreeSet<String>);
 
+/// A round left behind: its stubs and questions, the names that held up
+/// its cases, and those cases with the values they ran on.
+type LeftBehind = (BTreeSet<String>, Vec<(String, usize)>, Vec<Held>);
+
 /// Cases of an earlier round held up by names this round gives values to,
 /// run again with each value of those names and the rest as before: the
 /// path to a question asked deep in the code (after other answers and
@@ -4509,7 +4532,19 @@ fn explore_round(
                         let generated = if object {
                             Some(vec![external_input(&pname)])
                         } else {
-                            candidates(ty.as_deref(), &lits, 4, &[after, before])
+                            candidates(ty.as_deref(), &lits, 4, &[after, before]).or_else(|| {
+                                // A function from outside the analyzed code
+                                // (`on_save: Callable[[str], None]`), as for
+                                // the entry's own parameters: calling it gives
+                                // an outside value.
+                                match ty.as_deref() {
+                                    Some("Callable") => Some(vec![external_input(&pname)]),
+                                    Some("optional:Callable") => {
+                                        Some(vec![external_input(&pname), Value::None])
+                                    }
+                                    _ => None,
+                                }
+                            })
                         };
                         let Some(mut values) = generated else {
                             if pd.default.is_some()
@@ -4728,21 +4763,29 @@ fn explore_round(
         // callee it is passed to (`strength == "paraphrase"`), of the kinds
         // generated for it.
         let mut own: Vec<Value> = Vec::new();
+        // Of those, the ones a single version compares with: a branch the
+        // change adds or takes away (`name == "get_post_comments"`).
+        let mut one_sided: Vec<Value> = Vec::new();
         if let Some(generated) = &generated {
-            // The functions with their modules, for the constants they read.
+            // The functions with their modules, for the constants they read,
+            // and the version each comes from (after, before).
             let entry_module = after.module_of(entry).or_else(|| before.module_of(entry));
-            let mut owners: Vec<(&StmtFunctionDef, String, Option<String>)> = entry_defs
-                .iter()
-                .map(|d| (*d, name.clone(), entry_module.map(str::to_owned)))
-                .collect();
-            for env in [after, before] {
-                for (sym, d, p) in passed_to(env, entry, name) {
-                    owners.push((d, p, env.module_of(&sym).map(str::to_owned)));
+            let mut owners: Vec<(&StmtFunctionDef, String, Option<String>, usize)> = Vec::new();
+            for (side, env) in [after, before].into_iter().enumerate() {
+                if let Some((d, _, _)) = env.function(entry) {
+                    owners.push((d, name.clone(), entry_module.map(str::to_owned), side));
                 }
             }
-            for ((d, p, module), env) in owners
+            for (side, env) in [after, before].into_iter().enumerate() {
+                for (sym, d, p) in passed_to(env, entry, name) {
+                    owners.push((d, p, env.module_of(&sym).map(str::to_owned), side));
+                }
+            }
+            // What each version's code compares with, with its own constants.
+            let mut sided: [Vec<Value>; 2] = Default::default();
+            for ((d, p, module, side), (env_side, env)) in owners
                 .iter()
-                .flat_map(|o| [after, before].map(|env| (o, env)))
+                .flat_map(|o| [after, before].into_iter().enumerate().map(move |e| (o, e)))
             {
                 // A constant of either version: the items the change adds
                 // are the ones to try.
@@ -4752,17 +4795,32 @@ fn explore_round(
                     env.enums().constant(&full)
                 };
                 for v in compared_with(d, p, &constant) {
-                    if generated.iter().any(|g| g.type_name() == v.type_name())
-                        && !own.iter().any(|x| x.same(&v))
-                    {
+                    if !generated.iter().any(|g| g.type_name() == v.type_name()) {
+                        continue;
+                    }
+                    if *side == env_side && !sided[env_side].iter().any(|x| x.same(&v)) {
+                        sided[env_side].push(v.clone());
+                    }
+                    if !own.iter().any(|x| x.same(&v)) {
                         own.push(v);
                     }
                 }
             }
+            if entry_defs.len() == 2 {
+                let in_side = |s: usize, v: &Value| sided[s].iter().any(|x| x.same(v));
+                one_sided = own
+                    .iter()
+                    .filter(|v| in_side(0, v) != in_side(1, v))
+                    .cloned()
+                    .collect();
+            }
         }
+        // A dimension keeps only its first values: the literals that tell
+        // the versions apart come before those the callers pass.
         let mut values: Vec<Value> = Vec::new();
         for v in default
             .iter()
+            .chain(one_sided.iter())
             .chain(seen.iter())
             .chain(own.iter())
             .chain(generated.iter().flatten())
@@ -5682,6 +5740,11 @@ fn explore_round(
                 (output_changed && dicts_differ_in_order(&before_result, &after_result)).then(
                     || "only the order of the dict's keys differs: the dicts are equal with ==, iteration and printing differ".to_owned(),
                 )
+            })
+            .or_else(|| {
+                output_changed
+                    .then(|| printed_alike_difference(&before_result, &after_result))
+                    .flatten()
             });
         let scenario = Some(Box::new(CaseScenario {
             entry: current.entry.clone(),
@@ -5806,6 +5869,77 @@ fn dicts_differ_in_order(b: &CaseResult, a: &CaseResult) -> bool {
         Some(items)
     };
     b.result != a.result && matches!((items(b), items(a)), (Some(x), Some(y)) if x == y)
+}
+
+/// Two returned values that print alike but hold different values (a
+/// dict from outside with other items written into it, `<external
+/// json.load(...)>`): the first parts that differ, with each version's
+/// value.
+fn printed_alike_difference(b: &CaseResult, a: &CaseResult) -> Option<String> {
+    use serde_json::Value as J;
+    fn walk(path: &str, x: Option<&J>, y: Option<&J>, depth: usize, out: &mut Vec<String>) {
+        if x == y {
+            return;
+        }
+        let show = |v: Option<&J>| {
+            v.map_or("(not set)".to_owned(), |v| {
+                let t = v.to_string();
+                match t.char_indices().nth(60) {
+                    Some((i, _)) => format!("{}...", &t[..i]),
+                    None => t,
+                }
+            })
+        };
+        match (x, y) {
+            (Some(J::Object(p)), Some(J::Object(q))) if depth < 6 => {
+                let keys: BTreeSet<&String> = p.keys().chain(q.keys()).collect();
+                for k in keys {
+                    // The scenario form of an object: its fields are its parts.
+                    let sub = if matches!(k.as_str(), "fields" | "dict") {
+                        path.to_owned()
+                    } else if k.starts_with('[') || path.is_empty() {
+                        format!("{path}{k}")
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    walk(&sub, p.get(k), q.get(k), depth + 1, out);
+                }
+            }
+            (Some(J::Array(p)), Some(J::Array(q))) if depth < 6 && p.len() == q.len() => {
+                for (i, (u, v)) in p.iter().zip(q).enumerate() {
+                    walk(&format!("{path}[{i}]"), Some(u), Some(v), depth + 1, out);
+                }
+            }
+            _ => out.push(format!(
+                "{} {} vs {}",
+                if path.is_empty() { "the value" } else { path },
+                show(x),
+                show(y)
+            )),
+        }
+    }
+    let (x, y) = (b.result.as_ref()?, a.result.as_ref()?);
+    if x.repr != y.repr {
+        return None;
+    }
+    let parse = |t: &crate::model::TypedValue| -> Option<J> {
+        serde_json::from_str(t.json.as_deref()?).ok()
+    };
+    let (p, q) = (parse(x)?, parse(y)?);
+    let mut parts = Vec::new();
+    walk("", Some(&p), Some(&q), 0, &mut parts);
+    if parts.is_empty() {
+        return None;
+    }
+    let more = parts.len().saturating_sub(3);
+    parts.truncate(3);
+    if more > 0 {
+        parts.push(format!("{more} more"));
+    }
+    Some(format!(
+        "the returned values print alike and differ in {}",
+        parts.join(", ")
+    ))
 }
 
 /// How far the changed output or error of a case can be trusted. The rule

@@ -226,7 +226,7 @@ AnalysisReport
   matches[] { before_id?, after_id?, status, method, evidence[] }
   changed_symbols[], impacts[], diagnostics[]
   scenario_specs[], scenario_runs[]
-  completeness { static_status, reasons[], limits, counts }
+  completeness { static_status, reasons[], notes[], flow { functions, followed }, before, after }
 
 Node
   id, kind, language, symbol_id?, qualified_name?, expression?

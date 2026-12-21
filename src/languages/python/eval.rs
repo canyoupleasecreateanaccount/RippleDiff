@@ -915,6 +915,44 @@ impl<'s> Interp<'s> {
         f.env.insert(name.to_owned(), v);
     }
 
+    /// Names the function imported in its own body (`from x import Y`)
+    /// that a nested function reads: bound to their values, so that the
+    /// closure's cell holds them as Python's does (django-extensions'
+    /// `run_jupyterlab` read `LabApp` as an unbound free variable). Reading
+    /// them here records no unknown reason: the nested function may never
+    /// run.
+    fn bind_imported(
+        &mut self,
+        f: &mut Frame<'s>,
+        free: &std::collections::HashSet<String>,
+        depth: usize,
+    ) {
+        let mut names: Vec<&String> = free
+            .iter()
+            .filter(|n| {
+                f.imports.contains_key(n.as_str())
+                    && f.locals.contains(n.as_str())
+                    && !f.env.contains_key(n.as_str())
+                    && !f.cells.contains_key(n.as_str())
+            })
+            .collect();
+        names.sort();
+        for name in names {
+            let expr = Expr::Name(ast::ExprName {
+                node_index: ast::AtomicNodeIndex::default(),
+                range: TextRange::default(),
+                id: ast::name::Name::new(name),
+                ctx: ast::ExprContext::Load,
+            });
+            let reason = self.reason.clone();
+            let v = self.eval(f, &expr, depth);
+            self.reason = reason;
+            if let Ok(v) = v {
+                f.env.insert(name.clone(), v);
+            }
+        }
+    }
+
     /// Make the outer variables in `free` closure cells of `f` and pass
     /// their ids to the nested function being created.
     fn share_cells(
@@ -5828,11 +5866,12 @@ impl<'s> Interp<'s> {
                 Stmt::Pass(_) => {}
                 Stmt::FunctionDef(d) => {
                     let name = d.name.id.to_string();
-                    let mut captured: Vec<(String, Val)> =
-                        f.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                     // Variables it reads become cells shared with this frame
                     // (Python closures see later assignments).
                     let free = free_names_stmts(&d.body);
+                    self.bind_imported(f, &free, depth);
+                    let mut captured: Vec<(String, Val)> =
+                        f.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                     self.share_cells(f, &free, &mut captured);
                     // Defaults are evaluated when the `def` runs
                     // (`def getter(val, x=x)` binds the loop's current x).
@@ -8231,8 +8270,6 @@ impl<'s> Interp<'s> {
                 }
             }
             Expr::Lambda(l) => {
-                let mut captured: Vec<(String, Val)> =
-                    f.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 let mut free = std::collections::HashSet::new();
                 collect_loads(&l.body, &mut free);
                 if let Some(p) = l.parameters.as_deref() {
@@ -8248,6 +8285,9 @@ impl<'s> Interp<'s> {
                         free.remove(a.name.id.as_str());
                     }
                 }
+                self.bind_imported(f, &free, depth);
+                let mut captured: Vec<(String, Val)> =
+                    f.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 self.share_cells(f, &free, &mut captured);
                 // Defaults are evaluated when the lambda is created
                 // (`lambda x, i=i: x + i` in a loop binds the current i).

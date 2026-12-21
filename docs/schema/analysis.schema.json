@@ -1229,6 +1229,7 @@
         "static_status",
         "reasons",
         "notes",
+        "flow",
         "before",
         "after"
       ],
@@ -1251,6 +1252,25 @@
           "type": "array",
           "items": {
             "type": "string"
+          }
+        },
+        "flow": {
+          "description": "The functions of the analyzed code (not tests, examples, docs or benchmarks) that are changed or that the changed values reach, and how many of them the value flow follows fully: no write of a changed value it stops at and no construct it does not model.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "functions",
+            "followed"
+          ],
+          "properties": {
+            "functions": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "followed": {
+              "type": "integer",
+              "minimum": 0
+            }
           }
         },
         "before": {

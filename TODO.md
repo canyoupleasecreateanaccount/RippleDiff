@@ -10,10 +10,13 @@ the release steps are in [docs/RELEASING.md](docs/RELEASING.md).
 - [x] Once 0.8.0 is merged and tagged (PR #16): merge `main` into the
       working branch, so that the pull request for 0.9.0 shows only the
       changes since 0.8.0 (11d02e1).
-- [ ] Full rerun of the final build on all 3,821 pilot commits, against
+- [x] Full rerun of the final build on all 3,821 pilot commits, against
       the full rerun after 0.8.0 (PILOT.md). The comparison of what a
       method leaves in `self` was only run on 232 commits: there it took
-      output-changed cases from 818 to 1,535.
+      output-changed cases from 818 to 1,535. Done (PILOT.md, "Full rerun
+      for 0.9.0"): UNKNOWN 25.1% to 23.4%, complete 38.5% to 38.9%,
+      output-changed cases 9,459 to 15,280, 0.86 times the time; the
+      fixes it led to were run again on a sample of 575 commits.
 - [x] Check by hand a random sample of the findings that come from
       comparing `self` and other objects (a new kind of finding), and run
       `research/findings-check/precision.py` on the 120 labelled commits:
@@ -25,15 +28,18 @@ the release steps are in [docs/RELEASING.md](docs/RELEASING.md).
       annotation fixes, and dbt-score's `cli.lint` (low, an error class
       that changes) is lost: `Config.load` runs further and stops at a
       longer chain of questions about `tomllib.load()`.
-- [ ] Check every function that gains or loses findings in the full
-      rerun against the code, as for 0.8.0.
+- [x] Check every function that gains or loses findings in the full
+      rerun against the code, as for 0.8.0. 218 gained and 13 lost
+      output or error findings: 192 gained are real, the false ones that
+      a rule tells apart are fixed, the rest are in BACKLOG ("From the
+      full rerun for 0.9.0").
 - [ ] Numbers in the changelog's "Unreleased" section, README status and
       numbers, coverage.
 - [ ] Release steps of RELEASING.md: version `0.9.0` in `Cargo.toml`, the
       lockfiles (`cargo build`, `cd wasm && cargo update -p ripplediff`),
       `scripts/build-report-assets.sh`, changelog heading `## 0.9.0`, the
       pinned version in `examples/ci/`.
-- [ ] Schema 0.8 (`confidence`, `confidence_reason`, `difference`): say
+- [x] Schema 0.8 (`confidence`, `confidence_reason`, `difference`): say
       in the changelog that consumers of `analysis.json` get new fields.
 - [ ] The RippleDiff page on the website: the confidence of findings;
       the pilot numbers ("14 open-source projects" is old); generators
@@ -71,9 +77,9 @@ From the full rerun after 0.8.0, largest first:
       into `d`, about 225 places), loop variables over what a call
       returned or a parameter gives, results of the analyzed code's
       functions that return a new container.
-- [ ] Say how much of the changed flow a report follows instead of only
+- [x] Say how much of the changed flow a report follows instead of only
       partial or complete (31 runs partial only for writes have one place
-      left).
+      left). Done: `completeness.flow`, and the partial status says it.
 - [ ] UNKNOWN: callees that stop at a branch on an unknown value (first
       cause of 56,700 cases), mostly questions about outside values
       Explore did not answer within its budget. Done so far: questions

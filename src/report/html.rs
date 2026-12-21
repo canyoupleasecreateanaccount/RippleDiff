@@ -352,6 +352,7 @@ pub(super) mod tests {
                 static_status: StaticStatus::Partial,
                 reasons: vec![text.to_owned()],
                 notes: vec![text.to_owned()],
+                flow: Default::default(),
                 before: Counts::default(),
                 after: Counts::default(),
             },

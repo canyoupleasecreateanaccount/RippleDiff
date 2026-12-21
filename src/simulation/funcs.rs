@@ -1302,6 +1302,63 @@ fn class_source(env: &dyn SimEnv, full: &str) -> Option<(String, String)> {
     None
 }
 
+/// Whether the class `full`, or a base class of it, binds `name` in its
+/// body: a method, a property or a class attribute with a value. An
+/// annotation alone binds nothing. Bases are those of the class record
+/// (in any module, ParallelSSH's `hosts` became a property of a base class
+/// in another module), else bases named in the same module.
+pub(crate) fn class_binds(env: &dyn SimEnv, full: &str, name: &str) -> bool {
+    fn own(class: &ruff_python_ast::StmtClassDef, name: &str) -> bool {
+        class.body.iter().any(|s| match s {
+            Stmt::FunctionDef(f) => f.name.as_str() == name,
+            Stmt::Assign(a) => a
+                .targets
+                .iter()
+                .any(|t| matches!(t, Expr::Name(n) if n.id.as_str() == name)),
+            Stmt::AnnAssign(a) => {
+                a.value.is_some() && matches!(&*a.target, Expr::Name(n) if n.id.as_str() == name)
+            }
+            _ => false,
+        })
+    }
+    fn same_module(
+        body: &[Stmt],
+        class: &ruff_python_ast::StmtClassDef,
+        name: &str,
+        depth: usize,
+    ) -> bool {
+        own(class, name)
+            || (depth < 4
+                && class.bases().iter().any(|b| match b {
+                    Expr::Name(n) => find_class(body, n.id.as_str()).is_some_and(|c| {
+                        !std::ptr::eq(c, class) && same_module(body, c, name, depth + 1)
+                    }),
+                    _ => false,
+                }))
+    }
+    fn located<'a>(
+        env: &'a dyn SimEnv,
+        full: &str,
+    ) -> Option<(&'a [Stmt], &'a ruff_python_ast::StmtClassDef)> {
+        let mut end = full.len();
+        while let Some(i) = full[..end].rfind('.') {
+            if let Some(m) = env.parsed_module(&full[..i]) {
+                return find_class(&m.ast.body, &full[i + 1..]).map(|c| (&m.ast.body[..], c));
+            }
+            end = i;
+        }
+        None
+    }
+    if let Some(rec) = env.enums().record_def(full)
+        && std::iter::once(full)
+            .chain(rec.bases.iter().map(String::as_str))
+            .any(|c| located(env, c).is_some_and(|(_, class)| own(class, name)))
+    {
+        return true;
+    }
+    located(env, full).is_some_and(|(body, class)| same_module(body, class, name, 0))
+}
+
 /// The class statement at dotted `path` (`Outer.Inner`) in `body`.
 fn find_class<'a>(body: &'a [Stmt], path: &str) -> Option<&'a ruff_python_ast::StmtClassDef> {
     let (head, rest) = path

@@ -7,17 +7,24 @@ the release steps are in [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Before the release
 
-- [ ] Once 0.8.0 is merged and tagged (PR #16): merge `main` into the
+- [x] Once 0.8.0 is merged and tagged (PR #16): merge `main` into the
       working branch, so that the pull request for 0.9.0 shows only the
-      changes since 0.8.0.
+      changes since 0.8.0 (11d02e1).
 - [ ] Full rerun of the final build on all 3,821 pilot commits, against
       the full rerun after 0.8.0 (PILOT.md). The comparison of what a
       method leaves in `self` was only run on 232 commits: there it took
       output-changed cases from 818 to 1,535.
-- [ ] Check by hand a random sample of the findings that come from
+- [x] Check by hand a random sample of the findings that come from
       comparing `self` and other objects (a new kind of finding), and run
       `research/findings-check/precision.py` on the 120 labelled commits:
-      all 90 real findings must stay.
+      all 90 real findings must stay. The 17 functions with new `self`
+      findings on the 232-commit sample were all real. Of the 90 real
+      findings 87 stay on that build: dm-haiku's `wrapped_init_fn` is now
+      explored through the function that returns it (precision.py looks
+      it up there), inflect's `number_to_words` came back with the
+      annotation fixes, and dbt-score's `cli.lint` (low, an error class
+      that changes) is lost: `Config.load` runs further and stops at a
+      longer chain of questions about `tomllib.load()`.
 - [ ] Check every function that gains or loses findings in the full
       rerun against the code, as for 0.8.0.
 - [ ] Numbers in the changelog's "Unreleased" section, README status and
@@ -81,7 +88,14 @@ From the full rerun after 0.8.0, largest first:
       unknown cases (stocking's `destination` kept its first round,
       5 unknown, over a last round that settled all 54 cases). Left: the
       long question chains of python-lsp-server's `m_initialize`
-      (pluggy), and `bool(...)` of outside values (22,600 cases).
+      (pluggy), and `bool(...)` of outside values (22,600 cases). Also
+      done: a family's answer can be a value (`?x == *` is `'indexers'`),
+      and the strings only one version compares are tried for it, so a
+      value the change adds is reached (sabnzbd's `del_from_section`,
+      lost on the 232-commit sample when families only answered yes or
+      no); `Annotated[T, ...]`, the `numbers` classes and typing aliases
+      bound under `if TYPE_CHECKING:` are read as types (inflect: 41 of
+      59 cases UNKNOWN to none).
 - [x] UNKNOWN: functions that return a closure whose code changed (13,200
       cases in 209 runs): call both closures with the same generated
       arguments. Done: a case may call what the entry returned

@@ -151,13 +151,16 @@ function mapText(map) {
 
 /** Scenario JSON text from the editor state. Throws on invalid values. */
 export function specToJson(spec, limits) {
-  for (const [group, map] of [['input', spec.inputs], ['stub', spec.stubs]]) {
+  const thenCall = spec.then_call || [];
+  const groups = [['input', spec.inputs], ['stub', spec.stubs], ...thenCall.map((m, i) => [`input of call ${i + 1} of the result`, m])];
+  for (const [group, map] of groups) {
     for (const [k, v] of Object.entries(map)) {
       const err = check(v);
       if (err) throw new Error(`${group} ${k}: ${err}`);
     }
   }
-  return `{\n  "scenario_version": "0.1",\n  "id": ${JSON.stringify(spec.id)},\n  "entry": ${JSON.stringify(spec.entry)},\n  "inputs": ${mapText(spec.inputs)},\n  "stubs": ${mapText(spec.stubs)}${limits ? `,\n  "limits": ${JSON.stringify(limits)}` : ''}\n}\n`;
+  const then = thenCall.length ? `,\n  "then_call": [${thenCall.map((m) => `{"inputs": ${mapText(m)}}`).join(', ')}]` : '';
+  return `{\n  "scenario_version": "0.1",\n  "id": ${JSON.stringify(spec.id)},\n  "entry": ${JSON.stringify(spec.entry)},\n  "inputs": ${mapText(spec.inputs)},\n  "stubs": ${mapText(spec.stubs)}${then}${limits ? `,\n  "limits": ${JSON.stringify(limits)}` : ''}\n}\n`;
 }
 
 /** Parse a scenario file, keeping int/float distinctions where the browser
@@ -183,5 +186,7 @@ export function parseSpec(text) {
     }
     return out;
   };
-  return { id: String(obj.id || 'imported'), entry: String(obj.entry || ''), inputs: conv(obj.inputs), stubs: conv(obj.stubs) };
+  if (obj.then_call !== undefined && !Array.isArray(obj.then_call)) throw new Error('then_call must be a list');
+  const thenCall = (obj.then_call || []).map((c) => conv(c && c.inputs));
+  return { id: String(obj.id || 'imported'), entry: String(obj.entry || ''), inputs: conv(obj.inputs), stubs: conv(obj.stubs), then_call: thenCall };
 }

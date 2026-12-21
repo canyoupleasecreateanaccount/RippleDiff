@@ -211,7 +211,9 @@ export function emptySpec(data, entry, base) {
   for (const s of stubCandidates(data, entry)) stubs[s] = base?.stubs?.[s] || { type: 'float', text: '' };
   // Keep stubs chosen earlier (for example a function stubbed on purpose).
   for (const [k, v] of Object.entries(base?.stubs || {})) if (!(k in stubs)) stubs[k] = v;
-  return { id: base?.id || `${entry.split('.').pop()}-scenario`, entry, inputs, stubs };
+  // Calls of what the entry returns belong to that entry.
+  const thenCall = base?.entry === entry ? base?.then_call || [] : [];
+  return { id: base?.id || `${entry.split('.').pop()}-scenario`, entry, inputs, stubs, then_call: thenCall };
 }
 
 export function specFromRun(data, run) {
@@ -296,6 +298,22 @@ export function Scenarios({ data, sim, runs, active, setActive, live, editor, se
           ))}
           {!Object.keys(editor.inputs).length && <p className="rd-muted">No parameters.</p>}
         </fieldset>
+        {(editor.then_call || []).map((m, i) => (
+          <fieldset key={`then-${i}`} data-testid={`then-call-${i}`}>
+            <legend>Then call the result with</legend>
+            {Object.entries(m).map(([k, v]) => (
+              <ValueField
+                key={k}
+                name={k}
+                value={v}
+                members={members}
+                testid={`then-${i}-${k}`}
+                onChange={(nv) => onEdit({ ...editor, then_call: editor.then_call.map((x, j) => (j === i ? { ...x, [k]: nv } : x)) })}
+              />
+            ))}
+            {!Object.keys(m).length && <p className="rd-muted">No arguments.</p>}
+          </fieldset>
+        ))}
         <fieldset>
           <legend>Stubs (values for calls that cannot be simulated)</legend>
           {Object.entries(editor.stubs).map(([k, v]) => (

@@ -368,6 +368,9 @@ fn trace_free(v: &Value) -> bool {
 
 pub struct Interp<'s> {
     snap: &'s dyn SimEnv,
+    /// Inputs to call what the entry returns with, one call after another
+    /// (see [`Interp::then_call`]).
+    then_calls: Vec<Vec<(String, Value)>>,
     stubs: &'s HashMap<String, Value>,
     limits: Limits,
     steps: u64,
@@ -599,6 +602,95 @@ impl<'s> Interp<'s> {
         Some(Err(format!(
             "{entry} is defined inside {owner}, which stopped before defining {name} ({why})"
         )))
+    }
+
+    /// Call `f`, a value the entry returned, with inputs by parameter name:
+    /// parameters that can only be passed by position, and all of them
+    /// when `*args` is given, go by position; `**kwargs` given as a dict
+    /// spreads into keywords; the rest go by keyword, so that a missing or
+    /// unexpected input raises the TypeError the call would.
+    fn call_returned(&mut self, f: &Value, inputs: Vec<(String, Value)>) -> R<Val> {
+        let mut inputs: Vec<(String, Value)> = inputs;
+        for (name, v) in inputs.iter_mut() {
+            if let Value::New(n) = v {
+                let kwargs = n
+                    .args
+                    .iter()
+                    .map(|(k, x)| (k.clone(), Some(x.clone())))
+                    .collect();
+                match self.construct(&n.class, Vec::new(), kwargs, 0)? {
+                    Some(obj) => *v = obj,
+                    None => {
+                        return Ok(self.unknown(format!(
+                            "input '{name}' of the returned function cannot be built"
+                        )));
+                    }
+                }
+            }
+        }
+        let mut take = |name: &str| -> Option<Value> {
+            let i = inputs.iter().position(|(n, _)| n == name)?;
+            Some(inputs.remove(i).1)
+        };
+        let def = match f {
+            Value::Func(func)
+                if func.lambda.is_none() && !func.symbol.starts_with("<builtin>.") =>
+            {
+                self.snap.function(&func.symbol).map(|(d, _, _)| (d, func))
+            }
+            _ => None,
+        };
+        let mut args: Vec<Val> = Vec::new();
+        let mut kwargs: Vec<(String, Val)> = Vec::new();
+        if let Some((def, func)) = def {
+            let p = &def.parameters;
+            // `self` of a bound method and arguments `functools.partial`
+            // bound come first.
+            let skip = usize::from(func.bound.is_some()) + func.partial.len();
+            let positional: Vec<&ast::ParameterWithDefault> = p
+                .posonlyargs
+                .iter()
+                .chain(p.args.iter())
+                .skip(skip)
+                .collect();
+            let posonly = p.posonlyargs.len().saturating_sub(skip);
+            let spread = p.vararg.as_ref().and_then(|a| take(a.name.id.as_str()));
+            for (i, pd) in positional.iter().enumerate() {
+                let name = pd.parameter.name.id.as_str();
+                if i < posonly || spread.is_some() {
+                    match take(name).or_else(|| pd.default.as_deref().and_then(literal)) {
+                        Some(v) => args.push(Some(v)),
+                        None => break,
+                    }
+                } else if let Some(v) = take(name) {
+                    kwargs.push((name.to_owned(), Some(v)));
+                }
+            }
+            match spread {
+                Some(Value::List(l)) => args.extend(l.borrow().iter().cloned().map(Some)),
+                Some(Value::Tuple(t)) => args.extend(t.iter().cloned().map(Some)),
+                Some(_) => {
+                    return Ok(self.unknown(
+                        "an input for *args of the returned function must be a list or tuple",
+                    ));
+                }
+                None => {}
+            }
+            if let Some(kw) = &p.kwarg
+                && let Some(Value::Dict(d)) = take(kw.name.id.as_str())
+            {
+                for (k, v) in d.borrow().iter() {
+                    match k {
+                        Value::Str(k) => kwargs.push((k.to_string(), Some(v.clone()))),
+                        _ => {
+                            return Ok(self.unknown("keys of an input for **kwargs must be str"));
+                        }
+                    }
+                }
+            }
+        }
+        kwargs.extend(inputs.into_iter().map(|(n, v)| (n, Some(v))));
+        self.call_value(f, args, kwargs, 0)
     }
 
     /// An object of the analyzed class a parameter of `function` is
@@ -1629,6 +1721,7 @@ impl<'s> Interp<'s> {
     pub fn new(snap: &'s dyn SimEnv, stubs: &'s HashMap<String, Value>, limits: Limits) -> Self {
         Interp {
             snap,
+            then_calls: Vec::new(),
             stubs,
             limits,
             steps: 0,
@@ -1700,6 +1793,14 @@ impl<'s> Interp<'s> {
         self
     }
 
+    /// Call what the entry returns with these inputs (by parameter name),
+    /// then what that returns with the next ones: the run's result is what
+    /// the last call gives (`make_filter(x)(y)`).
+    pub fn then_call(mut self, calls: Vec<Vec<(String, Value)>>) -> Self {
+        self.then_calls = calls;
+        self
+    }
+
     /// Run `entry` with already-bound parameter values (name -> value, provenance).
     pub fn run(
         mut self,
@@ -1766,10 +1867,19 @@ impl<'s> Interp<'s> {
             },
         };
         // An `async def` entry's result is what awaiting it gives.
-        let result = match result {
+        let mut result = match result {
             Ok(Some(Value::Coro(c))) => self.await_coroutine(&c, 0),
             other => other,
         };
+        for inputs in std::mem::take(&mut self.then_calls) {
+            result = match result {
+                Ok(Some(f)) => match self.call_returned(&f, inputs) {
+                    Ok(Some(Value::Coro(c))) => self.await_coroutine(&c, 0),
+                    other => other,
+                },
+                other => other,
+            };
+        }
         // A run that ends although it computed an unknown value it did not
         // use: an exception Python may raise there is not modeled.
         if let (Some(first), Ok(Some(_)) | Err(Abort::Raise { .. })) = (&self.first_cause, &result)

@@ -82,9 +82,20 @@ From the full rerun after 0.8.0, largest first:
       5 unknown, over a last round that settled all 54 cases). Left: the
       long question chains of python-lsp-server's `m_initialize`
       (pluggy), and `bool(...)` of outside values (22,600 cases).
-- [ ] UNKNOWN: functions that return a closure whose code changed (13,200
+- [x] UNKNOWN: functions that return a closure whose code changed (13,200
       cases in 209 runs): call both closures with the same generated
-      arguments.
+      arguments. Done: a case may call what the entry returned
+      (`then_call` in scenarios and cases, shown in the report and the
+      verification prompt); Explore explores a returned `def` with the
+      unknown cases that made it as a dimension and puts the cases that
+      settle in their place, two levels deep (decorator factories); the
+      nested functions are explored through the function that returns
+      them; a parameter annotated `Callable[...]` gets a function from
+      outside, not numbers. On the 12 runs with the most such cases:
+      2,105 cases of this rule to 1,159, all UNKNOWN 11,153 to 10,030.
+      Left: returned lambdas, bound methods and objects that hold
+      functions (liesel's `Var`), results that hold an outside value on
+      one side and a list of it on the other.
 - [x] Module-level definitions chosen at import time (`if
       os.getenv(...): def f(...)` / `else:`) give several call targets
       (uwsm's `main`, 64 cases). Done for tests that read the

@@ -728,6 +728,21 @@ text the run made from external values (`str(x)`, `sep.join(parts)`) is a
 str, never equal to data of another kind. An object of a class with
 `__call__` where the other version has a function keeps the result
 unknown: a closure made a callable class is called the same way.
+
+When both versions return a `def` of the analyzed code whose code changed
+(a factory and the function it makes, a decorator and its wrapper),
+Explore calls what each version returned with the same inputs: it explores
+that function as an entry, each of its cases first running one of the
+unknown cases of the function that returns it (in turn, as a dimension of
+its own) and then calling the returned function with the generated
+inputs, and the cases that settle replace the unknown ones (at most three
+returned functions per exploration). Such a case lists those inputs in
+`then_call`; its `before` and `after` are what the last call gave, and a
+scenario runs it with the same `then_call` list. A decorator factory gives
+a decorator, which gives the wrapper: two calls, two levels. The nested
+functions themselves are then explored through the function that returns
+them, not on their own. A returned lambda, bound method or callable object
+keeps the result unknown.
 An external value made from an input Explore made up (`np.asarray(w)` for
 `w: np.ndarray`) is the same when the input has the same attributes in
 both runs; one standing for a module-level object the run could not build
@@ -1296,3 +1311,11 @@ character per byte, U+0000..U+00FF),
 `{"int": "123456789012345678901234567890"}`. Integers bind as `int`,
 numbers with a decimal point as `float`. See
 [`schema/scenario.schema.json`](schema/scenario.schema.json).
+
+`"then_call": [{"inputs": {...}}, ...]` calls what the entry returns with
+those inputs, then what that returns with the next ones; the scenario's
+result is what the last call gives (`make_filter(x)(y)`). Inputs bind by
+parameter name: parameters that can only be passed by position, and all
+of them when `*args` gets a list, go by position; `**kwargs` gets a dict
+spread into keywords; the rest go by keyword, so a missing or unexpected
+input raises the `TypeError` the call would.

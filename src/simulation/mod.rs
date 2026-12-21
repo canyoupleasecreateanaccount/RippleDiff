@@ -96,6 +96,19 @@ pub struct ScenarioSpec {
     pub stubs_after: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub limits: ScenarioLimits,
+    /// Call what the entry returns with these inputs, then what that
+    /// returns with the next ones: the scenario's result is what the last
+    /// call gives (a factory or decorator and the function it makes).
+    #[serde(default)]
+    pub then_call: Vec<ThenCall>,
+}
+
+/// One call of a function an entry returned (`ScenarioSpec::then_call`).
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ThenCall {
+    #[serde(default)]
+    pub inputs: BTreeMap<String, serde_json::Value>,
 }
 
 fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
@@ -885,7 +898,20 @@ fn run_side_unguarded(
             .unwrap_or(DEFAULT_MAX_DEPTH)
             .min(HARD_MAX_DEPTH),
     };
-    let interp = Interp::new(snap, &stubs, limits);
+    let mut then = Vec::new();
+    for (i, call) in spec.then_call.iter().enumerate() {
+        let mut step = Vec::new();
+        for (k, v) in values(&call.inputs, "input")? {
+            match resolve(snap, &v) {
+                Ok(v) => step.push((k, v)),
+                Err(e) => {
+                    diagnostics.push(format!("input {k:?} of call {} of the result: {e}", i + 1))
+                }
+            }
+        }
+        then.push(step);
+    }
+    let interp = Interp::new(snap, &stubs, limits).then_call(then);
     let interp = match detail {
         Detail::Full => interp,
         Detail::Summary => interp.statuses_only(),

@@ -454,6 +454,10 @@ impl TypedValue {
                 Value::Enum(m) => Some(m.symbol()),
                 Value::Object(o) => Some(o.class.clone()),
                 Value::New(n) => Some(n.class.clone()),
+                // The `def` a function value runs (not a lambda or builtin).
+                Value::Func(f) if f.lambda.is_none() && !f.symbol.starts_with("<builtin>.") => {
+                    Some(f.symbol.clone())
+                }
                 _ => None,
             },
             json: match v {
@@ -783,6 +787,14 @@ pub struct CaseResult {
 #[derive(Serialize, Debug, Clone)]
 pub struct ExploreCase {
     pub inputs: BTreeMap<String, TypedValue>,
+    /// What the entry returned was called with these inputs, then what
+    /// that returned with the next ones: `before` and `after` are what the
+    /// last call gave (a factory or decorator and the function it makes).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub then_call: Vec<BTreeMap<String, TypedValue>>,
+    /// The scenario the case ran, for Explore's own use.
+    #[serde(skip)]
+    pub scenario: Option<Box<CaseScenario>>,
     /// Values of `field` dimensions (`order.status`), also part of `inputs`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, TypedValue>,
@@ -820,6 +832,15 @@ pub struct ExploreCase {
     /// Why the case has its confidence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confidence_reason: Option<String>,
+}
+
+/// The scenario an Explore case ran, as scenario JSON values.
+#[derive(Debug, Clone, Default)]
+pub struct CaseScenario {
+    pub entry: String,
+    pub inputs: BTreeMap<String, serde_json::Value>,
+    pub stubs: BTreeMap<String, serde_json::Value>,
+    pub then_call: Vec<BTreeMap<String, serde_json::Value>>,
 }
 
 /// How far a changed output or error of an Explore case can be trusted.

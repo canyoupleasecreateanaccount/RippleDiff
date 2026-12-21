@@ -58,6 +58,22 @@
         "$ref": "#/$defs/value"
       }
     },
+    "then_call": {
+      "description": "Call what the entry returns with these inputs (by parameter name; *args takes a list, **kwargs a dict), then what that returns with the next ones: the scenario's result is what the last call gives (a factory or decorator and the function it makes).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "inputs": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/value"
+            }
+          }
+        }
+      }
+    },
     "limits": {
       "type": "object",
       "additionalProperties": false,

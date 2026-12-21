@@ -27,8 +27,8 @@ use crate::languages::python::eval::{
 use crate::languages::python::value::Flow;
 use crate::languages::python::value::{Object, ObjectKind, Value};
 use crate::model::{
-    CaseResult, Comparison3, Confidence, Exploration, ExploreCase, ExploreCounts, ExploreDimension,
-    NodeKind, RunStatus, TypedValue,
+    CaseResult, CaseScenario, Comparison3, Confidence, Exploration, ExploreCase, ExploreCounts,
+    ExploreDimension, NodeKind, RunStatus, TypedValue,
 };
 
 use super::{SCENARIO_VERSION, ScenarioLimits, ScenarioSpec};
@@ -760,6 +760,11 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
         }
         Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Optional")) => {
             format!("optional:{}", annotation_type(env, module, Some(&s.slice))?)
+        }
+        // `Callable[[int], str]`: a function from outside the analyzed code,
+        // as a bare `Callable` is (numbers would only raise made-up errors).
+        Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Callable")) => {
+            "Callable".into()
         }
         Expr::BinOp(b) if b.op == Operator::BitOr => match (b.left.as_ref(), b.right.as_ref()) {
             (Expr::NoneLiteral(_), other) | (other, Expr::NoneLiteral(_)) => {
@@ -3090,7 +3095,130 @@ fn explore_unguarded(
         max_cases,
         preferred,
         samples,
+        made_by: &[],
     };
+    SPENT.with(|s| s.set(0));
+    let mut best = explore_rounds(before, after, entry, &options)?;
+    call_returned_functions(before, after, &mut best, &options)?;
+    Ok(best)
+}
+
+/// The rule that leaves a case unknown when both versions returned a
+/// function whose code changed.
+const RETURNED_FUNCTIONS: &str =
+    "the returned values hold functions whose behavior cannot be compared";
+
+/// Cases that are unknown because both versions returned a function of
+/// the analyzed code whose code changed (a factory or a decorator and the
+/// function it makes): explore that function, each of its cases first
+/// running one of these cases and calling what it returned with the
+/// function's own generated inputs. The cases that settle take the place
+/// of the unknown ones. Two levels: a decorator factory gives a decorator,
+/// which gives the wrapper.
+fn call_returned_functions(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    best: &mut Exploration,
+    options: &ExploreOptions<'_>,
+) -> Result<()> {
+    for _ in 0..2 {
+        // Unknown cases by the function both versions returned.
+        let mut by_function: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, c) in best.cases.iter().enumerate() {
+            if c.unknown_reason.as_deref() != Some(RETURNED_FUNCTIONS) || c.scenario.is_none() {
+                continue;
+            }
+            let returned = |r: &CaseResult| {
+                r.result
+                    .as_ref()
+                    .filter(|t| t.ty == "function")
+                    .and_then(|t| t.symbol.clone())
+            };
+            if let (Some(b), Some(a)) = (returned(&c.before), returned(&c.after))
+                && a == b
+                && before.function(&a).is_some()
+                && after.function(&a).is_some()
+            {
+                by_function.entry(a).or_default().push(i);
+            }
+        }
+        if by_function.is_empty() {
+            break;
+        }
+        let mut replaced: BTreeSet<usize> = BTreeSet::new();
+        let mut added: Vec<ExploreCase> = Vec::new();
+        for (function, idx) in by_function.into_iter().take(MAX_RETURNED_FUNCTIONS) {
+            if SPENT.with(|s| s.get()) > MAX_EXPLORE_STEPS || past_deadline() {
+                break;
+            }
+            let makers: Vec<ExploreCase> = idx.iter().map(|&i| best.cases[i].clone()).collect();
+            let nested = ExploreOptions {
+                fixed_stubs: options.fixed_stubs,
+                max_cases: idx
+                    .len()
+                    .max(MIN_RETURNED_CASES)
+                    .min(options.max_cases.max(1)),
+                preferred: &[],
+                samples: None,
+                made_by: &makers,
+            };
+            let explored = explore_rounds(before, after, &function, &nested)?;
+            if explored.skipped.is_some() || explored.cases.is_empty() {
+                continue;
+            }
+            // Calls that settle nothing leave the cases as they were; calls
+            // that give functions again go on at the next level.
+            if explored
+                .cases
+                .iter()
+                .all(|c| c.unknown && c.unknown_reason.as_deref() != Some(RETURNED_FUNCTIONS))
+            {
+                continue;
+            }
+            replaced.extend(idx);
+            added.extend(explored.cases);
+        }
+        if replaced.is_empty() {
+            break;
+        }
+        let mut i = 0;
+        best.cases.retain(|_| {
+            let keep = !replaced.contains(&i);
+            i += 1;
+            keep
+        });
+        best.cases.extend(added);
+        best.counts = counts_of(&best.cases);
+    }
+    Ok(())
+}
+
+/// The counts of a set of cases (see `explore_round`).
+fn counts_of(cases: &[ExploreCase]) -> ExploreCounts {
+    let mut counts = ExploreCounts::default();
+    for c in cases {
+        counts.external += u32::from(c.external);
+        counts.output_changed += u32::from(c.output_changed);
+        counts.branch_changed += u32::from(c.branch_changed);
+        counts.error_changed += u32::from(c.error_changed);
+        counts.same_error += u32::from(c.same_error);
+        counts.unknown += u32::from(c.unknown);
+        let returned = c.before.status == RunStatus::Value && c.after.status == RunStatus::Value;
+        counts.same += u32::from(
+            !c.unknown && returned && !c.output_changed && !c.branch_changed && !c.error_changed,
+        );
+    }
+    counts
+}
+
+/// Explore `entry` in rounds: the first on generated inputs, the next
+/// ones with values for what held up the cases of the best round so far.
+fn explore_rounds(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    entry: &str,
+    options: &ExploreOptions<'_>,
+) -> Result<Exploration> {
     // Calls whose result was unknown become stub dimensions in the next
     // round, as long as the stub cannot hide the change itself.
     let mut extra: BTreeSet<String> = BTreeSet::new();
@@ -3098,12 +3226,11 @@ fn explore_unguarded(
     // The cases of the best round held up by a name, with the values they
     // ran on: a round that answers the name runs them again first.
     let mut held: Vec<Held> = Vec::new();
-    SPENT.with(|s| s.set(0));
     let mut best = explore_round(
         before,
         after,
         entry,
-        &options,
+        options,
         &extra,
         &[],
         &mut found,
@@ -3165,7 +3292,7 @@ fn explore_unguarded(
             before,
             after,
             entry,
-            &options,
+            options,
             &trial,
             &held,
             &mut found,
@@ -3219,7 +3346,7 @@ fn explore_unguarded(
                     before,
                     after,
                     entry,
-                    &options,
+                    options,
                     &trial,
                     &earlier,
                     &mut found,
@@ -3281,6 +3408,7 @@ fn carry_changed(best: &mut Exploration, earlier: Vec<ExploreCase>) {
         }
         if best.cases.iter().any(|c| {
             c.inputs == case.inputs
+                && c.then_call == case.then_call
                 && c.fields == case.fields
                 && (c.output_changed, c.error_changed, c.branch_changed)
                     == (case.output_changed, case.error_changed, case.branch_changed)
@@ -3379,7 +3507,26 @@ pub fn runs_inside_factory(env: &dyn SimEnv, symbol: &str) -> bool {
     }
     let mut calls = Calls(name, false);
     calls.visit_body(&def.body);
-    !calls.1
+    !calls.1 && !returns_function(def, name)
+}
+
+/// Whether `def` returns its nested function `name` (`return wrapper`): a
+/// factory or decorator, explored through calls of what it returns.
+pub fn returns_function(def: &StmtFunctionDef, name: &str) -> bool {
+    struct Returns<'n>(&'n str, bool);
+    impl<'a> Visitor<'a> for Returns<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if let Stmt::Return(r) = stmt
+                && matches!(r.value.as_deref(), Some(Expr::Name(n)) if n.id.as_str() == self.0)
+            {
+                self.1 = true;
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let mut returns = Returns(name, false);
+    returns.visit_body(&def.body);
+    returns.1
 }
 
 /// Functions in tests, examples, docs or benchmarks (by module and name).
@@ -3470,6 +3617,10 @@ fn past_round_deadline() -> bool {
 
 /// Rounds of stubbing calls whose result was unknown.
 const MAX_STUB_ROUNDS: usize = 6;
+/// Returned functions explored per level (see `call_returned_functions`).
+const MAX_RETURNED_FUNCTIONS: usize = 3;
+/// Fewest cases for a returned function, however few cases made it.
+const MIN_RETURNED_CASES: usize = 8;
 /// The share of settled cases a stub round may lose and still be kept when
 /// it led to names not seen before (2 of 64 cases).
 const ROUND_SLACK: f64 = 1.0 / 32.0;
@@ -3839,6 +3990,10 @@ struct ExploreOptions<'a> {
     preferred: &'a [Inputs],
     /// Values the repository passes to the entry (tests, call sites).
     samples: Option<&'a BTreeMap<String, Vec<Value>>>,
+    /// The entry is a function another one returns: each case first runs
+    /// one of these cases of that function (in turn) and calls what it
+    /// returned with the entry's inputs (see `call_returned_functions`).
+    made_by: &'a [ExploreCase],
 }
 
 fn accepts_new_input(annotation: Option<&str>, value: &Value) -> bool {
@@ -3980,6 +4135,7 @@ fn explore_round(
         max_cases,
         preferred,
         samples,
+        made_by,
     } = options;
     let skipped = |reason: String| Exploration::skipped(entry, reason);
     // A method gets `self` from its class's constructor.
@@ -4774,6 +4930,15 @@ fn explore_round(
         };
         dims.push((s, "stub", values));
     }
+    // A returned function: which case of the function that returns it
+    // makes it is a dimension too, so that the cases cover those inputs.
+    if !made_by.is_empty() {
+        dims.push((
+            "(made by)".into(),
+            "maker",
+            (0..made_by.len()).map(|i| Value::Int(i as i64)).collect(),
+        ));
+    }
     // Reserve at most a quarter of the existing budget for caller replay.
     let preferred = &preferred[..preferred.len().min(max_cases / 4)];
     let mut preferred_vectors = prefer_inputs(&mut dims, &params, preferred);
@@ -4810,7 +4975,14 @@ fn explore_round(
         let mut scalar_stubs: Vec<String> = Vec::new();
         // Inputs and fields given a dict (shaped like the code reads it).
         let mut dict_inputs = false;
+        let mut maker = None;
         for (d, ((name, kind, values), &i)) in dims.iter().zip(&idx).enumerate() {
+            if *kind == "maker" {
+                maker = made_by
+                    .get(i)
+                    .and_then(|m| m.scenario.as_deref().map(|s| (m, s)));
+                continue;
+            }
             if i + 1 == values.len() && real_call.contains(&d) {
                 continue;
             }
@@ -4871,17 +5043,50 @@ fn explore_round(
             inputs.insert(param.clone(), typed(&v));
             spec_inputs.insert(param.clone(), json(&v));
         }
-        let spec = ScenarioSpec {
-            scenario_version: SCENARIO_VERSION.into(),
-            id: format!("explore-{k}"),
-            entry: entry.to_owned(),
-            inputs: spec_inputs,
-            inputs_before: BTreeMap::new(),
-            inputs_after: BTreeMap::new(),
-            stubs: spec_stubs,
-            stubs_before: BTreeMap::new(),
-            stubs_after: BTreeMap::new(),
-            limits: ScenarioLimits::default(),
+        // A function another one returns: run one of that function's
+        // cases and call what it returned with these inputs.
+        let spec = match maker {
+            Some((_, made)) => {
+                let mut then_call: Vec<super::ThenCall> = made
+                    .then_call
+                    .iter()
+                    .map(|inputs| super::ThenCall {
+                        inputs: inputs.clone(),
+                    })
+                    .collect();
+                then_call.push(super::ThenCall {
+                    inputs: spec_inputs,
+                });
+                // The maker's stubs settle the way to the returned function.
+                let mut stubs = spec_stubs;
+                stubs.extend(made.stubs.iter().map(|(k, v)| (k.clone(), v.clone())));
+                ScenarioSpec {
+                    scenario_version: SCENARIO_VERSION.into(),
+                    id: format!("explore-{k}"),
+                    entry: made.entry.clone(),
+                    inputs: made.inputs.clone(),
+                    inputs_before: BTreeMap::new(),
+                    inputs_after: BTreeMap::new(),
+                    stubs,
+                    stubs_before: BTreeMap::new(),
+                    stubs_after: BTreeMap::new(),
+                    limits: ScenarioLimits::default(),
+                    then_call,
+                }
+            }
+            None => ScenarioSpec {
+                scenario_version: SCENARIO_VERSION.into(),
+                id: format!("explore-{k}"),
+                entry: entry.to_owned(),
+                inputs: spec_inputs,
+                inputs_before: BTreeMap::new(),
+                inputs_after: BTreeMap::new(),
+                stubs: spec_stubs,
+                stubs_before: BTreeMap::new(),
+                stubs_after: BTreeMap::new(),
+                limits: ScenarioLimits::default(),
+                then_call: Vec::new(),
+            },
         };
         if SPENT.with(|s| s.get()) > MAX_EXPLORE_STEPS || past_deadline() {
             break;
@@ -4906,7 +5111,11 @@ fn explore_round(
             else {
                 break;
             };
-            let Some(spec) = current.inputs.get_mut(&param) else {
+            let own = match current.then_call.last_mut() {
+                Some(call) => &mut call.inputs,
+                None => &mut current.inputs,
+            };
+            let Some(spec) = own.get_mut(&param) else {
                 break;
             };
             let removed = spec
@@ -5371,8 +5580,28 @@ fn explore_round(
                     || "only the order of the dict's keys differs: the dicts are equal with ==, iteration and printing differ".to_owned(),
                 )
             });
+        let scenario = Some(Box::new(CaseScenario {
+            entry: current.entry.clone(),
+            inputs: current.inputs.clone(),
+            stubs: current.stubs.clone(),
+            then_call: current.then_call.iter().map(|c| c.inputs.clone()).collect(),
+        }));
+        // A case of a returned function is a case of the function that
+        // returned it: its inputs, then these ones for the call.
+        let (inputs, then_call, field_values, stub_values) = match maker {
+            Some((m, _)) => {
+                let mut then_call = m.then_call.clone();
+                then_call.push(inputs);
+                let mut stubs = stub_values;
+                stubs.extend(m.stubs.iter().map(|(k, v)| (k.clone(), v.clone())));
+                (m.inputs.clone(), then_call, m.fields.clone(), stubs)
+            }
+            None => (inputs, Vec::new(), field_values, stub_values),
+        };
         let mut case = ExploreCase {
             inputs,
+            then_call,
+            scenario,
             fields: field_values,
             stubs: stub_values,
             before: before_result,
@@ -5491,7 +5720,7 @@ fn confidence(
             Confidence::Low,
             "only the error changed, past code outside the repository whose values are made up",
         )
-    } else if case.inputs.is_empty() {
+    } else if case.inputs.is_empty() && case.then_call.iter().all(BTreeMap::is_empty) {
         (Confidence::High, "no input is made up")
     } else if case.output_changed && !case.external && case.stubs.is_empty() {
         (
@@ -6055,6 +6284,8 @@ mod tests {
                     json: None,
                 },
             )]),
+            then_call: Vec::new(),
+            scenario: None,
             fields: BTreeMap::new(),
             stubs: BTreeMap::new(),
             before: value("1"),

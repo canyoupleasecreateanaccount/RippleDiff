@@ -1510,6 +1510,16 @@
                   "description": "Why the case has its confidence.",
                   "type": "string"
                 },
+                "then_call": {
+                  "description": "What the entry returned was called with these inputs (by parameter name), then what that returned with the next ones; before and after are what the last call gave (a factory or decorator and the function it makes).",
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "$ref": "#/$defs/typed_value"
+                    }
+                  }
+                },
                 "fields": {
                   "type": "object",
                   "additionalProperties": {
@@ -1860,6 +1870,7 @@
             "date",
             "datetime",
             "timedelta",
+            "function",
             "call"
           ]
         },
@@ -1872,7 +1883,7 @@
         },
         "symbol": {
           "type": "string",
-          "description": "The member symbol of an enum value, or the class of an object."
+          "description": "The member symbol of an enum value, the class of an object, or the def a function value runs."
         },
         "json": {
           "type": "string",

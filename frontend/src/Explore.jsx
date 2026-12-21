@@ -84,6 +84,12 @@ function pairs(map) {
   return Object.entries(map).map(([k, v]) => `${k}=${valueLabel(v)}`).join(', ');
 }
 
+/** The inputs of a case, then the calls of what it returned (`f(x)(y)`). */
+function callText(c) {
+  const then = (c.then_call || []).map((m) => ` → result(${pairs(m)})`).join('');
+  return `${pairs(c.inputs)}${then}`;
+}
+
 /** Values that trigger a change: for each dimension, how many of the cases
  * using a value changed. Sorted so the values that always change come first. */
 function triggers(ex) {
@@ -169,7 +175,8 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
     for (const [k, v] of Object.entries(c.inputs)) inputs[k] = editorValue(v);
     const stubs = {};
     for (const [k, v] of Object.entries(c.stubs)) stubs[k] = editorValue(v);
-    onOpenCase({ id: `${ex.entry.split('.').pop()}-case-${i + 1}`, entry: ex.entry, inputs, stubs });
+    const thenCall = (c.then_call || []).map((m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, editorValue(v)])));
+    onOpenCase({ id: `${ex.entry.split('.').pop()}-case-${i + 1}`, entry: ex.entry, inputs, stubs, then_call: thenCall });
   };
 
   const rows = [...results.values()];
@@ -292,7 +299,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
               {shown.slice(0, MAX_ROWS).map(([c, i]) => (
                 <tr key={i}>
                   <td>{i + 1}</td>
-                  <td>{pairs(c.inputs)}</td>
+                  <td>{callText(c)}</td>
                   <td>{pairs(c.stubs)}</td>
                   <td>{shownResults(c)[0]}</td>
                   <td>{shownResults(c)[1]}</td>

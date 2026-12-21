@@ -101,6 +101,22 @@ fn write_case(out: &mut String, j: usize, label: &str, case: &ExploreCase) {
             inputs.join(", ")
         }
     );
+    // What the entry returned was called (`make(x)(y)`).
+    for call in &case.then_call {
+        let inputs: Vec<String> = call
+            .iter()
+            .map(|(k, v)| format!("{k}={}", value(v)))
+            .collect();
+        let _ = write!(
+            out,
+            "; then the returned function called with: {}",
+            if inputs.is_empty() {
+                "no arguments".to_owned()
+            } else {
+                inputs.join(", ")
+            }
+        );
+    }
     if !case.stubs.is_empty() {
         let stubs: Vec<String> = case
             .stubs

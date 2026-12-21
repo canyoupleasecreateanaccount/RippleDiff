@@ -4438,24 +4438,22 @@ class Unproven:
 #[test]
 fn explore_keeps_observed_branches_when_returns_are_not_comparable() {
     let repo = Repo::new();
-    let code = r#"def callback():
-    return 0
-
-def chooser(flag: bool):
+    // A lambda: Explore calls the defs a function returns, not lambdas.
+    let code = r#"def chooser(flag: bool):
     if flag:
         n = 1
     else:
         n = 2
-    return callback
+    return lambda: 0
 "#;
     repo.write("m.py", code);
     let base = repo.commit("before");
-    // `callback` changes too: the returned functions run different code.
+    // The lambda changes too: the returned functions run different code.
     repo.write(
         "m.py",
         &code
             .replace("if flag:", "if not flag:")
-            .replace("return 0", "return 1"),
+            .replace("lambda: 0", "lambda: 1"),
     );
     repo.commit("after");
     let out = tempfile::tempdir().unwrap();
@@ -5770,6 +5768,102 @@ fn exploration_compares_returned_functions_by_code() {
     let ex = find("m.make2");
     assert_eq!(ex["counts"]["same"], 0, "{ex:#}");
     assert!(ex["counts"]["unknown"].as_u64().unwrap() > 0, "{ex:#}");
+}
+
+#[test]
+fn returned_functions_are_called_with_generated_inputs() {
+    // A factory or decorator whose returned function changed: each case
+    // calls what it returned with the returned function's own generated
+    // inputs (two levels for a decorator factory), and the case compares
+    // what that call gives.
+    let before = "def make_scaler(factor, offset=0):\n    def scale(x):\n        return x * factor + offset\n    return scale\n\n\ndef retry(times):\n    def deco(func):\n        def wrapper(n):\n            return n * times\n        return wrapper\n    return deco\n";
+    let after = before
+        .replace(
+            "        return x * factor + offset",
+            "        if x < 0:\n            return 0\n        return x * factor + offset",
+        )
+        .replace("return n * times", "return n * times * 2");
+    let out = explore_ok(before, &after);
+    let ex = explored(out.path(), "m.make_scaler");
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert!(ex["counts"]["same"].as_u64().unwrap() > 0, "{ex:#}");
+    let cases = ex["cases"].as_array().unwrap();
+    let changed = cases
+        .iter()
+        .find(|c| c["output_changed"] == true)
+        .unwrap_or_else(|| panic!("a changed case: {ex:#}"));
+    let x = &changed["then_call"][0]["x"]["repr"];
+    assert!(x.as_str().unwrap().starts_with('-'), "{changed:#}");
+    assert_eq!(changed["after"]["result"]["repr"], "0", "{changed:#}");
+    let ex = explored(out.path(), "m.retry");
+    let calls = ex["cases"][0]["then_call"].as_array().unwrap();
+    assert_eq!(calls.len(), 2, "{ex:#}");
+    assert!(calls[1].get("n").is_some(), "{ex:#}");
+    assert!(
+        ex["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{ex:#}"
+    );
+    // The returned functions are explored through their makers.
+    for nested in [
+        "m.make_scaler.scale",
+        "m.retry.deco",
+        "m.retry.deco.wrapper",
+    ] {
+        let ex = explored(out.path(), nested);
+        assert!(
+            ex["skipped"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("a nested function: explored through")),
+            "{ex:#}"
+        );
+    }
+}
+
+#[test]
+fn scenarios_call_what_the_entry_returns() {
+    let before = "def make_sum(k):\n    def add(first, *nums, **kw):\n        return first + sum(nums) + k + kw.get('extra', 0)\n    return add\n";
+    let after = before.replace("+ k +", "+ 2 * k +");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let s = write_scenario(
+        out.path(),
+        "s.json",
+        &serde_json::json!({
+            "scenario_version": "0.1",
+            "id": "s",
+            "entry": "m.make_sum",
+            "inputs": {"k": 10},
+            "then_call": [{"inputs": {"first": 1, "nums": [2, 3], "kw": {"extra": 100}}}]
+        }),
+    );
+    let (o, r) = run_scenarios(&repo, &out.path().join("r"), &[s]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let run = &r["scenario_runs"][0];
+    assert_eq!(run["before"]["result"]["repr"], "116", "{run:#}");
+    assert_eq!(run["after"]["result"]["repr"], "126", "{run:#}");
+    // A missing input raises the TypeError the call would.
+    let s = write_scenario(
+        out.path(),
+        "t.json",
+        &serde_json::json!({
+            "scenario_version": "0.1",
+            "id": "t",
+            "entry": "m.make_sum",
+            "inputs": {"k": 10},
+            "then_call": [{"inputs": {}}]
+        }),
+    );
+    let (o, r) = run_scenarios(&repo, &out.path().join("t"), &[s]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let run = &r["scenario_runs"][0];
+    assert_eq!(run["after"]["status"], "ERROR", "{run:#}");
+    assert!(
+        run["after"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("TypeError"),
+        "{run:#}"
+    );
 }
 
 #[test]

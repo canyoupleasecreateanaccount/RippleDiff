@@ -64,3 +64,13 @@ a few hundred seeds. The first 260 seeds (about 60,000 cases) found unbound
 locals and undefined names read as unknown instead of raising, lists
 changed while iterated, big-int slice bounds and Unicode whitespace; the
 cases are kept in `tests/batteries/fuzz_regressions.py`.
+
+The value flow has the same two. The cases of `tests/flows/*.txt` name the
+functions whose return value a changed `predict(n)` must reach, in a report
+that is complete (`changed_values_reach_the_functions_that_return_them`).
+`scripts/fuzz/flows.py BINARY SEED COUNT [--reduce]` writes random programs
+that hand dicts around (lists, attributes, module names, closures, lambdas,
+`partial`, methods taken by name) and write into them, runs each in CPython
+with two versions of `predict`, and lists those where a function's result
+differs and a complete report does not reach it. Run it for a few thousand
+programs after a change of the flow; reduced programs go to `tests/flows/`.

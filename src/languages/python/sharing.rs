@@ -765,6 +765,10 @@ impl Scan {
                 self.mark(&Root::Attr(a.attr.to_string()), fresh);
                 self.place(&a.value, fresh);
             }
+            // `rows[:] = [row]` puts in the items of the value.
+            Expr::Subscript(s) if matches!(s.slice.as_ref(), Expr::Slice(_)) => {
+                self.place(&s.value, value.map_or(0, items_depth));
+            }
             Expr::Subscript(s) => self.place(&s.value, fresh),
             Expr::Tuple(t) => t.elts.iter().for_each(|e| self.store(e, None)),
             Expr::List(l) => l.elts.iter().for_each(|e| self.store(e, None)),

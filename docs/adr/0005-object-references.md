@@ -31,12 +31,25 @@ function or a class: which one gets to the place it is called at.
   one: the call stays unresolved, which the report counts.
 - An object given to code outside the analyzed code is followed no further:
   what that code does is a note. An object of unknown origin is a gap.
+- A method that puts a value into an object (`rows.append(v)`,
+  `d.update(k=v)`) is a write too. When the object came from other code only,
+  it is a call of that code, not a gap.
+- Code of modules outside functions is followed through assignments, calls
+  of analyzed functions, defaults of parameters and the same methods; other
+  uses there are a gap.
+- An annotation says what a name cannot hold: a write into a dict is not
+  looked for in a parameter annotated `str`, and a call is no call of a
+  function its arguments do not fit.
 - A call without a target is a possible call of what the search finds. For
   an argument of a function nothing calls, it is a possible call of the up
   to three classes with a method by the name.
 - Limits count states, never time, so a report does not depend on the
   machine: 30,000 states for a question, 500,000 with the searches it
-  starts, 2,000,000 for a snapshot.
+  starts, 2,000,000 for a snapshot; one write is linked to at most 8,000
+  reads. Twice the limits made one more of 56 hard reports complete, for a
+  fifth more time and a run that did not end in 150 seconds.
+- A call of a value whose callee is not found while writes are followed may
+  read the object: the report names the functions handed around so.
 
 ## Alternatives considered
 
@@ -46,6 +59,13 @@ value is written anywhere. Following writes by the attribute's name alone
 joins unrelated classes: it made one graph grow from 2,800 to 38,000 nodes.
 
 ## Consequences
+
+"Complete" has to be true. `scripts/fuzz/flows.py` writes random programs
+that hand objects around, runs them in CPython with two versions of a
+function, and compares the functions whose result differs with the report.
+It found that release 0.8.0 and the first version of this search called
+reports complete that missed such a function; what it found is in
+`tests/flows/`.
 
 Most reports partial for one or two writes become complete. Large
 repositories where an object is used everywhere (a configuration, a service

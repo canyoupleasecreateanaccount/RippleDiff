@@ -849,6 +849,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     // Followed by an attribute's name, and through references to the object.
     let mut by_name = 0usize;
     let mut by_reference = 0usize;
+    let mut raised = 0usize;
     // A place both versions have counts once.
     let after_of: BTreeMap<&str, &str> = node_matches
         .iter()
@@ -861,6 +862,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         for (followed, count) in [
             (&snap.flow.by_name, &mut by_name),
             (&snap.flow.by_reference, &mut by_reference),
+            (&snap.flow.raised, &mut raised),
         ] {
             for id in reached_nodes
                 .iter()
@@ -967,6 +969,24 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     if by_reference > 0 {
         notes.push(format!(
             "changed values are written into objects at {by_reference} place(s) where other code may hold the same object; they are followed to the reads of the object through every reference the analyzed code has to it, and what code outside the analyzed code does with the object is not known"
+        ));
+    }
+    if raised > 0 {
+        notes.push(format!(
+            "changed values are part of the exceptions raised at {raised} place(s); the code that catches them is not followed"
+        ));
+    }
+    let calls_missing: BTreeSet<String> = [&before, &after]
+        .iter()
+        .flat_map(|s| &s.flow.calls_missing)
+        .filter(|f| !simulation::explore::is_test_or_example(f))
+        .cloned()
+        .collect();
+    if by_reference > 0 && !calls_missing.is_empty() {
+        notes.push(format!(
+            "the analyzed code hands {} function(s) or class(es) around as values ({}) and not every call of them could be found; reads of the written objects such a call leads to may be missing",
+            calls_missing.len(),
+            completeness::listed(&calls_missing)
         ));
     }
     if written_out_of_scope > 0 {

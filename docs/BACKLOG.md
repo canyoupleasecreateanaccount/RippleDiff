@@ -4,6 +4,29 @@ Ideas and known gaps after v0.9, roughly by priority. Each item says why
 it matters; nothing here is promised. Pilots that found an item are in
 [PILOT.md](PILOT.md).
 
+## From the work on partial reports
+
+What keeps the reports of the hard pilot commits partial, and what a
+complete report still leaves out (changelog, 0.9.0):
+
+- A function of a module's own code that writes a changed value into its
+  argument (`F = lambda d, v: d.update(v=v)` at module level, given to
+  other code) is not followed, and the report does not say so.
+- Changed values in an exception (`raise Error(value)`) are a note: the
+  code that catches it is not followed.
+- The body of a class made inside a function reads the function's names
+  without the flow seeing it.
+- Objects that go everywhere reach the limits of the search: a generic
+  JSON encoder or a decorator that passes `*args` on (wandb, textual),
+  the settings object of a training script (SkyThought, SMPLer-X), a
+  registry of services. A search that kept the objects of different
+  callers apart further than one call would end earlier.
+- Files of Python 2 are not analyzed, so what they do with an object is
+  a gap (matomo, USGS), as is a `--source-root` that does not fit.
+- Calls of a library's object whose method has the name of a changed
+  function (`client.send(...)`) when nothing says what `client` is
+  (sendgrid, PyHive).
+
 ## From the work on UNKNOWN cases
 
 150 pilot commits with many UNKNOWN cases went from 34,875 to 19,587 of

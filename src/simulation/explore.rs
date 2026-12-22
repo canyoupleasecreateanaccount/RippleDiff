@@ -3755,8 +3755,10 @@ pub fn is_test_or_example(symbol: &str) -> bool {
                 | "benchmarks"
                 | "benchmark"
         ) || p.starts_with("test_")
-            || p.ends_with("_test")
-            || p.ends_with("_tests")
+            || p.starts_with("test-")
+            || ["_test", "_tests", "-test", "-tests"]
+                .iter()
+                .any(|end| p.ends_with(end))
     })
 }
 

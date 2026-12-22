@@ -14397,6 +14397,76 @@ fn static_cases(cases: &[(&str, &str, &[&str])]) {
     });
 }
 
+/// The cases of `tests/flows/*.txt` (see `static_cases`; `predict(n)` is put
+/// before the code). Programs `scripts/fuzz/flows.py` finds go there too.
+#[test]
+fn changed_values_reach_the_functions_that_return_them() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/flows");
+    let mut cases: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .collect();
+    files.sort();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        for case in text.split("\n=== ").skip(1) {
+            let (head, code) = case.split_once('\n').unwrap();
+            let (name, returned) = head.split_once(':').unwrap();
+            let mut returned: Vec<String> = returned
+                .split_whitespace()
+                .map(|f| format!("m.{f}"))
+                .collect();
+            returned.sort();
+            cases.push((name.to_owned(), format!("{code}\n"), returned));
+        }
+    }
+    assert!(cases.len() > 90, "{}", cases.len());
+    for some in cases.chunks(8) {
+        let returned: Vec<Vec<&str>> = some
+            .iter()
+            .map(|c| c.2.iter().map(String::as_str).collect())
+            .collect();
+        let some: Vec<(&str, &str, &[&str])> = some
+            .iter()
+            .zip(&returned)
+            .map(|((name, code, _), r)| (name.as_str(), code.as_str(), r.as_slice()))
+            .collect();
+        static_cases(&some);
+    }
+}
+
+/// What a report says next to "complete" about values it does not follow.
+#[test]
+fn values_that_leave_the_flow_are_noted_or_make_the_report_partial() {
+    let of = |code: &str| {
+        let src = |k: i32| format!("def predict(n):\n    return n + {k}\n\n\n{code}");
+        static_report(&src(1), &src(2))["completeness"].clone()
+    };
+    let has = |c: &Value, list: &str, text: &str| {
+        c[list]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| x.as_str().unwrap().contains(text)))
+    };
+    // Caught somewhere else.
+    let c = of(
+        "def check(n):\n    raise ValueError(predict(n))\n\ndef run(n):\n    try:\n        check(n)\n    except ValueError as e:\n        return str(e)\n",
+    );
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert!(
+        has(&c, "notes", "part of the exceptions raised at 1 place(s)"),
+        "{c}"
+    );
+    // A method of an object from other code is a call of it.
+    let c = of("import client\n\ndef send(n):\n    client.connect().rows.append(predict(n))\n");
+    assert_eq!(c["static_status"], "complete", "{c}");
+    // A method of an object code reads by a computed name.
+    let c = of(
+        "ROWS = {}\n\ndef put(n):\n    ROWS.update(v=predict(n))\n\ndef show(name, rest):\n    table = globals()\n    rest.table = table\n    exec(name)\n",
+    );
+    assert_eq!(c["static_status"], "partial", "{c}");
+}
+
 // Functions kept in lists, tables and attributes, given to other functions, and methods and classes taken by a computed name.
 #[test]
 fn writes_are_followed_into_functions_taken_as_values() {
@@ -14668,6 +14738,130 @@ fn names_of_star_imports_are_resolved() {
         (found, status),
         (vec!["app.run".to_owned()], "complete".into())
     );
+}
+
+// An annotation or a parameter list the object does not fit ends a way.
+#[test]
+fn objects_are_not_followed_where_they_do_not_fit() {
+    static_cases(&[
+        (
+            "annotated",
+            "def fill(d, n):\n    d['v'] = predict(n)\n\ndef size(name: str):\n    return name['v']\n\ndef show(d: dict):\n    return d['v']\n\nclass Job:\n    def __init__(self):\n        self.steps = []\n    def on(self, f):\n        self.steps.append(f)\n    def run(self, n):\n        d = {}\n        for s in self.steps:\n            s(d)\n        fill(d, n)\n\ndef make(n):\n    j = Job()\n    j.on(size)\n    j.on(show)\n    j.run(n)\n",
+            &["m.show"],
+        ),
+        (
+            "too-many-arguments",
+            "def fill(d, n):\n    d['v'] = predict(n)\n\ndef one(d):\n    return d['v']\n\ndef two(d, k):\n    return d['v']\n\nSTEPS = [one, two]\n\ndef run(n):\n    d = {}\n    fill(d, n)\n    for s in STEPS:\n        s(d, 1)\n",
+            &["m.two"],
+        ),
+    ]);
+}
+
+// Code at module level that takes the object on.
+#[test]
+fn writes_are_followed_through_code_at_module_level() {
+    static_cases(&[
+        (
+            "module-call",
+            "ROWS = {}\n\ndef put(n):\n    ROWS['v'] = predict(n)\n\nclass Table:\n    def __init__(self, rows):\n        self.rows = rows\n    def show(self):\n        return self.rows['v']\n    def size(self):\n        return 1\n\nTABLE = Table(ROWS)\n",
+            &["m.Table.show"],
+        ),
+        (
+            "module-default",
+            "ROWS = {}\n\ndef put(n):\n    ROWS['v'] = predict(n)\n\ndef show(rows=ROWS):\n    return rows['v']\n",
+            &["m.show"],
+        ),
+        (
+            "module-alias",
+            "ROWS = {}\nLINES = {'rows': ROWS}\n\ndef put(n):\n    ROWS['v'] = predict(n)\n\ndef show():\n    return LINES['rows']['v']\n",
+            &["m.show"],
+        ),
+        (
+            // The getter's name is that of another attribute.
+            "attrgetter-computed",
+            "import operator\n\nclass Box:\n    def __init__(self):\n        self.v = None\n        self.w = None\n    def put(self, n):\n        self.v = {}\n        self.v['x'] = predict(n)\n    def show(self):\n        return self.v['x']\n\ndef name_of(x):\n    return str(x)\n\nBY = operator.attrgetter(name_of(1))\n",
+            &["m.Box.show"],
+        ),
+    ]);
+}
+
+// `eval` and `exec` with their own names read no name of the module.
+#[test]
+fn eval_with_its_own_names_reads_no_module_name() {
+    static_cases(&[(
+        "eval-names",
+        "CACHE = {}\n\ndef put(n):\n    CACHE[n] = predict(n)\n\ndef run(code, x):\n    return eval(code, {'__builtins__': {}}, {'x': x})\n",
+        &[],
+    )]);
+}
+
+/// Reports of small projects of several files whose `lib.predict` changed.
+fn project_report(files: &[(&str, &str)]) -> Value {
+    let repo = Repo::new();
+    for (path, text) in files {
+        repo.write(path, text);
+    }
+    repo.commit("before");
+    for (path, text) in files {
+        repo.write(path, &text.replace("return n + 1", "return n + 2"));
+    }
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    report(out.path())
+}
+
+// `import pkg.__init__` names the package itself, and directories named
+// like `unit-tests` hold tests.
+#[test]
+fn packages_named_by_their_init_file_and_test_directories_with_a_dash() {
+    let r = project_report(&[
+        ("lib.py", "def predict(n):\n    return n + 1\n"),
+        (
+            "pkg/__init__.py",
+            "from lib import predict\n\nCACHE = {}\n\n\ndef put(n):\n    CACHE['v'] = predict(n)\n\n\ndef get():\n    return CACHE['v']\n",
+        ),
+        (
+            "app.py",
+            "from pkg.__init__ import get, put\n\n\ndef run(n):\n    put(n)\n    return get()\n",
+        ),
+        (
+            "unit-tests/check_it.py",
+            "import lib\n\n\ndef check(thing, n):\n    thing.anything.v = lib.predict(n)\n",
+        ),
+    ]);
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let returned: Vec<String> = value_nodes(&r, "lib.predict", "after")
+        .into_iter()
+        .filter(|n| n.0 == "RETURN" && n.1 == "app.run")
+        .map(|n| n.1)
+        .collect();
+    assert_eq!(returned, ["app.run"], "{r:#}");
+}
+
+/// Calls of a changed function PyCG cannot narrow down: a method taken by a
+/// computed name is one of the methods that start so; in tests they are
+/// outside the analysis scope.
+#[test]
+fn computed_method_names_of_changed_functions_are_resolved() {
+    let code = "class Phone:\n    def do_tap(self, n):\n        return n\n\n    def do_swipe(self, n):\n        return n * 2\n\n    def other(self, n):\n        return n\n\n\nclass Runtime:\n    def __init__(self):\n        self.phone = Phone()\n\n    def predict(self, op, n):\n        n = n + 0\n        return getattr(self.phone, 'do_' + op)(n)\n";
+    let r = static_report(code, &code.replace("n + 0", "n + 1"));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let returned: std::collections::BTreeSet<String> =
+        value_nodes(&r, "m.Runtime.predict", "after")
+            .into_iter()
+            .filter(|n| n.0 == "RETURN")
+            .map(|n| n.1)
+            .collect();
+    assert!(returned.contains("m.Phone.do_tap"), "{returned:?}");
+    assert!(!returned.contains("m.Phone.other"), "{returned:?}");
 }
 
 /// Every `tests/pairs/*.txt` file holds a small project in two versions

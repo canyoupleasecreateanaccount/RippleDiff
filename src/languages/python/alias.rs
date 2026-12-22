@@ -21,7 +21,7 @@
 //! What code outside the analyzed code does with an object it gave or was
 //! given is not known, as for any value passed to it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
@@ -30,8 +30,13 @@ use ruff_python_ast::{
     Operator, Parameters, Pattern, Stmt, StmtFunctionDef,
 };
 use ruff_text_size::{Ranged, TextRange};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-use super::{ModuleBindings, NameTarget, ParsedModule, Scope, body_range, enums, flow, scope_root};
+use super::kinds::{Kind, Sought};
+use super::{
+    BUILTIN_METHODS, ModuleBindings, NameTarget, ParsedModule, Scope, body_range, enums, flow,
+    scope_root,
+};
 use crate::analysis::value::{FlowGraph, FlowLink};
 use crate::model::{EdgeKind, NodeKind, Resolution, SnapshotGraph, Span};
 
@@ -50,6 +55,8 @@ const MANY_PATHS: usize = 16;
 /// many of them may be inside each other.
 const MAX_VALUE_STATES: usize = 2_500;
 const MAX_CALLEE_STATES: usize = 1_000;
+/// The same when few methods have the name of the one called.
+const MAX_NAMED_STATES: usize = 300;
 /// Most states of the search for what an unresolved call calls.
 const MAX_ASKED_STATES: usize = 4_000;
 const MAX_HANDED_STATES: usize = 200;
@@ -57,9 +64,14 @@ const MAX_INSIDE: usize = 200;
 /// Most (place, path) states one question may visit.
 const MAX_STATES: usize = 30_000;
 /// Most functions and modules that may mention one place.
-const MAX_UNITS: usize = 300;
+const MAX_UNITS: usize = 3_000;
+/// Those that may take a method from an object by a name several classes
+/// have.
+const MAX_TAKERS: usize = 75;
+/// Most statements of modules a value is followed through.
+const MAX_MODULE_WRITES: usize = 300;
 /// Most reads one write is linked to.
-const MAX_READS: usize = 2_000;
+const MAX_READS: usize = 8_000;
 /// Most functions a method call the call graph does not resolve may call,
 /// by the method's name.
 const MAX_BY_NAME: usize = 8;
@@ -71,6 +83,9 @@ const DEPTH: usize = 5;
 const ANY: u32 = 0;
 /// Any number of steps, or none: the end of a path too long to keep.
 const DEEP: u32 = ATTR - 1;
+/// In both paths of a move or a source: the same key in both, whatever it
+/// is. `dict(x)` has at `k` what `x` has at `k`.
+const SAME: u32 = DEEP - 1;
 /// Set in the keys that are attribute names.
 const ATTR: u32 = 1 << 31;
 
@@ -93,23 +108,31 @@ enum Rest {
 
 /// `x.a` and `x["a"]` may be the same: some objects give both.
 fn same_key(a: u32, b: u32) -> bool {
-    a == b || a == ANY || b == ANY || a ^ b == ATTR
+    a == b || a == ANY || b == ANY || a ^ b == ATTR || a == SAME || b == SAME
 }
 
 impl Path {
     /// The first `DEPTH` steps, with `DEEP` for the rest.
     fn of(keys: &[u32]) -> Path {
         let mut p = Path::default();
-        for (i, k) in keys.iter().enumerate() {
-            if i + 1 == DEPTH && keys.len() > DEPTH || *k == DEEP {
-                p.keys[i] = DEEP;
-                p.len = i as u8 + 1;
-                return p;
-            }
-            p.keys[i] = *k;
-            p.len = i as u8 + 1;
-        }
+        p.extend(keys);
         p
+    }
+    fn extend(&mut self, keys: &[u32]) {
+        if self.is_deep() {
+            return;
+        }
+        for k in keys {
+            if self.len() == DEPTH {
+                self.keys[DEPTH - 1] = DEEP;
+                return;
+            }
+            self.keys[self.len()] = *k;
+            self.len += 1;
+            if *k == DEEP {
+                return;
+            }
+        }
     }
     fn one(key: u32) -> Path {
         Path::of(&[key])
@@ -132,12 +155,25 @@ impl Path {
         &self.keys[..self.len()]
     }
     fn then(&self, next: &Path) -> Path {
-        let mut keys = self.keys().to_vec();
-        keys.extend_from_slice(next.keys());
-        Path::of(&keys)
+        let mut p = *self;
+        p.extend(next.keys());
+        p
     }
     fn after(&self, n: usize) -> Path {
         Path::of(&self.keys()[n..])
+    }
+    /// The path with the key `at` has where `other` says `SAME`.
+    fn same(&self, other: &Path, at: &Path) -> Path {
+        let Some(i) = self.keys().iter().position(|k| *k == SAME) else {
+            return *self;
+        };
+        let key = other.keys().iter().position(|k| *k == SAME).map(|j| {
+            let known = at.keys().iter().take(j + 1).all(|k| *k != DEEP);
+            at.keys().get(j).copied().filter(|_| known).unwrap_or(ANY)
+        });
+        let mut keys = *self;
+        keys.keys[i] = key.unwrap_or(ANY);
+        keys
     }
     fn strip(&self, start: &Path) -> Rest {
         for (a, b) in self.keys().iter().zip(start.keys()) {
@@ -357,6 +393,8 @@ struct State {
     call: Option<u32>,
 }
 
+type Reads = Result<Rc<Vec<Load>>, Stop>;
+
 /// A call of a function the callee expression holds as a value
 /// (`HANDLERS[name](payload)`, `callback(x)`).
 struct ValueCall<'m> {
@@ -369,7 +407,7 @@ struct ValueCall<'m> {
     unit: u32,
     /// Where each argument is read (its offset and attribute), when it is a
     /// name or an attribute.
-    seen: Vec<Option<(u32, Option<u32>)>>,
+    seen: Vec<(u32, Option<u32>)>,
     values: Vec<(bool, Vec<Source>)>,
     named: Vec<(Option<&'m str>, Vec<Source>)>,
     /// The place of its result.
@@ -455,6 +493,35 @@ const SAME_ARGUMENT: [&str; 16] = [
     "aclosing",
 ];
 
+/// Those of `NEW_CONTAINER` that keep the keys, or the order of a sequence
+/// that does not change.
+const SAME_KEYS: [&str; 7] = [
+    "dict",
+    "tuple",
+    "copy",
+    "OrderedDict",
+    "Counter",
+    "UserDict",
+    "MappingProxyType",
+];
+
+/// Functions that by their name may give an object they keep, but make a new
+/// one (see `Aliases::outside_function`).
+const NEW_EACH_TIME: [&str; 12] = [
+    "get_object_or_404",
+    "get_list_or_404",
+    "aget_object_or_404",
+    "aget_list_or_404",
+    "get_args",
+    "get_type_hints",
+    "get_terminal_size",
+    "getopt",
+    "getmembers",
+    "getfullargspec",
+    "getsource",
+    "getcwd",
+];
+
 /// Functions that give a new container of their argument's items.
 const NEW_CONTAINER: [&str; 21] = [
     "list",
@@ -478,6 +545,19 @@ const NEW_CONTAINER: [&str; 21] = [
     "tee",
     "from_iterable",
     "tqdm",
+];
+
+/// Methods that put an argument into the container they are called on.
+const PUTS: [&str; 9] = [
+    "append",
+    "add",
+    "appendleft",
+    "insert",
+    "extend",
+    "update",
+    "setdefault",
+    "put",
+    "put_nowait",
 ];
 
 /// Builtins that look at their arguments without reading what they hold.
@@ -509,6 +589,10 @@ pub(super) struct Aliases<'m> {
     attr_units: HashMap<&'m str, Vec<u32>>,
     /// Units that mention a module-level or outside name.
     name_units: HashMap<String, Vec<u32>>,
+    /// The functions a unit defines with defaults that may be objects: the
+    /// unit reads them, the functions hold them.
+    defaulted: HashMap<u32, Vec<u32>>,
+    read_defaults: HashSet<u32>,
     /// Attributes some code stores or a class body binds.
     stored: HashSet<&'m str>,
     /// Properties by name.
@@ -532,6 +616,8 @@ pub(super) struct Aliases<'m> {
     /// the methods of each.
     families: HashMap<String, u32>,
     methods: HashMap<u32, Vec<u32>>,
+    /// Those by a name.
+    methods_by: HashMap<(u32, &'m str), Vec<u32>>,
     /// Families with a class that has custom attribute access.
     hooked: HashSet<u32>,
     /// Families whose constructors may give an object made before
@@ -545,6 +631,12 @@ pub(super) struct Aliases<'m> {
     takers: Vec<(u32, &'m str)>,
     /// Classes of each family.
     classes: HashMap<u32, Vec<String>>,
+    /// What annotations say of the attributes of each family, of
+    /// module-level names, and of places (local names, and parameters and
+    /// results asked about).
+    attr_kinds: HashMap<(u32, &'m str), Kind>,
+    name_kinds: HashMap<String, Kind>,
+    kinds: HashMap<u32, Rc<Kind>>,
     /// Units that hold a module as an object, by the module.
     held_modules: HashMap<String, Vec<u32>>,
     /// Modules and units with names `exec` may read and bind.
@@ -574,6 +666,8 @@ pub(super) struct Aliases<'m> {
     learned: HashSet<(u32, bool)>,
     targets: HashMap<(u32, TextRange), Target>,
     unit_flows: HashMap<u32, Rc<UnitFlow>>,
+    /// The reads of what the code of modules writes, by the target.
+    module_reads: HashMap<(u32, TextRange), Reads>,
     /// Lambdas by their unit and offset.
     lambdas: HashMap<(u32, u32), &'m ExprLambda>,
     value_calls: Vec<Rc<ValueCall<'m>>>,
@@ -595,12 +689,17 @@ pub(super) struct Aliases<'m> {
     method_calls: HashMap<&'m str, Vec<u32>>,
     /// Those with callees that may not all be found.
     callees_lost: HashSet<u32>,
+    /// Functions and classes held in variables whose calls may not all be
+    /// found, though a question needed them.
+    pub(super) callers_lost: BTreeSet<String>,
     /// States the searches went through.
     steps: usize,
     /// How far they may count in the search under way.
     until: usize,
     /// The search under way did not find everything.
     lost: bool,
+    /// It goes on past objects that came from other code.
+    skip_unknown: bool,
     /// It came to a parameter nothing in the analyzed code fills.
     given: bool,
     /// Calls without a target in the call graph, by unit and position, and
@@ -613,6 +712,9 @@ pub(super) struct Aliases<'m> {
     getter_units: Vec<u32>,
     /// What expressions of the unit being read give (see `found_at`).
     found: HashMap<usize, Vec<Source>>,
+    /// How many arguments `partial(f, x)` gives, by the last part of the
+    /// name of the function.
+    partials: HashMap<&'m str, BTreeSet<usize>>,
     /// Reads are not counted while this is not 0 (see `found_at`).
     quiet: usize,
 }
@@ -690,6 +792,9 @@ const TAKES_OTHER: &[&str] = &[
 
 /// `Load::attr` of a call that gives an object holding names (`globals()`).
 const CALL: u32 = u32::MAX;
+
+/// The same of an expression the flow has no place for.
+const NOWHERE: u32 = u32::MAX - 1;
 
 const HERE: Path = Path {
     len: 0,
@@ -790,68 +895,78 @@ impl<'m> Aliases<'m> {
             prefix,
             bindings: ModuleBindings::of(modules),
             units: Vec::new(),
-            unit_of: HashMap::new(),
-            module_unit: HashMap::new(),
-            module_at: HashMap::new(),
-            attr_units: HashMap::new(),
-            name_units: HashMap::new(),
-            stored: HashSet::new(),
-            properties: HashMap::new(),
-            named: HashMap::new(),
-            unresolved: HashMap::new(),
-            values: HashSet::new(),
-            callers: HashMap::new(),
-            makers: HashMap::new(),
-            calls: HashMap::new(),
+            unit_of: HashMap::default(),
+            module_unit: HashMap::default(),
+            module_at: HashMap::default(),
+            attr_units: HashMap::default(),
+            name_units: HashMap::default(),
+            defaulted: HashMap::default(),
+            read_defaults: HashSet::default(),
+            stored: HashSet::default(),
+            properties: HashMap::default(),
+            named: HashMap::default(),
+            unresolved: HashMap::default(),
+            values: HashSet::default(),
+            callers: HashMap::default(),
+            makers: HashMap::default(),
+            calls: HashMap::default(),
             several: BTreeMap::new(),
-            families: HashMap::new(),
-            methods: HashMap::new(),
-            hooked: HashSet::new(),
-            kept: HashSet::new(),
-            functions_named: HashSet::new(),
+            families: HashMap::default(),
+            methods: HashMap::default(),
+            methods_by: HashMap::default(),
+            hooked: HashSet::default(),
+            kept: HashSet::default(),
+            functions_named: HashSet::default(),
             taken: BTreeSet::new(),
             takers: Vec::new(),
-            classes: HashMap::new(),
-            held_modules: HashMap::new(),
-            open_modules: HashSet::new(),
-            open_units: HashSet::new(),
-            refs: HashMap::new(),
-            places: HashMap::new(),
+            classes: HashMap::default(),
+            attr_kinds: HashMap::default(),
+            name_kinds: HashMap::default(),
+            kinds: HashMap::default(),
+            held_modules: HashMap::default(),
+            open_modules: HashSet::default(),
+            open_units: HashSet::default(),
+            refs: HashMap::default(),
+            places: HashMap::default(),
             place_list: Vec::new(),
-            attr_places: HashMap::new(),
-            texts: HashMap::new(),
+            attr_places: HashMap::default(),
+            texts: HashMap::default(),
             text_list: Vec::new(),
             moves: Vec::new(),
-            known_moves: HashSet::new(),
-            from: HashMap::new(),
-            to: HashMap::new(),
-            loads: HashMap::new(),
-            instances: HashMap::new(),
-            selves: HashMap::new(),
-            read_units: HashSet::new(),
-            learned: HashSet::new(),
-            any_names: HashSet::new(),
-            targets: HashMap::new(),
-            unit_flows: HashMap::new(),
-            lambdas: HashMap::new(),
+            known_moves: HashSet::default(),
+            from: HashMap::default(),
+            to: HashMap::default(),
+            loads: HashMap::default(),
+            instances: HashMap::default(),
+            selves: HashMap::default(),
+            read_units: HashSet::default(),
+            learned: HashSet::default(),
+            any_names: HashSet::default(),
+            targets: HashMap::default(),
+            unit_flows: HashMap::default(),
+            module_reads: HashMap::default(),
+            lambdas: HashMap::default(),
             value_calls: Vec::new(),
             callee_at: Vec::new(),
-            given_at: HashMap::new(),
-            called_at: HashMap::new(),
-            by_value: HashMap::new(),
+            given_at: HashMap::default(),
+            called_at: HashMap::default(),
+            by_value: HashMap::default(),
             inside: 0,
-            callees: HashSet::new(),
-            method_calls: HashMap::new(),
-            callees_lost: HashSet::new(),
+            callees: HashSet::default(),
+            method_calls: HashMap::default(),
+            callees_lost: HashSet::default(),
+            callers_lost: BTreeSet::new(),
             steps: 0,
             until: 0,
             lost: false,
             given: false,
-            open_calls: HashSet::new(),
-            asked: HashMap::new(),
-            getters: HashMap::new(),
+            open_calls: HashSet::default(),
+            asked: HashMap::default(),
+            getters: HashMap::default(),
+            skip_unknown: false,
+            partials: HashMap::default(),
             getter_units: Vec::new(),
-            found: HashMap::new(),
+            found: HashMap::default(),
             quiet: 0,
         };
         a.place(Place::Unknown);
@@ -859,6 +974,7 @@ impl<'m> Aliases<'m> {
         a.find_several();
         a.find_families();
         a.find_units();
+        a.find_kinds();
         a.find_mentions();
         a.find_calls();
         a
@@ -1023,7 +1139,7 @@ impl<'m> Aliases<'m> {
                 bound: false,
                 generator: false,
                 locals: BTreeSet::new(),
-                imports: HashMap::new(),
+                imports: HashMap::default(),
                 outside_scope: crate::simulation::explore::is_test_or_example(name),
             });
         }
@@ -1039,7 +1155,7 @@ impl<'m> Aliases<'m> {
             let family = self.families.get(class).copied().unwrap_or(0);
             let in_class = family != 0;
             let id = self.units.len() as u32;
-            let mut imports = HashMap::new();
+            let mut imports = HashMap::default();
             collect_imports(
                 &def.body,
                 module,
@@ -1066,6 +1182,10 @@ impl<'m> Aliases<'m> {
             self.named.entry(def.name.id.as_str()).or_default().push(id);
             if in_class {
                 self.methods.entry(family).or_default().push(id);
+                self.methods_by
+                    .entry((family, def.name.id.as_str()))
+                    .or_default()
+                    .push(id);
                 if is_property(def) {
                     self.properties
                         .entry(def.name.id.as_str())
@@ -1074,6 +1194,151 @@ impl<'m> Aliases<'m> {
                 }
             }
         }
+    }
+
+    /// The annotations of attributes and module-level names.
+    fn find_kinds(&mut self) {
+        /// `x: int` in the body of `class` or at the top of a module, and
+        /// `self.x: int = 0` in its methods; `None`: something else is bound
+        /// there.
+        struct Found<'m> {
+            attrs: Vec<(String, &'m str, Option<&'m Expr>)>,
+            names: Vec<(String, Option<&'m Expr>)>,
+        }
+        fn body<'m>(
+            found: &mut Found<'m>,
+            at: &str,
+            class: bool,
+            own: Option<(&str, &'m str)>,
+            stmts: &'m [Stmt],
+        ) {
+            for s in stmts {
+                match s {
+                    Stmt::ClassDef(c) => {
+                        let class = format!("{at}.{}", c.name.id);
+                        body(found, &class, true, None, &c.body);
+                    }
+                    Stmt::FunctionDef(f) => {
+                        let own = class.then(|| first_param(f)).flatten();
+                        let inner = format!("{at}.{}", f.name.id);
+                        body(found, &inner, false, own.map(|o| (at, o)), &f.body);
+                        if class {
+                            found.attrs.push((at.to_owned(), f.name.id.as_str(), None));
+                        }
+                    }
+                    Stmt::AnnAssign(a) => match a.target.as_ref() {
+                        Expr::Name(n) if class => {
+                            let name = n.id.as_str();
+                            found.attrs.push((at.to_owned(), name, Some(&a.annotation)));
+                        }
+                        Expr::Name(n) if own.is_none() => {
+                            let name = format!("{at}.{}", n.id);
+                            found.names.push((name, Some(&a.annotation)));
+                        }
+                        Expr::Attribute(t) => {
+                            if let (Some((class, own)), Expr::Name(n)) = (own, t.value.as_ref())
+                                && n.id.as_str() == own
+                            {
+                                let name = t.attr.as_str();
+                                found
+                                    .attrs
+                                    .push((class.to_owned(), name, Some(&a.annotation)));
+                            }
+                        }
+                        _ => {}
+                    },
+                    Stmt::If(i) => {
+                        body(found, at, class, own, &i.body);
+                        for c in &i.elif_else_clauses {
+                            body(found, at, class, own, &c.body);
+                        }
+                    }
+                    Stmt::Try(t) => {
+                        for b in [&t.body, &t.orelse, &t.finalbody] {
+                            body(found, at, class, own, b);
+                        }
+                        for ExceptHandler::ExceptHandler(h) in &t.handlers {
+                            body(found, at, class, own, &h.body);
+                        }
+                    }
+                    Stmt::With(w) => body(found, at, class, own, &w.body),
+                    Stmt::For(f) => body(found, at, class, own, &f.body),
+                    Stmt::While(w) => body(found, at, class, own, &w.body),
+                    _ => {}
+                }
+            }
+        }
+        for (module, m) in self.modules {
+            let mut found = Found {
+                attrs: Vec::new(),
+                names: Vec::new(),
+            };
+            body(&mut found, module, false, None, &m.ast.body);
+            let kind = |e: Option<&Expr>| e.map_or(Kind::Any, |e| Kind::of(self.enums, module, e));
+            for (class, name, e) in found.attrs {
+                let Some(f) = self.families.get(&class) else {
+                    continue;
+                };
+                let k = kind(e);
+                let known = self.attr_kinds.entry((*f, name)).or_insert(Kind::Plain);
+                *known = std::mem::replace(known, Kind::Any).or(k);
+            }
+            for (name, e) in found.names {
+                let k = kind(e);
+                let known = self.name_kinds.entry(name).or_insert(Kind::Plain);
+                *known = std::mem::replace(known, Kind::Any).or(k);
+            }
+        }
+    }
+
+    /// What the annotation of a place says of what it holds.
+    fn kind(&mut self, at: u32) -> Rc<Kind> {
+        if let Some(k) = self.kinds.get(&at) {
+            return k.clone();
+        }
+        let of = |a: &Self, u: u32, e: Option<&Expr>| {
+            e.map_or(Kind::Any, |e| {
+                Kind::of(a.enums, a.units[u as usize].module, e)
+            })
+        };
+        let kind = match &self.place_list[at as usize] {
+            Place::Name(u, 0, n) => {
+                let Some(def) = self.units[*u as usize].def else {
+                    return Rc::new(Kind::Any);
+                };
+                let ps = &def.parameters;
+                let named = |p: &&ruff_python_ast::Parameter| p.name.id.as_str() == n;
+                if let Some(p) = ps.iter_non_variadic_params().find(|p| named(&&p.parameter)) {
+                    of(self, *u, p.parameter.annotation.as_deref())
+                } else if let Some(p) = ps
+                    .vararg
+                    .as_deref()
+                    .filter(named)
+                    .or(ps.kwarg.as_deref().filter(named))
+                {
+                    of(self, *u, p.annotation.as_deref()).held()
+                } else {
+                    // A local name: known once the function is read.
+                    return Rc::new(Kind::Any);
+                }
+            }
+            Place::Return(u) => {
+                let returns = self.units[*u as usize]
+                    .def
+                    .and_then(|d| d.returns.as_deref());
+                of(self, *u, returns)
+            }
+            Place::Attr(f, n) if *f != 0 => self
+                .attr_kinds
+                .get(&(*f, n.as_str()))
+                .cloned()
+                .unwrap_or(Kind::Any),
+            Place::Global(s) => self.name_kinds.get(s).cloned().unwrap_or(Kind::Any),
+            _ => Kind::Any,
+        };
+        let kind = Rc::new(kind);
+        self.kinds.insert(at, kind.clone());
+        kind
     }
 
     /// Which units mention which attributes and names.
@@ -1098,6 +1363,9 @@ impl<'m> Aliases<'m> {
             stored: HashSet<&'m str>,
             values: HashSet<&'m str>,
             parents: Vec<(u32, u32)>,
+            /// Functions with defaults that are no literals, by the unit
+            /// around them.
+            defaulted: Vec<(u32, u32)>,
             /// The expression an attribute being visited is taken from.
             base: Option<TextRange>,
             /// Units that run computed code in their names (`exec`).
@@ -1110,6 +1378,7 @@ impl<'m> Aliases<'m> {
             modules: Vec<(&'m str, u32)>,
             getters: Vec<u32>,
             takers: Vec<(u32, &'m str)>,
+            partials: Vec<(&'m str, usize)>,
         }
         impl<'m> Scan<'m, '_> {
             fn here(&self) -> u32 {
@@ -1147,6 +1416,10 @@ impl<'m> Aliases<'m> {
                         let outer = std::mem::replace(&mut self.class, false);
                         if let Some(id) = id {
                             self.parents.push((id, self.here()));
+                            let mut ps = f.parameters.iter_non_variadic_params();
+                            if ps.any(|p| p.default().is_some_and(|d| !d.is_literal_expr())) {
+                                self.defaulted.push((self.here(), id));
+                            }
                             self.at.push(id);
                         }
                         self.visit_body(&f.body);
@@ -1246,7 +1519,9 @@ impl<'m> Aliases<'m> {
                                 let args = &c.arguments.args;
                                 match (n.id.as_str(), args.len()) {
                                     ("globals", 0) => self.modules.push(("", u)),
-                                    ("eval", _) => self.modules.push(("", u)),
+                                    ("eval", _) if super::own_names(c) => {
+                                        self.modules.push(("", u));
+                                    }
                                     ("vars", 0) => self.modules.push(("", u)),
                                     // Code run in the names of the caller.
                                     ("exec", 1) => self.open.push(u),
@@ -1275,6 +1550,17 @@ impl<'m> Aliases<'m> {
                             }
                             f => self.visit_expr(f),
                         }
+                        // `partial(f, x)`.
+                        let last = |e: &'m Expr| match e {
+                            Expr::Name(n) => n.id.as_str(),
+                            Expr::Attribute(a) => a.attr.as_str(),
+                            _ => "",
+                        };
+                        if matches!(last(&c.func), "partial" | "partialmethod")
+                            && let [f, given @ ..] = &*c.arguments.args
+                        {
+                            self.partials.push((last(f), given.len()));
+                        }
                         // `Config(rate=v)` may set the attribute `rate`.
                         for k in &c.arguments.keywords {
                             if let Some(n) = &k.arg {
@@ -1301,14 +1587,16 @@ impl<'m> Aliases<'m> {
                 attrs: Vec::new(),
                 names: Vec::new(),
                 dotted: Vec::new(),
-                stored: HashSet::new(),
-                values: HashSet::new(),
+                stored: HashSet::default(),
+                values: HashSet::default(),
                 parents: Vec::new(),
+                defaulted: Vec::new(),
                 open: Vec::new(),
                 whole: Vec::new(),
                 modules: Vec::new(),
                 getters: Vec::new(),
                 takers: Vec::new(),
+                partials: Vec::new(),
                 base: None,
             };
             scan.visit_body(&m.ast.body);
@@ -1319,16 +1607,24 @@ impl<'m> Aliases<'m> {
                 stored,
                 values,
                 parents: found,
+                defaulted,
                 open,
                 whole,
                 modules: held,
                 getters,
                 takers,
+                partials,
                 ..
             } = scan;
+            for (name, given) in partials.into_iter().filter(|p| p.1 > 0) {
+                self.partials.entry(name).or_default().insert(given);
+            }
             self.stored.extend(stored);
             self.values.extend(values);
             parents.extend(found);
+            for (outer, u) in defaulted {
+                self.defaulted.entry(outer).or_default().push(u);
+            }
             // Parents first: whether a name is one of a function around it.
             for (u, p) in parents.drain(..) {
                 if self.units[p as usize].def.is_some() {
@@ -1353,7 +1649,7 @@ impl<'m> Aliases<'m> {
             if !tests {
                 self.takers.extend(takers);
             }
-            let mut known: HashMap<(String, u32), Option<String>> = HashMap::new();
+            let mut known: HashMap<(String, u32), Option<String>> = HashMap::default();
             for (e, u) in whole {
                 let Some(text) = dotted_text(e) else { continue };
                 if let Some(m) =
@@ -1373,7 +1669,7 @@ impl<'m> Aliases<'m> {
                     v.push(u);
                 }
             }
-            let mut seen: HashSet<(&str, u32)> = HashSet::new();
+            let mut seen: HashSet<(&str, u32)> = HashSet::default();
             for (n, u) in names {
                 if seen.insert((n, u))
                     && let Some(Ref::Name(s)) = self.name_ref(u, n)
@@ -1381,7 +1677,7 @@ impl<'m> Aliases<'m> {
                     self.name_units.entry(s).or_default().push(u);
                 }
             }
-            let mut seen: HashSet<(String, u32)> = HashSet::new();
+            let mut seen: HashSet<(String, u32)> = HashSet::default();
             for (e, u) in dotted {
                 if let Some(Ref::Name(s)) = self.dotted_ref(u, e)
                     && seen.insert((s.clone(), u))
@@ -1458,8 +1754,10 @@ impl<'m> Aliases<'m> {
         }
         for u in &graph.unresolved_calls {
             let path = u.callsite.source.as_ref().map(|s| s.path.as_str());
-            if let (Some(name), Some(from)) = (&u.name, unit_at(self, &u.caller, path)) {
-                self.unresolved.entry(name.clone()).or_default().push(from);
+            if let Some(from) = unit_at(self, &u.caller, path) {
+                if let Some(name) = &u.name {
+                    self.unresolved.entry(name.clone()).or_default().push(from);
+                }
                 if let Some(s) = &u.callsite.source {
                     self.open_calls.insert((
                         from,
@@ -1733,7 +2031,7 @@ impl<'m> Aliases<'m> {
         }
         self.found.clear();
         let graph = self.graph;
-        let mut calls: HashMap<[u64; 4], Vec<&'m str>> = HashMap::new();
+        let mut calls: HashMap<[u64; 4], Vec<&'m str>> = HashMap::default();
         for i in self.calls.get(&unit).into_iter().flatten() {
             let e = &graph.edges[*i];
             if let Some(s) = e.callsite.as_ref().and_then(|c| c.source.as_ref())
@@ -1780,23 +2078,37 @@ impl<'m> Aliases<'m> {
                             self.instances.entry(at).or_insert(f);
                         }
                     }
-                    if let Some(d) = p.default.as_deref() {
-                        // Runs in the scope around the function.
-                        let outer = self.units[unit as usize].parent.unwrap_or_else(|| {
-                            self.module_unit.get(module).copied().unwrap_or(unit)
-                        });
-                        let mut o = Reader {
-                            unit: outer,
-                            frames: Vec::new(),
-                            calls: Rc::new(HashMap::new()),
-                        };
-                        let s = self.sources(&mut o, d, HERE, Use::Pass);
-                        self.assign(&s, at, &HERE, false);
-                    }
                 }
+                self.read_defaults(unit);
                 self.block(&mut r, &def.body);
             }
             None => self.block(&mut r, &code.ast.body),
+        }
+        for f in self.defaulted.get(&unit).cloned().unwrap_or_default() {
+            self.read_defaults(f);
+        }
+    }
+
+    /// Reads the defaults of the parameters of a function, once.
+    fn read_defaults(&mut self, unit: u32) {
+        let u = &self.units[unit as usize];
+        let Some(def) = u.def.filter(|_| self.read_defaults.insert(unit)) else {
+            return;
+        };
+        // They run in the scope around the function.
+        let around = self.module_unit.get(u.module).copied().unwrap_or(unit);
+        let mut o = Reader {
+            unit: u.parent.unwrap_or(around),
+            frames: Vec::new(),
+            calls: Rc::new(HashMap::default()),
+        };
+        for p in def.parameters.iter_non_variadic_params() {
+            if let Some(d) = p.default.as_deref() {
+                let name = p.parameter.name.id.to_string();
+                let at = self.place(Place::Name(unit, 0, name));
+                let s = self.sources(&mut o, d, HERE, Use::Pass);
+                self.assign(&s, at, &HERE, false);
+            }
         }
     }
 
@@ -1876,10 +2188,23 @@ impl<'m> Aliases<'m> {
                     if f != 0 {
                         self.instances.entry(p).or_insert(f);
                     }
+                    if matches!(self.place_list[p as usize], Place::Name(..)) {
+                        let k = Kind::of(self.enums, module, &a.annotation);
+                        let k = match self.kinds.get(&p) {
+                            Some(other) => k.or(other.as_ref().clone()),
+                            None => k,
+                        };
+                        self.kinds.insert(p, Rc::new(k));
+                    }
                 }
             }
             Stmt::AugAssign(a) => {
-                let items = self.view(r, &a.value, Path::one(ANY), Path::one(ANY), HERE, Use::Read);
+                let items = if a.op == Operator::BitOr {
+                    self.copied(r, &a.value, HERE, Use::Read)
+                } else {
+                    let one = Path::one(ANY);
+                    self.view(r, &a.value, one, one, HERE, Use::Read)
+                };
                 // Reads and extends the object of the target.
                 let held = self.sources(r, &a.target, HERE, Use::Read);
                 for h in held.iter().filter(|h| h.to.len() == 0) {
@@ -1988,17 +2313,25 @@ impl<'m> Aliases<'m> {
     }
 
     fn methods_named(&self, family: u32, names: &[&str]) -> Vec<u32> {
-        self.methods
-            .get(&family)
-            .into_iter()
+        names
+            .iter()
+            .filter_map(|n| self.methods_by.get(&(family, *n)))
             .flatten()
             .copied()
-            .filter(|u| {
-                self.units[*u as usize]
-                    .def
-                    .is_some_and(|d| names.contains(&d.name.id.as_str()))
-            })
             .collect()
+    }
+
+    /// The methods of a family whose names start with a text, besides the
+    /// special ones.
+    fn methods_from(&self, family: u32, start: &str) -> Vec<u32> {
+        let named = |u: &u32| {
+            self.units[*u as usize].def.is_some_and(|d| {
+                let name = d.name.id.as_str();
+                name.starts_with(start) && !(name.starts_with("__") && name.ends_with("__"))
+            })
+        };
+        let all = self.methods.get(&family).filter(|_| family != 0);
+        all.into_iter().flatten().copied().filter(named).collect()
     }
 
     /// `x = Totals()`: the name holds an instance of the class.
@@ -2142,7 +2475,14 @@ impl<'m> Aliases<'m> {
                     });
                 }
                 match s.to.strip(&k) {
-                    Rest::Past(to) => Some(Source { to, ..*s }),
+                    Rest::Past(to) => Some(Source {
+                        from: match s.to.keys()[0] {
+                            SAME => s.from.same(&s.to, &k),
+                            _ => s.from,
+                        },
+                        to,
+                        ..*s
+                    }),
                     Rest::Within(_) | Rest::No => None,
                 }
             })
@@ -2400,6 +2740,30 @@ impl<'m> Aliases<'m> {
         }
     }
 
+    /// `dict(e)`, `{**e}`: what the copy has at `path`. Each item has the
+    /// key it has in `e`.
+    fn copied(&mut self, r: &mut Reader<'m>, e: &'m Expr, path: Path, does: Use) -> Vec<Source> {
+        let one = Path::one(ANY);
+        self.view(r, e, one, one, path, does);
+        let held = self.found_at(r, e);
+        let items = Self::same_items(&held);
+        path.keys().iter().fold(items, |x, k| self.load(&x, *k))
+    }
+
+    /// The items of an object, each at its key.
+    fn same_items(held: &[Source]) -> Vec<Source> {
+        let same = Path::one(SAME);
+        let item = |s: &Source| match s.to.len() {
+            0 => Source {
+                from: s.from.then(&same),
+                to: same,
+                ..*s
+            },
+            _ => *s,
+        };
+        held.iter().map(item).collect()
+    }
+
     /// The items of an iterated expression.
     fn items_of(&mut self, r: &mut Reader<'m>, e: &'m Expr) -> Vec<Source> {
         self.sources(r, e, Path::one(ANY), Use::Pass)
@@ -2487,7 +2851,9 @@ impl<'m> Aliases<'m> {
             Expr::BinOp(b) => {
                 let mut out = Vec::new();
                 for side in [&b.left, &b.right] {
-                    if matches!(b.op, Operator::Add | Operator::BitOr) {
+                    if b.op == Operator::BitOr {
+                        out.extend(self.copied(r, side, path, Use::Read));
+                    } else if b.op == Operator::Add {
                         out.extend(self.view(
                             r,
                             side,
@@ -2531,14 +2897,7 @@ impl<'m> Aliases<'m> {
                             out.extend(self.view(r, &i.value, HERE, Path::one(key), path, does));
                         }
                         // `**x`
-                        None => out.extend(self.view(
-                            r,
-                            &i.value,
-                            Path::one(ANY),
-                            Path::one(ANY),
-                            path,
-                            does,
-                        )),
+                        None => out.extend(self.copied(r, &i.value, path, does)),
                     }
                 }
                 out
@@ -2572,7 +2931,7 @@ impl<'m> Aliases<'m> {
             }
             Expr::Lambda(l) => {
                 let at = l.range().start().to_u32().max(1);
-                let mut frame = HashMap::new();
+                let mut frame = HashMap::default();
                 if let Some(p) = &l.parameters {
                     for x in p
                         .posonlyargs
@@ -2586,6 +2945,17 @@ impl<'m> Aliases<'m> {
                         let name = x.name.id.as_str();
                         let place = self.place(Place::Name(r.unit, at, name.to_owned()));
                         frame.insert(name, place);
+                    }
+                }
+                // A default holds what the code around the lambda gives it.
+                let ps = l
+                    .parameters
+                    .iter()
+                    .flat_map(|p| p.iter_non_variadic_params());
+                for x in ps {
+                    if let Some(d) = x.default.as_deref() {
+                        let held = self.sources(r, d, HERE, Use::Pass);
+                        self.assign(&held, frame[x.parameter.name.id.as_str()], &HERE, false);
                     }
                 }
                 r.frames.push(frame);
@@ -2629,7 +2999,7 @@ impl<'m> Aliases<'m> {
     }
 
     fn generators(&mut self, r: &mut Reader<'m>, gens: &'m [Comprehension]) {
-        r.frames.push(HashMap::new());
+        r.frames.push(HashMap::default());
         for g in gens {
             let items = self.items_of(r, &g.iter);
             let mut names = Vec::new();
@@ -2748,6 +3118,11 @@ impl<'m> Aliases<'m> {
         let at = self.place(Place::Attr(family, attr.to_owned()));
         self.see(r, at, offset, Some(text), path, does);
         let mut out = Self::at(at, path);
+        // Or the method by that name.
+        if self.functions_named.contains(attr) && !self.properties.contains_key(attr) {
+            let at = self.place(Place::Method(family, attr.to_owned()));
+            out.extend(Self::at(at, path));
+        }
         // What a property gives.
         let props: Vec<u32> = self
             .properties
@@ -2900,33 +3275,9 @@ impl<'m> Aliases<'m> {
             let asked = self.ask(r, c, method, dotted.as_ref(), &called, &made);
             self.asked.insert((r.unit, at), asked);
         }
-        // A method call nothing resolves: the methods by that name.
-        let mut by_name = false;
-        if called.is_empty()
-            && made.is_empty()
-            && !matches!(dotted, Some(Ref::Name(_) | Ref::Builtin | Ref::Module(_)))
-            && let Some((_, m)) = method
-            && let Some(us) = self.named.get(m)
-        {
-            let us: Vec<u32> = us
-                .iter()
-                .copied()
-                .filter(|u| {
-                    self.units[*u as usize].family != 0 && !self.units[*u as usize].outside_scope
-                })
-                .collect();
-            if us.len() <= MAX_BY_NAME {
-                called = us;
-                by_name = true;
-            }
-        }
         if !called.is_empty() || !made.is_empty() {
-            let outside = by_name;
-            let mut out = self.analyzed_call(r, c, method, &called, &made, path, outside);
+            let out = self.analyzed_call(r, c, method, &called, &made, path);
             self.result_read(r, c, &out, does);
-            if by_name {
-                out.extend(self.outside_method(r, c, method, path, does, true));
-            }
             return out;
         }
         // Outside the analyzed code.
@@ -2949,16 +3300,20 @@ impl<'m> Aliases<'m> {
             self.read(r, &c.func);
             return out;
         }
+        // The object a method is called on, not the module of a function.
+        let object = method.map(|(o, _)| o).filter(|_| dotted.is_none());
         let given = |a: &mut Self, r: &mut Reader<'m>| -> Vec<Vec<Source>> {
-            method
-                .iter()
-                .map(|(o, _)| *o)
+            object
+                .into_iter()
                 .chain(args.iter())
                 .chain(keywords.iter().map(|k| &k.value))
                 .map(|e| a.found_at(r, e))
                 .collect()
         };
         let mut out = Vec::new();
+        // `partial(f, x)` gives a function the call of which calls `f`.
+        let partial = matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "partial")
+            || method.is_some_and(|(_, m)| matches!(m, "partial" | "partialmethod"));
         // Functions handed to it may be called with the other arguments.
         let handed: Vec<(u32, u32)> = args
             .iter()
@@ -2987,7 +3342,7 @@ impl<'m> Aliases<'m> {
         };
         if CALLS_BACK.contains(&callee)
             && handed.is_empty()
-            && args.len() + keywords.len() + method.iter().count() > 1
+            && args.len() + keywords.len() + object.iter().count() > 1
         {
             let mut held: Vec<(u32, Path)> = Vec::new();
             for a in args.iter().chain(keywords.iter().map(|k| &k.value)) {
@@ -3003,9 +3358,8 @@ impl<'m> Aliases<'m> {
             }
             if !held.is_empty() {
                 let values = given(self, r).into_iter().map(|v| (false, v)).collect();
-                let seen = method
-                    .iter()
-                    .map(|(o, _)| *o)
+                let seen = object
+                    .into_iter()
                     .chain(args.iter())
                     .chain(keywords.iter().map(|k| &k.value))
                     .map(|e| self.seen_at(e))
@@ -3030,12 +3384,14 @@ impl<'m> Aliases<'m> {
                 }
             }
         }
+        if let Some(f) = args.first().filter(|_| partial) {
+            return self.sources(r, f, path, does);
+        }
         // `sorted(rows, key=attrgetter("rate"))`.
         for a in args.iter().chain(keywords.iter().map(|k| &k.value)) {
             let Some(keys) = self.getter(a) else { continue };
-            let others = method
-                .iter()
-                .map(|(o, _)| *o)
+            let others = object
+                .into_iter()
                 .chain(args.iter().filter(|x| !std::ptr::eq(*x, a)));
             for o in others {
                 for k in &keys {
@@ -3224,14 +3580,14 @@ impl<'m> Aliases<'m> {
         method: Option<(&'m Expr, &'m str)>,
         path: Path,
     ) -> Vec<Source> {
-        // A method of the analyzed code by a common name: which one it is
-        // depends on the object.
+        // A method by a name the analyzed code has: which one it is depends
+        // on the object.
         let typed = method.is_some_and(|(_, m)| {
             self.named.get(m).is_some_and(|us| {
-                us.iter()
-                    .filter(|u| self.units[**u as usize].family != 0)
-                    .count()
-                    > MAX_BY_NAME
+                us.iter().any(|u| {
+                    let u = &self.units[*u as usize];
+                    u.family != 0 && !u.outside_scope
+                })
             })
         });
         if !typed && method.is_some_and(|(_, m)| !self.stored.contains(m)) {
@@ -3311,14 +3667,15 @@ impl<'m> Aliases<'m> {
         result
     }
 
-    /// Where a name or an attribute is read.
-    fn seen_at(&mut self, e: &Expr) -> Option<(u32, Option<u32>)> {
-        let at = e.range().start().to_u32();
-        match e {
-            Expr::Name(_) => Some((at, None)),
-            Expr::Attribute(a) => Some((at, Some(self.text(a.attr.as_str())))),
-            _ => None,
-        }
+    /// Where the value of an expression is read.
+    fn seen_at(&mut self, e: &Expr) -> (u32, Option<u32>) {
+        let attr = match e {
+            Expr::Name(_) => None,
+            Expr::Attribute(a) => Some(self.text(a.attr.as_str())),
+            Expr::Call(_) => Some(CALL),
+            _ => Some(NOWHERE),
+        };
+        (e.range().start().to_u32(), attr)
     }
 
     /// Code outside the analyzed code may call the function with any of the
@@ -3343,6 +3700,18 @@ impl<'m> Aliases<'m> {
                 self.assign(&items, to, &HERE, false);
             }
         }
+    }
+
+    /// How many arguments `partial` may give a function before a call.
+    fn given_before(&self, unit: u32, frame: u32) -> Vec<usize> {
+        let name = self.units[unit as usize].def.map(|d| d.name.id.as_str());
+        let of = |n: &str| Some(n) == name || !self.functions_named.contains(n);
+        if frame != 0 || self.partials.is_empty() {
+            return Vec::new();
+        }
+        let found = self.partials.iter().filter(|(n, _)| of(n));
+        let all: BTreeSet<usize> = found.flat_map(|(_, g)| g).copied().collect();
+        all.into_iter().collect()
     }
 
     /// The parameters of a function or a lambda (by its offset), with how
@@ -3464,10 +3833,24 @@ impl<'m> Aliases<'m> {
         }
         let (found, done) = self.calls_from(start);
         for i in found {
-            self.bind_call(i, unit, frame);
+            if self.fits(i, unit, frame) {
+                self.bind_call(i, unit, frame);
+            }
         }
         self.by_value.insert((unit, frame), done.err());
         done
+    }
+
+    /// The same for a search that goes on through the calls. Those it does
+    /// not find are calls with an unresolved target.
+    fn value_callers(&mut self, unit: u32, frame: u32) {
+        if self.find_value_calls(unit, frame).is_err() {
+            self.lost = true;
+            if self.inside == 0 {
+                let symbol = self.units[unit as usize].symbol.clone();
+                self.callers_lost.insert(symbol);
+            }
+        }
     }
 
     /// The calls of what the states hold.
@@ -3478,24 +3861,74 @@ impl<'m> Aliases<'m> {
             return (found, Err(Stop::Places));
         }
         self.inside += 1;
-        let done = self.walk(start, MAX_VALUE_STATES, false, &mut |a, s, places| {
-            for q in places {
-                for (p, call) in a.called_at.get(q).into_iter().flatten() {
-                    if let Some(rest) = s.path.past(p)
-                        && rest.least() == 0
-                    {
-                        found.insert(*call);
+        let done = self.walk(
+            start,
+            MAX_VALUE_STATES,
+            false,
+            Sought::Code,
+            &mut |a, s, places| {
+                for q in places {
+                    for (p, call) in a.called_at.get(q).into_iter().flatten() {
+                        if let Some(rest) = s.path.past(p)
+                            && rest.least() == 0
+                        {
+                            found.insert(*call);
+                        }
                     }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            },
+        );
         self.inside -= 1;
         (found, done)
     }
 
+    /// The function takes the arguments of the call. One it does not take
+    /// is not called there, whatever the search says.
+    fn fits(&self, i: u32, unit: u32, frame: u32) -> bool {
+        let call = &self.value_calls[i as usize];
+        let Some((p, skip)) = self.parameters(unit, frame) else {
+            return true;
+        };
+        // A decorator may change what a function takes.
+        let plain = frame != 0
+            || self.units[unit as usize].def.is_some_and(|d| {
+                d.decorator_list.iter().all(|d| {
+                    matches!(&d.expression, Expr::Name(n) if matches!(
+                        n.id.as_str(),
+                        "staticmethod" | "classmethod" | "abstractmethod" | "override"
+                    ))
+                })
+            });
+        if call.handed || !plain || !self.given_before(unit, frame).is_empty() {
+            return true;
+        }
+        let positional = p.posonlyargs.len() + p.args.len();
+        let given = call.values.iter().filter(|v| !v.0).count();
+        let starred = given < call.values.len() || call.named.iter().any(|n| n.0.is_none());
+        let named = |name: &str| call.named.iter().any(|n| n.0 == Some(name));
+        // A method taken from its class gets the object as an argument.
+        (0..=skip).any(|skip| {
+            let ps = p.posonlyargs.iter().chain(&p.args).skip(skip);
+            (p.vararg.is_some() || given + skip <= positional)
+                && (p.kwarg.is_some()
+                    || call.named.iter().filter_map(|n| n.0).all(|n| {
+                        p.args
+                            .iter()
+                            .chain(&p.kwonlyargs)
+                            .any(|x| x.parameter.name.id.as_str() == n)
+                    }))
+                && (starred
+                    || ps
+                        .skip(given)
+                        .chain(&p.kwonlyargs)
+                        .all(|x| x.default.is_some() || named(x.parameter.name.id.as_str())))
+        })
+    }
+
     /// Binds a call to a function its callee may be.
     fn bind_call(&mut self, i: u32, unit: u32, frame: u32) {
+        let given = self.given_before(unit, frame);
         let call = self.value_calls[i as usize].clone();
         let u = &self.units[unit as usize];
         let class = (frame == 0 && u.family != 0)
@@ -3508,6 +3941,9 @@ impl<'m> Aliases<'m> {
             self.hand(unit, frame, &values);
         } else if let Some((p, skip)) = self.parameters(unit, frame) {
             self.bind_arguments(unit, frame, p, skip, &call.values, &call.named);
+            for n in given {
+                self.bind_arguments(unit, frame, p, skip + n, &call.values, &call.named);
+            }
         }
         if class.is_none() {
             let from = self.result_of(unit, frame);
@@ -3578,21 +4014,41 @@ impl<'m> Aliases<'m> {
         // Few arguments of code outside the analyzed code are functions, and
         // what it does with them is not known anyway.
         let handed = self.value_calls[i as usize].handed;
+        let method = self.value_calls[i as usize].method;
+        // Few methods have the name: all of them, when the object is not
+        // known.
+        let few: Vec<u32> = method
+            .filter(|m| !BUILTIN_METHODS.contains(m))
+            .and_then(|m| self.named.get(m))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|u| {
+                let u = &self.units[*u as usize];
+                u.family != 0 && !u.outside_scope
+            })
+            .collect();
+        let few = Some(few).filter(|us| (1..=MAX_BY_NAME).contains(&us.len()));
         let most = if handed {
             MAX_HANDED_STATES
+        } else if few.is_some() {
+            MAX_NAMED_STATES
         } else {
             MAX_CALLEE_STATES
         };
         let start = self.callee_at[i as usize].clone();
         // What is not found stays a call with an unresolved target, which the
         // report counts.
-        let method = self.value_calls[i as usize].method;
-        let (functions, classes, known) = self.callees_from(&start, method, most);
-        if !known && !handed {
+        let (mut functions, classes, known) = self.callees_from(&start, method, most);
+        if let (false, Some(us)) = (known, few) {
+            functions.extend(us.into_iter().map(|u| (u, 0)));
+        } else if !known && !handed {
             self.callees_lost.insert(i);
         }
         for (u, frame) in functions {
-            self.bind_call(i, u, frame);
+            if self.fits(i, u, frame) {
+                self.bind_call(i, u, frame);
+            }
         }
         for c in classes {
             let f = self.families[&c];
@@ -3622,7 +4078,7 @@ impl<'m> Aliases<'m> {
         let mut classes: BTreeSet<String> = BTreeSet::new();
         self.inside += 1;
         let around = std::mem::replace(&mut self.lost, false);
-        let done = self.walk(start, most, true, &mut |a, s, _| {
+        let done = self.walk(start, most, true, Sought::Code, &mut |a, s, _| {
             if a.is_parameter(s.at)
                 && !a.selves.contains_key(&s.at)
                 && a.to.get(&s.at).is_none_or(Vec::is_empty)
@@ -3664,8 +4120,10 @@ impl<'m> Aliases<'m> {
             match &a.place_list[s.at as usize] {
                 // A method taken from an object.
                 Place::Method(f, m) => {
-                    let us: Vec<u32> = match f {
-                        0 => a
+                    let us: Vec<u32> = match (f, m.strip_suffix('*')) {
+                        // By a computed name: any method that starts so.
+                        (f, Some(start)) => a.methods_from(*f, start),
+                        (0, None) => a
                             .named
                             .get(m.as_str())
                             .into_iter()
@@ -3673,9 +4131,13 @@ impl<'m> Aliases<'m> {
                             .copied()
                             .filter(|u| a.units[*u as usize].family != 0)
                             .collect(),
-                        f => a.methods_named(*f, &[m.as_str()]),
+                        (f, None) => a.methods_named(*f, &[m.as_str()]),
                     };
-                    if m.ends_with('*') || us.len() > MAX_BY_NAME {
+                    let most = match m.ends_with('*') {
+                        true => super::MAX_CALL_TARGETS,
+                        false => MAX_BY_NAME,
+                    };
+                    if us.len() > most || us.is_empty() && m.ends_with('*') {
                         a.lost = true;
                     } else {
                         functions.extend(us.into_iter().map(|u| (u, 0)));
@@ -3741,6 +4203,19 @@ impl<'m> Aliases<'m> {
                 .iter()
                 .map(|(at, p)| (*at, p.then(&key)))
                 .collect();
+            // Set through an object of any class (`r.callback = f`).
+            let families: BTreeSet<u32> = asked
+                .held
+                .iter()
+                .map(|(at, p)| match p.len() {
+                    0 => self.instances.get(at).copied().unwrap_or(0),
+                    _ => 0,
+                })
+                .collect();
+            let set = families
+                .into_iter()
+                .map(|f| (self.place(Place::Attr(f, m.to_owned())), HERE));
+            let held: Vec<(u32, Path)> = set.chain(held).collect();
             let (f, c, all) = self.callees_from(&held, None, MAX_ASKED_STATES);
             functions.extend(f);
             classes.extend(c);
@@ -3796,10 +4271,7 @@ impl<'m> Aliases<'m> {
                     for h in from.iter().filter(|h| h.to.len() == 0) {
                         for k in &keys {
                             let path = h.from.then(&inner).then(k);
-                            let Some((offset, attr)) = *seen else {
-                                done = Err(Stop::Computed);
-                                continue;
-                            };
+                            let (offset, attr) = *seen;
                             self.loads.entry(h.at).or_default().push(Load {
                                 unit: call.unit,
                                 offset,
@@ -3843,6 +4315,10 @@ impl<'m> Aliases<'m> {
         if NEW_CONTAINER.contains(&last) {
             let mut out = Vec::new();
             for a in args {
+                if SAME_KEYS.contains(&last) && !matches!(a, Expr::Starred(_)) {
+                    out.extend(self.copied(r, a, path, does));
+                    continue;
+                }
                 let inner = matches!(a, Expr::Starred(_)) || last == "from_iterable";
                 let from = if inner {
                     Path::of(&[ANY, ANY])
@@ -3927,9 +4403,28 @@ impl<'m> Aliases<'m> {
         ]
         .iter()
         .any(|w| lower.starts_with(w));
-        if keeps && !class {
+        let request = ["requests.", "httpx.", "urllib"]
+            .iter()
+            .any(|m| symbol.starts_with(m));
+        if keeps && !class && !request && !NEW_EACH_TIME.contains(&last) {
+            // One for each first argument.
+            let key = match first {
+                None if c.arguments.keywords.is_empty() => self.text("()"),
+                Some(e) => match self.key(e) {
+                    ANY => match self.dotted_ref(r.unit, e) {
+                        Some(Ref::Name(s))
+                            if self.families.contains_key(&s) || self.outside(&s) =>
+                        {
+                            self.text(&s)
+                        }
+                        _ => ANY,
+                    },
+                    k => k,
+                },
+                None => ANY,
+            };
             let at = self.place(Place::Global(format!("{symbol}()")));
-            return Self::at(at, path);
+            return Self::at(at, Path::one(key).then(&path));
         }
         Vec::new()
     }
@@ -3974,7 +4469,9 @@ impl<'m> Aliases<'m> {
                 if let (true, Some(d)) = (keyed && !done, args.get(1)) {
                     let default = self.sources(r, d, HERE, Use::Pass);
                     if name == "setdefault" {
-                        for h in self.found_at(r, object) {
+                        let held = self.found_at(r, object);
+                        self.put(r, c, &held, key);
+                        for h in held {
                             if h.to.len() == 0 {
                                 let at = h.from.then(&Path::one(key));
                                 self.assign(&default, h.at, &at, true);
@@ -4004,10 +4501,9 @@ impl<'m> Aliases<'m> {
                 self.sources(r, object, HERE, Use::Look);
                 Vec::new()
             }
-            "values" | "copy" | "union" | "intersection" | "difference" | "elements"
-            | "most_common" | "all" => {
-                self.view(r, object, Path::one(ANY), Path::one(ANY), path, does)
-            }
+            "copy" => self.copied(r, object, path, does),
+            "values" | "union" | "intersection" | "difference" | "elements" | "most_common"
+            | "all" => self.view(r, object, Path::one(ANY), Path::one(ANY), path, does),
             "append" | "add" | "appendleft" | "put" | "put_nowait" | "insert" | "push" | "send"
             | "add_all" => {
                 if !done {
@@ -4019,12 +4515,12 @@ impl<'m> Aliases<'m> {
                     if let Some(i) = item {
                         // Kept as a read too: outside code may use it.
                         let from = self.sources(r, i, HERE, Use::Read);
-                        for h in self.sources(r, object, HERE, Use::Look) {
-                            if h.to.len() == 0 {
-                                let at = h.from.then(&Path::one(ANY));
-                                self.assign(&from, h.at, &at, true);
-                            }
+                        let held = self.sources(r, object, HERE, Use::Look);
+                        for h in held.iter().filter(|h| h.to.len() == 0) {
+                            let at = h.from.then(&Path::one(ANY));
+                            self.assign(&from, h.at, &at, true);
                         }
+                        self.put(r, c, &held, ANY);
                     }
                 }
                 done = true;
@@ -4033,21 +4529,36 @@ impl<'m> Aliases<'m> {
             "extend" | "update" | "extendleft" => {
                 if !done {
                     let held = self.sources(r, object, HERE, Use::Look);
+                    let key = match &*c.arguments.keywords {
+                        [k] if args.is_empty()
+                            && let Some(n) = &k.arg =>
+                        {
+                            self.text(n.id.as_str())
+                        }
+                        _ => ANY,
+                    };
+                    self.put(r, c, &held, key);
                     for a in args {
-                        let from = self.view(r, a, Path::one(ANY), Path::one(ANY), HERE, Use::Read);
+                        let one = Path::one(ANY);
+                        let from = if name == "update" {
+                            self.copied(r, a, HERE, Use::Read)
+                        } else {
+                            self.view(r, a, one, one, HERE, Use::Read)
+                        };
                         for h in held.iter().filter(|h| h.to.len() == 0) {
                             self.assign(&from, h.at, &h.from, true);
                         }
                     }
                     for k in &c.arguments.keywords {
-                        let from = self.sources(r, &k.value, HERE, Use::Pass);
-                        let key = match &k.arg {
-                            Some(n) => self.text(n.id.as_str()),
-                            None => continue,
+                        let (from, key) = match &k.arg {
+                            Some(n) => {
+                                let key = self.text(n.id.as_str());
+                                (self.sources(r, &k.value, HERE, Use::Pass), Path::one(key))
+                            }
+                            None => (self.copied(r, &k.value, HERE, Use::Read), HERE),
                         };
                         for h in held.iter().filter(|h| h.to.len() == 0) {
-                            let at = h.from.then(&Path::one(key));
-                            self.assign(&from, h.at, &at, true);
+                            self.assign(&from, h.at, &h.from.then(&key), true);
                         }
                     }
                 }
@@ -4067,6 +4578,19 @@ impl<'m> Aliases<'m> {
         out
     }
 
+    /// A method that puts a value into the objects.
+    fn put(&mut self, r: &Reader<'m>, c: &ruff_python_ast::ExprCall, held: &[Source], key: u32) {
+        let objects = held.iter().filter(|h| h.to.len() == 0);
+        self.targets.insert(
+            (r.unit, c.range()),
+            Target {
+                objects: objects.map(|h| (h.at, h.from)).collect(),
+                family: 0,
+                key: Some(key),
+            },
+        );
+    }
+
     fn builtin_call(
         &mut self,
         r: &mut Reader<'m>,
@@ -4080,7 +4604,16 @@ impl<'m> Aliases<'m> {
         if NEW_CONTAINER.contains(&name) || name == "map" {
             let mut out = Vec::new();
             for a in args {
-                out.extend(self.view(r, a, one, one, path, does));
+                if !SAME_KEYS.contains(&name) {
+                    out.extend(self.view(r, a, one, one, path, does));
+                    continue;
+                }
+                out.extend(self.copied(r, a, path, does));
+                if name == "dict" && !matches!(a, Expr::Name(_) | Expr::Attribute(_)) {
+                    // Made of pairs.
+                    let pair = Path::of(&[ANY, self.index_key(1)]);
+                    out.extend(self.view(r, a, pair, one, path, does));
+                }
             }
             for k in &c.arguments.keywords {
                 match &k.arg {
@@ -4088,7 +4621,7 @@ impl<'m> Aliases<'m> {
                         let key = self.text(n.id.as_str());
                         out.extend(self.view(r, &k.value, HERE, Path::one(key), path, does));
                     }
-                    None => out.extend(self.view(r, &k.value, one, one, path, does)),
+                    None => out.extend(self.copied(r, &k.value, path, does)),
                     _ => self.read(r, &k.value),
                 }
             }
@@ -4194,10 +4727,19 @@ impl<'m> Aliases<'m> {
             // What a name, or anything it holds, is.
             ("eval", Some(a)) => {
                 self.read(r, a);
+                let deep = Path::of(&[ANY, DEEP]).then(&path);
+                if !super::own_names(c) {
+                    // The names are the items of the mappings given.
+                    let mut out = Vec::new();
+                    let named = c.arguments.keywords.iter().map(|k| &k.value);
+                    for a in args.iter().skip(1).chain(named) {
+                        out.extend(self.sources(r, a, deep, Use::Read));
+                    }
+                    return out;
+                }
                 self.all(r, args.iter().skip(1));
                 let offset = c.range().start().to_u32();
                 let own = self.units[r.unit as usize].module;
-                let deep = Path::of(&[ANY, DEEP]).then(&path);
                 let mut out = self.whole_module(r, own, offset, Some(CALL), deep, Use::Read);
                 if self.units[r.unit as usize].def.is_some() {
                     let at = self.place(Place::Names(r.unit));
@@ -4256,11 +4798,10 @@ impl<'m> Aliases<'m> {
         called: &[u32],
         made: &BTreeSet<u32>,
         path: Path,
-        outside_too: bool,
     ) -> Vec<Source> {
         let args = &c.arguments.args;
         let keywords = &c.arguments.keywords;
-        let does = if outside_too { Use::Read } else { Use::Pass };
+        let does = Use::Pass;
         // A class called: its constructors, when the call graph names only
         // the class.
         let mut functions = called.to_vec();
@@ -4351,6 +4892,17 @@ impl<'m> Aliases<'m> {
                 self.assign(&from, to, &HERE, false);
             }
             self.bind_arguments(u, 0, p, skip, &values, &named);
+            // By another name: `g = partial(f, x)`, `g(y)`.
+            let own_name = match (c.func.as_ref(), method) {
+                (Expr::Name(n), _) => n.id == def.name.id,
+                (_, Some((_, m))) => m == def.name.id.as_str(),
+                _ => false,
+            };
+            if !own_name {
+                for n in self.given_before(u, 0) {
+                    self.bind_arguments(u, 0, p, skip + n, &values, &named);
+                }
+            }
             if !(constructor && !made.is_empty()) {
                 let at = self.place(Place::Return(u));
                 out.extend(Self::at(at, path));
@@ -4384,23 +4936,43 @@ impl<'m> Aliases<'m> {
         let rest = p.vararg.as_ref().map(|v| v.name.id.as_str());
         let others = p.kwarg.as_ref().map(|v| v.name.id.as_str());
         let any = Path::one(ANY);
+        // After `*x` any place may be the one of an argument.
+        let first_starred = values.iter().position(|v| v.0).unwrap_or(usize::MAX);
         for (i, (starred, from)) in values.iter().enumerate() {
-            if *starred {
-                let items = self.load(from, ANY);
-                for n in positional.iter().skip(skip + i) {
-                    let to = self.place(Place::Name(u, frame, (*n).to_owned()));
-                    self.assign(&items, to, &HERE, false);
-                }
-                if let Some(v) = rest {
-                    let to = self.place(Place::Name(u, frame, v.to_owned()));
-                    self.assign(&items, to, &any, false);
-                }
-            } else if let Some(n) = positional.get(skip + i) {
+            for (j, n) in positional.iter().enumerate().skip(skip + i) {
+                let item = match (*starred, i.cmp(&first_starred)) {
+                    // `f(*args)`: the parameters are its items in order.
+                    (true, std::cmp::Ordering::Equal) => {
+                        let key = self.index_key(j - skip - i);
+                        self.load(from, key)
+                    }
+                    (true, _) => self.load(from, ANY),
+                    (false, std::cmp::Ordering::Less) if j > skip + i => break,
+                    (false, _) => from.clone(),
+                };
                 let to = self.place(Place::Name(u, frame, (*n).to_owned()));
-                self.assign(from, to, &HERE, false);
-            } else if let Some(v) = rest {
-                let to = self.place(Place::Name(u, frame, v.to_owned()));
+                self.assign(&item, to, &HERE, false);
+            }
+            let Some(v) = rest else { continue };
+            let left = positional.len().saturating_sub(skip);
+            let to = self.place(Place::Name(u, frame, v.to_owned()));
+            if *starred {
+                let items = if i == first_starred && i == left {
+                    Self::same_items(from)
+                } else {
+                    let items = self.load(from, ANY);
+                    let within = |s: Source| Source {
+                        to: any.then(&s.to),
+                        ..s
+                    };
+                    items.into_iter().map(within).collect()
+                };
+                self.assign(&items, to, &HERE, false);
+            } else if i > first_starred {
                 self.assign(from, to, &any, false);
+            } else if i >= left {
+                let key = self.index_key(i - left);
+                self.assign(from, to, &Path::one(key), false);
             }
         }
         for (name, from) in named {
@@ -4424,9 +4996,9 @@ impl<'m> Aliases<'m> {
                         self.assign(&item, to, &HERE, false);
                     }
                     if let Some(v) = others {
-                        let items = self.load(from, ANY);
+                        let items = Self::same_items(from);
                         let to = self.place(Place::Name(u, frame, v.to_owned()));
-                        self.assign(&items, to, &any, false);
+                        self.assign(&items, to, &HERE, false);
                     }
                 }
             }
@@ -4468,11 +5040,15 @@ impl<'m> Aliases<'m> {
         match self.place_list[at as usize].clone() {
             // Who calls a function matters for where its parameters come
             // from and where its result goes.
-            Place::Return(u) if !back => self.find_value_calls(u, 0)?,
-            Place::Name(u, 0, _) if back && self.is_parameter(at) => {
-                self.find_value_calls(u, 0)?;
+            Place::Return(u) if !back => self.value_callers(u, 0),
+            Place::Name(u, 0, _) if back && self.is_parameter(at) => self.value_callers(u, 0),
+            Place::Instance(f) if !back => {
+                if self.find_class_calls(f).is_err() {
+                    self.lost = true;
+                    let class = self.classes.get(&f).and_then(|c| c.first()).cloned();
+                    self.callers_lost.extend(class.filter(|_| self.inside == 0));
+                }
             }
-            Place::Instance(f) if !back => self.find_class_calls(f)?,
             Place::Called(i) if back => {
                 self.find_callees(i);
                 self.lost |= self.callees_lost.contains(&i);
@@ -4480,7 +5056,7 @@ impl<'m> Aliases<'m> {
             Place::Name(u, frame, n) if frame != 0 && !n.is_empty() => {
                 self.read_unit(u);
                 if self.lambdas.contains_key(&(u, frame)) && back == (n != RESULT) {
-                    self.find_value_calls(u, frame)?;
+                    self.value_callers(u, frame);
                 }
             }
             _ => {}
@@ -4713,7 +5289,7 @@ impl<'m> Aliases<'m> {
                 found.extend(self.name_units.get(&u.symbol).into_iter().flatten());
                 if u.family != 0
                     && let Some(us) = self.attr_units.get(name)
-                    && us.len() <= MAX_UNITS / 4
+                    && us.len() <= MAX_TAKERS
                 {
                     found.extend(us);
                 }
@@ -4783,6 +5359,15 @@ impl<'m> Aliases<'m> {
         }
     }
 
+    /// Whether a first key of a path at a place is a name code gives: an
+    /// attribute, or a name of a module. Other keys may be any data.
+    fn by_name(&self, at: u32, key: u32) -> bool {
+        match &self.place_list[at as usize] {
+            Place::Module(_) | Place::Names(_) => key != ANY,
+            _ => key & ATTR != 0,
+        }
+    }
+
     /// Starts the count of steps of a question.
     fn allow(&mut self) {
         self.until = MAX_STEPS.min(self.steps + MAX_QUESTION_STEPS);
@@ -4796,13 +5381,14 @@ impl<'m> Aliases<'m> {
         start: Vec<State>,
         most: usize,
         origins: bool,
+        sought: Sought,
         visit: Visit<'_, 'm>,
     ) -> Result<(), Stop> {
-        let mut seen: HashSet<State> = HashSet::new();
+        let mut seen: HashSet<State> = HashSet::default();
         let mut queue: VecDeque<State> = start.into();
         // States of each place: an object that holds itself, or one put into
         // another in a loop, gives endless paths.
-        let mut paths: HashMap<u32, usize> = HashMap::new();
+        let mut paths: HashMap<u32, usize> = HashMap::default();
         while let Some(mut s) = queue.pop_front() {
             if seen.contains(&State {
                 path: Path::one(DEEP),
@@ -4810,13 +5396,15 @@ impl<'m> Aliases<'m> {
             }) {
                 continue;
             }
-            match paths.get(&s.at).copied().unwrap_or(0) {
-                0..MANY_PATHS => {}
-                n if n < 2 * MANY_PATHS && s.path.len() > 1 => {
-                    s.path = Path::of(&[s.path.keys()[0], DEEP]);
+            let many = paths.get(&s.at).copied().unwrap_or(0);
+            if many >= MANY_PATHS
+                && let Some(first) = s.path.keys().first().copied()
+            {
+                if many >= 2 * MANY_PATHS && !self.by_name(s.at, first) {
+                    s.path = Path::one(DEEP);
+                } else if s.path.len() > 1 {
+                    s.path = Path::of(&[first, DEEP]);
                 }
-                n if n >= 2 * MANY_PATHS && s.path.len() > 0 => s.path = Path::one(DEEP),
-                _ => {}
             }
             if !seen.insert(s) {
                 continue;
@@ -4839,8 +5427,14 @@ impl<'m> Aliases<'m> {
                 self.lost = true;
                 continue;
             }
+            if at == 0 && self.skip_unknown {
+                continue;
+            }
             if at == 0 {
                 return Err(Stop::Unknown);
+            }
+            if !self.kind(at).may_hold(sought, p.least(), p.is_deep()) {
+                continue;
             }
             // Inside the search for the calls of a function value: what is
             // not found is a call with an unresolved target, which the
@@ -4888,7 +5482,7 @@ impl<'m> Aliases<'m> {
                         if !rest.may_have(usize::from(c)) {
                             continue;
                         }
-                        let path = m.from_path.then(&rest);
+                        let path = m.from_path.same(&m.to_path, &p).then(&rest);
                         if let Place::Instance(f) = self.place_list[m.from as usize]
                             && !self.kept.contains(&f)
                             && !(origins && path.len() == 0)
@@ -4956,7 +5550,7 @@ impl<'m> Aliases<'m> {
                             Place::Name(..) | Place::Return(_) | Place::Called(_) => call,
                             _ => None,
                         };
-                        let path = m.to_path.then(&rest);
+                        let path = m.to_path.same(&m.from_path, &p).then(&rest);
                         let keep = c.filter(|c| rest.may_have(usize::from(*c)) && path.len() > 0);
                         let (way, call) = if m.into {
                             (
@@ -4980,7 +5574,7 @@ impl<'m> Aliases<'m> {
                             {
                                 queue.push_back(State {
                                     at: m.from,
-                                    path: m.from_path.then(&rest),
+                                    path: m.from_path.same(&m.to_path, &p).then(&rest),
                                     way: Way::Back(c),
                                     call: self.same_call(at, m.from, call),
                                 });
@@ -5063,9 +5657,13 @@ impl<'m> Aliases<'m> {
         let key = target.key.map_or(HERE, Path::one);
         let attribute = target.key.is_some_and(|k| k & ATTR != 0);
         let mut found: Vec<Load> = Vec::new();
-        let mut known: HashSet<(u32, u32, Option<u32>, bool)> = HashSet::new();
-        let mut holders: HashSet<(u32, Path, bool)> = HashSet::new();
-        self.walk(start, MAX_STATES, false, &mut |a, s, places| {
+        let mut known: HashSet<(u32, u32, Option<u32>, bool)> = HashSet::default();
+        let mut holders: HashSet<(u32, Path, bool)> = HashSet::default();
+        let sought = match target.key {
+            Some(_) => Sought::Written,
+            None => Sought::Value,
+        };
+        self.walk(start, MAX_STATES, false, sought, &mut |a, s, places| {
             let (at, p) = (s.at, s.path);
             // The units that use a place are read when a search goes on from
             // it.
@@ -5121,7 +5719,7 @@ impl<'m> Aliases<'m> {
                     }
                 }
             }
-            if found.len() > MAX_READS * 8 {
+            if found.len() > MAX_READS * 2 {
                 return Err(Stop::Reads);
             }
             Ok(())
@@ -5160,10 +5758,10 @@ impl<'m> Aliases<'m> {
         let root = scope_root(&u.code.ast, scope)?;
         let f = flow::build_recorded(&u.symbol, u.def?, root, u.code, self.prefix);
         let mut out = UnitFlow {
-            names: HashMap::new(),
-            attrs: HashMap::new(),
-            calls: HashMap::new(),
-            written: HashMap::new(),
+            names: HashMap::default(),
+            attrs: HashMap::default(),
+            calls: HashMap::default(),
+            written: HashMap::default(),
         };
         for (offset, node, slot) in f.name_uses {
             out.names.entry(offset).or_default().push((node, slot));
@@ -5191,9 +5789,210 @@ impl<'m> Aliases<'m> {
         Some(out)
     }
 
+    /// Links a written value to the reads of it.
+    fn link(
+        &mut self,
+        g: &FlowGraph,
+        node: &str,
+        loads: &[Load],
+        strict: bool,
+        links: &mut BTreeSet<FlowLink>,
+        writes: &mut Vec<ModuleWrite>,
+    ) -> Result<(), Stop> {
+        for l in loads {
+            let u = &self.units[l.unit as usize];
+            if u.outside_scope {
+                continue;
+            }
+            if l.attr == Some(NOWHERE) {
+                return Err(Stop::Computed);
+            }
+            if u.def.is_none() {
+                match self.module_code(g, node, l, links) {
+                    Some(found) => {
+                        writes.extend(found.into_iter().map(|(range, target)| ModuleWrite {
+                            at: (l.unit, range),
+                            target,
+                            strict,
+                        }));
+                        continue;
+                    }
+                    // The names of a module are read by its own code when it
+                    // is imported or run as a script.
+                    None if strict => return Err(Stop::ModuleCode),
+                    None => continue,
+                }
+            }
+            let given = l.does == Use::Pass;
+            if given
+                && self
+                    .callers_of(l.unit)
+                    .iter()
+                    .any(|c| !self.units[*c as usize].outside_scope)
+            {
+                continue;
+            }
+            let Some(f) = self.flow_of(l.unit) else {
+                continue;
+            };
+            let users = match l.attr {
+                None => f.names.get(&l.offset),
+                Some(CALL) => f.calls.get(&l.offset),
+                Some(a) => f.attrs.get(&(l.offset, self.text_list[a as usize].clone())),
+            };
+            for (to, slot) in users.into_iter().flatten() {
+                let other = given
+                    && l.attr != Some(CALL)
+                    && g.nodes.get(to).is_none_or(|n| n.kind != NodeKind::Return);
+                if to != node && !other {
+                    links.insert(link_to(node, to, slot.clone()));
+                }
+            }
+        }
+        if links.len() > MAX_READS {
+            return Err(Stop::Reads);
+        }
+        Ok(())
+    }
+
+    /// Links a value the code of a module outside its functions reads to
+    /// the parameters that code passes it to (or what it makes of it). Gives
+    /// the names, attributes and items it puts it into; none: what it does
+    /// is not followed.
+    fn module_code(
+        &mut self,
+        g: &FlowGraph,
+        node: &str,
+        l: &Load,
+        links: &mut BTreeSet<FlowLink>,
+    ) -> Option<Vec<(TextRange, Target)>> {
+        let u = &self.units[l.unit as usize];
+        let (code, module) = (u.code, u.module);
+        let mut used = Used::default();
+        if !used.find(&code.ast.body, l.offset) {
+            return None;
+        }
+        let mut params: BTreeSet<(u32, &'m str)> = BTreeSet::new();
+        if let Some((body, name)) = used.default {
+            let of = |x: &Unit<'m>| {
+                x.module == module && x.def.is_some_and(|d| body_range(&d.body, d.range) == body)
+            };
+            let unit = self.units.iter().position(of)?;
+            params.insert((unit as u32, name));
+        }
+        let mut targets: Vec<(TextRange, Target)> = Vec::new();
+        for c in used.calls {
+            let span = code.span(c.range());
+            let edges = self.calls.get(&l.unit).cloned().unwrap_or_default();
+            for i in edges {
+                let e = &self.graph.edges[i];
+                let at = e.callsite.as_ref().and_then(|c| c.source.as_ref());
+                if at != Some(&span) {
+                    continue;
+                }
+                let symbol = e.to.splitn(3, ':').nth(2).unwrap_or(&e.to);
+                let us = match (self.unit_of.get(symbol), self.families.get(symbol)) {
+                    (Some(u), _) => vec![*u],
+                    (None, Some(f)) => self.methods_named(*f, &["__init__", "__new__"]),
+                    _ => Vec::new(),
+                };
+                for u in us {
+                    params.extend(self.taken_by(u, c, l.offset).into_iter().map(|p| (u, p)));
+                }
+            }
+            // `ROWS.append(args.rate)`
+            if let Expr::Attribute(a) = c.func.as_ref()
+                && PUTS.contains(&a.attr.as_str())
+                && c.arguments.range().contains(l.offset.into())
+            {
+                let mut r = Reader {
+                    unit: l.unit,
+                    frames: Vec::new(),
+                    calls: Rc::new(HashMap::default()),
+                };
+                let held = self.found_at(&mut r, &a.value);
+                let objects: Vec<(u32, Path)> = held
+                    .iter()
+                    .filter(|h| h.at != 0 && h.to.len() == 0)
+                    .map(|h| (h.at, h.from))
+                    .collect();
+                let target = Target {
+                    objects,
+                    family: 0,
+                    key: Some(ANY),
+                };
+                targets.push((c.range(), target));
+            }
+        }
+        for (u, name) in params {
+            let unit = &self.units[u as usize];
+            let to = format!("{}:param:{}@args.{name}", self.prefix, unit.symbol);
+            if !unit.outside_scope && g.nodes.contains_key(&to) {
+                links.insert(link_to(node, &to, None));
+            }
+        }
+        for t in used.targets {
+            if let Some(found) = self.targets.get(&(l.unit, t.range())) {
+                targets.push((t.range(), found.clone()));
+            }
+        }
+        Some(targets)
+    }
+
+    /// The parameters of a function that may get what a call has at an
+    /// offset.
+    fn taken_by(&self, unit: u32, c: &ruff_python_ast::ExprCall, offset: u32) -> Vec<&'m str> {
+        let Some((p, skip)) = self.parameters(unit, 0) else {
+            return Vec::new();
+        };
+        let name = |x: &'m ruff_python_ast::ParameterWithDefault| x.parameter.name.id.as_str();
+        let positional: Vec<&'m str> = p.posonlyargs.iter().chain(&p.args).map(name).collect();
+        let (rest, others) = (
+            p.vararg.as_deref().map(|v| v.name.id.as_str()),
+            p.kwarg.as_deref().map(|v| v.name.id.as_str()),
+        );
+        let has = |r: TextRange| r.contains(offset.into());
+        if has(c.func.range()) {
+            // A method of the value.
+            return positional.into_iter().take(skip).collect();
+        }
+        let mut starred = false;
+        for (i, a) in c.arguments.args.iter().enumerate() {
+            let star = matches!(a, Expr::Starred(_));
+            if has(a.range()) {
+                let from = positional.iter().skip(skip + i).copied();
+                return match starred || star {
+                    true => from.chain(rest).collect(),
+                    false => from.chain(rest).take(1).collect(),
+                };
+            }
+            starred |= star;
+        }
+        let named = positional.iter().skip(skip).copied();
+        let named = named.chain(p.kwonlyargs.iter().map(name));
+        for k in &c.arguments.keywords {
+            if has(k.range()) {
+                return match &k.arg {
+                    Some(n) => match named.clone().find(|x| *x == n.id.as_str()) {
+                        Some(x) => vec![x],
+                        None => others.into_iter().collect(),
+                    },
+                    None => named.chain(others).collect(),
+                };
+            }
+        }
+        Vec::new()
+    }
+
     /// The links from a written value to the reads of the object it was
-    /// written into.
-    pub(super) fn follow(&mut self, g: &FlowGraph, node: &str) -> Result<Vec<FlowLink>, Stop> {
+    /// written into. With `added`, by a method: one of an object from other
+    /// code is a call of that code, not a write.
+    pub(super) fn follow(
+        &mut self,
+        g: &FlowGraph,
+        node: &str,
+        added: bool,
+    ) -> Result<Vec<FlowLink>, Stop> {
         let function = &g.nodes.get(node).ok_or(Stop::Unknown)?.function;
         let unit = *self.unit_of.get(function).ok_or(Stop::Unknown)?;
         self.read_unit(unit);
@@ -5205,62 +6004,193 @@ impl<'m> Aliases<'m> {
             .flatten()
             .filter_map(|r| self.targets.get(&(unit, *r)).cloned())
             .collect();
-        if targets.is_empty() {
+        let known = |t: &Target| t.family != 0 || t.objects.iter().any(|o| o.0 != 0);
+        if targets.is_empty() || added && !targets.iter().any(known) {
             return Err(Stop::Unknown);
         }
+        self.skip_unknown = added;
         self.allow();
         let mut links: BTreeSet<FlowLink> = BTreeSet::new();
+        // What the code of modules writes the value to.
+        let mut writes: Vec<ModuleWrite> = Vec::new();
         for t in &targets {
-            for l in self.readers(t)? {
-                let u = &self.units[l.unit as usize];
-                if u.outside_scope {
-                    continue;
-                }
-                if u.def.is_none() {
-                    // The names of a module are read by its own code when it
-                    // is imported or run as a script.
-                    if t.key.is_none() {
-                        return Err(Stop::ModuleCode);
-                    }
-                    continue;
-                }
-                let given = l.does == Use::Pass;
-                if given
-                    && self
-                        .callers_of(l.unit)
-                        .iter()
-                        .any(|c| !self.units[*c as usize].outside_scope)
-                {
-                    continue;
-                }
-                let Some(f) = self.flow_of(l.unit) else {
-                    continue;
-                };
-                let users = match l.attr {
-                    None => f.names.get(&l.offset),
-                    Some(CALL) => f.calls.get(&l.offset),
-                    Some(a) => f.attrs.get(&(l.offset, self.text_list[a as usize].clone())),
-                };
-                for (to, slot) in users.into_iter().flatten() {
-                    let other = given
-                        && l.attr != Some(CALL)
-                        && g.nodes.get(to).is_none_or(|n| n.kind != NodeKind::Return);
-                    if to != node && !other {
-                        links.insert(FlowLink {
-                            from: node.to_owned(),
-                            to: to.clone(),
-                            kind: EdgeKind::DefUse,
-                            slot: slot.clone(),
-                            resolution: Resolution::Possible,
-                        });
-                    }
-                }
+            let loads = self.readers(t)?;
+            self.link(g, node, &loads, t.key.is_none(), &mut links, &mut writes)?;
+        }
+        let mut seen: HashSet<(u32, TextRange)> = HashSet::default();
+        while let Some(w) = writes.pop() {
+            if !seen.insert(w.at) {
+                continue;
             }
-            if links.len() > MAX_READS {
-                return Err(Stop::Reads);
+            if seen.len() > MAX_MODULE_WRITES {
+                return Err(Stop::ModuleCode);
+            }
+            let loads = match self.module_reads.get(&w.at) {
+                Some(known) => known.clone(),
+                None => {
+                    let found = self.readers(&w.target).map(Rc::new);
+                    self.module_reads.insert(w.at, found.clone());
+                    found
+                }
+            };
+            let strict = w.strict && w.target.key.is_none();
+            let done = loads.and_then(|l| self.link(g, node, &l, strict, &mut links, &mut writes));
+            if w.strict {
+                done?;
             }
         }
         Ok(links.into_iter().collect())
+    }
+}
+
+fn link_to(from: &str, to: &str, slot: Option<String>) -> FlowLink {
+    FlowLink {
+        from: from.to_owned(),
+        to: to.to_owned(),
+        kind: EdgeKind::DefUse,
+        slot,
+        resolution: Resolution::Possible,
+    }
+}
+
+/// A write the code of a module makes of a value that is followed.
+struct ModuleWrite {
+    at: (u32, TextRange),
+    target: Target,
+    /// Only names of modules lead to it: the value is lost when the write
+    /// is not followed.
+    strict: bool,
+}
+
+/// What a statement of a module does with the value read at an offset.
+#[derive(Default)]
+struct Used<'m> {
+    /// The calls the value is an argument of, or part of one.
+    calls: Vec<&'m ruff_python_ast::ExprCall>,
+    /// The targets the statement assigns.
+    targets: Vec<&'m Expr>,
+    /// The default of a parameter, by the body of its function.
+    default: Option<(TextRange, &'m str)>,
+}
+
+impl<'m> Used<'m> {
+    /// Finds the statement; false: what it does is not followed.
+    fn find(&mut self, body: &'m [Stmt], offset: u32) -> bool {
+        let has = |r: TextRange| r.contains(offset.into());
+        let Some(stmt) = body.iter().find(|s| has(s.range())) else {
+            return false;
+        };
+        let within = |e: &Expr| has(e.range());
+        match stmt {
+            Stmt::Assign(a) => {
+                a.targets.iter().for_each(|t| self.target(t));
+                self.expr(&a.value, offset);
+            }
+            Stmt::AnnAssign(a) => {
+                self.target(&a.target);
+                a.value.iter().for_each(|v| self.expr(v, offset));
+            }
+            Stmt::AugAssign(a) => {
+                self.target(&a.target);
+                self.expr(&a.value, offset);
+            }
+            Stmt::Expr(e) => self.expr(&e.value, offset),
+            Stmt::Assert(a) => self.expr(&a.test, offset),
+            Stmt::Raise(_) | Stmt::Delete(_) => {}
+            Stmt::If(i) => {
+                if within(&i.test) {
+                    self.expr(&i.test, offset);
+                    return true;
+                }
+                for c in &i.elif_else_clauses {
+                    match &c.test {
+                        Some(t) if within(t) => {
+                            self.expr(t, offset);
+                            return true;
+                        }
+                        _ if has(c.range) => return self.find(&c.body, offset),
+                        _ => {}
+                    }
+                }
+                return self.find(&i.body, offset);
+            }
+            Stmt::While(w) => {
+                if within(&w.test) {
+                    self.expr(&w.test, offset);
+                    return true;
+                }
+                return self.find(&w.body, offset) || self.find(&w.orelse, offset);
+            }
+            Stmt::For(f) => {
+                if within(&f.iter) {
+                    self.target(&f.target);
+                    self.expr(&f.iter, offset);
+                    return true;
+                }
+                return self.find(&f.body, offset) || self.find(&f.orelse, offset);
+            }
+            Stmt::With(w) => {
+                if let Some(i) = w.items.iter().find(|i| within(&i.context_expr)) {
+                    i.optional_vars.iter().for_each(|v| self.target(v));
+                    self.expr(&i.context_expr, offset);
+                    return true;
+                }
+                return self.find(&w.body, offset);
+            }
+            Stmt::Try(t) => {
+                let handlers = t.handlers.iter().map(|h| {
+                    let ExceptHandler::ExceptHandler(h) = h;
+                    &h.body
+                });
+                let parts = [&t.body, &t.orelse, &t.finalbody];
+                return parts
+                    .into_iter()
+                    .chain(handlers)
+                    .any(|b| self.find(b, offset));
+            }
+            Stmt::FunctionDef(f) => {
+                for p in f.parameters.iter_non_variadic_params() {
+                    if let Some(d) = p.default.as_deref().filter(|d| within(d)) {
+                        let name = p.parameter.name.id.as_str();
+                        self.default = Some((body_range(&f.body, f.range), name));
+                        self.expr(d, offset);
+                    }
+                }
+                return self.default.is_some();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn target(&mut self, t: &'m Expr) {
+        match t {
+            Expr::Tuple(t) => t.elts.iter().for_each(|e| self.target(e)),
+            Expr::List(l) => l.elts.iter().for_each(|e| self.target(e)),
+            Expr::Starred(s) => self.target(&s.value),
+            t => self.targets.push(t),
+        }
+    }
+
+    fn expr(&mut self, e: &'m Expr, offset: u32) {
+        struct Calls<'a, 'm> {
+            used: &'a mut Used<'m>,
+            offset: u32,
+        }
+        impl<'m> Visitor<'m> for Calls<'_, 'm> {
+            fn visit_expr(&mut self, e: &'m Expr) {
+                if !e.range().contains(self.offset.into()) {
+                    return;
+                }
+                match e {
+                    Expr::Call(c) => self.used.calls.push(c),
+                    Expr::Named(n) => self.used.target(&n.target),
+                    _ => {}
+                }
+                walk_expr(self, e);
+            }
+        }
+        Calls { used: self, offset }.visit_expr(e);
     }
 }
 

@@ -19,6 +19,7 @@ pub mod decimal;
 pub mod enums;
 pub mod eval;
 pub mod flow;
+mod kinds;
 pub mod level;
 pub mod mutation;
 pub mod paths;
@@ -51,6 +52,7 @@ use crate::model::{
     Callsite, Counts, Diagnostic, Edge, EdgeKind, Node, NodeKind, Resolution, Severity,
     SnapshotGraph, Span, UnresolvedCall,
 };
+use crate::simulation::explore::is_test_or_example;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -2501,7 +2503,16 @@ pub fn stage(
                 ))
             };
 
-            for edge in &results.site_edges {
+            // `from app.cli.__init__ import run`: PyCG reads the package once
+            // more under that name.
+            let again = |site: &str| {
+                parse_site(site).is_some_and(|(m, _, _)| {
+                    !modules.contains_key(&m)
+                        && m.strip_suffix(".__init__")
+                            .is_some_and(|p| modules.contains_key(p))
+                })
+            };
+            for edge in results.site_edges.iter().filter(|e| !again(&e.site)) {
                 let Some((caller_id, mut callsite)) = locate(&edge.site, &edge.construct) else {
                     diagnostics.push(diag(
                         "RD302",
@@ -2515,7 +2526,8 @@ pub fn stage(
                 callsite.id = claim(&mut callsite_ids, callsite.id, &edge.site);
                 let mut targets: Vec<String> = Vec::new();
                 for callee in &edge.callees {
-                    match groups.get(callee) {
+                    let own = || groups.get(&callee.replacen(".__init__.", ".", 1));
+                    match groups.get(callee).or_else(own) {
                         Some(defs) => targets.extend(defs.iter().map(|s| callables[s].id.clone())),
                         None => {
                             let id = format!("{}:ext:{callee}", side.prefix());
@@ -2531,6 +2543,21 @@ pub fn stage(
                             });
                             targets.push(id);
                         }
+                    }
+                }
+                // What tests hand a function of the product is outside the
+                // scope anyway.
+                let in_tests = |id: &String| is_test_or_example(&nodes[id].symbol);
+                if targets.len() > MAX_CALL_TARGETS && !in_tests(&caller_id) {
+                    targets.retain(|t| !in_tests(t));
+                    if targets.is_empty() {
+                        unresolved.push(UnresolvedCall {
+                            name: called_name(&by_path, &callsite),
+                            caller: caller_id,
+                            cause: "outside value: only functions of tests".into(),
+                            callsite,
+                        });
+                        continue;
                     }
                 }
                 // PyCG's points-to sets can grow to hundreds of targets for
@@ -2570,7 +2597,7 @@ pub fn stage(
                     );
                 }
             }
-            for u in &results.unresolved {
+            for u in results.unresolved.iter().filter(|u| !again(&u.site)) {
                 match locate(&u.site, &Construct::Call) {
                     Some((caller, mut callsite)) => {
                         callsite.id = claim(&mut callsite_ids, callsite.id, &u.site);
@@ -2707,6 +2734,17 @@ fn called_name(by_path: &HashMap<&str, &ParsedModule>, callsite: &Callsite) -> O
 
 const MAX_CALL_TARGETS: usize = 32;
 
+/// The causes PyCG gives for a call it followed but could not narrow down
+/// (the value holds too many objects, a computed attribute name, or more
+/// possible targets than RippleDiff follows). Calls on values from outside
+/// the analyzed code or with no known value (a parameter a framework fills)
+/// are not among them.
+pub(crate) fn lost_track(cause: &str) -> bool {
+    ["saturated", "computed name", "PyCG gave"]
+        .iter()
+        .any(|c| cause.starts_with(c))
+}
+
 /// Symbol -> index of its first scope (a lookup per name the evaluator
 /// reads: a scan of every scope was most of the time on large projects).
 pub(crate) fn index_scopes(scopes: &[Scope]) -> HashMap<String, usize> {
@@ -2779,8 +2817,11 @@ impl PythonSnapshot {
         changed: &[String],
         fits: &dyn Fn(&PythonSnapshot, &UnresolvedCall, &str) -> bool,
     ) {
-        let (added, traced) = self.traced_callers(changed, fits);
+        let (added, traced, from_outside) = self.traced_callers(changed, fits);
         self.traced_calls = traced;
+        for i in from_outside {
+            self.graph.unresolved_calls[i].cause = "outside value".into();
+        }
         if added.is_empty() {
             return;
         }
@@ -2816,7 +2857,7 @@ impl PythonSnapshot {
         &self,
         changed: &[String],
         fits: &dyn Fn(&PythonSnapshot, &UnresolvedCall, &str) -> bool,
-    ) -> (Vec<Edge>, HashMap<String, bool>) {
+    ) -> (Vec<Edge>, HashMap<String, bool>, Vec<usize>) {
         use std::collections::{BTreeSet, HashSet};
         let symbol_of: HashMap<&str, &str> = self
             .graph
@@ -2882,7 +2923,7 @@ impl PythonSnapshot {
                 else {
                     continue;
                 };
-                if crate::simulation::explore::is_test_or_example(caller) || !tried.insert(i) {
+                if is_test_or_example(caller) || !tried.insert(i) {
                     continue;
                 }
                 let a = aliases.get_or_insert_with(|| {
@@ -2928,7 +2969,61 @@ impl PythonSnapshot {
                 }
             }
         }
-        (added, traced)
+        // Calls of changed functions PyCG lost track of: what they call, by
+        // where the analyzed code got the called object.
+        let id_of: HashMap<&str, &str> = symbol_of.iter().map(|(id, s)| (*s, *id)).collect();
+        let changed: HashSet<&str> = changed.iter().map(String::as_str).collect();
+        let done: HashSet<String> = added
+            .iter()
+            .filter_map(|e| e.callsite.as_ref().map(|c| c.id.clone()))
+            .collect();
+        let mut from_outside: Vec<usize> = Vec::new();
+        for (i, u) in self.graph.unresolved_calls.iter().enumerate() {
+            let (Some(caller), Some(source)) =
+                (symbol_of.get(u.caller.as_str()), &u.callsite.source)
+            else {
+                continue;
+            };
+            if !changed.contains(u.caller.as_str())
+                || !lost_track(&u.cause)
+                || done.contains(&u.callsite.id)
+                || is_test_or_example(caller)
+            {
+                continue;
+            }
+            let a = aliases.get_or_insert_with(|| {
+                alias::Aliases::new(
+                    &self.modules,
+                    &self.scopes,
+                    &self.enums,
+                    &self.graph,
+                    self.prefix,
+                )
+            });
+            let Some(found) = a.callees(caller, source).filter(|f| f.known) else {
+                continue;
+            };
+            let targets: Vec<&str> = found
+                .symbols
+                .iter()
+                .filter(|s| !is_test_or_example(s))
+                .filter_map(|s| id_of.get(s.as_str()).copied())
+                .collect();
+            if targets.is_empty() {
+                from_outside.push(i);
+            } else if targets.len() <= MAX_CALL_TARGETS {
+                added.extend(targets.into_iter().map(|to| Edge {
+                    id: format!("{}->{to}", u.callsite.id),
+                    kind: EdgeKind::Calls,
+                    from: u.caller.clone(),
+                    to: to.to_owned(),
+                    resolution: Resolution::Possible,
+                    callsite: Some(u.callsite.clone()),
+                    slot: None,
+                }));
+            }
+        }
+        (added, traced, from_outside)
     }
 
     /// Follow the writes the values of `seeds` reach that the flow stops at
@@ -2936,7 +3031,7 @@ impl PythonSnapshot {
     /// through every reference the analyzed code has to them (see `alias`).
     /// Those it can follow are escapes no more.
     pub fn follow_writes(&mut self, seeds: &[String], max_nodes: usize) {
-        if self.flow.escapes.is_empty() {
+        if self.flow.escapes.is_empty() && self.flow.added_escapes.is_empty() {
             return;
         }
         let mut aliases: Option<alias::Aliases> = None;
@@ -2944,11 +3039,12 @@ impl PythonSnapshot {
         let mut stuck: BTreeSet<String> = BTreeSet::new();
         let flow = &self.flow;
         let mut follow = |node: &str| -> Vec<FlowLink> {
-            if !flow.escapes.contains(node)
+            let added = !flow.escapes.contains(node);
+            if added && !flow.added_escapes.contains(node)
                 || flow
                     .nodes
                     .get(node)
-                    .is_none_or(|n| crate::simulation::explore::is_test_or_example(&n.function))
+                    .is_none_or(|n| is_test_or_example(&n.function))
             {
                 return Vec::new();
             }
@@ -2961,11 +3057,13 @@ impl PythonSnapshot {
                     self.prefix,
                 )
             });
-            match a.follow(flow, node) {
+            match a.follow(flow, node, added) {
                 Ok(links) => {
                     followed.insert(node.to_owned(), links.clone());
                     links
                 }
+                // A method of an object from other code: a call of it.
+                Err(alias::Stop::Unknown) if added => Vec::new(),
                 Err(_) => {
                     stuck.insert(node.to_owned());
                     Vec::new()
@@ -2975,6 +3073,11 @@ impl PythonSnapshot {
         let walker = Walker::new(flow);
         let plain = walker.walk(seeds, max_nodes, &mut |_| Vec::new());
         walker.walk(seeds, max_nodes, &mut follow);
+        let lost: Vec<String> = stuck
+            .iter()
+            .filter(|n| flow.added_escapes.contains(*n) && !flow.escapes.contains(*n))
+            .cloned()
+            .collect();
         stuck.retain(|n| !plain.reached.contains_key(n));
         let mut taken: BTreeSet<String> = BTreeSet::new();
         if stuck.is_empty() {
@@ -2990,28 +3093,25 @@ impl PythonSnapshot {
                     .collect()
             };
             let own = functions(&plain);
+            let mut walker = walker;
+            walker.add(followed.values().flatten());
             for node in plain.reached.keys() {
                 let Some(links) = followed.get(node) else {
                     continue;
                 };
-                let mut through: Vec<&str> = vec![node];
                 let to: Vec<String> = links.iter().map(|l| l.to.clone()).collect();
-                let t = walker.walk(
-                    &to,
-                    max_nodes.min(MAX_FURTHER_NODES),
-                    &mut |n| match followed.get_key_value(n) {
-                        Some((n, links)) => {
-                            through.push(n);
-                            links.clone()
-                        }
-                        None => Vec::new(),
-                    },
-                );
+                let most = max_nodes.min(MAX_FURTHER_NODES);
+                let t = walker.walk(&to, most, &mut |_| Vec::new());
                 let closed = !t.truncated && t.reached.keys().all(|n| !stuck.contains(n));
                 if closed || functions(&t).difference(&own).count() <= MAX_FURTHER_FUNCTIONS {
-                    taken.extend(through.into_iter().map(str::to_owned));
+                    let through = t.reached.keys().filter(|n| followed.contains_key(*n));
+                    taken.extend(through.chain([node]).cloned());
                 }
             }
+        }
+        let calls_missing = aliases.map(|a| a.callers_lost).unwrap_or_default();
+        if !taken.is_empty() {
+            self.flow.calls_missing = calls_missing;
         }
         let mut added = Vec::new();
         for node in taken {
@@ -3019,6 +3119,9 @@ impl PythonSnapshot {
             self.flow.escapes.remove(&node);
             self.flow.escape_kinds.remove(&node);
             self.flow.by_reference.insert(node);
+        }
+        for node in lost {
+            self.flow.escape(node, WriteGap::OtherObject);
         }
         self.flow.add_links(added);
     }
@@ -3082,9 +3185,19 @@ fn owners_of(snap: &PythonSnapshot, name: &str) -> usize {
         .filter(|s| {
             s.rsplit_once('.').is_some_and(|(_, n)| n == name)
                 && snap.is_method(s)
-                && !crate::simulation::explore::is_test_or_example(s)
+                && !is_test_or_example(s)
         })
         .count()
+}
+
+/// Whether code run by a call of `eval` or `exec` sees the names of the
+/// module that calls it: no mapping is given in their place.
+fn own_names(c: &ruff_python_ast::ExprCall) -> bool {
+    let named =
+        |k: &&ruff_python_ast::Keyword| k.arg.as_ref().is_none_or(|n| n.id.as_str() == "globals");
+    let given = c.arguments.args.get(1);
+    let given = given.or_else(|| c.arguments.keywords.iter().find(named).map(|k| &k.value));
+    given.is_none_or(|g| g.is_none_literal_expr() || g.is_starred_expr())
 }
 
 /// Methods of builtin containers, strings, files and threads: a call by
@@ -3145,11 +3258,13 @@ const BUILTIN_METHODS: &[&str] = &[
 ];
 
 struct FnInfo {
-    params: Vec<(String, String, flow::ParamKind)>,
+    params: Vec<flow::Param>,
     returns: Vec<String>,
     /// Defined directly in a class body and not a staticmethod: the first
     /// parameter is bound by the call.
     bound: bool,
+    /// Bound by the object it is taken from, not by the class.
+    instance: bool,
     /// Decorated with something other than staticmethod/classmethod: the
     /// decorator may change how arguments bind.
     decorated: bool,
@@ -3406,6 +3521,7 @@ fn build_flow(
     // do (see `flow::FunctionFlow::fresh_return`), by callable id.
     let mut fresh_returns: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
     let mut globals = GlobalUses::default();
+    let mut handed = Handed::of(callables);
     // Arguments that give an attribute's or a module-level name's object,
     // with the calling function (see `flow::FunctionFlow::attr_args`).
     let mut attr_args: BTreeMap<(String, String), (flow::ArgObject, String)> = BTreeMap::new();
@@ -3427,6 +3543,7 @@ fn build_flow(
             continue;
         };
         let mut f = flow::build(&scope.symbol, def, root, module, side.prefix());
+        handed.add(scope, &mut f);
         globals.add(scope, &module.path, &mut f, callables);
         for (k, o) in std::mem::take(&mut f.attr_args) {
             attr_args.insert(k, (o, scope.symbol.clone()));
@@ -3447,6 +3564,8 @@ fn build_flow(
         g.param_writes.append(&mut f.param_writes);
         kept_escapes.append(&mut f.kept_escapes);
         g.added_writes.append(&mut f.added_writes);
+        g.added_escapes.append(&mut f.added_escapes);
+        g.raised.append(&mut f.raised);
         g.held_writes.append(&mut f.held_writes);
         g.owned_args.append(&mut f.owned_args);
         let decorator_names: Vec<String> = def
@@ -3515,6 +3634,15 @@ fn build_flow(
                 },
             );
         }
+        for (from, to) in std::mem::take(&mut f.nested_defaults) {
+            g.links.push(FlowLink {
+                from,
+                to,
+                kind: EdgeKind::DefUse,
+                slot: None,
+                resolution: Resolution::Possible,
+            });
+        }
         for e in &f.edges {
             g.links.push(FlowLink {
                 from: e.from.clone(),
@@ -3534,12 +3662,18 @@ fn build_flow(
                     params: f.params,
                     returns,
                     bound: in_class && !is_static,
+                    instance: instance_method,
                     decorated,
                 },
             );
         }
     }
 
+    // A nested function defined twice has no node by its plain name.
+    let nodes = &g.nodes;
+    g.links
+        .retain(|l| nodes.contains_key(&l.to) && nodes.contains_key(&l.from));
+    closure_links(&mut g, &globals);
     // Argument slots used at each call node.
     let mut slots: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
     for l in &g.links {
@@ -3550,6 +3684,19 @@ fn build_flow(
                 .is_some_and(|n| n.kind == NodeKind::Callsite)
         {
             slots.entry(l.to.clone()).or_default().insert(s.clone());
+        }
+    }
+    // Nothing in the function defines a name of the module or of a function
+    // around it given as an argument (`f(CACHE)`).
+    for (_, _, _, reads) in &globals.reads {
+        for r in reads {
+            if let (Some(call), Some(slot)) = (&r.consumer, &r.slot)
+                && g.nodes
+                    .get(call)
+                    .is_some_and(|n| n.kind == NodeKind::Callsite)
+            {
+                slots.entry(call.clone()).or_default().insert(slot.clone());
+            }
         }
     }
     // A new container made in the argument (`f({"k": 1})`) may have no
@@ -3579,6 +3726,11 @@ fn build_flow(
                 .push((id, n));
         }
     }
+    let class_names: std::collections::HashSet<&str> = callables
+        .iter()
+        .filter(|(_, c)| c.kind == NodeKind::Class)
+        .map(|(s, _)| s.rsplit('.').next().unwrap_or(s))
+        .collect();
     // Callables each call node may call.
     let mut call_targets: HashMap<&str, Vec<&str>> = HashMap::new();
     for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
@@ -3662,8 +3814,16 @@ fn build_flow(
             .filter(|p| p.2 == flow::ParamKind::Positional)
             .collect();
         let find = |kind: flow::ParamKind| info.params.iter().find(|p| p.2 == kind);
-        let offset = usize::from(info.bound);
-        let has_receiver = receivers.contains(&cs.id);
+        // `Base.run(obj, x)`: the object is the first argument.
+        let through_class = info.instance
+            && g.nodes.get(&cs.id).is_some_and(|n| {
+                let mut parts = n.label.rsplit('.');
+                let method = parts.next();
+                e.to.ends_with(&format!(".{}", method.unwrap_or("")))
+                    && parts.next().is_some_and(|c| class_names.contains(c.trim()))
+            });
+        let offset = usize::from(info.bound && !through_class);
+        let has_receiver = receivers.contains(&cs.id) && !through_class;
         for slot in slots.get(&cs.id).into_iter().flatten() {
             let mut targets: Vec<(&String, Resolution)> = Vec::new();
             if slot == "receiver" {
@@ -3723,6 +3883,16 @@ fn build_flow(
         }
     }
     g.links.extend(new_links);
+    handed_links(
+        &mut g,
+        &handed,
+        &globals,
+        &infos,
+        &slots,
+        &linked,
+        (modules, callables, graph, enums),
+    );
+    lambda_links(&mut g, &handed, &slots, &linked, (modules, graph, &infos));
     let kept = free_kept_escapes(&mut g, &param_keeps, &kept_escapes);
     g.opaque_calls = g
         .nodes
@@ -4146,10 +4316,11 @@ fn param_write_back(
         }
     }
     g.links.extend(links);
-    // `d.append(v)` into a parameter's object that cannot be followed back
-    // stays what a method call on any object is: no escape.
-    escapes.retain(|w| !g.added_writes.contains(w));
     for w in escapes {
+        if g.added_writes.contains(&w) {
+            g.added_escapes.insert(w);
+            continue;
+        }
         if let Some(f) = g.nodes.get(&w).map(|n| n.function.clone()) {
             g.incomplete
                 .entry(f)
@@ -5052,6 +5223,8 @@ fn self_attributes(
                 };
                 g.escape(w.node.clone(), kind);
                 still_written.insert(m.symbol.as_str());
+            } else {
+                g.added_escapes.insert(w.node.clone());
             }
         }
     }
@@ -5091,6 +5264,11 @@ struct GlobalUses {
     /// declare `nonlocal`, with the offsets of every read of each in its
     /// body.
     nonlocal_names: HashMap<String, BTreeMap<String, Vec<u32>>>,
+    /// Function symbol -> names nested code uses, with the nodes that give
+    /// them their values.
+    captured_defs: HashMap<String, BTreeMap<String, std::collections::BTreeSet<String>>>,
+    /// Function symbol -> the functions it is nested in, nearest first.
+    enclosing: HashMap<String, Vec<String>>,
 }
 
 impl GlobalUses {
@@ -5116,6 +5294,15 @@ impl GlobalUses {
         }
         let reads = std::mem::take(&mut f.global_reads);
         let writes = std::mem::take(&mut f.global_writes);
+        let mut captured = std::mem::take(&mut f.captured_defs);
+        captured.retain(|n, _| f.locals.contains(n));
+        if !captured.is_empty() {
+            self.captured_defs.insert(scope.symbol.clone(), captured);
+        }
+        if !enclosing.is_empty() {
+            self.enclosing
+                .insert(scope.symbol.clone(), enclosing.clone());
+        }
         let base = scope.symbol.split('#').next().unwrap_or(&scope.symbol);
         if !f.nonlocal_writes.is_empty() {
             self.nonlocal_writes.push((
@@ -5344,13 +5531,13 @@ impl ModuleBindings {
         modules: &BTreeMap<String, ParsedModule>,
         depth: usize,
     ) -> NameTarget {
-        let mut elsewhere = None;
+        let mut elsewhere: Vec<&String> = Vec::new();
         for from in self.star.get(module).into_iter().flatten().rev() {
             if !modules.contains_key(from) {
                 if from.is_empty() {
                     return NameTarget::Unknown;
                 }
-                elsewhere.get_or_insert(from);
+                elsewhere.push(from);
                 continue;
             }
             let public = match self.all.get(from) {
@@ -5379,13 +5566,16 @@ impl ModuleBindings {
                 continue;
             };
             // A module outside the analyzed code imported later may have
-            // the name too.
-            return match elsewhere {
-                Some(_) => NameTarget::Unknown,
-                None => found,
+            // the name too, unless it is the same one by the path it is
+            // installed under (`try: from commons import *`, `except
+            // ImportError: from app.commons import *`).
+            let last = |m: &String| m.rsplit('.').next().map(str::to_owned);
+            return match elsewhere.iter().any(|e| last(e) == last(from)) {
+                false if !elsewhere.is_empty() => NameTarget::Unknown,
+                _ => found,
             };
         }
-        match elsewhere {
+        match elsewhere.first() {
             Some(from) if !eval::PY_BUILTIN_NAMES.contains(&name) => {
                 NameTarget::Symbol(format!("{from}.{name}"))
             }
@@ -5449,6 +5639,751 @@ impl ModuleBindings {
             _ => NameTarget::Symbol(target.to_owned()),
         }
     }
+}
+
+/// Link what gives a name its value to the reads of the name in the code
+/// nested in the function (`def show(x)` with `def inner(): return x`).
+fn closure_links(g: &mut FlowGraph, uses: &GlobalUses) {
+    let mut links = Vec::new();
+    let free = uses.reads.iter().map(|(f, _, _, reads)| (f, reads));
+    for (f, reads) in free.chain(&uses.closure_reads) {
+        let Some(enclosing) = uses.enclosing.get(f) else {
+            continue;
+        };
+        for r in reads {
+            let Some(c) = r.consumer.as_ref().filter(|_| !r.declared) else {
+                continue;
+            };
+            let owner = enclosing
+                .iter()
+                .find(|e| uses.locals.get(*e).is_some_and(|l| l.contains(&r.name)));
+            let own = uses.locals.get(f).is_some_and(|l| l.contains(&r.name));
+            let defs = owner
+                .filter(|_| !own)
+                .and_then(|o| uses.captured_defs.get(o)?.get(&r.name));
+            links.extend(defs.into_iter().flatten().map(|d| FlowLink {
+                from: d.clone(),
+                to: c.clone(),
+                kind: EdgeKind::DefUse,
+                slot: r.slot.clone(),
+                resolution: Resolution::Possible,
+            }));
+        }
+    }
+    g.links.extend(links);
+}
+
+/// Functions given as arguments (`pool.submit(work, n)`, `map(work, xs)`),
+/// for the calls of code outside the analyzed code.
+struct Handed<'c> {
+    /// The names functions and classes have.
+    names: std::collections::HashSet<&'c str>,
+    /// (calling function, call node, slot, the argument as written).
+    args: Vec<(String, String, String, String)>,
+    lambdas: Vec<HandedLambda>,
+    packed: std::collections::HashSet<(String, String)>,
+}
+
+/// Most nodes a lambda is followed to as a value.
+const MAX_LAMBDA_NODES: usize = 500;
+
+/// A lambda with parameters.
+struct HandedLambda {
+    /// The function it is in.
+    symbol: String,
+    /// What reads it: a call node with the slot, or a value node.
+    reader: (String, Option<String>),
+    params: Vec<flow::Param>,
+}
+
+/// A function given to a call, and how many of its first parameters the
+/// call does not give (`self` of a method taken from an object).
+struct HandedFunction {
+    id: String,
+    offset: usize,
+}
+
+/// Calls whose result does not depend on what the functions they are given
+/// return.
+const RESULT_UNUSED: [&str; 50] = [
+    "Process",
+    "Thread",
+    "Timer",
+    "add",
+    "add_api_route",
+    "add_argument",
+    "add_callback",
+    "add_command",
+    "add_done_callback",
+    "add_event_handler",
+    "add_handler",
+    "add_job",
+    "add_listener",
+    "add_middleware",
+    "add_route",
+    "add_signal_handler",
+    "add_url_rule",
+    "addfinalizer",
+    "after",
+    "after_idle",
+    "append",
+    "bind",
+    "call_at",
+    "call_later",
+    "call_soon",
+    "call_soon_threadsafe",
+    "connect",
+    "do",
+    "extend",
+    "finalize",
+    "insert",
+    "isinstance",
+    "issubclass",
+    "on",
+    "on_event",
+    "register",
+    "set_defaults",
+    "setattr",
+    "settrace",
+    "signal",
+    "spawn_callback",
+    "start_new_thread",
+    "start_soon",
+    "subscribe",
+    "update",
+    "print",
+    "debug",
+    "info",
+    "warning",
+    "hasattr",
+];
+
+/// Calls that give a function the items of their arguments, or of the
+/// object they are a method of.
+const GIVES_ITEMS: [&str; 20] = [
+    "accumulate",
+    "agg",
+    "aggregate",
+    "apply",
+    "applymap",
+    "filter",
+    "foreach",
+    "groupby",
+    "imap",
+    "imap_unordered",
+    "map",
+    "max",
+    "min",
+    "pipe",
+    "reduce",
+    "sort",
+    "sort_values",
+    "sorted",
+    "starmap",
+    "transform",
+];
+
+impl<'c> Handed<'c> {
+    fn of(callables: &'c BTreeMap<String, Callable>) -> Self {
+        let last = |s: &'c String| {
+            let base = s.split('#').next().unwrap_or(s);
+            base.rsplit('.').next().unwrap_or(base)
+        };
+        Handed {
+            names: callables.keys().map(last).collect(),
+            args: Vec::new(),
+            lambdas: Vec::new(),
+            packed: std::collections::HashSet::new(),
+        }
+    }
+
+    fn add(&mut self, scope: &Scope, f: &mut flow::FunctionFlow) {
+        let mut calls: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for ((call, slot), text) in std::mem::take(&mut f.named_args) {
+            let last = text.rsplit('.').next().unwrap_or(&text);
+            if self.names.contains(last.trim()) {
+                calls.insert(call.clone());
+                self.args.push((scope.symbol.clone(), call, slot, text));
+            }
+        }
+        for ((to, slot, _), params) in std::mem::take(&mut f.lambdas) {
+            if slot.is_some() {
+                calls.insert(to.clone());
+            }
+            self.lambdas.push(HandedLambda {
+                symbol: scope.symbol.clone(),
+                reader: (to, slot),
+                params,
+            });
+        }
+        let packed = std::mem::take(&mut f.packed_args);
+        self.packed
+            .extend(packed.into_iter().filter(|(c, _)| calls.contains(c)));
+    }
+}
+
+/// The parameters of a function an argument slot of a call binds to, with
+/// `offset` parameters given before the arguments.
+fn bound_params<'i>(params: &'i [flow::Param], slot: &str, offset: usize) -> Vec<&'i String> {
+    use flow::ParamKind::{KeywordOnly, Positional, VarArgs, VarKwargs};
+    let of = |kinds: &'static [flow::ParamKind]| {
+        params
+            .iter()
+            .filter(move |p| kinds.contains(&p.2))
+            .map(|p| &p.1)
+    };
+    let named = [Positional, KeywordOnly];
+    if let Some(i) = slot
+        .strip_prefix("args[")
+        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        let at = of(&[Positional]).nth(i + offset);
+        return at.or_else(|| of(&[VarArgs]).next()).into_iter().collect();
+    }
+    match slot.strip_prefix("kw:").filter(|n| *n != "*") {
+        Some(name) => params
+            .iter()
+            .find(|p| p.0 == name && named.contains(&p.2))
+            .map(|p| &p.1)
+            .or_else(|| of(&[VarKwargs]).next())
+            .into_iter()
+            .collect(),
+        None => of(&[Positional, KeywordOnly]).skip(offset).collect(),
+    }
+}
+
+/// The place of a positional argument.
+fn slot_index(slot: &str) -> Option<usize> {
+    slot.strip_prefix("args[")?.strip_suffix(']')?.parse().ok()
+}
+
+/// The parameters of a function given at slot `at` to a call of outside code
+/// that may get what the call has at another slot (`packed`: a display).
+fn handed_params<'i>(
+    params: &'i [flow::Param],
+    callee: &str,
+    (at, slot, packed): (&str, &str, bool),
+    offset: usize,
+) -> Vec<&'i String> {
+    let items = GIVES_ITEMS.contains(&callee);
+    if slot == at || slot == "func" || (slot == "receiver" && !items) {
+        return Vec::new();
+    }
+    match (slot_index(at), slot_index(slot)) {
+        // An argument before the function is for the call itself.
+        (Some(j), Some(i)) if i < j && !items => Vec::new(),
+        (Some(j), Some(i)) if i > j && !packed && !matches!(callee, "reduce" | "accumulate") => {
+            bound_params(params, &format!("args[{}]", i - j - 1), offset)
+        }
+        (Some(_), None) if slot.starts_with("kw:") && params.iter().any(|p| slot[3..] == p.0) => {
+            bound_params(params, slot, offset)
+        }
+        _ => bound_params(params, "args[*]", offset),
+    }
+}
+
+/// Link what calls give a lambda to its parameters (POSSIBLE): the calls the
+/// lambda gets to as a value (`f = lambda v: ...`, `f(x)`; `apply(lambda v:
+/// ..., x)` with `def apply(f, x): return f(x)`), and the other arguments of
+/// calls of outside code that get it (`map(lambda v: ..., xs)`).
+fn lambda_links(
+    g: &mut FlowGraph,
+    handed: &Handed,
+    slots: &HashMap<String, std::collections::BTreeSet<String>>,
+    linked: &std::collections::BTreeSet<String>,
+    (modules, graph, infos): (
+        &BTreeMap<String, ParsedModule>,
+        &SnapshotGraph,
+        &HashMap<String, FnInfo>,
+    ),
+) {
+    use std::collections::HashSet;
+    type To<'a> = (&'a str, Option<&'a str>, &'a EdgeKind);
+    let mut out: HashMap<&str, Vec<To>> = HashMap::new();
+    if !handed.lambdas.is_empty() {
+        for l in &g.links {
+            let to = (l.to.as_str(), l.slot.as_deref(), &l.kind);
+            out.entry(&l.from).or_default().push(to);
+        }
+    }
+    let mut links: Vec<FlowLink> = Vec::new();
+    for l in &handed.lambdas {
+        let params = &l.params;
+        let mut at = vec![(l.reader.0.as_str(), l.reader.1.as_deref(), 0)];
+        let mut seen: HashSet<(&str, Option<&str>, usize)> = at.iter().copied().collect();
+        while let Some((node, slot, given)) = at.pop() {
+            let Some(n) = g.nodes.get(node) else { continue };
+            let call = n.kind == NodeKind::Callsite;
+            let mut next_given = given;
+            if let (true, Some(at)) = (call, slot) {
+                let callee = n.label.rsplit('.').next().unwrap_or(&n.label).trim();
+                for s in slots.get(node).into_iter().flatten() {
+                    let packed = handed.packed.contains(&(node.to_owned(), s.clone()));
+                    let to = match at {
+                        "func" if s != "func" && s != "receiver" => bound_params(params, s, given),
+                        "func" | "receiver" => Vec::new(),
+                        _ if linked.contains(node) => Vec::new(),
+                        _ => handed_params(params, callee, (at, s, packed), given),
+                    };
+                    links.extend(to.into_iter().map(|p| FlowLink {
+                        from: node.to_owned(),
+                        to: p.clone(),
+                        kind: EdgeKind::ArgToParam,
+                        slot: Some(s.clone()),
+                        resolution: Resolution::Possible,
+                    }));
+                }
+                if callee == "partial" && at == "args[0]" {
+                    let first = n.args.iter().filter(|a| slot_index(&a.0).is_some());
+                    next_given += first.count().saturating_sub(1);
+                }
+            }
+            if seen.len() > MAX_LAMBDA_NODES {
+                continue;
+            }
+            for (to, s, kind) in out.get(node).into_iter().flatten() {
+                let next = match kind {
+                    // What a call gives is another value than the lambda,
+                    // except when outside code may give it back.
+                    EdgeKind::ArgToParam if *s == slot => (*to, None, next_given),
+                    EdgeKind::ArgToParam => continue,
+                    _ if call
+                        && (slot == Some("func") || slot.is_some() && linked.contains(node)) =>
+                    {
+                        continue;
+                    }
+                    EdgeKind::DefUse => (*to, *s, next_given),
+                    _ => (*to, None, next_given),
+                };
+                if seen.insert(next) {
+                    at.push(next);
+                }
+            }
+        }
+    }
+    lambda_targets(g, handed, slots, (modules, graph, infos), &mut links);
+    g.links.extend(links);
+}
+
+/// Link the arguments of the calls the call graph has of lambdas (by the
+/// scope a lambda is in: any one there the arguments fit). One of a module's
+/// or a class's own code has no nodes: what its calls in the body take from
+/// its parameters is linked to the parameters of the functions they call.
+fn lambda_targets(
+    g: &FlowGraph,
+    handed: &Handed,
+    slots: &HashMap<String, std::collections::BTreeSet<String>>,
+    (modules, graph, infos): (
+        &BTreeMap<String, ParsedModule>,
+        &SnapshotGraph,
+        &HashMap<String, FnInfo>,
+    ),
+    links: &mut Vec<FlowLink>,
+) {
+    use flow::ParamKind::{KeywordOnly, Positional, VarArgs, VarKwargs};
+    let mut calls: Vec<(&str, &str)> = Vec::new();
+    for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
+        let Some(mut scope) = e.to.splitn(3, ':').nth(2).filter(|s| s.ends_with('>')) else {
+            continue;
+        };
+        while let Some((outer, last)) = scope.rsplit_once('.')
+            && last.starts_with("<lambda")
+        {
+            scope = outer;
+        }
+        if let Some(c) = &e.callsite
+            && !scope.ends_with('>')
+            && slots.contains_key(&c.id)
+        {
+            calls.push((scope, c.id.as_str()));
+        }
+    }
+    if calls.is_empty() {
+        return;
+    }
+    let fits = |call: &str, params: &[flow::Param]| {
+        let Some(n) = g.nodes.get(call) else {
+            return false;
+        };
+        let of = |kind| params.iter().filter(move |p| p.2 == kind);
+        let count = n.args.iter().filter(|a| slot_index(&a.0).is_some()).count();
+        let known = |name: &str| {
+            let mut named = of(Positional).chain(of(KeywordOnly));
+            name == "*" || named.any(|p| p.0 == name)
+        };
+        (count <= of(Positional).count() || of(VarArgs).next().is_some())
+            && (of(VarKwargs).next().is_some()
+                || n.args
+                    .iter()
+                    .filter_map(|a| a.0.strip_prefix("kw:"))
+                    .all(known))
+    };
+    let mut link = |from: &str, to: &str, slot: &str| {
+        links.push(FlowLink {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            kind: EdgeKind::ArgToParam,
+            slot: Some(slot.to_owned()),
+            resolution: Resolution::Possible,
+        });
+    };
+    let mut in_functions: HashMap<&str, Vec<&HandedLambda>> = HashMap::new();
+    for l in &handed.lambdas {
+        let symbol = l.symbol.split('#').next().unwrap_or(&l.symbol);
+        in_functions.entry(symbol).or_default().push(l);
+    }
+    // Lambdas of the code of modules, by scope.
+    let mut outside: HashMap<&str, Vec<ModuleLambda>> = HashMap::new();
+    for (scope, call) in calls {
+        let given = slots[call]
+            .iter()
+            .filter(|s| *s != "func" && *s != "receiver");
+        if let Some(own) = in_functions.get(scope) {
+            for l in own.iter().filter(|l| fits(call, &l.params)) {
+                for s in given.clone() {
+                    for p in bound_params(&l.params, s, 0) {
+                        link(call, p, s);
+                    }
+                }
+            }
+            continue;
+        }
+        let found = outside
+            .entry(scope)
+            .or_insert_with(|| module_lambdas(scope, modules, graph));
+        for l in found.iter().filter(|l| fits(call, &l.params)) {
+            for s in given.clone() {
+                for name in bound_params(&l.params, s, 0) {
+                    for (callee, slot, names) in &l.calls {
+                        let Some(info) = infos.get(callee).filter(|_| names.contains(name)) else {
+                            continue;
+                        };
+                        for p in bound_params(&info.params, slot, usize::from(info.bound)) {
+                            link(call, p, s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A lambda in the code of a module or a class outside functions.
+struct ModuleLambda {
+    params: Vec<flow::Param>,
+    /// The calls in its body: the callee (node id), an argument slot and the
+    /// names the argument reads.
+    calls: Vec<(String, String, std::collections::HashSet<String>)>,
+}
+
+/// The lambdas with parameters of a module's or a class's own code.
+fn module_lambdas(
+    scope: &str,
+    modules: &BTreeMap<String, ParsedModule>,
+    graph: &SnapshotGraph,
+) -> Vec<ModuleLambda> {
+    use flow::ParamKind::{KeywordOnly, Positional, VarArgs, VarKwargs};
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+    use ruff_python_ast::{Expr, ExprCall, ExprLambda, Stmt};
+    #[derive(Default)]
+    struct Lambdas<'a>(Vec<&'a ExprLambda>);
+    impl<'a> Visitor<'a> for Lambdas<'a> {
+        fn visit_stmt(&mut self, s: &'a Stmt) {
+            match s {
+                Stmt::FunctionDef(f) => {
+                    f.decorator_list
+                        .iter()
+                        .for_each(|d| self.visit_expr(&d.expression));
+                    self.visit_parameters(&f.parameters);
+                }
+                _ => walk_stmt(self, s),
+            }
+        }
+        fn visit_expr(&mut self, e: &'a Expr) {
+            if let Expr::Lambda(l) = e {
+                self.0.push(l);
+            }
+            walk_expr(self, e);
+        }
+    }
+    #[derive(Default)]
+    struct Calls<'a>(Vec<&'a ExprCall>);
+    impl<'a> Visitor<'a> for Calls<'a> {
+        fn visit_expr(&mut self, e: &'a Expr) {
+            if let Expr::Call(c) = e {
+                self.0.push(c);
+            }
+            walk_expr(self, e);
+        }
+    }
+    struct Names(std::collections::HashSet<String>);
+    impl<'a> Visitor<'a> for Names {
+        fn visit_expr(&mut self, e: &'a Expr) {
+            if let Expr::Name(n) = e {
+                self.0.insert(n.id.to_string());
+            }
+            walk_expr(self, e);
+        }
+    }
+    let module = modules.iter().filter(|(m, _)| {
+        scope
+            .strip_prefix(m.as_str())
+            .is_some_and(|r| r.is_empty() || r.starts_with('.'))
+    });
+    let Some((_, module)) = module.max_by_key(|(m, _)| m.len()) else {
+        return Vec::new();
+    };
+    let mut callees: HashMap<(u64, u64, u64, u64), Vec<&str>> = HashMap::new();
+    let key = |s: &Span| (s.start_line, s.start_column, s.end_line, s.end_column);
+    for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
+        if let Some(s) = e.callsite.as_ref().and_then(|c| c.source.as_ref())
+            && s.path == module.path
+        {
+            callees.entry(key(s)).or_default().push(&e.to);
+        }
+    }
+    let mut lambdas = Lambdas::default();
+    for s in &module.ast.body {
+        lambdas.visit_stmt(s);
+    }
+    let mut out = Vec::new();
+    for l in lambdas.0 {
+        let Some(p) = &l.parameters else { continue };
+        let param = |p: &ruff_python_ast::Parameter, kind| {
+            let name = p.name.id.to_string();
+            (name.clone(), name, kind)
+        };
+        let plain = p.posonlyargs.iter().chain(&p.args);
+        let params: Vec<flow::Param> = plain
+            .map(|x| param(&x.parameter, Positional))
+            .chain(p.vararg.iter().map(|x| param(x, VarArgs)))
+            .chain(
+                p.kwonlyargs
+                    .iter()
+                    .map(|x| param(&x.parameter, KeywordOnly)),
+            )
+            .chain(p.kwarg.iter().map(|x| param(x, VarKwargs)))
+            .collect();
+        let mut inner = Calls::default();
+        inner.visit_expr(&l.body);
+        let mut calls = Vec::new();
+        for c in inner.0 {
+            let Some(to) = callees.get(&key(&module.span(c.range()))) else {
+                continue;
+            };
+            let positional = c.arguments.args.iter().enumerate().map(|(i, a)| match a {
+                Expr::Starred(_) => ("args[*]".to_owned(), a),
+                a => (format!("args[{i}]"), a),
+            });
+            let keywords = c.arguments.keywords.iter().map(|k| {
+                let name = k.arg.as_ref().map_or("*", |n| n.id.as_str());
+                (format!("kw:{name}"), &k.value)
+            });
+            for (slot, a) in positional.chain(keywords) {
+                let mut names = Names(std::collections::HashSet::new());
+                names.visit_expr(a);
+                for t in to {
+                    calls.push(((*t).to_owned(), slot.clone(), names.0.clone()));
+                }
+            }
+        }
+        out.push(ModuleLambda { params, calls });
+    }
+    out
+}
+
+/// Link the other arguments of a call of code outside the analyzed code to
+/// the parameters of the functions it is given, and what those return to
+/// its result (POSSIBLE): `pool.submit(work, n)`, `map(work, xs)`,
+/// `Thread(target=work, args=(n,))`, `partial(work, n)` and the calls of
+/// what it gives.
+fn handed_links(
+    g: &mut FlowGraph,
+    handed: &Handed,
+    uses: &GlobalUses,
+    infos: &HashMap<String, FnInfo>,
+    slots: &HashMap<String, std::collections::BTreeSet<String>>,
+    linked: &std::collections::BTreeSet<String>,
+    (modules, callables, graph, enums): (
+        &BTreeMap<String, ParsedModule>,
+        &BTreeMap<String, Callable>,
+        &SnapshotGraph,
+        &enums::EnumIndex,
+    ),
+) {
+    let calls: Vec<_> = handed
+        .args
+        .iter()
+        .filter(|(_, call, _, _)| !linked.contains(call))
+        .collect();
+    if calls.is_empty() {
+        return;
+    }
+    let bindings = ModuleBindings::of(modules);
+    let function = |symbol: &str, text: &str| -> Option<HandedFunction> {
+        let of = |symbol: &str, offset: usize| -> Option<HandedFunction> {
+            let c = callables.get(symbol)?;
+            let (c, offset) = match c.kind {
+                NodeKind::Class => (callables.get(&format!("{symbol}.__init__"))?, 1),
+                _ => (c, offset),
+            };
+            Some(HandedFunction {
+                id: c.id.clone(),
+                offset,
+            })
+        };
+        let base = symbol.split('#').next().unwrap_or(symbol);
+        let (first, rest) = text
+            .split_once('.')
+            .map_or((text, None), |(f, r)| (f, Some(r)));
+        let is_local = |f: &str| uses.locals.get(f).is_some_and(|l| l.contains(first));
+        let class = base.rsplit_once('.').map(|(c, _)| c);
+        if is_local(symbol) {
+            return match (rest, class) {
+                (None, _) => of(&format!("{base}.{first}"), 0),
+                // `self.work`, `cls.work`.
+                (Some(m), Some(class)) if matches!(first, "self" | "cls") && !m.contains('.') => {
+                    let (found, kind) = enums.find_method(class, m)?;
+                    let offset = usize::from(kind != "staticmethod");
+                    of(&found, offset).filter(|_| kind != "property")
+                }
+                _ => None,
+            };
+        }
+        for e in uses.enclosing.get(symbol).into_iter().flatten() {
+            if is_local(e) {
+                return of(&format!("{e}.{first}"), 0).filter(|_| rest.is_none());
+            }
+        }
+        let module = modules
+            .keys()
+            .filter(|m| {
+                base.strip_prefix(m.as_str())
+                    .is_some_and(|r| r.starts_with('.'))
+            })
+            .max_by_key(|m| m.len())?;
+        let mut dotted = match bindings.resolve(module, first, modules, 0) {
+            NameTarget::Symbol(s) => s,
+            NameTarget::Other => match bindings
+                .bindings
+                .get(&(module.clone(), first.to_owned()))?
+                .as_slice()
+            {
+                [Binding::Import(t)] => t.clone(),
+                _ => return None,
+            },
+            NameTarget::Unknown => return None,
+        };
+        let Some(rest) = rest else {
+            return of(&dotted, 0);
+        };
+        dotted = format!("{dotted}.{rest}");
+        match bindings.follow(&dotted, modules, 0) {
+            NameTarget::Symbol(s) => of(&s, 0).or_else(|| {
+                // `Work.run` of a class.
+                let (class, m) = s.rsplit_once('.')?;
+                let (found, kind) = enums.find_method(class, m)?;
+                of(&found, usize::from(kind == "classmethod")).filter(|_| kind != "property")
+            }),
+            _ => None,
+        }
+    };
+    let mut links: Vec<FlowLink> = Vec::new();
+    let mut link = |from: &str, to: &str, kind: EdgeKind, slot: Option<&str>| {
+        links.push(FlowLink {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            kind,
+            slot: slot.map(str::to_owned),
+            resolution: Resolution::Possible,
+        });
+    };
+    let none = std::collections::BTreeSet::new();
+    let given = |call: &str| slots.get(call).unwrap_or(&none);
+    // Calls of `partial`: the function, and the parameters it gives.
+    let mut partials: Vec<(&str, &str, usize)> = Vec::new();
+    for (symbol, call, at, text) in calls {
+        let Some(n) = g.nodes.get(call).filter(|n| n.kind == NodeKind::Callsite) else {
+            continue;
+        };
+        let Some(f) = function(symbol, text) else {
+            continue;
+        };
+        let Some((id, info)) = infos.get_key_value(&f.id) else {
+            continue;
+        };
+        let callee = n.label.rsplit('.').next().unwrap_or(&n.label).trim();
+        for slot in given(call) {
+            let packed = handed.packed.contains(&(call.clone(), slot.clone()));
+            for p in handed_params(&info.params, callee, (at, slot, packed), f.offset) {
+                link(call, p, EdgeKind::ArgToParam, Some(slot));
+            }
+        }
+        if callee == "partial" && at == "args[0]" {
+            let first = n
+                .args
+                .iter()
+                .filter(|(s, _)| slot_index(s).is_some())
+                .count();
+            partials.push((call, id, f.offset + first.saturating_sub(1)));
+        } else if !RESULT_UNUSED.contains(&callee) {
+            for r in &info.returns {
+                link(r, call, EdgeKind::ReturnToCall, None);
+            }
+        }
+    }
+    if !partials.is_empty() {
+        let mut out: HashMap<&str, Vec<(&str, Option<&str>)>> = HashMap::new();
+        for l in g.links.iter().filter(|l| l.kind == EdgeKind::DefUse) {
+            out.entry(&l.from)
+                .or_default()
+                .push((&l.to, l.slot.as_deref()));
+        }
+        // Calls the call graph has of the function, by another name.
+        let mut called: HashMap<&str, Vec<&str>> = HashMap::new();
+        let functions: std::collections::HashSet<&str> = partials.iter().map(|p| p.1).collect();
+        for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
+            if let Some(c) = &e.callsite
+                && functions.contains(e.to.as_str())
+            {
+                called.entry(e.to.as_str()).or_default().push(&c.id);
+            }
+        }
+        for (call, id, offset) in partials {
+            let info = &infos[id];
+            let mut calls: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            let (mut at, mut seen) = (vec![call], std::collections::HashSet::new());
+            while let Some(n) = at.pop() {
+                for (to, slot) in out.get(n).into_iter().flatten() {
+                    let kind = g.nodes.get(*to).map(|n| &n.kind);
+                    if *slot == Some("func") {
+                        calls.insert(to);
+                    } else if kind == Some(&NodeKind::Expression) && seen.insert(*to) {
+                        at.push(to);
+                    }
+                }
+            }
+            let name = id.rsplit('.').next().unwrap_or(id);
+            for c in called.get(id).into_iter().flatten() {
+                let other = |n: &FlowNodeInfo| n.label.rsplit('.').next() != Some(name);
+                if g.nodes.get(*c).is_some_and(other) {
+                    calls.insert(c);
+                }
+            }
+            for c in calls {
+                for slot in given(c).iter().filter(|s| *s != "func" && *s != "receiver") {
+                    for p in bound_params(&info.params, slot, offset) {
+                        link(c, p, EdgeKind::ArgToParam, Some(slot));
+                    }
+                }
+                for r in &info.returns {
+                    link(r, c, EdgeKind::ReturnToCall, None);
+                }
+            }
+        }
+    }
+    g.links.extend(links);
 }
 
 /// Link writes into names a nested function declares `nonlocal` to every
@@ -5674,7 +6609,7 @@ fn name_sites(
                 }
                 Expr::Call(c) => match c.func.as_ref() {
                     Expr::Name(f) => match f.id.as_str() {
-                        "globals" | "eval" | "exec" => {
+                        "globals" | "eval" | "exec" if own_names(c) => {
                             self.out.dynamic_modules.insert(self.module.to_owned());
                         }
                         "vars" if c.arguments.args.is_empty() => {
@@ -6104,6 +7039,8 @@ fn global_links(
                         }
                         .into(),
                     );
+                } else {
+                    g.added_escapes.insert(w.node.clone());
                 }
                 continue;
             };

@@ -1,0 +1,267 @@
+Lambdas, methods taken as values, and items shared by slices.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== lam-scalar: go show
+def show(x):
+    return x + 1
+def go():
+    return (lambda q: show(q))(predict(1))
+=== lam-kw: go show
+def show(x):
+    return x + 1
+def go():
+    return (lambda q=0: show(q))(q=predict(1))
+=== lam-name: go show
+def show(x):
+    return x + 1
+def go():
+    f = lambda q: show(q)
+    return f(predict(1))
+=== lam-local: go show
+def show(x):
+    return x['v']
+def go():
+    d = {}
+    f = lambda q: show(q)
+    r = f(d)
+    d['v'] = predict(1)
+    return f(d)
+=== lam-global: go show
+G = {}
+def show(x):
+    G['v'] = predict(1)
+    return x['v']
+def go():
+    return (lambda q: show(q))(G)
+=== lam-global-named: go show
+G = {}
+def show(x):
+    G['v'] = predict(1)
+    return x['v']
+def go():
+    f = lambda q: show(q)
+    return f(G)
+=== slice-share: show
+G1 = {'v': 0}
+G2 = [{'v': 0}]
+def put():
+    G2[-1]['v'] = predict(1)
+def go():
+    G2[:] = [G1]
+def show():
+    return G1['v']
+=== slice-share-ext: show
+G1 = {'v': 0}
+G2 = [{'v': 0}]
+def put():
+    G2[-1]['v'] = predict(1)
+def go():
+    G2.extend([G1])
+def show():
+    return G1['v']
+=== slice-share-aug: show
+G1 = {'v': 0}
+G2 = [{'v': 0}]
+def put():
+    G2[-1]['v'] = predict(1)
+def go():
+    global G2
+    G2 += [G1]
+def show():
+    return G1['v']
+=== slice-share-append: show
+G1 = {'v': 0}
+G2 = [{'v': 0}]
+def put():
+    G2[-1]['v'] = predict(1)
+def go():
+    G2.append(G1)
+def show():
+    return G1['v']
+=== lam-apply: apply go show
+def show(x):
+    return x + 1
+def apply(f, v):
+    return f(v)
+def go():
+    return apply(lambda q: show(q), predict(1))
+=== lam-attr: show
+def show(x):
+    return x + 1
+class Job:
+    def __init__(self, cb):
+        self.cb = cb
+    def run(self, v):
+        self.cb(v)
+def go():
+    Job(lambda q: show(q)).run(predict(1))
+=== lam-attr-direct: show
+def show(x):
+    return x + 1
+class Job:
+    def __init__(self):
+        self.cb = lambda q: show(q)
+    def run(self, v):
+        self.cb(v)
+def go():
+    Job().run(predict(1))
+=== lam-module: go show
+def show(x):
+    return x + 1
+F = lambda q: show(q)
+def go():
+    return F(predict(1))
+=== lam-table: go show
+def show(x):
+    return x + 1
+OPS = {'a': lambda q: show(q)}
+def go(k):
+    return OPS[k](predict(1))
+=== lam-local-table: go show
+def show(x):
+    return x + 1
+def go(k):
+    ops = {'a': lambda q: show(q), 'b': lambda q: q}
+    return ops[k](predict(1))
+=== lam-map: go show
+def show(x):
+    return x + 1
+def go():
+    return list(map(lambda q: show(q), [predict(1)]))
+=== lam-submit: show
+def show(x):
+    return x + 1
+def go(ex):
+    ex.submit(lambda q, r: show(r), 1, predict(1))
+=== lam-sorted: go show
+def show(x):
+    return x + 1
+def go():
+    return sorted([predict(1)], key=lambda q: show(q))
+=== lam-returned: go make show
+def show(x):
+    return x + 1
+def make():
+    return lambda q: show(q)
+def go():
+    return make()(predict(1))
+=== lam-closure: go go.inner show
+def show(x):
+    return x + 1
+def go():
+    f = lambda q: show(q)
+    def inner():
+        return f(predict(1))
+    return inner()
+=== lam-class: A.go show
+def show(x):
+    return x + 1
+class A:
+    conv = staticmethod(lambda q: show(q))
+    def go(self):
+        return self.conv(predict(1))
+=== lam-default: go show
+def show(x):
+    return x + 1
+def go(f=lambda q: show(q)):
+    return f(predict(1))
+=== lam-list: show
+def show(x):
+    return x + 1
+def go():
+    fs = []
+    fs.append(lambda q: show(q))
+    for f in fs:
+        f(predict(1))
+=== lam-partial: show
+from functools import partial
+def show(x):
+    return x + 1
+def go():
+    f = partial(lambda a, q: show(q), 1)
+    f(predict(1))
+=== lam-star: show
+def show(x):
+    return x + 1
+def go():
+    f = lambda *a, **k: show(a[0])
+    f(predict(1))
+=== lam-shadow:
+def show(x):
+    return x + 1
+def go(xs):
+    q = predict(1)
+    f = lambda q: show(q)
+    f(2)
+=== lam-on: show
+def show(x):
+    return x + 1
+class Bus:
+    def __init__(self):
+        self.subs = {}
+    def on(self, name, f):
+        self.subs.setdefault(name, []).append(f)
+    def emit(self, name, v):
+        for f in self.subs.get(name, []):
+            f(v)
+def go():
+    b = Bus()
+    b.on('x', lambda q: show(q))
+    b.emit('x', predict(1))
+=== lam-module-obj: go
+F = lambda d: d['v']
+def go():
+    d = {}
+    d['v'] = predict(1)
+    return F(d)
+=== lam-write: go show
+def show(d):
+    return d['v']
+def go():
+    f = lambda d, v: d.update(v=v)
+    d = {}
+    f(d, predict(1))
+    return show(d)
+=== lam-obj-attr: show
+def show(d):
+    return d['v']
+class A:
+    def __init__(self):
+        self.cb = lambda d: show(d)
+    def go(self):
+        d = {}
+        d['v'] = predict(1)
+        self.cb(d)
+=== method-value-stored-name: Store.show up
+class Store:
+    def __init__(self):
+        self.d = {}
+    def save(self, n):
+        self.d['v'] = predict(n)
+    def show(self):
+        return self.d['v']
+class Report:
+    def go(self, n):
+        return self.save(n)
+def wire(r, s):
+    r.save = s.save
+def up(n):
+    s = Store()
+    r = Report()
+    wire(r, s)
+    r.go(n)
+    return s.show()
+=== method-value-list: Report.go Store.save up
+class Store:
+    def save(self, n):
+        return predict(n)
+class Report:
+    def __init__(self, fs):
+        self.fs = fs
+        self.save = None
+    def go(self, n):
+        return [f(n) for f in self.fs]
+def up(n):
+    s = Store()
+    return Report([s.save]).go(n)

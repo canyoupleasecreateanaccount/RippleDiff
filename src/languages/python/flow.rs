@@ -81,7 +81,7 @@ pub struct FunctionFlow {
     pub edges: BTreeSet<FlowEdge>,
     /// Parameters in binding order: positional-only, positional, *args,
     /// keyword-only, **kwargs. (name, node id, kind)
-    pub params: Vec<(String, String, ParamKind)>,
+    pub params: Vec<Param>,
     pub incomplete: BTreeSet<String>,
     pub approximations: BTreeSet<String>,
     /// Value nodes written to an attribute or item: a value that reaches
@@ -109,6 +109,14 @@ pub struct FunctionFlow {
     /// (`d.append(v)`): one that cannot be followed back is no escape, as
     /// such a call on any other object is not.
     pub added_writes: BTreeSet<String>,
+    /// Values a method adds to an object the builder does not follow
+    /// (`rows[0].append(v)`): see `FlowGraph::added_escapes`.
+    pub added_escapes: BTreeSet<String>,
+    /// The parameters of lambdas, by what reads the lambda (a call node with
+    /// the argument slot, or a value node) and its offset.
+    pub lambdas: BTreeMap<(String, Option<String>, u32), Vec<Param>>,
+    /// See `FlowGraph::raised`.
+    pub raised: BTreeSet<String>,
     /// Arguments (call node, slot) that are the name of an object no other
     /// code holds a reference to before the call: a container the function
     /// made, or the object a parameter gives (with the parameter node); or
@@ -156,6 +164,19 @@ pub struct FunctionFlow {
     /// it and in the functions nested there, when all are known (see
     /// `nonlocal_links` in the adapter); an escape otherwise.
     pub nonlocal_writes: Vec<(String, String)>,
+    /// Names of the function that code nested in it uses, with every node
+    /// that gives one its value: they flow to the reads there (see
+    /// `closure_links` in the adapter).
+    pub captured_defs: BTreeMap<String, BTreeSet<String>>,
+    /// Arguments that are a name or an attribute (`pool.submit(work, n)`),
+    /// as written, by (call node, slot): some name functions the call hands
+    /// the other arguments to (see `handed_links` in the adapter).
+    pub named_args: BTreeMap<(String, String), String>,
+    /// Arguments that are a display (`args=(a, b)`): (call node, slot).
+    pub packed_args: BTreeSet<(String, String)>,
+    /// Edges into parameters of functions nested in this one, from what
+    /// their defaults read.
+    pub nested_defaults: Vec<(String, String)>,
     /// Reads of the names functions nested in this one declare `nonlocal`,
     /// and of the names this one declares `nonlocal`.
     pub closure_reads: Vec<GlobalRead>,
@@ -296,6 +317,9 @@ pub enum ParamKind {
     KeywordOnly,
     VarKwargs,
 }
+
+/// A parameter: name, node id, kind.
+pub type Param = (String, String, ParamKind);
 
 type State = BTreeMap<String, BTreeSet<String>>;
 
@@ -1077,6 +1101,15 @@ pub(super) fn is_literal(e: &Expr) -> bool {
     }
 }
 
+/// `x`, `x.y`, `x.y.z`.
+fn dotted(e: &Expr) -> bool {
+    match e {
+        Expr::Name(_) => true,
+        Expr::Attribute(a) => dotted(&a.value),
+        _ => false,
+    }
+}
+
 /// Names used in nested functions, classes and lambdas: a reference to the
 /// object such a name holds may be kept by the closure.
 fn captured_names(body: &[Stmt]) -> BTreeSet<String> {
@@ -1390,6 +1423,8 @@ struct Builder<'a> {
     /// Values that escape for another reason than a container given only
     /// to calls (see `FunctionFlow::kept_escapes`).
     other_escapes: std::collections::HashSet<String>,
+    /// The call a statement is (`rows.append(v)`), while it is read.
+    adding: Option<TextRange>,
     /// Record the uses of names and the targets written to (see
     /// `build_recorded`).
     record: bool,
@@ -1617,6 +1652,10 @@ impl<'a> Builder<'a> {
                         .map_or("kw:*".to_owned(), |n| format!("kw:{}", n.id));
                     arg_spans.push((slot, self.module.span(k.value.range())));
                 }
+                self.note_named_args(call, &id);
+                if self.adding != Some(expr.range()) {
+                    self.added_elsewhere(call, expr, state);
+                }
                 if let Some(n) = self.flow.nodes.get_mut(&id) {
                     n.args = arg_spans;
                 }
@@ -1730,6 +1769,33 @@ impl<'a> Builder<'a> {
                     self.def_use(&id, c, slot);
                 }
             }
+            // What a generator yields is what its caller gets.
+            Expr::Yield(_) | Expr::YieldFrom(_) => {
+                let is_yield = |n: AnyNodeRef<'_>| {
+                    matches!(n, AnyNodeRef::ExprYield(_) | AnyNodeRef::ExprYieldFrom(_))
+                };
+                let path = self.path(expr.range(), &is_yield);
+                let key = hash_of(ComparableExpr::from(expr));
+                let range = expr.range();
+                let id = self.node(
+                    FlowKind::Return,
+                    "ret",
+                    path,
+                    range,
+                    "yield".into(),
+                    key,
+                    false,
+                );
+                match expr {
+                    Expr::Yield(y) => {
+                        if let Some(v) = &y.value {
+                            self.uses(v, Some(&id), None, state);
+                        }
+                    }
+                    Expr::YieldFrom(y) => self.uses(&y.value, Some(&id), None, state),
+                    _ => {}
+                }
+            }
             Expr::Attribute(a) if a.ctx == ExprContext::Load => {
                 self.flow.attr_reads.insert(AttrRead {
                     attr: a.attr.to_string(),
@@ -1740,6 +1806,10 @@ impl<'a> Builder<'a> {
                     receiver: self.receiver_class(&a.value, state),
                 });
                 self.uses(&a.value, consumer, slot, state);
+            }
+            Expr::Lambda(l) if l.parameters.is_some() => {
+                self.flow.incomplete.insert(APPROXIMATED.into());
+                self.lambda(l, consumer, slot, state);
             }
             Expr::Lambda(_)
             | Expr::ListComp(_)
@@ -1773,6 +1843,68 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+    }
+
+    /// A lambda with parameters: what its body reads goes to what reads the
+    /// lambda, and the parameters get what its calls give them (see
+    /// `lambda_links` in the adapter).
+    fn lambda(
+        &mut self,
+        l: &ruff_python_ast::ExprLambda,
+        consumer: Option<&str>,
+        slot: Option<String>,
+        state: &State,
+    ) {
+        let mut within = state.clone();
+        let mut params: Vec<Param> = Vec::new();
+        let Some(p) = &l.parameters else { return };
+        let plain = |p: &'_ ruff_python_ast::ParameterWithDefault, kind| {
+            (p.parameter.clone(), p.default.clone(), kind)
+        };
+        let positional = p.posonlyargs.iter().chain(&p.args);
+        let all: Vec<_> = positional
+            .map(|p| plain(p, ParamKind::Positional))
+            .chain(
+                p.vararg
+                    .iter()
+                    .map(|v| ((**v).clone(), None, ParamKind::VarArgs)),
+            )
+            .chain(
+                p.kwonlyargs
+                    .iter()
+                    .map(|p| plain(p, ParamKind::KeywordOnly)),
+            )
+            .chain(
+                p.kwarg
+                    .iter()
+                    .map(|v| ((**v).clone(), None, ParamKind::VarKwargs)),
+            )
+            .collect();
+        for (p, default, kind) in all {
+            let name = p.name.id.to_string();
+            let is_param = |n: AnyNodeRef<'_>| matches!(n, AnyNodeRef::Parameter(_));
+            let path = self.path(p.range(), &is_param);
+            let id = self.node(
+                FlowKind::Expression,
+                "expr",
+                path,
+                p.range(),
+                format!("lambda {name}"),
+                hash_of(&name),
+                false,
+            );
+            if let Some(d) = default {
+                self.uses(&d, Some(&id), None, state);
+            }
+            within.remove(&kept_key(&name));
+            within.insert(name.clone(), BTreeSet::from([id.clone()]));
+            params.push((name, id, kind));
+        }
+        if let Some(c) = consumer {
+            let key = (c.to_owned(), slot.clone(), l.range().start().to_u32());
+            self.flow.lambdas.insert(key, params);
+        }
+        self.uses(&l.body, consumer, slot, &within);
     }
 
     /// Bind the assignment expressions of a statement's own expressions
@@ -1817,6 +1949,73 @@ impl<'a> Builder<'a> {
             hash_of(ComparablePattern::from(pattern)),
             false,
         )
+    }
+
+    /// `x.append(v)` inside an expression, or on an object the builder does
+    /// not follow.
+    fn added_elsewhere(&mut self, c: &ruff_python_ast::ExprCall, at: &Expr, state: &State) {
+        let Expr::Attribute(a) = c.func.as_ref() else {
+            return;
+        };
+        let given = &c.arguments;
+        if !ADDS_ITEMS.contains(&a.attr.as_str()) || given.is_empty() {
+            return;
+        }
+        let w = self.expr_node(at, self.snippet(at.range()));
+        for v in given
+            .args
+            .iter()
+            .chain(given.keywords.iter().map(|k| &k.value))
+        {
+            self.uses(v, Some(&w), None, state);
+        }
+        self.written_by(at, &w);
+        self.flow.added_escapes.insert(w);
+    }
+
+    /// Notes the write a call makes into the object of its method.
+    fn written_by(&mut self, call: &Expr, node: &str) {
+        if self.record {
+            self.flow.written.push((node.to_owned(), call.range()));
+        }
+    }
+
+    /// Arguments that may name a function, and displays (see
+    /// `FunctionFlow::named_args`).
+    fn note_named_args(&mut self, call: &ruff_python_ast::ExprCall, id: &str) {
+        let positional = call.arguments.args.iter().enumerate();
+        let keywords = call.arguments.keywords.iter();
+        let args = positional
+            .map(|(i, a)| (format!("args[{i}]"), a))
+            .chain(keywords.filter_map(|k| Some((format!("kw:{}", k.arg.as_ref()?.id), &k.value))));
+        for (slot, a) in args {
+            let key = (id.to_owned(), slot);
+            match a {
+                Expr::Name(_) | Expr::Attribute(_) if dotted(a) => {
+                    let text = self.module.text[a.range()].to_owned();
+                    self.flow.named_args.insert(key, text);
+                }
+                Expr::Tuple(_) | Expr::List(_) | Expr::Dict(_) => {
+                    self.flow.packed_args.insert(key);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Notes what gives the names used by nested code their values.
+    fn note_captured(&mut self, state: &State) {
+        for name in &self.captured {
+            let Some(defs) = state.get(name) else {
+                continue;
+            };
+            let known = self.flow.captured_defs.entry(name.clone()).or_default();
+            for d in defs {
+                if !known.contains(d) {
+                    known.insert(d.clone());
+                }
+            }
+        }
     }
 
     /// Bind assignment targets to the node that produced the value.
@@ -2544,8 +2743,9 @@ impl<'a> Builder<'a> {
                 self.containers.insert(w.clone(), kind);
             }
             Some(calls) => {
-                // A method that adds items is no escape on any object.
-                if direct && !matches!(at, Expr::Call(_)) {
+                if direct && matches!(at, Expr::Call(_)) {
+                    self.flow.added_escapes.insert(w.clone());
+                } else if direct {
                     self.flow.held_writes.push(HeldWrite {
                         write: w.clone(),
                         values: values.to_vec(),
@@ -2656,6 +2856,7 @@ impl<'a> Builder<'a> {
         for stmt in body {
             let Some(current) = state.clone() else { break };
             let mut s = current;
+            self.note_captured(&s);
             self.bind_walrus(stmt, &mut s);
             // Before the `return` itself counts as keeping the value.
             if let Stmt::Return(r) = stmt {
@@ -2766,9 +2967,10 @@ impl<'a> Builder<'a> {
                     self.bind(&a.target, &id, &mut s);
                 }
                 Stmt::Expr(e) => {
+                    self.adding = Some(e.value.range());
                     self.uses(&e.value, None, None, &s);
-                    // `items.append(value)`: a write into `items`. Followed
-                    // or not, as before it does not make the flow incomplete.
+                    self.adding = None;
+                    // `items.append(value)`: a write into `items`.
                     if let Expr::Call(c) = e.value.as_ref()
                         && let Expr::Attribute(a) = c.func.as_ref()
                         && ADDS_ITEMS.contains(&a.attr.as_str())
@@ -2788,6 +2990,7 @@ impl<'a> Builder<'a> {
                             for r in &reads {
                                 self.uses(r, Some(&w), None, &s);
                             }
+                            self.written_by(&e.value, &w);
                             self.flow.self_writes.push(SelfWrite {
                                 attr,
                                 node: w,
@@ -2798,8 +3001,10 @@ impl<'a> Builder<'a> {
                                 depth,
                                 receiver: self.first_param_class(),
                             });
-                        } else if !self.container_write(&e.value, &a.value, &[], &reads, &mut s)
-                            && let Expr::Name(n) = a.value.as_ref()
+                        } else if self.container_write(&e.value, &a.value, &[], &reads, &mut s) {
+                            let w = self.expr_node(&e.value, self.snippet(e.value.range()));
+                            self.written_by(&e.value, &w);
+                        } else if let Expr::Name(n) = a.value.as_ref()
                             && (self.globals.contains(n.id.as_str())
                                 || (!s.contains_key(n.id.as_str())
                                     && !self.flow.locals.contains(n.id.as_str())
@@ -2810,6 +3015,7 @@ impl<'a> Builder<'a> {
                             for r in &reads {
                                 self.uses(r, Some(&w), None, &s);
                             }
+                            self.written_by(&e.value, &w);
                             self.flow.global_writes.push(GlobalWrite {
                                 name: n.id.to_string(),
                                 node: w,
@@ -2818,6 +3024,8 @@ impl<'a> Builder<'a> {
                                 assigned: false,
                                 depth: 0,
                             });
+                        } else {
+                            self.added_elsewhere(c, &e.value, &s);
                         }
                     }
                 }
@@ -2839,7 +3047,12 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 Stmt::Raise(r) => {
-                    for e in r.exc.iter().chain(r.cause.iter()) {
+                    if let Some(e) = &r.exc {
+                        let id = self.expr_node(e, self.snippet(stmt.range()));
+                        self.uses(e, Some(&id), None, &s);
+                        self.flow.raised.insert(id);
+                    }
+                    if let Some(e) = &r.cause {
                         self.uses(e, None, None, &s);
                     }
                     state = None;
@@ -3058,6 +3271,17 @@ impl<'a> Builder<'a> {
                     for d in &f.decorator_list {
                         self.uses(&d.expression, None, None, &s);
                     }
+                    for p in f.parameters.iter_non_variadic_params() {
+                        if let Some(d) = p.default.as_deref().filter(|d| !d.is_literal_expr()) {
+                            let id = self.expr_node(d, self.snippet(d.range()));
+                            self.uses(d, Some(&id), None, &s);
+                            let param = format!(
+                                "{}:param:{}.{}@args.{}",
+                                self.prefix, self.symbol, f.name.id, p.parameter.name.id
+                            );
+                            self.flow.nested_defaults.push((id, param));
+                        }
+                    }
                     s.remove(f.name.id.as_str());
                 }
                 Stmt::ClassDef(c) => {
@@ -3153,6 +3377,9 @@ impl<'a> Builder<'a> {
             state = Some(s);
         }
         self.guards.truncate(guards_at_entry);
+        if let Some(s) = &state {
+            self.note_captured(s);
+        }
         out.state = state;
         out
     }
@@ -3248,6 +3475,7 @@ fn build_with(
         types: std::collections::HashMap::new(),
         item_alias: std::collections::HashMap::new(),
         other_escapes: std::collections::HashSet::new(),
+        adding: None,
         record,
     };
     b.flow.locals = local_names(def);

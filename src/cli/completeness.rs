@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use ruff_python_ast::{Expr, StmtFunctionDef};
 
 use crate::git;
-use crate::languages::python::{ParsedModule, PythonSnapshot};
+use crate::languages::python::{ParsedModule, PythonSnapshot, lost_track};
 use crate::model::{ChangedSymbol, Diagnostic, EdgeKind, Impact, NodeKind, UnresolvedCall};
 use crate::simulation::explore::is_test_or_example;
 
@@ -21,17 +21,6 @@ use crate::simulation::explore::is_test_or_example;
 pub(super) struct Coverage {
     pub reasons: Vec<String>,
     pub notes: Vec<String>,
-}
-
-/// The causes PyCG gives for a call it followed but could not narrow down
-/// (the value holds too many objects, a computed attribute name, or more
-/// possible targets than RippleDiff follows). Calls on values from outside
-/// the analyzed code or with no known value (a parameter a framework fills)
-/// are not among them.
-fn lost_track(cause: &str) -> bool {
-    cause.starts_with("saturated")
-        || cause.starts_with("computed name")
-        || cause.starts_with("PyCG gave")
 }
 
 /// Whether PyCG knows the called value and all of it comes from outside the
@@ -504,7 +493,7 @@ pub(super) fn fits(snap: &PythonSnapshot, u: &UnresolvedCall, candidate: &str) -
 }
 
 /// Up to five names in backticks.
-fn listed(names: &BTreeSet<String>) -> String {
+pub(super) fn listed(names: &BTreeSet<String>) -> String {
     let mut text: Vec<String> = names.iter().take(5).map(|n| format!("`{n}`")).collect();
     if names.len() > 5 {
         text.push(format!("{} more", names.len() - 5));
@@ -573,6 +562,7 @@ impl Coverage {
         let mut named: BTreeSet<String> = BTreeSet::new();
         let mut named_as: BTreeSet<String> = BTreeSet::new();
         let mut in_changed: BTreeSet<String> = BTreeSet::new();
+        let mut in_changed_tests: BTreeSet<String> = BTreeSet::new();
         let mut outside_in_changed: BTreeSet<String> = BTreeSet::new();
         let mut other: BTreeSet<String> = BTreeSet::new();
         let mut named_out_of_scope: BTreeSet<String> = BTreeSet::new();
@@ -668,7 +658,9 @@ impl Coverage {
                 } else if out_of_scope && !changed_ids.contains(u.caller.as_str()) {
                     named_out_of_scope.insert(id);
                 } else if changed_ids.contains(u.caller.as_str()) {
-                    if lost_track(&u.cause) {
+                    if lost_track(&u.cause) && caller.is_some_and(is_test_or_example) {
+                        in_changed_tests.insert(id);
+                    } else if lost_track(&u.cause) {
                         in_changed.insert(id);
                     } else {
                         outside_in_changed.insert(id);
@@ -692,6 +684,7 @@ impl Coverage {
             &mut named_out_of_scope,
             &mut from_outside,
             &mut in_changed,
+            &mut in_changed_tests,
             &mut outside_in_changed,
             &mut other,
         ] {
@@ -700,8 +693,10 @@ impl Coverage {
         named_out_of_scope
             .retain(|id| !in_changed.contains(id) && !outside_in_changed.contains(id));
         other.retain(|id| !named_out_of_scope.contains(id));
-        outside_in_changed.retain(|id| !in_changed.contains(id));
-        other.retain(|id| !in_changed.contains(id) && !outside_in_changed.contains(id));
+        outside_in_changed.retain(|id| !in_changed.contains(id) && !in_changed_tests.contains(id));
+        for set in [&in_changed, &in_changed_tests, &outside_in_changed] {
+            other.retain(|id| !set.contains(id));
+        }
         if !named.is_empty() {
             reasons.push(format!(
                 "{} call site(s) with unresolved targets use the name of a changed function or of one of its callers ({}): they may be callers the analysis does not know",
@@ -726,6 +721,12 @@ impl Coverage {
             notes.push(format!(
                 "{} call site(s) with unresolved targets use the name of a changed function or of one of its callers in tests, examples, docs or benchmarks, or can only call functions of them; these are outside the analysis scope",
                 named_out_of_scope.len()
+            ));
+        }
+        if !in_changed_tests.is_empty() {
+            notes.push(format!(
+                "{} call site(s) in changed tests, examples, docs or benchmarks have targets PyCG could not narrow down; these are outside the analysis scope",
+                in_changed_tests.len()
             ));
         }
         if !outside_in_changed.is_empty() {

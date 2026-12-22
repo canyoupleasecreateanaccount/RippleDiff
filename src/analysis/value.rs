@@ -8,7 +8,9 @@
 //! is outside the modeled code, the call's result is assumed to possibly
 //! depend on its arguments (POSSIBLE) and the call is marked as a boundary.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::model::{EdgeKind, NodeKind, Resolution, Span};
 
@@ -125,6 +127,11 @@ pub struct FlowGraph {
     /// Why the flow does not follow each of `escapes`, where known.
     #[serde(skip)]
     pub escape_kinds: BTreeMap<String, WriteGap>,
+    /// Values a method adds to an object (`rows.append(v)`) the flow does
+    /// not follow otherwise: a write when the analyzed code holds the
+    /// object, a call of other code when it came from there.
+    #[serde(skip)]
+    pub added_escapes: BTreeSet<String>,
     /// Value nodes written to an attribute that are followed to every read
     /// of an attribute of that name: the object's class is not known, or
     /// code outside the analyzed code may read the attribute too.
@@ -134,6 +141,14 @@ pub struct FlowGraph {
     /// the written object through the analyzed code's references to it.
     #[serde(skip)]
     pub by_reference: BTreeSet<String>,
+    /// Exceptions raised with the values they are made of: where they are
+    /// caught is not followed.
+    #[serde(skip)]
+    pub raised: BTreeSet<String>,
+    /// Functions and classes handed around as values whose calls were not
+    /// all found while `by_reference` was followed.
+    #[serde(skip)]
+    pub calls_missing: BTreeSet<String>,
     /// Nodes that only pass a value on: links through them stand for links
     /// from each of their sources to each of their targets (writes into
     /// attributes to reads of attributes by computed name). Not reached.
@@ -261,16 +276,82 @@ pub fn traverse(g: &FlowGraph, seeds: &[String], max_nodes: usize) -> Traversal 
 /// A graph with its links by the node they leave.
 pub struct Walker<'g> {
     g: &'g FlowGraph,
-    out_edges: HashMap<&'g str, Vec<&'g FlowLink>>,
+    names: Names,
+    /// Links by the number of the node they start at.
+    out: Vec<Vec<Link>>,
+}
+
+/// Numbers for node ids and argument slots: comparing the texts takes most
+/// of the time of a traversal. Slot 0 is none.
+#[derive(Clone, Default)]
+struct Names {
+    ids: HashMap<String, u32>,
+    list: Vec<String>,
+    slots: HashMap<String, u32>,
+}
+
+impl Names {
+    fn node(&mut self, id: &str) -> u32 {
+        if let Some(n) = self.ids.get(id) {
+            return *n;
+        }
+        let n = self.list.len() as u32;
+        self.list.push(id.to_owned());
+        self.ids.insert(id.to_owned(), n);
+        n
+    }
+
+    fn slot(&mut self, slot: Option<&str>) -> u32 {
+        let Some(slot) = slot else {
+            return 0;
+        };
+        if let Some(n) = self.slots.get(slot) {
+            return *n;
+        }
+        let n = self.slots.len() as u32 + 1;
+        self.slots.insert(slot.to_owned(), n);
+        n
+    }
+
+    fn link(&mut self, l: &FlowLink) -> Link {
+        Link {
+            to: self.node(&l.to),
+            slot: self.slot(l.slot.as_deref()),
+            kind: l.kind,
+            resolution: l.resolution,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Link {
+    to: u32,
+    slot: u32,
+    kind: EdgeKind,
+    resolution: Resolution,
 }
 
 impl<'g> Walker<'g> {
     pub fn new(g: &'g FlowGraph) -> Walker<'g> {
-        let mut out_edges: HashMap<&str, Vec<&FlowLink>> = HashMap::new();
-        for l in &g.links {
-            out_edges.entry(l.from.as_str()).or_default().push(l);
+        let mut w = Walker {
+            g,
+            names: Names::default(),
+            out: Vec::new(),
+        };
+        w.add(&g.links);
+        w
+    }
+
+    /// Adds links to those of the graph.
+    pub fn add<'l>(&mut self, links: impl IntoIterator<Item = &'l FlowLink>) {
+        for l in links {
+            let from = self.names.node(&l.from) as usize;
+            let link = self.names.link(l);
+            if self.out.len() <= from {
+                self.out.resize_with(from + 1, Vec::new);
+            }
+            self.out[from].push(link);
         }
-        Walker { g, out_edges }
     }
 
     /// Everything reached from the seeds; `more` gives further links from a
@@ -281,40 +362,76 @@ impl<'g> Walker<'g> {
         max_nodes: usize,
         more: &mut dyn FnMut(&str) -> Vec<FlowLink>,
     ) -> Traversal {
-        let (g, out_edges) = (self.g, &self.out_edges);
-        let mut further: HashMap<String, Vec<FlowLink>> = HashMap::new();
+        struct Node {
+            hub: bool,
+            call: bool,
+            opaque: bool,
+            further: Vec<Link>,
+            reached: Option<Reached>,
+        }
+        let g = self.g;
+        // Names the graph does not have get numbers after its own.
+        let mut added = Names::default();
+        let own = self.names.list.len() as u32;
+        let own_slots = self.names.slots.len() as u32;
+        let node_of = |added: &mut Names, id: &str| match self.names.ids.get(id) {
+            Some(n) => *n,
+            None => own + added.node(id),
+        };
+        let slot_of = |added: &mut Names, slot: Option<&str>| match slot {
+            None => 0,
+            Some(s) => match self.names.slots.get(s) {
+                Some(n) => *n,
+                None => own_slots + added.slot(slot),
+            },
+        };
+        let mut nodes: HashMap<u32, Node> = HashMap::default();
         // State: (node, slot it was entered through). A call entered through an
         // argument slot follows ARG_TO_PARAM for that slot only.
-        let mut seen: BTreeSet<(String, Option<String>)> = BTreeSet::new();
-        let mut reached: BTreeMap<String, Reached> = BTreeMap::new();
-        let mut queue: VecDeque<(String, Option<String>, u32, Resolution)> = VecDeque::new();
-        for s in seeds {
-            queue.push_back((s.clone(), None, 0, Resolution::Resolved));
-        }
+        let mut seen: HashSet<(u32, u32)> = HashSet::default();
+        let mut count = 0;
+        let mut queue: VecDeque<(u32, u32, u32, Resolution)> = seeds
+            .iter()
+            .map(|s| (node_of(&mut added, s), 0, 0, Resolution::Resolved))
+            .collect();
         let mut truncated = false;
-        while let Some((node, slot, dist, res)) = queue.pop_front() {
-            if !seen.insert((node.clone(), slot.clone())) {
+        while let Some((at, slot, dist, res)) = queue.pop_front() {
+            if !seen.insert((at, slot)) {
                 continue;
             }
-            if g.hubs.contains(&node) {
-                for l in out_edges.get(node.as_str()).into_iter().flatten() {
+            let out = self.out.get(at as usize).map_or(&[][..], Vec::as_slice);
+            let node = nodes.entry(at).or_insert_with(|| {
+                let id = match at.checked_sub(own) {
+                    None => &self.names.list[at as usize],
+                    Some(n) => &added.list[n as usize],
+                };
+                Node {
+                    hub: g.hubs.contains(id),
+                    call: g
+                        .nodes
+                        .get(id)
+                        .is_some_and(|n| n.kind == NodeKind::Callsite),
+                    opaque: g.opaque_calls.contains(id),
+                    further: Vec::new(),
+                    reached: None,
+                }
+            });
+            if node.hub {
+                for l in out {
                     if l.kind == EdgeKind::DefUse {
                         let next = res.max(l.resolution).max(Resolution::Possible);
-                        queue.push_back((l.to.clone(), l.slot.clone(), dist, next));
+                        queue.push_back((l.to, l.slot, dist, next));
                     }
                 }
                 continue;
             }
-            if reached.len() >= max_nodes && !reached.contains_key(&node) {
+            let first = node.reached.is_none();
+            if first && count >= max_nodes {
                 truncated = true;
                 continue;
             }
-            let is_call = g
-                .nodes
-                .get(&node)
-                .is_some_and(|n| n.kind == NodeKind::Callsite);
-            let opaque = g.opaque_calls.contains(&node);
-            let entry = reached.entry(node.clone()).or_insert(Reached {
+            let (is_call, opaque, slotted) = (node.call, node.opaque, slot != 0);
+            let entry = node.reached.get_or_insert(Reached {
                 distance: dist,
                 resolution: res,
                 boundary: false,
@@ -324,53 +441,70 @@ impl<'g> Walker<'g> {
                 entry.distance = dist;
                 entry.resolution = res;
             }
-            entry.via_value |= !is_call || slot.is_some();
-            entry.boundary |= is_call && opaque && slot.is_some();
+            entry.via_value |= !is_call || slotted;
+            entry.boundary |= is_call && opaque && slotted;
 
-            if !further.contains_key(&node) {
-                further.insert(node.clone(), more(&node));
+            if first {
+                count += 1;
+                let id = match at.checked_sub(own) {
+                    None => &self.names.list[at as usize],
+                    Some(n) => &added.list[n as usize],
+                };
+                for l in more(id) {
+                    node.further.push(Link {
+                        to: node_of(&mut added, &l.to),
+                        slot: slot_of(&mut added, l.slot.as_deref()),
+                        kind: l.kind,
+                        resolution: l.resolution,
+                    });
+                }
             }
-            let own = out_edges.get(node.as_str()).into_iter().flatten().copied();
-            for l in own.chain(&further[&node]) {
-                let next_res = res.max(l.resolution);
+            for l in out.iter().chain(&node.further) {
+                let next = res.max(l.resolution);
                 match l.kind {
                     EdgeKind::DefUse => {
-                        if is_call && slot.is_some() {
+                        if is_call && slotted {
                             // A call entered through an argument: its own result
                             // consumers only if the callee is opaque.
                             if opaque {
-                                queue.push_back((
-                                    l.to.clone(),
-                                    l.slot.clone(),
-                                    dist + 1,
-                                    next_res.max(Resolution::Possible),
-                                ));
+                                let next = next.max(Resolution::Possible);
+                                queue.push_back((l.to, l.slot, dist + 1, next));
                             }
                         } else {
-                            queue.push_back((l.to.clone(), l.slot.clone(), dist + 1, next_res));
+                            queue.push_back((l.to, l.slot, dist + 1, next));
                         }
                     }
                     EdgeKind::ControlDep | EdgeKind::ReturnToCall => {
-                        if !(is_call && slot.is_some()) {
+                        if !(is_call && slotted) {
                             // A RETURN_TO_CALL with a slot comes from an implicit
                             // call inside an argument of `to`.
                             let slot = if l.kind == EdgeKind::ReturnToCall {
-                                l.slot.clone()
+                                l.slot
                             } else {
-                                None
+                                0
                             };
-                            queue.push_back((l.to.clone(), slot, dist + 1, next_res));
+                            queue.push_back((l.to, slot, dist + 1, next));
                         }
                     }
                     EdgeKind::ArgToParam => {
-                        if slot.is_some() && l.slot == slot {
-                            queue.push_back((l.to.clone(), None, dist + 1, next_res));
+                        if slotted && l.slot == slot {
+                            queue.push_back((l.to, 0, dist + 1, next));
                         }
                     }
                     EdgeKind::Calls => {}
                 }
             }
         }
+        let reached = nodes
+            .into_iter()
+            .filter_map(|(at, n)| {
+                let id = match at.checked_sub(own) {
+                    None => &self.names.list[at as usize],
+                    Some(n) => &added.list[n as usize],
+                };
+                n.reached.map(|r| (id.clone(), r))
+            })
+            .collect();
         Traversal { reached, truncated }
     }
 }

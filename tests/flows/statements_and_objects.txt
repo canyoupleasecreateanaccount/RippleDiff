@@ -1,0 +1,209 @@
+Generators, statements and objects with special methods.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== yield: g go
+def g(x):
+    yield x
+def go():
+    return list(g(predict(1)))
+=== yield-expr: g go
+def g(x):
+    y = x + 1
+    yield y
+def go():
+    for v in g(predict(1)):
+        return v
+=== yield-from: g go
+def g(x):
+    yield from [x]
+def go():
+    return list(g(predict(1)))
+=== yield-ctx: g go
+from contextlib import contextmanager
+@contextmanager
+def g(x):
+    yield x
+def go():
+    with g(predict(1)) as v:
+        return v
+=== agen: g go
+async def g(x):
+    yield x
+async def go():
+    async for v in g(predict(1)):
+        return v
+=== raise:
+def g(x):
+    raise ValueError(x)
+def go():
+    try:
+        g(predict(1))
+    except ValueError as e:
+        return str(e)
+=== cond: go
+def go():
+    if predict(1) > 2:
+        return 1
+    return 2
+=== try-assign: go
+def go():
+    try:
+        x = predict(1)
+    except Exception:
+        x = 0
+    finally:
+        y = x
+    return y
+=== chain-cmp: go
+def go():
+    a = b = predict(1)
+    return 0 < b < 3
+=== unpack: go
+def go():
+    a, (b, *c) = predict(1)
+    return c
+=== walrus: go
+def go():
+    if (n := predict(1)):
+        return n
+=== comp: go
+def go():
+    return {k: v for k, v in [(1, predict(1))]}
+=== fstring: go
+def go():
+    return f"{predict(1):>10}"
+=== aug-item: go
+def go(d):
+    d = {'a': 1}
+    d['a'] += predict(1)
+    return d['a']
+=== global-dictcomp: go
+X = {}
+def put():
+    global X
+    X = {**X, 'v': predict(1)}
+def go():
+    return X
+=== default-mutable: acc go
+def acc(v, xs=[]):
+    xs.append(v)
+    return xs
+def put():
+    acc(predict(1))
+def go():
+    return acc(0)
+=== class-attr: A.go
+class A:
+    items = {}
+    def put(self):
+        self.items['v'] = predict(1)
+    def go(self):
+        return A.items['v']
+=== class-assign: go
+class A:
+    n = 0
+def put():
+    A.n = predict(1)
+def go():
+    return A.n
+=== func-attr: go
+def go():
+    return go.n
+def put():
+    go.n = predict(1)
+=== property: A.v go
+class A:
+    def __init__(self):
+        self.x = predict(1)
+    @property
+    def v(self):
+        return self.x
+def go():
+    return A().v
+=== dunder: A.__add__ A.__bool__ A.__call__ A.__contains__ A.__enter__ A.__eq__ A.__getitem__ A.__iter__ A.__len__ A.__str__ d_add d_bool d_call d_eq d_in d_item d_iter d_len d_str d_with
+class A:
+    def __init__(self):
+        self.x = predict(1)
+    def __len__(self):
+        return self.x
+    def __getitem__(self, i):
+        return self.x + i
+    def __call__(self):
+        return self.x
+    def __add__(self, o):
+        return self.x + o
+    def __iter__(self):
+        return iter([self.x])
+    def __str__(self):
+        return str(self.x)
+    def __eq__(self, o):
+        return self.x == o
+    def __bool__(self):
+        return self.x > 1
+    def __enter__(self):
+        return self.x
+    def __exit__(self, *a):
+        return None
+    def __contains__(self, y):
+        return y == self.x
+def d_len(): 
+    return len(A())
+def d_item():
+    return A()[1]
+def d_call():
+    return A()()
+def d_add():
+    return A() + 1
+def d_iter():
+    for i in A():
+        return i
+def d_str():
+    return f"{A()}"
+def d_eq():
+    return A() == 2
+def d_bool():
+    if A():
+        return 1
+    return 2
+def d_with():
+    with A() as v:
+        return v
+def d_in():
+    return 2 in A()
+=== dataclass: go go2
+from dataclasses import dataclass, field
+@dataclass
+class A:
+    x: int
+    ys: list = field(default_factory=list)
+def go():
+    a = A(predict(1))
+    return a.x
+def go2():
+    a = A(1, ys=[predict(1)])
+    return a.ys[0]
+=== namedtuple: go
+from collections import namedtuple
+P = namedtuple('P', 'a b')
+def go():
+    p = P(predict(1), 2)
+    return p.a
+=== inherit: A.val B.run go
+class B:
+    def run(self):
+        return self.val()
+class A(B):
+    def val(self):
+        return predict(1)
+def go():
+    return A().run()
+=== super: A.get
+class B:
+    def __init__(self, x):
+        self.x = x
+class A(B):
+    def __init__(self):
+        super().__init__(predict(1))
+    def get(self):
+        return self.x

@@ -584,6 +584,10 @@ pub struct SideRun {
     /// arguments) of the values it is about.
     #[serde(skip)]
     pub questions: Vec<(String, Vec<String>)>,
+    /// The answers the run made up for questions no stub answers (only
+    /// when exploration asks for them).
+    #[serde(skip)]
+    pub made_answers: Vec<(String, bool)>,
     /// What the answered questions mean, where it is plain (`x == 200`,
     /// `x is None`, `bool(x)`), so exploration can tell whether the
     /// answers of both versions fit one value.
@@ -748,7 +752,7 @@ pub struct ResultComparison {
     /// Why two returned values could not be compared (not serialized; an
     /// exploration case reports it as its `unknown_reason`).
     #[serde(skip)]
-    pub not_comparable: Option<&'static str>,
+    pub not_comparable: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -909,6 +913,10 @@ pub struct Exploration {
     /// raise.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub new_code: bool,
+    /// A question about a value from outside the analyzed code held up a
+    /// case.
+    #[serde(skip)]
+    pub open_questions: bool,
     /// What is known about the entry besides its cases: what new code
     /// raises, the old and new values of names a module- or class-level
     /// change sets and the functions that read them, what a changed test
@@ -928,6 +936,7 @@ impl Exploration {
             entry: entry.to_owned(),
             skipped: Some(reason),
             new_code: false,
+            open_questions: false,
             notes: Vec::new(),
             dimensions: Vec::new(),
             combinations: 0,

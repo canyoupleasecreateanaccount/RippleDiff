@@ -204,6 +204,8 @@ pub struct CoroVal {
 pub struct GenState {
     /// The function's name (or `<genexpr>`).
     pub name: String,
+    /// The iterator of a builtin (`map(...)`), not of a generator.
+    pub kind: Option<ViewKind>,
     pub items: Vec<Value>,
     /// Items already taken.
     pub pos: usize,
@@ -219,6 +221,9 @@ pub struct GenState {
     /// The laziness check of a generator run ahead of time
     /// ([`watch`]), until it is exhausted.
     pub watch: Option<u64>,
+    /// Its serial number for the checks of other generators, which may
+    /// read it too (see [`watch::advance`]).
+    pub serial: u64,
 }
 
 impl Drop for GenState {
@@ -375,6 +380,7 @@ impl GenState {
     /// The next item, `Ok(None)` at the end, or how the generator ends
     /// (an exception ends it: later pulls stop).
     pub fn pull(&mut self) -> Result<Option<Value>, Flow> {
+        watch::advance(self.serial);
         if let Some(lazy) = &mut self.lazy {
             let r = lazy.produce();
             if matches!(r, Ok(None)) {
@@ -402,6 +408,7 @@ impl GenState {
 
     /// Takes the remaining items; the generator is then past its end.
     pub fn take_rest(&mut self) -> Vec<Value> {
+        watch::advance(self.serial);
         let items = self.rest().to_vec();
         self.past_end();
         items
@@ -598,13 +605,24 @@ impl Value {
     pub fn generator(name: &str, items: Vec<Value>, end: GenEnd) -> Value {
         Value::Gen(Rc::new(RefCell::new(GenState {
             name: name.to_owned(),
+            kind: None,
             items,
             pos: 0,
             end,
             owner: None,
             lazy: None,
             watch: None,
+            serial: watch::new_serial(),
         })))
+    }
+
+    /// The iterator `map`, `zip` and the like give.
+    pub fn iterator(kind: ViewKind, items: Vec<Value>, end: GenEnd) -> Value {
+        let made = Value::generator(kind.name(), items, end);
+        if let Value::Gen(g) = &made {
+            g.borrow_mut().kind = Some(kind);
+        }
+        made
     }
 
     /// A generator that makes its items on demand.
@@ -619,12 +637,14 @@ impl Value {
         };
         Value::Gen(Rc::new(RefCell::new(GenState {
             name: name.to_owned(),
+            kind: None,
             items: Vec::new(),
             pos: 0,
             end: GenEnd::Unknown(reason.into()),
             owner: None,
             lazy: Some(lazy),
             watch: None,
+            serial: watch::new_serial(),
         })))
     }
 }
@@ -910,22 +930,29 @@ impl Object {
     /// kept so that every read gives the same object. Not a change of the
     /// object: nothing is recorded as written.
     pub fn grow(&self, name: &str) -> Option<Value> {
-        self.grow_as(name, &format!(".{name}"))
+        let suffix = format!(".{name}");
+        self.grow_as(name, &suffix, &suffix)
     }
 
     /// The external value this external value gives for `self[key]`,
     /// stored under the name `[key]`.
-    pub fn grow_item(&self, key: &str) -> Option<Value> {
+    /// Questions name it with `named` in place of `key`.
+    pub fn grow_item(&self, key: &str, named: &str) -> Option<Value> {
         let name = format!("[{key}]");
-        self.grow_as(&name, &name)
+        self.grow_as(&name, &name, &format!("[{named}]"))
     }
 
-    fn grow_as(&self, name: &str, suffix: &str) -> Option<Value> {
-        let origin = format!("{}{suffix}", placeholder_label(&self.class));
-        if origin.len() > MAX_EXTERNAL_LABEL {
-            return None;
-        }
-        let child = external_named(&origin, &format!("{}{suffix}", question_label(self)));
+    /// What reading `self[key]` gives after the code wrote that item: an
+    /// external value, which depends on what was written.
+    pub fn grow_written(&self, key: &str) -> Option<Value> {
+        let name = format!("[{key}]{READ_BACK}");
+        self.get(&name)
+            .or_else(|| self.grow_as(&name, &name, &name))
+    }
+
+    fn grow_as(&self, name: &str, suffix: &str, named: &str) -> Option<Value> {
+        let origin = grown_label(placeholder_label(&self.class), suffix)?;
+        let child = external_named(&origin, &grown_label(&question_label(self), named)?);
         // What this value was computed from, its parts were computed from.
         if let (Some(args), Value::Object(c)) = (self.get(OPAQUE_ARGS), &child) {
             c.attrs.quiet_mut().push((OPAQUE_ARGS.to_owned(), args));
@@ -1013,7 +1040,7 @@ pub enum ViewKind {
 }
 
 impl ViewKind {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             ViewKind::Keys => "dict_keys",
             ViewKind::Values => "dict_values",
@@ -1482,13 +1509,14 @@ impl Value {
             Value::TimeDelta(_) => "timedelta",
             Value::Class(_) => "type",
             Value::BigInt(_) => "int",
+            Value::Func(f) if f.symbol.starts_with("<builtin>.") => "builtin_function_or_method",
             Value::Func(f) if f.bound.is_some() => "method",
             Value::Func(_) => "function",
             Value::New(n) => n.class.rsplit('.').next().unwrap_or(&n.class),
             Value::Slice(_) => "slice",
             Value::Set(_, false) => "set",
             Value::Set(_, true) => "frozenset",
-            Value::Gen(_) => "generator",
+            Value::Gen(g) => g.borrow().kind.map_or("generator", ViewKind::name),
             Value::Coro(_) => "coroutine",
             Value::Module(_) => "module",
             Value::Pattern(_) => "Pattern",
@@ -1547,7 +1575,7 @@ impl Value {
             Value::Slice(_) => "slice",
             Value::Set(_, false) => "set",
             Value::Set(_, true) => "frozenset",
-            Value::Gen(_) => "generator",
+            Value::Gen(g) => g.borrow().kind.map_or("generator", ViewKind::name),
             Value::Coro(_) => "coroutine",
             Value::Module(_) => "module",
             Value::Pattern(_) => "Pattern",
@@ -1630,6 +1658,7 @@ impl Value {
                 }
                 let (a, b) = (a.borrow(), b.borrow());
                 a.name == b.name
+                    && a.kind == b.kind
                     && a.lazy.is_none()
                     && b.lazy.is_none()
                     && a.owner.is_none()
@@ -1963,6 +1992,7 @@ fn repr_at(v: &Value, depth: usize) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Value::Gen(g) if let Some(kind) = g.borrow().kind => format!("<{} object>", kind.name()),
         Value::Gen(g) => match &g.borrow().lazy {
             Some(Lazy::Count {
                 next,
@@ -2076,8 +2106,30 @@ fn repr_at(v: &Value, depth: usize) -> String {
         Value::Date(d) => dates::date_repr(*d),
         Value::DateTime(d) => dates::datetime_repr(*d),
         Value::TimeDelta(d) => dates::timedelta_repr(*d),
+        Value::Class(c) if matches!(&**c, "Ellipsis" | "NotImplemented") => c.to_string(),
         Value::Class(c) => format!("<class '{c}'>"),
         Value::BigInt(b) => b.to_string(),
+        Value::Func(f)
+            if let Some(obj) = &f.bound
+                && let Some(name) = f.symbol.strip_prefix("<builtin>.") =>
+        {
+            format!(
+                "<built-in method {} of {} object>",
+                name.rsplit('.').next().unwrap_or(name),
+                obj.type_name()
+            )
+        }
+        Value::Func(f) if let Some(name) = f.symbol.strip_prefix("<builtin>.") => {
+            match name.split_once('.') {
+                Some((
+                    c @ ("str" | "list" | "dict" | "set" | "frozenset" | "tuple" | "bytes"),
+                    m,
+                )) => {
+                    format!("<method '{m}' of '{c}' objects>")
+                }
+                _ => format!("<built-in function {name}>"),
+            }
+        }
         Value::Func(f) => format!("<function {}>", f.symbol),
         Value::Slice(s) => format!(
             "slice({}, {}, {})",
@@ -2226,7 +2278,6 @@ pub fn to_str(v: &Value) -> Option<String> {
             _ if m.mixin => Some(format!("{}.{}", m.class_name(), m.name)),
             _ => m.value.as_ref().and_then(to_str),
         },
-        Value::View(ViewKind::Enumerate | ViewKind::Zip, _) => None,
         // str() of a dataclass/NamedTuple is its repr; a plain object's
         // repr has an address, which is not reproducible.
         // str() of a builtin exception: its message.
@@ -2515,7 +2566,7 @@ pub fn is_external_text(v: &Value) -> bool {
     // Made by the run, so without the `#n` of a call outside the code.
     matches!(v, Value::Object(o) if is_external(&o.class)
         && placeholder_label(&o.class).ends_with(')')
-        && ["str(", "repr(", "join("]
+        && ["str(", "repr(", "join(", "format("]
             .iter()
             .any(|p| placeholder_label(&o.class).starts_with(p)))
 }
@@ -2589,6 +2640,83 @@ pub fn external_named(origin: &str, name: &str) -> Value {
 /// function, a bound method, an object of the analyzed code).
 const OPAQUE_ARGS: &str = "(args)";
 
+/// Ends the name of what an outside object gives for an item the code
+/// wrote into it.
+const READ_BACK: &str = " (as written)";
+
+/// Whether two values from outside the analyzed code are names that stand
+/// for different things: classes with different names, and (`constants`)
+/// different constants of one module or class (`signal.SIGINT` and
+/// `signal.SIGTERM` as keys of a dict).
+pub fn distinct_names(a: &Value, b: &Value, constants: bool) -> bool {
+    fn name(v: &Value) -> Option<(&str, &str)> {
+        let Value::Object(o) = v else { return None };
+        let label = o.class.strip_prefix(EXTERNAL_PREFIX)?;
+        let plain = label
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'));
+        plain.then(|| label.rsplit_once('.'))?
+    }
+    let class = |n: &str| {
+        n.starts_with(|c: char| c.is_uppercase()) && n.contains(|c: char| c.is_lowercase())
+    };
+    let constant = |n: &str| {
+        n.starts_with(|c: char| c.is_uppercase()) && !n.contains(|c: char| c.is_lowercase())
+    };
+    match (name(a), name(b)) {
+        (Some((pa, a)), Some((pb, b))) => {
+            a != b && (class(a) && class(b) || constants && pa == pb && constant(a) && constant(b))
+        }
+        _ => false,
+    }
+}
+
+/// The label of an external value made from another one by `suffix`. A
+/// label that grew too long keeps its last part and a digest of the rest;
+/// `None` after that happened a few times.
+pub fn grown_label(from: &str, suffix: &str) -> Option<String> {
+    const TIMES: usize = 4;
+    let label = format!("{from}{suffix}");
+    if label.len() <= MAX_EXTERNAL_LABEL {
+        return Some(label);
+    }
+    let times = label
+        .strip_prefix("(long ")
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0);
+    if times >= TIMES {
+        return None;
+    }
+    let digest = label.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let short = format!("(long {} {:08x})", times + 1, digest as u32);
+    // A suffix that is itself long (a key) is in the digest.
+    let shown = if suffix.len() <= 60 { suffix } else { "" };
+    Some(format!("{short}{shown}"))
+}
+
+/// Notes the arguments of a call of an exception class outside the analyzed
+/// code: its text comes from them.
+pub fn note_exception_args(v: &Value, class: &str, args: Vec<Value>) {
+    if let Value::Object(o) = v {
+        note_outside_init(o, class, args);
+    }
+}
+
+/// The arguments of the last constructor outside the analyzed code that ran
+/// for `o`: positional ones, and pairs of a keyword and its value.
+pub fn outside_init_args(o: &Object) -> Option<Vec<Value>> {
+    match o.get(OUTSIDE_INIT) {
+        Some(Value::Tuple(calls)) => match calls.last() {
+            Some(Value::Tuple(parts)) => Some(parts.iter().skip(1).cloned().collect()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether an external value came from a call whose arguments are kept
 /// for comparison (see [`set_opaque_args`]).
 pub fn has_opaque_args(o: &Object) -> bool {
@@ -2637,6 +2765,8 @@ pub fn described_by_text(v: &Value) -> bool {
             Value::Module(m) => {
                 super::stdlib_names::STDLIB_MODULES.contains(&m.split('.').next().unwrap_or(m))
             }
+            // `x[..., 1]`.
+            Value::Class(c) => &**c == "Ellipsis",
             Value::List(l) => l.borrow().iter().all(|x| walk(x, depth + 1)),
             Value::Tuple(items) => items.iter().all(|x| walk(x, depth + 1)),
             Value::Set(items, _) => items.borrow().iter().all(|x| walk(x, depth + 1)),
@@ -2729,13 +2859,18 @@ fn is_grown_child(parent: &Object, name: &str, v: &Value) -> bool {
 /// attribute `name` (`[key]` for an item), whatever was done to it since.
 pub fn is_grown(parent: &Object, name: &str, v: &Value) -> bool {
     let label = placeholder_label(&parent.class);
-    let origin = if name.starts_with('[') {
-        format!("{label}{name}")
-    } else {
-        format!("{label}.{name}")
+    let Value::Object(c) = v else { return false };
+    let Some(held) = c.class.strip_prefix(EXTERNAL_PREFIX) else {
+        return false;
     };
-    matches!(v, Value::Object(c) if is_external(&c.class)
-        && c.class.strip_prefix(EXTERNAL_PREFIX) == Some(origin.as_str()))
+    let dot = if name.starts_with('[') { "" } else { "." };
+    match held.strip_prefix(label) {
+        Some(rest) => rest.strip_prefix(dot) == Some(name),
+        None => {
+            held.starts_with("(long ")
+                && grown_label(label, &format!("{dot}{name}")).as_deref() == Some(held)
+        }
+    }
 }
 
 /// Whether nothing was assigned or written into an external value or into
@@ -3607,6 +3742,13 @@ pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
             }
             return result(x.class == y.class && x.name == y.name);
         }
+        // Members whose values are not known: a class that names two of
+        // them writes different values for them.
+        (Value::Enum(x), Value::Enum(y))
+            if !ordering && x.class == y.class && (x.value.is_none() || y.value.is_none()) =>
+        {
+            return result(x.name == y.name);
+        }
         (Value::Enum(x), _) | (_, Value::Enum(x)) if x.kind == EnumKind::Plain => {
             if ordering {
                 return not_supported();
@@ -3737,6 +3879,21 @@ pub fn identical(a: &Value, b: &Value) -> Flow {
         (x, y) if std::mem::discriminant(x) != std::mem::discriminant(y) => {
             Flow::Value(Value::Bool(false))
         }
+        // CPython keeps one object for each of these.
+        (Value::Int(x), Value::Int(y)) if x == y && (-5..=256).contains(x) => {
+            Flow::Value(Value::Bool(true))
+        }
+        (Value::Str(x), Value::Str(y)) if x == y && x.len() <= 1 => Flow::Value(Value::Bool(true)),
+        (Value::Tuple(x), Value::Tuple(y)) if x.is_empty() && y.is_empty() => {
+            Flow::Value(Value::Bool(true))
+        }
+        // Values that differ are different objects.
+        (Value::Int(x), Value::Int(y)) if x != y => Flow::Value(Value::Bool(false)),
+        (Value::Str(x), Value::Str(y)) if x != y => Flow::Value(Value::Bool(false)),
+        (Value::Float(x), Value::Float(y)) if x.partial_cmp(y).is_some_and(|o| o.is_ne()) => {
+            Flow::Value(Value::Bool(false))
+        }
+        (Value::Tuple(x), Value::Tuple(y)) if x.len() != y.len() => Flow::Value(Value::Bool(false)),
         _ => unknown("identity of equal int, float or str objects depends on the interpreter"),
     }
 }
@@ -3841,6 +3998,10 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
         ("split", [sep]) => match as_str(sep) {
             Some("") => raise("ValueError", "empty separator"),
             Some(sep) => Flow::Value(Value::list(s.split(sep).map(Value::str).collect())),
+            None if !matches!(sep, Value::Object(_) | Value::Enum(_)) => raise(
+                "TypeError",
+                &format!("must be str or None, not {}", sep.type_name()),
+            ),
             None => unknown("split with a non-str separator is outside the subset"),
         },
         ("replace", [a, b] | [a, b, Value::Int(_)])
@@ -5362,7 +5523,7 @@ fn equals_at(a: &Value, b: &Value, depth: usize) -> Result<bool, Flow> {
 }
 
 /// Whether `v` can be a dict key.
-fn check_hashable(v: &Value) -> Result<(), Flow> {
+pub fn check_hashable(v: &Value) -> Result<(), Flow> {
     hashable_at(v, 0)
 }
 
@@ -5438,6 +5599,69 @@ pub fn set_find(items: &[Value], x: &Value) -> Result<Option<usize>, Flow> {
         }
     }
     Ok(None)
+}
+
+/// Whether `v` is a value from outside the analyzed code, or a container
+/// with such an item.
+pub fn holds_outside(v: &Value) -> bool {
+    if !matches!(
+        v,
+        Value::Object(_) | Value::List(_) | Value::Tuple(_) | Value::Dict(_)
+    ) {
+        return false;
+    }
+    // Each container is searched once, however often it is held
+    // (`[[0] * 9999] * 9999`).
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<Value> = vec![v.clone()];
+    let container = |x: &Value| {
+        matches!(
+            x,
+            Value::Object(_) | Value::List(_) | Value::Tuple(_) | Value::Dict(_)
+        )
+    };
+    while let Some(v) = stack.pop() {
+        let key = match &v {
+            Value::Object(o) if is_external(&o.class) => return true,
+            Value::List(l) => address(l),
+            Value::Tuple(items) => address(items),
+            Value::Dict(d) => address(d),
+            _ => continue,
+        };
+        if !seen.insert(key) {
+            continue;
+        }
+        let items: Vec<Value> = match &v {
+            Value::List(l) => l
+                .borrow()
+                .iter()
+                .filter(|x| container(x))
+                .cloned()
+                .collect(),
+            Value::Tuple(items) => items.iter().filter(|x| container(x)).cloned().collect(),
+            Value::Dict(d) => d
+                .borrow()
+                .iter()
+                .flat_map(|(k, x)| [k, x])
+                .filter(|x| container(x))
+                .cloned()
+                .collect(),
+            _ => continue,
+        };
+        if !visit(1 + items.len()) {
+            return false;
+        }
+        stack.extend(items);
+    }
+    false
+}
+
+/// The set of `items`, which are known to differ.
+pub fn set_of(items: Vec<Value>, frozen: bool) -> Flow {
+    if items.len() > MAX_ITEMS {
+        return too_long();
+    }
+    Flow::Value(Value::Set(Rc::new(Tracked::new(items)), frozen))
 }
 
 /// A set of `items` (duplicates dropped, first occurrence kept).
@@ -5711,6 +5935,24 @@ pub fn contains(x: &Value, container: &Value) -> Flow {
         // The distance from the start does not always fit an i64.
         let on_step = (i as i128 - *a as i128) % *s as i128 == 0;
         return Flow::Value(Value::Bool(inside && on_step));
+    }
+    // An iterator is read up to the item found.
+    if let Value::Gen(g) = c {
+        loop {
+            let item = match g.borrow_mut().pull() {
+                Ok(Some(item)) => item,
+                Ok(None) => return Flow::Value(Value::Bool(false)),
+                Err(e) => return e,
+            };
+            if let Flow::Value(Value::Bool(true)) = identical(x, &item) {
+                return Flow::Value(Value::Bool(true));
+            }
+            match equals(x, &item) {
+                Ok(true) => return Flow::Value(Value::Bool(true)),
+                Ok(false) => {}
+                Err(e) => return e,
+            }
+        }
     }
     let items = match iterate(c) {
         Ok(items) => items,
@@ -6139,6 +6381,9 @@ fn named_tuple_items(v: &Value) -> Option<Vec<Value>> {
 fn compare_objects(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
     // The class of a synthesized or opaque object is not known: it may
     // define comparison methods.
+    if matches!(op, CmpOp::Eq | CmpOp::NotEq) && distinct_names(a, b, true) {
+        return Flow::Value(Value::Bool(op == CmpOp::NotEq));
+    }
     if matches!(a, Value::Object(o) if is_external(&o.class))
         || matches!(b, Value::Object(o) if is_external(&o.class))
     {

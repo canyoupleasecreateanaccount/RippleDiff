@@ -130,9 +130,10 @@ fn params<'a>(
         match names.iter().position(|n| n == k) {
             Some(i) if out[i].is_none() => out[i] = Some(v),
             _ => {
-                return Err(unknown(format!(
-                    "keyword argument {k} is outside the subset"
-                )));
+                return Err(raise(
+                    "TypeError",
+                    &format!("got an unexpected or repeated keyword argument '{k}'"),
+                ));
             }
         }
     }

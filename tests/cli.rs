@@ -1510,7 +1510,10 @@ fn differential(module: &str, cases: &[(&str, Value)], params: &dyn Fn(&str) -> 
                 assert_eq!(run["status"], "ERROR", "{entry}{args}");
                 let reason = run["reason"].as_str().unwrap();
                 assert!(
-                    reason.starts_with(&want[1]) || reason.starts_with(&format!("m.{}", want[1])),
+                    reason.starts_with(&want[1])
+                        || ["m.", "json.decoder."]
+                            .iter()
+                            .any(|module| reason.starts_with(&format!("{module}{}", want[1]))),
                     "{entry}{args}: {}",
                     run["reason"]
                 );
@@ -4960,29 +4963,26 @@ print(json.dumps(out))
     let wants: Vec<Vec<String>> = serde_json::from_slice(&py.stdout)
         .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&py.stderr)));
     assert_eq!(wants.len(), cases.len());
+    let mut wrong = Vec::new();
     for (i, ((entry, args), want)) in cases.iter().zip(wants).enumerate() {
         let run = &r["scenario_runs"][i]["after"];
-        if want[0] == "VALUE" {
-            assert_eq!(run["status"], "VALUE", "{entry}{args}: {run}");
-            assert_eq!(
-                run["result"]["type"],
-                want[1].as_str(),
-                "{entry}{args} type"
-            );
-            assert_eq!(
-                run["result"]["repr"],
-                want[2].as_str(),
-                "{entry}{args} repr"
-            );
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        let (ty, repr) = (&run["result"]["type"], &run["result"]["repr"]);
+        let reason = text(&run["reason"]);
+        let matches = if want[0] == "VALUE" {
+            run["status"] == "VALUE" && *ty == want[1].as_str() && *repr == want[2].as_str()
         } else {
-            assert_eq!(run["status"], "ERROR", "{entry}{args}: {run}");
-            let reason = run["reason"].as_str().unwrap();
-            assert!(
-                reason.starts_with(&want[1]) || reason.starts_with(&format!("m.{}", want[1])),
-                "{entry}{args}: {reason}"
-            );
+            run["status"] == "ERROR"
+                && ["", "m.", "json.decoder."]
+                    .iter()
+                    .any(|module| reason.starts_with(&format!("{module}{}", want[1])))
+        };
+        if !matches {
+            let got = format!("{} {} {} {reason}", run["status"], ty, repr);
+            wrong.push(format!("{entry}{args}: {got}\n    CPython: {want:?}"));
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Explore reads many annotation forms (Optional, unions, aliases,
@@ -7148,7 +7148,7 @@ fn objects_inherit_from_a_base_class_outside_the_code() {
     assert_eq!(repr(6, "before"), "[3, True]");
     for (i, part) in [
         (7, "may define __eq__"),
-        (8, "whether the object has an attribute 'endpoint'"),
+        (8, "a stub named '?hasattr(webkit.BaseView(), 'endpoint')'"),
         (9, "a stub named '?bool(m.Other object)'"),
     ] {
         assert_eq!(run(i)["after"]["status"], "UNKNOWN", "{}", run(i)["after"]);
@@ -7228,7 +7228,7 @@ fn text_of_external_values_keeps_its_identity() {
     assert_eq!(
         repr(1, "before"),
         "[2, [<external str(<external requests.get('u')#1.status_code>, ': ok')>, \
-         <external str(<external str(<external requests.get('u')#1.reason>)>, '!')>, \
+         <external str(<external requests.get('u')#1.reason>, '!')>, \
          <external repr(<external requests.get('u')#1.headers>)>], True]"
     );
     assert!(repr(1, "after").starts_with("[3, "), "{}", run(1)["after"]);
@@ -8478,7 +8478,8 @@ fn min_and_max_with_a_value_from_outside_ask_a_question() {
         .collect();
     // `min(a, b)` is `b if b < a else a`; `max(a, b)` is `b if b > a else a`.
     assert!(
-        names.contains(&"?300 < requests.get()#1.status_code"),
+        names.contains(&"?requests.get()#1.status_code < 300")
+            || names.contains(&"?requests.get()#1.status_code > 300"),
         "{names:?}"
     );
     assert!(
@@ -8836,12 +8837,13 @@ fn pydantic_str_fields_keep_outside_text() {
     let c = &entry["counts"];
     assert_eq!(c["unknown"], 0, "{entry}");
     assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    // `nights` may be converted: a value from outside, not `n`.
     let entry = explored(out.path(), "m.bounded");
-    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
     assert!(
-        entry.to_string().contains(
-            "attribute .nights is set by the constructor of pydantic.BaseModel, which is outside the analyzed code"
-        ),
+        entry
+            .to_string()
+            .contains("(<external m.Trip object.nights>, 4)"),
         "{entry}"
     );
 }
@@ -9003,12 +9005,10 @@ fn items_written_into_outside_objects_are_kept() {
     assert_eq!(c["unknown"], 0, "{entry}");
     assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
     assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
+    // What it gives back for the item is up to it, not what was written.
     let entry = explored(out.path(), "m.column");
-    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
-    assert!(
-        entry.to_string().contains("reading back an item written"),
-        "{entry}"
-    );
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(entry.to_string().contains("['k'] (as written)>"), "{entry}");
     // What two versions wrote differently into an outside object that
     // is not a dict, even into one it gave (`s.headers`), is not the
     // same object.
@@ -9085,9 +9085,11 @@ fn items_of_made_up_inputs_are_external_values() {
     assert_eq!(c["unknown"], 0, "{entry}");
     assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
     let entry = explored(out.path(), "m.back");
-    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
     assert!(
-        entry.to_string().contains("reading back an item written"),
+        entry
+            .to_string()
+            .contains("(<external ndarray[1] (as written)>, 2)"),
         "{entry}"
     );
     // What an array gives after the versions wrote different items into
@@ -9101,10 +9103,10 @@ fn items_of_made_up_inputs_are_external_values() {
 
 /// `id(x)` as an identity key (`_REG[(id(config), id(other))]`): the same
 /// number for the same object, different ones for different objects.
-/// Not for an int, which the interpreter may share.
+/// Not for an int above 256, which the interpreter may share.
 #[test]
 fn ids_of_objects_are_identity_keys() {
-    let before = "class Config:\n    def __init__(self, name: str = \"a\"):\n        self.name = name\n\n\n_REG = {}\n\n\ndef lookup(config: Config, n: int):\n    other = Config()\n    _REG[(id(config), id(other))] = n * 2\n    return _REG.get((id(config), id(other))), _REG.get((id(other), id(config))), id(config) == id(config)\n\n\ndef raw(n: int):\n    return id(n) == id(n + 0), n * 2\n";
+    let before = "class Config:\n    def __init__(self, name: str = \"a\"):\n        self.name = name\n\n\n_REG = {}\n\n\ndef lookup(config: Config, n: int):\n    other = Config()\n    _REG[(id(config), id(other))] = n * 2\n    return _REG.get((id(config), id(other))), _REG.get((id(other), id(config))), id(config) == id(config)\n\n\ndef raw(n: int):\n    return id(n + 1000) == id(n + 1000), n * 2\n";
     let after = before.replace("n * 2", "n * 3");
     let out = explore_ok(before, &after);
     let entry = explored(out.path(), "m.lookup");
@@ -9228,7 +9230,7 @@ fn items_stored_under_outside_keys() {
 /// constructor stopped, not the method.
 #[test]
 fn methods_of_an_unbuilt_self_name_the_constructor_cause() {
-    let before = "import logging\n\n\nclass Limiter:\n    def __init__(self, key: str):\n        self.key = key\n\n        class Quiet(logging.Handler):\n            def emit(self, record):\n                return None\n\n        self.setup(Quiet)\n\n    def setup(self, handler):\n        self.handler = handler\n        self.key = self.key.strip()\n\n    def _deco(self, value: str):\n        return self.key + value\n\n    def limit(self, value: str):\n        return self._deco(value + \"!\")\n";
+    let before = "import logging\n\n\nclass Limiter:\n    def __init__(self, key: str):\n        self.key = key\n\n        class Quiet(logging.Handler):\n            for level in (1, 2):\n                pass\n\n            def emit(self, record):\n                return None\n\n        self.setup(Quiet)\n\n    def setup(self, handler):\n        self.handler = handler\n        self.key = self.key.strip()\n\n    def _deco(self, value: str):\n        return self.key + value\n\n    def limit(self, value: str):\n        return self._deco(value + \"!\")\n";
     let after = before.replace("value + \"!\"", "value + \"?\"");
     let out = explore_ok(before, &after);
     let entry = explored(out.path(), "m.Limiter.limit");
@@ -14666,4 +14668,73 @@ fn names_of_star_imports_are_resolved() {
         (found, status),
         (vec!["app.run".to_owned()], "complete".into())
     );
+}
+
+/// Every `tests/pairs/*.txt` file holds a small project in two versions
+/// (`=== base PATH`, `=== head PATH`) and the outcomes its functions show
+/// (`=== expect`, `entry: outcome ...`). None of them may stay unknown.
+#[test]
+fn pairs_of_versions_show_the_expected_outcomes() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pairs");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    assert!(!files.is_empty());
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut base: std::collections::BTreeMap<&str, String> = Default::default();
+        let mut head = base.clone();
+        let mut expected: Vec<(&str, Vec<&str>)> = Vec::new();
+        // Before the first header: what the file is about.
+        let mut part = ["", ""];
+        for line in text.lines() {
+            if let Some(header) = line.strip_prefix("=== ") {
+                let mut words = header.split(' ');
+                part = [words.next().unwrap(), words.next().unwrap_or("")];
+                if part[0] != "expect" {
+                    let side = if part[0] == "base" {
+                        &mut base
+                    } else {
+                        &mut head
+                    };
+                    side.insert(part[1], String::new());
+                }
+                continue;
+            }
+            match part[0] {
+                "base" => *base.get_mut(part[1]).unwrap() += &format!("{line}\n"),
+                "head" => *head.get_mut(part[1]).unwrap() += &format!("{line}\n"),
+                "expect" => {
+                    let (entry, outcomes) = line.split_once(": ").unwrap();
+                    expected.push((entry, outcomes.split(' ').collect()));
+                }
+                _ => {}
+            }
+        }
+        let files: Vec<(&str, &str, &str)> = base
+            .iter()
+            .map(|(path, before)| {
+                let after = head.get(path).unwrap_or(before);
+                (*path, before.as_str(), after.as_str())
+            })
+            .collect();
+        let data = explore_files(&files);
+        for (entry, outcomes) in expected {
+            let e = exploration(&data, entry);
+            let shown: Vec<&str> = [
+                "same",
+                "same_error",
+                "output_changed",
+                "branch_changed",
+                "error_changed",
+                "unknown",
+            ]
+            .into_iter()
+            .filter(|k| e["counts"][k].as_u64().unwrap_or(0) > 0)
+            .collect();
+            assert_eq!(shown, outcomes, "{}: {entry}: {e:#}", file.display());
+        }
+    }
 }

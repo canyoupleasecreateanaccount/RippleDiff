@@ -211,11 +211,22 @@ impl Interp<'_> {
         args: &[Value],
         kwargs: &[(String, Value)],
     ) -> Val {
-        let ([v], true) = (args, kwargs.is_empty()) else {
+        let flags = kwargs.iter().all(|(_, v)| matches!(v, Value::Bool(_)));
+        let ([v], true) = (args, flags) else {
             return self.unknown(format!(
                 "{name}() with these arguments is outside the simulation subset"
             ));
         };
+        // A callable from outside the analyzed code: its signature is a
+        // value from outside.
+        if matches!(v, Value::Object(o) if value::is_placeholder(&o.class)) {
+            let args: Vec<Val> = args.iter().cloned().map(Some).collect();
+            let kwargs: Vec<(String, Val)> = kwargs
+                .iter()
+                .map(|(n, v)| (n.clone(), Some(v.clone())))
+                .collect();
+            return self.external_call(name, &args, &kwargs);
+        }
         let params = match self.callable_params(v) {
             Ok(p) => p,
             Err(why) => return self.unknown(why),

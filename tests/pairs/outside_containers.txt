@@ -1,0 +1,114 @@
+Outside values sorted, spread into calls, indexed with `...`.
+=== base pkg/__init__.py
+=== base pkg/m.py
+import contextlib
+import json
+import requests
+import tkinter as tk
+from typing import Any
+
+def sup(error: str):
+    with contextlib.suppress(json.JSONDecodeError):
+        error = json.loads(error).get('error', error)
+    return error
+
+def srt(n: int):
+    items = [{"s": requests.get(str(i)).score, "i": i} for i in range(3)]
+    items.sort(key=lambda x: x["s"])
+    return [i["i"] for i in items]
+
+def srt2(n: int):
+    a = requests.get("a").n
+    b = requests.get("b").n
+    return sorted([a, b, 3])
+
+def srt3(n: int):
+    a = requests.get("a").n
+    b = requests.get("b").n
+    return max(a, b), min([a, 2]), sorted([(a, 1), (b, 0)], reverse=True)
+
+def star(n: int):
+    r = requests.get("a")
+    r.delete(*r.children())
+    return requests.post(*r.parts, n)
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("x")
+
+    def clean(self):
+        if getattr(self, "_frame", None) is not None:
+            self._frame.destroy()
+            self._frame = None
+            return 1
+        return 2
+
+    def has(self):
+        return hasattr(self, "_other")
+
+def ell(n: int):
+    z = requests.get("z")
+    z[..., 1] = z[..., 1] + n
+    z[..., 2] = z[..., 2] + n
+    return z.to(1)
+=== head pkg/m.py
+import contextlib
+import json
+import requests
+import tkinter as tk
+from typing import Any
+
+def sup(error: str):
+    with contextlib.suppress(json.JSONDecodeError):
+        error = json.loads(error).get('error', error) or ""
+    return error
+
+def srt(n: int):
+    items = [{"s": requests.get(str(i)).score, "i": i} for i in range(3)]
+    items.sort(key=lambda x: x["s"], reverse=False)
+    return [i["i"] for i in items]
+
+def srt2(n: int):
+    a = requests.get("a").n
+    b = requests.get("b").n
+    return sorted([a, b, 3], reverse=False)
+
+def srt3(n: int):
+    a = requests.get("a").n
+    b = requests.get("b").n
+    return max(a, b), min(a, 2), sorted([(a, 1), (b, 0)], reverse=True)
+
+def star(n: int):
+    r = requests.get("a")
+    r.delete(*r.children())
+    return requests.post(*r.parts, n) or None
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("x")
+
+    def clean(self):
+        if getattr(self, "_frame", None) is not None:
+            self._frame.destroy()
+            self._frame = None
+            return 1
+        return 3
+
+    def has(self):
+        return bool(hasattr(self, "_other"))
+
+def ell(n: int):
+    z = requests.get("z")
+    z[..., 1] = z[..., 1] + n
+    z[..., 2] = z[..., 2] + n
+    return z.to(1) if z else z
+=== expect
+pkg.m.App.clean: same output_changed
+pkg.m.App.has: same
+pkg.m.srt2: same
+pkg.m.srt3: same
+pkg.m.srt: same
+pkg.m.star: same output_changed
+pkg.m.sup: same same_error

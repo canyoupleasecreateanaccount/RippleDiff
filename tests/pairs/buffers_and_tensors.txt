@@ -1,0 +1,162 @@
+Buffers and formatting next to values of packages outside the analyzed
+code: attributes set on them, class comparisons.
+=== base m.py
+import io
+import numpy as np
+import pandas as pd
+from gi.repository import Gtk
+
+
+class HiDpi:
+    def scale(self):
+        return 2
+
+
+class Main(Gtk.Window, HiDpi):
+    def __init__(self, title):
+        super().__init__(title=title)
+        self.title = title
+
+    def show(self):
+        super().present()
+        return self.title
+
+
+class DF:
+    pass
+
+
+def slices(a, n: int):
+    b = np.asarray(a)
+    return b[:, :n], b[np.newaxis, ...], b[..., 0]
+
+
+def read_back(n: int):
+    d = np.zeros((n, 3))
+    d[:, 1] = [1, 2]
+    d[0] = n
+    return d[:, 1], d[0]
+
+
+def frame(rows, n: int):
+    f = pd.DataFrame(rows)
+    f["a"] = [n]
+    f[f["a"] > 1] = 0
+    return f["a"], f[f["b"] == n]
+
+
+def cmp_class(n: int):
+    k = np.load("x")
+    if k == DF:
+        return n
+    if k == slices:
+        return 2
+    return 3
+
+
+def show(n: int):
+    return Main("t").show(), n
+
+
+def buf(n: int):
+    s = io.StringIO()
+    s.write("a")
+    s.write(str(np.load("y")))
+    s.write("b")
+    return s.getvalue(), n
+
+
+def fmt(n: int):
+    return "{0} {x:.2f}".format(np.load("z"), x=n * 1.0)
+
+
+def ver(n: int):
+    return np.__version__, np.load("w").__class__.__name__, n
+
+
+def setu(xs, n: int):
+    return set.union({1}, np.load("w"), {n})
+=== head m.py
+import io
+import numpy as np
+import pandas as pd
+from gi.repository import Gtk
+
+
+class HiDpi:
+    def scale(self):
+        return 2
+
+
+class Main(Gtk.Window, HiDpi):
+    def __init__(self, title):
+        super().__init__(title=title)
+        self.title = title
+
+    def show(self):
+        super().present()
+        return self.title
+
+
+class DF:
+    pass
+
+
+def slices(a, n: int):
+    b = np.asarray(a)
+    return b[:, :n], b[np.newaxis, ...], b[..., 1]
+
+
+def read_back(n: int):
+    d = np.zeros((n, 3))
+    d[:, 1] = [1, 2]
+    d[0] = n + 0
+    return d[:, 1], d[0]
+
+
+def frame(rows, n: int):
+    f = pd.DataFrame(rows)
+    f["a"] = [n]
+    f[f["a"] > 1] = 1
+    return f["a"], f[f["b"] == n]
+
+
+def cmp_class(n: int):
+    k = np.load("x")
+    if k == DF:
+        return n
+    if k == slices:
+        return 2
+    return 4
+
+
+def show(n: int):
+    return Main("t").show(), n + 0
+
+
+def buf(n: int):
+    s = io.StringIO()
+    s.write("a")
+    s.write(str(np.load("y")))
+    s.write("c")
+    return s.getvalue(), n
+
+
+def fmt(n: int):
+    return "{0} {x:.3f}".format(np.load("z"), x=n * 1.0)
+
+
+def ver(n: int):
+    return np.__version__, np.load("w").__class__.__name__, n + 0
+
+
+def setu(xs, n: int):
+    return set.union({1}, np.load("w"), {n + 0})
+=== expect
+m.buf: output_changed
+m.cmp_class: output_changed
+m.fmt: output_changed
+m.read_back: same
+m.setu: same
+m.show: same
+m.ver: same

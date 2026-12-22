@@ -498,6 +498,23 @@ fn comparing_shared_flat_containers_is_counted() {
     assert_eq!(after(&r[3]), "VALUE True");
 }
 
+/// With a value from outside the analyzed code in them, containers compare
+/// item by item in the evaluator: the items are counted there too.
+#[test]
+fn comparing_shared_containers_of_outside_values_is_counted() {
+    let r = runs(
+        "import tool",
+        &[
+            "    v = tool.make()\n    a = [[[0] * 9999 + [v]] * 9999] * 9999\n    b = [[[0] * 9999 + [v]] * 9999] * 9999\n    return a == b",
+            "    v = tool.make()\n    a = [[0] * 999 + [v]] * 9\n    b = [[0] * 999 + [v]] * 9\n    return a == b",
+            "    v = tool.make()\n    xs = [v]\n    for i in range(200):\n        xs = [xs, xs]\n    ys = [v]\n    for i in range(200):\n        ys = [ys, ys]\n    return xs == ys",
+        ],
+    );
+    assert_eq!(after(&r[0]), WALK);
+    assert_eq!(after(&r[1]), "VALUE True");
+    assert_eq!(after(&r[2]), WALK);
+}
+
 /// Set items and dict keys are found by comparing with each in turn, where
 /// CPython hashes: `len(set(xs))` in a loop that grows `xs` is quadratic
 /// work in each step (found by the differential fuzzer, it ran for hours).

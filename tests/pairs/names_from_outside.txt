@@ -1,0 +1,87 @@
+Attributes set under a name from outside, `obj.__dict__` of an object from
+outside, and mappings from outside merged into keyword arguments.
+=== base m.py
+import tool
+
+
+class Cached(object):
+    def __init__(self, func, name=None):
+        self.func = func
+        self.__name__ = name or func.__name__
+
+    def __get__(self, obj, type=None):
+        if obj is None:
+            return self
+        value = self.func(obj)
+        setattr(obj, self.__name__, value)
+        return value, 1
+
+
+def in_dict(obj, key, default=False):
+    return ((key in obj.__dict__) if getattr(obj, '__dict__', None) else default), 1
+
+
+def query(text, spec=None, **kwargs):
+    return tool.create(text, spec, **kwargs), kwargs.get("temperature"), 1
+
+
+def ask(text: str, conf: tool.Conf):
+    conf = conf | {"model": "m"}
+    return query(text=text, spec=None, seed=3, **conf)
+
+
+class Tri:
+    def copy(self, n: int):
+        x = object.__new__(self.__class__)
+        x.n = n
+        return x, 1
+
+
+def dup(t: tool.T, n: int):
+    return Tri.copy(t.tri, n)
+=== head m.py
+import tool
+
+
+class Cached(object):
+    def __init__(self, func, name=None):
+        self.func = func
+        self.__name__ = name or func.__name__
+
+    def __get__(self, obj, type=None):
+        if obj is None:
+            return self
+        value = self.func(obj)
+        setattr(obj, self.__name__, value)
+        return value, 2
+
+
+def in_dict(obj, key, default=False):
+    return ((key in obj.__dict__) if getattr(obj, '__dict__', None) else default), 2
+
+
+def query(text, spec=None, **kwargs):
+    return tool.create(text, spec, **kwargs), kwargs.get("temperature"), 2
+
+
+def ask(text: str, conf: tool.Conf):
+    conf = conf | {"model": "m"}
+    return query(text=text, spec=None, seed=3, **conf)
+
+
+class Tri:
+    def copy(self, n: int):
+        x = object.__new__(self.__class__)
+        x.n = n
+        return x, 2
+
+
+def dup(t: tool.T, n: int):
+    return Tri.copy(t.tri, n)
+=== expect
+m.Cached.__get__: same same_error output_changed unknown
+m.Tri.copy: output_changed
+m.ask: output_changed
+m.dup: same_error
+m.in_dict: output_changed
+m.query: output_changed

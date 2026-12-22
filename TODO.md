@@ -85,9 +85,14 @@ From the full rerun after 0.8.0, largest first:
 - [x] Say how much of the changed flow a report follows instead of only
       partial or complete (31 runs partial only for writes have one place
       left). Done: `completeness.flow`, and the partial status says it.
-- [ ] UNKNOWN: callees that stop at a branch on an unknown value (first
+- [x] UNKNOWN: callees that stop at a branch on an unknown value (first
       cause of 56,700 cases), mostly questions about outside values
-      Explore did not answer within its budget. Done so far: questions
+      Explore did not answer within its budget. Done: the questions
+      still open after the last round get made-up answers, the same for
+      both versions, and many more operations follow a value from
+      outside (changelog; 150 commits: 34,875 UNKNOWN cases to 19,587). What
+      is left is in BACKLOG ("From the work on UNKNOWN cases"). Before
+      that: questions
       that differ only in a plain value (`'K' in cfg` for each key a loop
       checks, `x == 'a'` / `x == 'b'`) are also asked as one family
       ("every key is there") once two of them come up (cfnb: unknown

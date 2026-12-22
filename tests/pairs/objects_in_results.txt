@@ -1,0 +1,245 @@
+Results that hold objects, classes, coroutines, generators and values
+that contain themselves; outside decorators on called functions.
+=== base app.py
+import inspect
+import itertools
+import asyncio
+from functools import singledispatch
+from django.db import models, transaction
+
+
+class Item(models.Model):
+    name = models.CharField()
+
+    def title(self):
+        return "a"
+
+
+class Other(models.Model):
+    name = models.CharField()
+
+    def title(self):
+        return "b"
+
+
+def table_same(k: int):
+    k = k + 0
+    return Item._meta.db_table
+
+
+def table_changed(k: int):
+    return Item._meta.db_table
+
+
+@transaction.atomic
+def save(k: int):
+    return k * 2
+
+
+def caller(k: int):
+    return save(k) + 1
+
+
+@singledispatch
+def show(x):
+    return "x"
+
+
+def disp(k: int):
+    k = k + 0
+    return show(k)
+
+
+def coro_result(k: int):
+    async def one(label):
+        return label, k
+    k = k + 0
+    return asyncio.gather(*(one(l) for l in ["a", "b"]))
+
+
+def counter(k: int):
+    k = k + 0
+    return {"ids": itertools.count(k), "log": save}
+
+
+def items(n):
+    for i in range(n):
+        yield i
+
+
+def gen_same(k: int):
+    k = k + 0
+    return {"g": items(3), "f": save}
+
+
+def gen_diff(k: int):
+    return {"g": items(3), "f": len}
+
+
+class Page:
+    def __init__(self, k: int):
+        self.k = k
+
+    def get(self):
+        return self.k
+
+    def run(self):
+        self.page = render(self)
+        return make(self.page)
+
+
+def render(x):
+    return external_lib.render(x)
+
+
+def make(p):
+    return external_lib.make(p)
+
+
+import external_lib
+
+
+def sig(f, k: int):
+    k = k + 0
+    if inspect.iscoroutinefunction(f):
+        return len(inspect.signature(f).parameters), k
+    return k
+
+
+def again(k: int):
+    try:
+        try:
+            raise ValueError("x")
+        except ValueError as e:
+            first = e
+            raise
+    except ValueError as e:
+        return e is first, k
+=== head app.py
+import inspect
+import itertools
+import asyncio
+from functools import singledispatch
+from django.db import models, transaction
+
+
+class Item(models.Model):
+    name = models.CharField()
+
+    def title(self):
+        return "a"
+
+
+class Other(models.Model):
+    name = models.CharField()
+
+    def title(self):
+        return "bb"
+
+
+def table_same(k: int):
+    k = 0 + k
+    return Item._meta.db_table
+
+
+def table_changed(k: int):
+    return Other._meta.db_table
+
+
+@transaction.atomic
+def save(k: int):
+    return k * 3
+
+
+def caller(k: int):
+    return save(k) + 1
+
+
+@singledispatch
+def show(x):
+    return "x"
+
+
+def disp(k: int):
+    k = 0 + k
+    return show(k)
+
+
+def coro_result(k: int):
+    async def one(label):
+        return label, k
+    k = 0 + k
+    return asyncio.gather(*(one(l) for l in ["a", "b"]))
+
+
+def counter(k: int):
+    k = 0 + k
+    return {"ids": itertools.count(k), "log": save}
+
+
+def items(n):
+    for i in range(n):
+        yield i
+
+
+def gen_same(k: int):
+    k = 0 + k
+    return {"g": items(3), "f": save}
+
+
+def gen_diff(k: int):
+    return {"g": items(4), "f": len}
+
+
+class Page:
+    def __init__(self, k: int):
+        self.k = k
+
+    def get(self):
+        return self.k
+
+    def run(self):
+        self.page = render(self)
+        p = self.page
+        return make(p)
+
+
+def render(x):
+    return external_lib.render(x)
+
+
+def make(p):
+    return external_lib.make(p)
+
+
+import external_lib
+
+
+def sig(f, k: int):
+    k = 0 + k
+    if inspect.iscoroutinefunction(f):
+        return len(inspect.signature(f).parameters), k
+    return k
+
+
+def again(k: int):
+    try:
+        try:
+            raise ValueError("x")
+        except ValueError as e:
+            first = e
+            raise
+    except ValueError as e:
+        return e is first, k, 1
+=== expect
+app.Other.title: output_changed
+app.Page.run: same
+app.again: output_changed
+app.caller: same output_changed
+app.coro_result: same
+app.gen_diff: output_changed
+app.make: same
+app.save: same output_changed
+app.show: same
+app.sig: same
+app.table_same: same

@@ -378,6 +378,7 @@ fn boundaries(
             let supported = crate::languages::python::eval::is_gettext(t)
                 || SIMULATED_CALLS.contains(&t.as_str())
                 || STDLIB_CALLS.contains(&t.as_str())
+                || crate::languages::python::eval::COROUTINE_RUNNERS.contains(&t.as_str())
                 || crate::languages::python::eval::MATH_CALLS.contains(&t.as_str())
                 || crate::languages::python::eval::OPERATOR_CALLS.contains(&t.as_str())
                 || STDLIB_METHODS.contains(&t.as_str());
@@ -667,7 +668,7 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
             Some(full)
                 if env
                     .enums()
-                    .record_def(&full)
+                    .module_record(&full)
                     .is_some_and(|r| r.opaque.is_none() && r.kind != RecordKind::Plain) =>
             {
                 format!("record:{full}")
@@ -1428,7 +1429,7 @@ fn record_fields(
 ) -> Option<(RecordDef, Vec<Vec<Value>>)> {
     let (env, mut def) = envs
         .iter()
-        .find_map(|e| e.enums().record_def(class).map(|d| (*e, d.clone())))?;
+        .find_map(|e| e.enums().module_record(class).map(|d| (*e, d.clone())))?;
     if RECORD_DEPTH.with(|d| d.get()) >= 2 {
         return None;
     }
@@ -1440,7 +1441,7 @@ fn record_fields(
         !matches!(f.default, FieldDefault::Literal(_))
             || envs.iter().all(|e| {
                 e.enums()
-                    .record_def(class)
+                    .module_record(class)
                     .is_none_or(|d| d.fields.iter().any(|g| g.name == f.name))
             })
     });
@@ -1733,10 +1734,26 @@ fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
     }
     impl Visitor<'_> for V<'_> {
         fn visit_stmt(&mut self, stmt: &Stmt) {
-            if matches!(stmt, Stmt::ClassDef(_)) {
-                return;
+            let is_param = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == self.param);
+            match stmt {
+                Stmt::ClassDef(_) => return,
+                // `async for x in stream`, `async with session`: no builtin
+                // type goes there.
+                Stmt::For(s) if s.is_async && is_param(&s.iter) => self.out.called = true,
+                Stmt::With(w)
+                    if w.is_async && w.items.iter().any(|i| is_param(&i.context_expr)) =>
+                {
+                    self.out.called = true;
+                }
+                _ => {}
             }
             walk_stmt(self, stmt);
+        }
+        fn visit_comprehension(&mut self, c: &ruff_python_ast::Comprehension) {
+            if c.is_async && matches!(&c.iter, Expr::Name(n) if n.id.as_str() == self.param) {
+                self.out.called = true;
+            }
+            ruff_python_ast::visitor::walk_comprehension(self, c);
         }
         fn visit_expr(&mut self, expr: &Expr) {
             let is_param = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == self.param);
@@ -1833,6 +1850,9 @@ fn result_use(def: &StmtFunctionDef, callee: &str) -> (bool, bool) {
                 {
                     self.object = true;
                 }
+                Stmt::For(s) if s.is_async && is_call_to(&s.iter, self.last) => {
+                    self.object = true;
+                }
                 _ => {}
             }
             walk_stmt(self, stmt);
@@ -1895,7 +1915,7 @@ fn used_as_collection(def: &StmtFunctionDef, is_it: &dyn Fn(&Expr) -> bool) -> b
     impl Visitor<'_> for V<'_> {
         fn visit_stmt(&mut self, stmt: &Stmt) {
             match stmt {
-                Stmt::For(s) if (self.is_it)(&s.iter) => self.found = true,
+                Stmt::For(s) if !s.is_async && (self.is_it)(&s.iter) => self.found = true,
                 Stmt::Assign(a)
                     if (self.is_it)(&a.value)
                         && a.targets
@@ -1981,11 +2001,11 @@ fn declared_attribute_type(
         else {
             continue;
         };
-        let Some(rec) = env.enums().record_def(&class) else {
+        let Some(rec) = env.enums().module_record(&class) else {
             continue;
         };
         for c in std::iter::once(class.as_str()).chain(rec.bases.iter().map(String::as_str)) {
-            let Some(r) = env.enums().record_def(c) else {
+            let Some(r) = env.enums().module_record(c) else {
                 continue;
             };
             // Plain classes keep their annotations; dataclasses and
@@ -2064,6 +2084,22 @@ fn opaque_class(ty: &str) -> Option<(bool, String)> {
 /// gives external values for its attributes and calls.
 fn external_input(label: &str) -> Value {
     crate::languages::python::value::synthesized_object(label, Vec::new())
+}
+
+/// The values of a parameter without an annotation that Python itself
+/// passes: the object a descriptor is read on (None on the class), what
+/// `with` gives `__exit__`. `position` counts from the one after `self`.
+fn protocol_values(entry: &str, position: usize, name: &str) -> Option<Vec<Value>> {
+    let object = external_input(name);
+    match (entry.rsplit('.').next()?, position) {
+        ("__get__", 0) => Some(vec![object, Value::None]),
+        ("__set__" | "__delete__" | "__set_name__", 0) => Some(vec![object]),
+        ("__exit__" | "__aexit__", 0..=2) => Some(vec![Value::None, object]),
+        ("__getattr__" | "__getattribute__" | "__setattr__" | "__delattr__", 0) => {
+            Some(["name", "value", "_x", ""].map(Value::str).to_vec())
+        }
+        _ => None,
+    }
 }
 
 /// Parameters of resolved callees that receive `param` unchanged from
@@ -2191,19 +2227,27 @@ fn ctor_param_is_object_at(
             .map(|x| x.parameter.name.id.to_string())
     };
     let Some(me) = first(init) else { return false };
-    let attr = init.body.iter().find_map(|stmt| match stmt {
-        Stmt::Assign(a) => match (a.targets.as_slice(), a.value.as_ref()) {
-            ([Expr::Attribute(t)], Expr::Name(v))
+    let attr = init.body.iter().find_map(|stmt| {
+        // `self.a = a`, also `self.a: "Automator" = a`.
+        let (target, value) = match stmt {
+            Stmt::Assign(a) => match a.targets.as_slice() {
+                [target] => (target, a.value.as_ref()),
+                _ => return None,
+            },
+            Stmt::AnnAssign(a) => (a.target.as_ref(), a.value.as_deref()?),
+            _ => return None,
+        };
+        match (target, value) {
+            (Expr::Attribute(t), Expr::Name(v))
                 if v.id.as_str() == param
                     && matches!(t.value.as_ref(), Expr::Name(n) if n.id.as_str() == me) =>
             {
                 Some(t.attr.id.to_string())
             }
             _ => None,
-        },
-        _ => None,
+        }
     });
-    let (Some(attr), Some(rec)) = (attr, env.enums().record_def(class)) else {
+    let (Some(attr), Some(rec)) = (attr, env.enums().module_record(class)) else {
         return false;
     };
     rec.methods.keys().any(|name| {
@@ -2274,7 +2318,7 @@ fn ctor_param_passed_on(
         .find_method(class, "__init__")
         .and_then(|(s, _)| s.rsplit_once('.').map(|(o, _)| o.to_owned()))
         .unwrap_or_else(|| class.to_owned());
-    let module = env.enums().record_def(&owner).map(|r| r.module.clone());
+    let module = env.enums().module_record(&owner).map(|r| r.module.clone());
     let mut out = Vec::new();
     for (func, at) in calls.found {
         // (class whose `__init__` runs, whether `self` is an explicit argument)
@@ -2282,7 +2326,7 @@ fn ctor_param_passed_on(
             Expr::Attribute(a) if a.attr.id.as_str() == "__init__" => match a.value.as_ref() {
                 Expr::Call(s) if matches!(s.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super") => {
                     env.enums()
-                        .record_def(&owner)
+                        .module_record(&owner)
                         .and_then(|r| r.bases.first().cloned())
                         .map(|b| (b, false))
                 }
@@ -2299,7 +2343,7 @@ fn ctor_param_passed_on(
         let Some((target, explicit_self)) = target else {
             continue;
         };
-        if env.enums().record_def(&target).is_none() {
+        if env.enums().module_record(&target).is_none() {
             continue;
         }
         let Some((symbol, _)) = env.enums().find_method(&target, "__init__") else {
@@ -2362,7 +2406,7 @@ fn ctor_param_usage(
         },
         _ => None,
     })?;
-    let rec = env.enums().record_def(class)?;
+    let rec = env.enums().module_record(class)?;
     let mut votes: BTreeMap<String, u32> = BTreeMap::new();
     for name in rec.methods.keys() {
         if name == "__init__" {
@@ -2752,7 +2796,7 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                             _ => None,
                         };
                         let text_call = match module {
-                            Some("path") => matches!(
+                            Some("path" | "osp" | "op") => matches!(
                                 a.attr.id.as_str(),
                                 "join"
                                     | "exists"
@@ -3129,6 +3173,8 @@ fn explore_unguarded(
         preferred,
         samples,
         made_by: &[],
+        answer_rest: false,
+        untyped_as_objects: false,
     };
     SPENT.with(|s| s.set(0));
     let mut best = explore_rounds(before, after, entry, &options)?;
@@ -3140,6 +3186,14 @@ fn explore_unguarded(
 /// function whose code changed.
 const RETURNED_FUNCTIONS: &str =
     "the returned values hold functions whose behavior cannot be compared";
+
+/// Whether that rule left the case unknown. Its reason goes on with what
+/// stands in the way (`(m.make.run changed)`).
+fn gives_functions(c: &ExploreCase) -> bool {
+    c.unknown_reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with(RETURNED_FUNCTIONS))
+}
 
 /// Cases that are unknown because both versions returned a function of
 /// the analyzed code whose code changed (a factory or a decorator and the
@@ -3158,7 +3212,7 @@ fn call_returned_functions(
         // Unknown cases by the function both versions returned.
         let mut by_function: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (i, c) in best.cases.iter().enumerate() {
-            if c.unknown_reason.as_deref() != Some(RETURNED_FUNCTIONS) || c.scenario.is_none() {
+            if !gives_functions(c) || c.scenario.is_none() {
                 continue;
             }
             let returned = |r: &CaseResult| {
@@ -3194,6 +3248,8 @@ fn call_returned_functions(
                 preferred: &[],
                 samples: None,
                 made_by: &makers,
+                answer_rest: false,
+                untyped_as_objects: false,
             };
             let explored = explore_rounds(before, after, &function, &nested)?;
             if explored.skipped.is_some() || explored.cases.is_empty() {
@@ -3204,7 +3260,7 @@ fn call_returned_functions(
             if explored
                 .cases
                 .iter()
-                .all(|c| c.unknown && c.unknown_reason.as_deref() != Some(RETURNED_FUNCTIONS))
+                .all(|c| c.unknown && !gives_functions(c))
             {
                 continue;
             }
@@ -3269,6 +3325,45 @@ fn explore_rounds(
         &mut found,
         &mut held,
     )?;
+    // A constructor that turns away most of the values made up for it
+    // (`raise TypeError("Expected a Database, got 0")`) may want objects
+    // the code does not show: the same round with objects for the
+    // parameters nothing tells the type of.
+    let retyped = ExploreOptions {
+        untyped_as_objects: true,
+        ..*options
+    };
+    let options = if best.skipped.is_none()
+        && !options.untyped_as_objects
+        && turned_away(&best) * 2 > best.cases.len()
+        && !past_deadline()
+        && !past_round_deadline()
+    {
+        let (mut names, mut next_held) = (Vec::new(), Vec::new());
+        let next = explore_round(
+            before,
+            after,
+            entry,
+            &retyped,
+            &extra,
+            &[],
+            &mut names,
+            &mut next_held,
+        )?;
+        if next.skipped.is_none()
+            && !next.cases.is_empty()
+            && turned_away(&next) * best.cases.len() * 2 < turned_away(&best) * next.cases.len()
+        {
+            (best, found, held) = (next, names, next_held);
+            &retyped
+        } else {
+            options
+        }
+    } else {
+        options
+    };
+    // The names and earlier cases the best round ran with.
+    let mut best_ran: Ran = Default::default();
     // What held up the cases of the best round so far, and the names a
     // round already tried.
     let mut candidates = std::mem::take(&mut found);
@@ -3279,7 +3374,7 @@ fn explore_rounds(
     // of the steps are spent, the time goes to the other functions.
     let mut failed = 0;
     // A round left for one with fewer settled cases that led further.
-    let mut top: Option<Exploration> = None;
+    let mut top: Option<(Exploration, Ran)> = None;
     // The last round left behind, with the names that held it up: once the
     // best round has nothing left to try, the rounds go on from it.
     let mut behind: Option<LeftBehind> = None;
@@ -3339,6 +3434,7 @@ fn explore_rounds(
         let mut trial = extra.clone();
         trial.extend(new);
         let mut next_held = Vec::new();
+        let mut ran = (trial.clone(), held.clone());
         let mut next = explore_round(
             before,
             after,
@@ -3393,6 +3489,7 @@ fn explore_rounds(
                 left.extend(next.cases);
                 found.clear();
                 let earlier = std::mem::take(&mut next_held);
+                ran = (trial.clone(), earlier.clone());
                 next = explore_round(
                     before,
                     after,
@@ -3408,10 +3505,13 @@ fn explore_rounds(
         }
         if better(&next, &surfaced) {
             let replaced = std::mem::replace(&mut best, next);
+            let replaced_ran = std::mem::replace(&mut best_ran, ran);
             if settled(&replaced) > settled(&best)
-                && top.as_ref().is_none_or(|t| settled(&replaced) > settled(t))
+                && top
+                    .as_ref()
+                    .is_none_or(|(t, _)| settled(&replaced) > settled(t))
             {
-                if let Some(t) = top.replace(replaced) {
+                if let Some((t, _)) = top.replace((replaced, replaced_ran)) {
                     left.extend(t.cases);
                 }
             } else {
@@ -3430,7 +3530,7 @@ fn explore_rounds(
             failed += 1;
         }
     }
-    if let Some(t) = top {
+    if let Some((t, t_ran)) = top {
         let settled = |e: &Exploration| e.cases.len() - e.counts.unknown as usize;
         // Rounds sample different numbers of combinations: the share of
         // unknown cases decides, then the number settled (a last round
@@ -3439,12 +3539,70 @@ fn explore_rounds(
         let ((tu, tn), (bu, bn)) = (unknown_share(&t), unknown_share(&best));
         if tu * bn < bu * tn || (tu * bn == bu * tn && settled(&t) > settled(&best)) {
             left.extend(std::mem::replace(&mut best, t).cases);
+            best_ran = t_ran;
         } else {
             left.extend(t.cases);
         }
     }
+    // The questions still open: the cases they hold up answer them
+    // themselves, each its own way, and run on to the end.
+    let asks = |c: &ExploreCase| {
+        [&c.before, &c.after]
+            .iter()
+            .any(|r| r.status == RunStatus::Unknown)
+    };
+    if best.skipped.is_none()
+        && best.counts.unknown > 0
+        && best.open_questions
+        && best.cases.iter().any(asks)
+        && SPENT.with(|s| s.get()) <= MAX_EXPLORE_STEPS * 3 / 4
+        && !past_deadline()
+        && !past_round_deadline()
+    {
+        let last = ExploreOptions {
+            answer_rest: true,
+            ..*options
+        };
+        let next = explore_round(
+            before,
+            after,
+            entry,
+            &last,
+            &best_ran.0,
+            &best_ran.1,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )?;
+        let unknown = |e: &Exploration| (e.counts.unknown as usize, e.cases.len().max(1));
+        let ((nu, nn), (bu, bn)) = (unknown(&next), unknown(&best));
+        // On a tie the last round says more: how far the cases go once the
+        // questions are answered.
+        if nu * bn <= bu * nn {
+            left.extend(std::mem::replace(&mut best, next).cases);
+        } else {
+            left.extend(next.cases);
+        }
+    }
     carry_changed(&mut best, left);
     Ok(best)
+}
+
+/// The cases whose input the constructor turned away with an error about the kind of value it got.
+fn turned_away(e: &Exploration) -> usize {
+    let refused = |r: &CaseResult| {
+        r.reason.as_deref().is_some_and(|reason| {
+            reason.starts_with("input '")
+                && reason
+                    .split_once("' cannot be built in this version (")
+                    .is_some_and(|(_, why)| {
+                        why.starts_with("TypeError") || why.starts_with("AttributeError")
+                    })
+        })
+    };
+    e.cases
+        .iter()
+        .filter(|c| refused(&c.before) || refused(&c.after))
+        .count()
 }
 
 /// Cases of an earlier round that showed a difference stay when a later
@@ -3667,6 +3825,65 @@ fn past_round_deadline() -> bool {
     }
 }
 
+/// Whether a run stopped at a question no stub answers.
+fn question_open(r: &crate::model::SideRun) -> bool {
+    r.status == RunStatus::Unknown && r.unknown_calls.iter().any(|n| n.starts_with('?'))
+}
+
+/// When a question holds up a case of the last round, the runs answer it and
+/// those after it themselves, both versions alike, and the answers become
+/// stubs of the case (see `ExploreOptions::answer_rest`): the first way of
+/// answering that brings both versions to the end, or the first one, which
+/// shows what else holds the case up.
+fn answer_questions(
+    run: &mut super::ScenarioRun,
+    current: &mut ScenarioSpec,
+    stub_values: &mut BTreeMap<String, TypedValue>,
+    stub_raw: &mut BTreeMap<String, Value>,
+    (before, after): (&dyn SimEnv, &dyn SimEnv),
+    case: u64,
+) -> Result<()> {
+    if !question_open(&run.before) && !question_open(&run.after) {
+        return Ok(());
+    }
+    let ended = |r: &crate::model::SideRun| matches!(r.status, RunStatus::Value | RunStatus::Error);
+    let mut answers: BTreeMap<String, bool> = BTreeMap::new();
+    for turn in 0..ANSWER_TURNS {
+        let mut asked = current.clone();
+        let seed = Value::Int((case + turn * 1_000) as i64);
+        asked.stubs.insert(super::ANSWER_REST.into(), json(&seed));
+        let r = super::run_summary(&asked, before, after)?;
+        SPENT.with(|s| s.set(s.get() + r.before.steps + r.after.steps));
+        let done = ended(&r.before) && ended(&r.after);
+        if done || turn == 0 {
+            answers = r
+                .before
+                .made_answers
+                .into_iter()
+                .chain(r.after.made_answers)
+                .collect();
+        }
+        if done {
+            break;
+        }
+    }
+    if answers.is_empty() {
+        return Ok(());
+    }
+    for (key, answer) in answers {
+        let v = Value::Bool(answer);
+        current.stubs.insert(key.clone(), json(&v));
+        stub_values.insert(key.clone(), typed(&v));
+        stub_raw.insert(key, v);
+    }
+    *run = super::run_summary(current, before, after)?;
+    SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
+    Ok(())
+}
+
+/// How many ways of answering the open questions a case tries (see
+/// `ExploreOptions::answer_rest`).
+const ANSWER_TURNS: u64 = 2;
 /// Rounds of stubbing calls whose result was unknown.
 const MAX_STUB_ROUNDS: usize = 6;
 /// Returned functions explored per level (see `call_returned_functions`).
@@ -3693,11 +3910,7 @@ const MAX_UNKNOWN_STUBS: usize = 4;
 /// after the rounds (`call_returned_functions`), which settles such cases:
 /// every one of them counts.
 fn same_unknown_reason(cases: &[ExploreCase]) -> Option<String> {
-    if cases.len() < EARLY_STOP_CASES
-        || cases
-            .iter()
-            .any(|c| !c.unknown || c.unknown_reason.as_deref() == Some(RETURNED_FUNCTIONS))
-    {
+    if cases.len() < EARLY_STOP_CASES || cases.iter().any(|c| !c.unknown || gives_functions(c)) {
         return None;
     }
     fn one<'a>(
@@ -4084,6 +4297,12 @@ struct ExploreOptions<'a> {
     /// one of these cases of that function (in turn) and calls what it
     /// returned with the entry's inputs (see `call_returned_functions`).
     made_by: &'a [ExploreCase],
+    /// Have the cases a question holds up answer it (and those after it)
+    /// themselves: the last round.
+    answer_rest: bool,
+    /// Whether constructor parameters whose type nothing tells get objects
+    /// from outside the analyzed code (see `turned_away`).
+    untyped_as_objects: bool,
 }
 
 fn accepts_new_input(annotation: Option<&str>, value: &Value) -> bool {
@@ -4152,6 +4371,9 @@ fn prefer_inputs(
 /// A case a name held up: the index of the value it ran on in each
 /// dimension (by kind and name), and the names.
 type Held = (BTreeMap<(&'static str, String), usize>, BTreeSet<String>);
+
+/// The stubs and questions of a round, and its cases that did not settle.
+type Ran = (BTreeSet<String>, Vec<Held>);
 
 /// A round left behind: its stubs and questions, the names that held up
 /// its cases, and those cases with the values they ran on.
@@ -4230,6 +4452,8 @@ fn explore_round(
         preferred,
         samples,
         made_by,
+        answer_rest,
+        untyped_as_objects,
     } = options;
     let skipped = |reason: String| Exploration::skipped(entry, reason);
     // A method gets `self` from its class's constructor.
@@ -4456,7 +4680,7 @@ fn explore_round(
             .unwrap_or_else(|| "self".into());
         let def = [after, before]
             .iter()
-            .find_map(|e| e.enums().record_def(class).cloned());
+            .find_map(|e| e.enums().module_record(class).cloned());
         match def {
             Some(def) if def.kind != RecordKind::Plain && !def.own_init() => {
                 let Some((def, per)) = record_fields(class, &lits, &[after, before]) else {
@@ -4470,6 +4694,14 @@ fn explore_round(
                     dims.push((format!("{self_name}.{}", f.name), "field", values));
                 }
                 groups.push((self_name, class.clone(), def, idx));
+            }
+            // `__init__` itself gets an object without attributes.
+            Some(_)
+                if [after, before]
+                    .iter()
+                    .all(|e| e.enums().starts_blank(class, entry)) =>
+            {
+                ctor_group = Some((self_name, class.clone(), Vec::new()));
             }
             Some(_) => {
                 let mut args = Vec::new();
@@ -4514,9 +4746,15 @@ fn explore_round(
                                         ctor_param_is_object(*e, class, d, &pname)
                                     })
                             });
+                        let untyped = declared.is_none();
                         let ty = declared
                             .or_else(|| infer_from_usage(d, &pname))
                             .or_else(|| ctor_param_usage(env, class, d, &pname));
+                        let object = object
+                            || (untyped_as_objects
+                                && untyped
+                                && ty.is_none()
+                                && pd.default.is_none());
                         let default = pd.default.as_deref().and_then(literal_default);
                         // A default the code builds (`log_options=
                         // Logger.Options()`) with nothing else to go by, or
@@ -4609,6 +4847,27 @@ fn explore_round(
     // the dimension choosing between None and the object.
     let mut synthesized: Vec<Synthesized> = Vec::new();
     for (name, ty, default) in &params {
+        let place = entry_defs.first().and_then(|d| {
+            let p = &d.parameters;
+            let at = p
+                .posonlyargs
+                .iter()
+                .chain(&p.args)
+                .position(|x| x.parameter.name.id.as_str() == name)?;
+            let bare = p.iter().nth(at)?.annotation().is_none();
+            at.checked_sub(1).filter(|_| bare && self_class.is_some())
+        });
+        if let Some(mut values) = place.and_then(|at| protocol_values(entry, at, name)) {
+            // The names the code itself compares with come first.
+            if matches!(values[0], Value::Str(_)) {
+                let mut own: Vec<Value> = lits.strs.iter().take(3).map(|s| Value::str(s)).collect();
+                values.retain(|v| !own.iter().any(|x| x.same(v)));
+                own.extend(values);
+                values = own;
+            }
+            dims.push((name.clone(), "input", values));
+            continue;
+        }
         if default.is_none()
             && let Some(class) = ty.as_deref().and_then(|t| t.strip_prefix("record:"))
             && let Some((def, per)) = record_fields(class, &lits, &[after, before])
@@ -5125,6 +5384,7 @@ fn explore_round(
         })
         .sum();
     let mut notes = Vec::new();
+    let mut open_questions = false;
     for (k, idx) in vectors.take(max_cases.max(1)).enumerate() {
         let mut inputs = BTreeMap::new();
         let mut stub_values = BTreeMap::new();
@@ -5291,6 +5551,17 @@ fn explore_round(
             run = super::run_summary(&current, before, after)?;
             SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
         }
+        open_questions |= question_open(&run.before) || question_open(&run.after);
+        if answer_rest {
+            answer_questions(
+                &mut run,
+                &mut current,
+                &mut stub_values,
+                &mut stub_raw,
+                (before, after),
+                k as u64,
+            )?;
+        }
         if !scalar_stubs.is_empty()
             && (wrong_kind_error(&run.before) || wrong_kind_error(&run.after))
         {
@@ -5315,6 +5586,17 @@ fn explore_round(
             }
             run = super::run_summary(&current, before, after)?;
             SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
+        }
+        // Without those stubs the runs may ask something new.
+        if answer_rest {
+            answer_questions(
+                &mut run,
+                &mut current,
+                &mut stub_values,
+                &mut stub_raw,
+                (before, after),
+                k as u64,
+            )?;
         }
         // Counted once per case: the names that hold up the most cases
         // are tried first.
@@ -5744,6 +6026,7 @@ fn explore_round(
                 } else {
                     run.result
                         .not_comparable
+                        .as_deref()
                         .unwrap_or("the returned values cannot be compared")
                 }
                 .to_owned()
@@ -5838,6 +6121,7 @@ fn explore_round(
         entry: entry.to_owned(),
         skipped: None,
         new_code: false,
+        open_questions,
         notes,
         dimensions: dims
             .into_iter()
@@ -6224,11 +6508,13 @@ pub enum MethodKind {
 /// classmethods, properties and methods of classes it cannot model.
 pub fn method_kind(env: &dyn SimEnv, symbol: &str) -> Option<MethodKind> {
     let (owner, name) = symbol.rsplit_once('.')?;
-    let def = env.enums().record_def(owner)?;
+    let def = env.enums().module_record(owner)?;
     if def.opaque.is_some() {
         return None;
     }
     match def.methods.get(name)?.as_str() {
+        // Called with the class, like a class method.
+        "staticmethod" if name == "__new__" => Some(MethodKind::Class),
         "" | "decorated" => Some(MethodKind::Instance(owner.to_owned())),
         "staticmethod" => Some(MethodKind::Static),
         "classmethod" => Some(MethodKind::Class),
@@ -6240,7 +6526,7 @@ pub(crate) fn method_skip_reason(before: &dyn SimEnv, after: &dyn SimEnv, symbol
     let opaque = symbol.rsplit_once('.').and_then(|(class, _)| {
         [after, before]
             .into_iter()
-            .find_map(|env| env.enums().record_def(class)?.opaque.as_deref())
+            .find_map(|env| env.enums().module_record(class)?.opaque.as_deref())
     });
     match opaque {
         Some(why) => format!("the method's class is outside the simulation subset ({why})"),
@@ -6269,7 +6555,7 @@ fn concrete_receiver(class: &str, entry: &str, snaps: &[&dyn SimEnv]) -> Option<
                 .iter()
                 .all(|e| {
                     let en = e.enums();
-                    en.record_def(name).is_some_and(|d| d.opaque.is_none())
+                    en.module_record(name).is_some_and(|d| d.opaque.is_none())
                         && en.abstract_left(name).is_empty()
                         && en
                             .find_method(name, method)
@@ -6446,6 +6732,7 @@ mod tests {
             unknown_calls: Vec::new(),
             steps: 0,
             questions: Vec::new(),
+            made_answers: Vec::new(),
             facts: Vec::new(),
             known_conditions: Vec::new(),
             assumes_nothing: false,
@@ -6485,6 +6772,7 @@ mod tests {
             unknown_calls: Vec::new(),
             steps: 0,
             questions: Vec::new(),
+            made_answers: Vec::new(),
             facts: Vec::new(),
             known_conditions: Vec::new(),
             assumes_nothing: false,

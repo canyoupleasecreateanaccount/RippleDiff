@@ -1,0 +1,79 @@
+Classes and exceptions defined inside functions the change edits.
+=== base m.py
+class Top:
+    def __init__(self, n):
+        self.n = n
+
+
+def later(k: int):
+    class A:
+        def go(self):
+            return helper(self)
+
+    def helper(a):
+        return z + 1
+
+    z = k
+    a = A()
+    return a.go()
+
+
+def me(k: int):
+    class Local(Top):
+        def me(self):
+            return Local(self.n + 1)
+
+    return Local(k).me().n
+
+
+def err(k: int):
+    class Other(Exception):
+        def __init__(self, v):
+            super().__init__("other %s" % v)
+            self.v = v
+
+    try:
+        raise Other(k)
+    except Other as e:
+        return str(e), e.v
+=== head m.py
+class Top:
+    def __init__(self, n):
+        self.n = n
+
+
+def later(k: int):
+    class A:
+        def go(self):
+            return helper(self)
+
+    def helper(a):
+        return z + 2
+
+    z = k
+    a = A()
+    return a.go()
+
+
+def me(k: int):
+    class Local(Top):
+        def me(self):
+            return Local(self.n + 2)
+
+    return Local(k).me().n
+
+
+def err(k: int):
+    class Other(Exception):
+        def __init__(self, v):
+            super().__init__("other: %s" % v)
+            self.v = v
+
+    try:
+        raise Other(k)
+    except Other as e:
+        return str(e), e.v
+=== expect
+m.err: output_changed
+m.later: output_changed
+m.me: output_changed

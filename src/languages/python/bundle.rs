@@ -109,10 +109,17 @@ impl PythonSnapshot {
                 // owners): all their methods can run on an instance.
                 let mut records: Vec<String> = self.records_named_in(&f);
                 if let Some((owner, _)) = f.rsplit_once('.')
-                    && self.enums.records.contains_key(owner)
+                    && self.enums.record_def(owner).is_some()
                 {
                     records.push(owner.to_owned());
                 }
+                records.extend(
+                    self.enums
+                        .local_records
+                        .keys()
+                        .filter(|k| k.rsplit_once('.').is_some_and(|(o, _)| o == f))
+                        .cloned(),
+                );
                 // Enum classes with methods (custom ordering): their methods run
                 // when members are compared.
                 for e in self.enums_named_in(&f) {
@@ -127,7 +134,7 @@ impl PythonSnapshot {
                     if !records_seen.insert(r.clone()) {
                         continue;
                     }
-                    let Some(def) = self.enums.records.get(&r) else {
+                    let Some(def) = self.enums.record_def(&r) else {
                         continue;
                     };
                     records.extend(def.bases.iter().cloned());

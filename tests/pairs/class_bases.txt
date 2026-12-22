@@ -1,0 +1,245 @@
+Class decorators, `namedtuple(...)` as a base, `global` names no module
+statement binds.
+=== base app.py
+from collections import namedtuple
+import json
+from sqlalchemy.ext.declarative import as_declarative
+from jax.tree_util import register_pytree_node_class
+from strawberry import type as gql
+import torch
+
+
+def rewrite_module(obj):
+    obj.__module__ = "pkg"
+    return obj
+
+
+@rewrite_module
+class Url:
+    def __init__(self, a: int):
+        self.a = a
+
+    def twice(self):
+        return self.a * 2
+
+
+@as_declarative()
+class Base:
+    kind = "base"
+
+    def label(self):
+        return self.kind
+
+
+class File(Base):
+    def __init__(self, n: int):
+        self.n = n
+
+    def size(self):
+        return self.n
+
+
+@gql
+class Dto:
+    n: int
+
+    def size(self):
+        return self.n
+
+
+class Desc(namedtuple("Desc", ["a", "b"])):
+    def total(self):
+        return self.a + self.b
+
+
+def desc(k: int):
+    d = Desc(k, 2)
+    e = Desc(a=1, b=k)
+    return d.total(), e, d == (k, 2), d._replace(b=5), list(d)
+
+
+def url(k: int):
+    return Url(k).twice()
+
+
+def file(k: int):
+    return File(k).size(), File(k).label()
+
+
+def dto(k: int):
+    return Dto(n=k).size()
+
+
+def start(k: int):
+    global server
+    server = k
+    return read()
+
+
+def read():
+    return server
+
+
+def stop():
+    global server
+    return server
+
+
+def neg(k: int):
+    x = json.loads("x" if False else str(k) + "")
+    y = torch.ones(k)
+    return -y, y @ y, ~y
+
+
+def getdef(k: int):
+    try:
+        return {"a": k}.get("a", default=1)
+    except TypeError as e:
+        return str(e), k
+
+
+def up(k: int):
+    d = {"a": k}
+    d.update(b=1)
+    return d
+
+
+def setf(k: int):
+    d = Desc(k, 2)
+    try:
+        d.a = 4
+    except AttributeError:
+        return "err", k
+    return d
+=== head app.py
+from collections import namedtuple
+import json
+from sqlalchemy.ext.declarative import as_declarative
+from jax.tree_util import register_pytree_node_class
+from strawberry import type as gql
+import torch
+
+
+def rewrite_module(obj):
+    obj.__module__ = "pkg"
+    out = obj
+    return out
+
+
+@rewrite_module
+class Url:
+    def __init__(self, a: int):
+        self.a = a
+
+    def twice(self):
+        return self.a * 2
+
+
+@as_declarative()
+class Base:
+    kind = "base"
+
+    def label(self):
+        return self.kind
+
+
+class File(Base):
+    def __init__(self, n: int):
+        self.n = n
+
+    def size(self):
+        return self.n
+
+
+@gql
+class Dto:
+    n: int
+
+    def size(self):
+        return self.n
+
+
+class Desc(namedtuple("Desc", ["a", "b"])):
+    def total(self):
+        return self.a + self.b
+
+
+def desc(k: int):
+    d = Desc(k, 2)
+    e = Desc(a=1, b=k)
+    out = d.total(), e, d == (k, 2), d._replace(b=5), list(d)
+    return out
+
+
+def url(k: int):
+    out = Url(k).twice()
+    return out
+
+
+def file(k: int):
+    out = File(k).size(), File(k).label()
+    return out
+
+
+def dto(k: int):
+    out = Dto(n=k).size()
+    return out
+
+
+def start(k: int):
+    global server
+    server = k
+    out = read()
+    return out
+
+
+def read():
+    out = server
+    return out
+
+
+def stop():
+    global server
+    out = server
+    return out
+
+
+def neg(k: int):
+    x = json.loads("x" if False else str(k) + "")
+    y = torch.ones(k)
+    out = -y, y @ y, ~y
+    return out
+
+
+def getdef(k: int):
+    try:
+        return {"a": k}.get("a", default=1)
+    except TypeError as e:
+        return str(e), k
+
+
+def up(k: int):
+    d = {"a": k}
+    d.update(b=1)
+    out = d
+    return out
+
+
+def setf(k: int):
+    d = Desc(k, 2)
+    try:
+        d.a = 4
+    except AttributeError:
+        return "err", k
+    out = d
+    return out
+=== expect
+app.desc: same
+app.dto: same
+app.file: same
+app.neg: same
+app.rewrite_module: same_error
+app.setf: same
+app.start: same
+app.up: same
+app.url: same

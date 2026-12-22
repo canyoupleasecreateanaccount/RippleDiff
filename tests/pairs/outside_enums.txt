@@ -1,0 +1,197 @@
+Enum members and dicts made from outside values (`{**outside}`).
+=== base codes.py
+import enum
+from hyperframe.frame import SettingsFrame
+
+
+class Codes(enum.IntEnum):
+    TABLE = SettingsFrame.TABLE
+    PUSH = SettingsFrame.PUSH
+    LAST = 9
+
+
+class Settings:
+    def __init__(self):
+        self.values = {Codes.TABLE: 4096, Codes.PUSH: 1}
+
+    def push(self):
+        return self.values[Codes.PUSH]
+
+    def set_push(self, v):
+        self.values[Codes.PUSH] = v
+=== base app.py
+import json
+import typing as t
+from client import service
+from codes import Codes, Settings
+
+
+class Err(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+class Ser:
+    @staticmethod
+    def ensure(j):
+        if not isinstance(j, (str, dict)):
+            raise TypeError("no")
+        if isinstance(j, str):
+            return json.loads(j)
+        else:
+            return j
+
+    @staticmethod
+    def make(j):
+        start = None
+        data = j.pop("start", None)
+        if data is not None:
+            start = data["date"]
+        return [start, j.pop("end", None), 1]
+
+
+def pop(k: int):
+    j = service().execute()
+    return Ser.make(Ser.ensure(j)), k
+
+
+def codes(k: int):
+    s = Settings()
+    if k > 2:
+        s.set_push(0)
+    return s.push(), k
+
+
+def code_value(k: int):
+    return Codes.PUSH.value, int(Codes.LAST), k
+
+
+def by_code(k: int):
+    if Codes.PUSH == k:
+        return "push", 1
+    return "other", 1
+
+
+def spread(k: int):
+    d = {**service().conf(), "a": 1, "k": k}
+    return d["a"], d.get("b"), 1
+
+
+def spread2(k: int):
+    d = {"a": 1, **service().conf()}
+    return d["a"], 1
+
+
+def updated(k: int):
+    d = {"a": 1, "b": 2}
+    d.update(service().conf())
+    d.pop("b", None)
+    return d["a"], 1
+
+
+def cls_name(k: int):
+    v = service().get()
+    return v.__class__.__name__, 1
+=== head codes.py
+import enum
+from hyperframe.frame import SettingsFrame
+
+
+class Codes(enum.IntEnum):
+    TABLE = SettingsFrame.TABLE
+    PUSH = SettingsFrame.PUSH
+    LAST = 9
+
+
+class Settings:
+    def __init__(self):
+        self.values = {Codes.TABLE: 4096, Codes.PUSH: 1}
+
+    def push(self):
+        return self.values[Codes.PUSH]
+
+    def set_push(self, v):
+        self.values[Codes.PUSH] = v
+=== head app.py
+import json
+import typing as t
+from client import service
+from codes import Codes, Settings
+
+
+class Err(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+class Ser:
+    @staticmethod
+    def ensure(j):
+        if not isinstance(j, (str, dict)):
+            raise TypeError("no")
+        if isinstance(j, str):
+            return json.loads(j)
+        else:
+            return j
+
+    @staticmethod
+    def make(j):
+        start = None
+        data = j.pop("start", None)
+        if data is not None:
+            start = data["date"]
+        return [start, j.pop("end", None), 2]
+
+
+def pop(k: int):
+    j = service().execute()
+    return Ser.make(Ser.ensure(j)), k
+
+
+def codes(k: int):
+    s = Settings()
+    if k > 3:
+        s.set_push(0)
+    return s.push(), k
+
+
+def code_value(k: int):
+    return Codes.PUSH.value, int(Codes.LAST), k + 1
+
+
+def by_code(k: int):
+    if Codes.PUSH == k:
+        return "push", 2
+    return "other", 1
+
+
+def spread(k: int):
+    d = {**service().conf(), "a": 1, "k": k}
+    return d["a"], d.get("b"), 2
+
+
+def spread2(k: int):
+    d = {"a": 1, **service().conf()}
+    return d["a"], 2
+
+
+def updated(k: int):
+    d = {"a": 1, "b": 2}
+    d.update(service().conf())
+    d.pop("b", None)
+    return d["a"], 2
+
+
+def cls_name(k: int):
+    v = service().get()
+    return v.__class__.__name__, 2
+=== expect
+app.Ser.make: output_changed
+app.by_code: same output_changed
+app.cls_name: output_changed
+app.code_value: output_changed
+app.codes: same output_changed branch_changed
+app.pop: same_error output_changed
+app.spread2: output_changed
+app.spread: output_changed
+app.updated: output_changed

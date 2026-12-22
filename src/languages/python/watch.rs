@@ -6,8 +6,9 @@
 //! steps. Containers and objects are [`Tracked`]: while a generator runs,
 //! the state it reads and changes that existed before it started is logged;
 //! afterwards (until it is exhausted) a change to state it read makes its
-//! remaining items unknown, and attributes it changed read as unknown,
-//! since Python would not have set them yet.
+//! remaining items unknown, and attributes and containers it changed read
+//! as unknown, since Python would not have changed them yet. Variables of
+//! the functions around it (closure cells) count as attributes.
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
@@ -41,15 +42,42 @@ pub struct Tracked<T> {
     cell: RefCell<T>,
 }
 
+/// A serial number for state that is not in a [`Tracked`] (a closure
+/// variable, an iterator).
+pub fn new_serial() -> u64 {
+    SERIAL.with(|s| {
+        let n = s.get() + 1;
+        s.set(n);
+        n
+    })
+}
+
+/// A read of the closure variable with `serial`: why its value is unknown,
+/// when a generator run ahead of time changed it.
+pub fn read_variable(serial: u64) -> Option<String> {
+    read(serial);
+    pending(serial, "")
+}
+
+/// The iterator with `serial` moves on: whoever reads it next gets other
+/// items.
+pub fn advance(serial: u64) {
+    if !active() {
+        return;
+    }
+    read(serial);
+    write(serial, None);
+}
+
+/// A new value of the closure variable with `serial`.
+pub fn write_variable(serial: u64) {
+    write(serial, Some(""));
+}
+
 impl<T> Tracked<T> {
     pub fn new(v: T) -> Self {
-        let serial = SERIAL.with(|s| {
-            let n = s.get() + 1;
-            s.set(n);
-            n
-        });
         Tracked {
-            serial,
+            serial: new_serial(),
             poisoned: Cell::new(false),
             cell: RefCell::new(v),
         }
@@ -132,8 +160,14 @@ fn hit(serial: u64) {
     if HIT_ANY.with(Cell::get) {
         return;
     }
-    let why = poison_reason(serial);
-    HIT.with(|h| *h.borrow_mut() = Some(why));
+    hit_for(&poison_reason(serial));
+}
+
+fn hit_for(why: &str) {
+    if HIT_ANY.with(Cell::get) {
+        return;
+    }
+    HIT.with(|h| *h.borrow_mut() = Some(Rc::from(why)));
     HIT_ANY.with(|a| a.set(true));
 }
 
@@ -174,9 +208,15 @@ struct Watches {
     list: Vec<Watch>,
     /// Attributes a generator changed before Python would have (object
     /// serial -> attribute -> reason): unknown until it is exhausted, and
-    /// for good when it is not.
+    /// for good when it is not. A container it changed is there as
+    /// [`WHOLE`], a closure variable as `""`.
     pending: HashMap<u64, Vec<(String, String)>>,
+    /// The entries of `pending` a generator that was not exhausted left.
+    lost: HashSet<(u64, String)>,
 }
+
+/// The attribute that stands for the whole state of a container.
+const WHOLE: &str = "*";
 
 struct Watch {
     id: u64,
@@ -202,15 +242,32 @@ fn read(serial: u64) {
     if !active() {
         return;
     }
-    WATCHES.with(|w| {
-        if let Ok(mut w) = w.try_borrow_mut() {
-            for watch in w.list.iter_mut().filter(|x| x.running) {
-                if serial <= watch.start {
-                    watch.reads.insert(serial);
-                }
+    let ahead = WATCHES.with(|w| {
+        let Ok(mut w) = w.try_borrow_mut() else {
+            return None;
+        };
+        for watch in w.list.iter_mut().filter(|x| x.running) {
+            if serial <= watch.start {
+                watch.reads.insert(serial);
             }
         }
+        w.whole_pending(serial)
     });
+    if let Some(why) = ahead {
+        hit_for(&why);
+    }
+}
+
+impl Watches {
+    /// Why the state of the container with `serial` is unknown because a
+    /// generator changed it ahead of Python.
+    fn whole_pending(&self, serial: u64) -> Option<String> {
+        self.pending
+            .get(&serial)?
+            .iter()
+            .find(|(n, _)| n == WHOLE)
+            .map(|(_, why)| why.clone())
+    }
 }
 
 /// A change to the container with `serial` (to attribute `attr` of an
@@ -220,31 +277,22 @@ pub fn write(serial: u64, attr: Option<&str>) {
         return;
     }
     let mut cut = Vec::new();
-    WATCHES.with(|w| {
+    let ahead = WATCHES.with(|w| {
         let Ok(mut w) = w.try_borrow_mut() else {
-            return;
+            return None;
         };
         let w = &mut *w;
+        // `rows.append(x)` adds to a state that is not known.
+        let ahead = attr.is_none().then(|| w.whole_pending(serial)).flatten();
         for watch in w.list.iter_mut() {
             if watch.running {
                 if watch.yielded.contains(&serial) && watch.conflict.is_none() {
                     watch.conflict = Some("it changes an item after yielding it".into());
                 }
-                if serial <= watch.start {
-                    match attr {
-                        Some(a) => {
-                            if !watch.attrs.iter().any(|(s, n)| *s == serial && n == a) {
-                                watch.attrs.push((serial, a.to_owned()));
-                            }
-                        }
-                        None if watch.conflict.is_none() => {
-                            watch.conflict = Some(
-                                "it changes a container or object that existed before it started"
-                                    .into(),
-                            );
-                        }
-                        None => {}
-                    }
+                let a = attr.unwrap_or(WHOLE);
+                if serial <= watch.start && !watch.attrs.iter().any(|(s, n)| *s == serial && n == a)
+                {
+                    watch.attrs.push((serial, a.to_owned()));
                 }
             } else if watch.reads.contains(&serial) || watch.attrs.iter().any(|(s, _)| *s == serial)
             {
@@ -255,13 +303,17 @@ pub fn write(serial: u64, attr: Option<&str>) {
         if let Some(list) = w.pending.get_mut(&serial) {
             match attr {
                 Some(a) => list.retain(|(n, _)| n != a),
-                None => list.clear(),
+                None => list.retain(|(n, _)| n == WHOLE),
             }
             if list.is_empty() {
                 w.pending.remove(&serial);
             }
         }
+        ahead
     });
+    if let Some(why) = ahead {
+        hit_for(&why);
+    }
     for id in cut {
         invalidate(id, "the code reading it changed state it reads");
     }
@@ -347,6 +399,18 @@ pub fn stop(id: u64) -> Option<String> {
     conflict
 }
 
+/// Whether the finished body read and changed nothing other code may
+/// change or read.
+pub fn alone(id: u64) -> bool {
+    WATCHES.with(|w| {
+        w.borrow()
+            .list
+            .iter()
+            .find(|x| x.id == id)
+            .is_none_or(|x| x.reads.is_empty() && x.attrs.is_empty())
+    })
+}
+
 /// The generator object of a watch that goes on; the attributes it changed
 /// read as unknown until it is exhausted.
 pub fn attach(id: u64, generator: Weak<RefCell<GenState>>) {
@@ -379,7 +443,12 @@ pub fn finish(id: u64) {
             return;
         };
         let watch = w.list.remove(i);
-        for (serial, attr) in &watch.attrs {
+        for change in &watch.attrs {
+            // Another generator changed it too, and is not at its end.
+            if w.lost.contains(change) || w.list.iter().any(|x| x.attrs.contains(change)) {
+                continue;
+            }
+            let (serial, attr) = change;
             if let Some(list) = w.pending.get_mut(serial) {
                 list.retain(|(n, _)| n != attr);
                 if list.is_empty() {
@@ -394,8 +463,11 @@ pub fn finish(id: u64) {
 /// The generator is gone before its end: what it changed stays unknown.
 pub fn abandon(id: u64) {
     let _ = WATCHES.try_with(|w| {
-        if let Ok(mut w) = w.try_borrow_mut() {
-            w.list.retain(|x| x.id != id);
+        if let Ok(mut w) = w.try_borrow_mut()
+            && let Some(i) = w.list.iter().position(|x| x.id == id)
+        {
+            let watch = w.list.remove(i);
+            w.lost.extend(watch.attrs);
         }
     });
     let _ = ACTIVE.try_with(|_| refresh_active());
@@ -406,6 +478,7 @@ fn invalidate(id: u64, why: &str) {
         let mut w = w.borrow_mut();
         let i = w.list.iter().position(|x| x.id == id)?;
         let watch = w.list.remove(i);
+        w.lost.extend(watch.attrs);
         Some((watch.generator, watch.symbol))
     });
     refresh_active();

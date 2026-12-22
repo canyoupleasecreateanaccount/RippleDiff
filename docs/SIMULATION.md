@@ -50,7 +50,9 @@ base), `float`, `str`, `bool`, `repr`, `list`, `tuple`, `dict`, `range`,
 `bin`, `chr`, `ord`, `typing.cast`, the `operator` module (also
 `itemgetter`, `attrgetter` and its functions as values) and most of the
 `math` module. Builtins can be passed as values (`key=len`,
-`map(str.strip, xs)`). `enumerate(start=)` and `zip(strict=True)` (with
+`map(str.strip, xs)`), and so can the methods of texts, lists, dicts,
+sets, tuples and bytes, with their object (`max(d, key=d.get)`,
+`add = out.append`) or from the class (`dict.get`). `enumerate(start=)` and `zip(strict=True)` (with
 CPython's `ValueError` when the lengths differ) take their keywords. A
 method or attribute that a builtin type does not have (`text.get(...)` on
 a `str`, `.key` of an `int`) raises CPython's `AttributeError`, whose
@@ -267,7 +269,7 @@ Functions of the snapshot with positional, keyword, `*args`, `**kwargs`,
 keyword-only and default arguments (defaults of nested functions are
 evaluated when the `def` runs; a method's default may name a constant of
 its class body, `prefix=default_prefix`, a default may compute with
-constants, `referer=BASE + "/"`, be `frozenset()` or `tuple()`, or name
+constants, `referer=BASE + "/"`, be `frozenset()` or `tuple()`, name
 something imported from outside the analyzed code,
 `auth=USE_CLIENT_DEFAULT`, the outside value the body would read, or
 call a class of the analyzed code with literal arguments,
@@ -319,13 +321,16 @@ receiver is a module-level `name = FastAPI(...)`, `APIRouter(...)`,
 `MCPServer(...)`. `torch.no_grad`, `torch.inference_mode`,
 `torch.enable_grad`, `numba.njit` and `numba.jit` count as identity
 decorators (they change how the body runs, not what it computes). A click
-command is not: click replaces the function with a command object, so
-a call of it from the analyzed code is unknown.
+command is not: click replaces the function with a command object.
+Arguments of a decorator (`@restrict_access([UserType.ADMIN])`) are
+computed in the module, as the import does.
 The function a scenario or Explore calls, behind a decorator from outside
 the analyzed code that the run cannot apply (a click command,
 `@frappe.whitelist()`), runs as written in both versions, without
 what the decorator adds around it; the run says so in its diagnostics. A
-call of such a function from the analyzed code stays unknown, and so does
+call of such a function from the analyzed code runs it as written too,
+except behind a decorator that chooses among functions (`dispatch` in its
+name). What stays unknown is
 a generator function behind such a decorator (`@asyncio.coroutine`,
 `@types.coroutine`): the decorator changes how it is called, and the
 generator object it gives as written is not what its callers get.
@@ -353,7 +358,8 @@ alone, also when it is the Python 3 branch of a compatibility module
 (`if PY3: def unicode_compatible(cls): return cls`); so do
 `python_2_unicode_compatible` of `six`, `django.utils.encoding`,
 `django.utils.six` and `future.utils`, which give the class back under
-Python 3. A class attribute is looked up along the method resolution
+Python 3, and so does one that only sets `__module__` or `__doc__`. A
+class attribute is looked up along the method resolution
 order: the nearest class that binds the name decides, whether it binds a
 literal (`CLICK_OPTION = None` in a base) or another value
 (`CLICK_OPTION = ClickOption(...)` in the subclass).
@@ -387,7 +393,12 @@ converters, `kw_only`, `init=False` and a hand-written `__init__`,
 `__repr__` or comparison keep instances unknown), `NamedTuple`, plain
 classes whose `__init__` runs in the evaluator, properties and setters,
 static and class methods, class constants, inheritance,
-`isinstance`, and custom `__eq__`, `__lt__`, `__str__`, `__repr__`,
+`isinstance`, a base written as `namedtuple("Point", "x y")`,
+`__new__` with `super().__new__(cls)`, `__setattr__` and `__delattr__`
+with their `object` counterparts, `__slots__`, `__init_subclass__` of a
+base outside, attributes assigned to a class while the run goes on
+(`cls._instance = self`), options of `@dataclass` (`kw_only`, `slots`,
+`repr=False`, `init=False` fields, computed defaults), and custom `__eq__`, `__lt__`, `__str__`, `__repr__`,
 `__bool__`, `__len__`, `__getitem__` (a slice `obj[a:b]` passes a `slice`
 object), `__contains__`, arithmetic dunders
 (with reflection and `NotImplemented`), `total_ordering`. A class that
@@ -411,8 +422,11 @@ gives what the read gives (when the read gives a callable, whether it
 is then called is not known, and the run is UNKNOWN).
 `obj.__dict__[name]`, `obj.__dict__.get(name)` and `name in
 obj.__dict__` read the object's own attribute past the descriptors, and
-`obj.__dict__[name] = value` stores it; other uses of `__dict__` are
-UNKNOWN. `functools.update_wrapper(self, func)` gives such an object the
+`obj.__dict__[name] = value` and `obj.__dict__.update(...)` store it.
+Where the code only reads it (`dict(self.__dict__)`, `{**vars(o)}`, a
+loop, `json.dumps(o.__dict__)`), `obj.__dict__` or `vars(obj)` is a dict
+of the object's attributes; kept in a variable that is changed later it
+is UNKNOWN. `functools.update_wrapper(self, func)` gives such an object the
 function's `__name__`, `__qualname__`, `__doc__` and `__wrapped__`. `__delete__` is
 not modeled.
 
@@ -480,8 +494,22 @@ object is used then other than through an attribute (`register(pool)`,
 `with pool:`), or when one of those methods passes `self` on. The report
 bundle carries the modules those expressions need.
 
+A class defined inside a function is a class of the analyzed code with
+the variables of that call: its methods read them as closures do, its
+bases and `super()`, dataclass options and class attributes work as at
+module level. One defined a second time in the run while objects of the
+first are around, or with a body of other statements than methods and
+plain assignments, is UNKNOWN.
+
+Where conditions at import decide what a name is (`try: from fast import
+mask` / `except ImportError: def mask(...)`, `if DEBUG: def log(...)`),
+the run follows the statements of the module as the import does and asks
+about the conditions it cannot compute (`?import fast works`). A name that
+only functions bind through `global` raises `NameError` until one of them
+runs.
+
 Modules of the analyzed code are values (`token_module = block_token`,
-`token_module.add_token(t)`, `mod.__name__`); assigning a module
+`token_module.add_token(t)`, `mod.__name__`, `mod.__file__`); assigning a module
 attribute (`token._root_node = self`) sets that module's global for the
 rest of the run. A module's repr includes its file path in CPython and is
 not compared.
@@ -497,8 +525,16 @@ calling it or one of its methods, is an external value (see below), and
 `isinstance()` on it is a question; no answer is invented. A parameter
 without a type that the code calls, or whose attributes no builtin type
 has, gets such an object even when no attribute can be given a value.
-The object of an instance method is built with its class's constructor,
-each constructor parameter varied the same way; a parameter that
+Parameters that Python itself passes and nothing annotates get what
+Python passes: the object a descriptor is read on (or None) for
+`__get__`, None or an exception for the three of `__exit__`, names for
+`__getattr__` and `__setattr__`.
+`__init__` itself runs on an object without attributes, as a call of the
+class gives it. The object of an instance method is built with its
+class's constructor, each constructor parameter varied the same way. When the constructor
+turns most of those values away (`raise TypeError("Expected a Database,
+got 0")`), the parameters nothing tells the type of get objects from
+outside instead, and the round runs again. A parameter that
 `__init__` hands on unchanged to `super().__init__` or to another class
 of the analyzed code is typed by how that constructor uses it, and one
 whose default calls something (`options=Options()`) keeps that default
@@ -708,7 +744,12 @@ does not finish within a step allowance is unknown. A generator that
 raises `StopIteration` (also from `next()` on an exhausted iterator)
 raises `RuntimeError: generator raised StopIteration` instead (PEP 479). Generator expressions
 held as values are evaluated the same way; `iter()` and `next()` work on
-them and on containers. `next(x for x in items if ...)`, with or without
+them and on containers. `map`, `zip`, `enumerate`, `filter`, `reversed`
+and the iterators of `itertools` are iterators read once: `next()` and a
+`for` take items from the same place, a second pass gives nothing, two
+readers of one iterator share it (`zip(it, it)`), and one whose items
+come from code that changes state is checked against Python's order like a
+generator. `next(x for x in items if ...)`, with or without
 a default, runs the generator expression only to its first item, as
 Python does. A generator expression passed to another consumer (a call
 of the analyzed code, `any()` with a key) is read ahead in full; if that
@@ -779,9 +820,13 @@ second `await` raises `RuntimeError`, as in Python), so a forgotten
 loop would run it. `await asyncio.sleep(...)` gives None at once (noted).
 `await asyncio.wait_for(c, timeout)` and `await asyncio.shield(c)` give
 what awaiting `c` gives (time is not modeled, so nothing times out), and
+`asyncio.run(c)` and `loop.run_until_complete(c)` give what `c` returns, and
 `await asyncio.gather(c1, c2)` the list of their results, awaited one
 after another (noted: the coroutines do not interleave, so one that
 waits on another's progress is not modeled).
+`async for` reads an async generator (an `async def` with `yield`), an
+object with `__aiter__` and `__anext__`, or a value from outside, also in
+comprehensions; `async for` over a list raises `TypeError`.
 Objects whose class defines `__call__` can be called, also when they are
 held in attributes (`self.step(x)`), and `callable()` reports them.
 
@@ -842,10 +887,12 @@ code. A `@model_validator(mode="after")` method runs on the object once
 its fields are set (one that raises `ValueError` or `AssertionError`
 makes the call UNKNOWN: pydantic raises a `ValidationError` then), and a
 field with `default_factory=list` or `dict` holds a fresh empty one.
-`__import__("threading")` with the literal name of
-a standard-library module is that module, and a call of a
-standard-library function that the call graph gave no target follows the
-import. A name the module imports in `try:` and again in `except
+`__import__(name)`, `importlib.import_module(name)` and
+`sys.modules[name]` give a module of the analyzed code or of the standard
+library by its name; for another name whether the import works is a
+question, and under a name from outside it is a value from outside. A
+call of a standard-library function that the call graph gave no target
+follows the import. A name the module imports in `try:` and again in `except
 ImportError:` (`from urllib.parse import urlparse` / `from urlparse import
 urlparse`), for which the call graph gives both targets, calls the one the
 import that runs binds.
@@ -887,7 +934,8 @@ one that stands for a module-level object the run could not build.
 Its text (`str(v)`, `repr(v)`, an f-string field, `"x" + str(v)`) is an
 external value too, an *outside text* named after how it was made
 (`<external str(<external requests.get('u')#1.status_code>, ' u')>`): the
-same text when made the same way from the same values, a `str` for
+same text when made of the same pieces, however the code joins them
+(`"a " + str(x)`, `f"a {x}"`, `"a %s" % x`, `"a {}".format(x)`), a `str` for
 `isinstance()`, and different from a text made another way. Being a
 `str`, it is never `None` and never equal to a number, a bool or a
 tuple, an attribute a `str` lacks raises `AttributeError`, and the `str`
@@ -897,8 +945,8 @@ methods that make text of it and their arguments (`.strip()`,
 and the constants of `fastapi.status` and `starlette.status`
 (`HTTP_404_NOT_FOUND`) are the numbers their names start with. An operator
 on it and plain values, tuples or sets of them, or other external values
-(`Path(p) / "data"`, `n + 1`, `"%s" % v`, `{"a", "b"} & d.keys()`), and `int()`, `float()`, `len()`, `abs()` or
-`round()` of it (also `round(v, 1)`), give an external value named the same way
+(`Path(p) / "data"`, `n + 1`, `"%s" % v`, `{"a", "b"} & d.keys()`), and `int()`, `float()`, `len()`, `abs()`,
+`round()` (also `round(v, 1)`), `ord()`, `type()` or `hash()` of it, give an external value named the same way
 (`<external (<external len(<external requests.get('u')#1>)> + 1)>`);
 so do `sep.join()` of such values and text (an outside text),
 `os.path` functions, `os.fspath()` and `re.escape()` of them, a plain
@@ -906,10 +954,16 @@ slice of an outside text (another outside text), and the
 `re` functions and pattern methods that match them (`re.match`,
 `search`, `fullmatch`, `findall`, `finditer`, `split`, `sub`, `subn`
 with a str replacement).
-Everything that needs the real value is UNKNOWN: the characters of a
-text, an item under a computed key, and unpacking it into call
-arguments or a display (`f(*v)`, `[*v]`), whose number of items is not
-known; `zip(*v)` is an external value. An exception the evaluator itself
+A function or method the run computes that fails only because an argument
+from outside has no known kind (`math.ceil(v)`, `"a".startswith(v)`,
+`range(v)`) gives an external value named by the call. A mapping from
+outside spread into a dict or a call (`{**conf}`, `d.update(conf)`,
+`f(**conf)`) has no pair or one that stands for all of them; `f(**conf)`
+passes every parameter without a default, and a question decides each of
+the others; what no parameter takes goes on in the callee's `**kwargs`,
+next to the keywords given by name. Everything that needs the real value is UNKNOWN: the
+characters of a text, and unpacking it into a display (`[*v]`), whose
+number of items is not known; `zip(*v)` is an external value. An exception the evaluator itself
 would raise about the placeholder's type (`'...' object is not
 iterable`) is not raised and never reaches an `except`: that use is
 UNKNOWN.
@@ -977,7 +1031,12 @@ Explore made up for a class outside the analyzed code with a plain value
 list or set) asks `x == 200`, then `x == 204`, as Python compares, so it
 asks the same questions as `x == 200` in the other version; so does
 `"a" in columns` with a set or list that holds external values, one
-question per such item. A dict of the analyzed code looked up with an
+question per such item. Lists, tuples and sets that hold external values
+compare item by item as Python does: `==`, `<`, `sorted()`, `min()`,
+`max()`, `list.remove(x)`, `x in xs` and the items of a set ask about each
+pair the answer needs, always with the plain value on the right
+(`v > 3` for `3 < v`), and answers about one pair fit together. A dict of
+the analyzed code looked up with an
 external value (`{"premarket": "A", "intraday": "B"}[snap.phase]`,
 `.get(v)`, `.pop(v)`, `.setdefault(v)`, `v in d`) asks `v == key` for
 each key in order, as the dict compares keys once their hashes match (a
@@ -987,7 +1046,10 @@ equal, `d[v]` raises `KeyError`. Storing under such a key (`d[v] = x`,
 that holds one, finds the slot by the same questions. An item of an
 external value under a key from outside (`data[name]`) is an external
 value named by the key, until the code writes an item into that value.
-`hasattr(v, "x")` asks `?hasattr(v, 'x')`; `getattr(v, "x")` and
+`hasattr(v, "x")` asks `?hasattr(v, 'x')`; so does `hasattr()` of an
+object whose class has a base from outside, for a name the analyzed
+classes do not define; `issubclass()` with a class from outside, `callable(v)` and
+`inspect.isfunction(v)` and the like are questions too; `getattr(v, "x")` and
 `getattr(v, "x", default)` read the attribute as `v.x` does, which takes
 it to be there. An attribute named by a value from outside, of an external
 value or a standard-library module (`getattr(logging, level, 10)`), is an
@@ -1115,15 +1177,21 @@ What this assumes, and each run's diagnostics say so when it applies:
 - a method called on an object whose class the run does not know (an
   external value, or an input Explore built for an untyped parameter) is
   outside the analyzed code. Where the call graph resolves such a call
-  into the analyzed code, the run stops instead: that method could have
-  changed. An external value read from an attribute that a class of the
+  into one class of the analyzed code, that method runs on the value.
+  Where it finds the method in several classes, the run asks which of
+  them the object is an instance of (`?isinstance(shape, app.Circle)`),
+  the most derived first; when it is of none of them, or there are more
+  than five, the call goes outside. An external value read from an attribute that a class of the
   analyzed code declares as one class of the analyzed code (`origin:
   Station | None` on the class of an input `req: Request`) is taken to be
   of that class: `req.origin.id_for(n)` runs `Station.id_for` with the
   external value as `self`.
 
 A class of the analyzed code can have a base class outside it
-(`class Panel(flask_admin.BaseView)`). Its objects are built and their
+(`class Panel(flask_admin.BaseView)`), also one a call outside gives
+(`declarative_base()`). A class decorator from outside
+(`@as_declarative()`, `@register_pytree_node_class`) counts as such a
+base: it may add to the class what a base does. Its objects are built and their
 own methods and attributes are simulated as usual. The base's
 constructor (`super().__init__(name)`, or the whole construction when the
 analyzed classes define no `__init__`) is a call outside: it does not
@@ -1135,8 +1203,10 @@ same one on every read, and it is the same in both versions only when
 the object's class is unchanged and its data is equal (the base may call
 back into methods the class overrides). An operation the analyzed
 classes do not define (`len(panel)`, `panel + 1`) may come from the base
-too: it is UNKNOWN, not a `TypeError`. For the same reason `hasattr()` of
-a name the analyzed classes do not define, `getattr()` with a default,
+too: it is UNKNOWN, not a `TypeError`. An
+attribute read on the class itself (`Model._meta`) is an external value
+that depends on the class. For the same reason `getattr()` with a default
+of a name the analyzed classes do not define,
 `callable()`, `==` with another object, hashing (a dict key, a set item)
 and `isinstance()` against a class outside the analyzed code other than
 the base itself are UNKNOWN, and the truth of
@@ -1174,13 +1244,27 @@ parts differ they are not comparable (UNKNOWN), since the two values
 cannot be told apart or alike. An external value computed from code or
 objects of the analyzed code, or from what the code wrote into an outside
 object, is the same only when those are (as above); the reason of such a
-case says so, apart from the reason for results that hold functions.
+case says so, apart from the reason for results that hold functions, and
+names what stands in the way: the function or class that changed
+(`Model.total changed`), a name read that may differ, a value the
+versions wrote differently. Objects, lists and dicts that contain
+themselves are compared once per pair; classes in a result are the same
+when their code is, coroutines and generators when what is left of them
+is.
 
 Every Explore case whose outcome relies on this carries `external: true`
 (a call outside the code was made, a question was answered, or the result
 holds an external value), and `counts.external` counts such cases among
 the known ones. They are known only under the assumptions above: count
 them with the known or with the unknown cases as your use requires.
+
+The questions still open after the last round are answered once more, by
+the run itself: a last round runs the cases they held up to the end, and
+each case makes up the answers no stub gave, both versions the same ones
+(mostly the answer that leads further: a value is there, has items, is
+none of the literals it is compared with), up to 200 per run. The answers are listed among
+the case's stubs. The round counts when it leaves no larger a share of
+the cases UNKNOWN.
 
 ## Confidence of a finding
 
@@ -1320,8 +1404,8 @@ first line of the message.
 
 ## Outside the subset
 
-`async for`, `asyncio` beyond `sleep`, `gather`, `wait_for` and `shield`, `@asynccontextmanager` outside a one-item `async with` (except as an Explore entry), pydantic validation beyond the values a field keeps, generators that change earlier containers,
-metaclasses, classes with `__getattribute__`/`__setattr__`/`__new__`,
+`asyncio` beyond `sleep`, `gather`, `wait_for`, `shield`, `run` and its locks and events, `@asynccontextmanager` outside a one-item `async with` (except as an Explore entry), pydantic validation beyond the values a field keeps, generators that change containers the code reading them looks at in between,
+metaclasses, classes with `__getattribute__`, classes with a builtin type as base,
 aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration
 stubs calls into project code whose result is unknown, including an

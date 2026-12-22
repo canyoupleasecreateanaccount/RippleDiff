@@ -4,6 +4,52 @@ Ideas and known gaps after v0.9, roughly by priority. Each item says why
 it matters; nothing here is promised. Pilots that found an item are in
 [PILOT.md](PILOT.md).
 
+## From the work on UNKNOWN cases
+
+150 pilot commits with many UNKNOWN cases went from 34,875 to 19,587 of
+them (changelog, 0.9.0). No single cause is large any more: most of
+what is left is by design (results that hold values from outside
+computed from code that changed, versions that ask about different
+outside values or call different outside functions), the rest are many
+small gaps:
+
+- Outside calls made with other arguments by the two versions (`post(url,
+  timeout=5)` and `timeout=9`) are UNKNOWN, because what the call returns
+  is not known. They could be a kind of finding of their own ("calls
+  outside code differently"), which needs a new field in the schema.
+- An object whose class has a base from outside (pydantic's
+  `BaseModel`) and an ordinary method that changed: the base may use
+  every method of the class, so a result that holds such an object is
+  UNKNOWN (ollama-python's models, 519 cases).
+- Metaclasses and classes whose base is `type` (h11's `_SentinelBase`,
+  haiku's `_LayerStack`, girder, keyring).
+- `bytearray` (gunicorn's ASGI parsers), `globals()`, `eval()`, `exec`,
+  `type(name, bases, dict)`, codecs such as `punycode`.
+- A class inside the body of a class defined in a function (cachetools,
+  m2c), and `getattr()` on a class with an attribute name from outside
+  (jsonpickle).
+- The object a method needs cannot be built: huey's `HueyStats` takes
+  only a `peewee.Database` or an object that holds one, and only some of
+  the made-up arguments pass; GUI classes that read widgets made
+  elsewhere (Word-Formatter-Pro); gcsa's `Relative reminder needs ...`.
+- A module-level generator or call that fails at import only because a
+  value from outside is made up (DreamO's `IndexError`, yarl).
+- The order of a set's items follows hashes, which are not modeled; an
+  object with its own `__eq__` and `__hash__` as a dict key.
+- Coroutine objects left in a result (telegram-mcp's `_call_for`), and
+  asyncio tasks that wait for each other.
+- The step budget ends runs of loops that go on until something outside
+  stops them (`while True: args = self.out_queue.get()` in AlliN,
+  `while not self._stop.is_set()` in huey's `_writer_loop`). One pass of
+  the loop could be compared instead.
+- `title` of a text and `items`, `keys` and `values` of a dict read
+  without a call stay UNKNOWN: a made-up text or dict often stands for
+  an object whose data has that name (`book.title`).
+- An error whose type stays the same but whose status differs
+  (`HTTPException(404)` for `403`) is "same error".
+- What a made-up answer decides is not weighed: a finding that needs
+  many of them is rated like one that needs one question.
+
 ## From the full rerun for 0.9.0
 
 The full rerun of the 3,821 commits before 0.9.0 (PILOT.md, "Full

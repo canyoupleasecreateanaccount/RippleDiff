@@ -1,0 +1,236 @@
+Names of builtins and the standard library held as values, star imports,
+attributes of imported modules.
+=== base pkg/__init__.py
+=== base pkg/consts.py
+import os
+PROJECT = "io.hid"
+APP = os.path.join("/x", "a")
+def _priv(): return 1
+if os.path.exists("/etc/x"):
+    ROOT = "a"
+else:
+    ROOT = "b"
+=== base pkg/m.py
+import sys
+import argparse
+import types
+from datetime import datetime
+from decimal import Decimal
+try:
+    import os
+    from pkg.consts import *
+except ImportError:
+    from hid.consts import *
+if sys.version_info >= (3, 9):
+    import importlib.resources as impres
+else:
+    import importlib_resources as impres
+from pkg import gen
+from pkg._core import Runner
+from cudatext import *
+from cudakeys import *
+
+def name(k: int):
+    return PROJECT + str(k)
+
+def cfg(k: int):
+    return gen.VALUE, k
+
+def run(k: int):
+    return Runner(k)
+
+def star(k: int):
+    return APP_DIR, k
+
+def res(k: int):
+    return impres.files("img"), k
+
+def argv(k: int):
+    return len(sys.argv) + k
+
+def isgen(x: int):
+    return isinstance(x, types.GeneratorType), x
+
+def root(k: int):
+    return ROOT, k
+
+def pick(k: int):
+    f = Decimal
+    return f(k) + 1
+
+def rev(k: int):
+    f = reversed
+    return list(f([1, 2, k]))
+
+class A:
+    def __init__(self, a, b=2):
+        self.a = a
+        self.b = b
+    def copy(self):
+        o = A.__new__(A)
+        o.__dict__.update(self.__dict__)
+        return o
+    def js(self):
+        d = dict(self.__dict__)
+        d["z"] = 1
+        return d
+    def names(self):
+        return sorted(vars(self)), {**vars(self)}, [k for k, v in self.__dict__.items() if v]
+
+def objs(k: int):
+    a = A(k)
+    c = a.copy()
+    c.b = 5
+    return a.js(), c.js(), a.names(), vars(c) == vars(a), k
+
+async def nums(n):
+    for i in range(n):
+        yield i
+
+async def total(k: int):
+    t = 0
+    async for x in nums(k):
+        t += x
+    return t, [y async for y in nums(2)], k
+
+async def stream(source):
+    out = []
+    async for x in source:
+        out.append(x.text)
+    return out
+
+class It:
+    def __init__(self, n): self.n = n
+    def __aiter__(self): return self
+    async def __anext__(self):
+        if self.n == 0:
+            raise StopAsyncIteration
+        self.n -= 1
+        return self.n
+
+async def its(k: int):
+    return [x async for x in It(3)], k
+
+def cb(f, k: int):
+    if callable(f):
+        return f(k)
+    return k
+=== head pkg/m.py
+import sys
+import argparse
+import types
+from datetime import datetime
+from decimal import Decimal
+try:
+    import os
+    from pkg.consts import *
+except ImportError:
+    from hid.consts import *
+if sys.version_info >= (3, 9):
+    import importlib.resources as impres
+else:
+    import importlib_resources as impres
+from pkg import gen
+from pkg._core import Runner
+from cudatext import *
+from cudakeys import *
+
+def name(k: int):
+    return PROJECT + str(k + 1)
+
+def cfg(k: int):
+    return gen.VALUE, k + 1
+
+def run(k: int):
+    return Runner(k + 1)
+
+def star(k: int):
+    return APP_DIR, k + 1
+
+def res(k: int):
+    return impres.files("img"), k + 1
+
+def argv(k: int):
+    return len(sys.argv) + k + 1
+
+def isgen(x: int):
+    return isinstance(x, types.GeneratorType), x + 1
+
+def root(k: int):
+    return ROOT, k + 1
+
+def pick(k: int):
+    f = Decimal
+    return f(k) + 2
+
+def rev(k: int):
+    f = reversed
+    return list(f([1, 2, k + 1]))
+
+class A:
+    def __init__(self, a, b=2):
+        self.a = a
+        self.b = b
+    def copy(self):
+        o = A.__new__(A)
+        o.__dict__.update(self.__dict__)
+        return o
+    def js(self):
+        d = dict(self.__dict__)
+        d["z"] = 1
+        return d
+    def names(self):
+        return sorted(vars(self)), {**vars(self)}, [k for k, v in self.__dict__.items() if v]
+
+def objs(k: int):
+    a = A(k)
+    c = a.copy()
+    c.b = 5
+    return a.js(), c.js(), a.names(), vars(c) == vars(a), k + 1
+
+async def nums(n):
+    for i in range(n):
+        yield i
+
+async def total(k: int):
+    t = 0
+    async for x in nums(k):
+        t += x
+    return t, [y async for y in nums(2)], k + 1
+
+async def stream(source):
+    out = []
+    async for x in source:
+        out.append(x.body)
+    return out
+
+class It:
+    def __init__(self, n): self.n = n
+    def __aiter__(self): return self
+    async def __anext__(self):
+        if self.n == 0:
+            raise StopAsyncIteration
+        self.n -= 1
+        return self.n
+
+async def its(k: int):
+    return [x async for x in It(3)], k + 1
+
+def cb(f, k: int):
+    if callable(f):
+        return f(k + 1)
+    return k
+=== expect
+pkg.m.argv: output_changed
+pkg.m.cfg: output_changed
+pkg.m.isgen: output_changed
+pkg.m.its: output_changed
+pkg.m.name: output_changed
+pkg.m.objs: output_changed
+pkg.m.pick: output_changed
+pkg.m.res: output_changed
+pkg.m.rev: output_changed
+pkg.m.root: output_changed
+pkg.m.run: same
+pkg.m.star: output_changed
+pkg.m.total: output_changed

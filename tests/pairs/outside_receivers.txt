@@ -1,0 +1,97 @@
+Methods run on objects from outside; `inspect.signature`.
+=== base pkg/__init__.py
+=== base pkg/m.py
+import inspect
+import starlette
+from django.views import DetailView
+from starlette.routing import Router
+
+class Inc:
+    def low(self):
+        return self.version + 1
+
+class A:
+    def url(self): return 1
+class B:
+    def url(self): return 2
+class C:
+    def url(self): return 3
+class D:
+    def url(self): return 4
+class E:
+    def url(self): return 5
+class F:
+    def url(self): return 6
+
+class R(Router):
+    def __init__(self):
+        super().__init__()
+        self.x = 1
+    def walk(self):
+        for r in self.routes:
+            if isinstance(r, Inc):
+                yield from r.low()
+    def first(self):
+        return [r.low() for r in self.routes]
+
+class View(DetailView):
+    def ctx(self):
+        obj = self.object
+        return {"u": obj.url(), "n": str(obj)}
+
+def sig(f):
+    call = starlette.find(f)
+    s = inspect.signature(call, eval_str=True)
+    if inspect.isroutine(call) or inspect.isclass(call):
+        return list(s.parameters)
+    return None
+=== head pkg/m.py
+import inspect
+import starlette
+from django.views import DetailView
+from starlette.routing import Router
+
+class Inc:
+    def low(self):
+        return self.version + 1
+
+class A:
+    def url(self): return 1
+class B:
+    def url(self): return 2
+class C:
+    def url(self): return 3
+class D:
+    def url(self): return 4
+class E:
+    def url(self): return 5
+class F:
+    def url(self): return 6
+
+class R(Router):
+    def __init__(self):
+        super().__init__()
+        self.x = 1
+    def walk(self):
+        for r in self.routes or []:
+            if isinstance(r, Inc):
+                yield from r.low()
+    def first(self):
+        return [r.low() for r in list(self.routes)]
+
+class View(DetailView):
+    def ctx(self):
+        obj = self.object
+        d = {"u": obj.url(), "n": str(obj)}
+        return d
+
+def sig(f):
+    call = starlette.find(f)
+    s = inspect.signature(call, eval_str=True)
+    if inspect.isroutine(call) or inspect.isclass(call):
+        return list(s.parameters) or None
+    return None
+=== expect
+pkg.m.Inc.low: same_error
+pkg.m.R.first: same
+pkg.m.sig: same

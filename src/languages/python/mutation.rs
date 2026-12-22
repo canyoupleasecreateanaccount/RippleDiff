@@ -55,6 +55,10 @@ type ParamChange = (BTreeSet<String>, BTreeSet<String>);
 /// evaluator reads as known (module constants).
 pub const EXTERNAL: &str = "\u{0}module";
 
+/// Marks an assignment to an attribute of a class of the analyzed code
+/// (`Pool.instance = p`), followed by `Class.name`.
+pub const CLASS_ATTR: &str = "\u{0}class:";
+
 /// Builtins that never change their arguments.
 const PURE_BUILTINS: &[&str] = &[
     "len",
@@ -786,10 +790,49 @@ impl<'a, 'c> Analysis<'a, 'c> {
                         .insert(at.attr.id.to_string());
                 }
             }
+            // `Pool.instance = p`: an attribute of a class.
+            Expr::Attribute(at) if self.class_named(&at.value).is_some() => {
+                if let Some(class) = self.class_named(&at.value) {
+                    self.mark([format!("{CLASS_ATTR}{class}.{}", at.attr.id)]);
+                }
+            }
             // Storing into something reachable from a parameter changes it.
             Expr::Attribute(_) | Expr::Subscript(_) => self.changes(target),
             _ => {}
         }
+    }
+
+    /// The class of the analyzed code a name refers to.
+    fn class_named(&self, e: &Expr) -> Option<String> {
+        let parts = dotted(e)?;
+        if self.locals.contains(parts[0]) || self.aliases.contains_key(parts[0]) {
+            return None;
+        }
+        let full = self.env.enums().resolve(&self.module, &parts)?;
+        self.env.enums().record_def(&full).is_some().then_some(full)
+    }
+
+    /// Class attributes the callee `symbol` may assign, by name or on the
+    /// class `on` it is called with as its first parameter.
+    fn class_writes(&mut self, symbol: &str, on: Option<&str>) {
+        let Some(d) = self.cache.analyze_detail(self.env, symbol, self.stack) else {
+            return;
+        };
+        let mut found: Vec<String> = d
+            .whole
+            .iter()
+            .filter(|w| w.starts_with(CLASS_ATTR))
+            .cloned()
+            .collect();
+        if let Some(class) = on
+            && let Some((def, _, _)) = self.env.function(symbol)
+            && let Some(first) = signature(def).0.first()
+        {
+            for a in d.attrs.get(first).into_iter().flatten() {
+                found.push(format!("{CLASS_ATTR}{class}.{a}"));
+            }
+        }
+        self.mark(found);
     }
 
     /// Whether the call `callee` changes its argument at `position` / `keyword`.
@@ -1079,6 +1122,21 @@ impl<'a, 'c> Analysis<'a, 'c> {
             if self.callee_external(&sym) {
                 self.mark_external();
             }
+            // `Pool.get()` of a class method: its `cls` is `Pool`.
+            let on = match c.func.as_ref() {
+                Expr::Attribute(a) => self.class_named(&a.value),
+                _ => None,
+            };
+            self.class_writes(&sym, on.as_deref());
+        }
+        // `Pool(...)` runs its `__new__` first.
+        if let Some(class) = self.class_named(&c.func)
+            && let Some((new, _)) = self.env.enums().find_method(&class, "__new__")
+        {
+            if self.callee_external(&new) {
+                self.mark_external();
+            }
+            self.class_writes(&new, Some(&class));
         }
         // A method call on a module constant, or a constant passed on.
         if let Expr::Attribute(a) = c.func.as_ref()

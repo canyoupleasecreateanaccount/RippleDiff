@@ -24,6 +24,7 @@ pub mod mutation;
 pub mod paths;
 pub mod regex;
 pub mod sharing;
+pub mod stdlib_exceptions;
 pub mod stdlib_names;
 pub mod unicode;
 pub mod value;

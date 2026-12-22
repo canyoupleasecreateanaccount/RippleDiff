@@ -187,6 +187,9 @@ impl Interp<'_> {
             "urllib.parse.quote" | "urllib.parse.quote_plus" => &["safe", "encoding", "errors"],
             "urllib.parse.unquote" | "urllib.parse.unquote_plus" => &["encoding", "errors"],
             "copy.deepcopy" => &[],
+            // `eval_str` makes text annotations into values; the values of
+            // annotations are not known in either case.
+            "inspect.signature" => &["eval_str"],
             _ => &[],
         };
         if !allowed.contains(&"*")
@@ -210,6 +213,9 @@ impl Interp<'_> {
             return Ok(match args.as_slice() {
                 [Value::Str(p)] if !p.starts_with('~') => Some(Value::Str(p.clone())),
                 [p @ Value::Str(_)] => self.external_call(name, &[Some(p.clone())], &[]),
+                [Value::None | Value::Int(_) | Value::Float(_) | Value::Bool(_)] => {
+                    return posix_path("fspath", &args).map(Some);
+                }
                 _ => self.unknown(format!(
                     "{name}() with these arguments is outside the simulation subset"
                 )),
@@ -259,7 +265,9 @@ impl Interp<'_> {
             if let Value::Object(o) = v
                 && value::is_placeholder(&o.class)
             {
-                return Ok(self.unknown(format!("{name}() of an object whose class is not known")));
+                let about = [value::placeholder_label(&o.class).to_owned()];
+                let question = format!("{name}({})", value::question_label(o));
+                return Ok(self.decide(&about, &question).map(Value::Bool));
             }
             let plain_func = |f: &value::FuncVal| {
                 !f.symbol.starts_with("<builtin>.")
@@ -1098,7 +1106,7 @@ impl Interp<'_> {
                     Ok(v) => Ok(Some(v)),
                     Err(msg) if msg.starts_with("a lone surrogate") => Ok(self.unknown(msg)),
                     Err(msg) => Err(Abort::Raise {
-                        exc: "JSONDecodeError".into(),
+                        exc: "json.decoder.JSONDecodeError".into(),
                         msg,
                     }),
                 }

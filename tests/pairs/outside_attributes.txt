@@ -1,0 +1,224 @@
+Attributes an outside constructor sets, outside exceptions raised by a
+helper, `os.environ[...]` read at import.
+=== base app.py
+import os.path as op
+import os
+import sys
+import signal
+from dataclasses import dataclass
+from fastapi import HTTPException
+from hyper.frame import DataFrame, HeadersFrame, PingFrame
+from pydantic import BaseModel
+from client import service
+
+if sys.version_info < (3, 10):
+    opts: dict = {}
+else:
+    opts = {"kw_only": True}
+
+HOME_BIN = op.join(os.environ["HOME"], "bin")
+
+
+class MyHTTPException(HTTPException):
+    def __init__(self, status_code, detail=None, headers=None):
+        super().__init__(status_code=status_code, detail=detail, headers=headers)
+
+
+@dataclass(**opts)
+class Got:
+    n: int = 0
+    name: str = ""
+
+
+class User(BaseModel):
+    username: str
+    age: int = 3
+
+
+class Conn:
+    def __init__(self):
+        self.dispatch = {
+            HeadersFrame: self.headers,
+            DataFrame: self.data,
+            PingFrame: self.ping,
+        }
+
+    def headers(self, k):
+        return "h", k
+
+    def data(self, k):
+        return "d", k
+
+    def ping(self, k):
+        return "p", k
+
+    def receive(self, k: int):
+        return self.dispatch[DataFrame](k)
+
+
+def own_error(code):
+    return MyHTTPException(status_code=code, detail="no")
+
+
+def outside_error(code, name):
+    return HTTPException(code, detail="A long text of the error for the user %s" % name)
+
+
+def auth(k: int):
+    if k > 2:
+        raise own_error(400 + 1)
+    return k
+
+
+def auth2(k: int):
+    if k > 2:
+        raise outside_error(404, "x")
+    return k
+
+
+def made(k: int):
+    g = Got(n=k, name="a")
+    return g.n, g.name
+
+
+def user(k: int):
+    u = User(username="bob", age=k)
+    if u.username == "bob":
+        return 1
+    return 0
+
+
+def chain(k: int):
+    v = service("first argument", 1).alpha_member(k).beta_member(k).gamma_member(k)
+    v = v.delta_member(k).epsilon_member(k).zeta_member(k).eta_member(k).theta_member(k)
+    return v.pop("x")["y"]["z"].name, k
+
+
+def names(k: int):
+    s = {service.SIGA, service.SIGB}
+    return len(s)
+
+
+def path(k: int):
+    return op.join(HOME_BIN, "x"), k
+
+
+def home(p):
+    return op.expanduser(p), 1
+=== head app.py
+import os.path as op
+import os
+import sys
+import signal
+from dataclasses import dataclass
+from fastapi import HTTPException
+from hyper.frame import DataFrame, HeadersFrame, PingFrame
+from pydantic import BaseModel
+from client import service
+
+if sys.version_info < (3, 10):
+    opts: dict = {}
+else:
+    opts = {"kw_only": True}
+
+HOME_BIN = op.join(os.environ["HOME"], "bin")
+
+
+class MyHTTPException(HTTPException):
+    def __init__(self, status_code, detail=None, headers=None):
+        super().__init__(status_code=status_code, detail=detail, headers=headers)
+
+
+@dataclass(**opts)
+class Got:
+    n: int = 0
+    name: str = ""
+
+
+class User(BaseModel):
+    username: str
+    age: int = 3
+
+
+class Conn:
+    def __init__(self):
+        self.dispatch = {
+            HeadersFrame: self.headers,
+            DataFrame: self.data,
+            PingFrame: self.ping,
+        }
+
+    def headers(self, k):
+        return "h", k
+
+    def data(self, k):
+        return "d", k + 1
+
+    def ping(self, k):
+        return "p", k
+
+    def receive(self, k: int):
+        return self.dispatch[DataFrame](k)
+
+
+def own_error(code):
+    return MyHTTPException(status_code=code, detail="not")
+
+
+def outside_error(code, name):
+    return HTTPException(code, detail="A long text of the error for the user %s" % name)
+
+
+def auth(k: int):
+    if k > 2:
+        raise own_error(400 + 1)
+    return k
+
+
+def auth2(k: int):
+    if k > 2:
+        raise outside_error(404 - 1, "x")
+    return k
+
+
+def made(k: int):
+    g = Got(n=k, name="a")
+    return g.n + 1, g.name
+
+
+def user(k: int):
+    u = User(username="bob", age=k)
+    if u.username == "bob":
+        return 1 + 1
+    return 0
+
+
+def chain(k: int):
+    v = service("first argument", 1).alpha_member(k).beta_member(k).gamma_member(k)
+    v = v.delta_member(k).epsilon_member(k).zeta_member(k).eta_member(k).theta_member(k)
+    return v.pop("x")["y"]["z"].name, k + 1
+
+
+def names(k: int):
+    s = {service.SIGA, service.SIGB}
+    return len(s) + 1
+
+
+def path(k: int):
+    return op.join(HOME_BIN, "x"), k + 1
+
+
+def home(p):
+    return op.expanduser(p), 1 + 1
+=== expect
+app.Conn.data: output_changed
+app.Conn.receive: output_changed
+app.auth2: same same_error
+app.auth: same same_error
+app.chain: output_changed
+app.home: output_changed
+app.made: output_changed
+app.names: output_changed
+app.own_error: output_changed
+app.path: output_changed
+app.user: output_changed

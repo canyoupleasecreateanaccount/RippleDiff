@@ -5,7 +5,8 @@
 //! decides that conservatively: `Some(true)` only when it holds, `None`
 //! when it cannot tell.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::rc::Rc;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Stmt};
@@ -16,22 +17,25 @@ use crate::languages::python::value::{self, FuncVal, Value};
 use crate::model::NodeKind;
 
 /// Whether `x` (a before result) and `y` (an after result) behave the same:
-/// `Some(false)` only when plain data in them differs.
+/// `Ok(false)` only when plain data in them differs, `Err` when that is
+/// not known, with the change that leaves it open when one was found.
 pub fn same_behavior(
     x: &Value,
     y: &Value,
     before: &dyn SimEnv,
     after: &dyn SimEnv,
-) -> Option<bool> {
+) -> Result<bool, Option<String>> {
     let mut cx = Cx {
         before,
         after,
         checked: BTreeSet::new(),
         classes: BTreeSet::new(),
-        classes_failed: BTreeSet::new(),
-        failed: BTreeSet::new(),
+        classes_failed: BTreeMap::new(),
+        failed: BTreeMap::new(),
+        pairs: HashSet::new(),
+        cause: None,
     };
-    cx.same(x, y, 0)
+    cx.same(x, y, 0).ok_or(cx.cause)
 }
 
 /// Whether two runs got the values from outside the analyzed code that
@@ -44,7 +48,7 @@ pub fn same_behavior(
 /// outside call made after that cannot change what the run already got
 /// (`requests.get(url).json()`, then a new `requests.post(...)` that logs
 /// the result). Calls that only read (see [`changes_outside`]) are left
-/// out of the comparison.
+/// out of the comparison. The error names the first calls that differ.
 pub fn same_outside_accesses(
     b: Option<&[Value]>,
     a: Option<&[Value]>,
@@ -52,27 +56,40 @@ pub fn same_outside_accesses(
     y: &Value,
     before: &dyn SimEnv,
     after: &dyn SimEnv,
-) -> bool {
+) -> Result<(), Option<String>> {
     let (Some(b), Some(a)) = (b, a) else {
-        return false;
+        return Err(None);
     };
     let mut cx = Cx {
         before,
         after,
         checked: BTreeSet::new(),
         classes: BTreeSet::new(),
-        classes_failed: BTreeSet::new(),
-        failed: BTreeSet::new(),
+        classes_failed: BTreeMap::new(),
+        failed: BTreeMap::new(),
+        pairs: HashSet::new(),
+        cause: None,
     };
     let (b, a) = (&b[..relevant_prefix(b, x)], &a[..relevant_prefix(a, y)]);
     let (b, a): (Vec<&Value>, Vec<&Value>) = (
         b.iter().filter(|v| changes_outside(v)).collect(),
         a.iter().filter(|v| changes_outside(v)).collect(),
     );
-    b.len() == a.len()
-        && b.iter()
-            .zip(&a)
-            .all(|(x, y)| cx.same(x, y, 0) == Some(true))
+    for (x, y) in b.iter().zip(&a) {
+        cx.cause = None;
+        if cx.same(x, y, 0) != Some(true) {
+            return Err(Some(match cx.cause {
+                Some(cause) => cause,
+                None => format!("{x} in one version, {y} in the other"),
+            }));
+        }
+    }
+    let more = |side: &str, v: &Value| Err(Some(format!("{v} {side}")));
+    match (b.get(a.len()), a.get(b.len())) {
+        (None, None) => Ok(()),
+        (Some(v), _) => more("only before the change", v),
+        (_, Some(v)) => more("only after the change", v),
+    }
 }
 
 /// How much of a run's outside log concerns the outside values `result`
@@ -178,6 +195,7 @@ const PURE: &[&str] = &[
     "shutil.which",
     "socket.gethostname",
     "getpass.getuser",
+    "inspect.",
     "typing.get_args",
     "typing.get_origin",
     "typing.get_type_hints",
@@ -350,16 +368,66 @@ struct Cx<'a> {
     /// Classes being checked (their methods may name them again).
     classes: BTreeSet<String>,
     /// Classes found changed (without a receiver).
-    classes_failed: BTreeSet<String>,
+    classes_failed: BTreeMap<String, Option<String>>,
     /// Functions found changed (without a receiver): a class's methods and
     /// the functions they call are asked about again and again.
-    failed: BTreeSet<String>,
+    failed: BTreeMap<String, Option<String>>,
+    /// Values found the same (or being compared), by their addresses:
+    /// outside values keep what they were made from, so one value is reached
+    /// in many ways.
+    pairs: HashSet<(usize, usize)>,
+    /// The last change that made values not comparable.
+    cause: Option<String>,
 }
 
-const MAX_DEPTH: usize = 24;
+/// The address of a shared value that holds others.
+fn address(v: &Value) -> Option<usize> {
+    Some(match v {
+        Value::Object(o) => Rc::as_ptr(o) as usize,
+        Value::List(l) => Rc::as_ptr(l) as usize,
+        Value::Dict(d) => Rc::as_ptr(d) as usize,
+        Value::Tuple(t) => Rc::as_ptr(t) as *const u8 as usize,
+        _ => return None,
+    })
+}
+
+const MAX_DEPTH: usize = 200;
+
+/// How much of a value's text a cause names.
+const MAX_NAMED: usize = 120;
 
 impl Cx<'_> {
     fn same(&mut self, x: &Value, y: &Value, depth: usize) -> Option<bool> {
+        // Objects that hold each other (`self.page = self.get_page()`, a
+        // value made from `self`): a pair met again while it is compared is
+        // the same unless something else in it differs.
+        let pair = address(x).zip(address(y));
+        if pair.is_some_and(|p| !self.pairs.insert(p)) {
+            return Some(true);
+        }
+        let same = self.compare(x, y, depth);
+        if let Some(pair) = pair
+            && same != Some(true)
+        {
+            self.pairs.remove(&pair);
+        }
+        if same.is_none() && self.cause.is_none() {
+            let short = |v: &Value| {
+                let text = v.to_string();
+                match text.char_indices().nth(MAX_NAMED) {
+                    Some((at, _)) => format!("{}...", &text[..at]),
+                    None => text,
+                }
+            };
+            self.cause = Some(match (short(x), short(y)) {
+                (a, b) if a == b => format!("{a} cannot be compared"),
+                (a, b) => format!("{a} in one version, {b} in the other"),
+            });
+        }
+        same
+    }
+
+    fn compare(&mut self, x: &Value, y: &Value, depth: usize) -> Option<bool> {
         if depth > MAX_DEPTH || !crate::languages::python::value::visit(1) {
             return None;
         }
@@ -368,10 +436,24 @@ impl Cx<'_> {
             // A coroutine object not yet awaited (`asyncio.gather(fetch(a))`):
             // the same unchanged function called with the same arguments.
             (Value::Coro(c), Value::Coro(d)) => {
+                // One of a nested function: the closure decides.
+                if c.captured.is_some() || d.captured.is_some() {
+                    let call = |c: &value::CoroVal| FuncVal {
+                        symbol: c.symbol.clone(),
+                        captured: c.captured.clone().unwrap_or_default(),
+                        bound: None,
+                        raw: c.raw,
+                        lambda: None,
+                        partial: c.args.clone(),
+                        partial_kwargs: c.kwargs.clone(),
+                        attrs: Default::default(),
+                    };
+                    return (c.awaited.get() == d.awaited.get()
+                        && self.same_func(&call(c), &call(d), depth))
+                    .then_some(true);
+                }
                 if c.symbol != d.symbol
                     || c.awaited.get() != d.awaited.get()
-                    || c.captured.is_some()
-                    || d.captured.is_some()
                     || c.args.len() != d.args.len()
                     || c.kwargs.len() != d.kwargs.len()
                     || !self.code_unchanged(&c.symbol)
@@ -395,6 +477,44 @@ impl Cx<'_> {
                 }
                 Some(true)
             }
+            // Iterators: the items they still give and how they end.
+            (Value::Gen(g), Value::Gen(h)) => {
+                let (Ok(g), Ok(h)) = (g.try_borrow(), h.try_borrow()) else {
+                    return None;
+                };
+                let followed = |g: &value::GenState| {
+                    g.owner.is_none() && !matches!(g.end, value::GenEnd::Unknown(_))
+                };
+                match (&g.lazy, &h.lazy) {
+                    (None, None) if followed(&g) && followed(&h) && g.kind == h.kind => {
+                        let rest =
+                            |g: &value::GenState| g.items[g.pos.min(g.items.len())..].to_vec();
+                        let ends = match (&g.end, &h.end) {
+                            (value::GenEnd::Raise(a, _), value::GenEnd::Raise(b, _)) => a == b,
+                            (a, b) => a == b,
+                        };
+                        match self.all(&rest(&g), &rest(&h), depth)? {
+                            true if ends => Some(true),
+                            _ => Some(false),
+                        }
+                    }
+                    (
+                        Some(value::Lazy::Count { next: a, step: b }),
+                        Some(value::Lazy::Count { next: c, step: d }),
+                    ) => Some(self.same(a, c, depth + 1)? && self.same(b, d, depth + 1)?),
+                    (Some(value::Lazy::Repeat(a)), Some(value::Lazy::Repeat(b))) => {
+                        self.same(a, b, depth + 1)
+                    }
+                    _ => None,
+                }
+            }
+            // A class: what it defines may have changed.
+            (Value::Class(c), Value::Class(d)) if c == d => {
+                (self.before.enums().record_def(c).is_none()
+                    && self.after.enums().record_def(c).is_none()
+                    || self.class_unchanged(c))
+                .then_some(true)
+            }
             (Value::List(l), Value::List(m)) => {
                 let (l, m) = (l.borrow().clone(), m.borrow().clone());
                 self.all(&l, &m, depth)
@@ -408,9 +528,10 @@ impl Cx<'_> {
                 let mut out = true;
                 for ((k1, v1), (k2, v2)) in d.iter().zip(e.iter()) {
                     if holds_code(k1) || holds_code(k2) {
-                        return None;
-                    }
-                    if !k1.same(k2) {
+                        if self.same(k1, k2, depth + 1) != Some(true) {
+                            return None;
+                        }
+                    } else if !k1.same(k2) {
                         return plain(x, y);
                     }
                     out &= self.same(v1, v2, depth + 1)?;
@@ -428,15 +549,20 @@ impl Cx<'_> {
                     || o.has_unknown()
                     || p.has_unknown()
                 {
+                    if o.class == p.class {
+                        self.cause = Some(format!("{x} was made from a value that is not known"));
+                    }
                     return None;
                 }
                 let (a, b) = (value::assigned_attrs(o), value::assigned_attrs(p));
                 if a.len() != b.len() {
+                    self.cause = Some(format!("the versions wrote other things into {x}"));
                     return None;
                 }
                 for (name, v1) in &a {
                     let (_, v2) = b.iter().find(|(k, _)| k == name)?;
                     if !self.same(v1, v2, depth + 1)? {
+                        self.cause = Some(format!("{x} was made from other values"));
                         return None;
                     }
                 }
@@ -686,8 +812,8 @@ impl Cx<'_> {
     /// The receivers of a method passed on: the same class with the same
     /// definition (class attributes, fields, bases) and equal attributes.
     fn receiver_same(&mut self, o: &value::Object, p: &value::Object, depth: usize) -> bool {
-        let (b, a) = (self.before.enums(), self.after.enums());
-        let defined_same = |class: &str| matches!((b.record_def(class), a.record_def(class)), (Some(x), Some(y)) if x == y);
+        let b = self.before.enums();
+        let defined_same = |class: &str| same_definition(self.before, self.after, class);
         if o.class != p.class
             || o.has_unknown()
             || p.has_unknown()
@@ -760,12 +886,13 @@ impl Cx<'_> {
     /// module names those read have the same source in both versions, and
     /// none of those names is module state a run can change.
     fn code_unchanged(&mut self, symbol: &str) -> bool {
-        if self.failed.contains(symbol) {
+        if let Some(why) = self.failed.get(symbol) {
+            self.cause.clone_from(why);
             return false;
         }
         let same = self.code_unchanged_on(symbol, None);
         if !same {
-            self.failed.insert(symbol.to_owned());
+            self.failed.insert(symbol.to_owned(), self.cause.clone());
         }
         same
     }
@@ -788,10 +915,14 @@ impl Cx<'_> {
                 continue;
             }
             // Found changed before (the receiver only matters for `symbol`).
-            if (receivers.is_none() || s != symbol) && self.failed.contains(&s) {
+            if (receivers.is_none() || s != symbol)
+                && let Some(why) = self.failed.get(&s)
+            {
+                self.cause.clone_from(why);
                 return false;
             }
             if !unchanged_text(self.before, self.after, &s) {
+                self.cause = Some(format!("{s} changed"));
                 return false;
             }
             for (side, env) in [self.before, self.after].into_iter().enumerate() {
@@ -870,6 +1001,9 @@ impl Cx<'_> {
                         Name::Function => todo.push(full),
                         Name::Ok => {}
                         Name::Unsafe => {
+                            if self.cause.is_none() {
+                                self.cause = Some(format!("{s} reads {full}, which may differ"));
+                            }
                             return false;
                         }
                     }
@@ -929,12 +1063,12 @@ impl Cx<'_> {
             return Name::Ok;
         }
         // A logger (`log = logging.getLogger(__name__)`): its methods do
-        // nothing a result can see.
+        // nothing a result can see. A compiled pattern never changes.
         if let (Some(x), Some(y)) = (b.module_objects.get(full), a.module_objects.get(full))
             && x == y
             && matches!(
                 x.class.as_str(),
-                "logging.getLogger" | "collections.namedtuple" | "namedtuple"
+                "logging.getLogger" | "collections.namedtuple" | "namedtuple" | "re.compile"
             )
         {
             return Name::Ok;
@@ -995,7 +1129,8 @@ impl Cx<'_> {
             // Seen before (from the other version's code, or in a cycle):
             // what it was found then.
             if !self.classes.insert(key.clone()) {
-                return if self.classes_failed.contains(&key) {
+                return if let Some(why) = self.classes_failed.get(&key) {
+                    self.cause.clone_from(why);
                     Name::Unsafe
                 } else {
                     Name::Ok
@@ -1024,7 +1159,7 @@ impl Cx<'_> {
                 }
             });
             if !ok {
-                self.classes_failed.insert(key);
+                self.classes_failed.insert(key, self.cause.clone());
             }
             return if ok { Name::Ok } else { Name::Unsafe };
         }
@@ -1145,8 +1280,9 @@ impl Cx<'_> {
         class: &str,
         receivers: Option<(&value::Object, &value::Object)>,
     ) -> bool {
-        if self.classes_failed.contains(class) {
+        if let Some(why) = self.classes_failed.get(class) {
             if receivers.is_none() {
+                self.cause.clone_from(why);
                 return false;
             }
             self.classes.remove(class);
@@ -1160,7 +1296,8 @@ impl Cx<'_> {
             self.classes.remove(class);
         }
         if !same && receivers.is_none() {
-            self.classes_failed.insert(class.to_owned());
+            self.classes_failed
+                .insert(class.to_owned(), self.cause.clone());
         }
         same
     }
@@ -1170,11 +1307,13 @@ impl Cx<'_> {
         class: &str,
         receivers: Option<(&value::Object, &value::Object)>,
     ) -> bool {
-        let (b, a) = (self.before.enums(), self.after.enums());
-        let (Some(rb), Some(ra)) = (b.record_def(class), a.record_def(class)) else {
+        let b = self.before.enums();
+        let Some(rb) = b.record_def(class) else {
+            self.cause = Some(format!("the class {class} is not one the run follows"));
             return false;
         };
-        if rb != ra {
+        if !same_definition(self.before, self.after, class) {
+            self.cause = Some(format!("the class {class} changed"));
             return false;
         }
         let methods: Vec<String> = std::iter::once(class.to_owned())
@@ -1204,6 +1343,46 @@ enum Name {
     Function,
     Ok,
     Unsafe,
+}
+
+/// Whether a class has the same definition in both versions. The index
+/// keeps the places of the expressions in a class body, which move with
+/// every line added above it: their text is compared instead.
+fn same_definition(before: &dyn SimEnv, after: &dyn SimEnv, class: &str) -> bool {
+    use crate::languages::python::enums::{FieldDefault, RecordDef};
+    fn without_places(env: &dyn SimEnv, class: &str) -> Option<(RecordDef, Vec<String>)> {
+        let mut def = env.enums().record_def(class)?.clone();
+        let text = |module: &str, start: u32, end: u32| {
+            env.parsed_module(module)?
+                .text
+                .get(start as usize..end as usize)
+                .map(str::to_owned)
+        };
+        let mut texts = Vec::new();
+        for place in def.class_exprs.values_mut() {
+            texts.push(text(&def.module, place[0], place[1])?);
+            *place = [0, 0];
+        }
+        for f in &mut def.fields {
+            if let FieldDefault::Lambda { module, start, end }
+            | FieldDefault::Expr { module, start, end } = &mut f.default
+            {
+                texts.push(text(module, *start, *end)?);
+                (*start, *end) = (0, 0);
+            }
+        }
+        Some((def, texts))
+    }
+    match (
+        before.enums().record_def(class),
+        after.enums().record_def(class),
+    ) {
+        (Some(_), Some(_)) => {
+            let (x, y) = (without_places(before, class), without_places(after, class));
+            x.is_some() && x == y
+        }
+        _ => false,
+    }
 }
 
 /// Plain values: equal or not (`None` when they hold code or are not

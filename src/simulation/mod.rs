@@ -461,7 +461,7 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
                 .collect::<Result<_, String>>()?,
         )),
         Value::New(n) => {
-            if env.enums().record_def(&n.class).is_none() {
+            if env.enums().module_record(&n.class).is_none() {
                 return Err(format!("class {} is not defined in this version", n.class));
             }
             Ok(Value::New(Rc::new(
@@ -491,7 +491,7 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
             ))
         }
         Value::Object(o) if o.unresolved => {
-            let Some(def) = env.enums().record_def(&o.class) else {
+            let Some(def) = env.enums().module_record(&o.class) else {
                 return Err(format!("class {} is not defined in this version", o.class));
             };
             if let Some(why) = &def.opaque {
@@ -678,6 +678,7 @@ impl SideOutcome {
                 diagnostics: Vec::new(),
                 unknown_calls: Vec::new(),
                 questions: Vec::new(),
+                made_answers: Vec::new(),
                 facts: Vec::new(),
                 known_conditions: Vec::new(),
                 assumes_nothing: false,
@@ -692,6 +693,11 @@ impl SideOutcome {
         }
     }
 }
+
+/// The stub that has a run answer the questions no other stub answers, with
+/// a number to vary the answers by (see `Interp::answer_rest`). Explore uses
+/// it and writes the answers into the case as stubs of their own.
+const ANSWER_REST: &str = "?";
 
 /// One version's run. A panic inside the evaluator costs this side only:
 /// everything the run built is dropped by the unwinding, and the next run
@@ -731,6 +737,10 @@ fn run_side_unguarded(
     inputs.extend(values(side_inputs, "input")?);
     let mut stubs_map = values(&spec.stubs, "stub")?;
     stubs_map.extend(values(side_stubs, "stub")?);
+    let answer_rest = match stubs_map.remove(ANSWER_REST) {
+        Some(Value::Int(seed)) => Some(seed as u64),
+        _ => None,
+    };
     let mut diagnostics = Vec::new();
     let mut stubs: HashMap<String, Value> = HashMap::new();
     for (k, v) in stubs_map {
@@ -754,6 +764,7 @@ fn run_side_unguarded(
                 diagnostics,
                 unknown_calls: Vec::new(),
                 questions: Vec::new(),
+                made_answers: Vec::new(),
                 facts: Vec::new(),
                 known_conditions: Vec::new(),
                 assumes_nothing: false,
@@ -776,9 +787,8 @@ fn run_side_unguarded(
         .rsplit_once('.')
         .filter(|(owner, name)| {
             snap.enums()
-                .record_def(owner)
-                .and_then(|r| r.methods.get(*name))
-                .is_some_and(|k| k == "classmethod")
+                .module_record(owner)
+                .is_some_and(|r| r.takes_class(name))
         })
         .and_then(|_| p.posonlyargs.iter().chain(p.args.iter()).next())
         .map(|pd| pd.parameter.name.id.to_string());
@@ -912,7 +922,10 @@ fn run_side_unguarded(
         }
         then.push(step);
     }
-    let interp = Interp::new(snap, &stubs, limits).then_call(then);
+    let mut interp = Interp::new(snap, &stubs, limits).then_call(then);
+    if let Some(seed) = answer_rest {
+        interp.answer_rest(seed);
+    }
     let interp = match detail {
         Detail::Full => interp,
         Detail::Summary => interp.statuses_only(),
@@ -1122,6 +1135,7 @@ fn run_side_unguarded(
             diagnostics,
             unknown_calls: out.unknown_calls.clone(),
             questions: out.questions.clone(),
+            made_answers: out.made_answers.clone(),
             facts: out.facts.clone(),
             known_conditions,
             assumes_nothing: out.assumed_at.is_none(),
@@ -1611,7 +1625,8 @@ fn paired(
         }
     };
     let (mut rc, rs) = compare(result_state(&b.result), result_state(&a.result));
-    let mut not_comparable = None;
+    let mut not_comparable: Option<String> = None;
+    let mut cause = None;
     // Results holding functions: the same when the code they run is
     // unchanged and what they captured is equal.
     if rc == Comparison3::NotComparable
@@ -1619,9 +1634,9 @@ fn paired(
         && (holds_function(x) || holds_function(y))
     {
         match funcs::same_behavior(x, y, before, after) {
-            Some(true) => rc = Comparison3::Same,
-            Some(false) => rc = Comparison3::Different,
-            None => {}
+            Ok(true) => rc = Comparison3::Same,
+            Ok(false) => rc = Comparison3::Different,
+            Err(why) => cause = why,
         }
     }
     // A result that holds a value from outside the analyzed code depends
@@ -1632,7 +1647,7 @@ fn paired(
         && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
         && (crate::languages::python::value::holds_external(x)
             || crate::languages::python::value::holds_external(y))
-        && !funcs::same_outside_accesses(
+        && let Err(calls) = funcs::same_outside_accesses(
             b.external_log.as_deref(),
             a.external_log.as_deref(),
             x,
@@ -1642,16 +1657,18 @@ fn paired(
         )
     {
         rc = Comparison3::NotComparable;
-        not_comparable = Some(
-            "the returned values hold values from outside the analyzed code, and the versions made different outside calls before returning them",
-        );
+        let why = "the returned values hold values from outside the analyzed code, and the versions made different outside calls before returning them";
+        not_comparable = Some(match calls {
+            Some(calls) => format!("{why} ({calls})"),
+            None => why.to_owned(),
+        });
     }
     if rc == Comparison3::NotComparable
         && not_comparable.is_none()
         && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
     {
         use crate::languages::python::value as v;
-        not_comparable = Some(if holds_code(x, false) || holds_code(y, false) {
+        let why = if holds_code(x, false) || holds_code(y, false) {
             "the returned values hold functions whose behavior cannot be compared"
         } else if holds_function(x) || holds_function(y) {
             "the returned values hold values from outside the analyzed code computed from code or objects of the analyzed code, or from what it wrote into them, which cannot be shown to be the same"
@@ -1659,6 +1676,10 @@ fn paired(
             "the returned objects have attributes whose values are not known"
         } else {
             "the returned values hold values from outside the analyzed code that may differ"
+        };
+        not_comparable = Some(match cause {
+            Some(cause) => format!("{why} ({cause})"),
+            None => why.to_owned(),
         });
     }
 

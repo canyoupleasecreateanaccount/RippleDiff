@@ -4,7 +4,8 @@
 
 Writes COUNT random programs (from SEED on) that put dicts into lists, dicts,
 attributes and module names, hand them to functions, methods, closures,
-lambdas and `partial`, and write `predict(1)` into them. Each runs in CPython
+lambdas and code of the standard library that keeps or gives them back, and
+write `predict(1)` into them. Each runs in CPython
 in two versions of `predict`; a function whose returned number differs must
 have its return value reached in the report, or the report must say it is
 partial. Prints how many programs did what ("ok0": nothing differs; "extra":
@@ -23,6 +24,78 @@ from concurrent.futures import ProcessPoolExecutor
 INT = "int"
 LEAF = "leaf"  # {'v': int}
 MAX_EVENTS = 100_000
+
+# Ways to make a container of `{x}`, and to read an item of `{e}`.
+NEW_LIST = ["[{x}]"] * 6 + [
+    "list([{x}])",
+    "[*[{x}]]",
+    "[{x}] + []",
+    "list(map(lambda q: q, [{x}]))",
+    "collections.deque([{x}])",
+    "copy.copy([{x}])",
+    "sorted([{x}], key=id)",
+    "[q for q in [{x}]]",
+    "[{x}] * 2",
+    "[*({x},)]",
+    "[] or [{x}]",
+    "sum([[{x}]], [])",
+    "list(filter(None, [{x}]))",
+    "[{x}][:]",
+    "[{x}].copy()",
+    "list({{'k': {x}}}.values())",
+]
+NEW_DICT = ["{{'k': {x}}}"] * 4 + [
+    "dict(k={x})",
+    "dict([('k', {x})])",
+    "dict(zip(['k'], [{x}]))",
+    "dict.fromkeys(['k'], {x})",
+    "collections.OrderedDict(k={x})",
+    "collections.ChainMap({{'k': {x}}})",
+    "collections.defaultdict(dict, k={x})",
+    "{{**{{'k': {x}}}}}",
+    "{{q: {x} for q in 'k'}}",
+    "dict(**{{'k': {x}}})",
+    "{{'k': {x}}} | {{}}",
+    "{{'k': {x}}}.copy()",
+    "collections.OrderedDict([('k', {x})])",
+    "collections.defaultdict(lambda: {x})",
+    "{{p: q for p, q in {{'k': {x}}}.items()}}",
+]
+LIST_ITEM = ["{e}[0]"] * 5 + [
+    "{e}[-1]",
+    "next(iter({e}))",
+    "list({e})[0]",
+    "next(map(lambda q: q, {e}))",
+    "next(itertools.chain({e}, []))",
+    "next(enumerate({e}))[1]",
+    "next(zip({e}, [0]))[0]",
+    "max({e}, key=id)",
+    "functools.reduce(lambda p, q: p, {e})",
+    "copy.copy({e})[0]",
+    "[q for q in {e}][0]",
+    "next(q for q in {e})",
+    "{e}[:1][0]",
+    "{e}.__getitem__(0)",
+]
+DICT_ITEM = ["{e}['k']"] * 5 + [
+    "{e}.get('k')",
+    "list({e}.values())[0]",
+    "list({e}.items())[0][1]",
+    "operator.itemgetter('k')({e})",
+    "dict({e})['k']",
+    "{e}.setdefault('k', None)",
+    "copy.copy({e})['k']",
+    "[{e}[q] for q in {e}][0]",
+    "(lambda k, **more: k)(**{e})",
+    "{e}.__getitem__('k')",
+]
+FIELD = ["{e}.{f}"] * 6 + [
+    "getattr({e}, '{f}')",
+    "operator.attrgetter('{f}')({e})",
+    "types.SimpleNamespace(o={e}).o.{f}",
+    "copy.copy({e}).{f}",
+    "{e}.__getattribute__('{f}')",
+]
 
 
 class Gen:
@@ -58,12 +131,15 @@ class Gen:
             return self.r.choice(["{'v': 0}", "dict(v=0)", "{'v': 0, 'w': 1}"])
         if t[0] == "list":
             x = self.new(t[1], scope)
-            return self.r.choice([f"[{x}]", f"[{x}]", f"list([{x}])"])
+            return self.r.choice(NEW_LIST).format(x=x)
         if t[0] == "dict":
             x = self.new(t[1], scope)
-            return self.r.choice([f"{{'k': {x}}}", f"dict(k={x})"])
+            return self.r.choice(NEW_DICT).format(x=x)
         c = self.classes[t[1]]
-        return f"{c['name']}({', '.join(self.new(ft, scope) for _, ft in c['fields'])})"
+        args = [self.new(ft, scope) for _, ft in c["fields"]]
+        if self.r.random() < 0.3:
+            args = [f"{f}={a}" for a, (f, _) in zip(args, c["fields"])]
+        return f"{c['name']}({', '.join(args)})"
 
     def paths(self, t, scope):
         out = []
@@ -74,15 +150,13 @@ class Gen:
             if depth == 0 or et in (INT, LEAF):
                 return
             if et[0] == "list":
-                e = self.r.choice([f"{e}[0]", f"{e}[-1]", f"next(iter({e}))", f"{e}[0]"])
-                go(e, et[1], depth - 1)
+                go(self.r.choice(LIST_ITEM).format(e=e), et[1], depth - 1)
             elif et[0] == "dict":
-                e = self.r.choice([f"{e}['k']", f"{e}.get('k')", f"list({e}.values())[0]"])
-                go(e, et[1], depth - 1)
+                go(self.r.choice(DICT_ITEM).format(e=e), et[1], depth - 1)
             else:
-                for f, ft in self.classes[et[1]]["fields"]:
-                    way = [f"{e}.{f}", f"{e}.{f}", f"getattr({e}, '{f}')"]
-                    go(self.r.choice(way), ft, depth - 1)
+                for i, (f, ft) in enumerate(self.classes[et[1]]["fields"]):
+                    ways = FIELD + ["{e}[{i}]"] * (3 if self.classes[et[1]]["fixed"] else 0)
+                    go(self.r.choice(ways).format(e=e, f=f, i=i), ft, depth - 1)
 
         for v, vt in scope + self.globals:
             go(v, vt, 3)
@@ -98,6 +172,9 @@ class Gen:
             o = self.new(("obj", f["cls"]), scope)
             if r < 0.15:
                 return f"getattr({o}, '{n}')({', '.join(args)})", f["ret"]
+            if r < 0.2:
+                given = ", ".join([f"'{n}'"] + args)
+                return f"operator.methodcaller({given})({o})", f["ret"]
             if r < 0.3:
                 cls = self.classes[f["cls"]]["name"]
                 return f"{cls}.{n}({', '.join([o] + args)})", f["ret"]
@@ -114,23 +191,49 @@ class Gen:
             return f"(lambda q: {n}({', '.join(['q'] + args[1:])}))({args[0]})", f["ret"]
         elif r < 0.75 and args:
             return f"{n}(*[{', '.join(args)}])", f["ret"]
+        elif r < 0.8 and args:
+            return f"next(map({n}, {', '.join(f'[{a}]' for a in args)}))", f["ret"]
+        elif r < 0.83 and args:
+            return f"next(itertools.starmap({n}, [({', '.join(args)},)]))", f["ret"]
+        elif r < 0.86 and args:
+            rest = ", ".join(["q"] + args[1:])
+            way = self.r.choice(["[{} for q in [{}]][0]", "next({} for q in [{}])"])
+            return way.format(f"{n}({rest})", args[0]), f["ret"]
         return f"{n}({', '.join(args)})", f["ret"]
 
     def put(self, scope):
         """A statement that puts an object into another."""
+        fixed = lambda t: t[0] == "obj" and self.classes[t[1]]["fixed"]
         found = [(e, t) for t in self.containers() for e in self.paths(t, scope)]
+        found = [x for x in found if not fixed(x[1])]
         if not found:
             return None
         e, t = self.r.choice(found)
         if t[0] == "obj":
             f, ft = self.r.choice(self.classes[t[1]]["fields"])
             a = self.new(ft, scope)
-            return self.r.choice([f"{e}.{f} = {a}", f"{e}.{f} = {a}", f"setattr({e}, '{f}', {a})"])
+            ways = [f"{e}.{f} = {a}"] * 5 + [f"setattr({e}, '{f}', {a})"]
+            ways += [f"setattr({e}, ''.join(['{f}']), {a})", f"{e}.__setattr__('{f}', {a})"]
+            ways += [f"{e}.__dict__.update({f}={a})", f"vars({e})['{f}'] = {a}"]
+            ways += [f"{e}.__dict__['{f}'] = {a}", f"object.__setattr__({e}, '{f}', {a})"]
+            ways += [f"vars({e}).update({{'{f}': {a}}})", f"[setattr({e}, '{f}', q) for q in [{a}]]"]
+            return self.r.choice(ways)
         a = self.new(t[1], scope)
         if t[0] == "list":
             ways = [f"{e}[0] = {a}", f"{e}.append({a})", f"{e}.insert(0, {a})"]
-            return self.r.choice(ways + [f"{e}.extend([{a}])", f"{e}[:] = [{a}]"])
+            ways += [f"{e}.extend([{a}])", f"{e}[0] = {a}", f"operator.setitem({e}, 0, {a})"]
+            ways += [f"list.append({e}, {a})", f"operator.iadd({e}, [{a}])", f"{e}[0:1] = [{a}]"]
+            ways += [f"b = {e}.append; b({a})", f"list(map({e}.append, [{a}]))"]
+            ways += [f"[{e}.append(q) for q in [{a}]]", f"functools.partial({e}.append, {a})()"]
+            ways += [f"{e}.__setitem__(0, {a})", f"{e}.__iadd__([{a}])", f"{e}[:] = [{a}]"]
+            ways += [f"{e}.pop(); {e}.append({a})", f"{e}.append({a}); {e}.reverse()"]
+            ways += [f"{e}.clear(); {e}.extend([{a}])", f"{e}.append({a}); del {e}[0]"]
+            return self.r.choice(ways)
         ways = [f"{e}['k'] = {a}", f"{e}.update(k={a})", f"{e}.update({{'k': {a}}})"]
+        ways += [f"operator.setitem({e}, 'k', {a})", f"{e}.__setitem__('k', {a})"]
+        ways += [f"{e}.__ior__({{'k': {a}}})", f"{e}.update([('k', {a})])"]
+        ways += [f"b = {e}.update; b(k={a})", f"{e}.pop('k'); {e}.setdefault('k', {a})"]
+        ways += [f"list(map({e}.__setitem__, ['k'], [{a}]))", f"{e}.update(**{{'k': {a}}})"]
         return self.r.choice(ways)
 
     def stmts(self, scope, indent, depth, count):
@@ -150,13 +253,19 @@ class Gen:
                         scope.append((v, c[1]))
             elif x < 0.65:
                 s = self.put(scope)
-                if s:
+                leaves = self.paths(LEAF, scope) if s and r.random() < 0.1 else []
+                if leaves:
+                    out.append(f"{pad}if {r.choice(leaves)}['v'] > 2:")
+                    out.append(f"{pad}    {s}")
+                elif s:
                     out.append(pad + s)
             elif x < 0.75:
                 leaves = self.paths(LEAF, scope)
                 if leaves:
                     item = "{}['v'] = predict(1)"
-                    way = r.choice([item, "{}.update(v=predict(1))", item])
+                    ways = ["{}.update(v=predict(1))", "{}.update([('v', predict(1))])"]
+                    ways += ["{}.__setitem__('v', predict(1))", "{0}['v'] = {0}['v'] + predict(1)"]
+                    way = r.choice([item] * 8 + ways)
                     out.append(pad + way.format(r.choice(leaves)))
             elif x < 0.85 and depth:
                 lists = [t for t in self.containers() if t[0] == "list"]
@@ -167,7 +276,11 @@ class Gen:
                     body = self.stmts(scope + [(v, t[1])], indent + 1, depth - 1, 2)
                     if body:
                         out += [f"{pad}for {v} in list({e}):"] + body
-            elif x < 0.92 and depth:
+            elif x < 0.87 and depth:
+                t, v = self.type(), self.name("w")
+                out.append(f"{pad}with contextlib.nullcontext({self.new(t, scope)}) as {v}:")
+                out += self.stmts(scope + [(v, t)], indent + 1, 0, 2) or [f"{pad}    pass"]
+            elif x < 0.93 and depth:
                 g, p, t = self.name("g"), self.name("p"), self.type()
                 inner = scope + [(p, t)]
                 leaves = self.paths(LEAF, inner)
@@ -236,14 +349,24 @@ class Gen:
 
     def program(self):
         r = self.r
-        out = ["import functools", "", "", "def predict(n):", "    return n + 1", ""]
+        used = "collections contextlib copy dataclasses functools itertools operator types typing"
+        out = [f"import {m}" for m in used.split()]
+        out += ["", "", "def predict(n):", "    return n + 1", ""]
         out += ["", "LOG = []", ""]
         for i in range(r.randrange(0, 3)):
             fields = [(self.name("t"), self.type(1)) for _ in range(r.randrange(1, 3))]
-            out += [f"class C{i}:"]
-            out += [f"    def __init__(self, {', '.join(f for f, _ in fields)}):"]
-            out += [f"        self.{f} = {f}" for f, _ in fields] + [""]
-            self.classes.append({"name": f"C{i}", "fields": fields})
+            kind, names = r.random(), [f for f, _ in fields]
+            self.classes.append({"name": f"C{i}", "fields": fields, "fixed": kind < 0.25})
+            if kind < 0.1:
+                out += [f"C{i} = collections.namedtuple('C{i}', '{' '.join(names)}')", ""]
+                continue
+            if kind < 0.45:
+                base = "(typing.NamedTuple)" if kind < 0.25 else ""
+                out += [] if base else ["@dataclasses.dataclass"]
+                out += [f"class C{i}{base}:"] + [f"    {f}: object" for f in names] + [""]
+            else:
+                out += [f"class C{i}:", f"    def __init__(self, {', '.join(names)}):"]
+                out += [f"        self.{f} = {f}" for f in names] + [""]
             methods = []
             for _ in range(r.randrange(0, 3)):
                 text, f = self.func(i)
@@ -307,13 +430,18 @@ def returned(src):
     return seen
 
 
+def differ(old, new):
+    """Whether calls returned something else, not only more or fewer did."""
+    return old != new if len(old) == len(new) else set(old) != set(new)
+
+
 def check(binary, src):
     """(what happened, functions missed or how many more were reached)."""
     try:
         old, new = returned(src), returned(after(src))
     except Exception as e:  # noqa: BLE001 - any error of the program
         return "err", repr(e)
-    want = {k.replace(".<locals>", "") for k in old if old[k] != new.get(k)}
+    want = {k.replace(".<locals>", "") for k in old if differ(old[k], new.get(k, []))}
     want = {k for k in want if "<" not in k and k != "predict"}
     who = {f"GIT_{w}_{x}": "fuzz" for w in ("AUTHOR", "COMMITTER") for x in ("NAME", "EMAIL")}
     env = dict(os.environ, **who)
@@ -357,7 +485,7 @@ def reduce(args):
 
     def misses(lines):
         text = "\n".join(lines)
-        return "predict(1)" in text and check(binary, text)[0] == "MISS"
+        return "predict(1)" in text and after(text) != text and check(binary, text)[0] == "MISS"
 
     lines = [l for l in Gen(seed).program().split("\n") if l.strip()]
     n = max(1, len(lines) // 3)

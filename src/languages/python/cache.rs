@@ -21,7 +21,7 @@ use crate::model::{
 };
 
 /// Changes whenever what is stored or how PyCG's output is read changes.
-const FORMAT: &str = "rd-callgraph-2";
+const FORMAT: &str = "rd-callgraph-5";
 /// The PyCG revision RippleDiff builds with (Cargo.toml).
 const PYCG_REV: &str = "b9c8fdfc6ce1b62ed2c3c46a4b6d93b321edcd1f";
 

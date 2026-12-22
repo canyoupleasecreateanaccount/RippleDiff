@@ -12,8 +12,18 @@ complete report still leaves out (changelog, 0.9.0):
 - A function of a module's own code that writes a changed value into its
   argument (`F = lambda d, v: d.update(v=v)` at module level, given to
   other code) is not followed, and the report does not say so.
+- A value computed when a module is imported (`RATE = load_rate()` at
+  module level, `rate = load_rate()` in a class body, the default of a
+  parameter) by a changed function: the report lists the module among the
+  callers of the function with an unknown value flow, but does not follow
+  the value to the reads of the name.
 - Changed values in an exception (`raise Error(value)`) are a note: the
   code that catches it is not followed.
+- Ways to set or read a value that are rare: `f.__defaults__`,
+  `sys.modules[__name__].X = v`, `globals()["X"] = v` in one function read
+  in another, a value sent into a generator (`g.send(v)`), a list changed
+  by `rows *= n`, `ChainMap.maps.append`, `setattr` or `list.append` itself
+  given to other code (`map(list.append, tables, rows)`).
 - The body of a class made inside a function reads the function's names
   without the flow seeing it.
 - Objects that go everywhere reach the limits of the search: a generic

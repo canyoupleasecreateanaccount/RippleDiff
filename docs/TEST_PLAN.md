@@ -70,7 +70,8 @@ functions whose return value a changed `predict(n)` must reach, in a report
 that is complete (`changed_values_reach_the_functions_that_return_them`).
 `scripts/fuzz/flows.py BINARY SEED COUNT [--reduce]` writes random programs
 that hand dicts around (lists, attributes, module names, closures, lambdas,
-`partial`, methods taken by name) and write into them, runs each in CPython
+`partial`, methods taken by name, and the ways of the standard library to
+build, change and read containers) and write into them, runs each in CPython
 with two versions of `predict`, and lists those where a function's result
 differs and a complete report does not reach it. Run it for a few thousand
 programs after a change of the flow; reduced programs go to `tests/flows/`.

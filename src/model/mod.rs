@@ -132,7 +132,7 @@ pub struct Snapshots {
     pub after: SnapshotGraph,
 }
 
-#[derive(Serialize, Debug, Default)]
+#[derive(Clone, Serialize, Debug, Default)]
 pub struct SnapshotGraph {
     pub sha: String,
     pub nodes: Vec<Node>,

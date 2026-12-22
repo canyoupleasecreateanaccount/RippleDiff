@@ -14421,7 +14421,7 @@ fn changed_values_reach_the_functions_that_return_them() {
             cases.push((name.to_owned(), format!("{code}\n"), returned));
         }
     }
-    assert!(cases.len() > 90, "{}", cases.len());
+    assert!(cases.len() > 850, "{}", cases.len());
     for some in cases.chunks(8) {
         let returned: Vec<Vec<&str>> = some
             .iter()

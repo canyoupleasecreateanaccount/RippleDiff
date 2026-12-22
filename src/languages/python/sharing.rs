@@ -17,9 +17,9 @@ use std::collections::{HashMap, HashSet};
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, ExprContext, Operator, Stmt, StmtFunctionDef};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 
-use super::flow::{fresh_kind, is_literal, local_names};
+use super::flow::{adder, attributes_of, fresh_kind, is_literal, local_names, sets};
 
 /// No depth: every object reached is new.
 const ALL: usize = usize::MAX;
@@ -319,6 +319,11 @@ const COPYING: &[&str] = &[
     "next",
 ];
 
+/// Whether a call by this name keeps no reference to its arguments.
+pub(super) fn keeps_nothing(name: &str) -> bool {
+    PURE.contains(&name) || COPYING.contains(&name)
+}
+
 /// How deep a value is new: 0 when the value itself may be held elsewhere,
 /// 1 when it is a new container whose items may be, `ALL` when every
 /// object in it is new (a literal, an empty container).
@@ -362,7 +367,7 @@ pub fn fresh_depth(e: &Expr) -> usize {
                     .arguments
                     .keywords
                     .iter()
-                    .map(|k| fresh_depth(&k.value))
+                    .map(given_depth)
                     .min()
                     .unwrap_or(ALL)
                     .saturating_add(1),
@@ -499,7 +504,11 @@ fn items_depth(e: &Expr) -> usize {
         Expr::Dict(d) => d
             .items
             .iter()
-            .map(|i| fresh_depth(&i.value))
+            .map(|i| match i.key {
+                Some(_) => fresh_depth(&i.value),
+                // `{**row}`
+                None => items_depth(&i.value),
+            })
             .min()
             .unwrap_or(ALL),
         Expr::ListComp(c) => fresh_depth(&c.elt),
@@ -509,6 +518,24 @@ fn items_depth(e: &Expr) -> usize {
         e if is_literal(e) => ALL,
         _ => 0,
     }
+}
+
+/// The same for the keywords of `dict(a=x, **more)`.
+fn given_depth(k: &ruff_python_ast::Keyword) -> usize {
+    match k.arg {
+        Some(_) => fresh_depth(&k.value),
+        None => items_depth(&k.value),
+    }
+}
+
+/// How deep the values of pairs are new (`[("a", {})]`).
+fn pairs_depth(pairs: &[Expr]) -> usize {
+    pairs.iter().map(pair_depth).min().unwrap_or(ALL)
+}
+
+/// The same for one pair, or an item that may be one.
+fn pair_depth(pair: &Expr) -> usize {
+    items_depth(pair).min(fresh_depth(pair))
 }
 
 struct Scan {
@@ -524,6 +551,9 @@ struct Scan {
     record: bool,
     /// The target offset of the `for` loop whose aliases are being made.
     loop_target: Option<u32>,
+    /// The method of the call being read (`rows.append` in
+    /// `rows.append(row)`).
+    called: Option<TextRange>,
     out: Sharing,
 }
 
@@ -536,6 +566,7 @@ impl Scan {
             grew: false,
             record: false,
             loop_target: None,
+            called: None,
             out: Sharing::default(),
         }
     }
@@ -769,7 +800,16 @@ impl Scan {
             Expr::Subscript(s) if matches!(s.slice.as_ref(), Expr::Slice(_)) => {
                 self.place(&s.value, value.map_or(0, items_depth));
             }
-            Expr::Subscript(s) => self.place(&s.value, fresh),
+            Expr::Subscript(s) => {
+                // `vars(x)["rate"] = v`.
+                if let (Some(object), Expr::StringLiteral(name)) =
+                    (attributes_of(&s.value), s.slice.as_ref())
+                {
+                    self.mark(&Root::Attr(name.value.to_string()), fresh);
+                    self.place(object, fresh);
+                }
+                self.place(&s.value, fresh);
+            }
             Expr::Tuple(t) => t.elts.iter().for_each(|e| self.store(e, None)),
             Expr::List(l) => l.elts.iter().for_each(|e| self.store(e, None)),
             Expr::Starred(s) => self.store(&s.value, None),
@@ -786,6 +826,13 @@ impl Scan {
         };
         if PURE.contains(&name) {
             return;
+        }
+        for set in sets(c) {
+            let fresh = set.value.map_or(0, fresh_depth);
+            if let Some(name) = set.name {
+                self.mark(&Root::Attr(name.to_owned()), fresh);
+            }
+            self.place(set.object, fresh);
         }
         if receiver.is_none() && COPYING.contains(&name) {
             for a in &args.args {
@@ -804,20 +851,28 @@ impl Scan {
                     }
                 }
                 "insert" | "setdefault" | "__setitem__" => {
-                    if let Some(v) = args.args.get(1) {
-                        self.place(r, fresh_depth(v));
+                    if let [key, v, ..] = &*args.args {
+                        // `rows.__setitem__(slice(0, 1), [row])`.
+                        let items = name == "__setitem__" && !is_literal(key);
+                        let fresh = if items { items_depth(v) } else { ALL };
+                        self.place(r, fresh_depth(v).min(fresh));
                     }
                 }
                 "extend" | "update" | "extendleft" | "__ior__" | "__iadd__" => {
                     for a in &args.args {
                         let items = match a {
                             Expr::Starred(_) => 0,
+                            // `d.update([(k, v)])`.
+                            Expr::List(l) if name == "update" => pairs_depth(&l.elts),
+                            Expr::Tuple(t) if name == "update" => pairs_depth(&t.elts),
+                            Expr::ListComp(c) if name == "update" => pair_depth(&c.elt),
+                            Expr::Generator(c) if name == "update" => pair_depth(&c.elt),
                             a => items_depth(a),
                         };
                         self.place(r, items);
                     }
                     for k in &args.keywords {
-                        self.place(r, fresh_depth(&k.value));
+                        self.place(r, given_depth(k));
                     }
                 }
                 m if READERS.contains(&m) => {}
@@ -953,7 +1008,18 @@ impl<'a> Visitor<'a> for Scan {
 
     fn visit_expr(&mut self, expr: &'a Expr) {
         match expr {
-            Expr::Call(c) => self.call(c),
+            Expr::Call(c) => {
+                self.call(c);
+                self.called = Some(c.func.range());
+            }
+            // `add = rows.append`: its calls may put anything in the object.
+            Expr::Attribute(a)
+                if a.ctx == ExprContext::Load
+                    && self.called != Some(a.range())
+                    && adder(a.attr.as_str()).is_some() =>
+            {
+                self.escape(&a.value);
+            }
             Expr::List(l) if l.ctx == ExprContext::Load => {
                 l.elts.iter().for_each(|e| self.escape(e));
             }

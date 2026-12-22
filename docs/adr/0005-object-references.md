@@ -19,11 +19,14 @@ function or a class: which one gets to the place it is called at.
   class family, results, instances of a family, results of a call through a
   value) and moves between them (assignments, arguments, stores into
   containers and out of them). A state is a place and the path of keys from
-  the object there to the one looked for; paths are at most five keys, then
-  "anywhere inside".
+  the object there to the one looked for; paths are at most eight keys, then
+  "anywhere inside". A state another one of the search stands for (the same
+  place, a path that covers it) is not visited.
 - A search first goes back to where the object came from, then forward to
   everywhere it goes. Two calls of a function that makes a new object are
-  kept apart, unless the function keeps what it makes.
+  kept apart, unless the function keeps what it makes. A value a function
+  only passes from its argument to its result goes back to the caller that
+  gave it, not to every caller.
 - Units are read only when a search comes to a name they mention.
 - Calls of values (tables of functions, callbacks, methods taken by a
   computed name) are bound when a search needs them, by a nested search for
@@ -32,8 +35,14 @@ function or a class: which one gets to the place it is called at.
 - An object given to code outside the analyzed code is followed no further:
   what that code does is a note. An object of unknown origin is a gap.
 - A method that puts a value into an object (`rows.append(v)`,
-  `d.update(k=v)`) is a write too. When the object came from other code only,
-  it is a call of that code, not a gap.
+  `d.update(k=v)`) or takes one out by a changed value (`rows.pop(i)`,
+  `del rows[i]`) is a write too, also when the method is taken from the
+  object first (`add = rows.append`, `map(rows.append, items)`). When the
+  object came from other code only, it is a call of that code, not a gap.
+- An attribute can be set without being named as one: `setattr(x, name, v)`,
+  `vars(x)["rate"] = v`, `x.__dict__.update(rate=v)`. Names written as text
+  are followed as that attribute; a computed one, and the dict of an object
+  handed to other code, may be any attribute of the object.
 - Code of modules outside functions is followed through assignments, calls
   of analyzed functions, defaults of parameters and the same methods; other
   uses there are a gap.
@@ -44,10 +53,12 @@ function or a class: which one gets to the place it is called at.
   an argument of a function nothing calls, it is a possible call of the up
   to three classes with a method by the name.
 - Limits count states, never time, so a report does not depend on the
-  machine: 30,000 states for a question, 500,000 with the searches it
-  starts, 2,000,000 for a snapshot; one write is linked to at most 8,000
-  reads. Twice the limits made one more of 56 hard reports complete, for a
-  fifth more time and a run that did not end in 150 seconds.
+  machine: 75,000 states for a question, 1,000,000 with the searches it
+  starts, 8,000,000 for a snapshot, where 32 moves looked at from one state
+  count as one more; one write is linked to at most 8,000 reads. Each
+  question is asked with 3,000 states first, and those that need more once
+  the others are answered, so a hard one does not use up what easy ones
+  need. The ends of large searches are kept and used by later ones.
 - A call of a value whose callee is not found while writes are followed may
   read the object: the report names the functions handed around so.
 

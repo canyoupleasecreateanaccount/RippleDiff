@@ -647,8 +647,10 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             .collect()
     });
     std::thread::scope(|s| {
-        s.spawn(|| before.follow_writes(&all_before, args.max_nodes));
-        after.follow_writes(&all_after, args.max_nodes);
+        s.spawn(|| {
+            before.follow_values(&all_before, args.max_nodes, &completeness::fits);
+        });
+        after.follow_values(&all_after, args.max_nodes, &completeness::fits);
     });
     let walkers = [&before, &after].map(|s| value::Walker::new(&s.flow));
     for ((c, impact), seeds) in changed.iter().zip(impacts.iter_mut()).zip(&seeds) {

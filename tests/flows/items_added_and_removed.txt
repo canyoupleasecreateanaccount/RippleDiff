@@ -1,0 +1,1623 @@
+Ways to put an object into another and to take it out.
+(See `ways_to_write.txt` for the format.)
+
+=== put-setitem: get spawn
+G = {'k': {'v': 0}}
+def fill(n):
+    x = {'v': 0}
+    G.__setitem__('k', x)
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-dict-setitem: get spawn
+G = {'k': {'v': 0}}
+def fill(n):
+    x = {'v': 0}
+    dict.__setitem__(G, 'k', x)
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-op-setitem: get spawn
+import operator
+G = {'k': {'v': 0}}
+def fill(n):
+    x = {'v': 0}
+    operator.setitem(G, 'k', x)
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-list-append: get spawn
+G = []
+def fill(n):
+    x = {'v': 0}
+    list.append(G, x)
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-dict-update: get spawn
+G = {'k': {'v': 0}}
+def fill(n):
+    x = {'v': 0}
+    dict.update(G, {'k': x})
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-dict-setdefault: get spawn
+G = {}
+def fill(n):
+    x = {'v': 0}
+    dict.setdefault(G, 'k', x)
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-ior: get spawn
+G = {'k': {'v': 0}}
+def fill(n):
+    x = {'v': 0}
+    G.__ior__({'k': x})
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-aug-ior: get spawn
+G = {'k': {'v': 0}}
+def fill(n):
+    global G
+    x = {'v': 0}
+    G |= {'k': x}
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-iadd: get spawn
+G = []
+def fill(n):
+    x = {'v': 0}
+    G.__iadd__([x])
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-aug-iadd: get spawn
+G = []
+def fill(n):
+    global G
+    x = {'v': 0}
+    G += [x]
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-op-iadd: get spawn
+import operator
+G = []
+def fill(n):
+    x = {'v': 0}
+    operator.iadd(G, [x])
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-op-iconcat: get spawn
+import operator
+G = []
+def fill(n):
+    x = {'v': 0}
+    operator.iconcat(G, [x])
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-op-ior: get spawn
+import operator
+G = {}
+def fill(n):
+    x = {'v': 0}
+    operator.ior(G, {'k': x})
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-slice: get spawn
+G = []
+def fill(n):
+    x = {'v': 0}
+    G[:] = [x]
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-slice-end: get spawn
+G = [1]
+def fill(n):
+    x = {'v': 0}
+    G[1:] = [x]
+    x['v'] = predict(n)
+def get():
+    return G[1]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-heappush: get spawn
+import heapq
+G = []
+def fill(n):
+    x = {'v': 0}
+    heapq.heappush(G, (1, x))
+    x['v'] = predict(n)
+def get():
+    return G[0][1]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-insort: get spawn
+import bisect
+G = []
+def fill(n):
+    x = {'v': 0}
+    bisect.insort(G, (1, x))
+    x['v'] = predict(n)
+def get():
+    return G[0][1]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-insort-left: get spawn
+import bisect
+G = []
+def fill(n):
+    x = {'v': 0}
+    bisect.insort_left(G, (1, x))
+    x['v'] = predict(n)
+def get():
+    return G[0][1]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-heapreplace: get spawn
+import heapq
+G = [(0, None)]
+def fill(n):
+    x = {'v': 0}
+    heapq.heapreplace(G, (1, x))
+    x['v'] = predict(n)
+def get():
+    return G[0][1]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-heappushpop: get spawn
+import heapq
+G = [(0, None)]
+def fill(n):
+    x = {'v': 0}
+    heapq.heappushpop(G, (1, x))
+    x['v'] = predict(n)
+def get():
+    return G[0][1]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-setattr-dunder: get spawn
+class C: pass
+G = C()
+def fill(n):
+    x = {'v': 0}
+    G.__setattr__('k', x)
+    x['v'] = predict(n)
+def get():
+    return G.k['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-object-setattr: get spawn
+class C: pass
+G = C()
+def fill(n):
+    x = {'v': 0}
+    object.__setattr__(G, 'k', x)
+    x['v'] = predict(n)
+def get():
+    return G.k['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-setattr: get spawn
+class C: pass
+G = C()
+def fill(n):
+    x = {'v': 0}
+    setattr(G, 'k', x)
+    x['v'] = predict(n)
+def get():
+    return G.k['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-dunder-dict: get spawn
+class C: pass
+G = C()
+def fill(n):
+    x = {'v': 0}
+    G.__dict__['k'] = x
+    x['v'] = predict(n)
+def get():
+    return G.k['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-vars: get spawn
+class C: pass
+G = C()
+def fill(n):
+    x = {'v': 0}
+    vars(G)['k'] = x
+    x['v'] = predict(n)
+def get():
+    return G.k['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-dict-dict-update: get spawn
+class C: pass
+G = C()
+def fill(n):
+    x = {'v': 0}
+    G.__dict__.update(k=x)
+    x['v'] = predict(n)
+def get():
+    return G.k['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-vars-update: get spawn
+class C: pass
+G = C()
+def fill(n):
+    x = {'v': 0}
+    vars(G).update(k=x)
+    x['v'] = predict(n)
+def get():
+    return G.k['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-vars-update-dict: get spawn
+class C: pass
+G = C()
+def fill(n):
+    x = {'v': 0}
+    vars(G).update({'k': x})
+    x['v'] = predict(n)
+def get():
+    return G.k['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-class-attr: get spawn
+class G:
+    k = None
+def fill(n):
+    x = {'v': 0}
+    G.k = x
+    x['v'] = predict(n)
+def get():
+    return G.k['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-type-setattr: get spawn
+class G:
+    k = None
+def fill(n):
+    x = {'v': 0}
+    type.__setattr__(G, 'k', x)
+    x['v'] = predict(n)
+def get():
+    return G.k['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-deque-appendleft: get spawn
+import collections
+G = collections.deque()
+def fill(n):
+    x = {'v': 0}
+    G.appendleft(x)
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-deque-extendleft: get spawn
+import collections
+G = collections.deque()
+def fill(n):
+    x = {'v': 0}
+    G.extendleft([x])
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-queue-put: get spawn
+import queue
+G = queue.Queue()
+def fill(n):
+    x = {'v': 0}
+    G.put(x)
+    x['v'] = predict(n)
+def get():
+    return G.queue[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-queue-put-block: get spawn
+import queue
+G = queue.Queue()
+def fill(n):
+    x = {'v': 0}
+    G.put(item=x)
+    x['v'] = predict(n)
+def get():
+    return G.get()['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-map-append: get spawn
+G = []
+def fill(n):
+    x = {'v': 0}
+    list(map(G.append, [x]))
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-bound: get spawn
+G = []
+def fill(n):
+    x = {'v': 0}
+    add = G.append
+    add(x)
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-getattr-append: get spawn
+G = []
+def fill(n):
+    x = {'v': 0}
+    getattr(G, 'append')(x)
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-comp-append: get spawn
+G = []
+def fill(n):
+    x = {'v': 0}
+    [G.append(q) for q in [x]]
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-walrus: get spawn
+G = []
+def fill(n):
+    x = {'v': 0}
+    G.append(y := x)
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-moveto: get spawn
+import collections
+G = collections.OrderedDict()
+def fill(n):
+    x = {'v': 0}
+    G['k'] = x
+    G.move_to_end('k')
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-chain-maps: get spawn
+import collections
+G = collections.ChainMap({})
+def fill(n):
+    x = {'v': 0}
+    G.maps[0]['k'] = x
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-chain-set: get spawn
+import collections
+G = collections.ChainMap({})
+def fill(n):
+    x = {'v': 0}
+    G['k'] = x
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-userdict: get spawn
+import collections
+G = collections.UserDict()
+def fill(n):
+    x = {'v': 0}
+    G.data['k'] = x
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-userdict-set: get spawn
+import collections
+G = collections.UserDict()
+def fill(n):
+    x = {'v': 0}
+    G['k'] = x
+    x['v'] = predict(n)
+def get():
+    return G.data['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-counter-none: get spawn
+import types
+G = types.SimpleNamespace()
+def fill(n):
+    x = {'v': 0}
+    G.__dict__.setdefault('k', x)
+    x['v'] = predict(n)
+def get():
+    return G.k['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-contextvar: get spawn
+import contextvars
+G = contextvars.ContextVar('g')
+def fill(n):
+    x = {'v': 0}
+    G.set(x)
+    x['v'] = predict(n)
+def get():
+    return G.get()['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-weakval: get spawn
+class D(dict): pass
+G = {}
+def fill(n):
+    x = {'v': 0}
+    G.update([('k', x)])
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-update-zip: get spawn
+G = {}
+def fill(n):
+    x = {'v': 0}
+    G.update(zip(['k'], [x]))
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-tuple-target: get spawn
+G = [0, 0]
+def fill(n):
+    x = {'v': 0}
+    G[0], b = x, 1
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-star-target: get spawn
+G = [0, 0]
+def fill(n):
+    x = {'v': 0}
+    a, *G[1:] = 1, x
+    x['v'] = predict(n)
+def get():
+    return G[1]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-for-target: get spawn
+G = [0]
+def fill(n):
+    x = {'v': 0}
+    for G[0] in [x]: pass
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-with-target: get spawn
+import contextlib
+G = [0]
+def fill(n):
+    x = {'v': 0}
+    with contextlib.nullcontext(x) as G[0]: pass
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-copyto: get spawn
+G = [0]
+def fill(n):
+    x = {'v': 0}
+    G.__setitem__(slice(0, 1), [x])
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-reduce-append: get spawn
+import functools
+G = []
+def fill(n):
+    x = {'v': 0}
+    functools.reduce(lambda a, b: a.append(b) or a, [x], G)
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-super-append: get spawn
+class L(list):
+    def add(self, x):
+        super().append(x)
+G = L()
+def fill(n):
+    x = {'v': 0}
+    G.add(x)
+    x['v'] = predict(n)
+def get():
+    return G[0]['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-super-setitem: get spawn
+class D(dict):
+    def add(self, k, x):
+        super().__setitem__(k, x)
+G = D()
+def fill(n):
+    x = {'v': 0}
+    G.add('k', x)
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== put-self-setitem: get spawn
+class D(dict):
+    def add(self, k, x):
+        self.__setitem__(k, x)
+G = D()
+def fill(n):
+    x = {'v': 0}
+    G.add('k', x)
+    x['v'] = predict(n)
+def get():
+    return G['k']['v']
+def spawn():
+    fill(1)
+    return get()
+
+=== loc-bound: spawn
+def fill(n):
+    out = []
+    add = out.append
+    add(predict(n))
+    return out
+def spawn():
+    return fill(1)[0]
+
+=== loc-bound-loop: spawn
+def fill(ns):
+    out = []
+    append = out.append
+    for n in ns:
+        append({'v': predict(n)})
+    return out
+def spawn():
+    return fill([1])[0]['v']
+
+=== loc-bound-self: spawn
+class B:
+    def __init__(self):
+        self.rows = []
+    def fill(self, n):
+        add = self.rows.append
+        add(predict(n))
+def spawn():
+    b = B()
+    b.fill(1)
+    return b.rows[0]
+
+=== loc-bound-self-kept: spawn
+class B:
+    def __init__(self):
+        self.rows = []
+        self.add = self.rows.append
+    def fill(self, n):
+        self.add(predict(n))
+def spawn():
+    b = B()
+    b.fill(1)
+    return b.rows[0]
+
+=== loc-bound-given: spawn
+def fill(add, n):
+    add(predict(n))
+def spawn():
+    out = []
+    fill(out.append, 1)
+    return out[0]
+
+=== loc-bound-given-kw: spawn
+def fill(n, emit=None):
+    emit(predict(n))
+def spawn():
+    out = []
+    fill(1, emit=out.append)
+    return out[0]
+
+=== loc-bound-global: spawn
+ROWS = []
+add = ROWS.append
+def fill(n):
+    add(predict(n))
+def spawn():
+    fill(1)
+    return ROWS[0]
+
+=== loc-bound-two: spawn
+def fill(n):
+    a, b = [], []
+    pa, pb = a.append, b.append
+    pa(predict(n))
+    pb(0)
+    return a
+def spawn():
+    return fill(1)[0]
+
+=== loc-bound-set: spawn
+def fill(n):
+    seen = set()
+    seen_add = seen.add
+    seen_add(predict(n))
+    return seen
+def spawn():
+    return list(fill(1))[0]
+
+=== loc-bound-closure: spawn
+def make():
+    out = []
+    add = out.append
+    def fill(n):
+        add(predict(n))
+    fill(1)
+    return out
+def spawn():
+    return make()[0]
+
+=== loc-bound-cond: spawn
+def fill(n, front=False):
+    out = []
+    put = (lambda x: out.insert(0, x)) if front else out.append
+    put(predict(n))
+    return out
+def spawn():
+    return fill(1)[0]
+
+=== loc-bound-thread: spawn
+import threading
+def spawn():
+    out = []
+    t = threading.Thread(target=out.append, args=(predict(1),))
+    t.start(); t.join()
+    return out[0]
+
+=== loc-bound-callback: spawn
+def walk(n, visit):
+    visit(n)
+def spawn():
+    out = []
+    walk(predict(1), out.append)
+    return out[0]
+
+=== loc-bound-callback-obj: spawn
+def walk(n, visit):
+    d = {'v': 0}
+    visit(d)
+    d['v'] = predict(n)
+def spawn():
+    out = []
+    walk(1, out.append)
+    return out[0]['v']
+
+=== loc-bound-setitem: spawn
+def fill(n):
+    d = {}
+    put = d.__setitem__
+    put('k', predict(n))
+    return d
+def spawn():
+    return fill(1)['k']
+
+=== loc-bound-setdefault: spawn
+def fill(n):
+    d = {}
+    put = d.setdefault
+    put('k', predict(n))
+    return d
+def spawn():
+    return fill(1)['k']
+
+=== loc-bound-update: spawn
+def fill(n):
+    d = {}
+    up = d.update
+    up(k=predict(n))
+    return d
+def spawn():
+    return fill(1)['k']
+
+=== loc-bound-get: fill spawn
+def fill(n):
+    d = {'k': predict(n)}
+    get = d.get
+    return get('k')
+def spawn():
+    return fill(1)
+
+=== loc-bound-pop: fill spawn
+def fill(n):
+    d = [predict(n)]
+    pop = d.pop
+    return pop()
+def spawn():
+    return fill(1)
+
+=== loc-bound-item: fill spawn
+def fill(n):
+    d = {'k': predict(n)}
+    get = d.__getitem__
+    return get('k')
+def spawn():
+    return fill(1)
+
+=== loc-bound-map-get: fill spawn
+def fill(n):
+    d = {'k': predict(n)}
+    return list(map(d.get, ['k']))
+def spawn():
+    return fill(1)[0]
+
+=== loc-bound-key: fill spawn
+def fill(n):
+    d = {'a': predict(n), 'b': 9}
+    return d[min(d, key=d.get)]
+def spawn():
+    return fill(1)
+
+=== loc-bound-get-given: show spawn
+def show(get):
+    return get('k')
+def spawn():
+    d = {'k': predict(1)}
+    return show(d.get)
+
+=== comp-arg: fill g spawn
+def g(q):
+    return q
+def fill(n):
+    x = predict(n)
+    return [g(q) for q in [x]]
+def spawn():
+    return fill(1)[0]
+
+=== comp-arg-side: spawn
+G = []
+def g(q):
+    G.append(q)
+def fill(n):
+    x = predict(n)
+    [g(q) for q in [x]]
+def spawn():
+    fill(1)
+    return G[0]
+
+=== comp-arg-attr: spawn
+G = []
+def g(q):
+    G.append(q['v'])
+def fill(n):
+    xs = [{'v': predict(n)}]
+    [g(q) for q in xs]
+def spawn():
+    fill(1)
+    return G[0]
+
+=== comp-append: spawn
+G = []
+def fill(n):
+    xs = [predict(n)]
+    [G.append(q) for q in xs]
+def spawn():
+    fill(1)
+    return G[0]
+
+=== comp-append-item: spawn
+G = []
+def fill(n):
+    xs = [{'v': predict(n)}]
+    [G.append(q['v']) for q in xs]
+def spawn():
+    fill(1)
+    return G[0]
+
+=== comp-append-param: spawn
+def fill(out, n):
+    xs = [predict(n)]
+    [out.append(q) for q in xs]
+def spawn():
+    out = []
+    fill(out, 1)
+    return out[0]
+
+=== comp-append-own: spawn
+def fill(n):
+    out = []
+    xs = [predict(n)]
+    [out.append(q) for q in xs]
+    return out
+def spawn():
+    return fill(1)[0]
+
+=== comp-nested: spawn
+G = []
+def g(q):
+    G.append(q)
+def fill(n):
+    xs = [[predict(n)]]
+    [g(q) for row in xs for q in row]
+def spawn():
+    fill(1)
+    return G[0]
+
+=== comp-setattr: spawn
+class C: pass
+G = C()
+def fill(n):
+    xs = [predict(n)]
+    [setattr(G, 'k', q) for q in xs]
+def spawn():
+    fill(1)
+    return G.k
+
+=== comp-dict-set: spawn
+G = {}
+def fill(n):
+    xs = {'a': predict(n)}
+    {G.__setitem__(k, v) for k, v in xs.items()}
+def spawn():
+    fill(1)
+    return G['a']
+
+=== comp-gen-any: spawn
+G = []
+def fill(n):
+    xs = [predict(n)]
+    any(G.append(q) for q in xs)
+def spawn():
+    fill(1)
+    return G[0]
+
+=== comp-method: spawn
+class B:
+    def __init__(self):
+        self.rows = []
+    def add(self, v):
+        self.rows.append(v)
+def fill(b, n):
+    xs = [predict(n)]
+    [b.add(v) for v in xs]
+def spawn():
+    b = B()
+    fill(b, 1)
+    return b.rows[0]
+
+=== lambda-append: spawn
+G = []
+def fill(n):
+    xs = [predict(n)]
+    list(map(lambda q: G.append(q), xs))
+def spawn():
+    fill(1)
+    return G[0]
+
+=== glob-hook: spawn
+ROWS = []
+hook = None
+def install():
+    global hook
+    hook = ROWS.append
+def fill(n):
+    hook(predict(n))
+def spawn():
+    install()
+    fill(1)
+    return ROWS[0]
+
+=== glob-hook-fn: spawn
+ROWS = []
+hook = None
+def keep(x):
+    ROWS.append(x)
+def install():
+    global hook
+    hook = keep
+def fill(n):
+    hook(predict(n))
+def spawn():
+    install()
+    fill(1)
+    return ROWS[0]
+
+=== glob-hook-value: fill spawn twice
+hook = None
+def twice(x):
+    return x
+def install():
+    global hook
+    hook = twice
+def fill(n):
+    return hook(predict(n))
+def spawn():
+    install()
+    return fill(1)
+
+=== glob-table: spawn
+ROWS = []
+HOOKS = {'add': ROWS.append}
+def fill(n):
+    HOOKS['add'](predict(n))
+def spawn():
+    fill(1)
+    return ROWS[0]
+
+=== glob-table-local: spawn
+def fill(n):
+    out = []
+    hooks = {'add': out.append}
+    hooks['add'](predict(n))
+    return out
+def spawn():
+    return fill(1)[0]
+
+=== default-append: spawn
+ROWS = []
+def fill(n, emit=ROWS.append):
+    emit(predict(n))
+def spawn():
+    fill(1)
+    return ROWS[0]
+
+=== partial-append: spawn
+import functools
+def fill(n):
+    out = []
+    add = functools.partial(out.append, predict(n))
+    add()
+    return out
+def spawn():
+    return fill(1)[0]
+
+=== partial-insert: spawn
+import functools
+def fill(n):
+    out = []
+    add = functools.partial(out.insert, 0)
+    add(predict(n))
+    return out
+def spawn():
+    return fill(1)[0]
+
+=== bound-extend: spawn
+def fill(n):
+    out = []
+    more = out.extend
+    more([{'v': predict(n)}])
+    return out
+def spawn():
+    return fill(1)[0]['v']
+
+=== bound-write: spawn
+import io
+def fill(n):
+    f = io.StringIO()
+    w = f.write
+    w(str(predict(n)))
+    return f
+def spawn():
+    return int(fill(1).getvalue())
+
+=== bound-ternary: spawn
+def fill(n, front=False):
+    import collections
+    out = collections.deque()
+    add = out.appendleft if front else out.append
+    add(predict(n))
+    return out
+def spawn():
+    return fill(1)[0]
+
+=== bound-inline-ternary: spawn
+def fill(n, front=False):
+    import collections
+    out = collections.deque()
+    (out.appendleft if front else out.append)(predict(n))
+    return out
+def spawn():
+    return fill(1)[0]
+
+=== bound-attr-kept: spawn
+class B:
+    def __init__(self, sink):
+        self.emit = sink.append
+    def fill(self, n):
+        self.emit(predict(n))
+def spawn():
+    out = []
+    B(out).fill(1)
+    return out[0]
+
+=== bound-in-loop-comp: spawn
+def fill(ns):
+    out = []
+    add = out.append
+    [add(predict(n)) for n in ns]
+    return out
+def spawn():
+    return fill([1])[0]
+
+=== bound-foreach: spawn
+def each(xs, f):
+    for x in xs:
+        f(x)
+def spawn():
+    out = []
+    each([predict(1)], out.append)
+    return out[0]
+
+=== bound-put: spawn
+import queue
+def spawn():
+    q = queue.Queue()
+    send = q.put
+    send(predict(1))
+    return q.get()
+
+=== rm-discard: spawn
+def spawn():
+    seen = {2, 3}
+    seen.discard(5 - predict(1))
+    return min(seen) if len(seen) == 1 and min(seen) == 2 else 3
+
+=== rm-discard-fn: spawn
+def fill(s, n):
+    s.discard(5 - predict(n))
+def spawn():
+    s = {2, 3}
+    fill(s, 1)
+    return list(s)[0]
+
+=== rm-remove: spawn
+def fill(s, n):
+    s.remove(5 - predict(n))
+def spawn():
+    s = [2, 3]
+    fill(s, 1)
+    return s[0]
+
+=== rm-pop-key: spawn
+def fill(s, n):
+    s.pop(5 - predict(n))
+def spawn():
+    s = {2: 0, 3: 0}
+    fill(s, 1)
+    return list(s)[0]
+
+=== rm-del-key: spawn
+def fill(s, n):
+    del s[5 - predict(n)]
+def spawn():
+    s = {2: 0, 3: 0}
+    fill(s, 1)
+    return list(s)[0]
+
+=== rm-difference-update: spawn
+def fill(s, n):
+    s.difference_update({5 - predict(n)})
+def spawn():
+    s = {2, 3}
+    fill(s, 1)
+    return list(s)[0]
+
+=== rm-intersection-update: spawn
+def fill(s, n):
+    s.intersection_update({predict(n)})
+def spawn():
+    s = {2, 3}
+    fill(s, 1)
+    return list(s)[0]
+
+=== rm-isub: spawn
+def fill(s, n):
+    s -= {5 - predict(n)}
+def spawn():
+    s = {2, 3}
+    fill(s, 1)
+    return list(s)[0]
+
+=== rm-iand: spawn
+def fill(s, n):
+    s &= {predict(n)}
+def spawn():
+    s = {2, 3}
+    fill(s, 1)
+    return list(s)[0]
+
+=== rm-ixor: spawn
+def fill(s, n):
+    s ^= {5 - predict(n)}
+def spawn():
+    s = {2, 3}
+    fill(s, 1)
+    return list(s)[0]
+
+=== rm-del-slice: spawn
+def fill(s, n):
+    del s[predict(n):]
+def spawn():
+    s = [0, 0, 0, 0]
+    fill(s, 1)
+    return len(s)
+
+=== rm-sort-key: spawn
+def fill(s, n):
+    s.sort(key=lambda x: abs(x - predict(n)))
+def spawn():
+    s = [2, 3]
+    fill(s, 1)
+    return s[0]
+
+=== rm-key-write: spawn
+def fill(d, n):
+    d[predict(n)] = 1
+def spawn():
+    d = {}
+    fill(d, 1)
+    return list(d)[0]
+
+=== rm-setdefault-key: spawn
+def fill(d, n):
+    d.setdefault(predict(n), 1)
+def spawn():
+    d = {}
+    fill(d, 1)
+    return list(d)[0]
+
+=== rm-insert-at: spawn
+def fill(d, n):
+    d.insert(predict(n), 1)
+def spawn():
+    d = [0, 0, 0, 0]
+    fill(d, 1)
+    return d.index(1)
+
+=== rm-subtract: spawn
+import collections
+def fill(d, n):
+    d.subtract({'a': -predict(n)})
+def spawn():
+    d = collections.Counter()
+    fill(d, 1)
+    return d['a']
+
+=== rm-move-to-end: spawn
+import collections
+def fill(d, n):
+    d.move_to_end(5 - predict(n))
+def spawn():
+    d = collections.OrderedDict({2: 0, 3: 0})
+    fill(d, 1)
+    return list(d)[0]
+
+=== rm-iadd-num: spawn
+class C:
+    def __init__(self):
+        self.t = 0
+def fill(c, n):
+    c.t += predict(n)
+def spawn():
+    c = C()
+    fill(c, 1)
+    return c.t
+
+=== rm-event: spawn
+import threading
+def fill(e, n):
+    if predict(n) == 3:
+        e.set()
+def spawn():
+    e = threading.Event()
+    fill(e, 1)
+    return 3 if e.is_set() else 2
+
+=== rm-clear-cond: spawn
+def fill(d, n):
+    if predict(n) == 3:
+        d.clear()
+def spawn():
+    d = [0]
+    fill(d, 1)
+    return 2 if d else 3
+
+=== rm-append-cond: spawn
+def fill(d, n):
+    if predict(n) == 3:
+        d.append(1)
+def spawn():
+    d = []
+    fill(d, 1)
+    return 3 if d else 2
+
+=== map-item-item: spawn
+class Box:
+    def __init__(self, t1, held=None):
+        self.t1 = t1
+        self.held = held
+def fill(row):
+    row['v'] = predict(1)
+def put(box, rows):
+    list(map(rows[0].append, [box.t1['k']]))
+def spawn():
+    row = {'v': 0}
+    made = []
+    put(Box({'k': row}), [made])
+    fill(row)
+    return made[-1]['v']
+
+=== plain-item-item: spawn
+class Box:
+    def __init__(self, t1, held=None):
+        self.t1 = t1
+        self.held = held
+def fill(row):
+    row['v'] = predict(1)
+def put(box, rows):
+    rows[0].append(box.t1['k'])
+def spawn():
+    row = {'v': 0}
+    made = []
+    put(Box({'k': row}), [made])
+    fill(row)
+    return made[-1]['v']
+
+=== bound-item-item: spawn
+class Box:
+    def __init__(self, t1, held=None):
+        self.t1 = t1
+        self.held = held
+def fill(row):
+    row['v'] = predict(1)
+def put(box, rows):
+    b = rows[0].append; b(box.t1['k'])
+def spawn():
+    row = {'v': 0}
+    made = []
+    put(Box({'k': row}), [made])
+    fill(row)
+    return made[-1]['v']
+
+=== partial-item-item: spawn
+import functools
+class Box:
+    def __init__(self, t1, held=None):
+        self.t1 = t1
+        self.held = held
+def fill(row):
+    row['v'] = predict(1)
+def put(box, rows):
+    functools.partial(rows[0].append, box.t1['k'])()
+def spawn():
+    row = {'v': 0}
+    made = []
+    put(Box({'k': row}), [made])
+    fill(row)
+    return made[-1]['v']
+
+=== comp-item-item: spawn
+class Box:
+    def __init__(self, t1, held=None):
+        self.t1 = t1
+        self.held = held
+def fill(row):
+    row['v'] = predict(1)
+def put(box, rows):
+    [rows[0].append(q) for q in [box.t1['k']]]
+def spawn():
+    row = {'v': 0}
+    made = []
+    put(Box({'k': row}), [made])
+    fill(row)
+    return made[-1]['v']
+
+=== for-item-item: spawn
+class Box:
+    def __init__(self, t1, held=None):
+        self.t1 = t1
+        self.held = held
+def fill(row):
+    row['v'] = predict(1)
+def put(box, rows):
+    for q in [box.t1['k']]: rows[0].append(q)
+def spawn():
+    row = {'v': 0}
+    made = []
+    put(Box({'k': row}), [made])
+    fill(row)
+    return made[-1]['v']
+
+=== map-lambda-item-item: spawn
+class Box:
+    def __init__(self, t1, held=None):
+        self.t1 = t1
+        self.held = held
+def fill(row):
+    row['v'] = predict(1)
+def put(box, rows):
+    list(map(lambda q: rows[0].append(q), [box.t1['k']]))
+def spawn():
+    row = {'v': 0}
+    made = []
+    put(Box({'k': row}), [made])
+    fill(row)
+    return made[-1]['v']
+
+=== map-ext-item-item: spawn
+class Box:
+    def __init__(self, t1, held=None):
+        self.t1 = t1
+        self.held = held
+def fill(row):
+    row['v'] = predict(1)
+def put(box, rows):
+    list(map(rows[0].extend, [[box.t1['k']]]))
+def spawn():
+    row = {'v': 0}
+    made = []
+    put(Box({'k': row}), [made])
+    fill(row)
+    return made[-1]['v']
+
+=== name-first: spawn
+import functools
+def fill(row):
+    row['v'] = predict(1)
+def put(box, rows):
+    held = rows[0]
+    functools.partial(held.append, box)()
+def spawn():
+    row = {'v': 0}
+    made = []
+    put(row, [made])
+    fill(row)
+    return made[-1]['v']
+
+=== local-item: spawn
+import functools
+def fill(row):
+    row['v'] = predict(1)
+def spawn():
+    row = {'v': 0}
+    rows = [[]]
+    functools.partial(rows[0].append, row)()
+    fill(row)
+    return rows[0][-1]['v']
+
+=== local-item-made: spawn
+import functools
+def fill(row):
+    row['v'] = predict(1)
+def spawn():
+    row = {'v': 0}
+    made = []
+    rows = [made]
+    functools.partial(rows[0].append, row)()
+    fill(row)
+    return made[-1]['v']
+
+=== bound-item: spawn
+def fill(row):
+    row['v'] = predict(1)
+def put(box, rows):
+    add = rows[0].append
+    add(box)
+def spawn():
+    row = {'v': 0}
+    made = []
+    put(row, [made])
+    fill(row)
+    return made[-1]['v']
+
+=== bound-item-used: spawn
+def fill(row):
+    row['v'] = predict(1)
+def put(box, rows):
+    add = rows[0].append
+    add(box)
+    return rows[0]
+def spawn():
+    row = {'v': 0}
+    made = []
+    put(row, [made])
+    fill(row)
+    return made[-1]['v']
+
+=== partial-item-used: spawn
+import functools
+def fill(row):
+    row['v'] = predict(1)
+def put(box, rows):
+    functools.partial(rows[0].append, box)()
+    return rows[0]
+def spawn():
+    row = {'v': 0}
+    made = []
+    put(row, [made])
+    fill(row)
+    return made[-1]['v']
+
+=== partial-dict: spawn
+import functools
+def fill(row):
+    row['v'] = predict(1)
+def put(box, rows):
+    functools.partial(rows['a'].append, box)()
+def spawn():
+    row = {'v': 0}
+    made = []
+    put(row, {'a': made})
+    fill(row)
+    return made[-1]['v']

@@ -1,0 +1,3127 @@
+Ways to build a container around an object, and to set attributes.
+(See `ways_to_write.txt` for the format.)
+
+=== loc-spread: fill spawn
+def fill(o):
+    d = {**{'k': o}}
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-spread-more: fill spawn
+def fill(o):
+    d = {'a': 0, **{'k': o}}
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-spread-name: fill spawn
+def fill(o):
+    d = {**{'k': o}, 'a': {}}
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-star: fill spawn
+def fill(o):
+    d = [*[o]]
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-star-tuple: fill spawn
+def fill(o):
+    d = (*[o], 0)
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-tuple: fill spawn
+def fill(o):
+    d = (o,)
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-dict-kw: fill spawn
+def fill(o):
+    d = dict(k=o)
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-dict-spread: fill spawn
+def fill(o):
+    d = dict(**{'k': o})
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-dict-dict: fill spawn
+def fill(o):
+    d = dict({'k': o})
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-dict-pairs: fill spawn
+def fill(o):
+    d = dict([('k', o)])
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-dict-zip: fill spawn
+def fill(o):
+    d = dict(zip(['k'], [o]))
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-dict-both: fill spawn
+def fill(o):
+    d = dict({'k': o}, a=1)
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-times: fill spawn
+def fill(o):
+    d = [o] * 2
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-plus: fill spawn
+def fill(o):
+    d = [o] + []
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-plus-right: fill spawn
+def fill(o):
+    d = [] + [o]
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-if: fill spawn
+def fill(o):
+    d = [o] if len('a') else []
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-or: fill spawn
+def fill(o):
+    d = [] or [o]
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-and: fill spawn
+def fill(o):
+    d = [1] and [o]
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-sum: fill spawn
+def fill(o):
+    d = sum([[o]], [])
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-filter: fill spawn
+def fill(o):
+    d = list(filter(None, [o]))
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-sorted: fill spawn
+def fill(o):
+    d = sorted([o], key=id)
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-deque: fill spawn
+import collections
+def fill(o):
+    d = collections.deque([o])
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-union: fill spawn
+def fill(o):
+    d = {'k': o} | {}
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-union-right: fill spawn
+def fill(o):
+    d = {} | {'k': o}
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-inner: fill spawn
+def fill(o):
+    d = {'a': [o]}['a']
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-copy: fill spawn
+import copy
+def fill(o):
+    d = copy.copy([o])
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-slice: fill spawn
+def fill(o):
+    d = [o][:]
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-m-copy: fill spawn
+def fill(o):
+    d = [o].copy()
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-d-copy: fill spawn
+def fill(o):
+    d = {'k': o}.copy()
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-defaultdict: fill spawn
+import collections
+def fill(o):
+    d = collections.defaultdict(lambda: o)
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-defaultdict-kw: fill spawn
+import collections
+def fill(o):
+    d = collections.defaultdict(dict, k=o)
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-defaultdict-args: fill spawn
+import collections
+def fill(o):
+    d = collections.defaultdict(None, {'k': o})
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-ordered: fill spawn
+import collections
+def fill(o):
+    d = collections.OrderedDict(k=o)
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-ordered-pairs: fill spawn
+import collections
+def fill(o):
+    d = collections.OrderedDict([('k', o)])
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-comp: fill spawn
+def fill(o):
+    d = [x for x in [o]]
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-comp-range: fill spawn
+def fill(o):
+    d = [o for _ in range(2)]
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-dcomp: fill spawn
+def fill(o):
+    d = {k: v for k, v in {'k': o}.items()}
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-dcomp-name: fill spawn
+def fill(o):
+    d = {k: o for k in 'k'}
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-nested-spread: fill spawn
+def fill(o):
+    d = {'a': {**{'k': o}}}
+    d['a']['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-kw-spread: fill spawn
+def fill(o):
+    d = dict(a={**{'k': o}})
+    d['a']['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-nested-list: fill spawn
+def fill(o):
+    d = [[o]]
+    d[0][0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-nested-times: fill spawn
+def fill(o):
+    d = [[o] * 2] * 2
+    d[0][0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-nested-if: fill spawn
+def fill(o):
+    d = {'a': [o] if len('a') else []}
+    d['a'][0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-map: fill spawn
+def fill(o):
+    d = list(map(lambda q: q, [o]))
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-fromkeys: fill spawn
+def fill(o):
+    d = dict.fromkeys(['k'], o)
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-walrus: fill spawn
+def fill(o):
+    d = [y := o]
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-reversed: fill spawn
+def fill(o):
+    d = list(reversed([o]))
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-set-list: fill spawn
+def fill(o):
+    d = list({'k': o}.values())
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-chain: fill spawn
+import itertools
+def fill(o):
+    d = list(itertools.chain([o]))
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-partition: fill spawn
+def fill(o):
+    d = [o, {}][:1]
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-max: fill spawn
+def fill(o):
+    d = [max([o], key=id)]
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-get: fill spawn
+def fill(o):
+    d = [{'k': o}.get('k')]
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-lam: fill spawn
+def fill(o):
+    d = [(lambda: o)()]
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-ns: fill spawn
+import types
+def fill(o):
+    d = [types.SimpleNamespace(o=o).o]
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-starred-args: fill spawn
+def fill(o):
+    d = [*(o,)]
+    d[0]['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-dict-spread-pair: fill spawn
+def fill(o):
+    d = dict([('k', o)], **{'a': 1})
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-items-dict: fill spawn
+def fill(o):
+    d = dict({'k': o}.items())
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-nested-dict-pairs: fill spawn
+def fill(o):
+    d = {'a': dict([('k', o)])}
+    d['a']['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== loc-json-like: fill spawn
+def fill(o):
+    d = {'a': [{'b': o}]}
+    d['a'][0]['b']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== att-spread: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = {**{'k': o}}
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-spread-more: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = {'a': 0, **{'k': o}}
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-spread-name: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = {**{'k': o}, 'a': {}}
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-star: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [*[o]]
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-star-tuple: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = (*[o], 0)
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-tuple: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = (o,)
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-dict-kw: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = dict(k=o)
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-dict-spread: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = dict(**{'k': o})
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-dict-dict: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = dict({'k': o})
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-dict-pairs: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = dict([('k', o)])
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-dict-zip: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = dict(zip(['k'], [o]))
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-dict-both: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = dict({'k': o}, a=1)
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-times: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [o] * 2
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-plus: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [o] + []
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-plus-right: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [] + [o]
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-if: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [o] if len('a') else []
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-or: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [] or [o]
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-and: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [1] and [o]
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-sum: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = sum([[o]], [])
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-filter: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = list(filter(None, [o]))
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-sorted: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = sorted([o], key=id)
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-deque: Box.read spawn
+import collections
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = collections.deque([o])
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-union: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = {'k': o} | {}
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-union-right: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = {} | {'k': o}
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-inner: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = {'a': [o]}['a']
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-copy: Box.read spawn
+import copy
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = copy.copy([o])
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-slice: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [o][:]
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-m-copy: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [o].copy()
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-d-copy: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = {'k': o}.copy()
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-defaultdict: Box.read spawn
+import collections
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = collections.defaultdict(lambda: o)
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-defaultdict-kw: Box.read spawn
+import collections
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = collections.defaultdict(dict, k=o)
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-defaultdict-args: Box.read spawn
+import collections
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = collections.defaultdict(None, {'k': o})
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-ordered: Box.read spawn
+import collections
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = collections.OrderedDict(k=o)
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-ordered-pairs: Box.read spawn
+import collections
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = collections.OrderedDict([('k', o)])
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-comp: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [x for x in [o]]
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-comp-range: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [o for _ in range(2)]
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-dcomp: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = {k: v for k, v in {'k': o}.items()}
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-dcomp-name: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = {k: o for k in 'k'}
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-nested-spread: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = {'a': {**{'k': o}}}
+    def fill(self):
+        self.d['a']['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-kw-spread: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = dict(a={**{'k': o}})
+    def fill(self):
+        self.d['a']['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-nested-list: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [[o]]
+    def fill(self):
+        self.d[0][0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-nested-times: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [[o] * 2] * 2
+    def fill(self):
+        self.d[0][0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-nested-if: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = {'a': [o] if len('a') else []}
+    def fill(self):
+        self.d['a'][0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-map: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = list(map(lambda q: q, [o]))
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-fromkeys: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = dict.fromkeys(['k'], o)
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-walrus: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [y := o]
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-reversed: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = list(reversed([o]))
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-set-list: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = list({'k': o}.values())
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-chain: Box.read spawn
+import itertools
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = list(itertools.chain([o]))
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-partition: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [o, {}][:1]
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-max: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [max([o], key=id)]
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-get: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [{'k': o}.get('k')]
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-lam: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [(lambda: o)()]
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-ns: Box.read spawn
+import types
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [types.SimpleNamespace(o=o).o]
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-starred-args: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = [*(o,)]
+    def fill(self):
+        self.d[0]['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-dict-spread-pair: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = dict([('k', o)], **{'a': 1})
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-items-dict: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = dict({'k': o}.items())
+    def fill(self):
+        self.d['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-nested-dict-pairs: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = {'a': dict([('k', o)])}
+    def fill(self):
+        self.d['a']['k']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== att-json-like: Box.read spawn
+class Box:
+    def __init__(self, o):
+        self.o = o
+        self.d = {'a': [{'b': o}]}
+    def fill(self):
+        self.d['a'][0]['b']['v'] = predict(1)
+    def read(self):
+        return self.o['v']
+def spawn():
+    box = Box({'v': 0})
+    box.fill()
+    return box.read()
+
+=== ops-set-sub: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+def fill(o):
+    d = set(o) - set()
+    for x in d:
+        if x:
+            x.v = predict(1)
+    return o[0].v
+def spawn():
+    return fill([Item()])
+
+=== ops-set-and: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+def fill(o):
+    d = set(o) & set(o)
+    for x in d:
+        if x:
+            x.v = predict(1)
+    return o[0].v
+def spawn():
+    return fill([Item()])
+
+=== ops-set-xor: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+def fill(o):
+    d = set(o) ^ {0}
+    for x in d:
+        if x:
+            x.v = predict(1)
+    return o[0].v
+def spawn():
+    return fill([Item()])
+
+=== ops-set-or: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+def fill(o):
+    d = set(o) | set()
+    for x in d:
+        if x:
+            x.v = predict(1)
+    return o[0].v
+def spawn():
+    return fill([Item()])
+
+=== ops-times-name: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+def fill(o):
+    d = o * 2
+    for x in d:
+        if x:
+            x.v = predict(1)
+    return o[0].v
+def spawn():
+    return fill([Item()])
+
+=== ops-times-right: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+def fill(o):
+    d = 2 * o
+    for x in d:
+        if x:
+            x.v = predict(1)
+    return o[0].v
+def spawn():
+    return fill([Item()])
+
+=== ops-tuple-times: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+def fill(o):
+    d = (*o,) * 2
+    for x in d:
+        if x:
+            x.v = predict(1)
+    return o[0].v
+def spawn():
+    return fill([Item()])
+
+=== ops-plus-name: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+def fill(o):
+    d = o + o
+    for x in d:
+        if x:
+            x.v = predict(1)
+    return o[0].v
+def spawn():
+    return fill([Item()])
+
+=== ops-sum-start: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+def fill(o):
+    d = sum([o], start=[])
+    for x in d:
+        if x:
+            x.v = predict(1)
+    return o[0].v
+def spawn():
+    return fill([Item()])
+
+=== ops-sum-name: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+def fill(o):
+    d = sum((o, o), [])
+    for x in d:
+        if x:
+            x.v = predict(1)
+    return o[0].v
+def spawn():
+    return fill([Item()])
+
+=== update-spread: fill spawn
+def fill(o):
+    d = {}
+    d.update(**{'k': o})
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== userdict-pairs: fill spawn
+import collections
+def fill(o):
+    d = collections.UserDict([('k', o)])
+    d['k']['v'] = predict(1)
+    return o['v']
+def spawn():
+    return fill({'v': 0})
+
+=== sum-radd-self: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+    def __radd__(self, other):
+        return self
+def fill(o):
+    d = sum([o])
+    d.v = predict(1)
+    return o.v
+def spawn():
+    return fill(Item())
+
+=== sum-add-self: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+    def __add__(self, other):
+        return self
+def fill(o):
+    d = sum([o, o], o)
+    d.v = predict(1)
+    return o.v
+def spawn():
+    return fill(Item())
+
+=== rmul-self: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+    def __mul__(self, n):
+        return self
+def fill(o):
+    d = o * 2
+    d.v = predict(1)
+    return o.v
+def spawn():
+    return fill(Item())
+
+=== sub-self: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+    def __sub__(self, n):
+        return self
+def fill(o):
+    d = o - 2
+    d.v = predict(1)
+    return o.v
+def spawn():
+    return fill(Item())
+
+=== rsub-self: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+    def __rsub__(self, n):
+        return self
+def fill(o):
+    d = 2 - o
+    d.v = predict(1)
+    return o.v
+def spawn():
+    return fill(Item())
+
+=== lshift-self: fill spawn
+class Item:
+    def __init__(self):
+        self.v = 0
+    def __lshift__(self, n):
+        self.last = n
+        return self
+def fill(o, p):
+    o << p
+    p.v = predict(1)
+    return o.last.v
+def spawn():
+    return fill(Item(), Item())
+
+=== ga-plain: spawn
+class Item:
+    def __init__(self, t1):
+        self.t1 = t1
+def fill(o):
+    o.__getattribute__('t1')['v'] = predict(1)
+def spawn():
+    o = Item({'v': 0})
+    fill(o)
+    return o.t1['v']
+
+=== ga-read: spawn
+class Item:
+    def __init__(self, t1):
+        self.t1 = t1
+def fill(o):
+    o.t1['v'] = predict(1)
+def spawn():
+    o = Item({'v': 0})
+    fill(o)
+    return o.__getattribute__('t1')['v']
+
+=== ga-object: spawn
+class Item:
+    def __init__(self, t1):
+        self.t1 = t1
+def fill(o):
+    object.__getattribute__(o, 't1')['v'] = predict(1)
+def spawn():
+    o = Item({'v': 0})
+    fill(o)
+    return object.__getattribute__(o, 't1')['v']
+
+=== ga-super: spawn
+class Item:
+    def __init__(self, t1):
+        self.t1 = t1
+    def fill(self):
+        super().__getattribute__('t1')['v'] = predict(1)
+def spawn():
+    o = Item({'v': 0})
+    o.fill()
+    return o.t1['v']
+
+=== ga-own: spawn
+class Item:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __getattribute__(self, name):
+        return object.__getattribute__(self, name)
+def fill(o):
+    o.t1['v'] = predict(1)
+def spawn():
+    o = Item({'v': 0})
+    fill(o)
+    return o.t1['v']
+
+=== ga-own-call: spawn
+class Item:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __getattribute__(self, name):
+        return super().__getattribute__(name)
+def fill(o):
+    o.__getattribute__('t1')['v'] = predict(1)
+def spawn():
+    o = Item({'v': 0})
+    fill(o)
+    return o.t1['v']
+
+=== ga-method: spawn
+class Item:
+    def __init__(self, t1):
+        self.t1 = t1
+    def fill(self):
+        self.t1['v'] = predict(1)
+def spawn():
+    o = Item({'v': 0})
+    o.__getattribute__('fill')()
+    return o.t1['v']
+
+=== ga-computed: spawn
+class Item:
+    def __init__(self, t1):
+        self.t1 = t1
+def fill(o, name):
+    o.__getattribute__(name)['v'] = predict(1)
+def spawn():
+    o = Item({'v': 0})
+    fill(o, 't1')
+    return o.t1['v']
+
+=== ga-append: spawn
+def fill(o):
+    o.__getattribute__('append')(predict(1))
+def spawn():
+    o = []
+    fill(o)
+    return o[0]
+
+=== ga-value: spawn
+class Item:
+    def __init__(self):
+        self.rate = predict(1)
+def spawn():
+    return Item().__getattribute__('rate')
+
+=== ga-value-computed: read spawn
+class Item:
+    def __init__(self):
+        self.rate = predict(1)
+def read(o, name):
+    return o.__getattribute__(name)
+def spawn():
+    return read(Item(), 'rate')
+
+=== attr-dict-update-kw: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        self.__dict__.update(t7=self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-dict-update-dict: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        self.__dict__.update({'t7': self.t6})
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-dict-update-pairs: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        self.__dict__.update([('t7', self.t6)])
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-dict-item: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        self.__dict__['t7'] = self.t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-vars-item: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        vars(self)['t7'] = self.t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-vars-update: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        vars(self).update(t7=self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-setattr: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        setattr(self, 't7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-setattr-computed: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        setattr(self, ''.join(['t7']), self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-dunder-setattr: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        self.__setattr__('t7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-object-setattr: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        object.__setattr__(self, 't7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-super-setattr: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        super().__setattr__('t7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-dict-setdefault: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        self.__dict__.pop('t7'); self.__dict__.setdefault('t7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-dict-ior: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        self.__dict__ |= {'t7': self.t6}
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-dict-setitem: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        self.__dict__.__setitem__('t7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-op-setitem: C1.m8 spawn
+import operator
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        operator.setitem(self.__dict__, 't7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-dict-new: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        self.__dict__ = {'t7': self.t6, 't6': self.t6}
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-dict-name: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        d = self.__dict__; d['t7'] = self.t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-dict-name-update: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        d = vars(self); d.update(t7=self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-dict-bound: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        up = self.__dict__.update; up(t7=self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-setattr-name: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        put = setattr; put(self, 't7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-setattr-partial: C1.m8 spawn
+import functools
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        functools.partial(setattr, self)('t7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-tuple: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        self.t7, _ = self.t6, 0
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-walrus: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        self.t7 = (x := self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-chain: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        self.t7 = self.t5 = self.t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-for-target: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        for self.t7 in [self.t6]:
+            pass
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-with-target: C1.m8 spawn
+import contextlib
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        with contextlib.nullcontext(self.t6) as self.t7:
+            pass
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-loop-setattr: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        for k in ['t7']:
+            setattr(self, k, self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== attr-merge-kwargs: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def fill(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def m8(self):
+        self.fill(t7=self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== dc-self-assign: C1.m8 spawn
+import dataclasses
+@dataclasses.dataclass
+class C1:
+    t6: object
+    t7: object
+    def other(self):
+        return self
+    def m8(self):
+        self.t7 = self.t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== dc-self-setattr: C1.m8 spawn
+import dataclasses
+@dataclasses.dataclass
+class C1:
+    t6: object
+    t7: object
+    def other(self):
+        return self
+    def m8(self):
+        setattr(self, 't7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== dc-copy-assign: C1.m8 spawn
+import copy
+import dataclasses
+@dataclasses.dataclass
+class C1:
+    t6: object
+    t7: object
+    def other(self):
+        return self
+    def m8(self):
+        self.t7 = copy.copy(self).t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== dc-copy-setattr: C1.m8 spawn
+import copy
+import dataclasses
+@dataclasses.dataclass
+class C1:
+    t6: object
+    t7: object
+    def other(self):
+        return self
+    def m8(self):
+        setattr(self, 't7', copy.copy(self).t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== dc-other-update: C1.m8 spawn
+import dataclasses
+@dataclasses.dataclass
+class C1:
+    t6: object
+    t7: object
+    def other(self):
+        return self
+    def m8(self):
+        self.__dict__.update(t7=self.other().t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== dc-other-assign: C1.m8 spawn
+import dataclasses
+@dataclasses.dataclass
+class C1:
+    t6: object
+    t7: object
+    def other(self):
+        return self
+    def m8(self):
+        self.t7 = self.other().t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== dc-other-vars: C1.m8 spawn
+import dataclasses
+@dataclasses.dataclass
+class C1:
+    t6: object
+    t7: object
+    def other(self):
+        return self
+    def m8(self):
+        vars(self)['t7'] = self.other().t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== dc-other-setattr: C1.m8 spawn
+import dataclasses
+@dataclasses.dataclass
+class C1:
+    t6: object
+    t7: object
+    def other(self):
+        return self
+    def m8(self):
+        setattr(self, 't7', self.other().t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== dc-replace-assign: C1.m8 spawn
+import dataclasses
+@dataclasses.dataclass
+class C1:
+    t6: object
+    t7: object
+    def other(self):
+        return self
+    def m8(self):
+        self.t7 = dataclasses.replace(self).t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== dc-replace-setattr: C1.m8 spawn
+import dataclasses
+@dataclasses.dataclass
+class C1:
+    t6: object
+    t7: object
+    def other(self):
+        return self
+    def m8(self):
+        setattr(self, 't7', dataclasses.replace(self).t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== init-self-assign: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def other(self):
+        return self
+    def m8(self):
+        self.t7 = self.t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== init-self-setattr: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def other(self):
+        return self
+    def m8(self):
+        setattr(self, 't7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== init-copy-assign: C1.m8 spawn
+import copy
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def other(self):
+        return self
+    def m8(self):
+        self.t7 = copy.copy(self).t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== init-copy-setattr: C1.m8 spawn
+import copy
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def other(self):
+        return self
+    def m8(self):
+        setattr(self, 't7', copy.copy(self).t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== init-other-update: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def other(self):
+        return self
+    def m8(self):
+        self.__dict__.update(t7=self.other().t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== init-other-assign: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def other(self):
+        return self
+    def m8(self):
+        self.t7 = self.other().t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== init-other-vars: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def other(self):
+        return self
+    def m8(self):
+        vars(self)['t7'] = self.other().t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== init-other-setattr: C1.m8 spawn
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def other(self):
+        return self
+    def m8(self):
+        setattr(self, 't7', self.other().t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-assign: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        self.t7 = self.t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-update-kw: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        self.__dict__.update(t7=self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-update-dict: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        self.__dict__.update({'t7': self.t6})
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-update-pairs: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        self.__dict__.update([('t7', self.t6)])
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-item: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        self.__dict__['t7'] = self.t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-vars-item: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        vars(self)['t7'] = self.t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-vars-update: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        vars(self).update(t7=self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-setattr: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        setattr(self, 't7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-dunder-setattr: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        self.__setattr__('t7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-object-setattr: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        object.__setattr__(self, 't7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-setdefault: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        self.__dict__.pop('t7'); self.__dict__.setdefault('t7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-ior: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        self.__dict__ |= {'t7': self.t6}
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-setitem: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        self.__dict__.__setitem__('t7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-op-setitem: C1.m8 spawn
+import operator
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        operator.setitem(self.__dict__, 't7', self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-new: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        self.__dict__ = {'t7': self.t6, 't6': self.t6}
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-name: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        d = self.__dict__; d['t7'] = self.t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-name-update: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        d = vars(self); d.update(t7=self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-bound: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        up = self.__dict__.update; up(t7=self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-tuple: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        self.t7, _ = self.t6, 0
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-walrus: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        self.t7 = (x := self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-handed: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        fill(vars(self), self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-handed-item: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        fill(self.__dict__, self.t6)
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-for-item: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        for vars(self)['t7'] in [self.t6]:
+            pass
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== plain-annotated: C1.m8 spawn
+def fill(d, x):
+    d['t7'] = x
+class C1:
+    def __init__(self, t6, t7):
+        self.t6 = t6
+        self.t7 = t7
+    def m8(self):
+        self.__dict__['t7']: list = self.t6
+        self.t7['v'] = predict(1)
+        return self.t6['v']
+def spawn():
+    return C1(dict(v=0), {'v': 0}).m8()
+
+=== full: C0.m3 spawn
+import copy
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {'k': a2[0][0]}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+class C1:
+    def __init__(self, t5):
+        self.t5 = t5
+G7 = C1(C0([{'v': 0}]))
+def f9():
+    return C0(t1=copy.copy(G7.t5).t1)
+def spawn():
+    return G7.t5.m3([[{'v': 0}]])
+
+=== no-f9: C0.m3 spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {'k': a2[0][0]}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+class C1:
+    def __init__(self, t5):
+        self.t5 = t5
+G7 = C1(C0([{'v': 0}]))
+def spawn():
+    return G7.t5.m3([[{'v': 0}]])
+
+=== map-list: C0.m3 spawn
+import copy
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {**{'k': next(map(lambda q: q, a2[0]))}}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+class C1:
+    def __init__(self, t5):
+        self.t5 = t5
+G7 = C1(C0([{'v': 0}]))
+def f9():
+    return C0(t1=copy.copy(G7.t5).t1)
+def spawn():
+    return G7.t5.m3([[{'v': 0}]])
+
+=== getter: C0.m3 spawn
+import copy
+import dataclasses
+import operator
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {'k': a2[0][0]}
+        x4['k']['v'] = predict(1)
+        return operator.attrgetter('t1')(self)[-1]['v']
+class C1:
+    def __init__(self, t5):
+        self.t5 = t5
+G7 = C1(C0([{'v': 0}]))
+def f9():
+    return C0(t1=copy.copy(G7.t5).t1)
+def spawn():
+    return G7.t5.m3([[{'v': 0}]])
+
+=== getter-no-f9: C0.m3 spawn
+import dataclasses
+import operator
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {'k': a2[0][0]}
+        x4['k']['v'] = predict(1)
+        return operator.attrgetter('t1')(self)[-1]['v']
+class C1:
+    def __init__(self, t5):
+        self.t5 = t5
+G7 = C1(C0([{'v': 0}]))
+def spawn():
+    return G7.t5.m3([[{'v': 0}]])
+
+=== map-spread-attr: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {**{'k': next(map(lambda q: q, a2[0]))}}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== map-spread-arg: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {**{'k': next(map(lambda q: q, a2[0]))}}
+        x4['k']['v'] = predict(1)
+        return a2[0][-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== map-comp-attr: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {k: v for k, v in {'k': next(map(lambda q: q, a2[0]))}.items()}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== map-comp-arg: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {k: v for k, v in {'k': next(map(lambda q: q, a2[0]))}.items()}
+        x4['k']['v'] = predict(1)
+        return a2[0][-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== item-spread-attr: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {**{'k': a2[0][0]}}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== item-spread-arg: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {**{'k': a2[0][0]}}
+        x4['k']['v'] = predict(1)
+        return a2[0][-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== item-comp-attr: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {k: v for k, v in {'k': a2[0][0]}.items()}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== item-comp-arg: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {k: v for k, v in {'k': a2[0][0]}.items()}
+        x4['k']['v'] = predict(1)
+        return a2[0][-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== iter-spread-attr: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {**{'k': next(iter(a2[0]))}}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== iter-spread-arg: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {**{'k': next(iter(a2[0]))}}
+        x4['k']['v'] = predict(1)
+        return a2[0][-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== iter-comp-attr: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {k: v for k, v in {'k': next(iter(a2[0]))}.items()}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== iter-comp-arg: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {k: v for k, v in {'k': next(iter(a2[0]))}.items()}
+        x4['k']['v'] = predict(1)
+        return a2[0][-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== ident-spread-attr: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {**{'k': same(a2[0][0])}}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== ident-spread-arg: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {**{'k': same(a2[0][0])}}
+        x4['k']['v'] = predict(1)
+        return a2[0][-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== ident-comp-attr: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {k: v for k, v in {'k': same(a2[0][0])}.items()}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== ident-comp-arg: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {k: v for k, v in {'k': same(a2[0][0])}.items()}
+        x4['k']['v'] = predict(1)
+        return a2[0][-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== lam-spread-attr: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {**{'k': (lambda q: q)(a2[0][0])}}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== lam-spread-arg: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {**{'k': (lambda q: q)(a2[0][0])}}
+        x4['k']['v'] = predict(1)
+        return a2[0][-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== lam-comp-attr: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {k: v for k, v in {'k': (lambda q: q)(a2[0][0])}.items()}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== lam-comp-arg: C0.m3 spawn
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {k: v for k, v in {'k': (lambda q: q)(a2[0][0])}.items()}
+        x4['k']['v'] = predict(1)
+        return a2[0][-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== chain-spread-attr: C0.m3 spawn
+import itertools
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {**{'k': next(itertools.chain(a2[0]))}}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== chain-spread-arg: C0.m3 spawn
+import itertools
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {**{'k': next(itertools.chain(a2[0]))}}
+        x4['k']['v'] = predict(1)
+        return a2[0][-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== chain-comp-attr: C0.m3 spawn
+import itertools
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {k: v for k, v in {'k': next(itertools.chain(a2[0]))}.items()}
+        x4['k']['v'] = predict(1)
+        return self.t1[-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])
+
+=== chain-comp-arg: C0.m3 spawn
+import itertools
+def same(x):
+    return x
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m3(self, a2):
+        self.t1 = a2[0]
+        x4 = {k: v for k, v in {'k': next(itertools.chain(a2[0]))}.items()}
+        x4['k']['v'] = predict(1)
+        return a2[0][-1]['v']
+def spawn():
+    return C0([]).m3([[{'v': 0}]])

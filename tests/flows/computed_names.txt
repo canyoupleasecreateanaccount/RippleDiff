@@ -1,0 +1,2155 @@
+Attributes read and written by computed names, whole objects as dicts.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== kw-namespace-sub: spawn
+import types
+class Row(types.SimpleNamespace):
+    pass
+def spawn():
+    item = {'v': 0}
+    r = Row(item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== kw-namespace-ctor: spawn
+import types
+class Row(types.SimpleNamespace):
+    def __init__(self, **more):
+        super().__init__(**more)
+def spawn():
+    item = {'v': 0}
+    r = Row(item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== kw-namespace-ctor-stored: spawn
+import types
+class Row(types.SimpleNamespace):
+    def __init__(self, **more):
+        super().__init__(**more)
+class Other:
+    def __init__(self):
+        self.item = 0
+def spawn():
+    item = {'v': 0}
+    r = Row(item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== kw-own-stored: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+def spawn():
+    item = {'v': 0}
+    r = Row(item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== kw-namespace-stored: spawn
+import types
+class Other:
+    def __init__(self):
+        self.item = 0
+def spawn():
+    item = {'v': 0}
+    r = types.SimpleNamespace(item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== kw-both: spawn
+import types
+class Row:
+    def __init__(self, item):
+        self.item = item
+def spawn():
+    item = {'v': 0}
+    r = Row(item=item)
+    q = types.SimpleNamespace(item=item)
+    q.item['v'] = predict(1)
+    return r.item['v']
+
+=== set-self: spawn
+class Row:
+    def __init__(self, **more):
+        for k, v in more.items():
+            setattr(self, k, v)
+class Other:
+    def __init__(self):
+        self.item = 0
+def spawn():
+    item = {'v': 0}
+    r = Row(item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== set-self-untyped: read spawn
+class Row:
+    def __init__(self, **more):
+        for k, v in more.items():
+            setattr(self, k, v)
+class Other:
+    def __init__(self):
+        self.item = 0
+def read(r):
+    return r.item['v']
+def spawn():
+    item = {'v': 0}
+    r = Row(item=item)
+    item['v'] = predict(1)
+    return read(r)
+
+=== set-base: spawn
+class Base:
+    def fill(self, **more):
+        self.__dict__.update(more)
+class Row(Base):
+    item = None
+def spawn():
+    item = {'v': 0}
+    r = Row()
+    r.fill(item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== set-mixin: spawn
+class Mixin:
+    def fill(self, **more):
+        for k in more:
+            setattr(self, k, more[k])
+class Row(Mixin):
+    def __init__(self):
+        self.item = None
+def spawn():
+    item = {'v': 0}
+    r = Row()
+    r.fill(item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== set-other: spawn
+def fill(o, **more):
+    for k in more:
+        setattr(o, k, more[k])
+class Row:
+    def __init__(self):
+        self.item = None
+def spawn():
+    item = {'v': 0}
+    r = Row()
+    fill(r, item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== set-self-attr: spawn
+class Holder:
+    def __init__(self, row):
+        self.row = row
+    def fill(self, k, v):
+        setattr(self.row, k, v)
+class Row:
+    def __init__(self):
+        self.item = None
+def spawn():
+    item = {'v': 0}
+    r = Row()
+    Holder(r).fill('item', item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== set-nested-self: spawn
+class Row:
+    def __init__(self):
+        self.item = None
+    def fill(self, **more):
+        def put(k):
+            setattr(self, k, more[k])
+        for k in more:
+            put(k)
+def spawn():
+    item = {'v': 0}
+    r = Row()
+    r.fill(item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== set-method-other-object: spawn
+class Row:
+    def __init__(self):
+        self.item = None
+    def give(self, other):
+        for k in vars(self):
+            setattr(other, k, getattr(self, k))
+class Copy:
+    def __init__(self):
+        self.item = None
+def spawn():
+    item = {'v': 0}
+    r, c = Row(), Copy()
+    r.item = item
+    r.give(c)
+    item['v'] = predict(1)
+    return c.item['v']
+
+=== get-any-self: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+    def give(self, name):
+        return getattr(self, name)
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return r.give('item')['v']
+
+=== kw-dataclass: spawn
+import dataclasses
+@dataclasses.dataclass
+class Row:
+    item: dict
+def spawn():
+    item = {'v': 0}
+    r = Row(item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== kw-dataclass-post: spawn
+import dataclasses
+@dataclasses.dataclass
+class Row:
+    item: dict
+    more: dict = None
+    def __post_init__(self):
+        self.more = self.item
+def spawn():
+    item = {'v': 0}
+    r = Row(item=item)
+    item['v'] = predict(1)
+    return r.more['v']
+
+=== kw-model: spawn
+import pydantic
+class Row(pydantic.BaseModel):
+    item: dict
+def spawn():
+    item = {'v': 0}
+    r = Row(item=item)
+    r.item['v'] = predict(1)
+    return r.item['v']
+
+=== kw-model-extra: spawn
+import types
+class Base(types.SimpleNamespace):
+    pass
+class Row(Base):
+    rate = 1
+class Other:
+    def __init__(self):
+        self.item = 0
+def spawn():
+    item = {'v': 0}
+    r = Row(item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== kw-new: spawn
+class Row:
+    def __new__(cls, **more):
+        o = super().__new__(cls)
+        o.__dict__.update(more)
+        return o
+class Other:
+    def __init__(self):
+        self.item = 0
+def spawn():
+    item = {'v': 0}
+    r = Row(item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== kw-meta: spawn
+class Meta(type):
+    def __call__(cls, **more):
+        o = super().__call__()
+        o.__dict__.update(more)
+        return o
+class Row(metaclass=Meta):
+    pass
+class Other:
+    def __init__(self):
+        self.item = 0
+def spawn():
+    item = {'v': 0}
+    r = Row(item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== ga-self-ret: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+    def give(self, name):
+        return getattr(self, name)
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return r.give('item')['v']
+
+=== ga-fn-ret: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+def give(r, name):
+    return getattr(r, name)
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return give(r, 'item')['v']
+
+=== ga-local: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+def spawn(name='item'):
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return getattr(r, name)['v']
+
+=== ga-self-read: Row.give spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+    def give(self, name):
+        return getattr(self, name)['v']
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return r.give('item')
+
+=== ga-self-value: Row.give spawn
+class Row:
+    def __init__(self):
+        self.item = 0
+    def give(self, name):
+        return getattr(self, name)
+def spawn():
+    r = Row()
+    r.item = predict(1)
+    return r.give('item')
+
+=== ga-self-write-inside: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+    def put(self):
+        self.item['v'] = predict(1)
+    def give(self, name):
+        return getattr(self, name)
+def spawn():
+    r = Row({'v': 0})
+    r.put()
+    return r.give('item')['v']
+
+=== ga-item: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+    def __getitem__(self, name):
+        return getattr(self, name)
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return r['item']['v']
+
+=== ga-loop: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+    def all(self):
+        return [getattr(self, n) for n in ('item',)]
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return r.all()[0]['v']
+
+=== ga-dict: Row.give spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+    def give(self, name):
+        return self.__dict__[name]
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return r.give('item')['v']
+
+=== ga-vars: Row.give spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+    def give(self):
+        return vars(self)
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return r.give()['item']['v']
+
+=== new-plain: spawn
+class Row:
+    def __new__(cls, item):
+        o = super().__new__(cls)
+        o.item = item
+        return o
+def spawn():
+    item = {'v': 0}
+    r = Row(item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== new-object: spawn
+class Row:
+    def __new__(cls, item):
+        o = object.__new__(cls)
+        o.item = item
+        return o
+def spawn():
+    item = {'v': 0}
+    r = Row(item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== new-dict: spawn
+class Row:
+    def __new__(cls, item):
+        o = object.__new__(cls)
+        o.__dict__['item'] = item
+        return o
+def spawn():
+    item = {'v': 0}
+    r = Row(item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== new-classmethod: spawn
+class Row:
+    @classmethod
+    def make(cls, item):
+        o = cls.__new__(cls)
+        o.item = item
+        return o
+def spawn():
+    item = {'v': 0}
+    r = Row.make(item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== new-classmethod-dict: spawn
+class Row:
+    @classmethod
+    def make(cls, **more):
+        o = cls.__new__(cls)
+        o.__dict__.update(more)
+        return o
+def spawn():
+    item = {'v': 0}
+    r = Row.make(item=item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== super-outside-pos: spawn
+import collections
+class Row(collections.UserDict):
+    def __init__(self, item):
+        super().__init__({'a': item})
+def spawn():
+    item = {'v': 0}
+    r = Row(item)
+    item['v'] = predict(1)
+    return r['a']['v']
+
+=== super-outside-list: spawn
+class Row(list):
+    def __init__(self, item):
+        super().__init__([item])
+def spawn():
+    item = {'v': 0}
+    r = Row(item)
+    item['v'] = predict(1)
+    return r[0]['v']
+
+=== super-outside-dict: spawn
+class Row(dict):
+    def __init__(self, **more):
+        super().__init__(**more)
+def spawn():
+    item = {'v': 0}
+    r = Row(a=item)
+    item['v'] = predict(1)
+    return r['a']['v']
+
+=== super-outside-dict-class: spawn
+class Row(dict):
+    def __init__(self, **more):
+        dict.__init__(self, **more)
+def spawn():
+    item = {'v': 0}
+    r = Row(a=item)
+    item['v'] = predict(1)
+    return r['a']['v']
+
+=== super-exc: spawn
+class Bad(Exception):
+    def __init__(self, item):
+        super().__init__(item)
+def spawn():
+    item = {'v': 0}
+    b = Bad(item)
+    item['v'] = predict(1)
+    return b.args[0]['v']
+
+=== super-model: spawn
+import types
+class Row(types.SimpleNamespace):
+    def __init__(self, item):
+        super().__init__(item=item)
+def spawn():
+    item = {'v': 0}
+    r = Row(item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== sub-dict-plain: spawn
+class Row(dict):
+    pass
+def spawn():
+    item = {'v': 0}
+    r = Row(a=item)
+    item['v'] = predict(1)
+    return r['a']['v']
+
+=== sub-list-plain: spawn
+class Row(list):
+    pass
+def spawn():
+    item = {'v': 0}
+    r = Row([item])
+    item['v'] = predict(1)
+    return r[0]['v']
+
+=== sub-list-self: Row.first spawn
+class Row(list):
+    def add(self, item):
+        self.append(item)
+    def first(self):
+        return self[0]
+def spawn():
+    item = {'v': 0}
+    r = Row()
+    r.add(item)
+    item['v'] = predict(1)
+    return r.first()['v']
+
+=== gv-fn: give spawn
+class Row:
+    def __init__(self):
+        self.item = 0
+def give(r, name):
+    return getattr(r, name)
+def spawn():
+    r = Row()
+    r.item = predict(1)
+    return give(r, 'item')
+
+=== gv-local: spawn
+class Row:
+    def __init__(self):
+        self.item = 0
+def spawn(name='item'):
+    r = Row()
+    r.item = predict(1)
+    return getattr(r, name)
+
+=== gw-self-put: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+    def put(self, name):
+        getattr(self, name)['v'] = predict(1)
+def spawn():
+    r = Row({'v': 0})
+    r.put('item')
+    return r.item['v']
+
+=== gw-fn-put: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+def put(r, name):
+    getattr(r, name)['v'] = predict(1)
+def spawn():
+    r = Row({'v': 0})
+    put(r, 'item')
+    return r.item['v']
+
+=== gw-var: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+def spawn(name='item'):
+    r = Row({'v': 0})
+    x = getattr(r, name)
+    x['v'] = predict(1)
+    return r.item['v']
+
+=== gw-append: spawn
+class Row:
+    def __init__(self):
+        self.item = []
+    def put(self, name):
+        getattr(self, name).append(predict(1))
+def spawn():
+    r = Row()
+    r.put('item')
+    return r.item[0]
+
+=== gw-dict: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+    def put(self, name):
+        self.__dict__[name]['v'] = predict(1)
+def spawn():
+    r = Row({'v': 0})
+    r.put('item')
+    return r.item['v']
+
+=== gw-loop: spawn
+class Row:
+    def __init__(self):
+        self.a = []
+        self.b = []
+    def put(self):
+        for n in ('a', 'b'):
+            getattr(self, n).append(predict(1))
+def spawn():
+    r = Row()
+    r.put()
+    return r.b[0]
+
+=== gw-both: Row.give spawn
+class Row:
+    def __init__(self):
+        self.a = []
+    def put(self, n):
+        getattr(self, n).append(predict(1))
+    def give(self, n):
+        return getattr(self, n)[0]
+def spawn():
+    r = Row()
+    r.put('a')
+    return r.give('a')
+
+=== gw-set: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+def spawn(name='item'):
+    r = Row({'v': 0})
+    q = Row(None)
+    setattr(q, name, getattr(r, name))
+    q.item['v'] = predict(1)
+    return r.item['v']
+
+=== gw-vars-values: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+def spawn():
+    r = Row({'v': 0})
+    for x in vars(r).values():
+        x['v'] = predict(1)
+    return r.item['v']
+
+=== gr-vars-values: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    for x in vars(r).values():
+        return x['v']
+
+=== gr-fields: spawn
+import dataclasses
+@dataclasses.dataclass
+class Row:
+    item: dict
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return [getattr(r, f.name)['v'] for f in dataclasses.fields(r)]
+
+=== gr-asdict: spawn
+import dataclasses
+@dataclasses.dataclass
+class Row:
+    item: dict
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return dataclasses.asdict(r)['item']['v']
+
+=== gr-prefix: spawn
+class Row:
+    def __init__(self, item):
+        self.row_item = item
+        self.other = 0
+def spawn(name='item'):
+    r = Row({'v': 0})
+    r.row_item['v'] = predict(1)
+    return getattr(r, 'row_' + name)['v']
+
+=== init-both: spawn
+class Row:
+    def __new__(cls, item):
+        o = object.__new__(cls)
+        o.__dict__['item'] = item
+        return o
+    def __init__(self, item):
+        self.other = 1
+def spawn():
+    item = {'v': 0}
+    r = Row(item)
+    item['v'] = predict(1)
+    return r.item['v']
+
+=== exc-plain: spawn
+def spawn():
+    item = {'v': 0}
+    b = ValueError(item)
+    item['v'] = predict(1)
+    return b.args[0]['v']
+
+=== exc-sub: spawn
+class Bad(Exception):
+    pass
+def spawn():
+    item = {'v': 0}
+    b = Bad(item)
+    item['v'] = predict(1)
+    return b.args[0]['v']
+
+=== exc-write-args: spawn
+class Bad(Exception):
+    pass
+def spawn():
+    item = {'v': 0}
+    b = Bad(item)
+    b.args[0]['v'] = predict(1)
+    return item['v']
+
+=== mixin-super: spawn
+class Mixin:
+    def __init__(self, *args, **more):
+        super().__init__(*args, **more)
+class Row(Mixin, dict):
+    pass
+def spawn():
+    item = {'v': 0}
+    r = Row(a=item)
+    item['v'] = predict(1)
+    return r['a']['v']
+
+=== chain-super: spawn
+class Base(dict):
+    def __init__(self, more):
+        super().__init__(more)
+class Row(Base):
+    def __init__(self, more):
+        Base.__init__(self, more)
+def spawn():
+    item = {'v': 0}
+    r = Row({'a': item})
+    item['v'] = predict(1)
+    return r['a']['v']
+
+=== self-item-after-super: spawn
+class Row(dict):
+    def __init__(self, more):
+        super().__init__(more)
+        self['a']['v'] = predict(1)
+def spawn():
+    item = {'v': 0}
+    Row({'a': item})
+    return item['v']
+
+=== deepcopy-obj: spawn
+import copy
+class Row:
+    def __init__(self, item):
+        self.item = item
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return copy.deepcopy(r).item['v']
+
+=== copy-obj: spawn
+import copy
+class Row:
+    def __init__(self, item):
+        self.item = item
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return copy.copy(r).item['v']
+
+=== asdict-obj: spawn
+import dataclasses
+@dataclasses.dataclass
+class Row:
+    item: dict
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return dataclasses.asdict(r)
+
+=== asdict-value: spawn
+import dataclasses
+@dataclasses.dataclass
+class Row:
+    v: int
+def spawn():
+    r = Row(0)
+    r.v = predict(1)
+    return dataclasses.asdict(r)
+
+=== asdict-item: spawn
+import dataclasses
+@dataclasses.dataclass
+class Row:
+    item: dict
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    d = dataclasses.asdict(r)
+    return d['item']['v']
+
+=== astuple: spawn
+import dataclasses
+@dataclasses.dataclass
+class Row:
+    item: dict
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return dataclasses.astuple(r)[0]['v']
+
+=== asdict-from: Row.dump spawn
+from dataclasses import asdict, dataclass
+@dataclass
+class Row:
+    item: dict
+    def dump(self):
+        return asdict(self)
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return r.dump()['item']['v']
+
+=== replace-obj: spawn
+import dataclasses
+@dataclasses.dataclass
+class Row:
+    item: dict
+    n: int = 0
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return dataclasses.replace(r, n=1).item['v']
+
+=== model-dump: spawn
+import pydantic
+class Row(pydantic.BaseModel):
+    item: dict
+def spawn():
+    r = Row(item={'v': 0})
+    r.item['v'] = predict(1)
+    return r.model_dump()['item']['v']
+
+=== model-value: spawn
+import pydantic
+class Row(pydantic.BaseModel):
+    v: int
+def spawn():
+    r = Row(v=0)
+    r.v = predict(1)
+    return r.model_dump()['v']
+
+=== model-ctor: spawn
+import pydantic
+class Row(pydantic.BaseModel):
+    v: int
+def spawn():
+    r = Row(v=predict(1))
+    return r.model_dump()['v']
+
+=== attrgetter-any-value: spawn
+import operator
+class Row:
+    def __init__(self, item):
+        self.item = item
+def spawn(name='item'):
+    r = Row(0)
+    r.item = predict(1)
+    return operator.attrgetter(name)(r)
+
+=== super-append: spawn
+class Row(list):
+    def add(self, v):
+        super().append(v)
+def spawn():
+    r = Row()
+    r.add(predict(1))
+    return r[0]
+
+=== super-setitem: spawn
+class Row(dict):
+    def __setitem__(self, k, v):
+        super().__setitem__(k, v)
+def spawn():
+    r = Row()
+    r['v'] = predict(1)
+    return r['v']
+
+=== super-update: spawn
+class Row(dict):
+    def put(self, **more):
+        super().update(**more)
+def spawn():
+    r = Row()
+    r.put(v=predict(1))
+    return r['v']
+
+=== class-append: spawn
+class Row(list):
+    def add(self, v):
+        list.append(self, v)
+def spawn():
+    r = Row()
+    r.add(predict(1))
+    return r[0]
+
+=== self-append: spawn
+class Row(list):
+    def add(self, v):
+        self.append(v)
+def spawn():
+    r = Row()
+    r.add(predict(1))
+    return r[0]
+
+=== plain-ctor: spawn
+class Row(dict):
+    pass
+def spawn():
+    r = Row(v=predict(1))
+    return r['v']
+
+=== plain-ctor-arg: spawn use
+class Row(list):
+    pass
+def spawn():
+    return use(Row([predict(1)]))
+def use(r):
+    return r[0]
+
+=== super-new-tuple: Row.__new__ spawn
+class Row(tuple):
+    def __new__(cls, a, b):
+        return tuple.__new__(cls, (a, b))
+def spawn():
+    return Row(predict(1), 2)[0]
+
+=== nm-value-in: Row.all spawn
+class Row:
+    def __init__(self):
+        self.item = 0
+        self.other = 0
+    def all(self):
+        return [getattr(self, k) for k in ['other', 'item']]
+def spawn():
+    r = Row()
+    r.item = predict(1)
+    return r.all()
+
+=== nm-rebound: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    for n in ('te', 'x'):
+        n = 'i' + n + 'm'
+        return getattr(r, n)['v']
+
+=== nm-param: spawn
+NAMES = ('other', 'x')
+class Row:
+    def __init__(self, item):
+        self.item = item
+def give(r, n='other'):
+    return getattr(r, n)
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return give(r, 'item')['v']
+
+=== nm-dict-items: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    return {k: getattr(r, n)['v'] for n, k in {'item': 1}.items()}
+
+=== nm-format-any: spawn
+class Row:
+    def __init__(self, item):
+        self.item_c = item
+def spawn(n='c'):
+    r = Row({'v': 0})
+    r.item_c['v'] = predict(1)
+    return getattr(r, f'item_{n}')['v']
+
+=== nm-nested: spawn
+class Row:
+    def __init__(self, item):
+        self.item = item
+def spawn():
+    r = Row({'v': 0})
+    r.item['v'] = predict(1)
+    n = 'other'
+    def put():
+        nonlocal n
+        n = 'item'
+    put()
+    return getattr(r, n)['v']
+
+=== nm-prop: Row.item spawn
+class Row:
+    def __init__(self, item):
+        self._item = item
+    @property
+    def item(self):
+        return self._item
+def spawn(name='item'):
+    r = Row({'v': 0})
+    r._item['v'] = predict(1)
+    return getattr(r, name)['v']
+
+=== nm-prop-value: Row.item spawn
+class Row:
+    def __init__(self):
+        self._item = 0
+    @property
+    def item(self):
+        return self._item
+def spawn(name='item'):
+    r = Row()
+    r._item = predict(1)
+    return getattr(r, name)
+
+=== mv-param: save spawn
+import pydantic
+class Row(pydantic.BaseModel):
+    v: int
+def save(r: Row):
+    r.v = predict(1)
+    return r.model_dump()['v']
+def spawn():
+    return save(Row(v=1))
+
+=== mv-dict: spawn
+import pydantic
+class Row(pydantic.BaseModel):
+    v: int
+def spawn():
+    r = Row(v=0)
+    r.v = predict(1)
+    return r.dict()
+
+=== mv-from: spawn
+from pydantic import BaseModel
+class Row(BaseModel):
+    v: int
+def spawn():
+    r = Row(v=0)
+    r.v = predict(1)
+    return r.model_dump()
+
+=== dc-param: save spawn
+from dataclasses import asdict, dataclass
+@dataclass
+class Row:
+    v: int
+def save(r: Row):
+    return asdict(r)
+def spawn():
+    r = Row(0)
+    r.v = predict(1)
+    return save(r)
+
+=== dc-untyped: save spawn
+from dataclasses import asdict, dataclass
+@dataclass
+class Row:
+    v: int
+def save(r):
+    return asdict(r)
+def spawn():
+    r = Row(0)
+    r.v = predict(1)
+    return save(r)
+
+=== cl-vars-mro: look spawn
+class Row:
+    table = {'v': 0}
+def look(cls, name):
+    for klass in cls.__mro__:
+        if name in vars(klass):
+            return vars(klass).get(name)
+def spawn():
+    Row.table['v'] = predict(1)
+    return look(Row, 'table')['v']
+
+=== cl-getattr: Row.look spawn
+class Row:
+    table = {'v': 0}
+    @classmethod
+    def look(cls, name):
+        return getattr(cls, name)
+def spawn():
+    Row.table['v'] = predict(1)
+    return Row.look('table')['v']
+
+=== cl-getattr-self: Row.look spawn
+class Row:
+    table = {'v': 0}
+    def look(self, name):
+        return getattr(self, name)
+def spawn():
+    Row.table['v'] = predict(1)
+    return Row().look('table')['v']
+
+=== cl-type: look spawn
+class Row:
+    table = {'v': 0}
+def look(r, name):
+    c = type(r)
+    return getattr(c, name)
+def spawn():
+    Row.table['v'] = predict(1)
+    return look(Row(), 'table')['v']
+
+=== cm-direct: Row.look spawn
+class Row:
+    table = {'v': 0}
+    @classmethod
+    def look(cls):
+        return cls.table
+def spawn():
+    Row.table['v'] = predict(1)
+    return Row.look()['v']
+
+=== cm-direct-read: Row.look spawn
+class Row:
+    table = {'v': 0}
+    @classmethod
+    def look(cls):
+        return cls.table['v']
+def spawn():
+    Row.table['v'] = predict(1)
+    return Row.look()
+
+=== cm-getattr-read: Row.look spawn
+class Row:
+    table = {'v': 0}
+    @classmethod
+    def look(cls, name):
+        return getattr(cls, name)['v']
+def spawn():
+    Row.table['v'] = predict(1)
+    return Row.look('table')
+
+=== cm-getattr-inst: Row.look spawn
+class Row:
+    table = {'v': 0}
+    @classmethod
+    def look(cls, name):
+        return getattr(cls, name)
+def spawn():
+    r = Row()
+    r.table['v'] = predict(1)
+    return r.look('table')['v']
+
+=== cm-write-self: Row.look spawn
+class Row:
+    table = {'v': 0}
+    def put(self):
+        self.table['v'] = predict(1)
+    @classmethod
+    def look(cls, name):
+        return getattr(cls, name)
+def spawn():
+    Row().put()
+    return Row.look('table')['v']
+
+=== cm-write-cls: Row.look spawn
+class Row:
+    table = {'v': 0}
+    @classmethod
+    def put(cls):
+        cls.table['v'] = predict(1)
+    @classmethod
+    def look(cls, name):
+        return getattr(cls, name)
+def spawn():
+    Row.put()
+    return Row.look('table')['v']
+
+=== cx-fn-cls: look spawn
+class Row:
+    table = {'v': 0}
+def look(cls, name):
+    return getattr(cls, name)
+def spawn():
+    r = Row()
+    r.table['v'] = predict(1)
+    return look(r, 'table')['v']
+
+=== cx-fn-r: look spawn
+class Row:
+    table = {'v': 0}
+def look(r, name):
+    return getattr(r, name)
+def spawn():
+    r = Row()
+    r.table['v'] = predict(1)
+    return look(r, 'table')['v']
+
+=== cx-cm-klass: Row.look spawn
+class Row:
+    table = {'v': 0}
+    @classmethod
+    def look(klass, name):
+        return getattr(klass, name)
+def spawn():
+    r = Row()
+    r.table['v'] = predict(1)
+    return r.look('table')['v']
+
+=== cx-cm-items: Row.look spawn
+class Row:
+    table = {'v': 0}
+    @classmethod
+    def look(cls, name):
+        return cls.table
+def spawn():
+    r = Row()
+    r.table['v'] = predict(1)
+    return r.look('table')['v']
+
+=== ob-same: give spawn
+class Row:
+    def __init__(self):
+        self.item = {'v': 0}
+class Other:
+    def __init__(self):
+        self.item = {'v': 0}
+def give(o, n):
+    return getattr(o, n)
+def spawn():
+    r = Row()
+    r.item['v'] = predict(1)
+    give(Other(), 'item')
+    return give(r, 'item')['v']
+
+=== ob-list: give spawn
+class Row:
+    def __init__(self):
+        self.item = {'v': 0}
+def give(rows, n):
+    return [getattr(o, n)['v'] for o in rows]
+def spawn():
+    r = Row()
+    r.item['v'] = predict(1)
+    return give([r], 'item')
+
+=== ob-sub: give spawn
+class Base:
+    def __init__(self):
+        self.item = {'v': 0}
+class Row(Base):
+    pass
+def give(o, n):
+    return getattr(o, n)
+def spawn():
+    r = Row()
+    r.item['v'] = predict(1)
+    return give(r, 'item')['v']
+
+=== ob-attr: Box.give spawn
+class Row:
+    def __init__(self):
+        self.item = {'v': 0}
+class Box:
+    def __init__(self, r):
+        self.r = r
+    def give(self, n):
+        return getattr(self.r, n)
+def spawn():
+    r = Row()
+    b = Box(r)
+    r.item['v'] = predict(1)
+    return b.give('item')['v']
+
+=== ob-factory: give spawn
+class Row:
+    def __init__(self):
+        self.item = {'v': 0}
+KINDS = {'row': Row}
+def make(k):
+    return KINDS[k]()
+def give(o, n):
+    return getattr(o, n)
+def spawn():
+    r = make('row')
+    r.item['v'] = predict(1)
+    return give(r, 'item')['v']
+
+=== ob-late: give spawn wrap
+class Row:
+    def __init__(self):
+        self.item = {'v': 0}
+def give(o, n):
+    return getattr(o, n)
+def wrap(o, n):
+    return give(o, n)
+def spawn():
+    r = Row()
+    r.item['v'] = predict(1)
+    return wrap(r, 'item')['v']
+
+=== pm-getattr: om3 spawn
+import functools
+def om3(self, a2):
+    return a2.get('v')
+class C0:
+    m3 = functools.partialmethod(om3)
+def spawn():
+    x = {'v': predict(1)}
+    return getattr(C0(), 'm3')(x)
+
+=== pm-direct: om3 spawn
+import functools
+def om3(self, a2):
+    return a2.get('v')
+class C0:
+    m3 = functools.partialmethod(om3)
+def spawn():
+    x = {'v': predict(1)}
+    return C0().m3(x)
+
+=== pm-plain-getattr: om3 spawn
+def om3(self, a2):
+    return a2.get('v')
+class C0:
+    m3 = om3
+def spawn():
+    x = {'v': predict(1)}
+    return getattr(C0(), 'm3')(x)
+
+=== gi-key: C0.__getitem__ spawn
+import operator
+class C0:
+    def __getitem__(self, a3):
+        return a3['v']
+def spawn():
+    x = {'v': 0}
+    x['v'] = predict(1)
+    return operator.getitem(C0(), x)
+
+=== vw-vars: f6 spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G3 = C0({'v': 0})
+def f6():
+    return G3.t1['v']
+def f8():
+    vars(G3)['t1']['v'] = predict(1)
+def spawn():
+    f8()
+    return f6()
+
+=== vw-shared: f8 spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G4 = {'v': 0}
+G3 = C0(G4)
+def f8():
+    vars(G3)['t1']['v'] = predict(1)
+    return G4['v']
+def spawn():
+    f8()
+    return f8()
+
+=== vw-shared-call: f8 spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G4 = {'v': 0}
+G5 = [C0(G4)]
+def f8():
+    vars(next(iter(G5)))['t1']['v'] = predict(1)
+    return G4['v']
+def spawn():
+    f8()
+    return f8()
+
+=== vw-getattr: f8 spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def put(self):
+        getattr(self, str('t1'))['v'] = predict(1)
+G4 = {'v': 0}
+G5 = C0(G4)
+def f8():
+    G5.put()
+    return G4['v']
+def spawn():
+    f8()
+    return f8()
+
+=== vw-getattr-name: f8 spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def put(self, name):
+        getattr(self, name)['v'] = predict(1)
+G4 = {'v': 0}
+G5 = C0(G4)
+def f8():
+    G5.put('t1')
+    return G4['v']
+def spawn():
+    f8()
+    return f8()
+
+=== vw-getattr-own: C0.get spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def put(self, name):
+        getattr(self, name)['v'] = predict(1)
+    def get(self):
+        return self.t1['v']
+def spawn():
+    c = C0({'v': 0})
+    c.put('t1')
+    return c.get()
+
+=== vw-item: f8 spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G4 = {'v': 0}
+G3 = C0(G4)
+def f8():
+    vars(G3)['t1'].__setitem__('v', predict(1))
+    return G4['v']
+def spawn():
+    f8()
+    return f8()
+
+=== vw-dict: f8 spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G4 = {'v': 0}
+G3 = C0(G4)
+def f8():
+    G3.__dict__['t1']['v'] = predict(1)
+    return G4['v']
+def spawn():
+    f8()
+    return f8()
+
+=== vw-method: K.m spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+class K:
+    def __init__(self, t):
+        self.t = t
+    def m(self):
+        return self.t['v']
+G3 = C0({'v': 0})
+def f8():
+    z = K(G3.t1).m()
+    vars(G3)['t1']['v'] = predict(1)
+def spawn():
+    f8()
+    f8()
+    return K(G3.t1).m()
+
+=== vw-known: f8 spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def put(self):
+        getattr(self, 't1')['v'] = predict(1)
+G4 = {'v': 0}
+G5 = C0(G4)
+def f8():
+    G5.put()
+    return G4['v']
+def spawn():
+    f8()
+    return f8()
+
+=== gi-key-attr: C0.__getitem__ spawn
+import operator
+class C0:
+    def __init__(self, t2):
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G = {'v': 0}
+G7 = [C0(G)]
+def f18():
+    G['v'] = predict(1)
+def spawn():
+    f18()
+    return operator.getitem(C0(1), getattr(G7[0], 't2'))
+
+=== gi-key-attr-plain: C0.__getitem__ spawn
+import operator
+class C0:
+    def __init__(self, t2):
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G = {'v': 0}
+G7 = [C0(G)]
+def f18():
+    G['v'] = predict(1)
+def spawn():
+    f18()
+    return operator.getitem(C0(1), G7[0].t2)
+
+=== plain-plain-idx-get: C0.__getitem__ spawn
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    G6['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), G7[0].t2)
+
+=== plain-plain-idx-read: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    G6['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return G7[0].t2['v']
+
+=== plain-plain-chain-get: C0.__getitem__ spawn
+import itertools
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    next(itertools.chain(G6['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), G7[0].t2)
+
+=== plain-plain-chain-read: spawn
+import itertools
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    next(itertools.chain(G6['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return G7[0].t2['v']
+
+=== plain-copy-idx-get: C0.__getitem__ spawn
+import copy
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    copy.copy(G6)['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), G7[0].t2)
+
+=== plain-copy-idx-read: spawn
+import copy
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    copy.copy(G6)['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return G7[0].t2['v']
+
+=== plain-copy-chain-get: C0.__getitem__ spawn
+import copy
+import itertools
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    next(itertools.chain(copy.copy(G6)['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), G7[0].t2)
+
+=== plain-copy-chain-read: spawn
+import copy
+import itertools
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    next(itertools.chain(copy.copy(G6)['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return G7[0].t2['v']
+
+=== copy-plain-idx-get: C0.__getitem__ spawn
+import copy
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    G6['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), copy.copy(G7)[0].t2)
+
+=== copy-plain-idx-read: spawn
+import copy
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    G6['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return copy.copy(G7)[0].t2['v']
+
+=== copy-plain-chain-get: C0.__getitem__ spawn
+import copy
+import itertools
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    next(itertools.chain(G6['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), copy.copy(G7)[0].t2)
+
+=== copy-plain-chain-read: spawn
+import copy
+import itertools
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    next(itertools.chain(G6['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return copy.copy(G7)[0].t2['v']
+
+=== copy-copy-idx-get: C0.__getitem__ spawn
+import copy
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    copy.copy(G6)['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), copy.copy(G7)[0].t2)
+
+=== copy-copy-idx-read: spawn
+import copy
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    copy.copy(G6)['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return copy.copy(G7)[0].t2['v']
+
+=== copy-copy-chain-get: C0.__getitem__ spawn
+import copy
+import itertools
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    next(itertools.chain(copy.copy(G6)['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), copy.copy(G7)[0].t2)
+
+=== copy-copy-chain-read: spawn
+import copy
+import itertools
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    next(itertools.chain(copy.copy(G6)['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return copy.copy(G7)[0].t2['v']
+
+=== getattr-plain-idx-get: C0.__getitem__ spawn
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    G6['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), getattr(G7[0], 't2'))
+
+=== getattr-plain-idx-read: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    G6['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return getattr(G7[0], 't2')['v']
+
+=== getattr-plain-chain-get: C0.__getitem__ spawn
+import itertools
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    next(itertools.chain(G6['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), getattr(G7[0], 't2'))
+
+=== getattr-plain-chain-read: spawn
+import itertools
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    next(itertools.chain(G6['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return getattr(G7[0], 't2')['v']
+
+=== getattr-copy-idx-get: C0.__getitem__ spawn
+import copy
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    copy.copy(G6)['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), getattr(G7[0], 't2'))
+
+=== getattr-copy-idx-read: spawn
+import copy
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    copy.copy(G6)['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return getattr(G7[0], 't2')['v']
+
+=== getattr-copy-chain-get: C0.__getitem__ spawn
+import copy
+import itertools
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    next(itertools.chain(copy.copy(G6)['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), getattr(G7[0], 't2'))
+
+=== getattr-copy-chain-read: spawn
+import copy
+import itertools
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    next(itertools.chain(copy.copy(G6)['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return getattr(G7[0], 't2')['v']
+
+=== cg-plain-idx-get: C0.__getitem__ spawn
+import copy
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    G6['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), getattr(copy.copy(G7)[0], 't2'))
+
+=== cg-plain-idx-read: spawn
+import copy
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    G6['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return getattr(copy.copy(G7)[0], 't2')['v']
+
+=== cg-plain-chain-get: C0.__getitem__ spawn
+import copy
+import itertools
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    next(itertools.chain(G6['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), getattr(copy.copy(G7)[0], 't2'))
+
+=== cg-plain-chain-read: spawn
+import copy
+import itertools
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    del G6['k'][0]
+    next(itertools.chain(G6['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return getattr(copy.copy(G7)[0], 't2')['v']
+
+=== cg-copy-idx-get: C0.__getitem__ spawn
+import copy
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    copy.copy(G6)['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), getattr(copy.copy(G7)[0], 't2'))
+
+=== cg-copy-idx-read: spawn
+import copy
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    copy.copy(G6)['k'][0].update(v=predict(1))
+def spawn():
+    f18()
+    return getattr(copy.copy(G7)[0], 't2')['v']
+
+=== cg-copy-chain-get: C0.__getitem__ spawn
+import copy
+import itertools
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    next(itertools.chain(copy.copy(G6)['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return operator.getitem(C0(1, 2), getattr(copy.copy(G7)[0], 't2'))
+
+=== cg-copy-chain-read: spawn
+import copy
+import itertools
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': [{'v': 0}]}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    copy.copy(G6)['k'].append(G7[0].t2)
+    del copy.copy(G6)['k'][0]
+    next(itertools.chain(copy.copy(G6)['k'], [])).update(v=predict(1))
+def spawn():
+    f18()
+    return getattr(copy.copy(G7)[0], 't2')['v']

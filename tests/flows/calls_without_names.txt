@@ -1,0 +1,1558 @@
+Methods Python calls without their names (operators, items, attributes, loops).
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== global-add: C0.__add__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = {'v': 0}
+def fill():
+    G['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return x + G
+
+=== global-radd: C0.__radd__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = {'v': 0}
+def fill():
+    G['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return G + x
+
+=== global-eq: C0.__eq__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = {'v': 0}
+def fill():
+    G['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return x == G
+
+=== global-get: C0.__getitem__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = {'v': 0}
+def fill():
+    G['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return x[G]
+
+=== import-add: C0.__add__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = {'v': predict(1)}
+def fill():
+    pass
+def spawn():
+    fill()
+    x = C0(1)
+    return x + G
+
+=== import-radd: C0.__radd__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = {'v': predict(1)}
+def fill():
+    pass
+def spawn():
+    fill()
+    x = C0(1)
+    return G + x
+
+=== import-eq: C0.__eq__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = {'v': predict(1)}
+def fill():
+    pass
+def spawn():
+    fill()
+    x = C0(1)
+    return x == G
+
+=== import-get: C0.__getitem__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = {'v': predict(1)}
+def fill():
+    pass
+def spawn():
+    fill()
+    x = C0(1)
+    return x[G]
+
+=== alias-add: C0.__add__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = {'v': 0}
+H = G
+def fill():
+    H['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return x + G
+
+=== alias-radd: C0.__radd__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = {'v': 0}
+H = G
+def fill():
+    H['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return G + x
+
+=== alias-eq: C0.__eq__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = {'v': 0}
+H = G
+def fill():
+    H['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return x == G
+
+=== alias-get: C0.__getitem__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = {'v': 0}
+H = G
+def fill():
+    H['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return x[G]
+
+=== held-add: C0.__add__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+class B:
+    row = {'v': 0}
+def fill():
+    B.row['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return x + B.row
+
+=== held-radd: C0.__radd__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+class B:
+    row = {'v': 0}
+def fill():
+    B.row['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return B.row + x
+
+=== held-eq: C0.__eq__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+class B:
+    row = {'v': 0}
+def fill():
+    B.row['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return x == B.row
+
+=== held-get: C0.__getitem__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+class B:
+    row = {'v': 0}
+def fill():
+    B.row['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return x[B.row]
+
+=== item-add: C0.__add__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = [{'v': 0}]
+def fill():
+    G[0]['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return x + G[0]
+
+=== item-radd: C0.__radd__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = [{'v': 0}]
+def fill():
+    G[0]['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return G[0] + x
+
+=== item-eq: C0.__eq__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = [{'v': 0}]
+def fill():
+    G[0]['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return x == G[0]
+
+=== item-get: C0.__getitem__ spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        return o['v']
+    def __radd__(self, o):
+        return o['v']
+    def __eq__(self, o):
+        return o['v']
+    def __contains__(self, o):
+        return o['v']
+    def __getitem__(self, o):
+        return o['v']
+    def __setitem__(self, k, o):
+        self.t2 = o['v']
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        self.t2 = o['v']
+G = [{'v': 0}]
+def fill():
+    G[0]['v'] = predict(1)
+def spawn():
+    fill()
+    x = C0(1)
+    return x[G[0]]
+
+=== w-add: read spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __iadd__(self, o):
+        o['v'] = predict(1)
+        return self
+    def __eq__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __contains__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __getitem__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __setitem__(self, k, o):
+        o['v'] = predict(1)
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        o['v'] = predict(1)
+def read(r):
+    return r['v']
+def spawn():
+    row = {'v': 0}
+    x = C0(1)
+    x + row
+    return read(row)
+
+=== wself-add: D.show read spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __iadd__(self, o):
+        o['v'] = predict(1)
+        return self
+    def __eq__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __contains__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __getitem__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __setitem__(self, k, o):
+        o['v'] = predict(1)
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        o['v'] = predict(1)
+def read(r):
+    return r['v']
+class D:
+    def __init__(self):
+        self.row = {'v': 0}
+    def go(self):
+        x = C0(1)
+        x + self.row
+    def show(self):
+        return read(self.row)
+def spawn():
+    d = D()
+    d.go()
+    return d.show()
+
+=== w-eq: read spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __iadd__(self, o):
+        o['v'] = predict(1)
+        return self
+    def __eq__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __contains__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __getitem__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __setitem__(self, k, o):
+        o['v'] = predict(1)
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        o['v'] = predict(1)
+def read(r):
+    return r['v']
+def spawn():
+    row = {'v': 0}
+    x = C0(1)
+    x == row
+    return read(row)
+
+=== wself-eq: D.show read spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __iadd__(self, o):
+        o['v'] = predict(1)
+        return self
+    def __eq__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __contains__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __getitem__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __setitem__(self, k, o):
+        o['v'] = predict(1)
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        o['v'] = predict(1)
+def read(r):
+    return r['v']
+class D:
+    def __init__(self):
+        self.row = {'v': 0}
+    def go(self):
+        x = C0(1)
+        x == self.row
+    def show(self):
+        return read(self.row)
+def spawn():
+    d = D()
+    d.go()
+    return d.show()
+
+=== w-in: read spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __iadd__(self, o):
+        o['v'] = predict(1)
+        return self
+    def __eq__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __contains__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __getitem__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __setitem__(self, k, o):
+        o['v'] = predict(1)
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        o['v'] = predict(1)
+def read(r):
+    return r['v']
+def spawn():
+    row = {'v': 0}
+    x = C0(1)
+    row in x
+    return read(row)
+
+=== wself-in: D.show read spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __iadd__(self, o):
+        o['v'] = predict(1)
+        return self
+    def __eq__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __contains__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __getitem__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __setitem__(self, k, o):
+        o['v'] = predict(1)
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        o['v'] = predict(1)
+def read(r):
+    return r['v']
+class D:
+    def __init__(self):
+        self.row = {'v': 0}
+    def go(self):
+        x = C0(1)
+        self.row in x
+    def show(self):
+        return read(self.row)
+def spawn():
+    d = D()
+    d.go()
+    return d.show()
+
+=== w-get: read spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __iadd__(self, o):
+        o['v'] = predict(1)
+        return self
+    def __eq__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __contains__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __getitem__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __setitem__(self, k, o):
+        o['v'] = predict(1)
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        o['v'] = predict(1)
+def read(r):
+    return r['v']
+def spawn():
+    row = {'v': 0}
+    x = C0(1)
+    x[row]
+    return read(row)
+
+=== wself-get: D.show read spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __iadd__(self, o):
+        o['v'] = predict(1)
+        return self
+    def __eq__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __contains__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __getitem__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __setitem__(self, k, o):
+        o['v'] = predict(1)
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        o['v'] = predict(1)
+def read(r):
+    return r['v']
+class D:
+    def __init__(self):
+        self.row = {'v': 0}
+    def go(self):
+        x = C0(1)
+        x[self.row]
+    def show(self):
+        return read(self.row)
+def spawn():
+    d = D()
+    d.go()
+    return d.show()
+
+=== w-prop: read spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __iadd__(self, o):
+        o['v'] = predict(1)
+        return self
+    def __eq__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __contains__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __getitem__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __setitem__(self, k, o):
+        o['v'] = predict(1)
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        o['v'] = predict(1)
+def read(r):
+    return r['v']
+def spawn():
+    row = {'v': 0}
+    x = C0(1)
+    x.m8 = row
+    return read(row)
+
+=== wself-prop: D.show read spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __iadd__(self, o):
+        o['v'] = predict(1)
+        return self
+    def __eq__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __contains__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __getitem__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __setitem__(self, k, o):
+        o['v'] = predict(1)
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        o['v'] = predict(1)
+def read(r):
+    return r['v']
+class D:
+    def __init__(self):
+        self.row = {'v': 0}
+    def go(self):
+        x = C0(1)
+        x.m8 = self.row
+    def show(self):
+        return read(self.row)
+def spawn():
+    d = D()
+    d.go()
+    return d.show()
+
+=== wself-iadd: D.show read spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def __add__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __iadd__(self, o):
+        o['v'] = predict(1)
+        return self
+    def __eq__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __contains__(self, o):
+        o['v'] = predict(1)
+        return True
+    def __getitem__(self, o):
+        o['v'] = predict(1)
+        return 1
+    def __setitem__(self, k, o):
+        o['v'] = predict(1)
+    @property
+    def m8(self):
+        return 1
+    @m8.setter
+    def m8(self, o):
+        o['v'] = predict(1)
+def read(r):
+    return r['v']
+class D:
+    def __init__(self):
+        self.row = {'v': 0}
+    def go(self):
+        x = C0(1)
+        x += self.row
+    def show(self):
+        return read(self.row)
+def spawn():
+    d = D()
+    d.go()
+    return d.show()
+
+=== ws-len: read spawn
+class C0:
+    def __init__(self):
+        self.t1 = {}
+    def __len__(self):
+        self.t1['v'] = predict(1)
+        return 1
+def read(r):
+    return r.t1['v']
+def spawn():
+    x = C0()
+    len(x)
+    return read(x)
+
+=== ws-neg: read spawn
+class C0:
+    def __init__(self):
+        self.t1 = {}
+    def __neg__(self):
+        self.t1['v'] = predict(1)
+        return 1
+def read(r):
+    return r.t1['v']
+def spawn():
+    x = C0()
+    -x
+    return read(x)
+
+=== ws-enter: read spawn
+class C0:
+    def __init__(self):
+        self.t1 = {}
+    def __enter__(self):
+        self.t1['v'] = predict(1)
+        return 1
+    def __exit__(self, *a):
+        pass
+def read(r):
+    return r.t1['v']
+def spawn():
+    x = C0()
+    with x:
+        pass
+    return read(x)
+
+=== ws-prop: read spawn
+class C0:
+    def __init__(self):
+        self.t1 = {}
+    @property
+    def m8(self):
+        self.t1['v'] = predict(1)
+        return 1
+def read(r):
+    return r.t1['v']
+def spawn():
+    x = C0()
+    x.m8
+    return read(x)
+
+=== loc-get: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __getitem__(self, k):
+        return self.rows[k]
+    def read(self):
+        return self.rows['a']['v']
+def spawn():
+    t = T()
+    row = t['a']
+    row['v'] = predict(1)
+    return t.read()
+
+=== fn-get: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __getitem__(self, k):
+        return self.rows[k]
+    def read(self):
+        return self.rows['a']['v']
+def fill(t):
+    row = t['a']
+    row['v'] = predict(1)
+def spawn():
+    t = T()
+    fill(t)
+    return t.read()
+
+=== glob-get: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __getitem__(self, k):
+        return self.rows[k]
+    def read(self):
+        return self.rows['a']['v']
+T0 = T()
+def fill():
+    t = T0
+    row = t['a']
+    row['v'] = predict(1)
+def spawn():
+    fill()
+    return T0.read()
+
+=== loc-call: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __call__(self, k):
+        return self.rows[k]
+    def read(self):
+        return self.rows['a']['v']
+def spawn():
+    t = T()
+    row = t('a')
+    row['v'] = predict(1)
+    return t.read()
+
+=== fn-call: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __call__(self, k):
+        return self.rows[k]
+    def read(self):
+        return self.rows['a']['v']
+def fill(t):
+    row = t('a')
+    row['v'] = predict(1)
+def spawn():
+    t = T()
+    fill(t)
+    return t.read()
+
+=== glob-call: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __call__(self, k):
+        return self.rows[k]
+    def read(self):
+        return self.rows['a']['v']
+T0 = T()
+def fill():
+    t = T0
+    row = t('a')
+    row['v'] = predict(1)
+def spawn():
+    fill()
+    return T0.read()
+
+=== loc-enter: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __enter__(self):
+        return self.rows['a']
+    def __exit__(self, *a):
+        pass
+    def read(self):
+        return self.rows['a']['v']
+def spawn():
+    t = T()
+    with t as row:
+        pass
+    row['v'] = predict(1)
+    return t.read()
+
+=== fn-enter: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __enter__(self):
+        return self.rows['a']
+    def __exit__(self, *a):
+        pass
+    def read(self):
+        return self.rows['a']['v']
+def fill(t):
+    with t as row:
+        pass
+    row['v'] = predict(1)
+def spawn():
+    t = T()
+    fill(t)
+    return t.read()
+
+=== glob-enter: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __enter__(self):
+        return self.rows['a']
+    def __exit__(self, *a):
+        pass
+    def read(self):
+        return self.rows['a']['v']
+T0 = T()
+def fill():
+    t = T0
+    with t as row:
+        pass
+    row['v'] = predict(1)
+def spawn():
+    fill()
+    return T0.read()
+
+=== loc-prop: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    @property
+    def first(self):
+        return self.rows['a']
+    def read(self):
+        return self.rows['a']['v']
+def spawn():
+    t = T()
+    row = t.first
+    row['v'] = predict(1)
+    return t.read()
+
+=== fn-prop: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    @property
+    def first(self):
+        return self.rows['a']
+    def read(self):
+        return self.rows['a']['v']
+def fill(t):
+    row = t.first
+    row['v'] = predict(1)
+def spawn():
+    t = T()
+    fill(t)
+    return t.read()
+
+=== glob-prop: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    @property
+    def first(self):
+        return self.rows['a']
+    def read(self):
+        return self.rows['a']['v']
+T0 = T()
+def fill():
+    t = T0
+    row = t.first
+    row['v'] = predict(1)
+def spawn():
+    fill()
+    return T0.read()
+
+=== loc-add: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __add__(self, k):
+        return self.rows[k]
+    def read(self):
+        return self.rows['a']['v']
+def spawn():
+    t = T()
+    row = t + 'a'
+    row['v'] = predict(1)
+    return t.read()
+
+=== fn-add: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __add__(self, k):
+        return self.rows[k]
+    def read(self):
+        return self.rows['a']['v']
+def fill(t):
+    row = t + 'a'
+    row['v'] = predict(1)
+def spawn():
+    t = T()
+    fill(t)
+    return t.read()
+
+=== glob-add: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __add__(self, k):
+        return self.rows[k]
+    def read(self):
+        return self.rows['a']['v']
+T0 = T()
+def fill():
+    t = T0
+    row = t + 'a'
+    row['v'] = predict(1)
+def spawn():
+    fill()
+    return T0.read()
+
+=== loc-getattr: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __getattr__(self, k):
+        return self.rows[k]
+    def read(self):
+        return self.rows['a']['v']
+def spawn():
+    t = T()
+    row = t.a
+    row['v'] = predict(1)
+    return t.read()
+
+=== fn-getattr: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __getattr__(self, k):
+        return self.rows[k]
+    def read(self):
+        return self.rows['a']['v']
+def fill(t):
+    row = t.a
+    row['v'] = predict(1)
+def spawn():
+    t = T()
+    fill(t)
+    return t.read()
+
+=== glob-getattr: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __getattr__(self, k):
+        return self.rows[k]
+    def read(self):
+        return self.rows['a']['v']
+T0 = T()
+def fill():
+    t = T0
+    row = t.a
+    row['v'] = predict(1)
+def spawn():
+    fill()
+    return T0.read()
+
+=== fn-next: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __next__(self):
+        return self.rows['a']
+    def read(self):
+        return self.rows['a']['v']
+def fill(t):
+    row = next(t)
+    row['v'] = predict(1)
+def spawn():
+    t = T()
+    fill(t)
+    return t.read()
+
+=== glob-next: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __next__(self):
+        return self.rows['a']
+    def read(self):
+        return self.rows['a']['v']
+T0 = T()
+def fill():
+    t = T0
+    row = next(t)
+    row['v'] = predict(1)
+def spawn():
+    fill()
+    return T0.read()
+
+=== loc-neg: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __neg__(self):
+        return self.rows['a']
+    def read(self):
+        return self.rows['a']['v']
+def spawn():
+    t = T()
+    row = -t
+    row['v'] = predict(1)
+    return t.read()
+
+=== fn-neg: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __neg__(self):
+        return self.rows['a']
+    def read(self):
+        return self.rows['a']['v']
+def fill(t):
+    row = -t
+    row['v'] = predict(1)
+def spawn():
+    t = T()
+    fill(t)
+    return t.read()
+
+=== glob-neg: T.read spawn
+class T:
+    def __init__(self):
+        self.rows = {'a': {'v': 0}}
+    def __neg__(self):
+        return self.rows['a']
+    def read(self):
+        return self.rows['a']['v']
+T0 = T()
+def fill():
+    t = T0
+    row = -t
+    row['v'] = predict(1)
+def spawn():
+    fill()
+    return T0.read()
+
+=== lam-value: spawn
+def spawn():
+    f = lambda: (y := predict(1)) + 1
+    return f()
+
+=== lam-param: spawn
+def spawn():
+    f = lambda q: [y := q + 1, y * 2][1]
+    return f(predict(1))
+
+=== lam-callback: show spawn
+def show(row):
+    return row['v'] + 1
+def spawn():
+    f = lambda q: (r := {'v': q}, show(r))[1]
+    return f(predict(1))
+
+=== lam-write: spawn
+def spawn():
+    row = {'v': 0}
+    f = lambda q: (r := row, r.update(v=q))
+    f(predict(1))
+    return row['v']
+
+=== comp-loopvar: spawn twice
+def twice(n):
+    return n * 2
+def spawn():
+    xs = [predict(1)]
+    return [y for x in xs if (y := twice(x))]
+
+=== comp-leaks: spawn twice
+def twice(n):
+    return n * 2
+def spawn():
+    xs = [predict(1)]
+    any((y := twice(x)) > 1 for x in xs)
+    return y
+
+=== comp-object: spawn
+def spawn():
+    rows = [{'v': 0}]
+    [r.update(v=predict(1)) for x in rows if (r := x)]
+    return rows[0]['v']
+
+=== comp-object-leaks: spawn
+def spawn():
+    rows = [{'v': 0}]
+    any((r := x) for x in rows)
+    r['v'] = predict(1)
+    return rows[0]['v']
+
+=== while-object: spawn
+def spawn():
+    rows, todo = [{'v': 0}], [0]
+    while todo and (r := rows[todo.pop()]):
+        r['v'] = predict(1)
+    return rows[0]['v']
+
+=== arg-object: spawn
+def spawn():
+    rows = [{'v': 0}]
+    len(r := rows[0])
+    r['v'] = predict(1)
+    return rows[0]['v']
+
+=== nested-lam: spawn
+def spawn():
+    f = lambda q: (lambda: (z := q) + z)()
+    return f(predict(1))
+
+=== ifexp-lam: spawn
+def spawn():
+    f = lambda q: y + 1 if (y := q) else 0
+    return f(predict(1))
+
+=== default-lam: spawn
+def spawn():
+    f = lambda q=(w := predict(1)): q + 1
+    return f() + w
+
+=== comp-in-lam: spawn
+def spawn():
+    f = lambda q: [y for x in q if (y := x + 1)][0]
+    return f([predict(1)])

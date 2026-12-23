@@ -1,0 +1,2119 @@
+Values computed at import time, local and nested classes, functions set on classes.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== body-self: Item.read spawn
+class Item:
+    rate = predict(1)
+    def read(self):
+        return self.rate
+def spawn():
+    return Item().read()
+
+=== base-self: Item.read spawn
+class Base:
+    rate = predict(1)
+class Item(Base):
+    def read(self):
+        return self.rate
+def spawn():
+    return Item().read()
+
+=== init-self: Item.read spawn
+class Item:
+    def __init__(self):
+        self.rate = predict(1)
+    def read(self):
+        return self.rate
+def spawn():
+    return Item().read()
+
+=== body-getattr: Item.read spawn
+class Item:
+    rate = predict(1)
+    def read(self):
+        return getattr(self, 'rate')
+def spawn():
+    return Item().read()
+
+=== base-getattr: Item.read spawn
+class Base:
+    rate = predict(1)
+class Item(Base):
+    def read(self):
+        return getattr(self, 'rate')
+def spawn():
+    return Item().read()
+
+=== init-getattr: Item.read spawn
+class Item:
+    def __init__(self):
+        self.rate = predict(1)
+    def read(self):
+        return getattr(self, 'rate')
+def spawn():
+    return Item().read()
+
+=== body-getattr-default: Item.read spawn
+class Item:
+    rate = predict(1)
+    def read(self):
+        return getattr(self, 'rate', 0)
+def spawn():
+    return Item().read()
+
+=== base-getattr-default: Item.read spawn
+class Base:
+    rate = predict(1)
+class Item(Base):
+    def read(self):
+        return getattr(self, 'rate', 0)
+def spawn():
+    return Item().read()
+
+=== body-cls: Item.read spawn
+class Item:
+    rate = predict(1)
+    def read(self):
+        return Item.rate
+def spawn():
+    return Item().read()
+
+=== base-cls: Item.read spawn
+class Base:
+    rate = predict(1)
+class Item(Base):
+    def read(self):
+        return Item.rate
+def spawn():
+    return Item().read()
+
+=== body-type: Item.read spawn
+class Item:
+    rate = predict(1)
+    def read(self):
+        return type(self).rate
+def spawn():
+    return Item().read()
+
+=== base-type: Item.read spawn
+class Base:
+    rate = predict(1)
+class Item(Base):
+    def read(self):
+        return type(self).rate
+def spawn():
+    return Item().read()
+
+=== body-class: Item.read spawn
+class Item:
+    rate = predict(1)
+    def read(self):
+        return self.__class__.rate
+def spawn():
+    return Item().read()
+
+=== base-class: Item.read spawn
+class Base:
+    rate = predict(1)
+class Item(Base):
+    def read(self):
+        return self.__class__.rate
+def spawn():
+    return Item().read()
+
+=== body-getter: Item.read spawn
+import operator
+class Item:
+    rate = predict(1)
+    def read(self):
+        return operator.attrgetter('rate')(self)
+def spawn():
+    return Item().read()
+
+=== base-getter: Item.read spawn
+import operator
+class Base:
+    rate = predict(1)
+class Item(Base):
+    def read(self):
+        return operator.attrgetter('rate')(self)
+def spawn():
+    return Item().read()
+
+=== init-getter: Item.read spawn
+import operator
+class Item:
+    def __init__(self):
+        self.rate = predict(1)
+    def read(self):
+        return operator.attrgetter('rate')(self)
+def spawn():
+    return Item().read()
+
+=== body-computed: Item.read spawn
+class Item:
+    rate = predict(1)
+    def read(self):
+        return getattr(self, ''.join(['rate']))
+def spawn():
+    return Item().read()
+
+=== base-computed: Item.read spawn
+class Base:
+    rate = predict(1)
+class Item(Base):
+    def read(self):
+        return getattr(self, ''.join(['rate']))
+def spawn():
+    return Item().read()
+
+=== init-computed: Item.read spawn
+class Item:
+    def __init__(self):
+        self.rate = predict(1)
+    def read(self):
+        return getattr(self, ''.join(['rate']))
+def spawn():
+    return Item().read()
+
+=== body-vars: Item.read spawn
+class Item:
+    rate = predict(1)
+    def read(self):
+        return vars(Item)['rate']
+def spawn():
+    return Item().read()
+
+=== base-vars: Item.read spawn
+class Base:
+    rate = predict(1)
+class Item(Base):
+    def read(self):
+        return vars(Base)['rate']
+def spawn():
+    return Item().read()
+
+=== body-dict: Item.read spawn
+class Item:
+    rate = predict(1)
+    def read(self):
+        return Item.__dict__['rate']
+def spawn():
+    return Item().read()
+
+=== base-dict: Item.read spawn
+class Base:
+    rate = predict(1)
+class Item(Base):
+    def read(self):
+        return Base.__dict__['rate']
+def spawn():
+    return Item().read()
+
+=== body-object: Item.read spawn
+class Item:
+    rate = predict(1)
+    def read(self):
+        return object.__getattribute__(self, 'rate')
+def spawn():
+    return Item().read()
+
+=== base-object: Item.read spawn
+class Base:
+    rate = predict(1)
+class Item(Base):
+    def read(self):
+        return object.__getattribute__(self, 'rate')
+def spawn():
+    return Item().read()
+
+=== init-object: Item.read spawn
+class Item:
+    def __init__(self):
+        self.rate = predict(1)
+    def read(self):
+        return object.__getattribute__(self, 'rate')
+def spawn():
+    return Item().read()
+
+=== body-dunder: Item.read spawn
+class Item:
+    rate = predict(1)
+    def read(self):
+        return self.__getattribute__('rate')
+def spawn():
+    return Item().read()
+
+=== base-dunder: Item.read spawn
+class Base:
+    rate = predict(1)
+class Item(Base):
+    def read(self):
+        return self.__getattribute__('rate')
+def spawn():
+    return Item().read()
+
+=== init-dunder: Item.read spawn
+class Item:
+    def __init__(self):
+        self.rate = predict(1)
+    def read(self):
+        return self.__getattribute__('rate')
+def spawn():
+    return Item().read()
+
+=== body-getattr-cls: Item.read spawn
+class Item:
+    rate = predict(1)
+    def read(self):
+        return getattr(Item, 'rate')
+def spawn():
+    return Item().read()
+
+=== base-getattr-cls: Item.read spawn
+class Base:
+    rate = predict(1)
+class Item(Base):
+    def read(self):
+        return getattr(Item, 'rate')
+def spawn():
+    return Item().read()
+
+=== body-getattr-type: Item.read spawn
+class Item:
+    rate = predict(1)
+    def read(self):
+        return getattr(type(self), 'rate')
+def spawn():
+    return Item().read()
+
+=== base-getattr-type: Item.read spawn
+class Base:
+    rate = predict(1)
+class Item(Base):
+    def read(self):
+        return getattr(type(self), 'rate')
+def spawn():
+    return Item().read()
+
+=== mod-direct: spawn
+G = predict(1)
+def spawn():
+    return G
+
+=== mod-list: spawn
+G = [predict(1)]
+def spawn():
+    return G[0]
+
+=== mod-dict-write: spawn
+G = {}
+G['a'] = predict(1)
+def spawn():
+    return G['a']
+
+=== body-dict-2: spawn
+class Item:
+    rates = {'a': predict(1)}
+def spawn():
+    return Item.rates['a']
+
+=== body-two: spawn
+class Item:
+    first = predict(1)
+    rate = first + 1
+def spawn():
+    return Item.rate
+
+=== mod-class-attr-set: spawn
+class Item:
+    rate = 0
+Item.rate = predict(1)
+def spawn():
+    return Item().rate
+
+=== mod-default: read spawn
+def read(x=predict(1)):
+    return x
+def spawn():
+    return read()
+
+=== body-default: Item.read spawn
+class Item:
+    def read(self, x=predict(1)):
+        return x
+def spawn():
+    return Item().read()
+
+=== body-field: spawn
+import dataclasses
+@dataclasses.dataclass
+class Item:
+    rate: int = predict(1)
+def spawn():
+    return Item().rate
+
+=== body-field-factory: spawn
+import dataclasses
+@dataclasses.dataclass
+class Item:
+    rate: int = dataclasses.field(default_factory=lambda: predict(1))
+def spawn():
+    return Item().rate
+
+=== body-enum: spawn
+import enum
+class Item(enum.Enum):
+    A = predict(1)
+def spawn():
+    return Item.A.value
+
+=== nested-class: spawn
+class Outer:
+    class Item:
+        rate = predict(1)
+def spawn():
+    return Outer.Item.rate
+
+=== func-class: spawn
+def spawn():
+    class Item:
+        rate = predict(1)
+    return Item.rate
+
+=== body-loop: spawn
+class Item:
+    rates = []
+    for i in range(2):
+        rates.append(predict(i))
+def spawn():
+    return Item.rates[0]
+
+=== body-lambda: spawn
+class Item:
+    rate = staticmethod(lambda: predict(1))
+def spawn():
+    return Item.rate()
+
+=== plain-class: spawn
+class Item:
+    rate = predict(1)
+def spawn():
+    return Item.rate
+
+=== plain-type: spawn
+class Item:
+    rate = predict(1)
+def spawn():
+    x = Item()
+    return type(x).rate
+
+=== plain-obj: spawn
+class Item:
+    rate = predict(1)
+def spawn():
+    x = Item()
+    return x.rate
+
+=== method-class: Item.read spawn
+class Item:
+    rate = predict(1)
+    def read(self):
+        return Item.rate
+def spawn():
+    return Item().read()
+
+=== func-class-set: Item.read spawn
+class Item:
+    rate = 0
+    def read(self):
+        return Item.rate
+def fill():
+    Item.rate = predict(1)
+def spawn():
+    fill()
+    return Item().read()
+
+=== func-type-set: Item.read spawn
+class Item:
+    rate = 0
+    def read(self):
+        return type(self).rate
+def fill():
+    Item.rate = predict(1)
+def spawn():
+    fill()
+    return Item().read()
+
+=== param: read spawn
+class Item:
+    rate = predict(1)
+def read(x):
+    return x.rate
+def spawn():
+    return read(Item())
+
+=== listed: spawn
+class Item:
+    rate = predict(1)
+def spawn():
+    rows = [Item()]
+    return rows[0].rate
+
+=== listed-class: spawn
+class Item:
+    rate = predict(1)
+def spawn():
+    rows = [Item]
+    return rows[0].rate
+
+=== sub-param: read spawn
+class Base:
+    rate = predict(1)
+class Item(Base):
+    pass
+def read(x):
+    return x.rate
+def spawn():
+    return read(Item())
+
+=== other-class: read spawn
+class Item:
+    rate = predict(1)
+class Other:
+    rate = 2
+def read(x):
+    return x.rate
+def spawn():
+    return read(Other()) + read(Item())
+
+=== factory: spawn
+class Item:
+    rate = predict(1)
+def make(cls):
+    return cls()
+def spawn():
+    return make(Item).rate
+
+=== registry: spawn
+class Item:
+    rate = predict(1)
+KINDS = {'item': Item}
+def spawn():
+    return KINDS['item'].rate
+
+=== registry-made: spawn
+class Item:
+    rate = predict(1)
+KINDS = {'item': Item}
+def spawn():
+    x = KINDS['item']()
+    return x.rate
+
+=== inst-global: spawn
+class Item:
+    rate = predict(1)
+ITEM = Item()
+def spawn():
+    return ITEM.rate
+
+=== inst-global-item: read spawn
+class Item:
+    rates = {'a': predict(1)}
+ITEM = Item()
+def read(x):
+    return x.rates['a']
+def spawn():
+    return read(ITEM)
+
+=== dataclass-param: read spawn
+import dataclasses
+@dataclasses.dataclass
+class Item:
+    rate: int = predict(1)
+def read(x):
+    return x.rate
+def spawn():
+    return read(Item())
+
+=== self-attr: Box.read spawn
+class Item:
+    rate = predict(1)
+class Box:
+    def __init__(self):
+        self.item = Item()
+    def read(self):
+        return self.item.rate
+def spawn():
+    return Box().read()
+
+=== mod-default-used: read spawn
+RATE = predict(1)
+def read(x=RATE):
+    return x
+def spawn():
+    return read()
+
+=== mod-to-class: spawn
+RATE = predict(1)
+class Item:
+    rate = RATE
+def spawn():
+    return Item().rate
+
+=== mod-obj: spawn
+class Item:
+    def __init__(self, rate):
+        self.rate = rate
+ITEM = Item(predict(1))
+def spawn():
+    return ITEM.rate
+
+=== mod-chain: spawn
+A = predict(1)
+B = [A]
+C = {'b': B}
+def spawn():
+    return C['b'][0]
+
+=== mod-for: spawn
+RATES = {}
+for k in ['a']:
+    RATES[k] = predict(1)
+def spawn():
+    return RATES['a']
+
+=== mod-comp: spawn
+RATES = {k: predict(1) for k in ['a']}
+def spawn():
+    return RATES['a']
+
+=== mod-append: spawn
+RATES = []
+RATES.append(predict(1))
+def spawn():
+    return RATES[0]
+
+=== mod-update: spawn
+RATES = {}
+RATES.update({'a': predict(1)})
+def spawn():
+    return RATES['a']
+
+=== mod-lambda: spawn
+RATE = lambda: predict(1)
+def spawn():
+    return RATE()
+
+=== mod-partial: spawn
+import functools
+RATE = functools.partial(predict, 1)
+def spawn():
+    return RATE()
+
+=== mod-map: spawn
+RATES = list(map(predict, [1]))
+def spawn():
+    return RATES[0]
+
+=== mod-str: spawn
+NAME = 'x%s' % predict(1)
+def spawn():
+    return len(NAME) + int(NAME[1:])
+
+=== mod-with: spawn
+import contextlib
+with contextlib.nullcontext(predict(1)) as RATE:
+    pass
+def spawn():
+    return RATE
+
+=== mod-try: spawn
+try:
+    RATE = predict(1)
+except ValueError:
+    RATE = 0
+def spawn():
+    return RATE
+
+=== mod-arg: spawn
+import dataclasses
+@dataclasses.dataclass
+class Item:
+    rate: int
+ITEM = Item(predict(1))
+def spawn():
+    return ITEM.rate
+
+=== mod-tuple: spawn
+A, B = predict(1), 2
+def spawn():
+    return A
+
+=== mod-star: spawn
+A, *B = [predict(1), predict(2)]
+def spawn():
+    return B[0]
+
+=== mod-setattr: spawn
+class Item:
+    pass
+setattr(Item, 'rate', predict(1))
+def spawn():
+    return Item.rate
+
+=== mod-global-fn: spawn
+RATE = 0
+def fill():
+    global RATE
+    RATE = predict(1)
+fill()
+def spawn():
+    return RATE
+
+=== mod-closure: outer.inner spawn
+def outer(n):
+    def inner():
+        return n
+    return inner
+READ = outer(predict(1))
+def spawn():
+    return READ()
+
+=== mod-decorator: scale.deco.wrapper spawn
+def scale(n):
+    def deco(f):
+        def wrapper():
+            return f() * n
+        return wrapper
+    return deco
+@scale(predict(1))
+def read():
+    return 1
+def spawn():
+    return read()
+
+=== mod-walrus: spawn
+if (RATE := predict(1)):
+    pass
+def spawn():
+    return RATE
+
+=== mod-augment: spawn
+RATE = 1
+RATE += predict(1)
+def spawn():
+    return RATE
+
+=== nested-init: spawn
+class Outer:
+    class Item:
+        def __init__(self):
+            self.rate = predict(1)
+def spawn():
+    return Outer.Item().rate
+
+=== nested-read: Outer.Item.read spawn
+class Outer:
+    class Item:
+        def __init__(self):
+            self.rate = predict(1)
+        def read(self):
+            return self.rate
+def spawn():
+    return Outer.Item().read()
+
+=== nested-dict: Outer.Item.read spawn
+class Outer:
+    class Item:
+        def __init__(self):
+            self.rates = {}
+            self.rates['a'] = predict(1)
+        def read(self):
+            return self.rates['a']
+def spawn():
+    return Outer.Item().read()
+
+=== nested-self: Outer.read spawn
+class Outer:
+    class Item:
+        rate = predict(1)
+    def read(self):
+        return self.Item.rate
+def spawn():
+    return Outer().read()
+
+=== nested-self-made: Outer.read spawn
+class Outer:
+    class Item:
+        rate = predict(1)
+    def read(self):
+        return self.Item().rate
+def spawn():
+    return Outer().read()
+
+=== nested-base: Item.read spawn
+class Base:
+    class Meta:
+        rate = predict(1)
+class Item(Base):
+    class Meta(Base.Meta):
+        other = 1
+    def read(self):
+        return self.Meta.rate
+def spawn():
+    return Item().read()
+
+=== nested-inherited: Item.read spawn
+class Base:
+    class Meta:
+        rate = predict(1)
+class Item(Base):
+    def read(self):
+        return self.Meta.rate
+def spawn():
+    return Item().read()
+
+=== local-init: spawn
+def spawn():
+    class Item:
+        def __init__(self):
+            self.rate = predict(1)
+    return Item().rate
+
+=== local-read: spawn spawn.Item.read
+def spawn():
+    class Item:
+        def __init__(self):
+            self.rate = predict(1)
+        def read(self):
+            return self.rate
+    return Item().read()
+
+=== local-dict: spawn
+def spawn():
+    class Item:
+        def __init__(self):
+            self.rates = {}
+            self.rates['a'] = predict(1)
+    x = Item()
+    return x.rates['a']
+
+=== local-made: spawn
+def make():
+    class Item:
+        def __init__(self):
+            self.rates = {}
+        def fill(self):
+            self.rates['a'] = predict(1)
+    return Item
+def spawn():
+    x = make()()
+    x.fill()
+    return x.rates['a']
+
+=== local-attr-class: spawn
+def make():
+    class Item:
+        rate = predict(1)
+    return Item
+def spawn():
+    return make().rate
+
+=== local-attr-obj: spawn spawn.Item.read
+def spawn():
+    class Item:
+        rate = predict(1)
+        def read(self):
+            return self.rate
+    return Item().read()
+
+=== local-closure: spawn spawn.Item.read
+def spawn():
+    x = predict(1)
+    class Item:
+        def read(self):
+            return x
+    return Item().read()
+
+=== local-body-name: spawn
+def spawn():
+    x = predict(1)
+    class Item:
+        rate = x
+    return Item.rate
+
+=== type-call: spawn
+def spawn():
+    Item = type('Item', (), {'rate': predict(1)})
+    return Item.rate
+
+=== mod-static: spawn
+class Item:
+    rate = staticmethod(lambda: predict(1))
+def spawn():
+    return Item.rate()
+
+=== mod-prop: spawn
+class Item:
+    rate = property(lambda self: predict(1))
+def spawn():
+    return Item().rate
+
+=== mod-alias: spawn
+total = predict
+def spawn():
+    return total(1)
+
+=== body-alias: spawn
+class Item:
+    rate = staticmethod(predict)
+def spawn():
+    return Item.rate(1)
+
+=== mod-cache: spawn
+import functools
+total = functools.lru_cache(maxsize=None)(predict)
+def spawn():
+    return total(1)
+
+=== mod-cache-plain: spawn
+import functools
+total = functools.lru_cache(predict)
+def spawn():
+    return total(1)
+
+=== mod-partial-kw: spawn
+import functools
+total = functools.partial(predict, n=1)
+def spawn():
+    x = total() + 1
+    return x
+
+=== mod-table: spawn
+TABLE = {'a': predict}
+def spawn():
+    return TABLE['a'](1)
+
+=== mod-list-2: spawn
+TABLE = [predict]
+def spawn():
+    return [f(1) for f in TABLE][0]
+
+=== mod-partial-table: spawn
+import functools
+TABLE = {'a': functools.partial(predict, 1)}
+def spawn():
+    return TABLE['a']()
+
+=== mod-partial-class: spawn
+import functools
+class Item:
+    run = functools.partial(predict, 1)
+def spawn():
+    return Item.run()
+
+=== mod-partial-other: add spawn
+import functools
+def add(a, b):
+    return predict(a) + b
+add_one = functools.partial(add, 1)
+def spawn():
+    return add_one(2)
+
+=== fn-partial: spawn
+import functools
+def spawn():
+    total = functools.partial(predict, 1)
+    return total()
+
+=== fn-cache: spawn
+import functools
+def spawn():
+    total = functools.lru_cache(predict)
+    return total(1)
+
+=== mod-hold: spawn
+import functools
+def total():
+    return functools.partial(predict, 1)
+HELD = total()
+def spawn():
+    return HELD()
+
+=== mod-wrap: spawn wrap.inner
+def wrap(f):
+    def inner(*a):
+        return f(*a)
+    return inner
+total = wrap(predict)
+def spawn():
+    return total(1)
+
+=== mod-wrap-class: Wrap.__call__ spawn
+class Wrap:
+    def __init__(self, f):
+        self.f = f
+    def __call__(self, *a):
+        return self.f(*a)
+total = Wrap(predict)
+def spawn():
+    return total(1)
+
+=== mod-wrap-attr: spawn
+class Wrap:
+    def __init__(self, f):
+        self.f = f
+HELD = Wrap(predict)
+def spawn():
+    return HELD.f(1)
+
+=== ret-partial: spawn
+import functools
+def make():
+    return functools.partial(predict, 1)
+def spawn():
+    return make()()
+
+=== attr-partial: spawn
+import functools
+class Box:
+    def __init__(self):
+        self.run = functools.partial(predict, 1)
+def spawn():
+    return Box().run()
+
+=== attr-cache: Box.total spawn
+import functools
+class Box:
+    def __init__(self):
+        self.run = functools.lru_cache(predict)
+    def total(self):
+        return self.run(1)
+def spawn():
+    return Box().total()
+
+=== arg-partial: run spawn
+import functools
+def run(f):
+    return f()
+def spawn():
+    return run(functools.partial(predict, 1))
+
+=== arg-attr-partial: Runner.go spawn
+import functools
+class Runner:
+    def __init__(self, f):
+        self.f = f
+    def go(self):
+        return self.f()
+def spawn():
+    r = Runner(functools.partial(predict, 1))
+    return r.go()
+
+=== mod-attr-partial: Runner.go spawn
+import functools
+class Runner:
+    def __init__(self, f):
+        self.f = f
+    def go(self):
+        return self.f()
+R = Runner(functools.partial(predict, 1))
+def spawn():
+    return R.go()
+
+=== mod-lambda-given: spawn
+import functools
+total = functools.lru_cache(lambda n: predict(n))
+def spawn():
+    return total(1)
+
+=== mod-attr-set: spawn
+import functools
+class Box:
+    pass
+Box.run = functools.partial(predict, 1)
+def spawn():
+    return Box.run()
+
+=== self-item-new: Outer.read spawn
+class Outer:
+    class Item:
+        def __init__(self, n):
+            self.rate = predict(n)
+    def read(self):
+        return self.Item(1).rate
+def spawn():
+    return Outer().read()
+
+=== cls-item: Outer.read spawn
+class Outer:
+    class Item:
+        rate = predict(1)
+    @classmethod
+    def read(cls):
+        return cls.Item.rate
+def spawn():
+    return Outer.read()
+
+=== meta-inherit: Item.read spawn
+class Base:
+    class Meta:
+        rate = predict(1)
+class Item(Base):
+    class Meta(Base.Meta):
+        kind = 1
+    def read(self):
+        return self.Meta.rate
+def spawn():
+    return Item().read()
+
+=== alias-in-class: spawn
+class Gen:
+    def paint(self, rows):
+        rows.append(predict(1))
+    sql = paint
+    def run(self, rows):
+        self.sql(rows)
+def spawn():
+    rows = []
+    Gen().run(rows)
+    return rows
+
+=== alias-out: spawn
+class Gen:
+    def paint(self, rows):
+        rows.append(predict(1))
+    sql = paint
+def spawn():
+    rows = []
+    g = Gen()
+    g.sql(rows)
+    return rows
+
+=== class-fn-returns: paint spawn
+def paint(self):
+    return predict(1)
+class Gen:
+    sql = paint
+def spawn():
+    return Gen().sql()
+
+=== class-fn-self: spawn
+def paint(self):
+    self.rate = predict(1)
+class Gen:
+    rate = 0
+    sql = paint
+def spawn():
+    g = Gen()
+    g.sql()
+    return g.rate
+
+=== class-fn-reads: paint spawn
+def paint(self):
+    return self.rate
+class Gen:
+    sql = paint
+    def __init__(self):
+        self.rate = predict(1)
+def spawn():
+    return Gen().sql()
+
+=== class-fn-lambda: spawn
+class Gen:
+    sql = lambda self, rows: rows.append(predict(1))
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== class-fn-property: paint spawn
+def paint(self):
+    return self._rate
+class Gen:
+    rate = property(paint)
+    def __init__(self):
+        self._rate = predict(1)
+def spawn():
+    return Gen().rate
+
+=== class-fn-outer: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    pass
+Gen.sql = paint
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== class-fn-setattr: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    pass
+setattr(Gen, 'sql', paint)
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== class-fn-decorator: spawn
+def add(cls):
+    def paint(self, rows):
+        rows.append(predict(1))
+    cls.sql = paint
+    return cls
+@add
+class Gen:
+    pass
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== class-fn-made: spawn
+def make(kind):
+    def paint(self, rows):
+        rows.append(predict(kind))
+    return paint
+class Gen:
+    sql = make(1)
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== class-fn-static: spawn
+def paint(rows):
+    rows.append(predict(1))
+class Gen:
+    sql = staticmethod(paint)
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== class-fn-args: spawn
+def paint(*args):
+    args[1].append(predict(1))
+class Gen:
+    sql = paint
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== class-fn-default: spawn
+def paint(self, rows=None):
+    rows.append(predict(1))
+class Gen:
+    sql = paint
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== class-fn-kw: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    sql = paint
+def spawn():
+    rows = []
+    Gen().sql(rows=rows)
+    return rows
+
+=== class-fn-unbound: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    sql = paint
+def spawn():
+    rows = []
+    Gen.sql(Gen(), rows)
+    return rows
+
+=== class-fn-methodtype: spawn
+import types
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    pass
+def spawn():
+    rows = []
+    g = Gen()
+    g.sql = types.MethodType(paint, g)
+    g.sql(rows)
+    return rows
+
+=== class-fn-get: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    pass
+def spawn():
+    rows = []
+    g = Gen()
+    g.sql = paint.__get__(g, Gen)
+    g.sql(rows)
+    return rows
+
+=== class-fn-dunder: paint spawn
+def paint(self, i):
+    return predict(i)
+class Gen:
+    __getitem__ = paint
+def spawn():
+    return Gen()[1]
+
+=== class-fn-call: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    __call__ = paint
+def spawn():
+    rows = []
+    Gen()(rows)
+    return rows
+
+=== class-fn-other-class: spawn
+class A:
+    def paint(self, rows):
+        rows.append(predict(1))
+class B:
+    sql = A.paint
+def spawn():
+    rows = []
+    B().sql(rows)
+    return rows
+
+=== class-fn-partialmethod: spawn
+from functools import partialmethod
+def paint(self, kind, rows):
+    rows.append(predict(kind))
+class Gen:
+    sql = partialmethod(paint, 1)
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== class-fn-init: spawn
+def paint(self, rate):
+    self.rate = predict(rate)
+class Gen:
+    __init__ = paint
+def spawn():
+    return Gen(1).rate
+
+=== class-fn-loop: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    pass
+for name in ['sql', 'sql2']:
+    setattr(Gen, name, paint)
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== call-attr: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    __call__ = paint
+def spawn():
+    rows = []
+    g = Gen()
+    g(rows)
+    return rows
+
+=== call-attr-given: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    __call__ = paint
+def go(f, rows):
+    f(rows)
+def spawn():
+    rows = []
+    go(Gen(), rows)
+    return rows
+
+=== call-attr-alias: spawn
+class Gen:
+    def paint(self, rows):
+        rows.append(predict(1))
+    __call__ = paint
+def spawn():
+    rows = []
+    g = Gen()
+    g(rows)
+    return rows
+
+=== instance-fn: spawn
+def paint(rows):
+    rows.append(predict(1))
+class Gen:
+    def __init__(self):
+        self.sql = paint
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== instance-and-class: spawn
+def paint(rows, extra=None):
+    rows.append(predict(1))
+def other(self, rows):
+    pass
+class Gen:
+    sql = other
+def spawn():
+    rows = []
+    g = Gen()
+    g.sql = paint
+    g.sql(rows)
+    return rows
+
+=== patched-same-name: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    def paint(self, rows):
+        pass
+Gen.paint = paint
+def spawn():
+    rows = []
+    Gen().paint(rows)
+    return rows
+
+=== class-fn-dict: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    ways = {'a': paint}
+    def run(self, rows):
+        self.ways['a'](self, rows)
+def spawn():
+    rows = []
+    Gen().run(rows)
+    return rows
+
+=== class-fn-type3: 
+def paint(self, rows):
+    rows.append(predict(1))
+Gen = type('Gen', (), {'sql': paint})
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== class-fn-deco-method: spawn
+def logged(f):
+    def go(self, rows):
+        return f(self, rows)
+    return go
+class Gen:
+    @logged
+    def sql(self, rows):
+        rows.append(predict(1))
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== class-fn-deco-after: spawn
+def logged(f):
+    def go(self, rows):
+        return f(self, rows)
+    return go
+class Gen:
+    def sql(self, rows):
+        rows.append(predict(1))
+Gen.sql = logged(Gen.sql)
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== class-fn-deco-in: spawn
+def logged(f):
+    def go(self, rows):
+        return f(self, rows)
+    return go
+class Gen:
+    def paint(self, rows):
+        rows.append(predict(1))
+    sql = logged(paint)
+def spawn():
+    rows = []
+    Gen().sql(rows)
+    return rows
+
+=== class-fn-obj: spawn
+def paint(self):
+    self.rows.append(predict(1))
+class Gen:
+    def __init__(self):
+        self.rows = []
+    go = paint
+def spawn():
+    g = Gen()
+    g.go()
+    return g.rows
+
+=== class-fn-chain: spawn
+def paint(self, v):
+    self.rows.append(v)
+    return self
+class Gen:
+    def __init__(self):
+        self.rows = []
+    go = paint
+def spawn():
+    g = Gen()
+    g.go(predict(1)).go(2)
+    return g.rows
+
+=== class-prop-lambda: spawn
+class Gen:
+    rate = property(lambda self: self._rate)
+    def __init__(self):
+        self._rate = predict(1)
+def spawn():
+    return Gen().rate
+
+=== class-prop-set: Gen._get spawn
+class Gen:
+    def _get(self):
+        return self._rate
+    def _set(self, v):
+        self._rate = v
+    rate = property(_get, _set)
+def spawn():
+    g = Gen()
+    g.rate = predict(1)
+    return g.rate
+
+=== class-op: spawn
+def add(self, o):
+    return Gen(predict(o.n))
+class Gen:
+    def __init__(self, n):
+        self.n = n
+    __add__ = add
+def spawn():
+    return (Gen(1) + Gen(2)).n
+
+=== class-iter: go spawn
+def go(self):
+    yield predict(1)
+class Gen:
+    __iter__ = go
+def spawn():
+    return [x for x in Gen()]
+
+=== class-enter: go spawn
+def go(self):
+    return predict(1)
+class Gen:
+    __enter__ = go
+    def __exit__(self, *a):
+        pass
+def spawn():
+    with Gen() as x:
+        return x
+
+=== prop-lambda-self: Gen.show spawn
+class Gen:
+    rate = property(lambda self: self._rate)
+    def __init__(self):
+        self._rate = predict(1)
+    def show(self):
+        return self.rate
+def spawn():
+    return Gen().show()
+
+=== prop-lambda-value: spawn
+class Gen:
+    rate = property(lambda self: predict(1))
+def spawn():
+    return Gen().rate
+
+=== prop-lambda-set: spawn
+class Gen:
+    rate = property(lambda self: self._rate, lambda self, v: self.put(v))
+    def put(self, v):
+        self._rate = v
+def spawn():
+    g = Gen()
+    g.rate = predict(1)
+    return g.rate
+
+=== prop-fn-set: spawn
+class Gen:
+    def put(self, v):
+        self._rate = v
+    rate = property(fset=put)
+def spawn():
+    g = Gen()
+    g.rate = predict(1)
+    return g._rate
+
+=== prop-after: paint spawn
+def paint(self):
+    return predict(1)
+class Gen:
+    pass
+Gen.rate = property(paint)
+def spawn():
+    return Gen().rate
+
+=== prop-setattr: paint spawn
+def paint(self):
+    return predict(1)
+class Gen:
+    pass
+setattr(Gen, 'rate', property(paint))
+def spawn():
+    return Gen().rate
+
+=== prop-mutates: spawn
+class Gen:
+    def __init__(self):
+        self._rows = []
+    rows = property(lambda self: self._rows)
+def spawn():
+    g = Gen()
+    g.rows.append(predict(1))
+    return g._rows
+
+=== class-static-lambda: spawn
+class Gen:
+    go = staticmethod(lambda rows: rows.append(predict(1)))
+def spawn():
+    rows = []
+    Gen.go(rows)
+    return rows
+
+=== ps-get-set-read: Gen.take spawn
+class Gen:
+    def take(self):
+        return self._rate
+    def put(self, v):
+        self._rate = v
+    rate = property(take, put)
+def spawn():
+    g = Gen()
+    g.put(predict(1))
+    return g.rate
+
+=== ps-set-only: spawn
+class Gen:
+    def put(self, v):
+        self._rate = v
+    rate = property(None, put)
+def spawn():
+    g = Gen()
+    g.rate = predict(1)
+    return g._rate
+
+=== ps-after: spawn
+class Gen:
+    pass
+def put(self, v):
+    self._rate = v
+Gen.rate = property(None, put)
+def spawn():
+    g = Gen()
+    g.rate = predict(1)
+    return g._rate
+
+=== ps-mutates: spawn
+class Gen:
+    def put(self, v):
+        v.append(predict(1))
+    rate = property(None, put)
+def spawn():
+    g = Gen()
+    rows = []
+    g.rate = rows
+    return rows
+
+=== ps-calls: spawn
+class Gen:
+    def put(self, v):
+        self._rate = predict(v)
+    rate = property(None, put)
+def spawn():
+    g = Gen()
+    g.rate = 1
+    return g._rate
+
+=== ps-calls-get: Gen.take spawn
+class Gen:
+    def take(self):
+        return predict(1)
+    rate = property(take)
+def spawn():
+    g = Gen()
+    return g.rate
+
+=== ps-self-set: Gen.show spawn
+class Gen:
+    def put(self, v):
+        self._rate = v
+    rate = property(None, put)
+    def load(self):
+        self.rate = predict(1)
+    def show(self):
+        return self._rate
+def spawn():
+    g = Gen()
+    g.load()
+    return g.show()
+
+=== cp-lambda: spawn
+from functools import cached_property
+class Gen:
+    rate = cached_property(lambda self: predict(1))
+def spawn():
+    return Gen().rate
+
+=== sd-mutates: spawn
+class Gen:
+    @property
+    def rate(self):
+        return 1
+    @rate.setter
+    def rate(self, v):
+        v.append(predict(1))
+def spawn():
+    g = Gen()
+    rows = []
+    g.rate = rows
+    return rows
+
+=== sd-self: Gen.show spawn
+class Gen:
+    @property
+    def rate(self):
+        return 1
+    @rate.setter
+    def rate(self, v):
+        self._rate = v
+    def load(self):
+        self.rate = predict(1)
+    def show(self):
+        return self._rate
+def spawn():
+    g = Gen()
+    g.load()
+    return g.show()
+
+=== sd-read-same: Gen.rate spawn
+class Gen:
+    @property
+    def rate(self):
+        return self._rate
+    @rate.setter
+    def rate(self, v):
+        self._rate = v
+def spawn():
+    g = Gen()
+    g.rate = predict(1)
+    return g.rate
+
+=== sd-keeps: spawn
+class Gen:
+    @property
+    def rows(self):
+        return self._rows
+    @rows.setter
+    def rows(self, v):
+        self._rows = v
+    def load(self):
+        self._rows.append(predict(1))
+def spawn():
+    g = Gen()
+    rows = []
+    g.rows = rows
+    g.load()
+    return rows
+
+=== sd-setattr-mutates: spawn
+class Gen:
+    @property
+    def rate(self):
+        return 1
+    @rate.setter
+    def rate(self, v):
+        v.append(predict(1))
+def spawn():
+    g = Gen()
+    rows = []
+    setattr(g, 'rate', rows)
+    return rows
+
+=== sd-self-mutates: spawn
+class Gen:
+    def __init__(self):
+        self._rows = []
+    @property
+    def rate(self):
+        return 1
+    @rate.setter
+    def rate(self, v):
+        self._rows.append(predict(v))
+def spawn():
+    g = Gen()
+    g.rate = 1
+    return g._rows
+
+=== star-global: show spawn
+G1 = {'v': 0}
+def show(a):
+    return a['v']
+def spawn():
+    x = G1
+    G1['v'] = predict(1)
+    return show(*[x])
+
+=== star-global-direct: show spawn
+G1 = {'v': 0}
+def show(a):
+    return a['v']
+def spawn():
+    G1['v'] = predict(1)
+    return show(*[G1])
+
+=== star-global-wrapped: around.go show spawn
+def around(f):
+    def go(*args):
+        return f(*args)
+    return go
+G1 = {'v': 0}
+def show(a):
+    return a['v']
+show = around(show)
+def spawn():
+    x = G1
+    G1['v'] = predict(1)
+    return show(*[x])
+
+=== plain-global-wrapped: around.go show spawn
+def around(f):
+    def go(*args):
+        return f(*args)
+    return go
+G1 = {'v': 0}
+def show(a):
+    return a['v']
+show = around(show)
+def spawn():
+    G1['v'] = predict(1)
+    return show(G1)
+
+=== twice-wrapped: named.around.go show spawn
+def named(name):
+    def around(f):
+        def go(*args):
+            return f(*args)
+        return go
+    return around
+G1 = {'v': 0}
+def show(a):
+    return a['v']
+show = named('y')(show)
+def spawn():
+    x = G1
+    G1['v'] = predict(1)
+    return show(*[x])
+
+=== twice-wrapped-plain: named.around.go show spawn
+def named(name):
+    def around(f):
+        def go(*args):
+            return f(*args)
+        return go
+    return around
+G1 = {'v': 0}
+def show(a):
+    return a['v']
+show = named('y')(show)
+def spawn():
+    G1['v'] = predict(1)
+    return show(G1)
+
+=== mod-class-item: C0.__mod__ spawn
+class C0:
+    def __mod__(self, a2):
+        return a2['v']
+class C1:
+    k6 = {'k': {'v': 0}}
+def spawn():
+    C1.k6['k'].update(v=predict(1))
+    return C0() % C1.k6['k']
+
+=== call-class-item: C0.mod spawn
+class C0:
+    def mod(self, a2):
+        return a2['v']
+class C1:
+    k6 = {'k': {'v': 0}}
+def spawn():
+    C1.k6['k'].update(v=predict(1))
+    return C0().mod(C1.k6['k'])
+
+=== mod-class-item-copy: C0.__mod__ spawn
+import copy
+class C0:
+    def __mod__(self, a2):
+        return a2['v']
+class C1:
+    k6 = {'k': {'v': 0}}
+def spawn():
+    copy.copy(C1.k6)['k'].update(v=predict(1))
+    return C0() % C1.k6['k']
+
+=== mod-class-item-held: C0.__mod__ spawn
+class C0:
+    def __mod__(self, a2):
+        return a2['v']
+class C1:
+    k6 = {'k': {'v': 0}}
+G = C0()
+def spawn():
+    x = {'k': G}
+    C1.k6['k'].update(v=predict(1))
+    return x['k'] % C1.k6['k']
+
+=== mod-class-item-pop: C0.__mod__ spawn
+class C0:
+    def __mod__(self, a2):
+        return a2['v']
+class C1:
+    k6 = {'k': {'v': 0}}
+def fresh():
+    C1.k6.pop('k')
+    C1.k6.setdefault('k', dict(v=0))
+def spawn():
+    C1.k6['k'].update(v=predict(1))
+    return C0() % C1.k6['k']
+
+=== dec-method-known: C.m around.go spawn
+def around(f):
+    def go(*args):
+        return f(*args)
+    return go
+class C:
+    @around
+    def m(self, a):
+        return a['v']
+def spawn():
+    row = {'v': predict(1)}
+    return C().m(row)
+
+=== dec-method-unknown: C.m around.go spawn
+import functools
+def around(f):
+    def go(*args):
+        return f(*args)
+    return go
+class C:
+    @around
+    def m(self, a):
+        return a['v']
+def make():
+    return C()
+make = functools.partial(make)
+def spawn():
+    row = {'v': predict(1)}
+    return make().m(row)
+
+=== dec-method-unknown-global: C.m around.go spawn
+import functools
+def around(f):
+    def go(*args):
+        return f(*args)
+    return go
+class C:
+    @around
+    def m(self, a):
+        return a['v']
+def make():
+    return C()
+make = functools.partial(make)
+G = {'v': 0}
+def spawn():
+    G['v'] = predict(1)
+    return make().m(G)
+
+=== dec-fn-unknown: around.go rate spawn
+import functools
+def around(f):
+    def go(*args):
+        return f(*args) * 3
+    return go
+@around
+def cost(a):
+    return 5
+@around
+def rate(a):
+    return a + 1
+T = {}
+T['a'] = functools.partial(rate)
+def spawn():
+    return T['a'](predict(1))
+
+=== dec-method-setattr: C.m around.go spawn
+def around(f):
+    def go(*args):
+        return f(*args)
+    return go
+class C:
+    @around
+    def m(self, a):
+        return a + 1
+class H:
+    pass
+def spawn():
+    h = H()
+    setattr(h, ''.join(['c']), C())
+    return h.c.m(predict(1))
+
+=== dec-prop-unknown: C.m around.go spawn
+import functools
+def around(f):
+    def go(self):
+        return f(self)
+    return go
+class C:
+    def __init__(self, v):
+        self.v = v
+    @property
+    @around
+    def m(self):
+        return self.v
+def make(v):
+    return C(v)
+make = functools.partial(make)
+def spawn():
+    return make(predict(1)).m
+
+=== op-unknown: C.__add__ spawn
+import functools
+class C:
+    def __add__(self, o):
+        return o + 1
+def make():
+    return C()
+make = functools.partial(make)
+def spawn():
+    return make() + predict(1)
+
+=== item-unknown: C.__getitem__ spawn
+import functools
+class C:
+    def __getitem__(self, o):
+        return o + 1
+def make():
+    return C()
+make = functools.partial(make)
+def spawn():
+    return make()[predict(1)]
+
+=== iter-unknown: C.__iter__ spawn
+import functools
+class C:
+    def __init__(self, v):
+        self.v = v
+    def __iter__(self):
+        yield self.v + 1
+def make(v):
+    return C(v)
+make = functools.partial(make)
+def spawn():
+    return [x for x in make(predict(1))][0]
+
+=== with-unknown: C.__enter__ spawn
+import functools
+class C:
+    def __init__(self, v):
+        self.v = v
+    def __enter__(self):
+        return self.v + 1
+    def __exit__(self, *a):
+        pass
+def make(v):
+    return C(v)
+make = functools.partial(make)
+def spawn():
+    with make(predict(1)) as v:
+        return v
+
+=== prop-unknown: C.cost spawn
+import functools
+class C:
+    def __init__(self, v):
+        self.v = v
+    @property
+    def cost(self):
+        return self.v + 1
+def make(v):
+    return C(v)
+make = functools.partial(make)
+def spawn():
+    return make(predict(1)).cost
+
+=== len-unknown: C.__len__ spawn
+import functools
+class C:
+    def __init__(self, v):
+        self.v = v
+    def __len__(self):
+        return self.v + 1
+def make(v):
+    return C(v)
+make = functools.partial(make)
+def spawn():
+    return len(make(predict(1)))
+
+=== op-param: C.__add__ add spawn
+class C:
+    def __add__(self, o):
+        return o + 1
+def add(c, n):
+    return c + n
+def spawn():
+    return add(C(), predict(1))
+
+=== op-list: C.__add__ spawn
+class C:
+    def __add__(self, o):
+        return o + 1
+def spawn():
+    cs = [C()]
+    for c in cs:
+        return c + predict(1)
+
+=== dec-class-unknown: around.__call__ rate spawn
+import functools
+class around:
+    def __init__(self, f):
+        self.f = f
+    def __call__(self, *args):
+        return self.f(*args)
+@around
+def rate(a):
+    return a + 1
+T = {}
+T['a'] = functools.partial(rate)
+def spawn():
+    return T['a'](predict(1))

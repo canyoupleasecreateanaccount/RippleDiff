@@ -1,0 +1,1696 @@
+Methods and callable objects given to code outside the analyzed code.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== obj-list: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return list(map(C1(), rows))
+
+=== obj-comp: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return [x for x in map(C1(), rows)]
+
+=== obj-next: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return next(map(C1(), rows))
+
+=== obj-sorted: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return sorted(rows, key=C1())
+
+=== obj-sum: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return sum(map(C1(), rows))
+
+=== obj-filter: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return list(filter(C1(), rows))
+
+=== obj-max: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return max(rows, key=C1())
+
+=== obj-reduce: C1.__call__ spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return functools.reduce(C1(), rows)
+
+=== obj-direct: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return C1()(rows[0])
+
+=== obj-partial: C1.__call__ spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return functools.partial(C1(), rows[0])()
+
+=== objvar-list: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return list(map(c, rows))
+
+=== objvar-comp: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return [x for x in map(c, rows)]
+
+=== objvar-next: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return next(map(c, rows))
+
+=== objvar-sorted: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return sorted(rows, key=c)
+
+=== objvar-sum: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return sum(map(c, rows))
+
+=== objvar-filter: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return list(filter(c, rows))
+
+=== objvar-max: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return max(rows, key=c)
+
+=== objvar-reduce: C1.__call__ spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return functools.reduce(c, rows)
+
+=== objvar-direct: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return c(rows[0])
+
+=== objvar-partial: C1.__call__ spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return functools.partial(c, rows[0])()
+
+=== bound-list: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return list(map(C1().add, rows))
+
+=== bound-comp: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return [x for x in map(C1().add, rows)]
+
+=== bound-next: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return next(map(C1().add, rows))
+
+=== bound-sorted: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return sorted(rows, key=C1().add)
+
+=== bound-sum: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return sum(map(C1().add, rows))
+
+=== bound-filter: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return list(filter(C1().add, rows))
+
+=== bound-max: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return max(rows, key=C1().add)
+
+=== bound-reduce: C1.add spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return functools.reduce(C1().add, rows)
+
+=== bound-direct: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return C1().add(rows[0])
+
+=== bound-partial: C1.add spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return functools.partial(C1().add, rows[0])()
+
+=== boundvar-list: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return list(map(c.add, rows))
+
+=== boundvar-comp: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return [x for x in map(c.add, rows)]
+
+=== boundvar-next: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return next(map(c.add, rows))
+
+=== boundvar-sorted: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return sorted(rows, key=c.add)
+
+=== boundvar-sum: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return sum(map(c.add, rows))
+
+=== boundvar-filter: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return list(filter(c.add, rows))
+
+=== boundvar-max: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return max(rows, key=c.add)
+
+=== boundvar-reduce: C1.add spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return functools.reduce(c.add, rows)
+
+=== boundvar-direct: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return c.add(rows[0])
+
+=== boundvar-partial: C1.add spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return functools.partial(c.add, rows[0])()
+
+=== held-list: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return list(map(h.c, rows))
+
+=== held-comp: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return [x for x in map(h.c, rows)]
+
+=== held-next: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return next(map(h.c, rows))
+
+=== held-sorted: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return sorted(rows, key=h.c)
+
+=== held-sum: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return sum(map(h.c, rows))
+
+=== held-filter: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return list(filter(h.c, rows))
+
+=== held-max: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return max(rows, key=h.c)
+
+=== held-reduce: C1.__call__ spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return functools.reduce(h.c, rows)
+
+=== held-direct: C1.__call__ spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return h.c(rows[0])
+
+=== held-partial: C1.__call__ spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return functools.partial(h.c, rows[0])()
+
+=== lam-list: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return list(map((lambda q: c.add(q)), rows))
+
+=== lam-comp: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return [x for x in map((lambda q: c.add(q)), rows)]
+
+=== lam-next: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return next(map((lambda q: c.add(q)), rows))
+
+=== lam-sorted: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return sorted(rows, key=(lambda q: c.add(q)))
+
+=== lam-sum: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return sum(map((lambda q: c.add(q)), rows))
+
+=== lam-filter: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return list(filter((lambda q: c.add(q)), rows))
+
+=== lam-max: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return max(rows, key=(lambda q: c.add(q)))
+
+=== lam-direct: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return (lambda q: c.add(q))(rows[0])
+
+=== lam-partial: C1.add spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return functools.partial((lambda q: c.add(q)), rows[0])()
+
+=== ga-list: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return list(map(getattr(c, 'add'), rows))
+
+=== ga-next: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return next(map(getattr(c, 'add'), rows))
+
+=== ga-sum: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return sum(map(getattr(c, 'add'), rows))
+
+=== ga-filter: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return list(filter(getattr(c, 'add'), rows))
+
+=== ga-reduce: C1.add spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return functools.reduce(getattr(c, 'add'), rows)
+
+=== ga-direct: C1.add spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return getattr(c, 'add')(rows[0])
+
+=== ga-partial: C1.add spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+class C1:
+    def add(self, a, b=None):
+        return a
+    def __call__(self, a, b=None):
+        return a
+class H:
+    def __init__(self, c):
+        self.c = c
+def spawn():
+    c = C1()
+    h = H(c)
+    rows = [predict(1), predict(2)]
+    return functools.partial(getattr(c, 'add'), rows[0])()
+
+=== up-map-call: C1.__call__ spawn
+class C1:
+    def __call__(self, a):
+        return predict(a)
+def spawn():
+    return list(map(C1(), [1]))
+
+=== up-self-put: spawn
+import threading
+class C1:
+    def __init__(self, v):
+        self.v = v
+    def run(self):
+        self.out = self.v
+def spawn():
+    c = C1(predict(1))
+    t = threading.Thread(target=c.run)
+    t.start()
+    t.join()
+    return c.out
+
+=== up-callback-attr: C1.run add spawn
+class C1:
+    def __init__(self, fn):
+        self.fn = fn
+    def run(self, rows):
+        return list(map(self.fn, rows))
+def add(a):
+    return a
+def spawn():
+    return C1(add).run([predict(1)])
+
+=== a1: C1.add spawn
+import functools
+class C1:
+    def add(self, a, b=None):
+        return a
+def spawn():
+    rows = [predict(1), predict(2)]
+    return functools.partial(C1().add, rows[0])()
+
+=== a2: C1.add spawn
+import functools
+class C1:
+    def add(self, a, b=None):
+        return a
+def spawn():
+    x = predict(1)
+    return functools.partial(C1().add, x)()
+
+=== a3: C1.rank spawn
+import functools
+class C1:
+    def rank(self, a, b=None):
+        return a
+def spawn():
+    rows = [predict(1), predict(2)]
+    return functools.partial(C1().rank, rows[0])()
+
+=== a4: C1.rank spawn
+import functools
+class C1:
+    def rank(self, a, b=None):
+        return a
+def spawn():
+    rows = [predict(1), predict(2)]
+    c = C1()
+    return functools.partial(c.rank, rows[0])()
+
+=== mc2-set: C1.m15 spawn
+import operator
+class C1:
+    def m15(self, a13, a14):
+        return a13.get('v')
+def spawn():
+    d = {'v': 0}
+    d.update(v=predict(1))
+    return operator.methodcaller('m15', d, 1)(C1())
+
+=== mc2-global: C1.m15 spawn
+import operator
+class C1:
+    def m15(self, a13, a14):
+        return a13.get('v')
+G = {'v': 0}
+def spawn():
+    G.update(v=predict(1))
+    return operator.methodcaller('m15', G, 1)(C1())
+
+=== mc2-var: C1.m15 spawn
+import operator
+class C1:
+    def m15(self, a13, a14):
+        return a13.get('v')
+def spawn():
+    d = {'v': 0}
+    d.update(v=predict(1))
+    f = operator.methodcaller('m15', d, 1)
+    return f(C1())
+
+=== mc2-attr: C1.m15 spawn
+import operator
+class C1:
+    def m15(self, a13, a14):
+        return a13.get('v')
+class H:
+    def __init__(self, d):
+        self.f = operator.methodcaller('m15', d, 1)
+def spawn():
+    return H({'v': predict(1)}).f(C1())
+
+=== mc2-own: C1.m15 spawn
+import operator
+class C1:
+    def __init__(self, v):
+        self.v = v
+    def m15(self):
+        return self.v
+def spawn():
+    return operator.methodcaller('m15')(C1(predict(1)))
+
+=== ob-map-direct: C1.__call__ spawn
+class C1:
+    def __call__(self, a):
+        return a['v']
+def spawn():
+    d = {'v': 0}
+    d['v'] = predict(1)
+    return list(map(C1(), [d]))
+
+=== ob-map-var: C1.__call__ spawn
+class C1:
+    def __call__(self, a):
+        return a['v']
+def spawn():
+    d = {'v': 0}
+    d['v'] = predict(1)
+    f = C1()
+    return list(map(f, [d]))
+
+=== ob-map-next: C1.__call__ spawn
+class C1:
+    def __call__(self, a):
+        return a['v']
+def spawn():
+    d = {'v': 0}
+    d['v'] = predict(1)
+    return next(map(C1(), [d]))
+
+=== ob-map-global: C1.__call__ spawn
+class C1:
+    def __init__(self, a, b):
+        self.b = b
+    def __call__(self, a):
+        return a['v']
+G = {'v': 0}
+def spawn():
+    G['v'] = predict(1)
+    return next(map(C1({'v': 0}, 1), [G]))
+
+=== ob-map-class-item: C1.__call__ spawn
+class C0:
+    k3 = {'v': 0}
+class C1:
+    def __init__(self, a, b):
+        self.b = b
+    def __call__(self, a):
+        return a['v']
+G = C0.k3
+def spawn():
+    G['v'] = predict(1)
+    return next(map(C1({'v': 0}, 1), [G]))
+
+=== ob-map-attr-arg: C1.__call__ spawn
+class C0:
+    k3 = {'v': 0}
+class C1:
+    def __init__(self, a, b):
+        self.t12 = b
+    def __call__(self, a):
+        return a['v']
+G = C0.k3
+H = C1(G, [G])
+def spawn():
+    x = C1({'v': 0}, [C0.k3])
+    G['v'] = predict(1)
+    for i in list(x.t12):
+        H.t12.append(C0.k3)
+    return next(map(C1({'v': 0}, x.t12), [G]))
+
+=== plain-ret: C0.__getitem__ f9 main spawn
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': []}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    G6['k'][0].update(v=predict(1))
+def f9(a8):
+    return operator.getitem(C0(1, a8), G7[0].t2)
+def main():
+    x21 = {'k': G6['k'][0]}
+    return f9(x21['k'])
+def spawn():
+    f18()
+    return main()
+
+=== list-ret: C0.__getitem__ f9 main spawn
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': []}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    G6['k'][0].update(v=predict(1))
+def f9(a8):
+    return operator.getitem(C0(1, a8), G7[0].t2)
+def main():
+    x21 = {'k': list(G6['k'])[0]}
+    return f9(x21['k'])
+def spawn():
+    f18()
+    return main()
+
+=== ig-ret: C0.__getitem__ f9 main spawn
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': []}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    G6['k'][0].update(v=predict(1))
+def f9(a8):
+    return operator.getitem(C0(1, a8), G7[0].t2)
+def main():
+    x21 = {'k': operator.itemgetter('k')(G6)[0]}
+    return f9(x21['k'])
+def spawn():
+    f18()
+    return main()
+
+=== lig-ret: C0.__getitem__ f9 main spawn
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': []}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    G6['k'][0].update(v=predict(1))
+def f9(a8):
+    return operator.getitem(C0(1, a8), G7[0].t2)
+def main():
+    x21 = {'k': list(operator.itemgetter('k')(G6))[0]}
+    return f9(x21['k'])
+def spawn():
+    f18()
+    return main()
+
+=== zip-ret: C0.__getitem__ f9 main spawn
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': []}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    G6['k'][0].update(v=predict(1))
+def f9(a8):
+    return operator.getitem(C0(1, a8), G7[0].t2)
+def main():
+    x21 = dict(zip(['k'], [G6['k'][0]]))
+    return f9(x21['k'])
+def spawn():
+    f18()
+    return main()
+
+=== none-ret: C0.__getitem__ f9 main spawn
+import operator
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, a3):
+        return a3['v']
+G6 = {'k': []}
+G7 = [C0(1, {'v': 0})]
+def f18():
+    G6['k'].append(G7[0].t2)
+    G6['k'][0].update(v=predict(1))
+def f9(a8):
+    return operator.getitem(C0(1, a8), G7[0].t2)
+def main():
+    x21 = {'k': 1}
+    return f9(x21['k'])
+def spawn():
+    f18()
+    return main()
+
+=== as-plain: f13 kept.go spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+def kept(f):
+    def go(*args, **more):
+        return f(*args, **more)
+    return go
+G1 = {'v': 0}
+def f13(a11, a12):
+    return a12['k']['v']
+f13 = kept(f13)
+def spawn():
+    G1['v'] = predict(1)
+    return f13(1, {'k': G1})
+
+=== as-map: f13 kept.go spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+def kept(f):
+    def go(*args, **more):
+        return f(*args, **more)
+    return go
+G1 = {'v': 0}
+def f13(a11, a12):
+    return a12['k']['v']
+f13 = kept(f13)
+def spawn():
+    G1['v'] = predict(1)
+    return next(map(f13, [1], [{'k': G1}]))
+
+=== as-star: f13 kept.go spawn
+import itertools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+def kept(f):
+    def go(*args, **more):
+        return f(*args, **more)
+    return go
+G1 = {'v': 0}
+def f13(a11, a12):
+    return a12['k']['v']
+f13 = kept(f13)
+def spawn():
+    G1['v'] = predict(1)
+    return next(itertools.starmap(f13, [(1, {'k': G1})]))
+
+=== as-partial: f13 kept.go spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+def kept(f):
+    def go(*args, **more):
+        return f(*args, **more)
+    return go
+G1 = {'v': 0}
+def f13(a11, a12):
+    return a12['k']['v']
+f13 = kept(f13)
+def spawn():
+    G1['v'] = predict(1)
+    return functools.partial(f13, 1)({'k': G1})
+
+=== deco-plain: f13 kept.go spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+def kept(f):
+    def go(*args, **more):
+        return f(*args, **more)
+    return go
+G1 = {'v': 0}
+@kept
+def f13(a11, a12):
+    return a12['k']['v']
+def spawn():
+    G1['v'] = predict(1)
+    return f13(1, {'k': G1})
+
+=== deco-map: f13 kept.go spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+def kept(f):
+    def go(*args, **more):
+        return f(*args, **more)
+    return go
+G1 = {'v': 0}
+@kept
+def f13(a11, a12):
+    return a12['k']['v']
+def spawn():
+    G1['v'] = predict(1)
+    return next(map(f13, [1], [{'k': G1}]))
+
+=== deco-star: f13 kept.go spawn
+import itertools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+def kept(f):
+    def go(*args, **more):
+        return f(*args, **more)
+    return go
+G1 = {'v': 0}
+@kept
+def f13(a11, a12):
+    return a12['k']['v']
+def spawn():
+    G1['v'] = predict(1)
+    return next(itertools.starmap(f13, [(1, {'k': G1})]))
+
+=== deco-partial: f13 kept.go spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+def kept(f):
+    def go(*args, **more):
+        return f(*args, **more)
+    return go
+G1 = {'v': 0}
+@kept
+def f13(a11, a12):
+    return a12['k']['v']
+def spawn():
+    G1['v'] = predict(1)
+    return functools.partial(f13, 1)({'k': G1})
+
+=== none-plain: f13 spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+G1 = {'v': 0}
+def f13(a11, a12):
+    return a12['k']['v']
+def spawn():
+    G1['v'] = predict(1)
+    return f13(1, {'k': G1})
+
+=== none-map: f13 spawn
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+G1 = {'v': 0}
+def f13(a11, a12):
+    return a12['k']['v']
+def spawn():
+    G1['v'] = predict(1)
+    return next(map(f13, [1], [{'k': G1}]))
+
+=== none-star: f13 spawn
+import itertools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+G1 = {'v': 0}
+def f13(a11, a12):
+    return a12['k']['v']
+def spawn():
+    G1['v'] = predict(1)
+    return next(itertools.starmap(f13, [(1, {'k': G1})]))
+
+=== none-partial: f13 spawn
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+G1 = {'v': 0}
+def f13(a11, a12):
+    return a12['k']['v']
+def spawn():
+    G1['v'] = predict(1)
+    return functools.partial(f13, 1)({'k': G1})
+
+=== factory-plain: f13 spawn times.kept.go
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+def times(n):
+    def kept(f):
+        def go(*args, **more):
+            return f(*args, **more)
+        return go
+    return kept
+G1 = {'v': 0}
+@times(2)
+def f13(a11, a12):
+    return a12['k']['v']
+def spawn():
+    G1['v'] = predict(1)
+    return f13(1, {'k': G1})
+
+=== factory-map: f13 spawn times.kept.go
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+def times(n):
+    def kept(f):
+        def go(*args, **more):
+            return f(*args, **more)
+        return go
+    return kept
+G1 = {'v': 0}
+@times(2)
+def f13(a11, a12):
+    return a12['k']['v']
+def spawn():
+    G1['v'] = predict(1)
+    return next(map(f13, [1], [{'k': G1}]))
+
+=== factory-star: f13 spawn times.kept.go
+import itertools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+def times(n):
+    def kept(f):
+        def go(*args, **more):
+            return f(*args, **more)
+        return go
+    return kept
+G1 = {'v': 0}
+@times(2)
+def f13(a11, a12):
+    return a12['k']['v']
+def spawn():
+    G1['v'] = predict(1)
+    return next(itertools.starmap(f13, [(1, {'k': G1})]))
+
+=== factory-partial: f13 spawn times.kept.go
+import functools
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+def times(n):
+    def kept(f):
+        def go(*args, **more):
+            return f(*args, **more)
+        return go
+    return kept
+G1 = {'v': 0}
+@times(2)
+def f13(a11, a12):
+    return a12['k']['v']
+def spawn():
+    G1['v'] = predict(1)
+    return functools.partial(f13, 1)({'k': G1})

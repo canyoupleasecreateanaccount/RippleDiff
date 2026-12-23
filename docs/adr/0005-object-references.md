@@ -45,7 +45,29 @@ function or a class: which one gets to the place it is called at.
   handed to other code, may be any attribute of the object.
 - Code of modules outside functions is followed through assignments, calls
   of analyzed functions, defaults of parameters and the same methods; other
-  uses there are a gap.
+  uses there are a gap. What a changed function gives to that code while a
+  module is imported (`RATE = load_rate()`, also in the body of a class) is
+  a value written to the name.
+- A function set on a class by anything but a `def` in it (`area = compute`,
+  `Shape.area = compute`, `setattr(cls, "area", compute)`, what a decorator
+  of the analyzed code gives) gets the object as its first argument when it
+  is called through one. An assignment to a property is a call of its
+  setter.
+- Methods are called without their names by operators, subscripts,
+  properties, loops, `with` and builtins (`len(x)`, `str(x)`). The call graph
+  has these calls with the source of the whole expression; which part of it
+  is which parameter, and what the method gives, is a table (`implicit.rs`)
+  that the flow of values and this search share.
+- An attribute with a computed name (`getattr(x, name)`, `vars(x)[key]`) is
+  one of the attributes the classes of `x` have, with the known start or end
+  of the name when there is one; a write through one (`setattr(x, name, v)`)
+  changes the object as a whole. Going back from such a place needs a sure
+  object: when nothing says what `x` is, the place is a gap and not a link
+  to every attribute of the code.
+- A method, a function or an object given to code outside the analyzed code
+  in a place that calls it (`submit`, `map`, `target=`) is called there with
+  the other arguments. `__call__` counts only for an object found exactly,
+  not for all that a deep search passes.
 - An annotation says what a name cannot hold: a write into a dict is not
   looked for in a parameter annotated `str`, and a call is no call of a
   function its arguments do not fit.

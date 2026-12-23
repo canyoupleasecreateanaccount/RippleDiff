@@ -1588,7 +1588,7 @@ def spawn():
     o.fill()
     return o.t1['v']
 
-=== ga-own: spawn
+=== ga-own: Item.__getattribute__ spawn
 class Item:
     def __init__(self, t1):
         self.t1 = t1
@@ -2148,7 +2148,7 @@ class C1:
 def spawn():
     return C1(dict(v=0), {'v': 0}).m8()
 
-=== dc-other-update: C1.m8 spawn
+=== dc-other-update: C1.m8 C1.other spawn
 import dataclasses
 @dataclasses.dataclass
 class C1:
@@ -2178,7 +2178,7 @@ class C1:
 def spawn():
     return C1(dict(v=0), {'v': 0}).m8()
 
-=== dc-other-vars: C1.m8 spawn
+=== dc-other-vars: C1.m8 C1.other spawn
 import dataclasses
 @dataclasses.dataclass
 class C1:
@@ -2296,7 +2296,7 @@ class C1:
 def spawn():
     return C1(dict(v=0), {'v': 0}).m8()
 
-=== init-other-update: C1.m8 spawn
+=== init-other-update: C1.m8 C1.other spawn
 class C1:
     def __init__(self, t6, t7):
         self.t6 = t6
@@ -2324,7 +2324,7 @@ class C1:
 def spawn():
     return C1(dict(v=0), {'v': 0}).m8()
 
-=== init-other-vars: C1.m8 spawn
+=== init-other-vars: C1.m8 C1.other spawn
 class C1:
     def __init__(self, t6, t7):
         self.t6 = t6

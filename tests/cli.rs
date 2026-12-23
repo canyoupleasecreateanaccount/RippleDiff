@@ -14421,7 +14421,7 @@ fn changed_values_reach_the_functions_that_return_them() {
             cases.push((name.to_owned(), format!("{code}\n"), returned));
         }
     }
-    assert!(cases.len() > 850, "{}", cases.len());
+    assert!(cases.len() > 1600, "{}", cases.len());
     for some in cases.chunks(8) {
         let returned: Vec<Vec<&str>> = some
             .iter()
@@ -14519,7 +14519,7 @@ fn writes_are_followed_into_functions_taken_as_values() {
         (
             "map-param",
             "def rate(row):\n    return row['v']\n\ndef apply(fn, rows):\n    return list(map(fn, rows))\n\ndef run(n):\n    rows = [{}]\n    rows[0]['v'] = predict(n)\n    return apply(rate, rows)\n",
-            &["m.apply", "m.run"],
+            &["m.apply", "m.rate", "m.run"],
         ),
         (
             "decorated",

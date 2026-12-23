@@ -12,18 +12,28 @@ complete report still leaves out (changelog, 0.9.0):
 - A function of a module's own code that writes a changed value into its
   argument (`F = lambda d, v: d.update(v=v)` at module level, given to
   other code) is not followed, and the report does not say so.
-- A value computed when a module is imported (`RATE = load_rate()` at
-  module level, `rate = load_rate()` in a class body, the default of a
-  parameter) by a changed function: the report lists the module among the
-  callers of the function with an unknown value flow, but does not follow
-  the value to the reads of the name.
+- `hash(x)` and `x` as a key of a dict or an item of a set are not calls of
+  `__hash__` and `__eq__` in the call graph.
+- What a class of other code does with the values `super().__init__(v)`
+  gives it (exceptions, `Thread`, pydantic and other models), `==`, `str()`
+  and an f-string of a whole dataclass, `attrgetter(name)` with a computed
+  name, a class attribute set outside the class and read with
+  `getattr(Row, name)`, an operator on what an explicit
+  `x.__getitem__("k")` gives, `methodcaller("m")` when the class has
+  `m = f`.
 - Changed values in an exception (`raise Error(value)`) are a note: the
   code that catches it is not followed.
 - Ways to set or read a value that are rare: `f.__defaults__`,
   `sys.modules[__name__].X = v`, `globals()["X"] = v` in one function read
   in another, a value sent into a generator (`g.send(v)`), a list changed
   by `rows *= n`, `ChainMap.maps.append`, `setattr` or `list.append` itself
-  given to other code (`map(list.append, tables, rows)`).
+  given to other code (`map(list.append, tables, rows)`), a private
+  attribute read or set as `x._Item__rate` outside its class.
+- Classes made or changed in rare ways: `type("Item", (), {"run": run})`,
+  `__call__ = run` for a function outside the class, `cached_property(run)`,
+  `property(lru_cache(run))` and `property(attrgetter("rate"))` written as
+  calls, a setter that is a lambda or is set on the class later
+  (`Item.rate = property(None, put)`).
 - The body of a class made inside a function reads the function's names
   without the flow seeing it.
 - Objects that go everywhere reach the limits of the search: a generic

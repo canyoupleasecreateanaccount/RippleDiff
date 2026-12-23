@@ -1,0 +1,358 @@
+Arguments passed on with `*args` and `**kwargs`.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== star-to-star: go spawn
+def go(*args):
+    return args[0] + 1
+def spawn():
+    xs = [predict(1)]
+    return go(*xs)
+
+=== kw-to-kw: go spawn
+def go(**more):
+    return more['n'] + 1
+def spawn():
+    xs = {'n': predict(1)}
+    return go(**xs)
+
+=== both-through: go last spawn
+def last(*args, **more):
+    return args[0] + more['n']
+def go(*args, **more):
+    return last(*args, **more)
+def spawn():
+    return go(1, n=predict(1))
+
+=== both-through-pos: go last spawn
+def last(*args, **more):
+    return args[0] + more['n']
+def go(*args, **more):
+    return last(*args, **more)
+def spawn():
+    return go(predict(1), n=1)
+
+=== super-init: spawn
+class A:
+    def __init__(self, *args, **more):
+        self.v = args[0]
+class B(A):
+    def __init__(self, *args, **more):
+        super().__init__(*args, **more)
+def spawn():
+    return B(predict(1)).v
+
+=== super-init-kw: spawn
+class A:
+    def __init__(self, *args, **more):
+        self.v = more['v']
+class B(A):
+    def __init__(self, *args, **more):
+        super().__init__(*args, **more)
+def spawn():
+    return B(v=predict(1)).v
+
+=== super-method: A.cost B.cost spawn
+class A:
+    def cost(self, *args, **more):
+        return more['v']
+class B(A):
+    def cost(self, *args, **more):
+        return super().cost(*args, **more)
+def spawn():
+    return B().cost(v=predict(1))
+
+=== wrapped-twice: around.go cost spawn
+def around(f):
+    def go(*args, **more):
+        return f(*args, **more)
+    return go
+@around
+@around
+def cost(n):
+    return n + 1
+def spawn():
+    return cost(predict(1))
+
+=== wrapped-twice-kw: around.go cost spawn
+def around(f):
+    def go(*args, **more):
+        return f(*args, **more)
+    return go
+@around
+@around
+def cost(n):
+    return n + 1
+def spawn():
+    return cost(n=predict(1))
+
+=== after-star: cost spawn
+def cost(a, b, c):
+    return c + 1
+def spawn():
+    xs = [1, 2]
+    return cost(*xs, predict(1))
+
+=== after-star-first: cost spawn
+def cost(a, b=0, c=0):
+    return a + 1
+def spawn():
+    xs = []
+    return cost(*xs, predict(1))
+
+=== obj-star: show spawn
+def show(*rows):
+    return rows[0]['v']
+def spawn():
+    row = {'v': 0}
+    xs = [row]
+    row['v'] = predict(1)
+    return show(*xs)
+
+=== obj-star-write: spawn
+def fill(*rows):
+    rows[0]['v'] = predict(1)
+def spawn():
+    row = {'v': 0}
+    xs = [row]
+    fill(*xs)
+    return row['v']
+
+=== obj-kw-write: spawn
+def fill(**rows):
+    rows['a']['v'] = predict(1)
+def spawn():
+    row = {'v': 0}
+    xs = {'a': row}
+    fill(**xs)
+    return row['v']
+
+=== obj-through-write: spawn
+def fill(*rows, **more):
+    rows[0]['v'] = predict(1)
+def go(*args, **more):
+    return fill(*args, **more)
+def spawn():
+    row = {'v': 0}
+    go(row)
+    return row['v']
+
+=== obj-through-write-kw: spawn
+def fill(*rows, **more):
+    more['a']['v'] = predict(1)
+def go(*args, **more):
+    return fill(*args, **more)
+def spawn():
+    row = {'v': 0}
+    go(a=row)
+    return row['v']
+
+=== obj-after-star: spawn
+def fill(a, row):
+    row['v'] = predict(1)
+def spawn():
+    row, xs = {'v': 0}, [1]
+    fill(*xs, row)
+    return row['v']
+
+=== obj-after-star-first: spawn
+def fill(row, b=0):
+    row['v'] = predict(1)
+def spawn():
+    row, xs = {'v': 0}, []
+    fill(*xs, row)
+    return row['v']
+
+=== obj-super-init: spawn
+class A:
+    def __init__(self, *args, **more):
+        self.row = args[0]
+class B(A):
+    def __init__(self, *args, **more):
+        super().__init__(*args, **more)
+def spawn():
+    row = {'v': 0}
+    b = B(row)
+    b.row['v'] = predict(1)
+    return row['v']
+
+=== obj-super-init-kw: spawn
+class A:
+    def __init__(self, *args, **more):
+        self.row = more['row']
+class B(A):
+    def __init__(self, *args, **more):
+        super().__init__(*args, **more)
+def spawn():
+    row = {'v': 0}
+    b = B(row=row)
+    b.row['v'] = predict(1)
+    return row['v']
+
+=== obj-update-self: spawn
+class A:
+    def __init__(self, **more):
+        self.__dict__.update(more)
+def spawn():
+    row = {'v': 0}
+    a = A(row=row)
+    row['v'] = predict(1)
+    return a.row['v']
+
+=== partial-star: last spawn
+import functools
+def last(*args):
+    return args[1] + 1
+def spawn():
+    return functools.partial(last, 1)(*[predict(1)])
+
+=== map-star: last spawn
+def last(*args):
+    return args[0] + 1
+def spawn():
+    return list(map(last, [predict(1)]))[0]
+
+=== pos-star-write: spawn
+def fill(*rows):
+    rows[0]['v'] = predict(1)
+def spawn():
+    row = {'v': 0}
+    fill(row)
+    return row['v']
+
+=== loop-star-write: spawn
+def fill(*rows):
+    for r in rows:
+        r['v'] = predict(1)
+def spawn():
+    row = {'v': 0}
+    fill(row)
+    return row['v']
+
+=== local-star-write: spawn
+def fill(*rows):
+    r = rows[0]
+    r['v'] = predict(1)
+def spawn():
+    row = {'v': 0}
+    fill(row)
+    return row['v']
+
+=== kw-star-write: spawn
+def fill(**rows):
+    rows['a']['v'] = predict(1)
+def spawn():
+    row = {'v': 0}
+    fill(a=row)
+    return row['v']
+
+=== kw-get-write: spawn
+def fill(**rows):
+    rows.get('a')['v'] = predict(1)
+def spawn():
+    row = {'v': 0}
+    fill(a=row)
+    return row['v']
+
+=== attr-star-write: spawn
+class R:
+    pass
+def fill(*rows):
+    rows[0].v = predict(1)
+def spawn():
+    row = R()
+    fill(row)
+    return row.v
+
+=== call-star-write: spawn
+def fill(*rows):
+    rows[0].update(v=predict(1))
+def spawn():
+    row = {'v': 0}
+    fill(row)
+    return row['v']
+
+=== thread-kwargs: spawn
+import threading
+def fill(row, *, n=0):
+    row['v'] = n
+def spawn():
+    row = {'v': 0}
+    t = threading.Thread(target=fill, args=(row,), kwargs={'n': predict(1)})
+    t.start()
+    t.join()
+    return row['v']
+
+=== thread-packs: spawn
+import threading
+def fill(*rows, **more):
+    rows[0]['v'] = more['n']
+def spawn():
+    row = {'v': 0}
+    t = threading.Thread(target=fill, args=(row,), kwargs={'n': predict(1)})
+    t.start()
+    t.join()
+    return row['v']
+
+=== th-star: spawn
+import threading
+def fill(*rows):
+    rows[0]['v'] = predict(1)
+def spawn():
+    row = {'v': 0}
+    threading.Thread(target=fill, args=(row,)).start()
+    return row['v']
+
+=== th-star-n: spawn
+import threading
+def fill(*rows):
+    rows[0]['v'] = rows[1]
+def spawn():
+    row = {'v': 0}
+    threading.Thread(target=fill, args=(row, predict(1))).start()
+    return row['v']
+
+=== th-kw: spawn
+import threading
+def fill(**rows):
+    rows['a']['v'] = predict(1)
+def spawn():
+    row = {'v': 0}
+    threading.Thread(target=fill, kwargs={'a': row}).start()
+    return row['v']
+
+=== th-more: spawn
+import threading
+def fill(row, **more):
+    row['v'] = more['n']
+def spawn():
+    row = {'v': 0}
+    threading.Thread(target=fill, args=(row,), kwargs={'n': predict(1)}).start()
+    return row['v']
+
+=== map-star-write: spawn
+def fill(*rows):
+    rows[0]['v'] = predict(1)
+def spawn():
+    row = {'v': 0}
+    list(map(fill, [row]))
+    return row['v']
+
+=== submit-star: spawn
+from concurrent.futures import ThreadPoolExecutor
+def fill(*rows):
+    rows[0]['v'] = predict(1)
+def spawn():
+    row = {'v': 0}
+    with ThreadPoolExecutor() as p:
+        p.submit(fill, row)
+    return row['v']
+
+=== partial-star-write: spawn
+import functools
+def fill(*rows):
+    rows[0]['v'] = predict(1)
+def spawn():
+    row = {'v': 0}
+    functools.partial(fill, row)()
+    return row['v']

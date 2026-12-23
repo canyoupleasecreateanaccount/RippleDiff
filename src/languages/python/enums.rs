@@ -4122,6 +4122,12 @@ impl EnumIndex {
         });
         // Defs with the same name get `#2`, `#3`, ... in their symbols.
         let mut def_count: BTreeMap<String, u32> = BTreeMap::new();
+        let symbol_of = |name: &str, n: u32| match n {
+            1 => name.to_owned(),
+            n => format!("{name}#{n}"),
+        };
+        // Properties made by a call (`x = property(get_x)`).
+        let mut called: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         let mut expr_candidates: Vec<(String, [u32; 2], &Expr)> = Vec::new();
         for stmt in &c.body {
             match stmt {
@@ -4135,14 +4141,11 @@ impl EnumIndex {
                     if f.decorator_list.iter().any(|d| {
                         dotted(&d.expression)
                             .is_some_and(|p| p.len() == 2 && p[0] == name && p[1] == "setter")
-                    }) && def.methods.get(&name).is_some_and(|k| k == "property")
+                    }) && (def.methods.get(&name).is_some_and(|k| k == "property")
+                        || called.contains(name.as_str()))
                     {
-                        let symbol_name = if n == 1 {
-                            name.clone()
-                        } else {
-                            format!("{name}#{n}")
-                        };
-                        def.property_setters.insert(name.clone(), symbol_name);
+                        let symbol = symbol_of(&name, n);
+                        def.property_setters.insert(name.clone(), symbol);
                     }
                     if behavior_dunder(&name) {
                         def.opaque = Some(format!("a custom {name}"));
@@ -4280,6 +4283,19 @@ impl EnumIndex {
                     for t in &a.targets {
                         if let Expr::Name(n) = t {
                             def.body_names.insert(n.id.to_string());
+                        }
+                    }
+                    // `x = property(get_x, set_x)`
+                    if let [Expr::Name(n)] = a.targets.as_slice()
+                        && let Expr::Call(c) = a.value.as_ref()
+                        && matches!(c.func.as_ref(), Expr::Name(f) if f.id.as_str() == "property")
+                    {
+                        called.insert(n.id.as_str());
+                        if let Some(set) = super::on_classes::setter_given(&a.value)
+                            && let Some(count) = def_count.get(set)
+                        {
+                            let symbol = symbol_of(set, *count);
+                            def.property_setters.insert(n.id.to_string(), symbol);
                         }
                     }
                     // `x = attr.ib(...)` in an attrs class: a field.

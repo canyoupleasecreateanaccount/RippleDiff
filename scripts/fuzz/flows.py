@@ -5,7 +5,9 @@
 Writes COUNT random programs (from SEED on) that put dicts into lists, dicts,
 attributes and module names, hand them to functions, methods, closures,
 lambdas and code of the standard library that keeps or gives them back, and
-write `predict(1)` into them. Each runs in CPython
+write `predict(1)` into them, also when the module is imported. Methods may be
+properties, decorated, functions set on the class, or called by an operator,
+a loop or a `with`. Each runs in CPython
 in two versions of `predict`; a function whose returned number differs must
 have its return value reached in the report, or the report must say it is
 partial. Prints how many programs did what ("ok0": nothing differs; "extra":
@@ -91,11 +93,50 @@ DICT_ITEM = ["{e}['k']"] * 5 + [
 ]
 FIELD = ["{e}.{f}"] * 6 + [
     "getattr({e}, '{f}')",
+    "getattr({e}, str('{f}'))",
+    "vars({e})['{f}']",
     "operator.attrgetter('{f}')({e})",
     "types.SimpleNamespace(o={e}).o.{f}",
     "copy.copy({e}).{f}",
     "{e}.__getattribute__('{f}')",
 ]
+# Decorators that give a function in them.
+WRAPPERS = """def kept(f):
+    def go(*args, **more):
+        return f(*args, **more)
+    return go
+
+
+def named(name):
+    def around(f):
+        @functools.wraps(f)
+        def go(*args):
+            LOG.append(name)
+            return f(*args)
+        return go
+    return around
+"""
+WRAPS = ["kept", "named('x')"]
+# Of `SPECIAL`: those that give a number or a truth value.
+NUMBERS = ("__len__", "__contains__", "__eq__", "__lt__")
+# Methods called without their names: how many arguments they take, and ways
+# to call them on `{o}`. `with` and assignments are made by `Gen.stmts`.
+SPECIAL = {
+    "__add__": (1, ["{o} + {a}"]),
+    "__radd__": (1, ["{a} + {o}"]),
+    "__mod__": (1, ["{o} % {a}", "operator.mod({o}, {a})"]),
+    "__call__": (1, ["{o}({a})", "next(map({o}, [{a}]))"]),
+    "__contains__": (1, ["{a} in {o}"]),
+    "__enter__": (0, []),
+    "__eq__": (1, ["{o} == {a}", "{o} != {a}"]),
+    "__getitem__": (1, ["{o}[{a}]", "operator.getitem({o}, {a})"]),
+    "__invert__": (0, ["~{o}"]),
+    "__iter__": (0, ["next(iter({o}))", "[q for q in {o}][0]", "list({o})[0]", "[*{o}][0]"]),
+    "__len__": (0, ["len({o})"]),
+    "__lt__": (1, ["{o} < {a}"]),
+    "__neg__": (0, ["-{o}", "operator.neg({o})"]),
+    "__setitem__": (1, []),
+}
 
 
 class Gen:
@@ -105,6 +146,7 @@ class Gen:
         self.r = random.Random(seed)
         self.n = 0
         self.funcs, self.classes, self.globals, self.tables = [], [], [], []
+        self.at_import = False
 
     def name(self, prefix):
         self.n += 1
@@ -128,7 +170,9 @@ class Gen:
         if have and self.r.random() < 0.7:
             return self.r.choice(have)
         if t == LEAF:
-            return self.r.choice(["{'v': 0}", "dict(v=0)", "{'v': 0, 'w': 1}"])
+            made = ["{'v': 0}", "dict(v=0)", "{'v': 0, 'w': 1}"]
+            made += ["{'v': predict(1)}"] if self.at_import else []
+            return self.r.choice(made)
         if t[0] == "list":
             x = self.new(t[1], scope)
             return self.r.choice(NEW_LIST).format(x=x)
@@ -170,6 +214,13 @@ class Gen:
         n, r = f["name"], self.r.random()
         if f["cls"] is not None:
             o = self.new(("obj", f["cls"]), scope)
+            if n in SPECIAL:
+                ways = SPECIAL[n][1]
+                if not ways:
+                    return "0", INT
+                return "(" + self.r.choice(ways).format(o=o, a=(args + [""])[0]) + ")", f["ret"]
+            if f["property"]:
+                return f"getattr({o}, '{n}')" if r < 0.15 else f"{o}.{n}", f["ret"]
             if r < 0.15:
                 return f"getattr({o}, '{n}')({', '.join(args)})", f["ret"]
             if r < 0.2:
@@ -178,7 +229,18 @@ class Gen:
             if r < 0.3:
                 cls = self.classes[f["cls"]]["name"]
                 return f"{cls}.{n}({', '.join([o] + args)})", f["ret"]
+            if r < 0.4 and args:
+                rest = ", ".join(args[1:])
+                ways = [f"functools.partial({o}.{n}, {args[0]})({rest})"]
+                ways += [f"next(map({o}.{n}, {', '.join(f'[{a}]' for a in args)}))"]
+                ways += [f"next(itertools.starmap({o}.{n}, [({', '.join(args)},)]))"]
+                return self.r.choice(ways), f["ret"]
             return f"{o}.{n}({', '.join(args)})", f["ret"]
+        if f.get("named"):
+            given = list(zip(f["named"], args))
+            if r < 0.4:
+                return f"{n}(**{{{', '.join(f'{k!r}: {a}' for k, a in given)}}})", f["ret"]
+            return f"{n}({', '.join(f'{k}={a}' for k, a in given)})", f["ret"]
         tables = [t for t in self.tables if f in t["fs"]]
         if tables and r < 0.5:
             t = self.r.choice(tables)
@@ -215,6 +277,10 @@ class Gen:
             ways = [f"{e}.{f} = {a}"] * 5 + [f"setattr({e}, '{f}', {a})"]
             ways += [f"setattr({e}, ''.join(['{f}']), {a})", f"{e}.__setattr__('{f}', {a})"]
             ways += [f"{e}.__dict__.update({f}={a})", f"vars({e})['{f}'] = {a}"]
+            for p in self.funcs:
+                if p["cls"] == t[1] and p.get("sets"):
+                    to = f"{e}[0]" if p["name"] == "__setitem__" else f"{e}.{p['name']}"
+                    ways += [f"{to} = {self.new(p['sets'], scope)}"] * 5
             ways += [f"{e}.__dict__['{f}'] = {a}", f"object.__setattr__({e}, '{f}', {a})"]
             ways += [f"vars({e}).update({{'{f}': {a}}})", f"[setattr({e}, '{f}', q) for q in [{a}]]"]
             return self.r.choice(ways)
@@ -280,6 +346,11 @@ class Gen:
                 t, v = self.type(), self.name("w")
                 out.append(f"{pad}with contextlib.nullcontext({self.new(t, scope)}) as {v}:")
                 out += self.stmts(scope + [(v, t)], indent + 1, 0, 2) or [f"{pad}    pass"]
+            elif x < 0.89 and depth and any(f["name"] == "__enter__" for f in self.funcs):
+                f, v = r.choice([f for f in self.funcs if f["name"] == "__enter__"]), self.name("w")
+                bound = [] if f["ret"] == INT else [(v, f["ret"])]
+                out.append(f"{pad}with {self.new(('obj', f['cls']), scope)} as {v}:")
+                out += self.stmts(scope + bound, indent + 1, 0, 2) or [f"{pad}    pass"]
             elif x < 0.93 and depth:
                 g, p, t = self.name("g"), self.name("p"), self.type()
                 inner = scope + [(p, t)]
@@ -294,6 +365,15 @@ class Gen:
                 a, b = self.new(t, scope), self.new(t, scope)
                 out.append(f"{pad}{v} = {a} if len(LOG) % 2 else {b}")
                 scope.append((v, t))
+            if depth and r.random() < 0.05:
+                k, f, t = self.name("K"), self.name("t"), self.type()
+                given = self.new(t, scope)
+                out += [f"{pad}class {k}:", f"{pad}    def __init__(self, {f}):"]
+                out += [f"{pad}        self.{f} = {f}"]
+                leaves = self.paths(LEAF, [(f"self.{f}", t)])
+                if leaves:
+                    out += [f"{pad}    def m(self):", f"{pad}        return {r.choice(leaves)}['v']"]
+                    out.append(f"{pad}{self.name('z')} = {k}({given}).m()")
         return out
 
     def containers(self):
@@ -318,16 +398,85 @@ class Gen:
             go(t)
         return out
 
-    def func(self, cls=None):
-        r, indent = self.r, 1 if cls is None else 2
-        types = [self.type() for _ in range(r.randrange(0, 3))]
+    def method(self, cls):
+        """A method in a way: (lines before the class, in it, after it)."""
+        r, owner, way = self.r, self.classes[cls]["name"], self.r.random()
+        left = sorted(set(SPECIAL) - self.classes[cls].setdefault("special", set()))
+        if r.random() < 0.35 and not self.classes[cls]["fixed"] and left:
+            return self.special(cls, r.choice(left))
+        if way < 0.55:
+            text, f = self.func(cls)
+            if r.random() < 0.15:
+                text = [f"    @{r.choice(WRAPS)}"] + text
+            return [], text, [], f
+        if way < 0.75:
+            # A property, that may be set too.
+            text, f = self.func(cls, none=True)
+            f["property"], n, end = True, f["name"], []
+            head = {"property": ["    @property"], "call": []}
+            how = r.choice(["property", "property", "call"])
+            fields = self.classes[cls]["fields"]
+            if r.random() < 0.6 and not self.classes[cls]["fixed"]:
+                field, ft = r.choice(fields)
+                f["sets"] = ft
+                if how == "call":
+                    end = [f"    def set_{n}(self, q):", f"        self.{field} = q", ""]
+                    end += [f"    p{n} = property({n}, set_{n})", ""]
+                else:
+                    end = [f"    @{n}.setter", f"    def {n}(self, q):"]
+                    end += [f"        self.{field} = q", ""]
+            elif how == "call":
+                end = [f"    p{n} = property({n})", ""]
+            f["name"] = f"p{n}" if how == "call" else n
+            return [], head[how] + text + end, [], f
+        # A function outside the class, set on it.
+        text, f = self.func(cls, outside=True)
+        n = f["name"]
+        given = r.choice([f"o{n}"] * 3 + [f"kept(o{n})", f"functools.partialmethod(o{n})"])
+        if r.random() < 0.5:
+            return text + [""], [f"    {n} = {given}", ""], [], f
+        sets = r.choice([f"{owner}.{n} = {given}", f"setattr({owner}, '{n}', {given})"])
+        return text + [""], [], [sets, ""], f
+
+    def special(self, cls, name):
+        """A method of `SPECIAL`: as `method` gives it."""
+        self.classes[cls]["special"].add(name)
+        if name == "__setitem__":
+            field, t = self.r.choice(self.classes[cls]["fields"])
+            text = ["    def __setitem__(self, k, q):", f"        self.{field} = q", ""]
+            made = {"name": name, "params": [t], "ret": INT, "cls": cls, "property": False}
+            return [], text, [], dict(made, sets=t)
+        text, f = self.func(cls, special=name)
+        if name == "__iter__" and self.r.random() < 0.6:
+            text[-2] = text[-2].replace("return ", "yield ", 1)
+        elif name == "__iter__":
+            text[-2] = text[-2].replace("return ", "return iter([", 1) + "])"
+        elif name == "__enter__":
+            text += ["    def __exit__(self, *error):", "        return None", ""]
+        elif name == "__eq__":
+            text += ["    __hash__ = object.__hash__", ""]
+        return [], text, [], f
+
+    def func(self, cls=None, outside=False, none=False, special=None):
+        r, indent = self.r, 1 if cls is None or outside else 2
+        count = SPECIAL[special][0] if special else 0 if none else r.randrange(0, 3)
+        types = [self.type() for _ in range(count)]
         names = [self.name("a") for _ in types]
-        name = self.name("f" if cls is None else "m")
+        name = special or self.name("f" if cls is None else "m")
+        # `*args` or `**kwargs`, read where they are used or first.
+        pack = r.choice(["*", "**"]) if r.random() < 0.15 and names and not special else ""
+        pack = "" if cls is not None and pack == "**" else pack
+        rest, first = self.name("p"), []
+        held = [f"{rest}[{i}]" if pack == "*" else f"{rest}[{n!r}]" for i, n in enumerate(names)]
         scope = list(zip(names, types))
+        if pack and r.random() < 0.5:
+            scope = list(zip(held, types))
+        elif pack:
+            first = [f"{'    ' * indent}{n} = {h}" for n, h in zip(names, held)]
         if cls is not None:
             scope.append(("self", ("obj", cls)))
         body = self.stmts(scope, indent, 1, r.randrange(0, 4))
-        ret = self.type() if r.random() < 0.4 else INT
+        ret = self.type() if r.random() < 0.4 and special not in NUMBERS else INT
         if ret == INT:
             leaves = self.paths(LEAF, scope)
             e = "0"
@@ -336,14 +485,24 @@ class Gen:
                 e = r.choice(ways).format(r.choice(leaves))
         else:
             e = self.new(ret, scope)
-        params = names if cls is None else ["self"] + names
-        head = f"{'    ' * (indent - 1)}def {name}({', '.join(params)}):"
-        out = [head] + body + [f"{'    ' * indent}return {e}", ""]
-        return out, {"name": name, "params": types, "ret": ret, "cls": cls}
+        given = [pack + rest] if pack else names
+        params = given if cls is None else ["self"] + given
+        own = f"o{name}" if outside else name
+        head = f"{'    ' * (indent - 1)}def {own}({', '.join(params)}):"
+        out = [head] + first + body + [f"{'    ' * indent}return {e}", ""]
+        f = {"name": name, "params": types, "ret": ret, "cls": cls, "property": False}
+        f["named"] = names if pack == "**" else []
+        return out, f
 
     def module_name(self):
         t, v = self.type(), self.name("G")
-        line = f"{v} = {self.new(t, [])}"
+        self.at_import = self.r.random() < 0.3
+        call = self.call([]) if self.at_import and self.r.random() < 0.4 else None
+        if call and call[1] != INT:
+            line, t = f"{v} = {call[0]}", call[1]
+        else:
+            line = f"{v} = {self.new(t, [])}"
+        self.at_import = False
         self.globals.append((v, t))
         return line
 
@@ -352,10 +511,10 @@ class Gen:
         used = "collections contextlib copy dataclasses functools itertools operator types typing"
         out = [f"import {m}" for m in used.split()]
         out += ["", "", "def predict(n):", "    return n + 1", ""]
-        out += ["", "LOG = []", ""]
+        out += ["", "LOG = []", "", "", WRAPPERS, ""]
         for i in range(r.randrange(0, 3)):
             fields = [(self.name("t"), self.type(1)) for _ in range(r.randrange(1, 3))]
-            kind, names = r.random(), [f for f, _ in fields]
+            kind, names, start = r.random(), [f for f, _ in fields], len(out)
             self.classes.append({"name": f"C{i}", "fields": fields, "fixed": kind < 0.25})
             if kind < 0.1:
                 out += [f"C{i} = collections.namedtuple('C{i}', '{' '.join(names)}')", ""]
@@ -367,21 +526,38 @@ class Gen:
             else:
                 out += [f"class C{i}:", f"    def __init__(self, {', '.join(names)}):"]
                 out += [f"        self.{f} = {f}" for f in names] + [""]
-            methods = []
+            held = []
+            if kind >= 0.45 and r.random() < 0.3:
+                # An attribute of the class, made when it is.
+                t = r.choice([LEAF, ("list", LEAF), ("dict", LEAF)])
+                v, self.at_import = self.name("k"), r.random() < 0.5
+                out += [f"    {v} = {self.new(t, [])}", ""]
+                held, self.at_import = [(f"C{i}.{v}", t)], False
+            methods, after = [], []
             for _ in range(r.randrange(0, 3)):
-                text, f = self.func(i)
+                before, text, end, f = self.method(i)
+                out[start:start] = before
                 out += text
+                after += end
                 methods.append(f)
             self.funcs += methods
-            out += [""]
+            self.globals += held
+            out += [""] + after
         out += [self.module_name() for _ in range(r.randrange(0, 3))] + ["", ""]
         for _ in range(r.randrange(2, 6)):
             text, f = self.func()
             out += text + [""]
             self.funcs.append(f)
+            if r.random() < 0.15:
+                # The name holds another function that calls it.
+                n = f["name"]
+                way = r.choice(["kept({})", "named('y')({})", "functools.partial({})"])
+                way = "kept({})" if f["named"] else way
+                out += [f"{n} = {way.format(n)}", "", ""]
             if r.random() < 0.3:
                 like = (None, f["params"], f["ret"])
                 same = [g for g in self.funcs if (g["cls"], g["params"], g["ret"]) == like]
+                same = [g for g in same if not g.get("named")]
                 kind, v = r.choice(["list", "dict"]), self.name("T")
                 names = [g["name"] for g in same]
                 if kind == "list":

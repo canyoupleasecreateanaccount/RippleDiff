@@ -29,6 +29,7 @@ use ruff_python_ast::{AnyNodeRef, Expr, ExprContext, Pattern, Stmt, StmtFunction
 use ruff_text_size::{Ranged, TextRange};
 
 use super::ParsedModule;
+use super::implicit::{self, Part};
 use super::paths::find_path;
 use crate::analysis::value::{HeldWrite, WriteGap};
 use crate::model::Span;
@@ -74,6 +75,9 @@ pub struct FlowEdge {
     /// `receiver`, `func`, `args[*]`, `kw:*`).
     pub slot: Option<String>,
 }
+
+/// The start of the slots of `FunctionFlow::operands`.
+pub const OPERAND: &str = "operand[";
 
 #[derive(Debug, Default)]
 pub struct FunctionFlow {
@@ -146,6 +150,10 @@ pub struct FunctionFlow {
     /// given to when only they may keep a reference to its object after
     /// the function returns, or `None` when other code may.
     pub param_keeps: Vec<(String, Option<BTreeSet<String>>)>,
+    /// What the implicit calls in the function (`a + b`, `rate.value`) are
+    /// given: by the source of each and the node that reads what it gives,
+    /// the slots of the links to that node from the values of its parts.
+    pub operands: BTreeMap<(u32, u32, String), Vec<(Part, String)>>,
     /// Reads of names that are not local to the function (module-level
     /// names, or names of an enclosing function in a nested one).
     pub global_reads: Vec<GlobalRead>,
@@ -172,6 +180,11 @@ pub struct FunctionFlow {
     /// as written, by (call node, slot): some name functions the call hands
     /// the other arguments to (see `handed_links` in the adapter).
     pub named_args: BTreeMap<(String, String), String>,
+    /// Arguments that may be a method of an object, or an object that is
+    /// called (`pool.submit(client.fetch, url)`), by (call node, slot): the
+    /// name of the attribute, if the argument is one, and whether the call
+    /// calls what it gets there.
+    pub held_args: BTreeMap<(String, String), (Option<String>, bool)>,
     /// Arguments that are a display (`args=(a, b)`): (call node, slot).
     pub packed_args: BTreeSet<(String, String)>,
     /// Edges into parameters of functions nested in this one, from what
@@ -188,7 +201,7 @@ pub struct FunctionFlow {
     /// whose value a node uses (offset, that node, argument slot).
     pub name_uses: Vec<(u32, String, Option<String>)>,
     /// Only in a recorded flow: calls by their offset.
-    pub calls_at: Vec<(u32, String)>,
+    pub calls_at: Vec<(u32, String, Option<String>)>,
     /// Only in a recorded flow: what each node is written to (node, source
     /// range of the assignment target), and each value node's own range.
     pub written: Vec<(String, TextRange)>,
@@ -291,13 +304,17 @@ pub struct AttrRead {
     /// The class the object read from is an instance of, as written where
     /// the name was bound (see `annotated_class`, `constructed_class`).
     pub receiver: Option<String>,
-    /// By computed name: how every name it may be starts and ends.
-    pub like: Option<(String, String)>,
+    /// By computed name: what is known of it.
+    pub like: Option<super::names::Like>,
 }
 
 /// The attribute of a read by computed name (`vars(x)`, `getattr(x, name)`):
 /// any attribute.
 pub const ANY_ATTRIBUTE: &str = "*";
+
+/// The attribute of a read of every field of an object (see
+/// `whole_object`).
+pub const WHOLE_OBJECT: &str = "**";
 
 /// Reason for a write into an attribute or item; where it matters is told
 /// by `FunctionFlow::escapes`.
@@ -399,20 +416,47 @@ impl<'a> Visitor<'a> for GivenNames<'a> {
     }
 }
 
-/// Assignment expressions in evaluation order (inner ones first), not
-/// those in a lambda, which bind in the lambda's own scope.
-struct NamedExprs<'a>(Vec<&'a ruff_python_ast::ExprNamed>);
+/// Assignment expressions in evaluation order (inner ones first), with the
+/// comprehensions each is in, but not those in the body of a lambda, which
+/// bind in the lambda's own scope.
+#[derive(Default)]
+struct NamedExprs<'a> {
+    found: Vec<(&'a ruff_python_ast::ExprNamed, Vec<&'a Expr>)>,
+    within: Vec<&'a Expr>,
+}
 
 impl<'a> Visitor<'a> for NamedExprs<'a> {
     fn visit_expr(&mut self, expr: &'a Expr) {
-        if matches!(expr, Expr::Lambda(_)) {
-            return;
+        match expr {
+            Expr::Lambda(l) => {
+                let all = l
+                    .parameters
+                    .iter()
+                    .flat_map(|p| p.iter_non_variadic_params());
+                all.filter_map(|p| p.default.as_deref())
+                    .for_each(|d| self.visit_expr(d));
+            }
+            Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
+                self.within.push(expr);
+                walk_expr(self, expr);
+                self.within.pop();
+            }
+            _ => walk_expr(self, expr),
         }
-        walk_expr(self, expr);
         if let Expr::Named(n) = expr {
-            self.0.push(n);
+            self.found.push((n, self.within.clone()));
         }
     }
+}
+
+/// What the body of a class assigns that is no literal.
+fn class_values(body: &[Stmt]) -> Vec<&Expr> {
+    let values = body.iter().filter_map(|s| match s {
+        Stmt::Assign(a) => Some(&*a.value),
+        Stmt::AnnAssign(a) => a.value.as_deref(),
+        _ => None,
+    });
+    values.filter(|v| !v.is_literal_expr()).collect()
 }
 
 /// The expressions a statement evaluates before anything else, where an
@@ -611,6 +655,22 @@ pub(super) fn attributes_of(e: &Expr) -> Option<&Expr> {
             (Expr::Name(f), [x]) if f.id.as_str() == "vars" => Some(x),
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// The object a call gives every field of: `asdict(x)`, `x.model_dump()`;
+/// and whether the call says so only of an object of a known class.
+pub(super) fn whole_object(c: &ruff_python_ast::ExprCall) -> Option<(&Expr, bool)> {
+    let name = match c.func.as_ref() {
+        Expr::Name(f) => f.id.as_str(),
+        Expr::Attribute(m) => m.attr.as_str(),
+        _ => return None,
+    };
+    match (name, c.func.as_ref(), &*c.arguments.args) {
+        ("asdict" | "astuple", _, [x, ..]) => Some((x, false)),
+        ("model_dump" | "model_dump_json", Expr::Attribute(m), []) => Some((&m.value, false)),
+        ("dict" | "json", Expr::Attribute(m), []) => Some((&m.value, true)),
         _ => None,
     }
 }
@@ -1095,38 +1155,6 @@ pub(super) fn changer(name: &str) -> Option<&'static str> {
     adder(name).or(removes.copied())
 }
 
-/// How the text `e` gives starts and ends: `f"on_{x}"`, `"on_" + x`.
-fn text_ends(e: &Expr) -> Option<(String, String)> {
-    let of = |s: &str| (s.to_owned(), s.to_owned());
-    match e {
-        Expr::StringLiteral(s) => Some(of(s.value.to_str())),
-        Expr::BinOp(b) if b.op == ruff_python_ast::Operator::Add => {
-            let ends = (text_ends(&b.left), text_ends(&b.right));
-            let start = ends.0.map(|l| l.0).unwrap_or_default();
-            let end = ends.1.map(|r| r.1).unwrap_or_default();
-            (!start.is_empty() || !end.is_empty()).then_some((start, end))
-        }
-        Expr::FString(f) => {
-            let parts: Vec<Option<&str>> = f
-                .value
-                .iter()
-                .flat_map(|p| match p {
-                    ruff_python_ast::FStringPartRef::Literal(l) => vec![Some(&*l.value)],
-                    ruff_python_ast::FStringPartRef::FString(f) => f
-                        .elements
-                        .iter()
-                        .map(|e| e.as_literal().map(|l| &*l.value))
-                        .collect(),
-                })
-                .collect();
-            let start = parts.first().copied().flatten().unwrap_or_default();
-            let end = parts.last().copied().flatten().unwrap_or_default();
-            (!start.is_empty() || !end.is_empty()).then(|| (start.to_owned(), end.to_owned()))
-        }
-        _ => None,
-    }
-}
-
 /// Functions that change the object of their first argument with the others.
 const ADDS_TO_FIRST: &[&str] = &[
     "heappush",
@@ -1401,6 +1429,9 @@ fn statement_uses<'s>(stmt: &'s Stmt, uses: &mut Vec<(&'s str, Use<'s>)>) {
                     name_uses(e, Ctx::Value, uses);
                 }
             }
+            for e in class_values(&c.body) {
+                name_uses(e, Ctx::Value, uses);
+            }
         }
         Stmt::Raise(r) => {
             for e in r.exc.iter().chain(r.cause.iter()) {
@@ -1493,6 +1524,155 @@ pub(super) fn is_literal(e: &Expr) -> bool {
         Expr::UnaryOp(u) => is_literal(&u.operand),
         _ => false,
     }
+}
+
+/// Functions outside the analyzed code that call a function they get.
+pub(super) const CALLS_BACK: [&str; 32] = [
+    "Process",
+    "Thread",
+    "Timer",
+    "accumulate",
+    "add_done_callback",
+    "agg",
+    "aggregate",
+    "apply",
+    "apply_async",
+    "applymap",
+    "call_later",
+    "call_soon",
+    "call_soon_threadsafe",
+    "filter",
+    "groupby",
+    "imap",
+    "imap_unordered",
+    "map",
+    "map_async",
+    "max",
+    "min",
+    "partial",
+    "pipe",
+    "reduce",
+    "run_in_executor",
+    "sort",
+    "sorted",
+    "starmap",
+    "submit",
+    "sum",
+    "to_thread",
+    "transform",
+];
+
+/// The place of the function among the positional arguments of a call of one
+/// of `CALLS_BACK`.
+pub(super) fn called_argument(callee: &str) -> Option<usize> {
+    match callee {
+        "max" | "min" | "sort" | "sorted" | "sum" => None,
+        "Process" | "Thread" | "Timer" | "accumulate" | "call_later" | "groupby"
+        | "run_in_executor" => Some(1),
+        _ => CALLS_BACK.contains(&callee).then_some(0),
+    }
+}
+
+/// Whether a call calls what it gets for a parameter by a name.
+pub(super) fn calls_named(callee: &str, name: &str) -> bool {
+    match name {
+        "callback" | "default_factory" | "fn" | "func" | "function" | "initializer"
+        | "object_hook" => true,
+        "default" => matches!(callee, "dump" | "dumps"),
+        "key" => matches!(
+            callee,
+            "groupby" | "max" | "merge" | "min" | "nlargest" | "nsmallest" | "sort" | "sorted"
+        ),
+        "target" => matches!(callee, "Process" | "Thread" | "Timer"),
+        _ => false,
+    }
+}
+
+/// The method a function of the module `operator` calls of its first
+/// argument.
+pub(super) fn operator_method(func: &Expr) -> Option<&'static str> {
+    let Expr::Attribute(a) = func else {
+        return None;
+    };
+    if !matches!(a.value.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "operator" | "op")) {
+        return None;
+    }
+    Some(match a.attr.as_str() {
+        "add" | "concat" => "__add__",
+        "and_" => "__and__",
+        "contains" => "__contains__",
+        "delitem" => "__delitem__",
+        "eq" => "__eq__",
+        "floordiv" => "__floordiv__",
+        "ge" => "__ge__",
+        "getitem" => "__getitem__",
+        "gt" => "__gt__",
+        "iadd" => "__iadd__",
+        "invert" | "inv" => "__invert__",
+        "le" => "__le__",
+        "lshift" => "__lshift__",
+        "lt" => "__lt__",
+        "matmul" => "__matmul__",
+        "mod" => "__mod__",
+        "mul" => "__mul__",
+        "ne" => "__ne__",
+        "neg" => "__neg__",
+        "or_" => "__or__",
+        "pos" => "__pos__",
+        "pow" => "__pow__",
+        "rshift" => "__rshift__",
+        "setitem" => "__setitem__",
+        "sub" => "__sub__",
+        "truediv" => "__truediv__",
+        "xor" => "__xor__",
+        _ => return None,
+    })
+}
+
+/// An argument of a call that may be a method of an object, or an object that
+/// is called.
+pub(super) struct HandedArg<'e> {
+    pub slot: String,
+    pub value: &'e Expr,
+    /// The method the call calls of the argument (`operator.getitem(x, k)`).
+    pub method: Option<&'static str>,
+    /// The call calls what the argument is, whatever it is.
+    pub called: bool,
+}
+
+/// The arguments of a call that may be a method of an object, or an object
+/// that is called.
+pub(super) fn handed_args(call: &ruff_python_ast::ExprCall) -> impl Iterator<Item = HandedArg<'_>> {
+    let method = operator_method(&call.func);
+    let callee = match call.func.as_ref() {
+        Expr::Name(n) => n.id.as_str(),
+        Expr::Attribute(a) => a.attr.as_str(),
+        _ => "",
+    };
+    let called = called_argument(callee);
+    let positional = call.arguments.args.iter().enumerate();
+    let named = call.arguments.keywords.iter();
+    let named = named.filter_map(|k| Some((k.arg.as_ref()?.as_str(), &k.value)));
+    positional
+        .map(move |(i, value)| HandedArg {
+            slot: format!("args[{i}]"),
+            value,
+            method: method.filter(|_| i == 0),
+            called: called == Some(i),
+        })
+        .chain(named.map(move |(k, value)| HandedArg {
+            slot: format!("kw:{k}"),
+            value,
+            method: None,
+            called: calls_named(callee, k),
+        }))
+        .filter(move |a| match a.value {
+            Expr::Attribute(_) => method.is_none() || a.method.is_some(),
+            Expr::Name(_) | Expr::Call(_) | Expr::Subscript(_) | Expr::If(_) => {
+                a.called || a.method.is_some()
+            }
+            _ => false,
+        })
 }
 
 /// `x`, `x.y`, `x.y.z`.
@@ -1819,6 +1999,13 @@ struct Builder<'a> {
     other_escapes: std::collections::HashSet<String>,
     /// The call a statement is (`rows.append(v)`), while it is read.
     adding: Option<TextRange>,
+    /// The sources of the implicit calls of functions of the analyzed code
+    /// in the function (see `FunctionFlow::operands`).
+    sites: &'a std::collections::HashSet<TextRange>,
+    /// How many slots of `FunctionFlow::operands` each node has.
+    operand_slots: std::collections::HashMap<String, usize>,
+    /// Links the values of a part of such a source.
+    in_operand: bool,
     /// Record the uses of names and the targets written to (see
     /// `build_recorded`).
     record: bool,
@@ -2000,6 +2187,93 @@ impl<'a> Builder<'a> {
     /// Connect every value `expr` reads to `consumer` (if any), creating
     /// call nodes for calls inside it.
     fn uses(&mut self, expr: &Expr, consumer: Option<&str>, slot: Option<String>, state: &State) {
+        self.uses_plain(expr, consumer, slot.clone(), state);
+        if !self.sites.is_empty() && !self.in_operand {
+            self.implicit_call(expr, consumer, slot, state);
+        }
+    }
+
+    /// Links the parts of the source of an implicit call to the node that
+    /// reads what it gives (see `FunctionFlow::operands`).
+    fn implicit_call(
+        &mut self,
+        expr: &Expr,
+        consumer: Option<&str>,
+        slot: Option<String>,
+        state: &State,
+    ) {
+        let mut parts = Vec::new();
+        implicit::parts_of(expr, self.sites, &mut parts);
+        if parts.is_empty() || consumer.is_none() && implicit::is_target(expr) {
+            return;
+        }
+        let own;
+        let to = match consumer {
+            Some(to) => to,
+            None => {
+                own = self.expr_node(expr, self.snippet(expr.range()));
+                &own
+            }
+        };
+        if self.record {
+            let at = expr.range().start().to_u32();
+            self.flow.calls_at.push((at, to.to_owned(), slot));
+        }
+        for (at, part, e) in parts {
+            // The links from the arguments of a call have their own slots.
+            if !matches!(part, Part::Argument(_)) {
+                self.operand(at, to, part, Some(e), state);
+            }
+        }
+    }
+
+    /// Links the values of a part of the implicit call at `at` to the node
+    /// `to`; without its expression the value the node has.
+    fn operand(&mut self, at: TextRange, to: &str, part: Part, expr: Option<&Expr>, state: &State) {
+        let key = (at.start().to_u32(), at.end().to_u32(), to.to_owned());
+        let slots = self.flow.operands.entry(key).or_default();
+        let slot = match slots.iter().find(|(p, _)| *p == part) {
+            Some((_, slot)) => slot.clone(),
+            None => {
+                let n = self.operand_slots.entry(to.to_owned()).or_default();
+                let slot = format!("{OPERAND}{n}]");
+                *n += 1;
+                slots.push((part, slot.clone()));
+                slot
+            }
+        };
+        let Some(expr) = expr else {
+            self.def_use(to, to, Some(slot));
+            return;
+        };
+        let within = std::mem::replace(&mut self.in_operand, true);
+        match expr {
+            // `n += v` reads `n`.
+            Expr::Name(n) => self.name_read(n, Some(to), Some(slot), state),
+            Expr::Attribute(a) if a.ctx == ExprContext::Store => {
+                self.flow.attr_reads.insert(AttrRead {
+                    attr: a.attr.to_string(),
+                    via_self: self.is_self(&a.value, state),
+                    offset: a.range().start().to_u32(),
+                    consumer: Some(to.to_owned()),
+                    slot: Some(slot.clone()),
+                    receiver: self.receiver_class(&a.value, state),
+                    like: None,
+                });
+                self.uses(&a.value, Some(to), Some(slot), state);
+            }
+            _ => self.uses(expr, Some(to), Some(slot), state),
+        }
+        self.in_operand = within;
+    }
+
+    fn uses_plain(
+        &mut self,
+        expr: &Expr,
+        consumer: Option<&str>,
+        slot: Option<String>,
+        state: &State,
+    ) {
         match expr {
             Expr::Name(n) => {
                 if n.ctx == ExprContext::Load {
@@ -2022,7 +2296,7 @@ impl<'a> Builder<'a> {
                 self.call_ids.insert(expr.range(), id.clone());
                 if self.record {
                     let at = expr.range().start().to_u32();
-                    self.flow.calls_at.push((at, id.clone()));
+                    self.flow.calls_at.push((at, id.clone(), None));
                 }
                 let mut arg_spans = Vec::new();
                 match call.func.as_ref() {
@@ -2046,11 +2320,13 @@ impl<'a> Builder<'a> {
                         .map_or("kw:*".to_owned(), |n| format!("kw:{}", n.id));
                     arg_spans.push((slot, self.module.span(k.value.range())));
                 }
-                self.note_named_args(call, &id);
-                if self.adding != Some(expr.range()) {
-                    self.added_elsewhere(call, expr, state);
+                if !self.in_operand {
+                    self.note_named_args(call, &id);
+                    if self.adding != Some(expr.range()) {
+                        self.added_elsewhere(call, expr, state);
+                    }
+                    self.set_by_call(call, expr, state);
                 }
-                self.set_by_call(call, expr, state);
                 if let Some(n) = self.flow.nodes.get_mut(&id) {
                     n.args = arg_spans;
                 }
@@ -2117,7 +2393,10 @@ impl<'a> Builder<'a> {
                 }
                 let computed = match (call.func.as_ref(), read) {
                     (_, Some((_, Expr::StringLiteral(_), _))) => None,
-                    (_, Some((object, name, _))) => Some((object, text_ends(name))),
+                    (_, Some((object, name, _))) => {
+                        let like = super::names::like(&self.module.ast.body, name);
+                        Some((object, like))
+                    }
                     (Expr::Name(f), _) if f.id.as_str() == "vars" => {
                         call.arguments.args.first().map(|a| (a, None))
                     }
@@ -2133,6 +2412,21 @@ impl<'a> Builder<'a> {
                         receiver: self.receiver_class(object, state),
                         like,
                     });
+                }
+                if let Some((object, known)) = whole_object(call) {
+                    let via_self = self.is_self(object, state);
+                    let receiver = self.receiver_class(object, state);
+                    if !known || via_self || receiver.is_some() {
+                        self.flow.attr_reads.insert(AttrRead {
+                            attr: WHOLE_OBJECT.into(),
+                            via_self,
+                            offset: expr.range().start().to_u32(),
+                            consumer: Some(id.clone()),
+                            slot: None,
+                            receiver,
+                            like: None,
+                        });
+                    }
                 }
                 for (i, a) in call.arguments.args.iter().enumerate() {
                     match a {
@@ -2208,11 +2502,13 @@ impl<'a> Builder<'a> {
                 self.flow.incomplete.insert(APPROXIMATED.into());
                 self.lambda(l, consumer, slot, state);
             }
-            Expr::Lambda(_)
-            | Expr::ListComp(_)
-            | Expr::SetComp(_)
-            | Expr::DictComp(_)
-            | Expr::Generator(_) => {
+            Expr::Lambda(l) => {
+                self.flow.incomplete.insert(APPROXIMATED.into());
+                let mut within = state.clone();
+                self.bind_walrus_in(&l.body, &mut within);
+                self.uses(&l.body, consumer, slot, &within);
+            }
+            Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
                 self.flow.incomplete.insert(APPROXIMATED.into());
                 let within = self.comprehension(expr, state);
                 let state = within.as_ref().unwrap_or(state);
@@ -2256,11 +2552,14 @@ impl<'a> Builder<'a> {
             target_names(&g.target, &mut bound);
             bound.iter().any(|n| given.names.contains(n))
         };
-        if !generators.iter().any(binds) {
-            return None;
-        }
+        let bound = generators.iter().any(binds);
+        bound.then(|| self.in_comprehension(expr, state))
+    }
+
+    /// `state` with the names a comprehension binds.
+    fn in_comprehension(&mut self, expr: &Expr, state: &State) -> State {
         let mut within = state.clone();
-        for g in generators {
+        for g in generators_of(expr) {
             let id = self.expr_node(&g.iter, self.snippet(g.target.range()));
             self.uses(&g.iter, Some(&id), None, &within);
             let mut bound = Vec::new();
@@ -2270,7 +2569,7 @@ impl<'a> Builder<'a> {
                 within.insert(n.to_owned(), BTreeSet::from([id.clone()]));
             }
         }
-        Some(within)
+        within
     }
 
     /// A lambda with parameters: what its body reads goes to what reads the
@@ -2332,6 +2631,7 @@ impl<'a> Builder<'a> {
             let key = (c.to_owned(), slot.clone(), l.range().start().to_u32());
             self.flow.lambdas.insert(key, params);
         }
+        self.bind_walrus_in(&l.body, &mut within);
         self.uses(&l.body, consumer, slot, &within);
     }
 
@@ -2339,15 +2639,8 @@ impl<'a> Builder<'a> {
     /// (`if (m := pattern.match(s)):`), in evaluation order, before the
     /// statement reads them.
     fn bind_walrus(&mut self, stmt: &Stmt, state: &mut State) {
-        let mut found = NamedExprs(Vec::new());
         for e in own_exprs(stmt) {
-            found.visit_expr(e);
-        }
-        for n in found.0 {
-            let id = self.expr_node(&n.value, self.snippet(n.target.range()));
-            self.uses(&n.value, Some(&id), None, state);
-            self.bind(&n.target, &id, state);
-            self.walrus.insert(n.range(), id);
+            self.bind_walrus_in(e, state);
         }
     }
 
@@ -2355,11 +2648,14 @@ impl<'a> Builder<'a> {
     /// later than its statement's own expressions (an `elif` test, a case
     /// guard).
     fn bind_walrus_in(&mut self, expr: &Expr, state: &mut State) {
-        let mut found = NamedExprs(Vec::new());
-        found.visit_expr(expr);
-        for n in found.0 {
+        let mut named = NamedExprs::default();
+        named.visit_expr(expr);
+        for (n, comprehensions) in named.found {
             let id = self.expr_node(&n.value, self.snippet(n.target.range()));
-            self.uses(&n.value, Some(&id), None, state);
+            let within = comprehensions
+                .iter()
+                .fold(state.clone(), |s, c| self.in_comprehension(c, &s));
+            self.uses(&n.value, Some(&id), None, &within);
             self.bind(&n.target, &id, state);
             self.walrus.insert(n.range(), id);
         }
@@ -2541,6 +2837,15 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
+        for a in handed_args(call) {
+            let method = match (a.method, a.value) {
+                (Some(m), _) => Some(m.to_owned()),
+                (_, Expr::Attribute(a)) => Some(a.attr.to_string()),
+                _ => None,
+            };
+            let key = (id.to_owned(), a.slot);
+            self.flow.held_args.insert(key, (method, a.called));
+        }
     }
 
     /// Notes what gives the names used by nested code their values.
@@ -2562,6 +2867,25 @@ impl<'a> Builder<'a> {
     fn bind(&mut self, target: &Expr, node: &str, state: &mut State) {
         if self.record {
             self.flow.written.push((node.to_owned(), target.range()));
+        }
+        if !self.sites.is_empty() && self.sites.contains(&target.range()) {
+            let at = target.range();
+            let (object, key) = match target {
+                Expr::Attribute(a) => (Some(a.value.as_ref()), None),
+                Expr::Subscript(s) => (Some(s.value.as_ref()), Some(s.slice.as_ref())),
+                _ => (None, None),
+            };
+            for (part, e) in [(Part::Left, object), (Part::Right, key)] {
+                if e.is_some() {
+                    self.operand(at, node, part, e, state);
+                }
+            }
+            // `a, b = rows` goes through `rows`.
+            let part = match object {
+                Some(_) => Part::Value,
+                None => Part::Whole,
+            };
+            self.operand(at, node, part, None, state);
         }
         match target {
             Expr::Name(n) => {
@@ -3510,6 +3834,10 @@ impl<'a> Builder<'a> {
                             like: None,
                         });
                     }
+                    if self.sites.contains(&stmt.range()) {
+                        self.operand(stmt.range(), &id, Part::Left, Some(&a.target), &s);
+                        self.operand(stmt.range(), &id, Part::Right, Some(&a.value), &s);
+                    }
                     self.extended(a, &id, &s);
                     self.bind(&a.target, &id, &mut s);
                 }
@@ -3783,7 +4111,17 @@ impl<'a> Builder<'a> {
                     s.remove(f.name.id.as_str());
                 }
                 Stmt::ClassDef(c) => {
-                    s.remove(c.name.id.as_str());
+                    // The class holds what its body assigns.
+                    let mut held = BTreeSet::new();
+                    for e in class_values(&c.body) {
+                        let id = self.expr_node(e, self.snippet(e.range()));
+                        self.uses(e, Some(&id), None, &s);
+                        held.insert(id);
+                    }
+                    match held.is_empty() {
+                        true => s.remove(c.name.id.as_str()),
+                        false => s.insert(c.name.id.to_string(), held),
+                    };
                 }
                 Stmt::Import(i) => {
                     for a in &i.names {
@@ -3923,8 +4261,9 @@ pub(super) fn build(
     root: AnyNodeRef<'_>,
     module: &ParsedModule,
     prefix: &str,
+    sites: &std::collections::HashSet<TextRange>,
 ) -> FunctionFlow {
-    build_with(symbol, def, root, module, prefix, false)
+    build_with(symbol, def, root, module, (prefix, sites), false)
 }
 
 /// The same flow with what nodes read and write by source position (see
@@ -3937,8 +4276,9 @@ pub(super) fn build_recorded(
     root: AnyNodeRef<'_>,
     module: &ParsedModule,
     prefix: &str,
+    sites: &std::collections::HashSet<TextRange>,
 ) -> FunctionFlow {
-    build_with(symbol, def, root, module, prefix, true)
+    build_with(symbol, def, root, module, (prefix, sites), true)
 }
 
 fn build_with(
@@ -3946,7 +4286,7 @@ fn build_with(
     def: &StmtFunctionDef,
     root: AnyNodeRef<'_>,
     module: &ParsedModule,
-    prefix: &str,
+    (prefix, sites): (&str, &std::collections::HashSet<TextRange>),
     record: bool,
 ) -> FunctionFlow {
     let mut b = Builder {
@@ -3974,6 +4314,9 @@ fn build_with(
         item_alias: std::collections::HashMap::new(),
         other_escapes: std::collections::HashSet::new(),
         adding: None,
+        sites,
+        operand_slots: std::collections::HashMap::new(),
+        in_operand: false,
         record,
     };
     b.flow.locals = local_names(def);
@@ -4079,7 +4422,14 @@ mod tests {
         let Stmt::FunctionDef(f) = &module.ast.body[0] else {
             panic!("def")
         };
-        build("m.f", f, AnyNodeRef::from(f), &module, "h")
+        build(
+            "m.f",
+            f,
+            AnyNodeRef::from(f),
+            &module,
+            "h",
+            &Default::default(),
+        )
     }
 
     fn has(flow: &FunctionFlow, from: &str, to: &str, kind: FlowEdgeKind) -> bool {

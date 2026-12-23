@@ -94,6 +94,12 @@ impl Sharing {
                 s.visit_stmt(stmt);
             }
         });
+        // What `*args` and `**kwargs` hold is the caller's.
+        let packs = def.parameters.vararg.iter().chain(&def.parameters.kwarg);
+        for p in packs {
+            let depth = scan.out.names.entry(p.name.id.to_string()).or_insert(1);
+            *depth = (*depth).min(1);
+        }
         scan.out
     }
 }

@@ -39,6 +39,10 @@ pub struct Tracked<T> {
     serial: u64,
     /// Its state is not known (see [`Tracked::poison`]).
     poisoned: Cell<bool>,
+    /// It may hold values an outside object gave for reads (see
+    /// `value::forget_reads`, which looks for them): set by every change
+    /// that does not say otherwise.
+    reads: Cell<bool>,
     cell: RefCell<T>,
 }
 
@@ -79,12 +83,21 @@ impl<T> Tracked<T> {
         Tracked {
             serial: new_serial(),
             poisoned: Cell::new(false),
+            reads: Cell::new(true),
             cell: RefCell::new(v),
         }
     }
 
     pub fn serial(&self) -> u64 {
         self.serial
+    }
+
+    pub fn may_hold_reads(&self) -> bool {
+        self.reads.get()
+    }
+
+    pub fn set_may_hold_reads(&self, may: bool) {
+        self.reads.set(may);
     }
 
     pub fn borrow(&self) -> Ref<'_, T> {
@@ -101,6 +114,7 @@ impl<T> Tracked<T> {
             hit(self.serial);
         }
         write(self.serial, None);
+        self.reads.set(true);
         self.cell.borrow_mut()
     }
 
@@ -128,6 +142,7 @@ impl<T> Tracked<T> {
 
     /// A write the caller logs itself.
     pub fn quiet_mut(&self) -> RefMut<'_, T> {
+        self.reads.set(true);
         self.cell.borrow_mut()
     }
 }

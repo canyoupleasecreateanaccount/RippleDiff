@@ -34,6 +34,8 @@ ruff_source_file = "=0.0.22"
 ruff_text_size = "=0.0.22"
 # Hashes the small keys of the object search; the parser already uses it.
 rustc-hash = "2"
+# Hashes the names the evaluator looks up; the parser already uses it.
+foldhash = "0.2"
 anyhow = "1"
 # Exact decimal coefficients for `decimal.Decimal` (28-digit context).
 num-bigint = { version = "0.5", default-features = false, features = ["std"] }

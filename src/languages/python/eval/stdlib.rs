@@ -1073,6 +1073,20 @@ impl Interp<'_> {
                 match done {
                     Ok(()) => Ok(Some(Value::str(&out))),
                     Err(JsonErr::Raise(exc, msg)) => Err(Abort::Raise { exc, msg }),
+                    // Text of a value that holds one from outside: not
+                    // known, but the same for the same value.
+                    Err(JsonErr::Unknown(_))
+                        if value::holds_outside(v) && kw("default").is_none() =>
+                    {
+                        let mut pieces = vec![v.clone()];
+                        pieces.extend(
+                            kwargs
+                                .iter()
+                                .map(|(k, v)| Value::tuple(vec![Value::str(k), v.clone()])),
+                        );
+                        self.external_note();
+                        Ok(self.external_text("json.dumps", pieces))
+                    }
                     Err(JsonErr::Unknown(r)) => Ok(self.unknown(r)),
                 }
             }
@@ -1405,6 +1419,8 @@ impl Interp<'_> {
                 eq: o.eq,
                 order: o.order,
                 fields: o.fields.clone(),
+                unshown: o.unshown.clone(),
+                uncompared: o.uncompared.clone(),
                 attrs: Tracked::new(o.attrs.borrow().clone()),
                 unresolved: o.unresolved,
                 unknown: std::cell::RefCell::new(o.unknown_list()),
@@ -1642,6 +1658,18 @@ fn json_encode_at(
             let items =
                 value::iterate(v).map_err(|_| JsonErr::Unknown("unreadable tuple".into()))?;
             json_encode_at(&Value::tuple(items), opts, level, out, path)?;
+        }
+        Value::Enum(m)
+            if m.kind != value::EnumKind::Plain
+                && let Some(v) = &m.value =>
+        {
+            json_encode_at(v, opts, level, out, path)?;
+        }
+        Value::Object(o) if !value::is_placeholder(&o.class) && !o.custom => {
+            return Err(JsonErr::Raise(
+                "TypeError".into(),
+                format!("Object of type {} is not JSON serializable", v.type_name()),
+            ));
         }
         Value::Object(_) | Value::Enum(_) => {
             return Err(JsonErr::Unknown(format!(
@@ -3093,6 +3121,8 @@ fn url_object(class: &str, fields: Vec<(&str, Value)>) -> Value {
         eq: true,
         order: true,
         fields: fields.iter().map(|(k, _)| (*k).to_owned()).collect(),
+        unshown: Vec::new(),
+        uncompared: Vec::new(),
         attrs: Tracked::new(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
         unresolved: false,
         unknown: Default::default(),

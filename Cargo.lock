@@ -1122,6 +1122,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "flate2",
+ "foldhash",
  "jsonschema",
  "num-bigint 0.5.1",
  "num-integer",

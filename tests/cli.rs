@@ -14997,3 +14997,78 @@ fn pairs_of_versions_show_the_expected_outcomes() {
         }
     }
 }
+
+/// Every `tests/values/*.txt` file holds a small project (`=== file PATH`,
+/// NNN is 1 in the old version and 2 in the new one) and what CPython gives
+/// for calls of its functions in both (`=== values`, written by
+/// `scripts/values-expect.py`): Explore shows the same.
+#[test]
+fn values_are_those_of_cpython() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/values");
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    names.sort();
+    assert!(!names.is_empty());
+    let mut wrong = Vec::new();
+    for name in names {
+        let text = std::fs::read_to_string(&name).unwrap();
+        let (project, values) = text.split_once("=== values\n").unwrap();
+        let files: Vec<(&str, String, String)> = project
+            .split("=== file ")
+            .skip(1)
+            .map(|part| {
+                let (path, code) = part.split_once('\n').unwrap();
+                (path, code.replace("NNN", "1"), code.replace("NNN", "2"))
+            })
+            .collect();
+        let files: Vec<(&str, &str, &str)> = files
+            .iter()
+            .map(|(p, b, a)| (*p, b.as_str(), a.as_str()))
+            .collect();
+        let data = explore_files(&files);
+        let lines: Vec<&str> = values.lines().collect();
+        for call in lines.chunks(3) {
+            let (entry, args) = call[0].strip_suffix(')').unwrap().split_once('(').unwrap();
+            let e = exploration(&data, entry);
+            let shown: Vec<[String; 2]> = e["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| {
+                    c["inputs"]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .map(|v| v["repr"].as_str().unwrap())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                        == args
+                })
+                .map(|c| {
+                    ["before", "after"].map(|side| {
+                        let r = &c[side];
+                        match r["status"].as_str().unwrap() {
+                            "VALUE" => r["result"]["repr"].as_str().unwrap().to_owned(),
+                            "ERROR" => format!("raises {}", r["reason"].as_str().unwrap()),
+                            other => format!("{other}: {}", r["reason"]),
+                        }
+                    })
+                })
+                .collect();
+            let expected = [
+                call[1].strip_prefix("  before: ").unwrap().to_owned(),
+                call[2].strip_prefix("  after: ").unwrap().to_owned(),
+            ];
+            if shown.is_empty() || shown.iter().any(|s| *s != expected) {
+                wrong.push(format!(
+                    "{}: {}\n  expected {expected:?}\n  shown    {shown:?}",
+                    name.file_name().unwrap().display(),
+                    call[0]
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

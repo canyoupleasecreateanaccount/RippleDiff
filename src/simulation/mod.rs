@@ -17,8 +17,9 @@ pub mod explore;
 mod funcs;
 mod guard;
 
+use crate::fast::HashMap;
 use crate::languages::python::watch::Tracked;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -183,6 +184,8 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
                 eq: false,
                 order: false,
                 fields: Vec::new(),
+                unshown: Vec::new(),
+                uncompared: Vec::new(),
                 attrs: Tracked::new(attrs),
                 unresolved: true,
                 unknown: Default::default(),
@@ -547,6 +550,8 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
                 } else {
                     fields
                 },
+                unshown: def.unshown(),
+                uncompared: def.uncompared(),
                 attrs: Tracked::new(attrs),
                 unresolved: false,
                 unknown: Default::default(),
@@ -742,7 +747,7 @@ fn run_side_unguarded(
         _ => None,
     };
     let mut diagnostics = Vec::new();
-    let mut stubs: HashMap<String, Value> = HashMap::new();
+    let mut stubs: HashMap<String, Value> = HashMap::default();
     for (k, v) in stubs_map {
         match resolve(snap, &v) {
             Ok(v) => {
@@ -1049,11 +1054,15 @@ fn run_side_unguarded(
         })
         .collect();
     // Nodes of entered functions that produced no value.
-    let seen: BTreeSet<&str> = out.cells.iter().map(|c| c.id.as_str()).collect();
-    for (id, n) in out.entered.keys().flat_map(|f| snap.flow().nodes_of(f)) {
-        if detail == Detail::Summary {
-            break;
-        }
+    let (seen, entered): (BTreeSet<&str>, Vec<&String>) = if detail == Detail::Summary {
+        Default::default()
+    } else {
+        (
+            out.cells.iter().map(|c| c.id.as_str()).collect(),
+            out.entered.keys().collect(),
+        )
+    };
+    for (id, n) in entered.into_iter().flat_map(|f| snap.flow().nodes_of(f)) {
         let Some(blocked) = out.entered.get(&n.function) else {
             continue;
         };
@@ -1107,9 +1116,11 @@ fn run_side_unguarded(
             callee: s.callee.clone(),
             // The arguments are the run's own objects as it left them:
             // one too large to show is shown as unknown.
+            // Explore does not read them.
             args: s
                 .args
                 .iter()
+                .filter(|_| detail == Detail::Full)
                 .map(|a| {
                     a.as_ref()
                         .filter(|v| {
@@ -1348,8 +1359,11 @@ fn attr_difference(
                 }
             })
         };
-        let mut parts: Vec<String> = diffs
-            .iter()
+        // What both versions set says more than a new attribute.
+        let mut shown: Vec<&AttrDiff> = diffs.iter().collect();
+        shown.sort_by_key(|(_, x, y)| x.is_none() || y.is_none());
+        let mut parts: Vec<String> = shown
+            .into_iter()
             .take(3)
             .map(|(k, vx, vy)| {
                 // Two objects that print alike (`<pkg.Client object>`): the
@@ -1381,6 +1395,77 @@ fn attr_difference(
     format!("before {} vs after {}", typed(b).repr, typed(a).repr)
 }
 
+/// Whether `v` holds a function or an unknown attribute: such a part does
+/// not compare.
+fn in_part_opaque(v: &Value) -> bool {
+    holds_function(v) || crate::languages::python::value::holds_unknown_attr(v)
+}
+
+/// Whether two values of which some parts do not compare differ in a part
+/// both versions know: `(model, 1)` against `(model, 2)`, a list of other
+/// length, `None` against an object.
+fn surely_differ(b: &Value, a: &Value, depth: usize) -> bool {
+    use crate::languages::python::value::{
+        assigned_attrs, is_placeholder, same_but_added_attrs, same_known_parts,
+    };
+    if !in_part_opaque(b) && !in_part_opaque(a) {
+        return same_known_parts(b, a) == Some(false) && same_but_added_attrs(b, a) == Some(false);
+    }
+    // Too many items for the run: it stops, and this result is not used.
+    if depth > 8 || !crate::languages::python::value::visit(1) {
+        return false;
+    }
+    let plain = |v: &Value| {
+        matches!(
+            v,
+            Value::None
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::Str(_)
+                | Value::Bytes(_)
+                | Value::List(_)
+                | Value::Tuple(_)
+                | Value::Dict(_)
+        )
+    };
+    let seq = |x: &[Value], y: &[Value]| {
+        x.len() != y.len() || x.iter().zip(y).any(|(p, q)| surely_differ(p, q, depth + 1))
+    };
+    match (b, a) {
+        (Value::List(x), Value::List(y)) if x.kind == y.kind => seq(&x.borrow(), &y.borrow()),
+        (Value::Tuple(x), Value::Tuple(y)) => seq(x, y),
+        (Value::Dict(x), Value::Dict(y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            let named = |d: &[(Value, Value)]| {
+                d.iter()
+                    .all(|(k, _)| matches!(k, Value::Str(_) | Value::Int(_)))
+            };
+            named(&x)
+                && named(&y)
+                && (x.len() != y.len()
+                    || x.iter().any(|(k, p)| match y.iter().find(|(n, _)| n == k) {
+                        Some((_, q)) => surely_differ(p, q, depth + 1),
+                        None => true,
+                    }))
+        }
+        (Value::Object(x), Value::Object(y)) if x.class == y.class && !is_placeholder(&x.class) => {
+            let (x, y) = (assigned_attrs(x), assigned_attrs(y));
+            x.iter().any(|(k, p)| {
+                y.iter()
+                    .find(|(n, _)| n == k)
+                    .is_some_and(|(_, q)| surely_differ(p, q, depth + 1))
+            })
+        }
+        (Value::Func(_), other) | (other, Value::Func(_)) => plain(other),
+        // An object of the analyzed code against plain data.
+        (Value::Object(o), other) | (other, Value::Object(o)) => {
+            plain(other) && !is_placeholder(&o.class) && b.type_name() != a.type_name()
+        }
+        _ => plain(b) && plain(a) && b.type_name() != a.type_name(),
+    }
+}
+
 fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Comparison3, bool) {
     match (b, a) {
         // Function objects compare by identity in Python: two versions'
@@ -1391,12 +1476,12 @@ fn compare(b: Option<(CellStatus, Val)>, a: Option<(CellStatus, Val)>) -> (Compa
             (Comparison3::NotComparable, false)
         }
         (Some((CellStatus::Value, Some(x))), Some((CellStatus::Value, Some(y)))) => (
-            if holds_function(&x)
-                || holds_function(&y)
-                || crate::languages::python::value::holds_unknown_attr(&x)
-                || crate::languages::python::value::holds_unknown_attr(&y)
-            {
-                Comparison3::NotComparable
+            if in_part_opaque(&x) || in_part_opaque(&y) {
+                if surely_differ(&x, &y, 0) {
+                    Comparison3::Different
+                } else {
+                    Comparison3::NotComparable
+                }
             } else {
                 // Values from outside the analyzed code are the same when
                 // they came from the same place; two different ones may or
@@ -1488,6 +1573,61 @@ fn run_with(
     )
 }
 
+/// The nodes of a function in the two versions, paired (one version alone
+/// when the other has no such function): the same for every case, and kept
+/// for the next ones.
+fn paired_nodes(
+    function: &str,
+    before: &crate::analysis::value::FlowGraph,
+    after: &crate::analysis::value::FlowGraph,
+) -> std::rc::Rc<Vec<NodePair>> {
+    /// Functions kept at a time.
+    const MAX_KEPT: usize = 4096;
+    type Kept = HashMap<(u64, u64), HashMap<String, std::rc::Rc<Vec<NodePair>>>>;
+    thread_local! {
+        static KEPT: std::cell::RefCell<Kept> = std::cell::RefCell::default();
+    }
+    let key = (before.serial(), after.serial());
+    if let Some(p) = KEPT.with(|k| k.borrow().get(&key)?.get(function).cloned()) {
+        return p;
+    }
+    let mut pairs: Vec<NodePair> = Vec::new();
+    let in_b = before.functions.contains(function);
+    if in_b && after.functions.contains(function) {
+        for m in diff::align_flow(function, before, after) {
+            let label = m
+                .after_id
+                .as_ref()
+                .and_then(|i| after.nodes.get(i))
+                .or_else(|| m.before_id.as_ref().and_then(|i| before.nodes.get(i)))
+                .map(|n| n.label.clone())
+                .unwrap_or_default();
+            pairs.push((function.to_owned(), m.kind, label, m.before_id, m.after_id));
+        }
+    } else {
+        let g = if in_b { before } else { after };
+        for (id, n) in g.nodes_of(function) {
+            let (bi, ai) = if in_b {
+                (Some(id.clone()), None)
+            } else {
+                (None, Some(id.clone()))
+            };
+            pairs.push((function.to_owned(), n.kind, n.label.clone(), bi, ai));
+        }
+    }
+    let pairs = std::rc::Rc::new(pairs);
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.get(&key).is_none_or(|m| m.len() >= MAX_KEPT) {
+            k.clear();
+        }
+        k.entry(key)
+            .or_default()
+            .insert(function.to_owned(), pairs.clone());
+    });
+    pairs
+}
+
 /// The scenario run from its two sides: cells paired by node and compared.
 fn paired(
     spec: &ScenarioSpec,
@@ -1500,48 +1640,17 @@ fn paired(
     let shown = |v: &Value| (detail == Detail::Full).then(|| typed(v));
     // Pair nodes of every function entered on either side.
     let functions: BTreeSet<&String> = b.entered.keys().chain(a.entered.keys()).collect();
-    let mut pairs: Vec<NodePair> = Vec::new();
+    let mut pairs: Vec<std::rc::Rc<Vec<NodePair>>> = Vec::new();
     for f in functions {
-        let in_b = before.flow().functions.contains(f);
-        let in_a = after.flow().functions.contains(f);
-        if in_b && in_a {
-            for m in diff::align_flow(f, before.flow(), after.flow()) {
-                let label = m
-                    .after_id
-                    .as_ref()
-                    .and_then(|i| after.flow().nodes.get(i))
-                    .or_else(|| {
-                        m.before_id
-                            .as_ref()
-                            .and_then(|i| before.flow().nodes.get(i))
-                    })
-                    .map(|n| n.label.clone())
-                    .unwrap_or_default();
-                pairs.push((f.clone(), m.kind, label, m.before_id, m.after_id));
-            }
-        } else {
-            let (g, is_b) = if in_b {
-                (before.flow(), true)
-            } else {
-                (after.flow(), false)
-            };
-            for (id, n) in g.nodes_of(f) {
-                let (bi, ai) = if is_b {
-                    (Some(id.clone()), None)
-                } else {
-                    (None, Some(id.clone()))
-                };
-                pairs.push((f.clone(), n.kind, n.label.clone(), bi, ai));
-            }
-        }
+        pairs.push(paired_nodes(f, before.flow(), after.flow()));
     }
-    let by_id = |cells: &[eval::Cell]| -> HashMap<String, Vec<eval::Cell>> {
-        let mut m: HashMap<String, Vec<eval::Cell>> = HashMap::new();
-        for c in cells {
+    let by_id = |cells: &'_ [eval::Cell]| -> HashMap<String, Vec<usize>> {
+        let mut m: HashMap<String, Vec<usize>> = HashMap::default();
+        for (i, c) in cells.iter().enumerate() {
             match m.get_mut(c.id.as_str()) {
-                Some(v) => v.push(c.clone()),
+                Some(v) => v.push(i),
                 None => {
-                    m.insert(c.id.clone(), vec![c.clone()]);
+                    m.insert(c.id.clone(), vec![i]);
                 }
             }
         }
@@ -1549,21 +1658,22 @@ fn paired(
     };
     let (bm, am) = (by_id(&b.raw), by_id(&a.raw));
     let mut comparisons = Vec::new();
-    for (function, kind, label, bid, aid) in pairs {
+    for (function, kind, label, bid, aid) in pairs.iter().flat_map(|p| p.iter()) {
+        let kind = *kind;
         let bc: Vec<&eval::Cell> = bid
             .as_ref()
             .and_then(|i| bm.get(i))
-            .map(|v| v.iter().collect())
+            .map(|v| v.iter().map(|&i| &b.raw[i]).collect())
             .unwrap_or_default();
         let ac: Vec<&eval::Cell> = aid
             .as_ref()
             .and_then(|i| am.get(i))
-            .map(|v| v.iter().collect())
+            .map(|v| v.iter().map(|&i| &a.raw[i]).collect())
             .unwrap_or_default();
         let n = bc.len().max(ac.len()).max(1);
         for k in 0..n {
-            let sb = state_of(&bc, k, bid.is_some(), b.entered.get(&function));
-            let sa = state_of(&ac, k, aid.is_some(), a.entered.get(&function));
+            let sb = state_of(&bc, k, bid.is_some(), b.entered.get(function));
+            let sa = state_of(&ac, k, aid.is_some(), a.entered.get(function));
             if sb.is_none() && sa.is_none() {
                 continue;
             }
@@ -1762,9 +1872,12 @@ fn paired(
             }
         }
     }
+    // What a scenario says about its stubs and defaults; Explore shows them
+    // its own way.
+    let full = detail == Detail::Full;
     let used = |s: &SideOutcome| -> BTreeMap<String, Vec<String>> {
         let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for c in &s.run.stub_calls {
+        for c in s.run.stub_calls.iter().filter(|_| full) {
             let args = c
                 .args
                 .iter()
@@ -1821,7 +1934,7 @@ fn paired(
             .run
             .bindings
             .iter()
-            .filter(|x| x.provenance == Provenance::Default)
+            .filter(|x| full && x.provenance == Provenance::Default)
         {
             if let Some(v) = &bnd.value {
                 assumptions.push(format!(
@@ -1831,15 +1944,20 @@ fn paired(
             }
         }
     }
-    let canonical = serde_json::to_string(&serde_json::json!({
-        "entry": spec.entry, "id": spec.id, "inputs": spec.inputs, "inputs_after": spec.inputs_after,
-        "inputs_before": spec.inputs_before, "stubs": spec.stubs, "stubs_after": spec.stubs_after, "stubs_before": spec.stubs_before,
-        "limits": {"max_depth": spec.limits.max_depth, "max_steps": spec.limits.max_steps},
-    }))?;
+    // Of the report of a scenario; Explore does not read it.
+    let input_digest = if detail == Detail::Summary {
+        String::new()
+    } else {
+        fnv1a(&serde_json::to_string(&serde_json::json!({
+            "entry": spec.entry, "id": spec.id, "inputs": spec.inputs, "inputs_after": spec.inputs_after,
+            "inputs_before": spec.inputs_before, "stubs": spec.stubs, "stubs_after": spec.stubs_after, "stubs_before": spec.stubs_before,
+            "limits": {"max_depth": spec.limits.max_depth, "max_steps": spec.limits.max_steps},
+        }))?)
+    };
     Ok(ScenarioRun {
         scenario_id: spec.id.clone(),
         entry: spec.entry.clone(),
-        input_digest: fnv1a(&canonical),
+        input_digest,
         before: b.run,
         after: a.run,
         result: ResultComparison {

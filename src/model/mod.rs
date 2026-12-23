@@ -901,6 +901,15 @@ pub struct ExploreCounts {
     pub external: u32,
 }
 
+/// Which combination of values a case ran on, whether a question held it up
+/// and whether it counts as `same`.
+#[derive(Debug, Clone, Copy)]
+pub struct RanCase {
+    pub combination: usize,
+    pub open: bool,
+    pub same: bool,
+}
+
 /// Automatically generated scenarios for one entry function.
 #[derive(Serialize, Debug, Clone)]
 pub struct Exploration {
@@ -917,6 +926,11 @@ pub struct Exploration {
     /// case.
     #[serde(skip)]
     pub open_questions: bool,
+    /// How each of `cases` came about, while the rounds of the entry run:
+    /// the round that answers the open questions takes the other cases
+    /// over as they are.
+    #[serde(skip)]
+    pub ran: Vec<RanCase>,
     /// What is known about the entry besides its cases: what new code
     /// raises, the old and new values of names a module- or class-level
     /// change sets and the functions that read them, what a changed test
@@ -937,6 +951,7 @@ impl Exploration {
             skipped: Some(reason),
             new_code: false,
             open_questions: false,
+            ran: Vec::new(),
             notes: Vec::new(),
             dimensions: Vec::new(),
             combinations: 0,

@@ -1,0 +1,139 @@
+Defaults that read constants of the class body, the module and base classes;
+flags of field(); default factories; docstrings.
+=== file m.py
+from dataclasses import dataclass, field
+from typing import Any, Optional, Set
+
+RATE = 2
+STEP = 5
+
+
+@dataclass
+class TypeData:
+    K_INT = 1 << 0
+    K_PTR = 1 << 1
+    K_ANY = K_INT | K_PTR
+
+    kind: int = K_ANY
+    likely: int = K_ANY + 1
+    names: tuple = (K_INT, K_PTR)
+
+
+def constants(n):
+    d = TypeData(n)
+    return d.kind, d.likely, d.names, TypeData().kind + NNN
+
+
+@dataclass
+class A:
+    RATE: int = RATE
+    twice: int = RATE + STEP
+    STEP = 100
+    more: int = STEP
+    size: int = field(default=STEP * 2)
+    last: int = more + 1
+
+
+@dataclass
+class B(A):
+    STEP = 7
+    b: int = STEP
+
+
+def bases(n):
+    a, b = A(), B()
+    return a.RATE, a.twice, a.more, a.size, a.last, b.b, b.last, b.size, A.more, A.RATE, n + NNN
+
+
+@dataclass
+class Node:
+    value: Any
+    text: str = field(default="", compare=False)
+    ns: Any = field(default=None, compare=False, repr=False)
+    n: int = field(default=3, repr=False)
+
+
+def flags(n):
+    same = Node(n, "a") == Node(n, "b", 4)
+    other = Node(n, n=1) == Node(n, n=2)
+    return same, other, repr(Node(n, "a", 5)), n + NNN
+
+
+@dataclass(eq=False)
+class T:
+    K_ANY = 7
+    kind: int = K_ANY
+    ptr: Optional["Ty"] = None
+    seen: Set[int] = field(default_factory=set)
+
+
+@dataclass(eq=False, repr=False)
+class Ty:
+    _data: T
+
+    def data(self):
+        return self._data
+
+    @staticmethod
+    def any():
+        return Ty(T())
+
+    @staticmethod
+    def of(n):
+        return Ty(T(kind=n))
+
+
+@dataclass(frozen=True)
+class Lit:
+    value: int
+    type: Ty = field(compare=False, default_factory=Ty.any)
+
+
+def factories(n):
+    a = Ty.of(n)
+    a.data().seen |= {n}
+    return Lit(n).type.data().kind + NNN, len(a.data().seen), Lit(n) == Lit(n)
+
+
+@dataclass
+class Lists:
+    a: frozenset = field(default_factory=frozenset)
+    b: list = field(default_factory=lambda: [NNN])
+
+
+def lambdas(n):
+    return Lists(), n
+
+
+class Doc:
+    """Doc of it."""
+
+    def m(self):
+        """M doc."""
+
+
+class NoDoc(Doc):
+    pass
+
+
+def about(n):
+    return Doc().__doc__, NoDoc().__doc__, Doc.__doc__, Doc().m.__doc__, n + NNN
+=== values
+m.constants(1)
+  before: (1, 4, (1, 2), 4)
+  after: (1, 4, (1, 2), 5)
+m.bases(1)
+  before: (2, 7, 100, 200, 101, 7, 101, 200, 100, 2, 2)
+  after: (2, 7, 100, 200, 101, 7, 101, 200, 100, 2, 3)
+m.flags(1)
+  before: (True, False, "Node(value=1, text='a')", 2)
+  after: (True, False, "Node(value=1, text='a')", 3)
+m.factories(1)
+  before: (8, 1, True)
+  after: (9, 1, True)
+m.lambdas(1)
+  before: (Lists(a=frozenset(), b=[1]), 1)
+  after: (Lists(a=frozenset(), b=[2]), 1)
+m.about(1)
+  before: ('Doc of it.', None, 'Doc of it.', 'M doc.', 2)
+  after: ('Doc of it.', None, 'Doc of it.', 'M doc.', 3)

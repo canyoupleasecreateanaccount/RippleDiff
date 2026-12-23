@@ -12,6 +12,12 @@ complete report still leaves out (changelog, 0.9.0):
 - A function of a module's own code that writes a changed value into its
   argument (`F = lambda d, v: d.update(v=v)` at module level, given to
   other code) is not followed, and the report does not say so.
+- An operator on an object whose class only code outside the repository
+  passes on: with `rule = functools.partial(pick, 1)(Rule())` the method
+  `__eq__` that `rule == changed` calls is not in the report (what the
+  operator gives is followed). Calls by name (`rule.apply(changed)`) are
+  looked up by where the object came from; operators are only what PyCG
+  finds. Found by the flow fuzzer, one program in 600.
 - `hash(x)` and `x` as a key of a dict or an item of a set are not calls of
   `__hash__` and `__eq__` in the call graph.
 - What a class of other code does with the values `super().__init__(v)`
@@ -56,7 +62,7 @@ complete report still leaves out (changelog, 0.9.0):
 
 ## From the work on UNKNOWN cases
 
-150 pilot commits with many UNKNOWN cases went from 34,875 to 19,587 of
+150 pilot commits with many UNKNOWN cases went from 31,954 to 17,365 of
 them (changelog, 0.9.0). No single cause is large any more: most of
 what is left is by design (results that hold values from outside
 computed from code that changed, versions that ask about different
@@ -71,8 +77,12 @@ small gaps:
   `BaseModel`) and an ordinary method that changed: the base may use
   every method of the class, so a result that holds such an object is
   UNKNOWN (ollama-python's models, 519 cases).
-- Metaclasses and classes whose base is `type` (h11's `_SentinelBase`,
-  haiku's `_LayerStack`, girder, keyring).
+- Metaclasses with `__new__` and classes made by calling `type` (h11's
+  `_SentinelBase`, girder, keyring); luigi's `Register` keeps the state of
+  its base outside.
+- A class with a constant bound twice in its body and used as a default
+  (`K = 1; a: int = K; K = 2`), two classes of one name in a function,
+  `Enum.__dict__`.
 - `bytearray` (gunicorn's ASGI parsers), `globals()`, `eval()`, `exec`,
   `type(name, bases, dict)`, codecs such as `punycode`.
 - A class inside the body of a class defined in a function (cachetools,

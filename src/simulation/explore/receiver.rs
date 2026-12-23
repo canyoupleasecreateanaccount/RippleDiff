@@ -119,6 +119,8 @@ pub(super) fn field_samples(
             eq: false,
             order: false,
             fields: Vec::new(),
+            unshown: Vec::new(),
+            uncompared: Vec::new(),
             attrs: Tracked::new(dimensions.keys().cloned().zip(values).collect()),
             unresolved: true,
             unknown: Default::default(),

@@ -19,8 +19,9 @@
 //!
 //! Every observed value is recorded under the flow node id of ADR 0003.
 
+use crate::fast::{HashMap, HashSet};
 use crate::languages::python::watch::Tracked;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Number, Operator, Stmt, UnaryOp};
@@ -80,14 +81,40 @@ pub trait SimEnv {
 /// of the time Explore took on some repositories.
 #[derive(Default)]
 pub struct SharedLookups {
-    paths: RwLock<HashMap<(String, u32, u32, u8), String>>,
+    paths: RwLock<HashMap<String, PathsOf>>,
+    /// What the bodies of functions say, by symbol and place.
+    bodies: RwLock<HashMap<String, HashMap<u32, std::sync::Arc<BodyFacts>>>>,
     names: RwLock<HashMap<String, String>>,
+}
+
+/// Paths of the nodes of one function, by their range and the kind asked.
+type PathsOf = HashMap<(u32, u32, u8), String>;
+/// The names a function binds.
+type LocalNames = std::sync::Arc<HashSet<String>>;
+
+/// What a function's body says, found once per snapshot: each call needs it.
+struct BodyFacts {
+    locals: LocalNames,
+    globals: LocalNames,
+    nonlocals: LocalNames,
+    generator: bool,
+}
+
+impl BodyFacts {
+    fn of(def: &ast::StmtFunctionDef) -> Self {
+        BodyFacts {
+            locals: std::sync::Arc::new(local_names(def)),
+            globals: std::sync::Arc::new(declared_globals(&def.body)),
+            nonlocals: std::sync::Arc::new(declared_nonlocals(&def.body)),
+            generator: is_generator(&def.body),
+        }
+    }
 }
 
 /// Names each module binds (`module_bindings`), by module path, for the
 /// runs on one snapshot.
 pub type ModuleBindings =
-    std::sync::Mutex<HashMap<String, Option<std::sync::Arc<std::collections::HashSet<String>>>>>;
+    std::sync::Mutex<HashMap<String, Option<std::sync::Arc<HashSet<String>>>>>;
 
 /// Builtins and methods the evaluator computes itself (never stubbed by
 /// exploration or suggested as stubs in the report).
@@ -96,6 +123,7 @@ pub const SIMULATED_CALLS: &[&str] = &[
     "<builtin>.max",
     "<builtin>.abs",
     "<builtin>.len",
+    "<builtin>.dir",
     "<builtin>.str",
     "<builtin>.int",
     "<builtin>.float",
@@ -316,18 +344,20 @@ struct Frame<'a> {
     module: &'a ParsedModule,
     module_name: String,
     /// Names assigned anywhere in the function (Python makes them local).
-    locals: std::collections::HashSet<String>,
+    locals: LocalNames,
     /// Names bound by `import` statements inside the function.
     imports: HashMap<String, String>,
     /// The exception an `except` block is handling (for a bare `raise`),
     /// with the object it bound to its `as` name.
     handling: Option<(String, String, Val)>,
     env: HashMap<String, Val>,
+    /// Names that hold `super()` of this method (`parent = super()`).
+    supers: HashSet<String>,
     blocked: Option<String>,
     /// The statement being run (the innermost one when the frame stops).
     current_stmt: Option<TextRange>,
     /// Names the function declares `global`: they live in the module.
-    globals: std::collections::HashSet<String>,
+    globals: LocalNames,
     /// Variables shared with nested functions (closure cells), by name.
     cells: HashMap<String, usize>,
     /// A generator function's yielded items so far.
@@ -426,7 +456,7 @@ pub struct Interp<'s> {
     occurrences: HashMap<String, u32>,
     /// Why the most recent unknown value is unknown.
     reason: Option<String>,
-    path_cache: HashMap<(String, u32, u32, u8), String>,
+    path_cache: HashMap<String, PathsOf>,
     /// Assumptions the run relied on (for example untranslated gettext).
     notes: std::collections::BTreeSet<String>,
     /// The next `invoke` calls the `def` itself (not its decorated form).
@@ -461,7 +491,7 @@ pub struct Interp<'s> {
     decorated_objects: HashMap<String, Value>,
     /// Short names of the classes with a base class outside the analyzed
     /// code (built on first use).
-    outside_based: Option<std::collections::HashSet<String>>,
+    outside_based: Option<HashSet<String>>,
     external_log_full: bool,
     /// The objects `id()` was asked about, in order: the number of each.
     ids: Vec<Value>,
@@ -518,7 +548,7 @@ pub struct Interp<'s> {
     module_state: HashMap<String, Val>,
     /// Names of class attributes assigned during this run (`cls._instance
     /// = obj`); the values are in `module_state` under `Class.name`.
-    class_stores: std::collections::HashSet<String>,
+    class_stores: HashSet<String>,
     /// Classes defined inside functions that this run defined, with the
     /// variables around them, which their methods read.
     local_classes: HashMap<String, Vec<(String, Val)>>,
@@ -529,7 +559,7 @@ pub struct Interp<'s> {
     /// Why a module name computed from its expression is unknown.
     module_reasons: HashMap<String, String>,
     /// Module names whose expression is being computed (cycle guard).
-    module_init: std::collections::HashSet<String>,
+    module_init: HashSet<String>,
     /// What a module name is bound to once its module is imported, where
     /// conditions of the import choose among definitions
     /// (`Interp::target_at_import`).
@@ -542,6 +572,8 @@ pub struct Interp<'s> {
     /// Names being looked up through the modules they are imported from
     /// (`find_name`).
     finding: Vec<String>,
+    /// Module names found not to be assigned in the branches of an `if`.
+    unconditional: HashSet<String>,
     /// Where a function only reads the value of an expression, by function
     /// (see `ReadSlots`).
     read_slots: HashMap<String, std::rc::Rc<ReadSlots>>,
@@ -551,7 +583,7 @@ pub struct Interp<'s> {
     loop_spread: bool,
     /// Names each module binds at its top level (None: it may bind names
     /// dynamically), by module path.
-    module_names: HashMap<String, Option<std::sync::Arc<std::collections::HashSet<String>>>>,
+    module_names: HashMap<String, Option<std::sync::Arc<HashSet<String>>>>,
     /// Closure cells of this run.
     cell_store: Vec<Val>,
     /// Whether each cell was ever assigned (an unknown value is still bound).
@@ -604,24 +636,69 @@ pub fn literal_default(expr: &Expr) -> Option<Value> {
     literal(expr)
 }
 
+/// How the reason goes of a nested entry its enclosing function did not
+/// come to.
+pub const NOT_DEFINED: &str = "which stopped before defining";
+
+/// The function `symbol` is defined inside, as its name says. A
+/// package may have a function (`main` in `pip/_internal/__init__.py`) and a
+/// module (`pip/_internal/main.py`) of one name: a function of the module is
+/// not nested in that function.
+pub fn enclosing_function(env: &dyn SimEnv, symbol: &str) -> Option<String> {
+    let (owner, _) = symbol.rsplit_once('.')?;
+    env.function(owner)?;
+    let (def, _, _) = env.function(symbol)?;
+    if env.module_of(owner) != env.module_of(symbol) {
+        return None;
+    }
+    // `g.h#2` may be in `g` or in `g#2`: names are numbered on their own.
+    std::iter::once(owner.to_owned())
+        .chain((2..).map(|n| format!("{owner}#{n}")))
+        .map_while(|o| env.function(&o).map(|(outer, _, _)| (o, outer.range)))
+        .find_map(|(o, range)| range.contains_range(def.range).then_some(o))
+}
+
 impl<'s> Interp<'s> {
     /// For an entry defined directly in a module-level function, run that
     /// function until the entry's `def` (parameters at their literal
     /// defaults, or values from outside) and give the closure it made.
     /// `None` when the entry is not such a function.
     fn enclosing_scope(&mut self, entry: &str) -> Option<Result<Vec<(String, Val)>, String>> {
-        let (owner, name) = entry.rsplit_once('.')?;
-        let (def, _, _) = self.snap.function(owner)?;
-        if self.snap.is_method(owner) || self.snap.is_method(entry) {
-            return None;
-        }
-        // Only one level: the owner itself is not nested.
-        if owner
-            .rsplit_once('.')
-            .is_some_and(|(o, _)| self.snap.function(o).is_some())
+        let (_, name) = entry.rsplit_once('.')?;
+        let owner = &enclosing_function(self.snap, entry)?;
+        if self.snap.is_method(owner)
+            || self.snap.is_method(entry)
+            // Only one level: the owner itself is not nested.
+            || enclosing_function(self.snap, owner).is_some()
         {
             return None;
         }
+        let first = self.run_enclosing(entry, owner, false);
+        let why = match first {
+            Ok(captured) => return Some(Ok(captured)),
+            // With parameters of its own kind the function took another
+            // way (`if isinstance(f, Stateful): def apply(...) ... elif`):
+            // with ones from outside, the way is a question.
+            Err(None) => match self.run_enclosing(entry, owner, true) {
+                Ok(captured) => return Some(Ok(captured)),
+                Err(why) => why.unwrap_or_else(|| "did not run it".into()),
+            },
+            Err(Some(why)) => why,
+        };
+        Some(Err(format!(
+            "{entry} is defined inside {owner}, {NOT_DEFINED} {name} ({why})"
+        )))
+    }
+
+    /// Run `owner` until it defines `entry` and give the closure made, or
+    /// why it stopped: `None` when it ran and did not come there.
+    fn run_enclosing(
+        &mut self,
+        entry: &str,
+        owner: &str,
+        outside: bool,
+    ) -> Result<Vec<(String, Val)>, Option<String>> {
+        let (def, _, _) = self.snap.function(owner).ok_or(None)?;
         let p = &def.parameters;
         let mut params = Vec::new();
         for pd in p
@@ -635,6 +712,7 @@ impl<'s> Interp<'s> {
                 Some(v) => v,
                 None => match self.default_instance(owner, pd.parameter.annotation.as_deref()) {
                     Some(v) => v,
+                    None if outside => value::external_object(&pname),
                     None => value::synthesized_object(&pname, Vec::new()),
                 },
             };
@@ -650,16 +728,13 @@ impl<'s> Interp<'s> {
         self.capture_def = None;
         (self.reason, self.first_cause) = saved;
         if let Some(captured) = self.captured_def.take() {
-            return Some(Ok(captured));
+            return Ok(captured);
         }
-        let why = match ran {
-            Err(Abort::Raise { exc, msg }) => format!("raised {exc}: {msg}"),
-            Err(Abort::Budget(m)) => m,
-            _ => "did not run it".into(),
-        };
-        Some(Err(format!(
-            "{entry} is defined inside {owner}, which stopped before defining {name} ({why})"
-        )))
+        Err(match ran {
+            Err(Abort::Raise { exc, msg }) => Some(format!("raised {exc}: {msg}")),
+            Err(Abort::Budget(m)) => Some(m),
+            _ => None,
+        })
     }
 
     /// Call `f`, a value the entry returned, with inputs by parameter name:
@@ -1131,12 +1206,7 @@ impl<'s> Interp<'s> {
     /// `run_jupyterlab` read `LabApp` as an unbound free variable). Reading
     /// them here records no unknown reason: the nested function may never
     /// run.
-    fn bind_imported(
-        &mut self,
-        f: &mut Frame<'s>,
-        free: &std::collections::HashSet<String>,
-        depth: usize,
-    ) {
+    fn bind_imported(&mut self, f: &mut Frame<'s>, free: &HashSet<String>, depth: usize) {
         let mut names: Vec<&String> = free
             .iter()
             .filter(|n| {
@@ -1168,7 +1238,7 @@ impl<'s> Interp<'s> {
     fn share_cells(
         &mut self,
         f: &mut Frame<'s>,
-        free: &std::collections::HashSet<String>,
+        free: &HashSet<String>,
         captured: &mut Vec<(String, Val)>,
     ) {
         for name in free {
@@ -1232,7 +1302,13 @@ impl<'s> Interp<'s> {
         let v = if obj.class == "object" && obj.args.is_empty() && obj.kwargs.is_empty() {
             Some(value::plain_object("object"))
         } else if let Some(class) = opaque_stdlib_class(&obj.class) {
-            Some(value::plain_object(class))
+            let v = value::plain_object(class);
+            if class == "logging.Logger"
+                && let (Value::Object(o), Some(super::enums::Lit::Str(n))) = (&v, obj.args.first())
+            {
+                o.set("name", Value::str(n));
+            }
+            Some(v)
         } else {
             let args: Vec<Val> = obj
                 .args
@@ -1460,6 +1536,9 @@ impl<'s> Interp<'s> {
         if qualified && self.snap.enums().modules.contains(full) {
             return Ok(Some(Some(Value::Module(full.into()))));
         }
+        if let Some(v) = self.conditional_value(full, depth)? {
+            return Ok(Some(v));
+        }
         // `config.PATH`, bound by code the run does not cover.
         if qualified && let Some(digest) = self.snap.enums().module_bound.get(full).cloned() {
             return Ok(Some(self.environment_name(full, &digest)));
@@ -1488,6 +1567,49 @@ impl<'s> Interp<'s> {
         self.import_time_value(full, module_name, short, module, expr, Vec::new(), depth)
     }
 
+    /// A module name assigned in the branches of an `if` or a `try`
+    /// (`if ISWINDOWS: ROOT = "C:" else: ROOT = "/"`): computed from what the
+    /// branch that runs at import gives it.
+    fn conditional_value(&mut self, full: &str, depth: usize) -> R<Option<Val>> {
+        let snap = self.snap;
+        if self.unconditional.contains(full) || self.finding.iter().any(|x| x == full) {
+            return Ok(None);
+        }
+        let Some((module_name, name)) = full.rsplit_once('.') else {
+            return Ok(None);
+        };
+        let Some(module) = snap.parsed_module(module_name) else {
+            return Ok(None);
+        };
+        let body = super::effective_body(&module.ast.body);
+        let mut value = None;
+        if body
+            .iter()
+            .any(|s| matches!(s, Stmt::If(_) | Stmt::Try(_)) && binds_at_import(s, name))
+        {
+            self.finding.push(full.to_owned());
+            let bound = self.bound_by(&body, module, module_name, name, depth);
+            self.finding.pop();
+            if let Some(Some(AtImport::Value(e))) = bound? {
+                let mut names = Vec::new();
+                collect_names(e, &mut names);
+                // Read as the module leaves them: only names it binds in
+                // one place are the same where this one is assigned.
+                let once = |n: &String| {
+                    n != name && body.iter().filter(|s| binds_at_import(s, n)).count() <= 1
+                };
+                if names.iter().all(once) {
+                    value = Some(e);
+                }
+            }
+        }
+        let Some(e) = value else {
+            self.unconditional.insert(full.to_owned());
+            return Ok(None);
+        };
+        self.import_time_value(full, module_name, name, module, e, Vec::new(), depth)
+    }
+
     /// A class-level name assigned from an expression (`_parse =
     /// re.compile(...)`), found in `class` or the nearest base that binds
     /// it, computed in its module's scope the first time a run reads it and
@@ -1504,6 +1626,60 @@ impl<'s> Interp<'s> {
         let r = self.class_expr_value_at_import(class, name, instance, depth);
         self.importing -= 1;
         r
+    }
+
+    /// The names of the body of class `owner` that `expr`, an expression
+    /// there, reads.
+    fn names_of_class(&mut self, owner: &str, expr: &Expr, depth: usize) -> R<Vec<(String, Val)>> {
+        use super::enums::FieldDefault;
+        let snap = self.snap;
+        let mut around: Vec<(String, Val)> = Vec::new();
+        let Some(rec) = snap.enums().record_def(owner) else {
+            return Ok(around);
+        };
+        let Some(module) = snap.parsed_module(&rec.module) else {
+            return Ok(around);
+        };
+        for n in super::enums::expr_names(expr) {
+            if !rec.body_names.contains(&n) || around.iter().any(|(k, _)| *k == n) {
+                continue;
+            }
+            match super::enums::name_in_body(&module.ast.body, &n, expr) {
+                super::enums::InBody::Later => continue,
+                super::enums::InBody::Once => {}
+                super::enums::InBody::Open => {
+                    around.push((n, None));
+                    continue;
+                }
+            }
+            let default = || rec.fields.iter().find(|f| f.name == n).map(|f| &f.default);
+            let v = match snap.enums().class_attr(owner, &n) {
+                Some(v) => Some(v),
+                None if rec.methods.contains_key(&n) => {
+                    Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                        symbol: format!("{owner}.{n}"),
+                        captured: Vec::new(),
+                        bound: None,
+                        raw: false,
+                        lambda: None,
+                        partial: Vec::new(),
+                        partial_kwargs: Vec::new(),
+                        attrs: Default::default(),
+                    })))
+                }
+                None if let Some(FieldDefault::Literal(l)) = default() => {
+                    Some(Value::from_json_lit(l))
+                }
+                None if let Some(FieldDefault::Expr { module, start, end }) = default() => {
+                    self.computed_default(owner, &n, module, *start, *end, depth + 1)?
+                }
+                None => self
+                    .class_expr_value_at_import(owner, &n, false, depth + 1)?
+                    .flatten(),
+            };
+            around.push((n, v));
+        }
+        Ok(around)
     }
 
     fn class_expr_value_at_import(
@@ -1536,32 +1712,7 @@ impl<'s> Interp<'s> {
             let Some(expr) = assigned_value(super::effective_body(&module.ast.body), range) else {
                 return Ok(None);
             };
-            // Names the class body bound before it.
-            let mut around = Vec::new();
-            for n in super::enums::expr_names(expr) {
-                if !rec.body_names.contains(&n) || around.iter().any(|(k, _)| *k == n) {
-                    continue;
-                }
-                let v = match snap.enums().class_attr(&owner, &n) {
-                    Some(v) => Some(v),
-                    None if rec.methods.contains_key(&n) => {
-                        Some(Value::Func(std::rc::Rc::new(value::FuncVal {
-                            symbol: format!("{owner}.{n}"),
-                            captured: Vec::new(),
-                            bound: None,
-                            raw: false,
-                            lambda: None,
-                            partial: Vec::new(),
-                            partial_kwargs: Vec::new(),
-                            attrs: Default::default(),
-                        })))
-                    }
-                    None => self
-                        .class_expr_value_at_import(&owner, &n, false, depth + 1)?
-                        .flatten(),
-                };
-                around.push((n, v));
-            }
+            let around = self.names_of_class(&owner, expr, depth)?;
             match self.import_time_value(&key, &rec.module, name, module, expr, around, depth)? {
                 Some(Some(held @ Value::Object(_))) => {
                     if self.set_name(&held, &owner, name, depth)? {
@@ -1611,14 +1762,15 @@ impl<'s> Interp<'s> {
             root: AnyNodeRef::from(&module.ast),
             module,
             module_name: module_name.to_owned(),
-            locals: around.iter().map(|(n, _)| n.clone()).collect(),
-            imports: HashMap::new(),
+            locals: std::sync::Arc::new(around.iter().map(|(n, _)| n.clone()).collect()),
+            imports: HashMap::default(),
             handling: None,
+            supers: Default::default(),
             env: around.into_iter().collect(),
             blocked: None,
             current_stmt: None,
             globals: Default::default(),
-            cells: HashMap::new(),
+            cells: HashMap::default(),
             yields: None,
             watch: None,
             cm: None,
@@ -1704,13 +1856,14 @@ impl<'s> Interp<'s> {
             module,
             module_name: module_name.to_owned(),
             locals: Default::default(),
-            imports: HashMap::new(),
+            imports: HashMap::default(),
             handling: None,
-            env: HashMap::new(),
+            supers: Default::default(),
+            env: HashMap::default(),
             blocked: None,
             current_stmt: None,
             globals: Default::default(),
-            cells: HashMap::new(),
+            cells: HashMap::default(),
             yields: None,
             watch: None,
             cm: None,
@@ -1783,13 +1936,14 @@ impl<'s> Interp<'s> {
             module,
             module_name: module_name.to_owned(),
             locals: Default::default(),
-            imports: HashMap::new(),
+            imports: HashMap::default(),
             handling: None,
-            env: HashMap::new(),
+            supers: Default::default(),
+            env: HashMap::default(),
             blocked: None,
             current_stmt: None,
             globals: Default::default(),
-            cells: HashMap::new(),
+            cells: HashMap::default(),
             yields: None,
             watch: None,
             cm: None,
@@ -1797,18 +1951,66 @@ impl<'s> Interp<'s> {
         self.eval(&mut frame, &lambda.body, depth + 1)
     }
 
-    /// The value of the default expression of the dataclass field `name`,
-    /// at a range of a module: computed once in a run, as when the class
-    /// is defined.
+    /// `Class.name` for a field of a dataclass: its default.
+    fn field_of_class(&mut self, class: &str, name: &str, depth: usize) -> R<Option<Val>> {
+        use super::enums::{FieldDefault, RecordKind};
+        let snap = self.snap;
+        let rec = snap.enums().record_def(class);
+        let Some(rec) = rec.filter(|r| {
+            r.kind == RecordKind::Dataclass && !r.attrs && !r.slots && r.opaque.is_none()
+        }) else {
+            return Ok(None);
+        };
+        Ok(match rec.fields.iter().find(|f| f.name == name) {
+            Some(f) => match &f.default {
+                FieldDefault::Literal(l)
+                    if !matches!(
+                        l,
+                        super::enums::Lit::List(_)
+                            | super::enums::Lit::Dict(_)
+                            | super::enums::Lit::Set(..)
+                    ) =>
+                {
+                    Some(Some(Value::from_json_lit(l)))
+                }
+                FieldDefault::Expr { module, start, end } => {
+                    Some(self.computed_default(class, name, module, *start, *end, depth)?)
+                }
+                _ => None,
+            },
+            None => None,
+        })
+    }
+
+    /// The value of the default expression of the field `name` of dataclass
+    /// `class`, at a range of a module: computed once in a run, as when the
+    /// class is defined.
     fn computed_default(
         &mut self,
+        class: &str,
         name: &str,
         module_name: &str,
         start: u32,
         end: u32,
         depth: usize,
     ) -> R<Val> {
-        let v = self.class_value(name, module_name, start, end, depth)?;
+        // The class whose body has the field: `class` or a base.
+        let here = |c: &&str| {
+            let rec = self.snap.enums().record_def(c);
+            rec.is_some_and(|r| {
+                r.body_names.contains(name)
+                    && r.fields.iter().any(|f| {
+                        f.name == name
+                            && matches!(&f.default, super::enums::FieldDefault::Expr { module, start: s, .. }
+                                if module == module_name && *s == start)
+                    })
+            })
+        };
+        let bases = self.snap.enums().record_def(class).into_iter();
+        let mut classes =
+            std::iter::once(class).chain(bases.flat_map(|r| r.bases.iter().map(String::as_str)));
+        let owner = classes.find(here).map(str::to_owned);
+        let v = self.class_value(name, module_name, start, end, owner.as_deref(), depth)?;
         // `dataclass` refuses such a default when the class is defined.
         if matches!(
             v,
@@ -1820,13 +2022,14 @@ impl<'s> Interp<'s> {
     }
 
     /// The value of an expression in a class body, computed once in the
-    /// module of the class.
+    /// module of the class, with the names of the body of `class`.
     fn class_value(
         &mut self,
         name: &str,
         module_name: &str,
         start: u32,
         end: u32,
+        class: Option<&str>,
         depth: usize,
     ) -> R<Val> {
         let snap = self.snap;
@@ -1847,7 +2050,12 @@ impl<'s> Interp<'s> {
             return Ok(None);
         };
         self.importing += 1;
-        let r = self.import_time_value(&key, module_name, name, module, expr, Vec::new(), depth);
+        let around = match class {
+            Some(c) => self.names_of_class(c, expr, depth),
+            None => Ok(Vec::new()),
+        };
+        let r = around
+            .and_then(|a| self.import_time_value(&key, module_name, name, module, expr, a, depth));
         self.importing -= 1;
         Ok(r?.flatten())
     }
@@ -1871,7 +2079,7 @@ impl<'s> Interp<'s> {
                     .unwrap_or(&m.class),
                 m.name
             );
-            let v = self.class_value(&name, &module, start, end, depth)?;
+            let v = self.class_value(&name, &module, start, end, None, depth)?;
             // `IntEnum` and `StrEnum` convert the value they are given.
             let kept = match (&v, m.kind) {
                 (None, _) => return Ok(None),
@@ -2175,13 +2383,14 @@ impl<'s> Interp<'s> {
             module,
             module_name: f.module_name.clone(),
             locals: Default::default(),
-            imports: HashMap::new(),
+            imports: HashMap::default(),
             handling: None,
-            env: HashMap::new(),
+            supers: Default::default(),
+            env: HashMap::default(),
             blocked: None,
             current_stmt: None,
             globals: Default::default(),
-            cells: HashMap::new(),
+            cells: HashMap::default(),
             yields: None,
             watch: None,
             cm: None,
@@ -2307,7 +2516,7 @@ impl<'s> Interp<'s> {
             stubs,
             made_answers: BTreeMap::new(),
             asked: {
-                let mut asked: HashMap<String, Vec<(String, Vec<u32>)>> = HashMap::new();
+                let mut asked: HashMap<String, Vec<(String, Vec<u32>)>> = HashMap::default();
                 for key in stubs.keys().filter(|k| k.starts_with('?')) {
                     let (family, counts) = question_family(key);
                     asked.entry(family).or_default().push((key.clone(), counts));
@@ -2324,30 +2533,30 @@ impl<'s> Interp<'s> {
             stub_calls: Vec::new(),
             assumed_at: None,
             entered: BTreeMap::new(),
-            occurrences: HashMap::new(),
+            occurrences: HashMap::default(),
             reason: None,
-            path_cache: HashMap::new(),
+            path_cache: HashMap::default(),
             notes: std::collections::BTreeSet::new(),
             raw_next: false,
             entry_next: None,
             pending_capture: None,
             depth_now: 0,
             unknown_calls: Vec::new(),
-            external_calls: HashMap::new(),
-            paths: HashMap::new(),
+            external_calls: HashMap::default(),
+            paths: HashMap::default(),
             external_origins: Vec::new(),
-            external_names: HashMap::new(),
+            external_names: HashMap::default(),
             external_log: Vec::new(),
-            inherited: HashMap::new(),
-            decorated_objects: HashMap::new(),
+            inherited: HashMap::default(),
+            decorated_objects: HashMap::default(),
             outside_based: None,
             external_log_full: false,
             ids: Vec::new(),
             questions: Vec::new(),
-            family_members: HashMap::new(),
+            family_members: HashMap::default(),
             answered: Vec::new(),
             facts: Vec::new(),
-            known_equal: HashMap::new(),
+            known_equal: HashMap::default(),
             frame_blocked: false,
             consume_stack: Vec::new(),
             consumed_whole: None,
@@ -2361,18 +2570,19 @@ impl<'s> Interp<'s> {
             deferred_cms: Vec::new(),
             cm_pending: None,
             init_kept: false,
-            module_state: HashMap::new(),
+            module_state: HashMap::default(),
             class_stores: Default::default(),
-            local_classes: HashMap::new(),
-            call_defaults: HashMap::new(),
-            module_reasons: HashMap::new(),
+            local_classes: HashMap::default(),
+            call_defaults: HashMap::default(),
+            module_reasons: HashMap::default(),
             module_init: Default::default(),
-            import_bound: HashMap::new(),
+            import_bound: HashMap::default(),
             importing: 0,
             finding: Vec::new(),
-            read_slots: HashMap::new(),
+            unconditional: Default::default(),
+            read_slots: HashMap::default(),
             loop_spread: false,
-            module_names: HashMap::new(),
+            module_names: HashMap::default(),
             cell_store: Vec::new(),
             cell_bound: Vec::new(),
             cell_serials: Vec::new(),
@@ -3575,6 +3785,39 @@ impl<'s> Interp<'s> {
     /// `Model._meta`: an attribute a class of the analyzed code gets from a
     /// base class outside it, a value from outside that depends on the
     /// class (a metaclass may make it from what the class defines).
+    /// An attribute the class `class` itself does not have, looked up on its
+    /// metaclass: a method of the class, or an attribute all its classes
+    /// share (`_instances = {}`).
+    fn metaclass_attr(&mut self, class: &str, attr: &str, depth: usize) -> R<Option<Val>> {
+        let enums = self.snap.enums();
+        let Some(meta) = enums
+            .record_def(class)
+            .and_then(|d| d.metaclass.as_deref())
+            .filter(|_| !enums.class_binds(class, attr))
+        else {
+            return Ok(None);
+        };
+        if let Some((symbol, kind)) = enums.find_method(meta, attr) {
+            if !kind.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                symbol,
+                captured: Vec::new(),
+                bound: Some(Value::Class(class.into())),
+                raw: false,
+                lambda: None,
+                partial: Vec::new(),
+                partial_kwargs: Vec::new(),
+                attrs: Default::default(),
+            })))));
+        }
+        if !enums.class_binds(meta, attr) {
+            return Ok(None);
+        }
+        self.get_attribute(&Value::Class(meta.into()), attr, depth)
+    }
+
     fn inherited_class_attr(&mut self, class: &str, attr: &str) -> Option<Value> {
         let base = self.outside_base(class)?;
         let index = self.snap.enums();
@@ -5082,13 +5325,8 @@ impl<'s> Interp<'s> {
     }
 
     fn path(&mut self, f: &Frame<'s>, range: TextRange, tag: u8) -> String {
-        let key = (
-            f.symbol.clone(),
-            u32::from(range.start()),
-            u32::from(range.end()),
-            tag,
-        );
-        if let Some(p) = self.path_cache.get(&key) {
+        let key = (u32::from(range.start()), u32::from(range.end()), tag);
+        if let Some(p) = self.path_cache.get(&f.symbol).and_then(|m| m.get(&key)) {
             return p.clone();
         }
         let shared = self.snap.lookups();
@@ -5096,10 +5334,14 @@ impl<'s> Interp<'s> {
             s.paths
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
+                .get(&f.symbol)?
                 .get(&key)
                 .cloned()
         }) {
-            self.path_cache.insert(key, p.clone());
+            self.path_cache
+                .entry(f.symbol.clone())
+                .or_default()
+                .insert(key, p.clone());
             return p;
         }
         let p = match tag {
@@ -5115,10 +5357,41 @@ impl<'s> Interp<'s> {
             s.paths
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(key.clone(), p.clone());
+                .entry(f.symbol.clone())
+                .or_default()
+                .insert(key, p.clone());
         }
-        self.path_cache.insert(key, p.clone());
+        self.path_cache
+            .entry(f.symbol.clone())
+            .or_default()
+            .insert(key, p.clone());
         p
+    }
+
+    /// What the body of `def` says, found once per snapshot.
+    fn body_facts(&self, symbol: &str, def: &ast::StmtFunctionDef) -> std::sync::Arc<BodyFacts> {
+        let Some(shared) = self.snap.lookups() else {
+            return std::sync::Arc::new(BodyFacts::of(def));
+        };
+        let at = u32::from(def.range().start());
+        if let Some(facts) = shared
+            .bodies
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(symbol)
+            .and_then(|m| m.get(&at))
+        {
+            return facts.clone();
+        }
+        let facts = std::sync::Arc::new(BodyFacts::of(def));
+        shared
+            .bodies
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(symbol.to_owned())
+            .or_default()
+            .insert(at, facts.clone());
+        facts
     }
 
     fn id(&mut self, f: &Frame<'s>, tag: &str, range: TextRange, pred: u8) -> String {
@@ -5741,6 +6014,15 @@ impl<'s> Interp<'s> {
     /// `type(v)`: for a value whose class is not known, a value from
     /// outside of its own, the one `v.__class__` gives.
     fn type_value(&mut self, v: &Value) -> Val {
+        if let Value::Class(c) = v
+            && let Some(meta) = self
+                .snap
+                .enums()
+                .record_def(c)
+                .and_then(|d| d.metaclass.as_deref())
+        {
+            return Some(Value::Class(meta.into()));
+        }
         let Value::Object(o) = v else {
             return Some(Value::Class(class_of(v).into()));
         };
@@ -5805,6 +6087,35 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// `__doc__` of a class of the analyzed code: its docstring, `None` when
+    /// the class itself has none. One of more lines is a value of its own,
+    /// the same while the text is (Python 3.13 strips its indentation).
+    fn doc_of_class(&mut self, class: &str) -> Option<Val> {
+        let rec = self.snap.enums().record_def(class)?;
+        if rec.kind != super::enums::RecordKind::Plain || !rec.class_decorators.is_empty() {
+            return None;
+        }
+        let path = class.strip_prefix(&format!("{}.", rec.module))?;
+        let module = self.snap.parsed_module(&rec.module)?;
+        let mut body = super::effective_body(&module.ast.body);
+        for part in path.split('.') {
+            let mut named = body.iter().filter_map(|s| match s {
+                Stmt::ClassDef(c) if c.name.id.as_str() == part => Some(c),
+                _ => None,
+            });
+            let c = named.next().filter(|_| named.next().is_none())?;
+            body = c.body.iter().collect();
+        }
+        let text = match body.first() {
+            Some(Stmt::Expr(e)) if let Expr::StringLiteral(s) = &*e.value => s.value.to_str(),
+            _ => return Some(Some(Value::None)),
+        };
+        if !text.contains('\n') {
+            return Some(Some(Value::str(text)));
+        }
+        Some(self.environment_name(&format!("{class}.__doc__"), text))
+    }
+
     /// `__doc__` of a function value, when it is known: a docstring of one
     /// line or `None`. Python 3.13 strips the indentation of the other
     /// lines, so a longer one depends on the version.
@@ -5850,6 +6161,7 @@ impl<'s> Interp<'s> {
             && !value::is_placeholder(&o.class)
             && !o.unresolved
             && !o.has_unknown()
+            && o.named_after("").0.is_empty()
             && self
                 .snap
                 .enums()
@@ -5953,7 +6265,10 @@ impl<'s> Interp<'s> {
         !name.starts_with("__")
             && name != "mro"
             && index.record_def(c).is_some_and(|d| {
-                d.opaque.is_none() && !d.slots && d.kind != super::enums::RecordKind::NamedTuple
+                d.opaque.is_none()
+                    && !d.slots
+                    && d.metaclass.is_none()
+                    && d.kind != super::enums::RecordKind::NamedTuple
             })
             && self.outside_base(c).is_none()
             && !index.class_binds(c, name)
@@ -6001,6 +6316,9 @@ impl<'s> Interp<'s> {
                 }
             });
         }
+        if let Value::Class(c) = owner {
+            return self.class_dict(c, depth);
+        }
         if slots.only_read(at.range(), depth == 0)
             && let Some(d) = self.own_dict(owner)
         {
@@ -6012,11 +6330,182 @@ impl<'s> Interp<'s> {
         )))
     }
 
+    /// The body of a class of the analyzed code.
+    fn class_body(&self, class: &str) -> Option<&'s [Stmt]> {
+        let snap = self.snap;
+        let rec = snap.enums().record_def(class)?;
+        let path = class.strip_prefix(&format!("{}.", rec.module))?;
+        let module = snap.parsed_module(&rec.module)?;
+        let mut body = super::effective_body(&module.ast.body);
+        let mut found = None;
+        for part in path.split('.') {
+            let mut named = body.iter().filter_map(|s| match s {
+                Stmt::ClassDef(c) if c.name.id.as_str() == part => Some(c),
+                _ => None,
+            });
+            let c = named.next().filter(|_| named.next().is_none())?;
+            found = Some(c.body.as_slice());
+            body = c.body.iter().collect();
+        }
+        found
+    }
+
+    /// The names a class body binds, in order, when only plain statements
+    /// bind them.
+    fn class_body_names(&self, class: &str) -> Option<Vec<String>> {
+        let rec = self.snap.enums().record_def(class)?;
+        if rec.kind != super::enums::RecordKind::Plain
+            || !rec.class_decorators.is_empty()
+            || rec.opaque.is_some()
+            || rec.metaclass.is_some()
+        {
+            return None;
+        }
+        let mut names: Vec<String> = Vec::new();
+        let mut add = |n: &str| {
+            if !names.iter().any(|x| x == n) {
+                names.push(n.to_owned());
+            }
+        };
+        for s in self.class_body(class)? {
+            match s {
+                Stmt::FunctionDef(d) => add(d.name.id.as_str()),
+                Stmt::ClassDef(d) => add(d.name.id.as_str()),
+                Stmt::Assign(a) => {
+                    for t in &a.targets {
+                        let Expr::Name(n) = t else { return None };
+                        add(n.id.as_str());
+                    }
+                }
+                Stmt::AnnAssign(a) => {
+                    let Expr::Name(n) = &*a.target else {
+                        return None;
+                    };
+                    add("__annotations__");
+                    if a.value.is_some() {
+                        add(n.id.as_str());
+                    }
+                }
+                Stmt::Pass(_) => {}
+                Stmt::Expr(e)
+                    if matches!(&*e.value, Expr::StringLiteral(_) | Expr::EllipsisLiteral(_)) => {}
+                _ => return None,
+            }
+        }
+        if names.iter().any(|n| n == "__slots__") {
+            return None;
+        }
+        // A name mangled for the class (`__cache`).
+        let short = class.rsplit('.').next().unwrap_or(class);
+        for n in &mut names {
+            if n.starts_with("__") && !n.ends_with("__") {
+                *n = format!("_{}{n}", short.trim_start_matches('_'));
+            }
+        }
+        let stored = format!("{class}.");
+        let set_later = self.module_state.keys().any(|k| {
+            k.strip_prefix(&stored)
+                .is_some_and(|n| !n.contains('.') && !names.iter().any(|x| x == n))
+        });
+        (!set_later).then_some(names)
+    }
+
+    /// `Class.__dict__`: what the class body binds, with what Python adds.
+    fn class_dict(&mut self, class: &str, depth: usize) -> R<Val> {
+        let Some(names) = self.class_body_names(class) else {
+            return Ok(self.unknown(format!(
+                "attribute .__dict__ of class {class} is outside the simulation subset"
+            )));
+        };
+        let doc = self.doc_of_class(class);
+        let mut items = vec![(
+            Value::str("__module__"),
+            self.class_name_attr(class, "__module__")
+                .unwrap_or(Value::None),
+        )];
+        let of = Value::Class(class.into());
+        for name in names {
+            let plain = self
+                .snap
+                .enums()
+                .record_def(class)
+                .and_then(|r| r.methods.get(&name))
+                .is_none_or(String::is_empty);
+            // A `property` or `staticmethod` object, or a value that is not
+            // known: the run knows only that it is there.
+            let held = if plain && name != "__annotations__" {
+                self.get_attribute(&of, &name, depth)?.flatten()
+            } else {
+                None
+            };
+            let v = match held {
+                Some(v) => Some(v),
+                None => self.external_name(&format!("{class}.__dict__['{name}']")),
+            };
+            let Some(v) = v else { return Ok(None) };
+            items.push((Value::str(&name), v));
+        }
+        for name in ["__dict__", "__weakref__"] {
+            let Some(v) = self.external_name(&format!("{class}.__dict__['{name}']")) else {
+                return Ok(None);
+            };
+            items.push((Value::str(name), v));
+        }
+        items.push((Value::str("__doc__"), doc.flatten().unwrap_or(Value::None)));
+        Ok(Some(Value::dict(items)))
+    }
+
+    /// `dir(v)` of a class of the analyzed code or an object of one, as in
+    /// Python 3.12: sorted names. `None` when a base class or an attribute
+    /// is not known.
+    fn names_of(&self, v: &Value) -> Option<Vec<String>> {
+        let (class, own) = match v {
+            Value::Class(c) => (c.to_string(), Vec::new()),
+            Value::Object(o)
+                if !value::is_placeholder(&o.class)
+                    && !o.unresolved
+                    && o.named_after("").0.is_empty() =>
+            {
+                let mut own: Vec<String> = o
+                    .attrs
+                    .borrow()
+                    .iter()
+                    .filter(|(k, _)| !k.starts_with('('))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                own.extend(o.unknown.borrow().iter().map(|(k, _)| k.clone()));
+                (o.class.clone(), own)
+            }
+            _ => return None,
+        };
+        let rec = self.snap.enums().record_def(&class)?;
+        if rec.exception_base.is_some() || self.outside_base(&class).is_some() {
+            return None;
+        }
+        let mut names: std::collections::BTreeSet<String> = own.into_iter().collect();
+        for c in std::iter::once(class.as_str()).chain(rec.bases.iter().map(String::as_str)) {
+            names.extend(self.class_body_names(c)?);
+        }
+        names.extend(DIR_OF_OBJECT.iter().map(|n| (*n).to_owned()));
+        Some(names.into_iter().collect())
+    }
+
     /// `obj.__dict__` looked up by `key`: `Some(Some(v))` is the object's
     /// own attribute, `Some(None)` says it has none, `None` that this is
     /// not known (the reason is set).
     fn own_attr(&mut self, owner: &Value, key: &Value) -> Option<Option<Value>> {
         match (owner, key) {
+            (Value::Class(c), Value::Str(_)) => {
+                let Ok(Some(Value::Dict(d))) = self.class_dict(c, 1) else {
+                    return None;
+                };
+                let found = d
+                    .borrow()
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone());
+                Some(found)
+            }
             (Value::Object(o), Value::Str(name))
                 if o.kind == value::ObjectKind::Plain
                     && !value::is_placeholder(&o.class)
@@ -6142,6 +6631,42 @@ impl<'s> Interp<'s> {
     }
 
     /// `del o.name`: whether it finished.
+    /// Attribute `attr` of an object with attributes set under names from
+    /// outside the analyzed code (`for k, v in rows: setattr(self, k, v)`):
+    /// whether such a name is `attr` is a question. `None` when the object
+    /// has none, or none of them is and nothing else wrote the attribute.
+    fn named_outside(&mut self, o: &value::Object, attr: &str) -> R<Option<Val>> {
+        if value::is_placeholder(&o.class) || attr.starts_with("__") {
+            return Ok(None);
+        }
+        let (names, written) = o.named_after(attr);
+        if names.is_empty() {
+            return Ok(None);
+        }
+        // Data does not replace a method or a property of the class.
+        if self.snap.enums().find_method(&o.class, attr).is_some() {
+            return Ok(written.map(Some));
+        }
+        for (name, v) in names {
+            match self.external_compare(ast::CmpOp::Eq, &name, &Value::str(attr)) {
+                Flow::Value(b) if b.truthy() => {
+                    let class = &o.class;
+                    // What a descriptor would do with the value is not
+                    // followed.
+                    if self.snap.enums().class_expr(class, attr).is_some() {
+                        return Ok(Some(self.unknown(format!(
+                            "attribute .{attr} of the class, set under a name from outside the analyzed code"
+                        ))));
+                    }
+                    return Ok(Some(Some(v)));
+                }
+                Flow::Value(_) => {}
+                other => return Ok(Some(self.flow(other)?)),
+            }
+        }
+        Ok(written.map(Some))
+    }
+
     fn del_attr(&mut self, o: &std::rc::Rc<value::Object>, name: &str, depth: usize) -> R<bool> {
         if !value::is_placeholder(&o.class)
             && let Some((symbol, _)) = self.snap.enums().find_method(&o.class, "__delattr__")
@@ -6158,6 +6683,7 @@ impl<'s> Interp<'s> {
     fn remove_attr(&mut self, o: &std::rc::Rc<value::Object>, name: &str) -> R<bool> {
         if o.kind != value::ObjectKind::Plain
             || o.unresolved
+            || !o.named_after(name).0.is_empty()
             || self.snap.enums().find_method(&o.class, name).is_some()
             || self.snap.enums().class_expr(&o.class, name).is_some()
         {
@@ -6233,9 +6759,8 @@ impl<'s> Interp<'s> {
             return Ok(self.unknown(format!("no source for {symbol}")));
         };
         if captured.is_none()
-            && let Some((owner, _)) = symbol.rsplit_once('.')
-            && self.snap.function(owner).is_some()
             && !self.snap.is_method(symbol)
+            && enclosing_function(self.snap, symbol).is_some()
         {
             // A nested function needs the variables of its enclosing call.
             return Ok(self.unknown(format!(
@@ -6280,6 +6805,8 @@ impl<'s> Interp<'s> {
                 eq: false,
                 order: false,
                 fields: Vec::new(),
+                unshown: Vec::new(),
+                uncompared: Vec::new(),
                 attrs: Tracked::new(vec![
                     ("(func)".into(), func),
                     ("(cm)".into(), Value::Int(index as i64)),
@@ -6446,19 +6973,21 @@ impl<'s> Interp<'s> {
                 awaited: std::cell::Cell::new(false),
             }))));
         }
+        let facts = self.body_facts(symbol, def);
         let mut frame = Frame {
             symbol: symbol.to_owned(),
             root,
             module,
             module_name: self.snap.module_of(symbol).unwrap_or_default().to_owned(),
-            locals: local_names(def),
-            imports: HashMap::new(),
+            locals: facts.locals.clone(),
+            imports: HashMap::default(),
             handling: None,
-            env: HashMap::new(),
+            supers: Default::default(),
+            env: HashMap::default(),
             blocked: None,
             current_stmt: None,
-            globals: declared_globals(&def.body),
-            cells: HashMap::new(),
+            globals: facts.globals.clone(),
+            cells: HashMap::default(),
             yields: None,
             watch: None,
             cm: None,
@@ -6723,8 +7252,7 @@ impl<'s> Interp<'s> {
             );
             frame.env.insert(name, v);
         }
-        let own = local_names(def);
-        let nonlocal = declared_nonlocals(&def.body);
+        let (own, nonlocal) = (&facts.locals, &facts.nonlocals);
         for (name, v) in captured.into_iter().flatten() {
             if let (Some(var), Some(Value::Int(id))) = (name.strip_prefix(CELL_KEY), &v) {
                 // A parameter or local of its own shadows the outer variable.
@@ -6737,7 +7265,7 @@ impl<'s> Interp<'s> {
                 frame.env.entry(name).or_insert(v);
             }
         }
-        if is_generator(&def.body) {
+        if facts.generator {
             return self.run_generator(symbol, frame, def, depth);
         }
         let outer_depth = std::mem::replace(&mut self.depth_now, depth);
@@ -7361,13 +7889,14 @@ impl<'s> Interp<'s> {
             module,
             module_name: self.snap.module_of(symbol).unwrap_or_default().to_owned(),
             locals: Default::default(),
-            imports: HashMap::new(),
+            imports: HashMap::default(),
             handling: None,
-            env: HashMap::new(),
+            supers: Default::default(),
+            env: HashMap::default(),
             blocked: None,
             current_stmt: None,
             globals: Default::default(),
-            cells: HashMap::new(),
+            cells: HashMap::default(),
             yields: None,
             watch: None,
             cm: None,
@@ -7516,13 +8045,14 @@ impl<'s> Interp<'s> {
             module: f.module,
             module_name: f.module_name.clone(),
             locals: Default::default(),
-            imports: HashMap::new(),
+            imports: HashMap::default(),
             handling: None,
-            env: HashMap::new(),
+            supers: Default::default(),
+            env: HashMap::default(),
             blocked: None,
             current_stmt: None,
             globals: Default::default(),
-            cells: HashMap::new(),
+            cells: HashMap::default(),
             yields: None,
             watch: None,
             cm: None,
@@ -7614,6 +8144,31 @@ impl<'s> Interp<'s> {
         reason
     }
 
+    /// The symbol of `d`, a function defined in `owner`: a second one of
+    /// the same name (in the other branch of an `if`) is `name#2`.
+    fn nested_symbol(&self, owner: &str, d: &ast::StmtFunctionDef) -> String {
+        // The index numbers a name's definitions, not the functions around.
+        let base = owner
+            .split('.')
+            .map(|part| part.split('#').next().unwrap_or(part))
+            .chain([d.name.id.as_str()])
+            .collect::<Vec<_>>()
+            .join(".");
+        let own = |symbol: &str| {
+            self.snap
+                .function(symbol)
+                .map(|(def, _, _)| def.range == d.range)
+        };
+        if own(&base) != Some(false) {
+            return base;
+        }
+        (2..)
+            .map(|n| format!("{base}#{n}"))
+            .map_while(|symbol| own(&symbol).map(|same| (same, symbol)))
+            .find_map(|(same, symbol)| same.then_some(symbol))
+            .unwrap_or(base)
+    }
+
     fn block_inner(&mut self, f: &mut Frame<'s>, body: &'s [Stmt], depth: usize) -> R<Ctl> {
         for stmt in body {
             self.step()?;
@@ -7650,7 +8205,7 @@ impl<'s> Interp<'s> {
                         }
                     }
                     let mut value = Some(Value::Func(std::rc::Rc::new(value::FuncVal {
-                        symbol: format!("{}.{name}", f.symbol),
+                        symbol: self.nested_symbol(&f.symbol, d),
                         captured,
                         bound: None,
                         raw: true,
@@ -7700,6 +8255,18 @@ impl<'s> Interp<'s> {
                             .unwrap_or_else(|| "a call has an unknown result".into());
                         return Ok(Ctl::Blocked(why));
                     }
+                }
+                // `parent = super()`: what is read from it later is looked
+                // up as from `super()`.
+                Stmt::Assign(s)
+                    if let [Expr::Name(n)] = s.targets.as_slice()
+                        && s.value.is_call_expr()
+                        && is_super(f, &s.value)
+                        && !f.cells.contains_key(n.id.as_str())
+                        && !f.globals.contains(n.id.as_str()) =>
+                {
+                    self.assign(f, &s.targets[0], None, depth)?;
+                    f.supers.insert(n.id.to_string());
                 }
                 Stmt::Assign(s) => {
                     let id = self.id(f, "expr", s.value.range(), b'e');
@@ -7812,7 +8379,7 @@ impl<'s> Interp<'s> {
                     let Some(Value::Object(o)) = owner else {
                         return Ok(Ctl::Blocked("augmented assignment to an attribute of an unknown or non-object value".into()));
                     };
-                    if let Some(why) = o.unknown_reason(at.attr.id.as_str()) {
+                    if let Some(why) = o.reason_of(at.attr.id.as_str()) {
                         self.unknown(why.clone());
                         return Ok(Ctl::Blocked(why));
                     }
@@ -8933,22 +9500,23 @@ impl<'s> Interp<'s> {
                         ),
                     })
                 }
-                None if let Some(full) =
-                    self.resolve_in(f, &[n.id.as_str()])
-                    && self.module_state.contains_key(&full) =>
-                {
-                    Ok(self.module_value(&full, depth)?.flatten())
-                }
-                None => match self.resolve_in(f, &[n.id.as_str()])
+                None => {
+                    let resolved = self.resolve_in(f, &[n.id.as_str()]);
+                    if let Some(full) = &resolved
+                        && self.module_state.contains_key(full)
+                    {
+                        return Ok(self.module_value(full, depth)?.flatten());
+                    }
+                    match resolved.as_deref()
                     .and_then(|full| {
                         self.snap
                             .enums()
-                            .constant(&full)
-                            .or_else(|| stdlib_constant(&full))
+                            .constant(full)
+                            .or_else(|| stdlib_constant(full))
                     }) {
                     Some(v) => Ok(Some(v)),
                     None if let Some(full) =
-                        self.resolve_in(f, &[n.id.as_str()])
+                        resolved.clone()
                         && let Some(v) = self.module_value(&full, depth)? =>
                     {
                         Ok(v)
@@ -8966,7 +9534,7 @@ impl<'s> Interp<'s> {
                     }
                     // `from pkg import tokens`, `import pkg.util as util`.
                     None if let Some(full) =
-                        self.resolve_in(f, &[n.id.as_str()])
+                        resolved.clone()
                         && self.snap.enums().modules.contains(&full) =>
                     {
                         Ok(Some(Value::Module(full.into())))
@@ -8978,7 +9546,7 @@ impl<'s> Interp<'s> {
                     // A standard-library class as a value: `file_types =
                     // (StringIO, TextIOBase)` for a later isinstance().
                     None if let Some(full) =
-                        self.resolve_in(f, &[n.id.as_str()])
+                        resolved.clone()
                         && is_stdlib_path(self.snap, &full)
                         && ((foreign_stdlib_class(&full) && !is_special_stdlib(&full))
                             || numbers_level(&full).is_some()) =>
@@ -8987,7 +9555,7 @@ impl<'s> Interp<'s> {
                     }
                     // A standard-library module itself (`if fcntl is None:`
                     // after a guarded import): a module, as on Linux.
-                    None if let Some(full) = self.resolve_in(f, &[n.id.as_str()])
+                    None if let Some(full) = resolved.clone()
                         && is_stdlib_path(self.snap, &full)
                         && is_stdlib_module(&full) =>
                     {
@@ -8996,7 +9564,7 @@ impl<'s> Interp<'s> {
                     // Another standard-library name as a value (`sys.argv`,
                     // `types.GeneratorType`): a value of its own, or one of
                     // the classes the run models.
-                    None if let Some(full) = self.resolve_in(f, &[n.id.as_str()])
+                    None if let Some(full) = resolved.clone()
                         && is_stdlib_path(self.snap, &full) =>
                     {
                         if is_special_stdlib(&full) {
@@ -9007,13 +9575,13 @@ impl<'s> Interp<'s> {
                     // Built and changed at import time by code that is
                     // not run: one value from outside the run, the same in
                     // both versions when that code is the same.
-                    None if let Some(full) = self.resolve_in(f, &[n.id.as_str()])
+                    None if let Some(full) = resolved.clone()
                         && let Some(digest) =
                             self.snap.enums().module_changed_digest.get(&full).cloned() =>
                     {
                         Ok(self.environment_name(&full, &digest))
                     }
-                    None if self.resolve_in(f, &[n.id.as_str()])
+                    None if resolved.clone()
                         .is_some_and(|full| self.snap.enums().module_changed.contains(&full)) =>
                     {
                         Ok(self.unknown(format!(
@@ -9023,7 +9591,7 @@ impl<'s> Interp<'s> {
                     }
                     // A name imported from a package outside the analyzed
                     // code: not known, but a value of its own.
-                    None if let Some(full) = self.resolve_in(f, &[n.id.as_str()])
+                    None if let Some(full) = resolved.clone()
                         && self.outside_code(&full) =>
                     {
                         Ok(self.external_name(&full))
@@ -9043,7 +9611,7 @@ impl<'s> Interp<'s> {
                     // Bound at import time to literals or values from
                     // outside, depending on the environment.
                     None if let Some((full, digest)) = [
-                        self.resolve_in(f, &[n.id.as_str()]),
+                        resolved.clone(),
                         Some(format!("{}.{}", f.module_name, n.id)),
                     ]
                     .into_iter()
@@ -9053,6 +9621,9 @@ impl<'s> Interp<'s> {
                         Some((full, digest))
                     }) =>
                     {
+                        if let Some(v) = self.conditional_value(&full, depth)? {
+                            return Ok(v);
+                        }
                         Ok(self.environment_name(&full, &digest))
                     }
                     // Bound by code this run does not cover (another
@@ -9062,6 +9633,9 @@ impl<'s> Interp<'s> {
                         if self.module_state.contains_key(&full)
                             && let Some(v) = self.module_value(&full, depth)?
                         {
+                            return Ok(v);
+                        }
+                        if let Some(v) = self.conditional_value(&full, depth)? {
                             return Ok(v);
                         }
                         Ok(self.environment_name(&full, &digest))
@@ -9092,14 +9666,20 @@ impl<'s> Interp<'s> {
                                 ));
                                 Ok(self.external_name(&full))
                             }
-                            Found::Bound(full, digest) => Ok(self.environment_name(&full, &digest)),
+                            Found::Bound(full, digest) => {
+                                if let Some(v) = self.conditional_value(&full, depth)? {
+                                    return Ok(v);
+                                }
+                                Ok(self.environment_name(&full, &digest))
+                            }
                         }
                     }
                     None => Ok(self.unknown(format!(
                         "name '{}' is not a local of {} or a module constant",
                         n.id, f.symbol
                     ))),
-                },
+                    }
+                }
             },
             Expr::BinOp(b) => {
                 let l = self.eval(f, &b.left, depth)?;
@@ -9474,6 +10054,9 @@ impl<'s> Interp<'s> {
                 }
                 self.dict_view(f, expr, &owner, depth)
             }
+            Expr::Attribute(a) if is_super(f, &a.value) => {
+                self.super_attribute(f, a.attr.id.as_str(), depth)
+            }
             Expr::Attribute(a) => {
                 if let Some(parts) = dotted(expr)
                     && !shadowed(f, parts[0])
@@ -9545,6 +10128,11 @@ impl<'s> Interp<'s> {
                     if let Some(v) = self.class_name_attr(c, attr) {
                         return Ok(Some(v));
                     }
+                    if attr == "__doc__"
+                        && let Some(d) = self.doc_of_class(c)
+                    {
+                        return Ok(d);
+                    }
                     // `str.lower` as a value: an unbound builtin method.
                     if &**c == "str"
                         && SIMULATED_CALLS.contains(&format!("<builtin>.str.{attr}").as_str())
@@ -9568,6 +10156,9 @@ impl<'s> Interp<'s> {
                         {
                             return Ok(got);
                         }
+                        return Ok(v);
+                    }
+                    if let Some(v) = self.field_of_class(c, attr, depth)? {
                         return Ok(v);
                     }
                     if let Some((symbol, kind)) = self
@@ -9596,6 +10187,9 @@ impl<'s> Interp<'s> {
                     if let Some(m) = self.snap.enums().member(c, attr) {
                         return Ok(Some(m));
                     }
+                    if let Some(v) = self.metaclass_attr(c, attr, depth)? {
+                        return Ok(v);
+                    }
                     if self.class_lacks(c, attr) {
                         return Err(Abort::Raise {
                             exc: "AttributeError".into(),
@@ -9616,6 +10210,9 @@ impl<'s> Interp<'s> {
                     && a.attr.id.as_str() != "__class__"
                 {
                     let attr = a.attr.id.as_str();
+                    if let Some(v) = self.named_outside(o, attr)? {
+                        return Ok(v);
+                    }
                     if let Some(v) = o.get(attr) {
                         if value::is_placeholder(&o.class) {
                             self.external_seen(&v);
@@ -9627,7 +10224,7 @@ impl<'s> Interp<'s> {
                         }
                         return Ok(Some(v));
                     }
-                    if let Some(why) = o.unknown_reason(attr) {
+                    if let Some(why) = o.reason_of(attr) {
                         return Ok(self.unknown_attr(attr, &why));
                     }
                     if let Some(got) = stdlib::url_result_attr(o, attr) {
@@ -9725,10 +10322,9 @@ impl<'s> Interp<'s> {
                                 msg: format!("'str' object has no attribute '{attr}'"),
                             });
                         }
-                        if let Some(code) = status_code(&format!(
-                            "{}.{attr}",
-                            value::placeholder_label(&o.class)
-                        )) {
+                        if let Some(code) =
+                            status_code(&format!("{}.{attr}", value::placeholder_label(&o.class)))
+                        {
                             return Ok(Some(Value::Int(code)));
                         }
                         if let Some(v) = self.path_attribute(o, attr) {
@@ -9766,6 +10362,11 @@ impl<'s> Interp<'s> {
                                 ),
                             });
                         }
+                        if attr == "__doc__"
+                            && let Some(d) = self.doc_of_class(&o.class)
+                        {
+                            return Ok(d);
+                        }
                         return Ok(self.unknown(format!(
                             "attribute .{attr} of an object is outside the simulation subset"
                         )));
@@ -9791,6 +10392,15 @@ impl<'s> Interp<'s> {
                     if o.class == "logging.Logger" && LOGGER_NOOPS.contains(&attr) {
                         return Ok(Some(builtin_func(&format!("logging.Logger.{attr}"))));
                     }
+                    // What a program set up (`log.handlers`, `log.level`):
+                    // not known, the same for the same logger.
+                    if o.class == "logging.Logger" && LOGGER_STATE.contains(&attr) {
+                        let of = match o.get("name") {
+                            Some(Value::Str(n)) => format!("logging.getLogger('{n}').{attr}"),
+                            _ => format!("logging.Logger.{attr}"),
+                        };
+                        return Ok(self.external_name(&of));
+                    }
                     if is_opaque_stdlib_object(&o.class) {
                         return Ok(self.unknown(format!(
                             "attribute .{attr} of a {} is outside the simulation subset",
@@ -9810,95 +10420,7 @@ impl<'s> Interp<'s> {
                         msg: format!("'{}' object has no attribute '{attr}'", o.class_name()),
                     });
                 }
-                let int = |v: i64| Ok(Some(Value::Int(v)));
-                if let Value::Slice(s) = &obj {
-                    match a.attr.id.as_str() {
-                        "start" => return Ok(Some(s[0].clone())),
-                        "stop" => return Ok(Some(s[1].clone())),
-                        "step" => return Ok(Some(s[2].clone())),
-                        _ => {}
-                    }
-                }
-                if let Some(v) = re_calls::re_attribute(&obj, a.attr.id.as_str()) {
-                    return Ok(Some(v));
-                }
-                if matches!(obj, Value::Pattern(_) | Value::Match(_))
-                    && matches!(a.attr.id.as_str(), "lastindex" | "lastgroup" | "regs")
-                {
-                    return Ok(self.unknown(format!(
-                        "re.Match.{} is outside the simulation subset",
-                        a.attr.id
-                    )));
-                }
-                match (&obj, a.attr.id.as_str()) {
-                    (Value::Enum(m), "__class__") => {
-                        Ok(Some(Value::Class(m.class.as_str().into())))
-                    }
-                    (v, "__class__") if matches!(v, Value::Object(_)) || builtin_value(v) => {
-                        Ok(self.type_value(v))
-                    }
-                    (Value::Date(d), "year") => int(d.year as i64),
-                    (Value::Date(d), "month") => int(d.month as i64),
-                    (Value::Date(d), "day") => int(d.day as i64),
-                    (Value::DateTime(d), "year") => int(d.date.year as i64),
-                    (Value::DateTime(d), "month") => int(d.date.month as i64),
-                    (Value::DateTime(d), "day") => int(d.date.day as i64),
-                    (Value::DateTime(d), "hour") => int(d.hour as i64),
-                    (Value::DateTime(d), "minute") => int(d.minute as i64),
-                    (Value::DateTime(d), "second") => int(d.second as i64),
-                    (Value::DateTime(d), "microsecond") => int(d.micro as i64),
-                    (Value::TimeDelta(d), "days") => int(d.days),
-                    (Value::TimeDelta(d), "seconds") => int(d.seconds),
-                    (Value::TimeDelta(d), "microseconds") => int(d.micro),
-                    (Value::Enum(m), "name") => Ok(Some(Value::str(&m.name))),
-                    (Value::Enum(m), "value") => self.member_value(&m.clone(), depth),
-                    // An attribute a builtin type does not have at all
-                    // (`.key` of an int): CPython's AttributeError.
-                    (
-                        Value::None
-                        | Value::Bool(_)
-                        | Value::Int(_)
-                        | Value::Float(_)
-                        | Value::Str(_)
-                        | Value::List(_)
-                        | Value::Tuple(_)
-                        | Value::Dict(_)
-                        | Value::Set(..),
-                        attr,
-                    ) if matches!(
-                        obj.type_name(),
-                        "NoneType" | "bool" | "int" | "float" | "str" | "list" | "tuple"
-                            | "dict" | "set" | "frozenset"
-                    ) && super::builtin_attrs::instance_attrs(obj.type_name())
-                        .is_some_and(|attrs| attrs.binary_search(&attr).is_err()) =>
-                    {
-                        Err(Abort::Raise {
-                            exc: "AttributeError".into(),
-                            msg: format!(
-                                "'{}' object has no attribute '{attr}'",
-                                obj.type_name()
-                            ),
-                        })
-                    }
-                    // A method held in a value (`key=d.get`). Names that
-                    // are more often data of an object Explore made a dict
-                    // or a text for stay unknown.
-                    (v, attr)
-                        if METHOD_TYPES.contains(&v.type_name())
-                            && !attr.starts_with("__")
-                            && !matches!(
-                                (v.type_name(), attr),
-                                ("str", "title") | ("dict", "items" | "values" | "keys")
-                            ) =>
-                    {
-                        let name = format!("{}.{attr}", v.type_name());
-                        Ok(Some(builtin_func_of(&name, Some(v.clone()))))
-                    }
-                    (_, attr) => Ok(self.unknown(format!(
-                        "attribute .{attr} of a {} is outside the simulation subset",
-                        obj.type_name()
-                    ))),
-                }
+                self.value_attribute(&obj, a.attr.id.as_str(), depth)
             }
             Expr::If(i) => {
                 let t = self.eval(f, &i.test, depth)?;
@@ -10081,8 +10603,12 @@ impl<'s> Interp<'s> {
                             Ok(v) => v,
                             Err(text) => {
                                 let why = match self.reason.take() {
-                                    Some(r) => format!("decorator @{text} could not be applied ({r})"),
-                                    None => format!("decorator @{text} is outside the simulation subset"),
+                                    Some(r) => {
+                                        format!("decorator @{text} could not be applied ({r})")
+                                    }
+                                    None => format!(
+                                        "decorator @{text} is outside the simulation subset"
+                                    ),
                                 };
                                 return Ok(self.unknown(why));
                             }
@@ -10208,7 +10734,11 @@ impl<'s> Interp<'s> {
                 let got = self.flow(value::index(&obj, &key));
                 // `names[i]` for an `i` from outside: one of the items.
                 if self.is_outside(&key) && self.operand(&obj) {
-                    let how = if matches!(obj, Value::Str(_)) { "str" } else { "item" };
+                    let how = if matches!(obj, Value::Str(_)) {
+                        "str"
+                    } else {
+                        "item"
+                    };
                     return self.or_outside(how, &[obj, key], got);
                 }
                 got
@@ -10280,7 +10810,7 @@ impl<'s> Interp<'s> {
                 }
             }
             Expr::Lambda(l) => {
-                let mut free = std::collections::HashSet::new();
+                let mut free = HashSet::default();
                 collect_loads(&l.body, &mut free);
                 if let Some(p) = l.parameters.as_deref() {
                     for a in p
@@ -10589,6 +11119,9 @@ impl<'s> Interp<'s> {
                 }
             }
             Expr::Name(n) => {
+                if !f.supers.is_empty() {
+                    f.supers.remove(n.id.as_str());
+                }
                 f.env.insert(n.id.to_string(), v);
                 Ok(None)
             }
@@ -11804,7 +12337,7 @@ impl<'s> Interp<'s> {
                 // Generated repr of a dataclass/NamedTuple with such fields.
                 let attrs = o.attrs.borrow().clone();
                 let mut out = Vec::new();
-                for name in &o.fields {
+                for name in o.shown_fields() {
                     let Some((_, x)) = attrs.iter().find(|(k, _)| k == name) else {
                         return Ok(Some(v.to_string()));
                     };
@@ -12106,10 +12639,7 @@ impl<'s> Interp<'s> {
 
     /// The names `module` binds (see `module_bindings`), found once for
     /// the runs on the snapshot.
-    fn bindings_of(
-        &mut self,
-        module: &ParsedModule,
-    ) -> Option<std::sync::Arc<std::collections::HashSet<String>>> {
+    fn bindings_of(&mut self, module: &ParsedModule) -> Option<std::sync::Arc<HashSet<String>>> {
         if let Some(n) = self.module_names.get(&module.path) {
             return n.clone();
         }
@@ -12324,6 +12854,16 @@ impl<'s> Interp<'s> {
                 Some(self.remove_attr(o, name)?.then_some(Value::None))
             }
             ("__init_subclass__", _, []) if kwargs.is_empty() => Some(Some(Value::None)),
+            // `super().__call__(...)` in a metaclass.
+            ("__call__", Some(Value::Class(c)), _)
+                if self
+                    .snap
+                    .enums()
+                    .record_def(c)
+                    .is_some_and(|d| d.metaclass.is_some()) =>
+            {
+                Some(self.construct_plain(c, args.to_vec(), kwargs.to_vec(), depth)?)
+            }
             _ => None,
         })
     }
@@ -12394,29 +12934,30 @@ impl<'s> Interp<'s> {
         })
     }
 
-    fn call_super(
-        &mut self,
-        f: &Frame<'s>,
-        method: &str,
-        args: Vec<Val>,
-        kwargs: Vec<(String, Val)>,
-        depth: usize,
-    ) -> R<Val> {
+    /// What `super().method` is looked up on in the method `f` runs: the
+    /// object or class it binds, and the classes after the method's own.
+    /// `None`: not known, and `self.reason` says why.
+    fn super_order(&mut self, f: &Frame<'s>, method: &str) -> Option<(Val, Vec<String>)> {
         let Some((owner, _)) = f.symbol.rsplit_once('.') else {
-            return Ok(self.unknown("super() outside a method"));
+            self.unknown("super() outside a method");
+            return None;
         };
-        let Some(record) = self.snap.enums().record_def(owner).cloned() else {
-            return Ok(self.unknown(format!(
+        let snap = self.snap;
+        let Some(record) = snap.enums().record_def(owner) else {
+            self.unknown(format!(
                 "super() in {owner}, a class outside the simulation subset"
-            )));
+            ));
+            return None;
         };
         // `self` (or `cls`) is the method's first parameter.
         let Some((def, _, _)) = self.snap.function(&f.symbol) else {
-            return Ok(self.unknown("super() outside a method"));
+            self.unknown("super() outside a method");
+            return None;
         };
         let p = &def.parameters;
         let Some(first) = p.posonlyargs.iter().chain(p.args.iter()).next() else {
-            return Ok(self.unknown("super() in a method without parameters"));
+            self.unknown("super() in a method without parameters");
+            return None;
         };
         let me = f
             .env
@@ -12453,11 +12994,81 @@ impl<'s> Interp<'s> {
             Some(after) => after,
             None if single => record.bases.clone(),
             None => {
-                return Ok(self.unknown(format!(
+                self.unknown(format!(
                     "super().{method} in {owner}: the method resolution order of the object's class is not known"
-                )));
+                ));
+                return None;
             }
         };
+        Some((me, after))
+    }
+
+    /// `super().attr` that is not called: a property of a base class, its
+    /// method or its class attribute.
+    fn super_attribute(&mut self, f: &Frame<'s>, attr: &str, depth: usize) -> R<Val> {
+        let Some((me, after)) = self.super_order(f, attr) else {
+            return Ok(None);
+        };
+        let Some(me) = me else { return Ok(None) };
+        for base in &after {
+            let Some(rec) = self.snap.enums().record_def(base) else {
+                break;
+            };
+            if let Some(kind) = rec.methods.get(attr).cloned() {
+                let symbol = match rec.repeated.get(attr) {
+                    Some(last) => format!("{base}.{last}"),
+                    None => format!("{base}.{attr}"),
+                };
+                let bound = match kind.as_str() {
+                    "property" => {
+                        let args = vec![Some(me)];
+                        let kwargs = Vec::new();
+                        return self.invoke(&symbol, Binding::Call { args, kwargs }, depth + 1);
+                    }
+                    "staticmethod" => None,
+                    "classmethod" => Some(match &me {
+                        Value::Object(o) => Value::Class(o.class.as_str().into()),
+                        class => class.clone(),
+                    }),
+                    "" => Some(me),
+                    _ => break,
+                };
+                return Ok(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                    symbol,
+                    captured: Vec::new(),
+                    bound,
+                    raw: false,
+                    lambda: None,
+                    partial: Vec::new(),
+                    partial_kwargs: Vec::new(),
+                    attrs: Default::default(),
+                }))));
+            }
+            if rec.body_names.contains(attr) {
+                let class = Value::Class(base.as_str().into());
+                return Ok(self.get_attribute(&class, attr, depth)?.flatten());
+            }
+        }
+        Ok(self.unknown(format!("super().{attr} is outside the simulation subset")))
+    }
+
+    fn call_super(
+        &mut self,
+        f: &Frame<'s>,
+        method: &str,
+        args: Vec<Val>,
+        kwargs: Vec<(String, Val)>,
+        depth: usize,
+    ) -> R<Val> {
+        let Some((me, after)) = self.super_order(f, method) else {
+            return Ok(None);
+        };
+        let owner = f.symbol.rsplit_once('.').map_or("", |(o, _)| o);
+        let exception = self
+            .snap
+            .enums()
+            .record_def(owner)
+            .is_some_and(|r| r.exception_base.is_some());
         for (i, base) in after.iter().enumerate() {
             let Some(base_def) = self.snap.enums().record_def(base) else {
                 // Where a class outside the analyzed code comes in the order
@@ -12501,7 +13112,10 @@ impl<'s> Interp<'s> {
                 });
             };
             if let Some(kind) = base_def.methods.get(method).cloned() {
-                let symbol = format!("{base}.{method}");
+                let symbol = match base_def.repeated.get(method) {
+                    Some(last) => format!("{base}.{last}"),
+                    None => format!("{base}.{method}"),
+                };
                 let mut all = Vec::new();
                 if kind != "staticmethod" {
                     all.push(me.clone());
@@ -12514,7 +13128,7 @@ impl<'s> Interp<'s> {
         if let Some(r) = self.object_method("object", method, &me, &args, &kwargs, depth)? {
             return Ok(r);
         }
-        if record.exception_base.is_some() && method == "__init__" && kwargs.is_empty() {
+        if exception && method == "__init__" && kwargs.is_empty() {
             if let Some(Value::Object(o)) = &me {
                 o.set(
                     "args",
@@ -12657,6 +13271,21 @@ impl<'s> Interp<'s> {
                         None => return Ok(None),
                     },
                 };
+                if let Value::Pattern(_) | Value::Match(_) = &obj {
+                    let args = args.into_iter().collect::<Option<Vec<Value>>>();
+                    let kwargs = kwargs
+                        .into_iter()
+                        .map(|(k, v)| v.map(|v| (k, v)))
+                        .collect::<Option<Vec<(String, Value)>>>();
+                    let (Some(args), Some(kwargs)) = (args, kwargs) else {
+                        return Ok(None);
+                    };
+                    return match &obj {
+                        Value::Match(m) => self.match_method(m, method, args, kwargs),
+                        Value::Pattern(r) => self.pattern_method(r, method, args, kwargs, depth),
+                        _ => unreachable!(),
+                    };
+                }
                 let done = self.builtin_value_method(&obj, method, &args, &kwargs, depth)?;
                 let known = match done {
                     Some(v) => v,
@@ -12867,6 +13496,14 @@ impl<'s> Interp<'s> {
                         let r = self.builtin_known(c, known.clone(), depth);
                         return self.or_outside(c, &known, r);
                     }
+                    ("str", []) => Flow::Value(Value::str("")),
+                    ("int", []) => Flow::Value(Value::Int(0)),
+                    ("float", []) => Flow::Value(Value::Float(0.0)),
+                    ("bool", []) => Flow::Value(Value::Bool(false)),
+                    ("str" | "int" | "float" | "bool" | "list" | "tuple", _) => {
+                        let r = self.builtin_known(c, known.clone(), depth);
+                        return self.or_outside(c, &known, r);
+                    }
                     _ => Flow::Unknown(format!(
                         "calling {c}() this way is outside the simulation subset"
                     )),
@@ -12934,9 +13571,10 @@ impl<'s> Interp<'s> {
             root,
             module,
             module_name: snap.module_of(&owner).unwrap_or_default().to_owned(),
-            locals: std::collections::HashSet::new(),
-            imports: HashMap::new(),
+            locals: Default::default(),
+            imports: HashMap::default(),
             handling: None,
+            supers: Default::default(),
             env: func.captured.iter().cloned().collect(),
             blocked: None,
             current_stmt: None,
@@ -12980,7 +13618,7 @@ impl<'s> Interp<'s> {
         for (i, pd) in positional.iter().chain(kwonly.iter()).enumerate() {
             let name = pd.parameter.name.id.to_string();
             names.push(name.clone());
-            frame.locals.insert(name.clone());
+            std::sync::Arc::make_mut(&mut frame.locals).insert(name.clone());
             let by_position = if i < positional.len() {
                 all.get(i)
             } else {
@@ -13013,7 +13651,7 @@ impl<'s> Interp<'s> {
                 .iter()
                 .cloned()
                 .collect();
-            frame.locals.insert(name.clone());
+            std::sync::Arc::make_mut(&mut frame.locals).insert(name.clone());
             frame.env.insert(name, rest.map(Value::tuple));
         }
         if let Some(name) = kwarg {
@@ -13022,7 +13660,7 @@ impl<'s> Interp<'s> {
                 .filter(|(k, _)| !names.contains(k))
                 .map(|(k, v)| v.clone().map(|v| (Value::str(k), v)))
                 .collect();
-            frame.locals.insert(name.clone());
+            std::sync::Arc::make_mut(&mut frame.locals).insert(name.clone());
             frame.env.insert(name, rest.map(Value::dict));
         }
         self.eval(&mut frame, &lambda.body, depth + 1)
@@ -13110,6 +13748,7 @@ impl<'s> Interp<'s> {
             module,
             at.start().to_u32(),
             at.end().to_u32(),
+            None,
             depth,
         )
     }
@@ -13193,7 +13832,7 @@ impl<'s> Interp<'s> {
         let Some(rec) = snap.enums().local_records.get(&symbol) else {
             return Ok(Some(format!("class {name} is not indexed")));
         };
-        let mut free = std::collections::HashSet::new();
+        let mut free = HashSet::default();
         for s in &c.body {
             if let Stmt::FunctionDef(d) = s {
                 let own = local_names(d);
@@ -13302,10 +13941,120 @@ impl<'s> Interp<'s> {
         self.call_value(&decorator, vec![Some(func)], Vec::new(), depth)
     }
 
+    /// `obj.attr` of a value that is no object, class, function or module of
+    /// the analyzed code.
+    fn value_attribute(&mut self, obj: &Value, attr: &str, depth: usize) -> R<Val> {
+        let int = |v: i64| Ok(Some(Value::Int(v)));
+        if let Value::Slice(s) = obj {
+            match attr {
+                "start" => return Ok(Some(s[0].clone())),
+                "stop" => return Ok(Some(s[1].clone())),
+                "step" => return Ok(Some(s[2].clone())),
+                _ => {}
+            }
+        }
+        if let Some(v) = re_calls::re_attribute(obj, attr) {
+            return Ok(Some(v));
+        }
+        if matches!(obj, Value::Pattern(_) | Value::Match(_))
+            && matches!(attr, "lastindex" | "lastgroup" | "regs")
+        {
+            return Ok(self.unknown(format!("re.Match.{attr} is outside the simulation subset")));
+        }
+        match (obj, attr) {
+            (Value::Enum(m), "__class__") => Ok(Some(Value::Class(m.class.as_str().into()))),
+            (v, "__class__") if matches!(v, Value::Object(_)) || builtin_value(v) => {
+                Ok(self.type_value(v))
+            }
+            (Value::Date(d), "year") => int(d.year as i64),
+            (Value::Date(d), "month") => int(d.month as i64),
+            (Value::Date(d), "day") => int(d.day as i64),
+            (Value::DateTime(d), "year") => int(d.date.year as i64),
+            (Value::DateTime(d), "month") => int(d.date.month as i64),
+            (Value::DateTime(d), "day") => int(d.date.day as i64),
+            (Value::DateTime(d), "hour") => int(d.hour as i64),
+            (Value::DateTime(d), "minute") => int(d.minute as i64),
+            (Value::DateTime(d), "second") => int(d.second as i64),
+            (Value::DateTime(d), "microsecond") => int(d.micro as i64),
+            (Value::TimeDelta(d), "days") => int(d.days),
+            (Value::TimeDelta(d), "seconds") => int(d.seconds),
+            (Value::TimeDelta(d), "microseconds") => int(d.micro),
+            (Value::Enum(m), "name") => Ok(Some(Value::str(&m.name))),
+            (Value::Enum(m), "value") => self.member_value(&m.clone(), depth),
+            // An attribute a builtin type does not have at all
+            // (`.key` of an int): CPython's AttributeError.
+            (
+                Value::None
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::Str(_)
+                | Value::List(_)
+                | Value::Tuple(_)
+                | Value::Dict(_)
+                | Value::Set(..),
+                attr,
+            ) if matches!(
+                obj.type_name(),
+                "NoneType"
+                    | "bool"
+                    | "int"
+                    | "float"
+                    | "str"
+                    | "list"
+                    | "tuple"
+                    | "dict"
+                    | "set"
+                    | "frozenset"
+            ) && super::builtin_attrs::instance_attrs(obj.type_name())
+                .is_some_and(|attrs| attrs.binary_search(&attr).is_err()) =>
+            {
+                Err(Abort::Raise {
+                    exc: "AttributeError".into(),
+                    msg: format!("'{}' object has no attribute '{attr}'", obj.type_name()),
+                })
+            }
+            (Value::Int(_) | Value::Bool(_) | Value::BigInt(_), "real" | "numerator") => {
+                Ok(Some(match obj {
+                    Value::Bool(b) => Value::Int(i64::from(*b)),
+                    v => v.clone(),
+                }))
+            }
+            (Value::Int(_) | Value::Bool(_) | Value::BigInt(_), "imag") => int(0),
+            (Value::Int(_) | Value::Bool(_) | Value::BigInt(_), "denominator") => int(1),
+            (Value::Float(x), "real") => Ok(Some(Value::Float(*x))),
+            (Value::Float(_), "imag") => Ok(Some(Value::Float(0.0))),
+            // A method held in a value (`key=d.get`). Names that
+            // are more often data of an object Explore made a dict
+            // or a text for stay unknown.
+            (v, attr)
+                if (METHOD_TYPES.contains(&v.type_name())
+                    || HELD_TYPES.contains(&v.type_name())
+                        && super::builtin_attrs::instance_attrs(v.type_name())
+                            .is_none_or(|a| a.binary_search(&attr).is_ok()))
+                    && (!attr.starts_with("__") || HELD_DUNDERS.contains(&attr))
+                    && !matches!(
+                        (v.type_name(), attr),
+                        ("str", "title") | ("dict", "items" | "values" | "keys") | ("float", "hex")
+                    ) =>
+            {
+                let name = format!("{}.{attr}", v.type_name());
+                Ok(Some(builtin_func_of(&name, Some(v.clone()))))
+            }
+            (_, attr) => Ok(self.unknown(format!(
+                "attribute .{attr} of a {} is outside the simulation subset",
+                obj.type_name()
+            ))),
+        }
+    }
+
     /// `getattr(obj, name)`: `None` when absent, `Some(None)` when unknown.
     fn get_attribute(&mut self, obj: &Value, name: &str, depth: usize) -> R<Option<Val>> {
         match obj {
             Value::Object(o) => {
+                if let Some(v) = self.named_outside(o, name)? {
+                    return Ok(Some(v));
+                }
                 if let Some(v) = o.get(name) {
                     if !value::is_placeholder(&o.class)
                         && let Some(held) = self.data_descriptor(&o.class, name, depth)?
@@ -13316,7 +14065,7 @@ impl<'s> Interp<'s> {
                     }
                     return Ok(Some(Some(v)));
                 }
-                if let Some(why) = o.unknown_reason(name) {
+                if let Some(why) = o.reason_of(name) {
                     return Ok(Some(self.unknown_attr(name, &why)));
                 }
                 if let Some(got) = stdlib::url_result_attr(o, name) {
@@ -13417,6 +14166,9 @@ impl<'s> Interp<'s> {
                 if let Some(v) = self.class_expr_value(c, name, false, depth)? {
                     return Ok(Some(v));
                 }
+                if let Some(v) = self.field_of_class(c, name, depth)? {
+                    return Ok(Some(v));
+                }
                 if let Some((symbol, kind)) = self
                     .snap
                     .enums()
@@ -13436,6 +14188,9 @@ impl<'s> Interp<'s> {
                 }
                 if let Some(m) = self.snap.enums().member(c, name) {
                     return Ok(Some(Some(m)));
+                }
+                if let Some(v) = self.metaclass_attr(c, name, depth)? {
+                    return Ok(Some(v));
                 }
                 if self.class_lacks(c, name) {
                     return Err(Abort::Raise {
@@ -13528,10 +14283,7 @@ impl<'s> Interp<'s> {
             _ if builtin_attr_table(obj).is_some_and(|a| a.binary_search(&name).is_err()) => {
                 Ok(None)
             }
-            _ => Ok(Some(self.unknown(format!(
-                "getattr on a {} is outside the simulation subset",
-                obj.type_name()
-            )))),
+            _ => Ok(Some(self.value_attribute(obj, name, depth)?)),
         }
     }
 
@@ -13849,6 +14601,8 @@ impl<'s> Interp<'s> {
             } else {
                 def.fields.iter().map(|f| f.name.clone()).collect()
             },
+            unshown: def.unshown(),
+            uncompared: def.uncompared(),
             attrs: Tracked::new(Vec::new()),
             unresolved: false,
             unknown: Default::default(),
@@ -13918,7 +14672,8 @@ impl<'s> Interp<'s> {
     ) -> R<Val> {
         let class = o.class.clone();
         let class = class.as_str();
-        let Some(def) = self.snap.enums().record_def(class).cloned() else {
+        let snap = self.snap;
+        let Some(def) = snap.enums().record_def(class) else {
             return Ok(self.unknown(format!("class {class} is not defined")));
         };
         let short = class.rsplit('.').next().unwrap_or(class).to_owned();
@@ -14017,8 +14772,31 @@ impl<'s> Interp<'s> {
         kwargs: Vec<(String, Val)>,
         depth: usize,
     ) -> R<Val> {
+        let enums = self.snap.enums();
+        // A metaclass says what calling the class does (a singleton).
+        if let Some((symbol, _)) = enums
+            .record_def(class)
+            .and_then(|d| d.metaclass.as_deref())
+            .and_then(|m| enums.find_method(m, "__call__"))
+        {
+            let mut all = vec![Some(Value::Class(class.into()))];
+            all.extend(args);
+            return self.invoke(&symbol, Binding::Call { args: all, kwargs }, depth + 1);
+        }
+        self.construct_plain(class, args, kwargs, depth)
+    }
+
+    /// `type.__call__(Class, args)`: makes the object and initializes it.
+    fn construct_plain(
+        &mut self,
+        class: &str,
+        args: Vec<Val>,
+        kwargs: Vec<(String, Val)>,
+        depth: usize,
+    ) -> R<Val> {
         use super::enums::{FieldDefault, RecordKind};
-        let Some(def) = self.snap.enums().record_def(class).cloned() else {
+        let snap = self.snap;
+        let Some(def) = snap.enums().record_def(class) else {
             return Ok(self.unknown(format!("class {class} is not defined")));
         };
         if let Some(why) = &def.opaque {
@@ -14071,7 +14849,7 @@ impl<'s> Interp<'s> {
                 _ => Ok(Some(made)),
             };
         }
-        let obj = self.blank_object(class, &def);
+        let obj = self.blank_object(class, def);
         if def.kind == RecordKind::Plain || def.own_init() {
             return self.initialize(&obj, args, kwargs, false, depth);
         }
@@ -14158,7 +14936,16 @@ impl<'s> Interp<'s> {
                 (Some(v), _) => v,
                 (None, FieldDefault::Literal(l)) => Some(Value::from_json_lit(l)),
                 (None, FieldDefault::Factory(name)) => {
-                    let Some(Some(factory)) = self.symbol_value(name, true, depth)? else {
+                    // A static or class method of a class (`Type.any`).
+                    let factory = match self.symbol_value(name, true, depth)? {
+                        None if let Some((owner, method)) = name.rsplit_once('.')
+                            && self.snap.enums().record_def(owner).is_some() =>
+                        {
+                            self.get_attribute(&Value::Class(owner.into()), method, depth)?
+                        }
+                        held => held,
+                    };
+                    let Some(Some(factory)) = factory else {
                         return Ok(self.unknown(format!(
                             "the default factory {name} of {short}.{} is not known",
                             fd.name
@@ -14191,7 +14978,8 @@ impl<'s> Interp<'s> {
                         end,
                     },
                 ) => {
-                    let Some(v) = self.computed_default(&fd.name, m, *start, *end, depth)? else {
+                    let Some(v) = self.computed_default(class, &fd.name, m, *start, *end, depth)?
+                    else {
                         return Ok(self.unknown(format!(
                             "the default of {short}.{} is not known ({})",
                             fd.name,
@@ -14499,6 +15287,12 @@ impl<'s> Interp<'s> {
             };
             if let Some(class) = class {
                 let obj = value::plain_object(class);
+                if class == "logging.Logger"
+                    && let Value::Object(o) = &obj
+                    && let Some(Some(n @ Value::Str(_))) = args.first()
+                {
+                    o.set("name", n.clone());
+                }
                 if class == "contextlib.nullcontext"
                     && let Value::Object(o) = &obj
                 {
@@ -15382,6 +16176,50 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// `obj.__len__()` and other special methods of a builtin type, called
+    /// by name: what the operator or function that uses them gives.
+    fn builtin_dunder(
+        &mut self,
+        obj: &Value,
+        method: &str,
+        args: &[Val],
+        depth: usize,
+    ) -> Option<R<Val>> {
+        let name = obj.type_name();
+        if !(METHOD_TYPES.contains(&name) || HELD_TYPES.contains(&name))
+            || super::builtin_attrs::instance_attrs(name)
+                .is_none_or(|a| a.binary_search(&method).is_err())
+        {
+            return None;
+        }
+        let Some(known) = args.iter().cloned().collect::<Option<Vec<Value>>>() else {
+            return Some(Ok(None));
+        };
+        let short = method.trim_matches('_');
+        let stored = |r: R<Option<Ctl>>| match r {
+            Ok(None) => Ok(Some(Value::None)),
+            Ok(Some(_)) => Ok(None),
+            Err(e) => Err(e),
+        };
+        Some(match (short, known.as_slice()) {
+            ("len" | "str" | "repr" | "hash" | "iter", []) => {
+                self.builtin_known(short, vec![obj.clone()], depth)
+            }
+            ("contains" | "getitem", [x]) => {
+                self.operator_call(short, &[obj.clone(), x.clone()], depth)
+            }
+            // Other types: `NotImplemented`.
+            ("eq" | "ne" | "lt" | "le" | "gt" | "ge" | "add" | "sub" | "mul", [x])
+                if x.type_name() == name =>
+            {
+                self.operator_call(short, &[obj.clone(), x.clone()], depth)
+            }
+            ("setitem", [k, v]) => stored(self.store_item(obj, k.clone(), v.clone())),
+            ("delitem", [k]) => stored(self.delete_item(obj, k.clone())),
+            _ => return None,
+        })
+    }
+
     /// `obj.method(...)` of a builtin type (`str`, `list`, `dict`, `set`,
     /// `tuple`, `bytes`, a number); `None` when it is not one the run models.
     fn builtin_value_method(
@@ -15392,6 +16230,12 @@ impl<'s> Interp<'s> {
         kwargs: &[(String, Val)],
         depth: usize,
     ) -> R<Option<Val>> {
+        if kwargs.is_empty()
+            && HELD_DUNDERS.contains(&method)
+            && let Some(r) = self.builtin_dunder(obj, method, args, depth)
+        {
+            return r.map(Some);
+        }
         if let Value::Str(fmt) = obj
             && method == "format"
         {
@@ -16086,6 +16930,18 @@ impl<'s> Interp<'s> {
                     })
                 }
                 ("type", [v]) => Ok(self.type_value(v)),
+                ("dir", [v]) if self.is_outside(v) => {
+                    Ok(self.external_text("dir", vec![v.clone()]))
+                }
+                ("dir", [v]) if !has_method(self.snap, v, "__dir__") => match self.names_of(v) {
+                    Some(names) => Ok(Some(Value::list(
+                        names.iter().map(|n| Value::str(n)).collect(),
+                    ))),
+                    None => Ok(self.unknown(format!(
+                        "dir() of this {} is outside the simulation subset",
+                        v.type_name()
+                    ))),
+                },
                 ("hash", [v]) if !has_method(self.snap, v, "__hash__") => {
                     if let Err(e) = value::check_hashable(v) {
                         return self.flow(e);
@@ -16163,7 +17019,7 @@ impl<'s> Interp<'s> {
                 ))),
                 ("callable", [v]) => Ok(Some(Value::Bool(matches!(v, Value::Func(_) | Value::Class(_))))),
                 ("hasattr", [Value::Object(o), Value::Str(name)])
-                    if o.unknown_reason(name).is_some() =>
+                    if o.reason_of(name).is_some() =>
                 {
                     Ok(Some(Value::Bool(true)))
                 }
@@ -16234,11 +17090,17 @@ impl<'s> Interp<'s> {
                 | ("getattr", [obj @ Value::Object(o), Value::Str(name), _])
                     if value::is_external(&o.class)
                         && !value::is_external_text(obj)
-                        && !(name.starts_with("__") && name.ends_with("__"))
+                        && (builtin == "hasattr"
+                            || known.len() == 3
+                            || !is_dunder(name)
+                            || OUTSIDE_DUNDERS.contains(&&**name))
                         && o.get(name).is_none()
                         && o.unknown_reason(name).is_none() =>
                 {
-                    let present = if builtin == "getattr" {
+                    // Of the special names (`__iter__`, `__len__`) an
+                    // outside object may well lack one.
+                    let sure = !is_dunder(name) || known.len() == 2;
+                    let present = if builtin == "getattr" && sure {
                         true
                     } else {
                         let about = [value::placeholder_label(&o.class).to_owned()];
@@ -16358,6 +17220,18 @@ impl<'s> Interp<'s> {
                     let key = Value::tuple(vec![Value::str("setattr"), name.clone()]);
                     let blocked = self.store_outside_item(o, &key, v.clone());
                     Ok(blocked.is_none().then_some(Value::None))
+                }
+                ("setattr", [Value::Object(o), name, v])
+                    if self.is_outside(name)
+                        && o.kind != value::ObjectKind::NamedTuple
+                        && !o.frozen
+                        && !o.unresolved
+                        && !value::is_placeholder(&o.class)
+                        && self.plain_stores(&o.class)
+                        && let Some((text, _)) = index_text(name) =>
+                {
+                    o.store_named(&text, name.clone(), v.clone());
+                    Ok(Some(Value::None))
                 }
                 ("setattr", [Value::Object(o), Value::Str(name), v]) => {
                     if self.set_attr(o, name, Some(v.clone()), depth)? {
@@ -17635,6 +18509,21 @@ impl<'s> Interp<'s> {
                 return Ok(None);
             };
             let found = match bound {
+                // `run = _run_fast`: a function or class under another name.
+                AtImport::Value(_) => {
+                    match self.conditional_value(&format!("{module}.{name}"), depth)? {
+                        Some(Some(Value::Func(fv)))
+                            if fv.bound.is_none()
+                                && fv.lambda.is_none()
+                                && fv.partial.is_empty()
+                                && fv.partial_kwargs.is_empty() =>
+                        {
+                            targets.iter().find(|t| **t == fv.symbol).cloned()
+                        }
+                        Some(Some(Value::Class(c))) => targets.iter().find(|t| ***t == *c).cloned(),
+                        _ => None,
+                    }
+                }
                 AtImport::Def(d) => targets
                     .iter()
                     .find(|t| {
@@ -17774,7 +18663,7 @@ impl<'s> Interp<'s> {
                         imported.then_some(Found::Missing(full))
                     });
                 }
-                None => {
+                None | Some(Some(AtImport::Value(_))) => {
                     return Ok(snap
                         .enums()
                         .module_bound
@@ -17855,6 +18744,18 @@ impl<'s> Interp<'s> {
                         return Ok(None);
                     };
                     now = Some(AtImport::Import(format!("{from}.{}", a.name.id)));
+                    continue;
+                }
+                Stmt::Assign(a) if matches!(a.targets.as_slice(), [Expr::Name(n)] if n.id.as_str() == name) =>
+                {
+                    now = Some(AtImport::Value(&a.value));
+                    continue;
+                }
+                Stmt::AnnAssign(a)
+                    if let Some(v) = &a.value
+                        && a.target.is_name_expr() =>
+                {
+                    now = Some(AtImport::Value(v));
                     continue;
                 }
                 Stmt::If(s) => {
@@ -18279,7 +19180,13 @@ impl<'s> Interp<'s> {
         let callee_value = match call.func.as_ref() {
             Expr::Name(_) if module_value => Some(self.eval(f, &call.func, depth)?),
             Expr::Name(n) if shadowed(f, n.id.as_str()) => Some(self.eval(f, &call.func, depth)?),
-            Expr::Call(_) | Expr::Subscript(_) => Some(self.eval(f, &call.func, depth)?),
+            // Also `(lambda x: x + 1)(n)`, `(dumps if fast else slow)(n)`.
+            Expr::Call(_)
+            | Expr::Subscript(_)
+            | Expr::Lambda(_)
+            | Expr::If(_)
+            | Expr::BoolOp(_)
+            | Expr::Named(_) => Some(self.eval(f, &call.func, depth)?),
             _ => None,
         };
         if let Some(None) = callee_value {
@@ -18294,14 +19201,7 @@ impl<'s> Interp<'s> {
         // `super().method(...)` (or `super(Class, self)`): dispatched below
         // once the arguments are evaluated.
         let super_method = match call.func.as_ref() {
-            Expr::Attribute(a)
-                if matches!(a.value.as_ref(), Expr::Call(c)
-                    if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super" && !shadowed(f, "super"))
-                        && c.arguments.keywords.is_empty()
-                        && c.arguments.args.len() <= 2) =>
-            {
-                Some(a.attr.id.to_string())
-            }
+            Expr::Attribute(a) if is_super(f, &a.value) => Some(a.attr.id.to_string()),
             _ => None,
         };
         if super_method.is_none()
@@ -18691,6 +19591,10 @@ impl<'s> Interp<'s> {
                 if self.is_outside(&known[0]) && READING_METHODS.contains(&method.as_str()) {
                     return Ok(self.external_text(&name, known));
                 }
+                // A static method.
+                if &**c == "str" && method == "maketrans" {
+                    return self.flow(value::maketrans(&known));
+                }
                 let all = known.clone();
                 let obj = known.remove(0);
                 let r = match &obj {
@@ -18742,6 +19646,11 @@ impl<'s> Interp<'s> {
                     "a class method inherited from {base}, a base class outside the analyzed code, was called"
                 ));
                 return Ok(self.external_call(&format!("{c}.{method}"), &args, &kwargs));
+            }
+            if let Value::Class(c) = cv
+                && let Some(Some(held)) = self.metaclass_attr(c, method, depth)?
+            {
+                return self.call_value(&held, args, kwargs, depth);
             }
             return Ok(self.unknown(format!(
                 "calling .{method} of {} is outside the simulation subset",
@@ -19049,7 +19958,12 @@ impl<'s> Interp<'s> {
                 && o.get(method).is_none()
                 && modeled(self, o, method))
         {
-            if let Some(why) = o.unknown_reason(method) {
+            match self.named_outside(o, method)? {
+                Some(Some(v)) => return self.call_value(&v, args, kwargs, depth),
+                Some(None) => return Ok(None),
+                None => {}
+            }
+            if let Some(why) = o.reason_of(method) {
                 return Ok(self.unknown_attr(method, &why));
             }
             if o.get(method).is_none()
@@ -19250,6 +20164,8 @@ impl<'s> Interp<'s> {
                             eq: o.eq,
                             order: o.order,
                             fields: o.fields.clone(),
+                            unshown: o.unshown.clone(),
+                            uncompared: o.uncompared.clone(),
                             attrs: Tracked::new(new_attrs),
                             unresolved: o.unresolved,
                             unknown: std::cell::RefCell::new(o.unknown_list()),
@@ -19753,6 +20669,17 @@ impl<'s> Interp<'s> {
                     });
                 }
                 _ => {}
+            }
+            // `str(data, encoding="utf-8")` decodes.
+            if builtin == "str"
+                && let Some(Some(data @ Value::Bytes(_))) = args.first()
+                && args.len() + kwargs.len() > 1
+            {
+                let data = data.clone();
+                args.remove(0);
+                return Ok(self
+                    .builtin_value_method(&data, "decode", &args, &kwargs, depth)?
+                    .flatten());
             }
             if !kwargs.is_empty() {
                 return Ok(self.unknown(format!(
@@ -20367,12 +21294,9 @@ fn returns_only(def: &ast::StmtFunctionDef, name: &str, defs: usize) -> bool {
 
 /// Parameters and names stored anywhere in a function body (not in nested
 /// functions or classes).
-fn local_names(def: &ast::StmtFunctionDef) -> std::collections::HashSet<String> {
+fn local_names(def: &ast::StmtFunctionDef) -> HashSet<String> {
     use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-    struct V(
-        std::collections::HashSet<String>,
-        std::collections::HashSet<String>,
-    );
+    struct V(HashSet<String>, HashSet<String>);
     impl<'a> Visitor<'a> for V {
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
             match stmt {
@@ -20433,7 +21357,7 @@ fn local_names(def: &ast::StmtFunctionDef) -> std::collections::HashSet<String> 
                 // Comprehension variables belong to the comprehension; only
                 // `:=` inside one binds in the function.
                 Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
-                    struct W<'b>(&'b mut std::collections::HashSet<String>);
+                    struct W<'b>(&'b mut HashSet<String>);
                     impl<'a> Visitor<'a> for W<'_> {
                         fn visit_expr(&mut self, expr: &'a Expr) {
                             match expr {
@@ -20630,7 +21554,7 @@ pub(crate) const PY_BUILTIN_NAMES: &[&str] = &[
 /// Names a module binds at its top level (also inside its `if`, `try`,
 /// `for` and `with` blocks), or None when it may bind names in ways the
 /// source does not show (`import *`, `globals()`, `exec`, builtins edits).
-fn module_bindings(module: &ParsedModule) -> Option<std::collections::HashSet<String>> {
+fn module_bindings(module: &ParsedModule) -> Option<HashSet<String>> {
     if binds_dynamically(module) {
         return None;
     }
@@ -20661,13 +21585,13 @@ fn module_binds(module: &ParsedModule, name: &str) -> bool {
 
 /// Names a module binds by its statements, and whether it also has an
 /// `import *`, a `match` or a `type` statement.
-fn module_names(module: &ParsedModule) -> (std::collections::HashSet<String>, bool) {
+fn module_names(module: &ParsedModule) -> (HashSet<String>, bool) {
     use ruff_python_ast::visitor::{Visitor, walk_except_handler, walk_expr, walk_stmt};
     struct V {
-        names: std::collections::HashSet<String>,
+        names: HashSet<String>,
         dynamic: bool,
     }
-    struct Globals<'n>(&'n mut std::collections::HashSet<String>);
+    struct Globals<'n>(&'n mut HashSet<String>);
     impl<'a> Visitor<'a> for Globals<'_> {
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
             if let Stmt::Global(g) = stmt {
@@ -21382,6 +22306,25 @@ fn thread_call(callee: &str, args: &[Val], kwargs: &[(String, Val)]) -> Option<V
 
 /// The object whose attributes `e` gives: `obj` of `obj.__dict__` and of
 /// `vars(obj)`.
+/// `__name__`.
+fn is_dunder(name: &str) -> bool {
+    name.len() > 4 && name.starts_with("__") && name.ends_with("__")
+}
+
+/// Whether `e` is `super()` or `super(Class, self)`, or a variable that
+/// holds it.
+fn is_super(f: &Frame<'_>, e: &Expr) -> bool {
+    match e {
+        Expr::Call(c) => {
+            matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super" && !shadowed(f, "super"))
+                && c.arguments.keywords.is_empty()
+                && c.arguments.args.len() <= 2
+        }
+        Expr::Name(n) => f.supers.contains(n.id.as_str()),
+        _ => false,
+    }
+}
+
 fn dict_owner<'e>(f: &Frame<'_>, e: &'e Expr) -> Option<&'e Expr> {
     match e {
         Expr::Attribute(a) if a.attr.id.as_str() == "__dict__" => Some(&a.value),
@@ -21403,8 +22346,8 @@ fn dict_owner<'e>(f: &Frame<'_>, e: &'e Expr) -> Option<&'e Expr> {
 /// a copy of a container is as good as the container there.
 #[derive(Default)]
 struct ReadSlots {
-    read: std::collections::HashSet<TextRange>,
-    returned: std::collections::HashSet<TextRange>,
+    read: HashSet<TextRange>,
+    returned: HashSet<TextRange>,
     /// The variable an expression is assigned to, when it is its only
     /// target.
     assigned: HashMap<TextRange, String>,
@@ -21614,6 +22557,8 @@ enum AtImport<'s> {
     Def(&'s ast::StmtFunctionDef),
     /// Imported: the dotted path written.
     Import(String),
+    /// Assigned from an expression.
+    Value(&'s Expr),
 }
 
 /// Whether a module-level statement may bind `name`, in itself or in the
@@ -21985,12 +22930,42 @@ const BUILTIN_FUNCTION_VALUES: &[&str] = &[
 /// Builtin types whose methods can be held in a value.
 const METHOD_TYPES: &[&str] = &["str", "list", "dict", "set", "frozenset", "tuple", "bytes"];
 
+/// Builtin types whose methods are held in a value only with their object.
+const HELD_TYPES: &[&str] = &["int", "float", "bool", "Pattern", "Match"];
+
+/// Special methods of builtin types the run calls by name
+/// (`xs.__len__()`, `getattr(xs, "__iter__", None)`).
+const HELD_DUNDERS: &[&str] = &[
+    "__add__",
+    "__contains__",
+    "__delitem__",
+    "__eq__",
+    "__ge__",
+    "__getitem__",
+    "__gt__",
+    "__hash__",
+    "__iter__",
+    "__le__",
+    "__len__",
+    "__lt__",
+    "__mul__",
+    "__ne__",
+    "__repr__",
+    "__setitem__",
+    "__str__",
+    "__sub__",
+];
+
 /// The type and name of a method of a builtin type held in a value.
 fn builtin_method(f: &value::FuncVal) -> Option<(&str, &str)> {
     let (class, method) = f.symbol.strip_prefix("<builtin>.")?.split_once('.')?;
     // `str.upper` without its text also takes the outside values below.
-    (METHOD_TYPES.contains(&class) && (class != "str" || f.bound.is_some()))
-        .then_some((class, method))
+    let known = if f.bound.is_some() {
+        METHOD_TYPES.contains(&class) || HELD_TYPES.contains(&class)
+    } else {
+        METHOD_TYPES.contains(&class) && class != "str"
+    };
+    known.then_some((class, method))
 }
 
 /// How many arguments a method of `list`, `dict` or `set` takes, for those
@@ -23163,9 +24138,9 @@ pub(super) fn is_generator(body: &[Stmt]) -> bool {
 const CELL_KEY: &str = "\u{0}cell:";
 
 /// Names declared `nonlocal` in a function body (not in nested functions).
-fn declared_nonlocals(body: &[Stmt]) -> std::collections::HashSet<String> {
+fn declared_nonlocals(body: &[Stmt]) -> HashSet<String> {
     use ruff_python_ast::visitor::{Visitor, walk_stmt};
-    struct V(std::collections::HashSet<String>);
+    struct V(HashSet<String>);
     impl Visitor<'_> for V {
         fn visit_stmt(&mut self, stmt: &Stmt) {
             match stmt {
@@ -23182,9 +24157,9 @@ fn declared_nonlocals(body: &[Stmt]) -> std::collections::HashSet<String> {
 
 /// Names a nested function body reads or declares `nonlocal`, at any depth
 /// (an over-approximation of its free variables).
-fn free_names_stmts(body: &[Stmt]) -> std::collections::HashSet<String> {
+fn free_names_stmts(body: &[Stmt]) -> HashSet<String> {
     use ruff_python_ast::visitor::{Visitor, walk_stmt};
-    struct V(std::collections::HashSet<String>);
+    struct V(HashSet<String>);
     impl Visitor<'_> for V {
         fn visit_stmt(&mut self, stmt: &Stmt) {
             if let Stmt::Nonlocal(g) = stmt {
@@ -23202,9 +24177,9 @@ fn free_names_stmts(body: &[Stmt]) -> std::collections::HashSet<String> {
 }
 
 /// Names read in an expression (lambdas and comprehensions included).
-fn collect_loads(e: &Expr, out: &mut std::collections::HashSet<String>) {
+fn collect_loads(e: &Expr, out: &mut HashSet<String>) {
     use ruff_python_ast::visitor::{Visitor, walk_expr};
-    struct V<'o>(&'o mut std::collections::HashSet<String>);
+    struct V<'o>(&'o mut HashSet<String>);
     impl Visitor<'_> for V<'_> {
         fn visit_expr(&mut self, e: &Expr) {
             if let Expr::Name(n) = e
@@ -23219,9 +24194,9 @@ fn collect_loads(e: &Expr, out: &mut std::collections::HashSet<String>) {
 }
 
 /// Names declared `global` in a function body (not in nested functions).
-fn declared_globals(body: &[Stmt]) -> std::collections::HashSet<String> {
+fn declared_globals(body: &[Stmt]) -> HashSet<String> {
     use ruff_python_ast::visitor::{Visitor, walk_stmt};
-    struct V(std::collections::HashSet<String>);
+    struct V(HashSet<String>);
     impl Visitor<'_> for V {
         fn visit_stmt(&mut self, stmt: &Stmt) {
             match stmt {
@@ -23931,6 +24906,18 @@ fn opaque_enter(cm: &Value) -> Option<Val> {
     }
 }
 
+/// Attributes of a logger that hold what the program has set up.
+const LOGGER_STATE: &[&str] = &[
+    "disabled",
+    "filters",
+    "handlers",
+    "level",
+    "manager",
+    "parent",
+    "propagate",
+    "root",
+];
+
 /// Logger methods with no effect on values.
 pub(crate) const LOGGER_NOOPS: &[&str] = &[
     "debug",
@@ -24024,6 +25011,38 @@ const OUTSIDE_DUNDERS: &[&str] = &[
     "__version__",
     "__version_info__",
     "__wrapped__",
+];
+
+/// What `dir()` lists for every class and object in Python 3.12, `__dict__`
+/// and `__weakref__` of a class without `__slots__` included.
+const DIR_OF_OBJECT: &[&str] = &[
+    "__class__",
+    "__delattr__",
+    "__dict__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__le__",
+    "__lt__",
+    "__module__",
+    "__ne__",
+    "__new__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+    "__weakref__",
 ];
 
 /// What `object` gives every object and class.

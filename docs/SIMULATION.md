@@ -132,7 +132,9 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   keys, sorted before conversion as in CPython,
   `ensure_ascii`, `allow_nan`, `default=f` called for what the encoder
   cannot write, with the object's own `__str__` for `default=str`;
-  CPython's key conversion and errors) and
+  members of an `Enum` with `str` or `int`; CPython's key conversion and
+  errors; a text named by what it was made of when a value in it is from
+  outside) and
   `json.loads` (errors are `JSONDecodeError`, a `ValueError`; UTF-8 bytes
   too, and of a value from outside the analyzed code, such as
   `resp.text`, it gives a value from outside).
@@ -398,7 +400,8 @@ static and class methods, class constants, inheritance,
 with their `object` counterparts, `__slots__`, `__init_subclass__` of a
 base outside, attributes assigned to a class while the run goes on
 (`cls._instance = self`), options of `@dataclass` (`kw_only`, `slots`,
-`repr=False`, `init=False` fields, computed defaults), and custom `__eq__`, `__lt__`, `__str__`, `__repr__`,
+`repr=False`, `init=False` fields, `field(repr=False, compare=False)`,
+computed defaults, also of constants of the class body), and custom `__eq__`, `__lt__`, `__str__`, `__repr__`,
 `__bool__`, `__len__`, `__getitem__` (a slice `obj[a:b]` passes a `slice`
 object), `__contains__`, arithmetic dunders
 (with reflection and `NotImplemented`), `total_ordering`. A class that
@@ -409,6 +412,15 @@ AttributeError` catch what it raises, and the dunders the evaluator
 calls itself (`__bool__`, `__len__`, ...) are looked up on the class
 only. With a base class outside the analyzed code such a name is
 UNKNOWN, since the base may have it.
+
+A metaclass of the analyzed code runs too: its `__call__` in place of the
+usual making of an object (singletons that keep `cls._instances`), its
+methods and attributes read from the class (`Kid.reset()`), `super()` in
+them. `super()` and `super(Class, cls)` may be kept in a variable or
+passed on; `Class.__dict__`, `vars(Class)` and `dir(Class)` list what the
+class body binds, and `Class.__doc__` is its docstring. Of two functions
+or methods with one name in the same body the last `def` that ran is the
+one called, and `@overload` stubs do not count.
 
 Descriptors of the analyzed code follow Python's protocol. A class
 attribute that holds an object whose class defines `__get__`
@@ -429,6 +441,10 @@ of the object's attributes; kept in a variable that is changed later it
 is UNKNOWN. `functools.update_wrapper(self, func)` gives such an object the
 function's `__name__`, `__qualname__`, `__doc__` and `__wrapped__`. `__delete__` is
 not modeled.
+
+Methods of numbers, texts and containers are values as well (`add =
+out.append`, `fmt = "x{}".format`, `(4.0).is_integer`), and the dunder
+methods of these types can be called by name (`rows.__len__()`).
 
 Module constants (a top-level name assigned once to literals or
 expressions of earlier constants) are read directly or through imports,
@@ -485,7 +501,10 @@ when nothing in the module binds it before (or through `global`,
 `globals()` or `exec`), and a standard-library module imported under a
 version check in `try: ... except ImportError:` (`if sys.version_info >=
 (3, 11): import tomllib`) is a value from outside, since which import runs
-depends on the Python version.
+depends on the Python version. A name assigned in the branches of an `if`
+or a `try` at module level (`if sys.platform == "win32": FOLDER = "C:"` /
+`else: FOLDER = "/"`, `run = _fast`) has the value of the branch that runs
+on Linux, when the conditions can be computed.
 Building an object of a class of the analyzed code at import time
 (`pool = Pool()`) runs `__new__`, `__init__`, `__post_init__` and the
 methods they use on `self`, so only what those change counts; every method
@@ -662,7 +681,11 @@ Explore spends at most `--explore-seconds` (default 60) in all: when the
 time is up, no new function or stub round starts and the functions left
 are listed as skipped with that reason. Each function's stub rounds also
 stop once it has used twice its share of the time left, so that one slow
-function leaves time for the others. These two time limits are the only
+function leaves time for the others. The round that answers the open
+questions (see "Values from outside the analyzed code") keeps a part of
+that time: no stub round starts that would leave none for it, and once the
+time is up it leaves out the cases it has not answered, at least 16 later,
+with a note that says how many. These two time limits are the only
 part of Explore that depends on the machine: with `--explore-seconds 0`
 only the step limits apply, and two runs on the same commit give the same
 results, however many threads Explore runs on. A CI job that compares
@@ -1260,7 +1283,8 @@ them with the known or with the unknown cases as your use requires.
 
 The questions still open after the last round are answered once more, by
 the run itself: a last round runs the cases they held up to the end, and
-each case makes up the answers no stub gave, both versions the same ones
+the others stay as they are. Each case makes up the answers no stub gave,
+both versions the same ones
 (mostly the answer that leads further: a value is there, has items, is
 none of the literals it is compared with), up to 200 per run. The answers are listed among
 the case's stubs. The round counts when it leaves no larger a share of
@@ -1405,7 +1429,7 @@ first line of the message.
 ## Outside the subset
 
 `asyncio` beyond `sleep`, `gather`, `wait_for`, `shield`, `run` and its locks and events, `@asynccontextmanager` outside a one-item `async with` (except as an Explore entry), pydantic validation beyond the values a field keeps, generators that change containers the code reading them looks at in between,
-metaclasses, classes with `__getattribute__`, classes with a builtin type as base,
+metaclasses that make or change the class (`__new__`, `__prepare__`), classes with `__getattribute__`, classes with a builtin type as base,
 aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration
 stubs calls into project code whose result is unknown, including an

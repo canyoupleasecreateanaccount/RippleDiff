@@ -90,7 +90,7 @@ From the full rerun after 0.8.0, largest first:
       Explore did not answer within its budget. Done: the questions
       still open after the last round get made-up answers, the same for
       both versions, and many more operations follow a value from
-      outside (changelog; 150 commits: 34,875 UNKNOWN cases to 19,587). What
+      outside (changelog; 150 commits: 31,954 UNKNOWN cases to 17,365). What
       is left is in BACKLOG ("From the work on UNKNOWN cases"). Before
       that: questions
       that differ only in a plain value (`'K' in cfg` for each key a loop

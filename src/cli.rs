@@ -1100,17 +1100,15 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             {
                 return None;
             }
-            let mut owner = None;
-            let mut cur = symbol;
-            while let Some((parent, _)) = cur.rsplit_once('.') {
-                if before.function(parent).is_some() || after.function(parent).is_some() {
-                    owner = Some(parent.to_owned());
-                    cur = parent;
-                } else {
-                    break;
-                }
+            let parent = |s: &str| {
+                python::eval::enclosing_function(&after, s)
+                    .or_else(|| python::eval::enclosing_function(&before, s))
+            };
+            let mut owner = parent(symbol)?;
+            while let Some(next) = parent(&owner) {
+                owner = next;
             }
-            owner
+            Some(owner)
         };
         let nested: Vec<(String, (u8, u32), String)> = relevant
             .iter()

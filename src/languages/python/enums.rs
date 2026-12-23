@@ -315,6 +315,11 @@ pub struct FieldDef {
     /// `field(init=False)`: not a parameter of `__init__`.
     #[serde(default)]
     pub no_init: bool,
+    /// `field(repr=False)` and `field(compare=False)`.
+    #[serde(default)]
+    pub no_repr: bool,
+    #[serde(default)]
+    pub no_compare: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -367,9 +372,19 @@ pub struct RecordDef {
     /// (`celsius#2`, after the getter).
     #[serde(default)]
     pub property_setters: BTreeMap<String, String>,
+    /// The symbols (`name#2`) of methods the body defines more than once:
+    /// the last definition is the class's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repeated: BTreeMap<String, String>,
     /// Derives from `abc.ABC` or has `metaclass=ABCMeta`.
     #[serde(default)]
     pub abc: bool,
+    /// Derives from `type` itself: a metaclass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub of_type: bool,
+    /// The metaclass of the analyzed code this class has, own or inherited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metaclass: Option<String>,
     /// Methods decorated with `@abstractmethod` in this class body.
     #[serde(default)]
     pub abstract_methods: std::collections::BTreeSet<String>,
@@ -401,6 +416,18 @@ pub struct RecordDef {
 }
 
 impl RecordDef {
+    /// The fields the generated repr leaves out.
+    pub(crate) fn unshown(&self) -> Vec<String> {
+        let out = self.fields.iter().filter(|f| f.no_repr);
+        out.map(|f| f.name.clone()).collect()
+    }
+
+    /// The fields the generated `==`, `<` and hash leave out.
+    pub(crate) fn uncompared(&self) -> Vec<String> {
+        let out = self.fields.iter().filter(|f| f.no_compare);
+        out.map(|f| f.name.clone()).collect()
+    }
+
     /// Whether its method `name` receives the class first: a class method,
     /// or `__new__`, which a call of the class gives it.
     pub fn takes_class(&self, name: &str) -> bool {
@@ -449,6 +476,8 @@ fn factory_lit(factory: &Expr) -> Option<Lit> {
             ["int"] => Lit::Int(0),
             ["float"] => Lit::Float(0.0),
             ["bool"] => Lit::Bool(false),
+            ["set"] => Lit::Set(Vec::new(), false),
+            ["frozenset"] => Lit::Set(Vec::new(), true),
             _ => return None,
         },
     })
@@ -2762,10 +2791,9 @@ fn field_call_default(expr: &Expr) -> Option<Lit> {
         match k.arg.as_ref()?.as_str() {
             "default" => default = Some(literal(&k.value)?),
             "default_factory" => default = Some(factory_lit(&k.value)?),
-            // `repr=False`/`compare=False` change the generated methods.
-            "repr" | "compare" if matches!(literal(&k.value), Some(Lit::Bool(true))) => {}
             "hash" | "metadata" | "doc" => {}
-            "kw_only" | "init" if matches!(literal(&k.value), Some(Lit::Bool(_))) => {}
+            "kw_only" | "init" | "repr" | "compare"
+                if matches!(literal(&k.value), Some(Lit::Bool(_))) => {}
             _ => return None,
         }
     }
@@ -2777,6 +2805,8 @@ fn field_call_default(expr: &Expr) -> Option<Lit> {
 struct FieldOptions {
     kw_only: Option<bool>,
     no_init: bool,
+    no_repr: bool,
+    no_compare: bool,
     /// `field(...)` without a default.
     required: bool,
 }
@@ -2792,7 +2822,7 @@ fn field_options(expr: &Expr) -> FieldOptions {
             k.arg.as_ref().is_some_and(|a| {
                 matches!(a.as_str(), "kw_only" | "init" | "hash" | "metadata" | "doc")
                     || matches!(a.as_str(), "repr" | "compare")
-                        && matches!(literal(&k.value), Some(Lit::Bool(true)))
+                        && matches!(literal(&k.value), Some(Lit::Bool(_)))
             })
         });
     for k in &call.arguments.keywords {
@@ -2802,6 +2832,8 @@ fn field_options(expr: &Expr) -> FieldOptions {
         match name.as_str() {
             "kw_only" => out.kw_only = Some(b.value),
             "init" => out.no_init = !b.value,
+            "repr" => out.no_repr = !b.value,
+            "compare" => out.no_compare = !b.value,
             _ => {}
         }
     }
@@ -3277,6 +3309,31 @@ impl EnumIndex {
             index.records.get_mut(s).expect("record").opaque =
                 (!outside || taken).then(|| METACLASS.to_owned());
         }
+        // A metaclass of the analyzed code that only says what calling the
+        // class does (`__call__` of a singleton) or adds methods of the
+        // class: instances are made as the run follows it.
+        let followed: Vec<(String, String)> = symbols
+            .iter()
+            .filter_map(|s| {
+                let r = &index.records[s];
+                let m = r.metaclass.as_ref()?;
+                index
+                    .follows_metaclass(m, &direct)
+                    .then(|| (s.clone(), m.clone()))
+            })
+            .collect();
+        for (s, _) in &followed {
+            let rec = index.records.get_mut(s).expect("record");
+            if rec.opaque.as_deref() == Some(METACLASS) {
+                rec.opaque = None;
+            }
+        }
+        for r in index.records.values_mut() {
+            if r.opaque.is_some() {
+                r.metaclass = None;
+            }
+        }
+        let own_metaclass: HashMap<String, String> = followed.into_iter().collect();
         for s in &symbols {
             // Python's method resolution order (C3) over record bases; the
             // first-base chain when it does not exist.
@@ -3331,6 +3388,9 @@ impl EnumIndex {
                 fields.push(f);
             }
             rec.fields = fields;
+            if rec.metaclass.is_none() {
+                rec.metaclass = chain.iter().find_map(|b| own_metaclass.get(b).cloned());
+            }
             rec.bases = chain;
             rec.mro = mro;
             rec.opaque = opaque;
@@ -3596,9 +3656,9 @@ impl EnumIndex {
         for k in call.arguments.keywords.iter() {
             match k.arg.as_ref()?.as_str() {
                 "default_factory" => factory = Some(&k.value),
-                "repr" | "compare" if matches!(literal(&k.value), Some(Lit::Bool(true))) => {}
                 "hash" | "metadata" | "doc" => {}
-                "kw_only" | "init" if matches!(literal(&k.value), Some(Lit::Bool(_))) => {}
+                "kw_only" | "init" | "repr" | "compare"
+                    if matches!(literal(&k.value), Some(Lit::Bool(_))) => {}
                 _ => return None,
             }
         }
@@ -3632,9 +3692,9 @@ impl EnumIndex {
             for k in call.arguments.keywords.iter() {
                 match k.arg.as_ref()?.as_str() {
                     "default" => default = Some(&k.value),
-                    "repr" | "compare" if matches!(literal(&k.value), Some(Lit::Bool(true))) => {}
                     "hash" | "metadata" | "doc" => {}
-                    "kw_only" | "init" if matches!(literal(&k.value), Some(Lit::Bool(_))) => {}
+                    "kw_only" | "init" | "repr" | "compare"
+                        if matches!(literal(&k.value), Some(Lit::Bool(_))) => {}
                     _ => return None,
                 }
             }
@@ -3777,6 +3837,8 @@ impl EnumIndex {
                 annotation: None,
                 kw_only: false,
                 no_init: false,
+                no_repr: false,
+                no_compare: false,
             })
             .collect();
         Some(RecordDef {
@@ -3796,9 +3858,12 @@ impl EnumIndex {
             mro: false,
             method_aliases: BTreeMap::new(),
             property_setters: BTreeMap::new(),
+            repeated: BTreeMap::new(),
             exception_base: None,
             class_decorators: Vec::new(),
             abc: false,
+            of_type: false,
+            metaclass: None,
             abstract_methods: Default::default(),
             body_names: Default::default(),
             abstract_inherited: Default::default(),
@@ -3886,9 +3951,12 @@ impl EnumIndex {
             mro: false,
             method_aliases: BTreeMap::new(),
             property_setters: BTreeMap::new(),
+            repeated: BTreeMap::new(),
             exception_base: None,
             class_decorators: Vec::new(),
             abc: false,
+            of_type: false,
+            metaclass: None,
             abstract_methods: Default::default(),
             body_names: Default::default(),
             abstract_inherited: Default::default(),
@@ -4074,6 +4142,10 @@ impl EnumIndex {
                     | "typing.Tuple" | "typing.Type",
                 ) => def.opaque = Some(format!("base class {}", parts.join("."))),
                 _ if parts == ["object"] => {}
+                None if parts == ["type"] => {
+                    def.of_type = true;
+                    def.opaque = Some("base class type".into());
+                }
                 None if around.is_some_and(|l| l.names.contains(parts[0])) => {
                     def.opaque =
                         Some("a base class that is a variable of the function around it".into());
@@ -4099,7 +4171,12 @@ impl EnumIndex {
             if abc {
                 def.abc = true;
             } else if k.arg.as_ref().is_none_or(|a| a.id.as_str() == "metaclass") {
-                def.opaque = Some(METACLASS.into());
+                def.metaclass = k
+                    .arg
+                    .as_ref()
+                    .and_then(|_| dotted(&k.value))
+                    .and_then(|p| resolve(&p));
+                def.opaque.get_or_insert_with(|| METACLASS.into());
             } else if def.opaque.is_none() {
                 def.opaque = Some(CLASS_KEYWORDS.into());
             }
@@ -4120,6 +4197,19 @@ impl EnumIndex {
             }
             auto
         });
+        let overload_stub = |f: &ast::StmtFunctionDef| {
+            f.decorator_list.iter().any(|d| {
+                dotted(&d.expression)
+                    .filter(|p| p.last() == Some(&"overload"))
+                    .and_then(|p| self.resolve(module, &p))
+                    .is_some_and(|full| {
+                        matches!(
+                            full.as_str(),
+                            "typing.overload" | "typing_extensions.overload"
+                        )
+                    })
+            })
+        };
         // Defs with the same name get `#2`, `#3`, ... in their symbols.
         let mut def_count: BTreeMap<String, u32> = BTreeMap::new();
         let symbol_of = |name: &str, n: u32| match n {
@@ -4133,9 +4223,10 @@ impl EnumIndex {
             match stmt {
                 Stmt::FunctionDef(f) => {
                     let name = f.name.id.to_string();
+                    // `@overload` signatures have no symbol of their own.
                     let n = {
                         let n = def_count.entry(name.clone()).or_insert(0);
-                        *n += 1;
+                        *n += u32::from(!overload_stub(f));
                         *n
                     };
                     if f.decorator_list.iter().any(|d| {
@@ -4206,6 +4297,9 @@ impl EnumIndex {
                     if !(kind == "setter"
                         && def.methods.get(&name).is_some_and(|k| k == "property"))
                     {
+                        if n > 1 && !overload_stub(f) {
+                            def.repeated.insert(name.clone(), symbol_of(&name, n));
+                        }
                         def.methods.insert(name, kind);
                     }
                 }
@@ -4277,6 +4371,8 @@ impl EnumIndex {
                         annotation: Some(ann.clone()),
                         kw_only: options.kw_only.unwrap_or(kw_only),
                         no_init: options.no_init,
+                        no_repr: options.no_repr,
+                        no_compare: options.no_compare,
                     });
                 }
                 Stmt::Assign(a) => {
@@ -4316,6 +4412,8 @@ impl EnumIndex {
                             annotation: None,
                             kw_only: false,
                             no_init: false,
+                            no_repr: false,
+                            no_compare: false,
                         });
                         continue;
                     }
@@ -4447,6 +4545,34 @@ impl EnumIndex {
             .any(|r| r.body_names.contains(name))
     }
 
+    /// Whether classes of the metaclass `meta` are made as others are: it
+    /// and its bases define nothing that runs then (`__new__`, `__init__`)
+    /// or that changes how the class itself is read or compared.
+    fn follows_metaclass(&self, meta: &str, direct: &HashMap<String, Vec<String>>) -> bool {
+        let (mut todo, mut seen) = (vec![meta.to_owned()], std::collections::BTreeSet::new());
+        while let Some(m) = todo.pop() {
+            if m == "abc.ABCMeta" || !seen.insert(m.clone()) {
+                continue;
+            }
+            let Some(r) = self.records.get(&m) else {
+                return false;
+            };
+            let known = r
+                .opaque
+                .as_deref()
+                .is_none_or(|why| r.of_type && why == "base class type");
+            let plain = |n: &String| {
+                !(n.starts_with("__") && n.ends_with("__")) && n != "mro"
+                    || matches!(n.as_str(), "__call__" | "__doc__" | "__slots__")
+            };
+            if !known || !r.methods.keys().all(plain) || !r.body_names.iter().all(plain) {
+                return false;
+            }
+            todo.extend(direct.get(&m).into_iter().flatten().cloned());
+        }
+        true
+    }
+
     /// Abstract methods an abstract class leaves without an implementation,
     /// sorted (instantiating it raises `TypeError`); empty for other classes.
     pub fn abstract_left(&self, class: &str) -> Vec<String> {
@@ -4483,14 +4609,14 @@ impl EnumIndex {
             .find_map(|c| {
                 let r = self.record_def(c)?;
                 if let Some(kind) = r.methods.get(name) {
+                    let name = r.repeated.get(name).map_or(name, String::as_str);
                     return Some(Some((format!("{c}.{name}"), kind.as_str())));
                 }
                 if let Some(target) = r.method_aliases.get(name) {
-                    return Some(
-                        r.methods
-                            .get(target)
-                            .map(|k| (format!("{c}.{target}"), k.as_str())),
-                    );
+                    return Some(r.methods.get(target).map(|k| {
+                        let own = r.repeated.get(target).unwrap_or(target);
+                        (format!("{c}.{own}"), k.as_str())
+                    }));
                 }
                 // A class attribute of a nearer class hides the bases' methods.
                 r.body_names.contains(name).then_some(None)
@@ -4905,22 +5031,62 @@ fn flag_dict(stmt: &Stmt) -> Option<(&str, Vec<(String, bool)>)> {
 /// Whether a statement of the body of `c` that ends before `at` binds
 /// `name`.
 fn bound_before(c: &ast::StmtClassDef, name: &str, at: u32) -> bool {
+    times_bound(c, name, at) > 0
+}
+
+/// How many statements of the body of `c` that end before `at` bind `name`.
+fn times_bound(c: &ast::StmtClassDef, name: &str, at: u32) -> usize {
     use ruff_text_size::Ranged;
-    c.body.iter().any(|s| {
+    let named = |t: &Expr| matches!(t, Expr::Name(n) if n.id.as_str() == name);
+    let binds = |s: &&Stmt| {
         u32::from(s.range().end()) <= at
             && match s {
-                Stmt::Assign(a) => a
-                    .targets
-                    .iter()
-                    .any(|t| matches!(t, Expr::Name(n) if n.id.as_str() == name)),
-                Stmt::AnnAssign(a) => {
-                    a.value.is_some()
-                        && matches!(a.target.as_ref(), Expr::Name(n) if n.id.as_str() == name)
-                }
+                Stmt::Assign(a) => a.targets.iter().any(named),
+                Stmt::AnnAssign(a) => a.value.is_some() && named(&a.target),
                 Stmt::FunctionDef(f) => f.name.id.as_str() == name,
                 _ => false,
             }
-    })
+    };
+    c.body.iter().filter(binds).count()
+}
+
+/// What a name read by the expression `e` in the body of a class in `body`
+/// is, for a name the body binds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InBody {
+    /// Not bound yet: the module's.
+    Later,
+    /// Bound once, before `e`.
+    Once,
+    /// Bound more than once, or read in a scope of its own.
+    Open,
+}
+
+pub(super) fn name_in_body(body: &[Stmt], name: &str, e: &Expr) -> InBody {
+    use ruff_text_size::Ranged;
+    let at = e.range();
+    let class = body.iter().find_map(|s| match s {
+        Stmt::ClassDef(c) if c.range().contains_range(at) => Some(c),
+        _ => None,
+    });
+    let Some(c) = class else {
+        return InBody::Open;
+    };
+    if c.body
+        .iter()
+        .any(|s| matches!(s, Stmt::ClassDef(i) if i.range().contains_range(at)))
+    {
+        return name_in_body(&c.body, name, e);
+    }
+    if has_own_scope(e) {
+        return InBody::Open;
+    }
+    let before = times_bound(c, name, at.start().into());
+    match (before, times_bound(c, name, c.range().end().into())) {
+        (0, _) => InBody::Later,
+        (1, 1) => InBody::Once,
+        _ => InBody::Open,
+    }
 }
 
 /// Whether `e` has a scope of its own (a lambda, a comprehension), which

@@ -181,6 +181,10 @@ pub struct FlowGraph {
     /// the call site, built on first use once the graph is complete.
     #[serde(skip)]
     args_by_function: std::sync::OnceLock<std::collections::HashMap<String, Vec<usize>>>,
+    /// A number of its own, given on first use once the graph is complete
+    /// (see `serial`).
+    #[serde(skip)]
+    serial: std::sync::OnceLock<u64>,
 }
 
 /// `inner` lies within `outer` (same file assumed).
@@ -227,6 +231,15 @@ impl FlowGraph {
         self.links.dedup();
         // Indexes into `links`.
         self.args_by_function = std::sync::OnceLock::new();
+    }
+
+    /// A number no other complete graph of the process has: what is computed
+    /// from two graphs is kept under theirs.
+    pub fn serial(&self) -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        *self
+            .serial
+            .get_or_init(|| NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The nodes of one function, in id order. Simulation asks this for

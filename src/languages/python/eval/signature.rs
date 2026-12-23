@@ -340,6 +340,8 @@ impl Interp<'_> {
             eq: true,
             order: true,
             fields: fields.iter().map(|(k, _)| (*k).to_owned()).collect(),
+            unshown: Vec::new(),
+            uncompared: Vec::new(),
             attrs: Tracked::new(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
             unresolved: false,
             unknown: Default::default(),

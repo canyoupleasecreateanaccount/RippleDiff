@@ -28,7 +28,7 @@ use crate::languages::python::value::Flow;
 use crate::languages::python::value::{Object, ObjectKind, Value};
 use crate::model::{
     CaseResult, CaseScenario, Comparison3, Confidence, Exploration, ExploreCase, ExploreCounts,
-    ExploreDimension, NodeKind, RunStatus, TypedValue,
+    ExploreDimension, NodeKind, RanCase, RunStatus, TypedValue,
 };
 
 use super::{SCENARIO_VERSION, ScenarioLimits, ScenarioSpec};
@@ -342,8 +342,8 @@ fn closure(env: &dyn SimEnv, entry: &str) -> Vec<String> {
         if !seen.insert(f.clone()) {
             continue;
         }
-        for (id, n) in &env.flow().nodes {
-            if n.function == f && n.kind == NodeKind::Callsite {
+        for (id, n) in env.flow().nodes_of(&f) {
+            if n.kind == NodeKind::Callsite {
                 for t in env.call_targets(id).into_iter().flatten() {
                     if env.function(t).is_some() && !env.is_method(t) {
                         todo.push(t.clone());
@@ -362,9 +362,8 @@ fn boundaries(
     fixed_stubs: &BTreeMap<String, Value>,
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    let set: BTreeSet<&String> = functions.iter().collect();
-    for (id, n) in &env.flow().nodes {
-        if n.kind != NodeKind::Callsite || !set.contains(&n.function) {
+    for (id, n) in functions.iter().flat_map(|f| env.flow().nodes_of(f)) {
+        if n.kind != NodeKind::Callsite {
             continue;
         }
         for t in env.call_targets(id).into_iter().flatten() {
@@ -412,7 +411,19 @@ fn boundaries(
             // `__init__` and other dunders shape objects: a stub would leave
             // them half-built.
             let dunder = t.rsplit('.').next().is_some_and(|n| n.starts_with("__"));
-            if !supported && !enum_class && !exception && !simulatable && !stdlib && !dunder {
+            // A lambda of the code runs as it is.
+            let lambda = t
+                .rsplit('.')
+                .next()
+                .is_some_and(|n| n.starts_with("<lambda"));
+            if !supported
+                && !enum_class
+                && !exception
+                && !simulatable
+                && !stdlib
+                && !dunder
+                && !lambda
+            {
                 out.insert(t.clone());
             }
         }
@@ -1002,8 +1013,15 @@ fn candidates(
     };
     let mut out = Vec::new();
     let strs = |out: &mut Vec<Value>| {
-        for s in &lits.strs {
-            push(out, Value::str(s));
+        // Each one once (`Literals`), and no more than can be kept.
+        let first = out.len();
+        for s in lits.strs.iter().take(cap.max(first) + 1) {
+            if !out[..first]
+                .iter()
+                .any(|v| matches!(v, Value::Str(x) if **x == **s))
+            {
+                out.push(Value::str(s));
+            }
         }
         push(out, Value::str(""));
         // Generic text after the code's own literals, so case, strip, split
@@ -1479,6 +1497,8 @@ fn make_record(class: &str, def: &RecordDef, values: Vec<Value>) -> Value {
         eq: def.eq,
         order: def.order,
         fields: def.fields.iter().map(|f| f.name.clone()).collect(),
+        unshown: def.unshown(),
+        uncompared: def.uncompared(),
         attrs: Tracked::new(
             def.fields
                 .iter()
@@ -1818,11 +1838,50 @@ fn is_call_to(e: &Expr, last: &str) -> bool {
     }
 }
 
+thread_local! {
+    /// The last names of the functions each definition calls, by its
+    /// address: for the exploration of one function, while the snapshots
+    /// do not change (`calls_named`).
+    static CALLED: std::cell::RefCell<HashMap<usize, HashSet<String>>> =
+        std::cell::RefCell::default();
+}
+
+/// Whether `def` calls a function named `last` somewhere (see
+/// [`is_call_to`]). Every round asks this for each stub of each function.
+fn calls_named(def: &StmtFunctionDef, last: &str) -> bool {
+    struct V(HashSet<String>);
+    impl Visitor<'_> for V {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Expr::Call(c) = expr {
+                match c.func.as_ref() {
+                    Expr::Name(n) => self.0.insert(n.id.to_string()),
+                    Expr::Attribute(a) => self.0.insert(a.attr.id.to_string()),
+                    _ => false,
+                };
+            }
+            walk_expr(self, expr);
+        }
+    }
+    CALLED.with(|c| {
+        c.borrow_mut()
+            .entry(std::ptr::from_ref(def) as usize)
+            .or_insert_with(|| {
+                let mut v = V(HashSet::new());
+                v.visit_body(&def.body);
+                v.0
+            })
+            .contains(last)
+    })
+}
+
 /// How `def` uses the result of a call to `callee` (see
 /// [`result_used_as_object`]): as an object (an attribute, a call, a `with`
 /// block), and as a collection (see [`used_as_collection`]).
 fn result_use(def: &StmtFunctionDef, callee: &str) -> (bool, bool) {
     let last = callee.rsplit('.').next().unwrap_or(callee);
+    if !calls_named(def, last) {
+        return (false, false);
+    }
     struct V<'a> {
         last: &'a str,
         names: Vec<String>,
@@ -3149,6 +3208,7 @@ fn explore_unguarded(
     preferred: &[Inputs],
     samples: Option<&BTreeMap<String, Vec<Value>>>,
 ) -> Result<Exploration> {
+    CALLED.with(|c| c.borrow_mut().clear());
     // New code has no old version: run the new one alone, and say what
     // it raises rather than how it changed.
     if before.function(entry).is_none() && after.function(entry).is_some() {
@@ -3173,7 +3233,7 @@ fn explore_unguarded(
         preferred,
         samples,
         made_by: &[],
-        answer_rest: false,
+        answer_rest: None,
         untyped_as_objects: false,
     };
     SPENT.with(|s| s.set(0));
@@ -3248,7 +3308,7 @@ fn call_returned_functions(
                 preferred: &[],
                 samples: None,
                 made_by: &makers,
-                answer_rest: false,
+                answer_rest: None,
                 untyped_as_objects: false,
             };
             let explored = explore_rounds(before, after, &function, &nested)?;
@@ -3315,6 +3375,7 @@ fn explore_rounds(
     // The cases of the best round held up by a name, with the values they
     // ran on: a round that answers the name runs them again first.
     let mut held: Vec<Held> = Vec::new();
+    let began = round_clock();
     let mut best = explore_round(
         before,
         after,
@@ -3378,6 +3439,8 @@ fn explore_rounds(
     // The last round left behind, with the names that held it up: once the
     // best round has nothing left to try, the rounds go on from it.
     let mut behind: Option<LeftBehind> = None;
+    // The longest round so far, when rounds have a time limit.
+    let mut longest = since(began);
     for _ in 0..MAX_STUB_ROUNDS {
         let spent = SPENT.with(|s| s.get());
         if best.skipped.is_some()
@@ -3387,9 +3450,13 @@ fn explore_rounds(
             || failed >= 2
             || past_deadline()
             || past_round_deadline()
+            // The round that answers the open questions settles more than
+            // another round of stubs: it keeps its time.
+            || (best.open_questions && !time_for_rounds(2, longest))
         {
             break;
         }
+        let round_began = round_clock();
         let dims: BTreeSet<String> = best.dimensions.iter().map(|d| d.name.clone()).collect();
         let pick = |candidates: &mut Vec<(String, usize)>, tried: &BTreeSet<String>| {
             // The names that hold up the most cases first.
@@ -3529,6 +3596,7 @@ fn explore_rounds(
             behind = Some((trial, std::mem::take(&mut found), next_held));
             failed += 1;
         }
+        longest = longest.max(since(round_began));
     }
     if let Some((t, t_ran)) = top {
         let settled = |e: &Exploration| e.cases.len() - e.counts.unknown as usize;
@@ -3560,7 +3628,7 @@ fn explore_rounds(
         && !past_round_deadline()
     {
         let last = ExploreOptions {
-            answer_rest: true,
+            answer_rest: Some(&best),
             ..*options
         };
         let next = explore_round(
@@ -3583,8 +3651,49 @@ fn explore_rounds(
             left.extend(next.cases);
         }
     }
+    best.ran.clear();
+    drop_undefined(&mut best);
     carry_changed(&mut best, left);
     Ok(best)
+}
+
+/// Cases in which the enclosing function did not come to the `def` of a
+/// nested entry (`if isinstance(f, A): def apply(...)` with a question
+/// answered the other way) say nothing about it: there is no such function
+/// to call. They stay when no case came there.
+fn drop_undefined(best: &mut Exploration) {
+    let undefined = |c: &ExploreCase| {
+        c.unknown
+            && [&c.before, &c.after].iter().all(|r| {
+                r.reason
+                    .as_deref()
+                    .is_some_and(|why| why.contains(crate::languages::python::eval::NOT_DEFINED))
+            })
+    };
+    if best.cases.iter().all(undefined) {
+        return;
+    }
+    let all = best.cases.len();
+    let counts = &mut best.counts;
+    best.cases.retain(|c| {
+        let gone = undefined(c);
+        if gone {
+            counts.unknown -= 1;
+            counts.external -= u32::from(c.external);
+        }
+        !gone
+    });
+    let gone = all - best.cases.len();
+    if gone > 0 {
+        best.notes.push(format!(
+            "{gone} case(s) left out: the function around this one does not define it with the answers they try"
+        ));
+    }
+}
+
+/// Whether two cases ran on the same values.
+fn same_case(a: &ExploreCase, b: &ExploreCase) -> bool {
+    a.inputs == b.inputs && a.then_call == b.then_call && a.fields == b.fields && a.stubs == b.stubs
 }
 
 /// The cases whose input the constructor turned away with an error about the kind of value it got.
@@ -3690,20 +3799,18 @@ fn new_code_notes(e: &Exploration) -> Vec<String> {
 /// variables its enclosing function gives it, since running the enclosing
 /// function would not run it.
 pub fn runs_inside_factory(env: &dyn SimEnv, symbol: &str) -> bool {
-    let Some((owner, name)) = symbol.rsplit_once('.') else {
+    use crate::languages::python::eval::enclosing_function;
+    let Some(owner) = enclosing_function(env, symbol) else {
         return false;
     };
-    let Some((def, _, _)) = env.function(owner) else {
+    let Some((def, _, _)) = env.function(&owner) else {
         return false;
     };
-    if env.function(symbol).is_none()
-        || env.is_method(owner)
-        || owner
-            .rsplit_once('.')
-            .is_some_and(|(o, _)| env.function(o).is_some())
-    {
+    if env.is_method(&owner) || enclosing_function(env, &owner).is_some() {
         return false;
     }
+    let name = symbol.rsplit('.').next().unwrap_or(symbol);
+    let name = name.split('#').next().unwrap_or(name);
     struct Calls<'n>(&'n str, bool);
     impl<'a> Visitor<'a> for Calls<'_> {
         fn visit_expr(&mut self, expr: &'a Expr) {
@@ -3814,6 +3921,26 @@ pub fn set_round_deadline(deadline: Option<std::time::Instant>) {
     ROUND_DEADLINE.with(|d| d.set(deadline));
 }
 
+/// The time now, when rounds have a time limit (there is no clock in the
+/// browser, and no limit).
+fn round_clock() -> Option<std::time::Instant> {
+    ROUND_DEADLINE
+        .with(|d| d.get())
+        .map(|_| std::time::Instant::now())
+}
+
+/// The time since `began` (see `round_clock`).
+fn since(began: Option<std::time::Instant>) -> std::time::Duration {
+    began.map_or(std::time::Duration::ZERO, |b| b.elapsed())
+}
+
+/// Whether `n` more rounds as long as `one` end before the round deadline.
+fn time_for_rounds(n: u32, one: std::time::Duration) -> bool {
+    ROUND_DEADLINE
+        .with(|d| d.get())
+        .is_none_or(|d| std::time::Instant::now() + one * n <= d)
+}
+
 fn past_round_deadline() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
@@ -3886,6 +4013,9 @@ fn answer_questions(
 /// How many ways of answering the open questions a case tries (see
 /// `ExploreOptions::answer_rest`).
 const ANSWER_TURNS: u64 = 2;
+/// Cases of the round that answers the open questions run even when the time
+/// of the function is up.
+const MIN_ANSWERED_CASES: usize = 16;
 /// Rounds of stubbing calls whose result was unknown.
 const MAX_STUB_ROUNDS: usize = 6;
 /// Returned functions explored per level (see `call_returned_functions`).
@@ -4061,6 +4191,10 @@ fn unpack_counts(def: &StmtFunctionDef, callee: &str) -> BTreeSet<usize> {
             }
             walk_stmt(self, stmt);
         }
+    }
+    let last = callee.rsplit('.').next().unwrap_or(callee);
+    if !calls_named(def, last) {
+        return BTreeSet::new();
     }
     let mut calls = Calls {
         last: callee.rsplit('.').next().unwrap_or(callee),
@@ -4299,9 +4433,9 @@ struct ExploreOptions<'a> {
     /// one of these cases of that function (in turn) and calls what it
     /// returned with the entry's inputs (see `call_returned_functions`).
     made_by: &'a [ExploreCase],
-    /// Have the cases a question holds up answer it (and those after it)
-    /// themselves: the last round.
-    answer_rest: bool,
+    /// Have the cases of this round that a question holds up answer it (and
+    /// those after it) themselves, and keep the others: the last round.
+    answer_rest: Option<&'a Exploration>,
     /// Whether constructor parameters whose type nothing tells get objects
     /// from outside the analyzed code (see `turned_away`).
     untyped_as_objects: bool,
@@ -5387,7 +5521,44 @@ fn explore_round(
         .sum();
     let mut notes = Vec::new();
     let mut open_questions = false;
+    let mut ran: Vec<RanCase> = Vec::new();
+    // The cases this round answered itself, and those it had no time for.
+    let (mut answered, mut left_out) = (0, 0);
     for (k, idx) in vectors.take(max_cases.max(1)).enumerate() {
+        if let Some(last) = answer_rest {
+            // Runs that answer their questions go further, and take longer
+            // than the rounds before said: once the time is up, the cases
+            // still held up are not run.
+            let known = last.ran.iter().position(|r| r.combination == k);
+            if let Some(i) = known
+                && !last.ran[i].open
+            {
+                let (case, how) = (last.cases[i].clone(), last.ran[i]);
+                if cases.iter().any(|c| same_case(c, &case)) {
+                    continue;
+                }
+                counts.external += u32::from(case.external);
+                counts.output_changed += u32::from(case.output_changed);
+                counts.branch_changed += u32::from(case.branch_changed);
+                counts.error_changed += u32::from(case.error_changed);
+                counts.same_error += u32::from(case.same_error);
+                counts.unknown += u32::from(case.unknown);
+                counts.same += u32::from(how.same);
+                cases.push(case);
+                ran.push(how);
+                for a in 0..idx.len() {
+                    for b in a..idx.len() {
+                        tried.insert((a, idx[a], b, idx[b]));
+                    }
+                }
+                continue;
+            }
+            if answered >= MIN_ANSWERED_CASES && past_round_deadline() {
+                left_out += u32::from(known.is_some());
+                continue;
+            }
+            answered += 1;
+        }
         let mut inputs = BTreeMap::new();
         let mut stub_values = BTreeMap::new();
         // The generated values themselves, for the wrong-kind check.
@@ -5553,8 +5724,8 @@ fn explore_round(
             run = super::run_summary(&current, before, after)?;
             SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
         }
-        open_questions |= question_open(&run.before) || question_open(&run.after);
-        if answer_rest {
+        let mut open = question_open(&run.before) || question_open(&run.after);
+        if answer_rest.is_some() {
             answer_questions(
                 &mut run,
                 &mut current,
@@ -5590,7 +5761,9 @@ fn explore_round(
             SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
         }
         // Without those stubs the runs may ask something new.
-        if answer_rest {
+        open |= question_open(&run.before) || question_open(&run.after);
+        open_questions |= open;
+        if answer_rest.is_some() {
             answer_questions(
                 &mut run,
                 &mut current,
@@ -5878,7 +6051,7 @@ fn explore_round(
         // the conditions come from a run of the same input with none, where
         // a condition that needs one stops the run instead. A version that
         // ends the same way there ends so whatever the outside code does.
-        if (unpaired_stubs || unpaired_questions) && !agree {
+        if (unpaired_stubs || unpaired_questions || unsure_error) && !agree {
             let key = serde_json::to_string(&current.inputs).unwrap_or_default();
             if !decided_alone.contains_key(&key) {
                 let mut alone = current.clone();
@@ -5999,12 +6172,11 @@ fn explore_round(
         counts.error_changed += u32::from(error_changed);
         counts.same_error += u32::from(same_error);
         counts.unknown += u32::from(unknown);
-        counts.same += u32::from(
-            !incomplete
-                && returned
-                && run.result.comparison == Comparison3::Same
-                && !branch_changed,
-        );
+        let same = !incomplete
+            && returned
+            && run.result.comparison == Comparison3::Same
+            && !branch_changed;
+        counts.same += u32::from(same);
         // The rule that made the case unknown, when neither side's own
         // reason says it.
         let side_unknown =
@@ -6102,6 +6274,11 @@ fn explore_round(
             case.confidence_reason = Some(why.to_owned());
         }
         cases.push(case);
+        ran.push(RanCase {
+            combination: k,
+            open,
+            same,
+        });
         for a in 0..idx.len() {
             for b in a..idx.len() {
                 tried.insert((a, idx[a], b, idx[b]));
@@ -6119,11 +6296,17 @@ fn explore_round(
             break;
         }
     }
+    if left_out > 0 {
+        notes.push(format!(
+            "{left_out} case(s) left out: the time for this function was up before the questions they ask about outside values were answered"
+        ));
+    }
     Ok(Exploration {
         entry: entry.to_owned(),
         skipped: None,
         new_code: false,
         open_questions,
+        ran,
         notes,
         dimensions: dims
             .into_iter()
@@ -6153,8 +6336,6 @@ fn explore_round(
     })
 }
 
-/// An AttributeError for a method a number, a bool, None, a str or a
-/// container lacks: what a made-up stub value of the wrong kind gives.
 /// The input and the keyword its constructor rejected in this version
 /// (`input 'style' cannot be built in this version (TypeError: __init__()
 /// got an unexpected keyword argument 'font_config')`).
@@ -6246,6 +6427,8 @@ fn printed_alike_difference(b: &CaseResult, a: &CaseResult) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
+    // What both versions set says more than a new attribute.
+    parts.sort_by_key(|p| p.contains("(not set)"));
     let more = parts.len().saturating_sub(3);
     parts.truncate(3);
     if more > 0 {
@@ -6313,6 +6496,8 @@ fn confidence(
     })
 }
 
+/// An AttributeError for a method a number, a bool, None, a str or a
+/// container lacks: what a made-up stub value of the wrong kind gives.
 fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
     side_exception(r).is_some_and(|reason| {
         let scalar = ["'int'", "'float'", "'bool'", "'NoneType'"];
@@ -6350,11 +6535,29 @@ fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
             || reason.starts_with("TypeError: can only concatenate ")
             || reason.starts_with("TypeError: can't multiply sequence by non-int")
             || reason.starts_with("TypeError: bad operand type for unary ")
+            || kind_in_text(reason).is_some()
             // A made-up value where a class is needed (`issubclass(cls, X)`).
             || reason.starts_with("TypeError: issubclass() arg 1 must be a class")
             || reason.starts_with("TypeError: isinstance() arg 2 must be a type")
             || reason.starts_with("TypeError: issubclass() arg 2 must be a class")
     })
+}
+
+/// The type of a value code that needs text turned away: `re.match(p, 1)`,
+/// `", ".join([1])`, `open(1.0)`, `1 in "text"`, `x in 1`.
+fn kind_in_text(reason: &str) -> Option<&str> {
+    let rest = reason.strip_prefix("TypeError: ")?;
+    if let Some(ty) = rest.strip_prefix("expected string or bytes-like object, got '") {
+        return ty.strip_suffix('\'');
+    }
+    if let Some(ty) = rest.strip_prefix("argument of type '") {
+        return ty.strip_suffix("' is not iterable");
+    }
+    if let Some((_, ty)) = rest.split_once("expected str instance, ") {
+        return ty.strip_suffix(" found");
+    }
+    rest.strip_prefix("expected str, bytes or os.PathLike object, not ")
+        .or_else(|| rest.strip_prefix("'in <string>' requires string as left operand, not "))
 }
 
 /// The exception a side ended with: its error, or what a generator it
@@ -6414,6 +6617,9 @@ fn wrong_kind_type(reason: &str) -> Option<&str> {
         || reason.starts_with("ValueError: too many values to unpack")
     {
         return Some("tuple|list");
+    }
+    if let Some(ty) = kind_in_text(reason) {
+        return Some(ty);
     }
     // `unsupported operand type(s) for **: 'str' and 'int'`: either side.
     if let Some(rest) = reason.strip_prefix("TypeError: unsupported operand type(s) for ") {
@@ -6514,6 +6720,12 @@ pub fn method_kind(env: &dyn SimEnv, symbol: &str) -> Option<MethodKind> {
     if def.opaque.is_some() {
         return None;
     }
+    // `f#2`: the class's when it is the last `def f` of the body.
+    let name = match name.split_once('#') {
+        Some((base, _)) if def.repeated.get(base).is_some_and(|own| own == name) => base,
+        Some(_) => return None,
+        None => name,
+    };
     match def.methods.get(name)?.as_str() {
         // Called with the class, like a class method.
         "staticmethod" if name == "__new__" => Some(MethodKind::Class),

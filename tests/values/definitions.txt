@@ -1,0 +1,107 @@
+Functions and methods of one name defined more than once, overload
+stubs, lambdas called where they are written.
+=== file m.py
+import typing as t
+from typing import overload
+
+
+def pick(flag):
+    if flag:
+        def fn(x):
+            return x + NNN
+    else:
+        def fn(x):
+            return x * 10 + NNN
+    return fn
+
+
+def branches(n):
+    return pick(True)(n), pick(False)(n)
+
+
+def again(n):
+    def g(x):
+        return x
+    a = g(n)
+
+    def g(x):
+        return x + NNN
+    return a, g(n)
+
+
+def deep(n):
+    def g(x):
+        def h(y):
+            return y
+        return h(x)
+    a = g(n)
+
+    def g(x):
+        def h(y):
+            return y + NNN
+        return h(x)
+    return a, g(n)
+
+
+class M:
+    def f(self, n):
+        return n
+
+    def f(self, n):
+        return n + NNN
+
+    def g(self, n):
+        return self.f(n)
+
+
+def methods(n):
+    return M().g(n)
+
+
+class Client:
+    @overload
+    def req(self, n: int) -> int: ...
+
+    @overload
+    def req(self, n: str) -> str: ...
+
+    def req(self, n):
+        return n + NNN
+
+    @t.overload
+    def two(self, n: int) -> int: ...
+
+    def two(self, n):
+        return n
+
+    def two(self, n):
+        return n * NNN
+
+
+def stubs(n):
+    c = Client()
+    return c.req(n), c.two(n)
+
+
+def called_in_place(n):
+    f = None
+    return (lambda x: x + NNN)(n), (f or M().g)(n), (len if n > 9 else str)([n]), (g := M().f)(n) + g(n)
+=== values
+m.branches(1)
+  before: (2, 11)
+  after: (3, 12)
+m.again(1)
+  before: (1, 2)
+  after: (1, 3)
+m.deep(1)
+  before: (1, 2)
+  after: (1, 3)
+m.methods(1)
+  before: 2
+  after: 3
+m.stubs(1)
+  before: (2, 1)
+  after: (3, 2)
+m.called_in_place(1)
+  before: (2, 2, '[1]', 4)
+  after: (3, 3, '[1]', 6)

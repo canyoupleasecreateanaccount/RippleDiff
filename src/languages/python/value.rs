@@ -859,6 +859,10 @@ pub enum ObjectKind {
     Plain,
 }
 
+/// How the entries start that stand for attributes set under a name from
+/// outside the analyzed code.
+const NAMED_OUTSIDE: &str = "<named ";
+
 /// An instance: class symbol and attributes in definition order.
 #[derive(Debug)]
 pub struct Object {
@@ -867,8 +871,11 @@ pub struct Object {
     pub frozen: bool,
     pub eq: bool,
     pub order: bool,
-    /// Fields shown by the generated repr (dataclass and NamedTuple).
+    /// Fields of a dataclass or a NamedTuple.
     pub fields: Vec<String>,
+    /// Fields with `repr=False` and with `compare=False`.
+    pub unshown: Vec<String>,
+    pub uncompared: Vec<String>,
     pub attrs: Tracked<Vec<(String, Value)>>,
     /// Set by a scenario before the class is looked up in a version.
     pub unresolved: bool,
@@ -909,19 +916,65 @@ impl Object {
         if watch::pending(self.attrs.serial(), name).is_some() {
             return None;
         }
-        self.attrs
-            .borrow()
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.clone())
+        let own = !name.starts_with('<');
+        for (k, v) in self.attrs.borrow().iter().rev() {
+            if k == name {
+                return Some(v.clone());
+            }
+            // It may be the one: see `store_named`.
+            if own && k.starts_with(NAMED_OUTSIDE) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// `setattr(self, name, v)` with a name from outside the analyzed code,
+    /// `text` in short: kept after the attributes it may replace. From here
+    /// on `get` gives only what is written later, and a read has to ask
+    /// whether the name is the attribute's (`named_after`).
+    pub fn store_named(&self, text: &str, name: Value, v: Value) {
+        self.set(
+            &format!("{NAMED_OUTSIDE}{text}>"),
+            Value::tuple(vec![name, v]),
+        );
+    }
+
+    /// The names from outside, with their values, set after attribute
+    /// `name` was last written, the last one first; and what was written.
+    pub fn named_after(&self, name: &str) -> (Vec<(Value, Value)>, Option<Value>) {
+        let mut out = Vec::new();
+        for (k, v) in self.attrs.borrow().iter().rev() {
+            if k == name {
+                return (out, Some(v.clone()));
+            }
+            if k.starts_with(NAMED_OUTSIDE)
+                && let Value::Tuple(t) = v
+                && let [n, v] = &t[..]
+            {
+                out.push((n.clone(), v.clone()));
+            }
+        }
+        (out, None)
     }
 
     pub fn set(&self, name: &str, v: Value) {
         watch::write(self.attrs.serial(), Some(name));
         self.unknown.borrow_mut().retain(|(k, _)| k != name);
+        let reads = self.attrs.may_hold_reads() || is_grown(self, name, &v);
         let mut attrs = self.attrs.quiet_mut();
-        match attrs.iter_mut().find(|(k, _)| k == name) {
-            Some(slot) => slot.1 = v,
+        self.attrs.set_may_hold_reads(reads);
+        match attrs.iter().position(|(k, _)| k == name) {
+            // Written after a name from outside: known again.
+            Some(i)
+                if attrs[i + 1..]
+                    .iter()
+                    .any(|(k, _)| k.starts_with(NAMED_OUTSIDE)) =>
+            {
+                attrs.remove(i);
+                attrs.push((name.to_owned(), v));
+            }
+            Some(i) => attrs[i].1 = v,
             None => attrs.push((name.to_owned(), v)),
         }
     }
@@ -980,6 +1033,14 @@ impl Object {
 
     /// Why attribute `name` is unknown, when it is.
     pub fn unknown_reason(&self, name: &str) -> Option<String> {
+        self.reason_of(name).or_else(|| {
+            (!self.named_after(name).0.is_empty())
+                .then(|| "it may have been set under a name from outside the analyzed code".into())
+        })
+    }
+
+    /// As `unknown_reason`, once the names from outside were asked about.
+    pub fn reason_of(&self, name: &str) -> Option<String> {
         self.unknown
             .borrow()
             .iter()
@@ -1012,9 +1073,16 @@ impl Object {
         before != self.attrs.borrow().len() + self.unknown.borrow().len()
     }
 
-    /// Values of the generated fields, in order.
+    /// Values of the fields the generated `==` compares, in order.
     pub fn field_values(&self) -> Option<Vec<Value>> {
-        self.fields.iter().map(|f| self.get(f)).collect()
+        let compared = |f: &&String| !self.uncompared.contains(f);
+        let fields = self.fields.iter().filter(compared);
+        fields.map(|f| self.get(f)).collect()
+    }
+
+    /// The fields the generated repr shows, in order.
+    pub fn shown_fields(&self) -> impl Iterator<Item = &String> {
+        self.fields.iter().filter(|f| !self.unshown.contains(f))
     }
 
     pub fn class_name(&self) -> &str {
@@ -1458,6 +1526,8 @@ impl Value {
                     eq: o.eq,
                     order: o.order,
                     fields: o.fields.clone(),
+                    unshown: o.unshown.clone(),
+                    uncompared: o.uncompared.clone(),
                     attrs: Tracked::new(Vec::new()),
                     unresolved: o.unresolved,
                     unknown: std::cell::RefCell::new(o.unknown_list()),
@@ -2063,8 +2133,7 @@ fn repr_at(v: &Value, depth: usize) -> String {
         Value::Object(o) if o.kind != ObjectKind::Plain => format!(
             "{}({})",
             o.class_name(),
-            o.fields
-                .iter()
+            o.shown_fields()
                 .map(|f| match o.get(f) {
                     Some(v) => format!("{f}={}", repr_at(&v, depth + 1)),
                     None => format!("{f}=?"),
@@ -2533,6 +2602,8 @@ pub fn synthesized_object(label: &str, attrs: Vec<(String, Value)>) -> Value {
         eq: false,
         order: false,
         fields: Vec::new(),
+        unshown: Vec::new(),
+        uncompared: Vec::new(),
         attrs: Tracked::new(attrs),
         unresolved: false,
         unknown: Default::default(),
@@ -2610,6 +2681,8 @@ pub fn external_object(origin: &str) -> Value {
         eq: false,
         order: false,
         fields: Vec::new(),
+        unshown: Vec::new(),
+        uncompared: Vec::new(),
         attrs: Tracked::new(Vec::new()),
         unresolved: false,
         unknown: Default::default(),
@@ -2933,16 +3006,27 @@ pub fn keep_with_args(c: &Object, more: Value) {
 /// written into it: a read afterwards may give another one. What was
 /// assigned or written into them stays.
 pub fn forget_reads(o: &Object) {
-    let stale: Vec<String> = o
-        .attrs
-        .borrow()
+    let attrs = o.attrs.borrow();
+    // A loop that writes thousands of items looks once.
+    if !o.attrs.may_hold_reads() {
+        return;
+    }
+    let mut left = false;
+    let stale: Vec<String> = attrs
         .iter()
-        .filter(|(k, v)| is_grown_child(o, k, v))
+        .filter(|(k, v)| {
+            let grown = is_grown(o, k, v);
+            let stale = grown && is_grown_child(o, k, v);
+            left |= grown && !stale;
+            stale
+        })
         .map(|(k, _)| k.clone())
         .collect();
+    drop(attrs);
     if !stale.is_empty() {
         o.attrs.quiet_mut().retain(|(k, _)| !stale.contains(k));
     }
+    o.attrs.set_may_hold_reads(left);
 }
 
 /// `json.loads` or `json.load` gave (an item written into it with a key
@@ -3210,11 +3294,11 @@ pub fn same_known_parts(a: &Value, b: &Value) -> Option<bool> {
                 }
             }
             // Other holders of external values (sets, views, generators).
-            _ => {
-                if !a.same(b) {
-                    out.1 = true;
-                }
-            }
+            _ if a.same(b) => {}
+            // `None` against an object that holds one: of different types
+            // whatever the external value is.
+            _ if a.type_name() != b.type_name() => out.0 = true,
+            _ => out.1 = true,
         }
     }
     let mut out = (false, false);
@@ -3336,6 +3420,8 @@ pub fn plain_object(class: &str) -> Value {
         eq: false,
         order: false,
         fields: Vec::new(),
+        unshown: Vec::new(),
+        uncompared: Vec::new(),
         attrs: Tracked::new(Vec::new()),
         unresolved: false,
         unknown: Default::default(),
@@ -3364,6 +3450,8 @@ pub fn exception_with_args(name: &str, args: Vec<Value>) -> Value {
         eq: false,
         order: false,
         fields: Vec::new(),
+        unshown: Vec::new(),
+        uncompared: Vec::new(),
         attrs: Tracked::new(attrs),
         unresolved: false,
         unknown: Default::default(),
@@ -3980,9 +4068,108 @@ fn replaced_len(s: &str, a: &str, b: &str, count: usize) -> usize {
     (s.len() - hits * a.len()).saturating_add(hits.saturating_mul(b.len()))
 }
 
+/// `str.maketrans(...)`: characters by number.
+pub fn maketrans(args: &[Value]) -> Flow {
+    let one = |s: &str| {
+        let mut c = s.chars();
+        c.next().filter(|_| c.next().is_none())
+    };
+    match args {
+        [Value::Dict(d)] => {
+            let mut out = Vec::new();
+            for (k, v) in d.borrow().iter() {
+                let key = match k {
+                    Value::Int(_) => k.clone(),
+                    Value::Str(s) => match one(s) {
+                        Some(c) => Value::Int(i64::from(u32::from(c))),
+                        None => {
+                            return raise(
+                                "ValueError",
+                                "string keys in translate table must be of length 1",
+                            );
+                        }
+                    },
+                    _ => {
+                        return raise(
+                            "TypeError",
+                            "keys in translate table must be strings or integers",
+                        );
+                    }
+                };
+                out.retain(|(x, _)| *x != key);
+                out.push((key, v.clone()));
+            }
+            Flow::Value(Value::dict(out))
+        }
+        [Value::Str(from), Value::Str(to), rest @ ..] if rest.len() <= 1 => {
+            if from.chars().count() != to.chars().count() {
+                return raise(
+                    "ValueError",
+                    "the first two maketrans arguments must have equal length",
+                );
+            }
+            let mut out: Vec<(Value, Value)> = Vec::new();
+            let mut set = |k: char, v: Value| {
+                let k = Value::Int(i64::from(u32::from(k)));
+                match out.iter_mut().find(|(x, _)| *x == k) {
+                    Some(slot) => slot.1 = v,
+                    None => out.push((k, v)),
+                }
+            };
+            for (a, b) in from.chars().zip(to.chars()) {
+                set(a, Value::Int(i64::from(u32::from(b))));
+            }
+            match rest {
+                [] => {}
+                [Value::Str(gone)] => gone.chars().for_each(|c| set(c, Value::None)),
+                _ => return unknown("str.maketrans() with these arguments is outside the subset"),
+            }
+            Flow::Value(Value::dict(out))
+        }
+        _ => unknown("str.maketrans() with these arguments is outside the subset"),
+    }
+}
+
+/// `s.translate(table)` with a dict of character numbers.
+fn translate(s: &str, table: &DictObj) -> Flow {
+    let table = table.borrow();
+    if !table
+        .iter()
+        .all(|(k, _)| matches!(k, Value::Int(_) | Value::Str(_)))
+    {
+        return unknown("str.translate() with this table is outside the subset");
+    }
+    let mut out = String::new();
+    for c in s.chars() {
+        let key = i64::from(u32::from(c));
+        match table
+            .iter()
+            .find(|(k, _)| matches!(k, Value::Int(i) if *i == key))
+            .map(|(_, v)| v)
+        {
+            None => out.push(c),
+            Some(Value::None) => {}
+            Some(Value::Str(t)) => out.push_str(t),
+            Some(Value::Int(i)) => match u32::try_from(*i).ok().and_then(char::from_u32) {
+                Some(t) => out.push(t),
+                None => return unknown("str.translate() to this character is outside the subset"),
+            },
+            Some(_) => return unknown("str.translate() with this table is outside the subset"),
+        }
+        if out.len() > MAX_STR_LEN {
+            return str_too_long();
+        }
+    }
+    Flow::Value(Value::str(&out))
+}
+
 pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
     let ascii = s.is_ascii();
     match (method, args) {
+        ("maketrans", args) => maketrans(args),
+        ("translate", [Value::Dict(table)]) if matches!(table.kind, DictKind::Plain) => {
+            translate(s, table)
+        }
         ("lower" | "casefold", []) if ascii => Flow::Value(Value::str(&s.to_ascii_lowercase())),
         ("upper", []) if ascii => Flow::Value(Value::str(&s.to_ascii_uppercase())),
         ("strip", []) => Flow::Value(Value::str(s.trim_matches(is_py_space))),

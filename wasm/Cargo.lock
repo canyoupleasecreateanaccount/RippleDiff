@@ -432,6 +432,7 @@ name = "ripplediff"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "foldhash",
  "num-bigint",
  "num-integer",
  "num-traits",

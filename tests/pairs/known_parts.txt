@@ -1,0 +1,168 @@
+Results that differ in a part both versions know, next to parts that do not
+compare; attributes set under a name from outside; the handlers of a logger;
+nested functions of one name in the branches of a function.
+=== base m.py
+import json
+import logging
+import sys
+
+import client
+
+
+class A:
+    pass
+
+
+class B:
+    pass
+
+
+def with_function(n):
+    return [lambda x: x, n + 1]
+
+
+def none_or_object(n):
+    if 1 == 1:
+        return None
+    return lambda: client.load(n)
+
+
+def handlers(n):
+    log = logging.getLogger("a")
+    for h in log.handlers:
+        h.flush()
+    log.propagate = False
+    if not log.handlers:
+        log.addHandler(logging.StreamHandler())
+    return n + 1
+
+
+def wrap(f, k=3):
+    if isinstance(f, A):
+        def apply(x):
+            return x + 1
+    elif isinstance(f, B):
+        def apply(x):
+            return x - 1 - k
+    else:
+        raise TypeError(f)
+    return client.register(apply)
+
+
+class Box:
+    pass
+
+
+def set_by_name(names, n):
+    b = Box()
+    b.total = n
+    for name in client.names():
+        setattr(b, name, 0)
+    b.count = n + 1
+    return b.count
+
+
+def outside_item(n):
+    st = client.load(n)
+    k = client.key(n)
+    st[k] = 3
+    return st[k], n + 1
+
+
+def text_of(n):
+    r = client.load(n)
+    return json.dumps({"c": r, "k": n}, indent=2), 1
+
+
+def compare_kinds(n):
+    if 1 == 1:
+        return {"a": client.load(n)}
+    return [client.load(n)]
+=== head m.py
+import json
+import logging
+import sys
+
+import client
+
+
+class A:
+    pass
+
+
+class B:
+    pass
+
+
+def with_function(n):
+    return [lambda x: x, n + 2]
+
+
+def none_or_object(n):
+    if 2 == 1:
+        return None
+    return lambda: client.load(n)
+
+
+def handlers(n):
+    log = logging.getLogger("a")
+    for h in log.handlers:
+        h.flush()
+    log.propagate = False
+    if not log.handlers:
+        log.addHandler(logging.StreamHandler())
+    return n + 2
+
+
+def wrap(f, k=3):
+    if isinstance(f, A):
+        def apply(x):
+            return x + 2
+    elif isinstance(f, B):
+        def apply(x):
+            return x - 2 - k
+    else:
+        raise TypeError(f)
+    return client.register(apply)
+
+
+class Box:
+    pass
+
+
+def set_by_name(names, n):
+    b = Box()
+    b.total = n
+    for name in client.names():
+        setattr(b, name, 0)
+    b.count = n + 2
+    return b.count
+
+
+def outside_item(n):
+    st = client.load(n)
+    k = client.key(n)
+    st[k] = 3
+    return st[k], n + 2
+
+
+def text_of(n):
+    r = client.load(n)
+    return json.dumps({"c": r, "k": n}, indent=2), 2
+
+
+def compare_kinds(n):
+    if 2 == 1:
+        return {"a": client.load(n)}
+    return [client.load(n)]
+=== expect
+m.with_function: output_changed
+m.none_or_object: output_changed branch_changed
+m.compare_kinds: output_changed branch_changed
+m.handlers: output_changed
+m.set_by_name: output_changed
+m.outside_item: output_changed
+m.text_of: output_changed
+m.wrap: same_error
+m.wrap.apply: output_changed
+m.wrap.apply#2: output_changed

@@ -14421,7 +14421,7 @@ fn changed_values_reach_the_functions_that_return_them() {
             cases.push((name.to_owned(), format!("{code}\n"), returned));
         }
     }
-    assert!(cases.len() > 1600, "{}", cases.len());
+    assert!(cases.len() > 1950, "{}", cases.len());
     for some in cases.chunks(8) {
         let returned: Vec<Vec<&str>> = some
             .iter()
@@ -14434,6 +14434,71 @@ fn changed_values_reach_the_functions_that_return_them() {
             .collect();
         static_cases(&some);
     }
+}
+
+/// The cases of `tests/packages/*.txt`: small packages of several files, in
+/// which `pkg.reader.predict` changes.
+#[test]
+fn changed_values_reach_the_users_of_lazy_packages() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/packages");
+    let mut cases = 0;
+    for file in std::fs::read_dir(dir).unwrap() {
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        for case in text.split("\n=== ").skip(1) {
+            let (head, code) = case.split_once('\n').unwrap();
+            let (name, expected) = head.split_once(':').unwrap();
+            let repo = Repo::new();
+            for k in ["1", "2"] {
+                for part in format!("\n{code}").split("\n--- ").skip(1) {
+                    let (path, code) = part.split_once('\n').unwrap_or((part, ""));
+                    repo.write(path, &format!("{code}\n").replace("NNN", k));
+                }
+                repo.commit(k);
+            }
+            let out = tempfile::tempdir().unwrap();
+            let args = ["--base", "HEAD~1", "--no-html"];
+            let result = analyze(&repo, out.path(), &args);
+            let said = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success(), "{name}: {said}");
+            let r = report(out.path());
+            let c = &r["completeness"];
+            assert_eq!(c["static_status"], "complete", "{name}: {c}");
+            let returned: std::collections::BTreeSet<String> =
+                value_nodes(&r, "pkg.reader.predict", "after")
+                    .into_iter()
+                    .filter(|n| n.0 == "RETURN" && n.1 != "pkg.reader.predict")
+                    .map(|n| n.1)
+                    .collect();
+            let expected = expected.split_whitespace().map(str::to_owned).collect();
+            assert_eq!(returned, expected, "{name}");
+            cases += 1;
+        }
+    }
+    assert!(cases > 20, "{cases}");
+}
+
+/// A changed function that makes objects of one class of a big family: what
+/// the call runs is the constructor of that class, not of the whole family.
+#[test]
+fn a_call_of_a_class_runs_its_own_constructor() {
+    let mut code = String::from("class Node:\n    pass\n\n\n");
+    for i in 0..60 {
+        let init = match i % 2 {
+            0 => "    def __init__(self, v):\n        self.v = v\n",
+            _ => "    v = 1\n",
+        };
+        code.push_str(&format!("class N{i}(Node):\n{init}\n\n"));
+    }
+    code.push_str("class Leaf(N1):\n    pass\n\n\n");
+    let src = |k: i32| {
+        format!(
+            "{code}def parse(n):\n    if n > {k}:\n        return Leaf()\n    return N2(n)\n\n\ndef top(n):\n    return parse(n)\n"
+        )
+    };
+    let r = static_report(&src(1), &src(2));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    assert_eq!(c["after"]["unresolved_calls"], 0, "{c}");
 }
 
 /// What a report says next to "complete" about values it does not follow.

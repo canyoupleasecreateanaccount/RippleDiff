@@ -9,7 +9,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use ruff_python_ast::{AnyNodeRef, StmtFunctionDef};
-use ruff_source_file::LineIndex;
 use ruff_text_size::{TextRange, TextSize};
 use serde::{Deserialize, Serialize};
 
@@ -485,16 +484,7 @@ impl SimBundle {
             let Ok(parsed) = ruff_python_parser::parse_module(&m.text) else {
                 continue;
             };
-            let index = LineIndex::from_source_text(&m.text);
-            modules.insert(
-                m.name,
-                ParsedModule {
-                    path: m.path,
-                    ast: parsed.into_syntax(),
-                    index,
-                    text: m.text,
-                },
-            );
+            modules.insert(m.name, ParsedModule::new(m.path, m.text, parsed));
         }
         let scopes: Vec<Scope> = data
             .scopes

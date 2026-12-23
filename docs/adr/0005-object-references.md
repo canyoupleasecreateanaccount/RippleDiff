@@ -34,6 +34,11 @@ function or a class: which one gets to the place it is called at.
   one: the call stays unresolved, which the report counts.
 - An object given to code outside the analyzed code is followed no further:
   what that code does is a note. An object of unknown origin is a gap.
+- A function no analyzed code calls gives what it returns to other code, so
+  a changed value inside a list, a dict or a tuple it returns reaches its
+  `return`, also through a call of outside code (`return copy(rows)`). An
+  object of an analyzed class does not: other code would have to read the
+  changed attribute by its name, and the report names those that do.
 - A method that puts a value into an object (`rows.append(v)`,
   `d.update(k=v)`) or takes one out by a changed value (`rows.pop(i)`,
   `del rows[i]`) is a write too, also when the method is taken from the
@@ -51,13 +56,17 @@ function or a class: which one gets to the place it is called at.
 - A function set on a class by anything but a `def` in it (`area = compute`,
   `Shape.area = compute`, `setattr(cls, "area", compute)`, what a decorator
   of the analyzed code gives) gets the object as its first argument when it
-  is called through one. An assignment to a property is a call of its
-  setter.
+  is called through one, also when it is taken from the object first
+  (`f = shape.area`). An assignment to a property is a call of its setter.
 - Methods are called without their names by operators, subscripts,
   properties, loops, `with` and builtins (`len(x)`, `str(x)`). The call graph
   has these calls with the source of the whole expression; which part of it
   is which parameter, and what the method gives, is a table (`implicit.rs`)
   that the flow of values and this search share.
+- The names a module gives through its own `__getattr__(name)` are bound in
+  the copy of the module that is analyzed (`lazy.rs`): a small interpreter
+  works out what the function gives for each name of its tables, and a
+  function it cannot work out is left as it is. The module is never run.
 - An attribute with a computed name (`getattr(x, name)`, `vars(x)[key]`) is
   one of the attributes the classes of `x` have, with the known start or end
   of the name when there is one; a write through one (`setattr(x, name, v)`)

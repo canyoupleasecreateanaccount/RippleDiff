@@ -2105,7 +2105,7 @@ struct LocalScope {
 }
 
 /// The statements of a function body, those in its blocks too.
-fn statements_of(body: &[Stmt]) -> Vec<&Stmt> {
+pub(super) fn statements_of(body: &[Stmt]) -> Vec<&Stmt> {
     use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
     struct All<'a>(Vec<&'a Stmt>);
     impl<'a> StatementVisitor<'a> for All<'a> {

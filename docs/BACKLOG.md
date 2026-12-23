@@ -17,10 +17,17 @@ complete report still leaves out (changelog, 0.9.0):
 - What a class of other code does with the values `super().__init__(v)`
   gives it (exceptions, `Thread`, pydantic and other models), `==`, `str()`
   and an f-string of a whole dataclass, `attrgetter(name)` with a computed
-  name, a class attribute set outside the class and read with
-  `getattr(Row, name)`, an operator on what an explicit
-  `x.__getitem__("k")` gives, `methodcaller("m")` when the class has
-  `m = f`.
+  name, an operator on what an explicit `x.__getitem__("k")` gives,
+  `methodcaller("m")` when the class has `m = f` for another of its
+  methods.
+- An object of an analyzed class that a function returns to code outside
+  the repository (`return cart` after `cart.total = predict(1)`): the
+  report has the write and the callers of the changed function, not the
+  `return`. With it, every function that returns an object of a changed
+  class would be in the report.
+- A decorator's wrapper is not named among the functions a value goes
+  through when the decorated method is given to other code
+  (`map(cart.add, rows)`); the method and the code around it are.
 - Changed values in an exception (`raise Error(value)`) are a note: the
   code that catches it is not followed.
 - Ways to set or read a value that are rare: `f.__defaults__`,

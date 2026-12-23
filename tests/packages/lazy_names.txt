@@ -1,0 +1,757 @@
+Names a package gives through its own `__getattr__(name)`: `pkg.reader.predict`
+changes (NNN); `=== NAME: ...` gives the functions whose return value must be
+reached; `--- PATH` starts a file.
+
+=== map-get: pkg.reader.Table.get use.spawn use2.spawn
+--- pkg/__init__.py
+from importlib import import_module
+_M = {'predict': 'pkg.reader', 'Table': 'pkg.reader'}
+
+
+def __getattr__(name):
+    path = _M.get(name)
+    if not path:
+        raise AttributeError(name)
+    module = import_module(path)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.Table(1).get()
+
+=== map-rel: pkg.reader.Table.get use.spawn use2.spawn
+--- pkg/__init__.py
+import importlib
+_M = {'predict': '.reader', 'Table': '.reader'}
+
+
+def __getattr__(name):
+    if name in _M:
+        return getattr(importlib.import_module(_M[name], __name__), name)
+    raise AttributeError(name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.Table(1).get()
+
+=== map-pair: pkg.reader.Table.get use.spawn use2.spawn
+--- pkg/__init__.py
+import importlib
+_M = {'predict': ('.reader', 'predict'), 'Table': ('.reader', 'Table')}
+
+
+def __getattr__(name: str):
+    try:
+        module, attr = _M[name]
+    except KeyError:
+        raise AttributeError(name) from None
+    mod = importlib.import_module(module, __package__)
+    return getattr(mod, attr)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.Table(1).get()
+
+=== inner-map: pkg.reader.Table.get use.spawn use2.spawn
+--- pkg/__init__.py
+def __getattr__(name):
+    _registry = {'predict': '.reader', 'Table': '.reader'}
+    if name in _registry:
+        import importlib
+        mod = importlib.import_module(_registry[name], __package__)
+        return getattr(mod, name)
+    raise AttributeError(name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.Table(1).get()
+
+=== inverse: pkg.reader.Table.get use.spawn use2.spawn
+--- pkg/__init__.py
+import importlib
+_S = {'reader': ['predict', 'Table']}
+_C = {n: m for m, names in _S.items() for n in names}
+__all__ = list(_C)
+
+
+def __getattr__(name):
+    if name in _C:
+        module = importlib.import_module('.' + _C[name], __name__)
+        return getattr(module, name)
+    raise AttributeError(name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.Table(1).get()
+
+=== loop: pkg.reader.Table.get use.spawn use2.spawn
+--- pkg/__init__.py
+import importlib
+_S = {'reader': ['predict', 'Table']}
+
+
+def __getattr__(name):
+    for m, names in _S.items():
+        if name in names:
+            return getattr(importlib.import_module(f'{__name__}.{m}'), name)
+    raise AttributeError(name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.Table(1).get()
+
+=== ifs: pkg.reader.Table.get use.spawn use2.spawn
+--- pkg/__init__.py
+def __getattr__(name):
+    if name == 'predict':
+        from .reader import predict
+        return predict
+    elif name == 'Table':
+        try:
+            from .reader import Table
+        except ImportError as e:
+            raise ImportError('x') from e
+        return Table
+    raise AttributeError(name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.Table(1).get()
+
+=== sets: pkg.reader.Table.get use.spawn use2.spawn
+--- pkg/__init__.py
+def __getattr__(name):
+    if name in {'predict', 'Table'}:
+        from .reader import predict, Table
+        return predict if name == 'predict' else Table
+    raise AttributeError(name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.Table(1).get()
+
+=== all: pkg.reader.Table.get use.spawn use2.spawn
+--- pkg/__init__.py
+import importlib
+__all__ = ['predict', 'Table']
+
+
+def __getattr__(name):
+    if name not in __all__:
+        raise AttributeError(name)
+    from . import reader
+    return getattr(reader, name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.Table(1).get()
+
+=== forward: pkg.reader.Table.get use.spawn use2.spawn
+--- pkg/__init__.py
+import warnings
+from pkg import reader as _main
+
+
+def __getattr__(name):
+    if not name.startswith('_'):
+        warnings.warn('old')
+    return getattr(_main, name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.Table(1).get()
+
+=== match: pkg.reader.Table.get use.spawn use2.spawn
+--- pkg/__init__.py
+def __getattr__(name):
+    match name:
+        case 'predict':
+            from .reader import predict
+            return predict
+        case 'Table':
+            from .reader import Table
+            return Table
+        case _:
+            raise AttributeError(name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.Table(1).get()
+
+=== attach: pkg.reader.Table.get use.spawn use2.spawn
+--- pkg/__init__.py
+import lazy_loader as lazy
+__getattr__, __dir__, __all__ = lazy.attach(__name__, submod_attrs={'reader': ['predict', 'Table']})
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.Table(1).get()
+
+=== checking: pkg.reader.Table.get use.spawn use2.spawn
+--- pkg/__init__.py
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from .reader import predict, Table
+
+
+def __getattr__(name):
+    from . import reader
+    return getattr(reader, name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.Table(1).get()
+
+=== renamed: pkg.reader.Table.get use.spawn use2.spawn
+--- pkg/__init__.py
+from .reader import predict as _new, Table as _T
+
+
+def __getattr__(name):
+    if name == 'predict':
+        return _new
+    if name == 'Table':
+        return _T
+    raise AttributeError(name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.Table(1).get()
+
+=== submodule: pkg.reader.Table.get use.spawn
+--- pkg/__init__.py
+import importlib
+_L = {'reader': 'pkg.reader'}
+
+
+def __getattr__(name):
+    p = _L.get(name)
+    if p is None:
+        raise AttributeError(name)
+    return importlib.import_module(p)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+--- use.py
+import pkg
+
+
+def spawn():
+    return pkg.reader.predict(1)
+
+=== deprecated: pkg.reader.Table.get pkg.reader.newer use.other use.spawn
+--- pkg/__init__.py
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+class Table:
+    def __init__(self, n):
+        self.v = predict(n)
+
+    def get(self):
+        return self.v
+
+
+VERSION = predict(2)
+
+
+def newer(n):
+    return predict(n)
+
+
+def __getattr__(name):
+    if name == 'older':
+        return newer
+    if name == 'OLD':
+        return VERSION
+    raise AttributeError(name)
+--- use.py
+from pkg import reader
+from pkg.reader import older
+
+
+def spawn():
+    return older(1)
+
+
+def other():
+    return reader.OLD
+
+=== computed: pkg.__getattr__ use.spawn
+--- pkg/__init__.py
+def __getattr__(name):
+    if name == 'VERSION':
+        from .reader import predict
+        return predict(1)
+    raise AttributeError(name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+RATE = predict(3)
+ROWS = {}
+
+
+def fill():
+    ROWS['v'] = predict(1)
+--- use.py
+from pkg import VERSION
+
+
+def spawn():
+    return VERSION
+
+=== computed-attr: pkg.__getattr__ use.spawn
+--- pkg/__init__.py
+def __getattr__(name):
+    if name == 'VERSION':
+        from .reader import predict
+        return predict(1)
+    raise AttributeError(name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+RATE = predict(3)
+ROWS = {}
+
+
+def fill():
+    ROWS['v'] = predict(1)
+--- use.py
+import pkg
+
+
+def spawn():
+    return pkg.VERSION
+
+=== value: use.rows use.spawn
+--- pkg/__init__.py
+import importlib
+_M = {'RATE': '.reader', 'ROWS': '.reader', 'fill': '.reader'}
+
+
+def __getattr__(name):
+    if name in _M:
+        return getattr(importlib.import_module(_M[name], __name__), name)
+    raise AttributeError(name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+RATE = predict(3)
+ROWS = {}
+
+
+def fill():
+    ROWS['v'] = predict(1)
+--- use.py
+import pkg
+
+
+def spawn():
+    return pkg.RATE
+
+
+def rows():
+    pkg.fill()
+    return pkg.ROWS['v']
+
+=== value-from: use.rows use.spawn
+--- pkg/__init__.py
+import importlib
+_M = {'RATE': '.reader', 'ROWS': '.reader', 'fill': '.reader'}
+
+
+def __getattr__(name):
+    if name in _M:
+        return getattr(importlib.import_module(_M[name], __name__), name)
+    raise AttributeError(name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+RATE = predict(3)
+ROWS = {}
+
+
+def fill():
+    ROWS['v'] = predict(1)
+--- use.py
+from pkg import RATE, ROWS, fill
+
+
+def spawn():
+    return RATE
+
+
+def rows():
+    fill()
+    return ROWS['v']
+
+=== table-unknown: pkg.__getattr__ use.spawn
+--- pkg/__init__.py
+import importlib
+import json
+_M = json.load(open('x'))
+
+
+def __getattr__(name):
+    if name in _M:
+        return getattr(importlib.import_module(_M[name], __name__), name)
+    raise AttributeError(name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+RATE = predict(3)
+ROWS = {}
+
+
+def fill():
+    ROWS['v'] = predict(1)
+--- use.py
+import pkg
+
+
+def spawn():
+    return pkg.RATE
+
+=== memo: pkg.__getattr__ use.spawn
+--- pkg/__init__.py
+_CACHE = {}
+
+
+def __getattr__(name):
+    if name not in _CACHE:
+        from .reader import predict
+        _CACHE[name] = predict(1)
+    return _CACHE[name]
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+RATE = predict(3)
+ROWS = {}
+
+
+def fill():
+    ROWS['v'] = predict(1)
+--- use.py
+import pkg
+
+
+def spawn():
+    return pkg.anything
+
+=== memo-from: pkg.__getattr__ use.spawn
+--- pkg/__init__.py
+_CACHE = {}
+
+
+def __getattr__(name):
+    if name not in _CACHE:
+        from .reader import predict
+        _CACHE[name] = predict(1)
+    return _CACHE[name]
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+
+
+RATE = predict(3)
+ROWS = {}
+
+
+def fill():
+    ROWS['v'] = predict(1)
+--- use.py
+from pkg import anything
+
+
+def spawn():
+    return anything

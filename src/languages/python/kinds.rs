@@ -237,14 +237,11 @@ mod tests {
         let m = "from pathlib import Path\nimport numpy as np\nclass Path2:\n    pass\n";
         let modules = [(
             "m".to_owned(),
-            ParsedModule {
-                path: "m.py".into(),
-                text: m.into(),
-                index: ruff_source_file::LineIndex::from_source_text(m),
-                ast: ruff_python_parser::parse_module(m)
-                    .expect("a module")
-                    .into_syntax(),
-            },
+            ParsedModule::new(
+                "m.py".into(),
+                m.into(),
+                ruff_python_parser::parse_module(m).expect("a module"),
+            ),
         )]
         .into();
         let enums = EnumIndex::build(&modules);

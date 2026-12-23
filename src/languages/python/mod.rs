@@ -21,6 +21,8 @@ pub mod eval;
 pub mod flow;
 mod implicit;
 mod kinds;
+#[cfg(feature = "cli")]
+mod lazy;
 pub mod level;
 pub mod mutation;
 pub mod names;
@@ -47,6 +49,7 @@ use pycg_analysis::results::{Construct, RolePart};
 #[cfg(feature = "cli")]
 use pycg_analysis::{Cap, Order, Request, analyse};
 use ruff_python_ast::{AnyNodeRef, ModModule, Stmt};
+use ruff_python_parser::Parsed;
 use ruff_source_file::{LineIndex, OneIndexed};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
@@ -138,9 +141,33 @@ pub struct ParsedModule {
     pub(crate) text: String,
     pub(crate) index: LineIndex,
     pub(crate) ast: ModModule,
+    /// Where the text of the file ends: after it come the imports
+    /// `lazy::exports` adds.
+    pub(crate) own_end: TextSize,
+    /// Whether those imports are all that the module's own `__getattr__`
+    /// gives to the analyzed code.
+    pub(crate) getattr_known: bool,
 }
 
 impl ParsedModule {
+    pub(crate) fn new(path: String, text: String, parsed: Parsed<ModModule>) -> ParsedModule {
+        ParsedModule {
+            path,
+            index: LineIndex::from_source_text(&text),
+            own_end: TextSize::of(&*text),
+            getattr_known: false,
+            text,
+            ast: parsed.into_syntax(),
+        }
+    }
+
+    /// The statements of the file itself.
+    #[cfg(feature = "cli")]
+    fn own_body(&self) -> &[Stmt] {
+        let own = |s: &Stmt| s.start() < self.own_end;
+        &self.ast.body[..self.ast.body.partition_point(own)]
+    }
+
     pub(crate) fn source_at(&self, span: &Span) -> Option<&str> {
         if span.path != self.path {
             return None;
@@ -2300,16 +2327,7 @@ pub fn stage(
         match ruff_python_parser::parse_module(&text) {
             Ok(parsed) => {
                 entry_points.push(OsString::from(inside));
-                let index = LineIndex::from_source_text(&text);
-                modules.insert(
-                    name,
-                    ParsedModule {
-                        path: rel.clone(),
-                        text,
-                        index,
-                        ast: parsed.into_syntax(),
-                    },
-                );
+                modules.insert(name, ParsedModule::new(rel.clone(), text, parsed));
             }
             Err(e) => {
                 counts.parse_failures += 1;
@@ -2321,6 +2339,27 @@ pub fn stage(
                     Some(rel.clone()),
                 ));
             }
+        }
+    }
+
+    // The call graph reads the files itself.
+    for (name, given) in lazy::exports(&modules) {
+        let Some(m) = modules.get_mut(&name) else {
+            continue;
+        };
+        if given.lines.is_empty() {
+            m.getattr_known = given.all;
+            continue;
+        }
+        let text = format!("{}\n{}", m.text, given.lines);
+        let Ok(parsed) = ruff_python_parser::parse_module(&text) else {
+            continue;
+        };
+        if std::fs::write(dir.join(&m.path), &text).is_ok() {
+            let own_end = m.own_end;
+            *m = ParsedModule::new(m.path.clone(), text, parsed);
+            m.own_end = own_end;
+            m.getattr_known = given.all;
         }
     }
 
@@ -2337,8 +2376,7 @@ pub fn stage(
         }
         let fingerprint = syntax_hash(
             &module
-                .ast
-                .body
+                .own_body()
                 .iter()
                 .filter_map(strip_defs)
                 .collect::<Vec<_>>(),
@@ -2349,7 +2387,7 @@ pub fn stage(
                 id: format!("{}:mod:{name}", side.prefix()),
                 kind: NodeKind::Module,
                 span: None,
-                text: text_hash(&own_text(module, &module.ast.body, None, module.ast.range)),
+                text: text_hash(&own_text(module, module.own_body(), None, module.ast.range)),
                 fingerprint,
             },
         );
@@ -5440,6 +5478,21 @@ fn class_like(e: &ruff_python_ast::Expr) -> bool {
     }
 }
 
+/// A name of capital letters, of a constant (`SETTINGS`) unless a class of
+/// the module has it: what it stands for may be an instance.
+fn constant_like(module: &[Stmt], e: &ruff_python_ast::Expr) -> bool {
+    use ruff_python_ast::Expr;
+    let name = match e {
+        Expr::Name(n) => n.id.as_str(),
+        Expr::Attribute(a) => a.attr.as_str(),
+        _ => return false,
+    };
+    let class = |s: &Stmt| matches!(s, Stmt::ClassDef(c) if c.name.as_str() == name);
+    name.contains(char::is_uppercase)
+        && !name.contains(char::is_lowercase)
+        && !module.iter().any(class)
+}
+
 /// Names a module binds to modules at its top level: `import os`,
 /// `import numpy as np`, `from . import box` when `box` is a module of the
 /// analyzed code.
@@ -5528,11 +5581,12 @@ struct ModuleNames<'m> {
 }
 
 impl<'m> ModuleNames<'m> {
-    fn of(m: &'m ParsedModule, modules: &BTreeMap<String, ParsedModule>) -> Self {
+    fn of(name: &str, m: &'m ParsedModule, modules: &BTreeMap<String, ParsedModule>) -> Self {
         use ruff_python_ast::visitor::{Visitor, walk_expr, walk_parameter, walk_stmt};
         use ruff_python_ast::{ExceptHandler, Expr, ExprContext, Parameter, Pattern};
         struct Bind<'m, 'a> {
             names: ModuleNames<'m>,
+            module: (&'a str, bool),
             code: &'a BTreeMap<String, ParsedModule>,
         }
         impl Bind<'_, '_> {
@@ -5555,8 +5609,16 @@ impl<'m> ModuleNames<'m> {
                     Stmt::ImportFrom(i) => {
                         let from = i.module.as_ref().map_or("", |m| m.id.as_str());
                         let elsewhere = i.level == 0 && !self.analyzed(from);
+                        let (module, package) = self.module;
+                        let of = i.module.as_ref().map(|m| m.id.as_str());
+                        let base = enums::absolute(module, package, i.level, of);
                         for a in &i.names {
                             let name = a.asname.as_ref().unwrap_or(&a.name).id.as_str();
+                            let sub = base.as_ref().map(|b| format!("{b}.{}", a.name.id));
+                            if sub.is_some_and(|s| self.code.contains_key(&s)) {
+                                self.names.modules.insert(name);
+                                continue;
+                            }
                             match elsewhere {
                                 true => self.names.outside.insert(name),
                                 false => self.names.other.insert(name),
@@ -5616,6 +5678,7 @@ impl<'m> ModuleNames<'m> {
         }
         let mut bind = Bind {
             names: ModuleNames::default(),
+            module: (name, enums::is_package(m)),
             code: modules,
         };
         bind.visit_body(&m.ast.body);
@@ -5732,7 +5795,9 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
         }
         fn bound(&mut self) -> &ModuleNames<'m> {
             let (own, all) = self.code;
-            self.bound.get_or_insert_with(|| ModuleNames::of(own, all))
+            let module = self.module;
+            self.bound
+                .get_or_insert_with(|| ModuleNames::of(module, own, all))
         }
         /// A read of `attr` from `object`: not one when `object` is a
         /// module; through a class when it is one.
@@ -5807,11 +5872,14 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                 }
                 return;
             }
-            if not_an_instance(object) || names::holds_class(&self.code.0.ast.body, object) {
+            let module = &self.code.0.ast.body;
+            if not_an_instance(object) || names::holds_class(module, object) {
                 if inside {
                     self.sites.class_reads.insert((self.path, at.to_u32()));
                 }
-                return;
+                if !constant_like(module, object) {
+                    return;
+                }
             }
             // Code of a module runs before the analyzed code sets anything
             // on an object from elsewhere.
@@ -5933,9 +6001,10 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
         }
         fn visit_expr(&mut self, expr: &'m Expr) {
             let (own, all) = self.code;
+            let module = self.module;
             let bound = &mut self.bound;
             let sets = self.dicts.expr(expr, |f| {
-                let names = bound.get_or_insert_with(|| ModuleNames::of(own, all));
+                let names = bound.get_or_insert_with(|| ModuleNames::of(module, own, all));
                 names.outside(f)
             });
             for set in sets {
@@ -6166,6 +6235,9 @@ fn self_attributes(
         if sites.dynamic_sites.contains(&at) {
             dynamic_reads.push((r, *class));
             dynamic_covered.insert(at);
+            if sites.class_reads.contains(&at) {
+                class_reads.push((r, *class));
+            }
         } else if sites.module_reads.contains(&at) {
             module_reads.push(r);
         } else if sites.class_reads.contains(&at) {

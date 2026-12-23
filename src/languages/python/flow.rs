@@ -2747,6 +2747,30 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The parameter of the `__getattr__(name)` of a module.
+    fn module_getattr(&self) -> Option<&'a str> {
+        let AnyNodeRef::StmtFunctionDef(f) = self.root else {
+            return None;
+        };
+        let mut params = f.parameters.iter_non_variadic_params();
+        match (f.name.id.as_str(), params.next(), params.next()) {
+            ("__getattr__", Some(p), None) => Some(p.name().id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// `globals()[name] = value` in the `__getattr__(name)` of a module: the
+    /// next reads of the name get what this one gives.
+    fn keeps_own_answer(&self, target: &Expr) -> bool {
+        let Expr::Subscript(s) = target else {
+            return false;
+        };
+        matches!(s.value.as_ref(), Expr::Call(c) if c.arguments.is_empty()
+            && matches!(c.func.as_ref(), Expr::Name(f) if f.id.as_str() == "globals"))
+            && self.module_getattr().is_some()
+            && self.module_getattr() == s.slice.as_name_expr().map(|n| n.id.as_str())
+    }
+
     /// `setattr(x, "rate", v)`: as `x.rate = v`; by a computed name, a
     /// write to follow through the references to the object.
     fn set_by_call(&mut self, c: &ruff_python_ast::ExprCall, at: &Expr, state: &State) {
@@ -2756,6 +2780,13 @@ impl<'a> Builder<'a> {
         let w = self.expr_node(at, self.snippet(at.range()));
         self.uses(value, Some(&w), None, state);
         self.written_by(at, &w);
+        if self.module_getattr().is_some()
+            && self.module_getattr() == name.as_name_expr().map(|n| n.id.as_str())
+            && matches!(object, Expr::Subscript(s) if matches!(s.value.as_ref(),
+                Expr::Attribute(a) if a.attr.as_str() == "modules"))
+        {
+            return;
+        }
         let Expr::StringLiteral(attr) = name else {
             self.uses(name, Some(&w), None, state);
             self.flow.incomplete.insert(ATTRIBUTE_WRITE.into());
@@ -3074,6 +3105,7 @@ impl<'a> Builder<'a> {
                                 depth,
                             });
                         }
+                        (None, None) if self.keeps_own_answer(target) => {}
                         (None, None) => {
                             self.flow.incomplete.insert(ATTRIBUTE_WRITE.into());
                             self.flow.escapes.insert(node.to_owned());
@@ -4407,18 +4439,10 @@ fn build_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ruff_source_file::LineIndex;
 
     fn flow_of(src: &str) -> FunctionFlow {
-        let ast = ruff_python_parser::parse_module(src)
-            .expect("parse")
-            .into_syntax();
-        let module = ParsedModule {
-            path: "m.py".into(),
-            text: src.into(),
-            index: LineIndex::from_source_text(src),
-            ast: ast.clone(),
-        };
+        let parsed = ruff_python_parser::parse_module(src).expect("parse");
+        let module = ParsedModule::new("m.py".into(), src.into(), parsed);
         let Stmt::FunctionDef(f) = &module.ast.body[0] else {
             panic!("def")
         };

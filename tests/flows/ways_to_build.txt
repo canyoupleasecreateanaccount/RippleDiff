@@ -1601,7 +1601,7 @@ def spawn():
     fill(o)
     return o.t1['v']
 
-=== ga-own-call: spawn
+=== ga-own-call: Item.__getattribute__ spawn
 class Item:
     def __init__(self, t1):
         self.t1 = t1

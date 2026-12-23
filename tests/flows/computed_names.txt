@@ -1039,7 +1039,7 @@ def spawn():
     put()
     return getattr(r, n)['v']
 
-=== nm-prop: Row.item spawn
+=== nm-prop: spawn
 class Row:
     def __init__(self, item):
         self._item = item

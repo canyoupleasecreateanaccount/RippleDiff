@@ -6,6 +6,7 @@
 //! are never enumerated. External nodes are never callers.
 
 pub mod change_sets;
+pub mod parts;
 pub mod value;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};

@@ -17,7 +17,16 @@ complete report still leaves out (changelog, 0.9.0):
   `__eq__` that `rule == changed` calls is not in the report (what the
   operator gives is followed). Calls by name (`rule.apply(changed)`) are
   looked up by where the object came from; operators are only what PyCG
-  finds. Found by the flow fuzzer, one program in 600.
+  finds. Found by the flow fuzzer, one program in 600. The same after
+  `itertools.starmap`, `functools.reduce`, `setattr` with a computed name,
+  `vars(x)`, `ChainMap`, a queue and `operator.call`.
+- What a function of other code by a name in lower case gives is a new
+  object: after `box = lib.wrap(ROWS)`, a write into `box()` or
+  `box.item` is not a write into `ROWS`. An object of a class of other
+  code (`Box(ROWS)`) holds what it gets.
+- An object of other code used as a decorator (`dump = lib.wrap(OPTS)`,
+  `@dump`) after `OPTS` changed: the function it decorates is not a reader
+  of `OPTS`.
 - `hash(x)` and `x` as a key of a dict or an item of a set are not calls of
   `__hash__` and `__eq__` in the call graph.
 - What a class of other code does with the values `super().__init__(v)`

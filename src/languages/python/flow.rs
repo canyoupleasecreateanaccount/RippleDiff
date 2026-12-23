@@ -304,6 +304,8 @@ pub struct AttrRead {
     /// The class the object read from is an instance of, as written where
     /// the name was bound (see `annotated_class`, `constructed_class`).
     pub receiver: Option<String>,
+    /// That object is the one a parameter gives.
+    pub given: bool,
     /// By computed name: what is known of it.
     pub like: Option<super::names::Like>,
 }
@@ -1155,6 +1157,27 @@ pub(super) fn changer(name: &str) -> Option<&'static str> {
     adder(name).or(removes.copied())
 }
 
+/// Methods that give what the object they are called on holds.
+const GIVES_ITEMS: &[&str] = &[
+    "__getitem__",
+    "__iter__",
+    "__next__",
+    "copy",
+    "get",
+    "get_nowait",
+    "items",
+    "pop",
+    "popitem",
+    "popleft",
+    "setdefault",
+    "values",
+];
+
+/// The name of a method that gives what its object holds.
+pub(super) fn giver(name: &str) -> Option<&'static str> {
+    GIVES_ITEMS.iter().find(|n| **n == name).copied()
+}
+
 /// Functions that change the object of their first argument with the others.
 const ADDS_TO_FIRST: &[&str] = &[
     "heappush",
@@ -1342,13 +1365,28 @@ fn call_uses<'e>(
         }
     };
     let actx = if consumed { Ctx::Consumed } else { Ctx::Value };
+    // `max(rows, [])` gives one of its arguments, and `dict(rows=rows)`
+    // holds them.
+    let (args, keywords) = (&c.arguments.args, &c.arguments.keywords);
+    let (gives, holds) = match c.func.as_ref() {
+        Expr::Name(f) => match f.id.as_str() {
+            "max" | "min" => (args.len() > 1, true),
+            "dict" => (false, true),
+            _ => (false, false),
+        },
+        _ => (false, false),
+    };
+    let (actx, kctx) = (
+        if gives { Ctx::Value } else { actx },
+        if holds { Ctx::Value } else { actx },
+    );
     let storing =
         matches!(c.func.as_ref(), Expr::Attribute(a) if STORING_METHODS.contains(&a.attr.as_str()));
     // `next(k for k, v in d.items() if v)`, `next(it)`: the iterator is
     // used here and not kept (a default is given back).
     let next = matches!(c.func.as_ref(), Expr::Name(f) if f.id.as_str() == "next");
     let mut starred = false;
-    for (i, a) in c.arguments.args.iter().enumerate() {
+    for (i, a) in args.iter().enumerate() {
         let ctx = if next && i == 0 { Ctx::Consumed } else { actx };
         starred |= matches!(a, Expr::Starred(_));
         match a {
@@ -1364,9 +1402,9 @@ fn call_uses<'e>(
             a => name_uses(a, ctx, out),
         }
     }
-    for k in &c.arguments.keywords {
+    for k in keywords {
         match (&k.arg, &k.value) {
-            (Some(kw), Expr::Name(n)) if actx == Ctx::Value && n.ctx == ExprContext::Load => {
+            (Some(kw), Expr::Name(n)) if kctx == Ctx::Value && n.ctx == ExprContext::Load => {
                 let u = if storing {
                     Use::Keep
                 } else {
@@ -1374,7 +1412,7 @@ fn call_uses<'e>(
                 };
                 out.push((n.id.as_str(), u))
             }
-            (_, v) => name_uses(v, actx, out),
+            (_, v) => name_uses(v, kctx, out),
         }
     }
 }
@@ -2258,6 +2296,7 @@ impl<'a> Builder<'a> {
                     consumer: Some(to.to_owned()),
                     slot: Some(slot.clone()),
                     receiver: self.receiver_class(&a.value, state),
+                    given: self.is_given(&a.value, state),
                     like: None,
                 });
                 self.uses(&a.value, Some(to), Some(slot), state);
@@ -2369,6 +2408,7 @@ impl<'a> Builder<'a> {
                             consumer: Some(id.clone()),
                             slot: Some("func".into()),
                             receiver: self.receiver_class(&a.value, state),
+                            given: self.is_given(&a.value, state),
                             like: None,
                         });
                         self.uses(&a.value, Some(&id), Some("receiver".into()), state)
@@ -2388,6 +2428,7 @@ impl<'a> Builder<'a> {
                         consumer: Some(id.clone()),
                         slot: None,
                         receiver: self.receiver_class(object, state),
+                        given: self.is_given(object, state),
                         like: None,
                     });
                 }
@@ -2410,6 +2451,7 @@ impl<'a> Builder<'a> {
                         consumer: Some(id.clone()),
                         slot: None,
                         receiver: self.receiver_class(object, state),
+                        given: self.is_given(object, state),
                         like,
                     });
                 }
@@ -2424,6 +2466,7 @@ impl<'a> Builder<'a> {
                             consumer: Some(id.clone()),
                             slot: None,
                             receiver,
+                            given: self.is_given(object, state),
                             like: None,
                         });
                     }
@@ -2494,6 +2537,7 @@ impl<'a> Builder<'a> {
                     consumer: consumer.map(str::to_owned),
                     slot: slot.clone(),
                     receiver: self.receiver_class(&a.value, state),
+                    given: self.is_given(&a.value, state),
                     like: None,
                 });
                 self.uses(&a.value, consumer, slot, state);
@@ -3151,6 +3195,16 @@ impl<'a> Builder<'a> {
             }
         }
         found.cloned()
+    }
+
+    /// A name that holds what parameters of the function give.
+    fn is_given(&self, e: &Expr, state: &State) -> bool {
+        let Expr::Name(n) = e else { return false };
+        let defs = state.get(n.id.as_str());
+        defs.is_some_and(|ds| {
+            let node = |d| self.flow.nodes.get(d).map(|n| n.kind);
+            ds.iter().all(|d| node(d) == Some(FlowKind::Parameter))
+        })
     }
 
     /// `row` (or `row[k]`) where every definition of `row` is the target
@@ -3863,6 +3917,7 @@ impl<'a> Builder<'a> {
                             consumer: Some(id.clone()),
                             slot: None,
                             receiver: self.receiver_class(&t.value, &s),
+                            given: self.is_given(&t.value, &s),
                             like: None,
                         });
                     }

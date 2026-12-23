@@ -4,8 +4,9 @@
 
 Writes COUNT random programs (from SEED on) that put dicts into lists, dicts,
 attributes and module names, hand them to functions, methods, closures,
-lambdas and code of the standard library that keeps or gives them back, and
-write `predict(1)` into them, also when the module is imported. Methods may be
+lambdas and code of the standard library that keeps or gives them back, keep
+them in functions (`rows.get`, `partial(f, rows)`), and write `predict(1)`
+into them, also when the module is imported. Methods may be
 properties, decorated, functions set on the class, or called by an operator,
 a loop or a `with`. Each runs in CPython
 in two versions of `predict`; a function whose returned number differs must
@@ -14,6 +15,7 @@ partial. Prints how many programs did what ("ok0": nothing differs; "extra":
 functions reached that did not differ) and those that miss a function;
 `--reduce` prints a small program for each miss. Add them to `tests/flows/`.
 """
+import collections
 import json
 import os
 import random
@@ -100,6 +102,51 @@ FIELD = ["{e}.{f}"] * 6 + [
     "copy.copy({e}).{f}",
     "{e}.__getattribute__('{f}')",
 ]
+# What keeps an object, and how to get it back from the name `{h}` of that.
+KEPT = [
+    ("lambda: {e}", "{h}()"),
+    ("functools.partial(lambda q: q, {e})", "{h}()"),
+    ("types.MethodType(lambda q: q, {e})", "{h}()"),
+    ("itertools.repeat({e}).__next__", "{h}()"),
+    ("functools.partial(operator.itemgetter(0), [{e}])", "{h}()"),
+    ("[{e}].copy", "{h}()[0]"),
+    ("dict(a={e})", "{h}['a']"),
+    ("max({e}, {e}, key=id)", "{h}"),
+]
+KEPT_LIST = [
+    ("{e}.__getitem__", "{h}(0)"),
+    ("functools.partial(operator.getitem, {e}, 0)", "{h}()"),
+    ("functools.partial(max, {e}, key=id)", "{h}()"),
+    ("{e}.copy", "{h}()[0]"),
+    ("{e}.__iter__", "next({h}())"),
+]
+KEPT_DICT = [
+    ("{e}.get", "{h}('k')"),
+    ("{e}.__getitem__", "{h}('k')"),
+    ("functools.partial(dict.get, {e}, 'k')", "{h}()"),
+    ("functools.partial({e}.get, 'k')", "{h}()"),
+    ("{e}.items", "list({h}())[0][1]"),
+    ("{e}.values", "list({h}())[0]"),
+]
+# Ways to hand an object to code outside the program.
+WHOLE = ["{e}"] * 4 + [
+    "[{e}]",
+    "({e}, 1)",
+    "{{'x': {e}}}",
+    "copy.copy({e})",
+    "copy.deepcopy({e})",
+    "(lambda: {e})()",
+    "[q for q in [{e}]]",
+    "next(iter([{e}]))",
+]
+WHOLE_OBJECT = [
+    "vars({e})",
+    "{e}.__dict__",
+    "[getattr({e}, q) for q in vars({e})]",
+    "{{q: getattr({e}, q) for q in vars({e})}}",
+    "dict(vars({e}))",
+    "list(vars({e}).values())",
+]
 # Decorators that give a function in them.
 WRAPPERS = """def kept(f):
     def go(*args, **more):
@@ -140,7 +187,8 @@ SPECIAL = {
 
 
 class Gen:
-    """Types: LEAF, ("list", T), ("dict", T) with the key 'k', ("obj", class index)."""
+    """Types: LEAF, ("list", T), ("dict", T) with the key 'k', ("obj", class index);
+    of names also ("kept", how to get it, T), see `KEPT`."""
 
     def __init__(self, seed):
         self.r = random.Random(seed)
@@ -185,18 +233,53 @@ class Gen:
             args = [f"{f}={a}" for a, (f, _) in zip(args, c["fields"])]
         return f"{c['name']}({', '.join(args)})"
 
+    def keep(self, found, names=True):
+        """An expression that keeps one of the things found, and its type."""
+        found = [x for x in found if x[1] != INT and x[1][0] != "kept"]
+        if not found:
+            return None
+        e, t = self.r.choice(found)
+        ways = [(k, back, t) for k, back in KEPT[0 if names else 1 :]]
+        if t[0] in ("list", "dict"):
+            more = KEPT_LIST if t[0] == "list" else KEPT_DICT
+            ways += [(k, back, t[1]) for k, back in more] * 2
+        k, back, t = self.r.choice(ways)
+        return k.format(e=e), ("kept", back, t)
+
     def paths(self, t, scope):
+        return [e for e, et in self.things(scope) if et == t]
+
+    def whole(self, scope):
+        """What `main` gives other code: something in scope, or a number."""
+
+        def plain(t):
+            return t == LEAF or t[0] != "obj" and plain(t[1])
+
+        ways = []
+        for e, t in self.things(scope):
+            # An object of a class of the program is given away by what it holds.
+            if t[0] == "kept":
+                continue
+            if t[0] == "obj" and all(plain(f) for _, f in self.classes[t[1]]["fields"]):
+                ways += [w.format(e=e) for w in WHOLE_OBJECT]
+            elif t != INT and plain(t):
+                ways += [w.format(e=e) for w in WHOLE]
+        return self.r.choice(ways) if ways and self.r.random() < 0.8 else "0"
+
+    def things(self, scope):
+        """Expressions for what can be got from the scope, with their types."""
         out = []
 
         def go(e, et, depth):
-            if et == t:
-                out.append(e)
+            out.append((e, et))
             if depth == 0 or et in (INT, LEAF):
                 return
             if et[0] == "list":
                 go(self.r.choice(LIST_ITEM).format(e=e), et[1], depth - 1)
             elif et[0] == "dict":
                 go(self.r.choice(DICT_ITEM).format(e=e), et[1], depth - 1)
+            elif et[0] == "kept":
+                go(et[1].format(h=e), et[2], depth - 1)
             else:
                 for i, (f, ft) in enumerate(self.classes[et[1]]["fields"]):
                     ways = FIELD + ["{e}[{i}]"] * (3 if self.classes[et[1]]["fixed"] else 0)
@@ -207,6 +290,13 @@ class Gen:
         return out
 
     def call(self, scope):
+        """A call, or what can be got from what it gives."""
+        c = self.whole_call(scope)
+        if c is None or c[1] == INT or self.r.random() < 0.6:
+            return c
+        return self.r.choice(self.things([c]))
+
+    def whole_call(self, scope):
         if not self.funcs:
             return None
         f = self.r.choice(self.funcs)
@@ -306,7 +396,12 @@ class Gen:
         out, r, pad = [], self.r, "    " * indent
         for _ in range(count):
             x = r.random()
-            if x < 0.2:
+            kept = self.keep(self.things(scope)) if x < 0.07 else None
+            if kept:
+                v = self.name("h")
+                out.append(f"{pad}{v} = {kept[0]}")
+                scope.append((v, kept[1]))
+            elif x < 0.2:
                 t, v = self.type(), self.name("x")
                 out.append(f"{pad}{v} = {self.new(t, scope)}")
                 scope.append((v, t))
@@ -382,6 +477,8 @@ class Gen:
         def go(t):
             if t in (INT, LEAF) or t in out:
                 return
+            if t[0] == "kept":
+                return go(t[2])
             out.append(t)
             if t[0] == "obj":
                 for _, ft in self.classes[t[1]]["fields"]:
@@ -479,6 +576,9 @@ class Gen:
         ret = self.type() if r.random() < 0.4 and special not in NUMBERS else INT
         if ret == INT:
             leaves = self.paths(LEAF, scope)
+            c = self.whole_call(scope) if self.r.random() < 0.3 else None
+            if c is not None and c[1] != INT:
+                leaves = self.paths(LEAF, [c]) or leaves
             e = "0"
             if leaves:
                 ways = ["{}['v']"] * 7 + ["{}.get('v')"] * 2 + ["sum(q['v'] for q in [{}])"]
@@ -498,6 +598,8 @@ class Gen:
         t, v = self.type(), self.name("G")
         self.at_import = self.r.random() < 0.3
         call = self.call([]) if self.at_import and self.r.random() < 0.4 else None
+        if self.r.random() < 0.2:
+            call = self.keep(self.things([])) or call
         if call and call[1] != INT:
             line, t = f"{v} = {call[0]}", call[1]
         else:
@@ -533,6 +635,11 @@ class Gen:
                 v, self.at_import = self.name("k"), r.random() < 0.5
                 out += [f"    {v} = {self.new(t, [])}", ""]
                 held, self.at_import = [(f"C{i}.{v}", t)], False
+                if r.random() < 0.5:
+                    # Another that keeps it.
+                    kept, v = self.keep([(v, t)], names=False), self.name("k")
+                    out += [f"    {v} = {kept[0]}", ""]
+                    held.append((f"C{i}.{v}", kept[1]))
             methods, after = [], []
             for _ in range(r.randrange(0, 3)):
                 before, text, end, f = self.method(i)
@@ -577,15 +684,36 @@ class Gen:
             body += [f"    {v} = {c[0]}", "    LOG.append(1)"]
             if c[1] != INT:
                 scope.append((v, c[1]))
-        return "\n".join(out + ["def main():"] + body + ["    return 0", ""])
+        return "\n".join(out + ["def main():"] + body + [f"    return {self.whole(scope)}", ""])
 
 
 def after(src):
     return src.replace("return n + 1", "return n + 2")
 
 
+def numbers(x, seen):
+    """The numbers in an object and in what it holds."""
+    if type(x) is int:
+        return [x]
+    if id(x) in seen:
+        return []
+    seen.add(id(x))
+    if isinstance(x, collections.ChainMap):
+        parts = x.maps
+    elif isinstance(x, dict):
+        parts = x.values()
+    elif isinstance(x, (list, tuple, set, collections.deque)):
+        parts = x
+    elif type(x).__module__ in ("m", "types") and hasattr(x, "__dict__"):
+        parts = vars(x).values()
+    else:
+        parts = []
+    return [n for p in list(parts) for n in numbers(p, seen)]
+
+
 def returned(src):
-    """The numbers each function returns when `main` runs."""
+    """The numbers each function returns when `main` runs, and those in the
+    object `main` returns to code outside the program."""
     seen, events = {}, 0
 
     def profile(frame, event, arg):
@@ -593,16 +721,19 @@ def returned(src):
         events += 1
         if events > MAX_EVENTS:  # loops in functions called in loops
             raise RuntimeError("runs too long")
-        if event == "return" and frame.f_code.co_filename == "<m>" and type(arg) is int:
+        if event != "return" or frame.f_code.co_filename != "<m>":
+            return
+        if type(arg) is int:
             seen.setdefault(frame.f_code.co_qualname, []).append(arg)
 
     names = {"__name__": "m"}
     exec(compile(src, "<m>", "exec"), names)
     sys.setprofile(profile)
     try:
-        names["main"]()
+        given = names["main"]()
     finally:
         sys.setprofile(None)
+    seen["main"] = numbers(given, set())
     return seen
 
 

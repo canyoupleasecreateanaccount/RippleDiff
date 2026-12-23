@@ -652,12 +652,12 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         });
         after.follow_values(&all_after, args.max_nodes, &completeness::fits);
     });
-    let walkers = [&before, &after].map(|s| value::Walker::new(&s.flow));
+    let mut walkers = [&before, &after].map(|s| value::Walker::new(&s.flow));
     for ((c, impact), seeds) in changed.iter().zip(impacts.iter_mut()).zip(&seeds) {
-        let run = |side: usize| {
+        let mut run = |side: usize| {
             seeds[side]
                 .as_ref()
-                .map(|s| walkers[side].walk(s, args.max_nodes, &mut |_| Vec::new()))
+                .map(|s| walkers[side].walk(s, args.max_nodes, &mut |_| None))
         };
         let (tb, ta) = (run(0), run(1));
         flow_truncated |=

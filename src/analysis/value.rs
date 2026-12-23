@@ -9,9 +9,11 @@
 //! depend on its arguments (POSSIBLE) and the call is marked as a boundary.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+use super::parts::{Divided, Parts, is_long};
 use crate::model::{EdgeKind, NodeKind, Resolution, Span};
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -314,7 +316,7 @@ pub struct Traversal {
 }
 
 pub fn traverse(g: &FlowGraph, seeds: &[String], max_nodes: usize) -> Traversal {
-    Walker::new(g).walk(seeds, max_nodes, &mut |_| Vec::new())
+    Walker::new(g).walk(seeds, max_nodes, &mut |_| None)
 }
 
 /// A graph with its links by the node they leave.
@@ -322,7 +324,14 @@ pub struct Walker<'g> {
     g: &'g FlowGraph,
     names: Names,
     /// Links by the number of the node they start at.
-    out: Vec<Vec<Link>>,
+    out: Vec<Links>,
+    /// Nodes whose links are not divided into parts yet.
+    changed: Vec<u32>,
+    /// Links added to those of the graph, and the lists `walk` was given.
+    more: HashMap<u32, Rc<Links>>,
+    lists: HashMap<usize, (LinkList, Rc<Links>)>,
+    parts: Parts<Link>,
+    info: Vec<Option<Info>>,
     /// Numbers of the functions of the nodes, and which are returns.
     functions: HashMap<&'g str, u32>,
     function_of: Vec<(u32, bool)>,
@@ -460,7 +469,46 @@ impl Names {
     }
 }
 
+/// Links that several nodes may share.
+pub type LinkList = Rc<Vec<FlowLink>>;
+
+/// The links that leave a node.
+#[derive(Default)]
+struct Links {
+    list: Vec<Link>,
+    parts: Divided,
+}
+
+impl Links {
+    fn divide(&mut self, parts: &mut Parts<Link>) {
+        // Links that lead to the same places from wherever they start.
+        let shared = |l: &Link| l.kind == EdgeKind::DefUse && l.resolution != Resolution::Resolved;
+        self.parts = parts.divide(&self.list, shared);
+    }
+
+    fn parts(&self) -> impl Iterator<Item = (&[Link], Option<u32>)> {
+        self.parts.of(&self.list)
+    }
+}
+
+/// What a walk asks of a node.
 #[derive(Clone, Copy)]
+struct Info {
+    hub: bool,
+    /// The parameter into whose object the function put the value.
+    object: Option<u32>,
+    call: bool,
+    opaque: bool,
+}
+
+/// Where a walk came to, by the numbers of the nodes.
+pub struct Walked {
+    pub reached: Vec<(u32, Reached)>,
+    to_callers: BTreeSet<u32>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Link {
     to: u32,
     slot: u32,
@@ -477,6 +525,11 @@ impl<'g> Walker<'g> {
             g,
             names: Names::default(),
             out: Vec::new(),
+            changed: Vec::new(),
+            more: HashMap::default(),
+            lists: HashMap::default(),
+            parts: Parts::default(),
+            info: Vec::new(),
             functions: HashMap::default(),
             function_of: Vec::new(),
             returns_to: HashSet::default(),
@@ -526,9 +579,56 @@ impl<'g> Walker<'g> {
     fn leaving(&mut self, from: u32) -> &mut Vec<Link> {
         let from = from as usize;
         if self.out.len() <= from {
-            self.out.resize_with(from + 1, Vec::new);
+            self.out.resize_with(from + 1, Links::default);
         }
-        &mut self.out[from]
+        let long = is_long(self.out[from].list.len() + 1);
+        if long && self.changed.last() != Some(&(from as u32)) {
+            self.changed.push(from as u32);
+        }
+        &mut self.out[from].list
+    }
+
+    /// Adds links to those of a node.
+    pub fn add_list(&mut self, from: &str, links: &LinkList) {
+        let from = self.names.node(from);
+        let list = self.numbered(links);
+        self.returned_by(from, &list.list);
+        self.more.insert(from, list);
+    }
+
+    /// A list with the numbers of its nodes and slots.
+    fn numbered(&mut self, links: &LinkList) -> Rc<Links> {
+        let key = Rc::as_ptr(links) as usize;
+        if let Some((_, known)) = self.lists.get(&key) {
+            return known.clone();
+        }
+        let mut list = Links {
+            list: links.iter().map(|l| self.names.link(l)).collect(),
+            parts: Divided::default(),
+        };
+        self.place_nodes();
+        list.divide(&mut self.parts);
+        let list = Rc::new(list);
+        // The list is kept: another one can't get its address.
+        self.lists.insert(key, (links.clone(), list.clone()));
+        list
+    }
+
+    /// Notes the calls a function returns to by these links of a node.
+    fn returned_by(&mut self, from: u32, links: &[Link]) {
+        let (function, returns) = self.function_of[from as usize];
+        for l in links {
+            match l.kind {
+                EdgeKind::ReturnToCall if returns => {
+                    self.returns_to.insert((function, l.to));
+                    self.returning.insert(function);
+                }
+                EdgeKind::ArgToParam => {
+                    self.gives.insert((l.to, from));
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The functions of the nodes added since.
@@ -555,17 +655,7 @@ impl<'g> Walker<'g> {
             let link = self.names.link(l);
             self.leaving(from).push(link);
             self.place_nodes();
-            let (function, returns) = self.function_of[from as usize];
-            match l.kind {
-                EdgeKind::ReturnToCall if returns => {
-                    self.returns_to.insert((function, link.to));
-                    self.returning.insert(function);
-                }
-                EdgeKind::ArgToParam => {
-                    self.gives.insert((link.to, from));
-                }
-                _ => {}
-            }
+            self.returned_by(from, &[link]);
         }
     }
 
@@ -578,6 +668,58 @@ impl<'g> Walker<'g> {
         }
     }
 
+    /// The number of a node.
+    pub fn number(&mut self, id: &str) -> u32 {
+        let n = self.names.node(id);
+        self.place_nodes();
+        n
+    }
+
+    /// The number of the function a node is in.
+    pub fn function_at(&self, node: u32) -> Option<u32> {
+        let f = self.function_of[node as usize].0;
+        (f != NOWHERE).then_some(f)
+    }
+
+    fn info(&mut self, at: u32) -> Info {
+        let at = at as usize;
+        if self.info.len() <= at {
+            self.info.resize(self.names.list.len(), None);
+        }
+        if let Some(known) = self.info[at] {
+            return known;
+        }
+        let id = &self.names.list[at];
+        let kind = self.g.nodes.get(id).map(|n| n.kind);
+        let info = Info {
+            hub: self.g.hubs.contains(id),
+            object: id
+                .strip_prefix(PUT)
+                .map(|p| self.names.ids.get(p).copied().unwrap_or(NOWHERE)),
+            call: kind == Some(NodeKind::Callsite),
+            opaque: self.g.opaque_calls.contains(id),
+        };
+        self.info[at] = Some(info);
+        info
+    }
+
+    /// Where the links of a list lead to. The walk ends where `enough` says
+    /// so of a node, by the number of its function.
+    pub fn walk_from(
+        &mut self,
+        links: &LinkList,
+        max_nodes: usize,
+        enough: &mut dyn FnMut(u32, Option<u32>) -> bool,
+    ) -> Walked {
+        let seeds = self.targets(links);
+        self.go(seeds, max_nodes, &mut |_| None, enough)
+    }
+
+    /// The nodes the links of a list lead to.
+    pub fn targets(&mut self, links: &LinkList) -> Vec<u32> {
+        self.numbered(links).list.iter().map(|l| l.to).collect()
+    }
+
     /// Everything reached from the seeds; `more` gives further links from a
     /// node, asked once when it is reached first.
     ///
@@ -585,62 +727,60 @@ impl<'g> Walker<'g> {
     /// that call only. One that goes on through an object, a name or a
     /// closure is a value of any call of the function that reads it.
     pub fn walk(
-        &self,
+        &mut self,
         seeds: &[String],
         max_nodes: usize,
-        more: &mut dyn FnMut(&str) -> Vec<FlowLink>,
+        more: &mut dyn FnMut(&str) -> Option<LinkList>,
     ) -> Traversal {
+        let seeds: Vec<u32> = seeds.iter().map(|s| self.names.node(s)).collect();
+        self.place_nodes();
+        let Walked {
+            reached,
+            to_callers,
+            truncated,
+        } = self.go(seeds, max_nodes, more, &mut |_, _| false);
+        let id = |at: u32| self.names.list[at as usize].clone();
+        Traversal {
+            reached: reached.into_iter().map(|(at, r)| (id(at), r)).collect(),
+            to_callers: to_callers.into_iter().map(id).collect(),
+            truncated,
+        }
+    }
+
+    fn go(
+        &mut self,
+        seeds: Vec<u32>,
+        max_nodes: usize,
+        more: &mut dyn FnMut(&str) -> Option<LinkList>,
+        enough: &mut dyn FnMut(u32, Option<u32>) -> bool,
+    ) -> Walked {
+        #[derive(Default)]
         struct Node {
-            hub: bool,
-            /// The parameter into whose object the function put the value.
-            object: Option<u32>,
-            call: bool,
-            opaque: bool,
-            /// Its function, and whether it is a return.
-            of: (u32, bool),
-            further: Vec<Link>,
+            further: Option<Rc<Links>>,
             reached: Option<Reached>,
         }
-        let g = self.g;
-        // Names the graph does not have get numbers after its own.
-        let mut added = Names::default();
-        let own = self.names.list.len() as u32;
-        let own_slots = self.names.slots.len() as u32;
-        let node_of = |added: &mut Names, id: &str| match self.names.ids.get(id) {
-            Some(n) => *n,
-            None => own + added.node(id),
-        };
-        let slot_of = |added: &mut Names, slot: Option<&str>| match slot {
-            None => 0,
-            Some(s) => match self.names.slots.get(s) {
-                Some(n) => *n,
-                None => own_slots + added.slot(slot),
-            },
-        };
-        let function_of = |added: &Names, at: u32| match self.function_of.get(at as usize) {
-            Some(of) => *of,
-            None => added
-                .list
-                .get((at - own) as usize)
-                .and_then(|id| g.nodes.get(id))
-                .map_or((NOWHERE, false), |n| {
-                    let f = self.functions.get(n.function.as_str());
-                    (f.copied().unwrap_or(NOWHERE), n.kind == NodeKind::Return)
-                }),
-        };
+        self.changed.sort_unstable();
+        self.changed.dedup();
+        for from in std::mem::take(&mut self.changed) {
+            self.out[from as usize].divide(&mut self.parts);
+        }
         let mut nodes: HashMap<u32, Node> = HashMap::default();
         // A call entered through an argument slot follows ARG_TO_PARAM for
         // that slot only.
         let mut seen: HashSet<(u32, u32, u32)> = HashSet::default();
+        // The parts of lists whose links were followed: another node with
+        // them leads to the same places, later and as a value of any caller
+        // too.
+        let mut followed: HashSet<u32> = HashSet::default();
         let mut entered: HashMap<u32, Entered> = HashMap::default();
-        let mut to_callers: BTreeSet<String> = BTreeSet::new();
+        let mut to_callers: BTreeSet<u32> = BTreeSet::new();
         let mut count = 0;
         // Places by their distance.
         let mut queue: Vec<Vec<Place>> = vec![
             seeds
                 .iter()
-                .map(|s| Place {
-                    at: node_of(&mut added, s),
+                .map(|at| Place {
+                    at: *at,
                     slot: 0,
                     way: 0,
                     resolution: Resolution::Resolved,
@@ -677,27 +817,8 @@ impl<'g> Walker<'g> {
             if way != 0 && seen.contains(&(at, slot, 0)) {
                 continue;
             }
-            let out = self.out.get(at as usize).map_or(&[][..], Vec::as_slice);
-            let node = nodes.entry(at).or_insert_with(|| {
-                let id = match at.checked_sub(own) {
-                    None => &self.names.list[at as usize],
-                    Some(n) => &added.list[n as usize],
-                };
-                Node {
-                    hub: g.hubs.contains(id),
-                    object: id
-                        .strip_prefix(PUT)
-                        .map(|p| self.names.ids.get(p).copied().unwrap_or(NOWHERE)),
-                    call: g
-                        .nodes
-                        .get(id)
-                        .is_some_and(|n| n.kind == NodeKind::Callsite),
-                    opaque: g.opaque_calls.contains(id) && !self.found.contains(&at),
-                    of: function_of(&added, at),
-                    further: Vec::new(),
-                    reached: None,
-                }
-            });
+            let info = self.info(at);
+            let out = self.out.get(at as usize).map_or(&[][..], |l| &l.list);
             // Past a link: any caller's, or as before it.
             let any = |to: u32, slot: u32, resolution: Resolution| Place {
                 at: to,
@@ -706,7 +827,7 @@ impl<'g> Walker<'g> {
                 resolution,
                 inner: (0, Resolution::Resolved),
             };
-            if node.hub {
+            if info.hub {
                 for l in out {
                     if l.kind == EdgeKind::DefUse {
                         let known = res.max(l.resolution).max(Resolution::Possible);
@@ -715,7 +836,7 @@ impl<'g> Walker<'g> {
                 }
                 continue;
             }
-            if node.object.is_some() {
+            if info.object.is_some() {
                 for l in out {
                     if way == 0 {
                         push(&mut queue, dist, any(l.to, 0, res.max(l.resolution)));
@@ -724,7 +845,7 @@ impl<'g> Walker<'g> {
                     let out = Out {
                         link: *l,
                         inner: (inner.0, inner.1.max(l.resolution)),
-                        object: node.object,
+                        object: info.object,
                     };
                     let from = entered.entry(way - 1).or_default();
                     if from.add(out) {
@@ -736,12 +857,14 @@ impl<'g> Walker<'g> {
                 }
                 continue;
             }
+            let node = nodes.entry(at).or_default();
             let first = node.reached.is_none();
             if first && count >= max_nodes {
                 truncated = true;
                 continue;
             }
-            let (is_call, opaque, slotted) = (node.call, node.opaque, slot != 0);
+            let opaque = info.opaque && !self.found.contains(&at);
+            let (is_call, slotted) = (info.call, slot != 0);
             let entry = node.reached.get_or_insert(Reached {
                 distance: dist,
                 resolution: res,
@@ -755,162 +878,170 @@ impl<'g> Walker<'g> {
             entry.via_value |= !is_call || slotted;
             entry.boundary |= is_call && opaque && slotted;
 
-            let id = || match at.checked_sub(own) {
-                None => self.names.list[at as usize].clone(),
-                Some(n) => added.list[n as usize].clone(),
-            };
-            if node.of.1 && way == 0 {
-                to_callers.insert(id());
+            let (function, returns) = self.function_of[at as usize];
+            if returns && way == 0 {
+                to_callers.insert(at);
             }
             if first {
-                count += 1;
-                for l in more(&id()) {
-                    node.further.push(Link {
-                        to: node_of(&mut added, &l.to),
-                        slot: slot_of(&mut added, l.slot.as_deref()),
-                        kind: l.kind,
-                        resolution: l.resolution,
-                        call: 0,
-                    });
+                if enough(at, (function != NOWHERE).then_some(function)) {
+                    truncated = true;
+                    break;
                 }
+                count += 1;
+                node.further = more(&self.names.list[at as usize]).map(|l| self.numbered(&l));
             }
-            let (function, returns) = node.of;
-            for l in out.iter().chain(&node.further) {
-                let along = |known: Resolution| Place {
-                    at: l.to,
-                    slot: l.slot,
-                    way,
-                    resolution: res.max(known),
-                    inner: (inner.0 + 1, inner.1.max(known)),
-                };
-                match l.kind {
-                    EdgeKind::DefUse => {
-                        // A call entered through an argument: its own result
-                        // consumers only if the callee is opaque.
-                        let inside = is_call && slotted;
-                        if inside && !opaque {
-                            continue;
-                        }
-                        let known = match inside {
-                            true => l.resolution.max(Resolution::Possible),
-                            false => l.resolution,
-                        };
-                        // Links the code of a function makes are RESOLVED;
-                        // through objects and names they are POSSIBLE.
-                        let same = l.resolution == Resolution::Resolved
-                            && function != NOWHERE
-                            && function_of(&added, l.to).0 == function;
-                        let to = match same {
-                            true => along(known),
-                            false => any(l.to, l.slot, res.max(known)),
-                        };
-                        push(&mut queue, dist + 1, to);
+            let lists = [
+                self.out.get(at as usize),
+                self.more.get(&at).map(Rc::as_ref),
+            ];
+            let lists = lists.into_iter().chain([node.further.as_deref()]).flatten();
+            for (links, number) in lists.flat_map(Links::parts) {
+                if let Some(number) = number {
+                    // Of a call entered through an argument, see below.
+                    if is_call && slotted && !opaque || !followed.insert(number) {
+                        continue;
                     }
-                    EdgeKind::ControlDep => {
-                        if !(is_call && slotted) {
-                            let to = Place {
-                                slot: 0,
-                                ..along(l.resolution)
-                            };
-                            push(&mut queue, dist + 1, to);
-                        }
+                    for l in links {
+                        push(
+                            &mut queue,
+                            dist + 1,
+                            any(l.to, l.slot, res.max(l.resolution)),
+                        );
                     }
-                    EdgeKind::ReturnToCall => {
-                        if is_call && slotted {
-                            continue;
+                    continue;
+                }
+                for l in links {
+                    let along = |known: Resolution| Place {
+                        at: l.to,
+                        slot: l.slot,
+                        way,
+                        resolution: res.max(known),
+                        inner: (inner.0 + 1, inner.1.max(known)),
+                    };
+                    match l.kind {
+                        EdgeKind::DefUse => {
+                            // A call entered through an argument: its own result
+                            // consumers only if the callee is opaque.
+                            let inside = is_call && slotted;
+                            if inside && !opaque {
+                                continue;
+                            }
+                            let known = match inside {
+                                true => l.resolution.max(Resolution::Possible),
+                                false => l.resolution,
+                            };
+                            // Links the code of a function makes are RESOLVED;
+                            // through objects and names they are POSSIBLE.
+                            let same = l.resolution == Resolution::Resolved
+                                && function != NOWHERE
+                                && self.function_of[l.to as usize].0 == function;
+                            let to = match same {
+                                true => along(known),
+                                false => any(l.to, l.slot, res.max(known)),
+                            };
+                            push(&mut queue, dist + 1, to);
                         }
-                        // A RETURN_TO_CALL with a slot comes from an implicit
-                        // call inside an argument of `to`.
-                        if way == 0 {
-                            let to = any(l.to, l.slot, res.max(l.resolution));
-                            push(&mut queue, dist + 1, to);
-                        } else if !returns {
-                            // The body of a lambda.
-                            let to = match function_of(&added, l.to).0 == function {
-                                true => along(l.resolution),
-                                false => any(l.to, l.slot, res.max(l.resolution)),
-                            };
-                            push(&mut queue, dist + 1, to);
-                        } else {
-                            let out = Out {
-                                link: *l,
-                                inner: (inner.0 + 1, inner.1.max(l.resolution)),
-                                object: None,
-                            };
-                            let from = entered.entry(way - 1).or_default();
-                            if from.add(out) {
-                                for (d, p) in
-                                    from.calls.iter().filter_map(|c| out.after(*c, &self.gives))
-                                {
-                                    debug_assert!(d >= dist);
-                                    push(&mut queue, d.max(dist), p);
+                        EdgeKind::ControlDep => {
+                            if !(is_call && slotted) {
+                                let to = Place {
+                                    slot: 0,
+                                    ..along(l.resolution)
+                                };
+                                push(&mut queue, dist + 1, to);
+                            }
+                        }
+                        EdgeKind::ReturnToCall => {
+                            if is_call && slotted {
+                                continue;
+                            }
+                            // A RETURN_TO_CALL with a slot comes from an implicit
+                            // call inside an argument of `to`.
+                            if way == 0 {
+                                let to = any(l.to, l.slot, res.max(l.resolution));
+                                push(&mut queue, dist + 1, to);
+                            } else if !returns {
+                                // The body of a lambda.
+                                let to = match self.function_of[l.to as usize].0 == function {
+                                    true => along(l.resolution),
+                                    false => any(l.to, l.slot, res.max(l.resolution)),
+                                };
+                                push(&mut queue, dist + 1, to);
+                            } else {
+                                let out = Out {
+                                    link: *l,
+                                    inner: (inner.0 + 1, inner.1.max(l.resolution)),
+                                    object: None,
+                                };
+                                let from = entered.entry(way - 1).or_default();
+                                if from.add(out) {
+                                    for (d, p) in
+                                        from.calls.iter().filter_map(|c| out.after(*c, &self.gives))
+                                    {
+                                        debug_assert!(d >= dist);
+                                        push(&mut queue, d.max(dist), p);
+                                    }
                                 }
                             }
                         }
-                    }
-                    EdgeKind::ArgToParam => {
-                        if !slotted || l.slot != slot {
-                            continue;
-                        }
-                        let callee = function_of(&added, l.to).0;
-                        let known = res.max(l.resolution);
-                        if callee == NOWHERE
-                            || self.returning.contains(&callee)
-                                && !self.returns_to.contains(&(callee, at))
-                        {
-                            // What the function gives goes elsewhere
-                            // (`partial(f, x)`), or it is a lambda.
-                            let to = match callee == function {
-                                true => Place {
-                                    slot: 0,
-                                    ..along(l.resolution)
-                                },
-                                false => any(l.to, 0, known),
+                        EdgeKind::ArgToParam => {
+                            if !slotted || l.slot != slot {
+                                continue;
+                            }
+                            let callee = self.function_of[l.to as usize].0;
+                            let known = res.max(l.resolution);
+                            if callee == NOWHERE
+                                || self.returning.contains(&callee)
+                                    && !self.returns_to.contains(&(callee, at))
+                            {
+                                // What the function gives goes elsewhere
+                                // (`partial(f, x)`), or it is a lambda.
+                                let to = match callee == function {
+                                    true => Place {
+                                        slot: 0,
+                                        ..along(l.resolution)
+                                    },
+                                    false => any(l.to, 0, known),
+                                };
+                                push(&mut queue, dist + 1, to);
+                                continue;
+                            }
+                            let into = entered.entry(l.to).or_default();
+                            let same = |c: &(Place, u32)| (c.0.at, c.0.way) == (at, way);
+                            if into.calls.iter().any(same) {
+                                continue;
+                            }
+                            let call = Place {
+                                resolution: known,
+                                inner: (inner.0 + 1, inner.1.max(l.resolution)),
+                                ..place
+                            };
+                            into.calls.push((call, dist + 1));
+                            let calls = (call, dist + 1);
+                            for (d, p) in
+                                into.outs.iter().filter_map(|o| o.after(calls, &self.gives))
+                            {
+                                debug_assert!(d >= dist);
+                                push(&mut queue, d.max(dist), p);
+                            }
+                            let to = Place {
+                                at: l.to,
+                                slot: 0,
+                                way: l.to + 1,
+                                resolution: known,
+                                inner: (0, Resolution::Resolved),
                             };
                             push(&mut queue, dist + 1, to);
-                            continue;
                         }
-                        let into = entered.entry(l.to).or_default();
-                        let same = |c: &(Place, u32)| (c.0.at, c.0.way) == (at, way);
-                        if into.calls.iter().any(same) {
-                            continue;
-                        }
-                        let call = Place {
-                            resolution: known,
-                            inner: (inner.0 + 1, inner.1.max(l.resolution)),
-                            ..place
-                        };
-                        into.calls.push((call, dist + 1));
-                        let calls = (call, dist + 1);
-                        for (d, p) in into.outs.iter().filter_map(|o| o.after(calls, &self.gives)) {
-                            debug_assert!(d >= dist);
-                            push(&mut queue, d.max(dist), p);
-                        }
-                        let to = Place {
-                            at: l.to,
-                            slot: 0,
-                            way: l.to + 1,
-                            resolution: known,
-                            inner: (0, Resolution::Resolved),
-                        };
-                        push(&mut queue, dist + 1, to);
+                        EdgeKind::Calls => {}
                     }
-                    EdgeKind::Calls => {}
                 }
             }
         }
         let reached = nodes
             .into_iter()
-            .filter_map(|(at, n)| {
-                let id = match at.checked_sub(own) {
-                    None => &self.names.list[at as usize],
-                    Some(n) => &added.list[n as usize],
-                };
-                n.reached.map(|r| (id.clone(), r))
-            })
-            .collect();
-        Traversal {
-            reached,
+            .filter_map(|(at, n)| Some((at, n.reached?)));
+        Walked {
+            reached: reached.collect(),
             to_callers,
             truncated,
         }

@@ -55,7 +55,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use self::implicit::{IMPLICIT, Implicit, Part};
 use crate::analysis::value::{
-    FlowGraph, FlowLink, FlowNodeInfo, GivenBack, Object, Traversal, Walker, WriteGap,
+    FlowGraph, FlowLink, FlowNodeInfo, GivenBack, LinkList, Object, Walker, WriteGap,
 };
 use crate::model::{
     Callsite, Counts, Diagnostic, Edge, EdgeKind, Node, NodeKind, Resolution, Severity,
@@ -3040,7 +3040,7 @@ fn add_calls(graph: &mut SnapshotGraph, added: Vec<Edge>) {
 /// Where the writes the flow stops at lead, by node.
 #[derive(Default)]
 struct Writes {
-    known: HashMap<(String, bool), Result<Vec<FlowLink>, ()>>,
+    known: HashMap<(String, bool), Result<LinkList, ()>>,
     /// Those that need a long search, which waits until the others have an
     /// answer (see `settle`).
     later: Vec<(String, bool)>,
@@ -3064,9 +3064,8 @@ impl Writes {
         node: &str,
         parts: Parts<'a>,
         aliases: &mut Option<alias::Aliases<'a>>,
-    ) -> Vec<FlowLink> {
-        let found = self.ask(flow, node, parts, aliases);
-        found.and_then(|f| f.clone().ok()).unwrap_or_default()
+    ) -> Option<LinkList> {
+        self.ask(flow, node, parts, aliases)?.clone().ok()
     }
 
     /// `None`: the flow does not stop at the node; an error: the search does
@@ -3077,7 +3076,7 @@ impl Writes {
         node: &str,
         parts: Parts<'a>,
         aliases: &mut Option<alias::Aliases<'a>>,
-    ) -> Option<&Result<Vec<FlowLink>, ()>> {
+    ) -> Option<&Result<LinkList, ()>> {
         let added = !flow.escapes.contains(node);
         let n = flow.nodes.get(node)?;
         // A call may add a value to an object (`add = rows.append`).
@@ -3102,11 +3101,11 @@ impl Writes {
         Some(found)
     }
 
-    fn answer(found: Result<Vec<FlowLink>, alias::Stop>, added: bool) -> Result<Vec<FlowLink>, ()> {
+    fn answer(found: Result<Vec<FlowLink>, alias::Stop>, added: bool) -> Result<LinkList, ()> {
         match found {
-            Ok(links) => Ok(links),
+            Ok(links) => Ok(LinkList::new(links)),
             // A method of an object from other code: a call of it.
-            Err(alias::Stop::Unknown) if added => Ok(Vec::new()),
+            Err(alias::Stop::Unknown) if added => Ok(LinkList::default()),
             Err(_) => Err(()),
         }
     }
@@ -3245,7 +3244,8 @@ fn followed_writes<'a>(
     max_nodes: usize,
     (parts, aliases): (Parts<'a>, &mut Option<alias::Aliases<'a>>),
     writes: &mut Writes,
-) -> (Vec<(String, Vec<FlowLink>)>, Vec<String>) {
+) -> (Vec<(String, LinkList)>, Vec<String>) {
+    use std::collections::HashSet;
     let adders = aliases.as_ref().is_some_and(|a| a.takes_adders());
     let given = !writes.at_import.is_empty();
     if flow.escapes.is_empty() && flow.added_escapes.is_empty() && !adders && !given {
@@ -3258,10 +3258,10 @@ fn followed_writes<'a>(
                 .get(n)
                 .is_some_and(|n| matches!(n.kind, NodeKind::Callsite | NodeKind::Return))
     };
-    let mut followed: BTreeMap<String, Vec<FlowLink>> = BTreeMap::new();
+    let mut followed: BTreeMap<String, LinkList> = BTreeMap::new();
     let mut stuck: BTreeSet<String> = BTreeSet::new();
     let mut walker = Walker::new(flow);
-    let plain = walker.walk(seeds, max_nodes, &mut |_| Vec::new());
+    let plain = walker.walk(seeds, max_nodes, &mut |_| None);
     loop {
         walker.walk(
             seeds,
@@ -3269,13 +3269,13 @@ fn followed_writes<'a>(
             &mut |node| match writes.ask(flow, node, parts, aliases) {
                 Some(Ok(links)) => {
                     followed.insert(node.to_owned(), links.clone());
-                    links.clone()
+                    Some(links.clone())
                 }
                 Some(Err(())) => {
                     stuck.insert(node.to_owned());
-                    Vec::new()
+                    None
                 }
-                None => Vec::new(),
+                None => None,
             },
         );
         if !writes.settle(flow, parts, aliases) {
@@ -3295,29 +3295,54 @@ fn followed_writes<'a>(
     // Following a write to one that can't be followed spreads the value over
     // other functions and the report stays partial: only a short way is
     // worth it.
-    let functions = |t: &Traversal| -> BTreeSet<&str> {
-        t.reached
-            .keys()
-            .filter_map(|n| flow.nodes.get(n).map(|n| n.function.as_str()))
-            .collect()
-    };
-    let own = functions(&plain);
-    walker.add(followed.values().flatten());
-    let mut taken: BTreeSet<String> = BTreeSet::new();
+    let own: HashSet<u32> = plain
+        .reached
+        .keys()
+        .filter_map(|n| {
+            let n = walker.number(n);
+            walker.function_at(n)
+        })
+        .collect();
+    let mut by_number: HashMap<u32, &str> = HashMap::new();
+    for (node, links) in &followed {
+        walker.add_list(node, links);
+        by_number.insert(walker.number(node), node);
+    }
+    let stuck: HashSet<u32> = stuck.iter().map(|n| walker.number(n)).collect();
+    let mut taken: HashSet<String> = HashSet::new();
+    // On the whole way of one taken: all they lead to is there too.
+    let mut passed: HashSet<String> = HashSet::new();
+    // Many writes are read at the same places.
+    let mut asked: HashMap<Vec<u32>, bool> = HashMap::new();
+    let most = max_nodes.min(MAX_FURTHER_NODES);
     for node in plain.reached.keys() {
-        let Some(links) = followed.get(node) else {
+        let Some(links) = followed.get(node).filter(|_| !passed.contains(node)) else {
             continue;
         };
-        let to: Vec<String> = links.iter().map(|l| l.to.clone()).collect();
-        let most = max_nodes.min(MAX_FURTHER_NODES);
-        let t = walker.walk(&to, most, &mut |_| Vec::new());
-        let closed = !t.truncated && t.reached.keys().all(|n| !stuck.contains(n));
-        if closed || functions(&t).difference(&own).count() <= MAX_FURTHER_FUNCTIONS {
-            let through = t.reached.keys().filter(|n| followed.contains_key(*n));
-            taken.extend(through.chain([node]).cloned());
+        let worth = *asked.entry(walker.targets(links)).or_insert_with(|| {
+            let (mut open, mut further) = (false, HashSet::new());
+            let t = walker.walk_from(links, most, &mut |n, function| {
+                open |= stuck.contains(&n);
+                further.extend(function.filter(|f| !own.contains(f)));
+                open && further.len() > MAX_FURTHER_FUNCTIONS
+            });
+            let closed = !t.truncated && !open;
+            let worth = closed || further.len() <= MAX_FURTHER_FUNCTIONS;
+            if worth {
+                let through = t.reached.iter().filter_map(|(n, _)| by_number.get(n));
+                let through = through.map(|n| (*n).to_owned());
+                match t.truncated {
+                    true => taken.extend(through),
+                    false => passed.extend(through),
+                }
+            }
+            worth
+        });
+        if worth {
+            taken.insert(node.clone());
         }
     }
-    followed.retain(|n, _| taken.contains(n));
+    followed.retain(|n, _| taken.contains(n) || passed.contains(n));
     (followed.into_iter().collect(), lost)
 }
 
@@ -3437,7 +3462,7 @@ impl PythonSnapshot {
         };
         let mut added = Vec::new();
         for (node, links) in links {
-            added.extend(links);
+            added.extend(LinkList::unwrap_or_clone(links));
             self.flow.escapes.remove(&node);
             self.flow.escape_kinds.remove(&node);
             if !given(&self.flow, &node) {
@@ -4587,6 +4612,13 @@ fn build_flow(
         .collect();
     let modules_at: HashMap<&str, &ParsedModule> =
         modules.values().map(|m| (m.path.as_str(), m)).collect();
+    // Calls of classes with a generated `__init__`, or that of a base of
+    // other code.
+    let mut made: Vec<(&str, &str)> = Vec::new();
+    let module_of: HashMap<&str, &str> = selves
+        .iter()
+        .map(|m| (m.symbol.as_str(), m.module.as_str()))
+        .collect();
     // Callables each call node may call.
     let mut call_targets: HashMap<&str, Vec<&str>> = HashMap::new();
     for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
@@ -4598,6 +4630,24 @@ fn build_flow(
                 .push(e.to.as_str());
         }
         let Some(info) = infos.get(&e.to) else {
+            // `Event(rate=v)` calls the `__init__` of a base of other code.
+            let class = symbol_of.get(e.to.as_str()).cloned().or_else(|| {
+                let n = g
+                    .nodes
+                    .get(&cs.id)
+                    .filter(|_| e.to.ends_with(".__init__"))?;
+                let module = module_of.get(n.function.as_str())?;
+                instance_class(enums, module, &n.label).map(str::to_owned)
+            });
+            if let Some((class, r)) = class.and_then(|c| enums.records.get_key_value(&c))
+                && !r.methods.contains_key("__init__")
+                && !r.bases.iter().any(|b| {
+                    let b = enums.records.get(b);
+                    b.is_some_and(|b| b.methods.contains_key("__init__"))
+                })
+            {
+                made.push((cs.id.as_str(), class.as_str()));
+            }
             continue;
         };
         if cs.construct.starts_with(IMPLICIT) {
@@ -4690,7 +4740,7 @@ fn build_flow(
         (modules, callables, graph, enums),
     );
     lambda_links(&mut g, &handed, &slots, &linked, (modules, graph, &infos));
-    let kept = free_kept_escapes(&mut g, &param_keeps, &kept_escapes);
+    let kept = free_kept_escapes(&mut g, &linked, &param_keeps, &kept_escapes);
     g.opaque_calls = g
         .nodes
         .iter()
@@ -4714,6 +4764,7 @@ fn build_flow(
             Some((format!("{class}.{name}"), p.1.clone()))
         })
         .collect();
+    record_links(&mut g, &made, &slots, &selves, enums, side.prefix());
     self_attributes(
         &mut g,
         &selves,
@@ -5229,10 +5280,13 @@ const MAX_PARAM_WRITE_BACK: usize = 20_000;
 /// when no callee may keep one: each call's argument goes to parameters
 /// only calls may keep (see `flow::FunctionFlow::param_keeps`), and so on
 /// through the calls those are given to. A coroutine's arguments are held
-/// until it is awaited, so its call is awaited right away. Returns the
-/// escapes left, each with its write.
+/// until it is awaited, so its call is awaited right away. Other code may
+/// keep what it gives an analyzed function (`partial(work, rows)`): only
+/// calls of analyzed code count (`linked`). Returns the escapes left, each
+/// with its write.
 fn free_kept_escapes(
     g: &mut FlowGraph,
+    linked: &std::collections::BTreeSet<String>,
     param_keeps: &HashMap<String, (Option<std::collections::BTreeSet<String>>, bool)>,
     kept_escapes: &[(String, String, std::collections::BTreeSet<String>)],
 ) -> Vec<(String, String)> {
@@ -5262,7 +5316,8 @@ fn free_kept_escapes(
             return false;
         };
         let params = params_of.get(&(call, slot)).map_or(&[][..], Vec::as_slice);
-        !params.is_empty()
+        linked.contains(call)
+            && !params.is_empty()
             && params.iter().all(|p| {
                 free.get(p).copied().unwrap_or(false)
                     && param_keeps
@@ -6025,6 +6080,15 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                     self.visit_expr(&s.slice);
                     return;
                 }
+                // `rows = [OPTS]` after `OPTS = {}` in a class body: another
+                // attribute holds the object.
+                Expr::Name(n)
+                    if !self.class.is_empty()
+                        && n.ctx == ExprContext::Load
+                        && self.sites.class_stores.contains(n.id.as_str()) =>
+                {
+                    self.sites.shared.insert(n.id.as_str());
+                }
                 Expr::Attribute(a) => match a.ctx {
                     ExprContext::Load => {
                         if a.attr.as_str() == "__dict__" {
@@ -6151,6 +6215,89 @@ fn instance_class<'r>(enums: &'r enums::EnumIndex, module: &str, text: &str) -> 
     (!r.bases.iter().any(protocol)).then_some(k.as_str())
 }
 
+/// Links what a call gives the generated `__init__` of a dataclass, a named
+/// tuple or a model to the reads of the fields: through `self` in the methods
+/// of the class and its bases, and through parameters annotated with them.
+/// The object itself may get there through code outside the analyzed code.
+/// One a class of other code defines (a model of pydantic or Django) keeps
+/// the arguments by their names.
+fn record_links(
+    g: &mut FlowGraph,
+    made: &[(&str, &str)],
+    slots: &HashMap<String, std::collections::BTreeSet<String>>,
+    selves: &[MethodSelf],
+    enums: &enums::EnumIndex,
+    prefix: &str,
+) {
+    if made.is_empty() {
+        return;
+    }
+    let mut reads: HashMap<&str, Vec<&flow::AttrRead>> = HashMap::new();
+    for m in selves {
+        for r in m.reads.iter().filter(|r| r.consumer.is_some()) {
+            let own = m.class.as_deref().filter(|_| r.via_self);
+            let class = own.or_else(|| {
+                let t = r.receiver.as_deref().filter(|_| r.given)?;
+                instance_class(enums, &m.module, t)
+            });
+            if let Some(c) = class {
+                reads.entry(c).or_default().push(r);
+            }
+        }
+    }
+    let link = |from: &str, to: &str, kind: EdgeKind, slot: Option<String>| FlowLink {
+        from: from.to_owned(),
+        to: to.to_owned(),
+        kind,
+        slot,
+        resolution: Resolution::Possible,
+    };
+    for (call, class) in made {
+        let record = &enums.records[*class];
+        let given: Vec<&str> = record
+            .fields
+            .iter()
+            .filter(|f| !f.no_init)
+            .map(|f| f.name.as_str())
+            .collect();
+        let plain = record.kind == enums::RecordKind::Plain;
+        let by_place = record.fields.iter().filter(|f| !f.no_init && !f.kw_only);
+        let by_place: Vec<&str> = by_place.map(|f| f.name.as_str()).collect();
+        for slot in slots.get(*call).into_iter().flatten() {
+            let index = slot.strip_prefix("args[").and_then(|s| s.strip_suffix(']'));
+            let fields = match (index, slot.strip_prefix("kw:")) {
+                (Some("*"), _) | (_, Some("*")) => given.clone(),
+                (Some(i), _) => {
+                    let i = i.parse::<usize>().ok();
+                    let name = i.and_then(|i| by_place.get(i));
+                    name.into_iter().copied().collect()
+                }
+                (_, Some(name)) if plain || given.contains(&name) => vec![name],
+                _ => Vec::new(),
+            };
+            for field in fields {
+                let hub = format!("{prefix}:hub:field:{class}.{field}");
+                if !g.hubs.contains(&hub) {
+                    let classes = std::iter::once(*class).chain(record.bases.iter().map(|b| &**b));
+                    let of = classes.filter_map(|c| reads.get(c)).flatten();
+                    let of = of.filter(|r| r.attr == field || r.attr == flow::WHOLE_OBJECT);
+                    let to: Vec<FlowLink> = of
+                        .filter_map(|r| Some((r.consumer.as_ref()?, r.slot.clone())))
+                        .map(|(c, slot)| link(&hub, c, EdgeKind::DefUse, slot))
+                        .collect();
+                    if to.is_empty() {
+                        continue;
+                    }
+                    g.links.extend(to);
+                    g.hubs.insert(hub.clone());
+                }
+                let to_field = link(call, &hub, EdgeKind::ArgToParam, Some(slot.clone()));
+                g.links.push(to_field);
+            }
+        }
+    }
+}
+
 /// Follow writes into attributes of `self` (`self.total = v`,
 /// `self.items[k] = v`, `self.items.append(v)`) to the reads of the
 /// attribute (POSSIBLE: any instance) when those reads are all the analyzed
@@ -6253,14 +6400,39 @@ fn self_attributes(
             subclasses.entry(b.as_str()).or_default().push(s.as_str());
         }
     }
-    let family = |class: &str| -> Family<'_> {
-        let mut up: Vec<&str> = vec![class];
-        if let Some(r) = records.get(class) {
-            up.extend(r.bases.iter().map(String::as_str));
-        }
-        let mut classes: HashSet<&str> = up.iter().copied().collect();
-        for b in &up {
-            classes.extend(subclasses.get(b).into_iter().flatten().copied());
+    // Whether the classes a class is a base of are all ones another of its
+    // own bases is a base of too.
+    let mut within: HashMap<(&str, &str), bool> = HashMap::new();
+    let mut is_within = |class: &str, base: &str| -> bool {
+        let class = records.get_key_value(class).map(|(c, _)| c.as_str());
+        // One of code outside the analyzed code too.
+        let base = subclasses.get_key_value(base).map(|(b, _)| *b);
+        let (Some(class), Some(base)) = (class, base) else {
+            return false;
+        };
+        let has = |c: &str| records[c].bases.iter().any(|b| b == base);
+        *within.entry((class, base)).or_insert_with(|| {
+            let of = subclasses.get(class).into_iter().flatten();
+            class != base && has(class) && of.into_iter().all(|s| has(s))
+        })
+    };
+    // The class and its bases whose subclasses are the whole family: the
+    // same for all classes of one with a common base.
+    let mut tops = |class: &str| -> Vec<String> {
+        let bases = records.get(class).map_or(&[][..], |r| &r.bases);
+        let up: Vec<&str> = std::iter::once(class)
+            .chain(bases.iter().map(String::as_str))
+            .collect();
+        // Of two that are bases of each other the first one by name.
+        let mut over = |c: &str, b: &str| is_within(c, b) && !(c < b && is_within(b, c));
+        let top = |c: &&str| !up.iter().any(|b| over(c, b));
+        let tops: BTreeSet<&str> = up.iter().copied().filter(top).collect();
+        tops.into_iter().map(str::to_owned).collect()
+    };
+    let family = |tops: &[String]| -> Family<'_> {
+        let mut classes: HashSet<&str> = tops.iter().map(String::as_str).collect();
+        for b in tops {
+            classes.extend(subclasses.get(b.as_str()).into_iter().flatten().copied());
         }
         let mut properties = HashSet::new();
         let mut closed = true;
@@ -6330,11 +6502,16 @@ fn self_attributes(
             instance_class(enums, &m.module, t).map(str::to_owned)
         })
     };
-    let mut families: HashMap<String, Family> = HashMap::new();
+    let mut families: HashMap<String, std::rc::Rc<Family>> = HashMap::new();
+    let mut by_tops: HashMap<Vec<String>, std::rc::Rc<Family>> = HashMap::new();
     for m in selves.iter().filter(|m| !m.writes.is_empty()) {
         for w in &m.writes {
             if let Some(c) = written_class(m, w) {
-                families.entry(c).or_insert_with_key(|c| family(c));
+                families.entry(c).or_insert_with_key(|c| {
+                    let tops = by_tops.entry(tops(c));
+                    let of = tops.or_insert_with_key(|tops| std::rc::Rc::new(family(tops)));
+                    of.clone()
+                });
             }
         }
     }
@@ -6387,7 +6564,7 @@ fn self_attributes(
             // is as one of no known class: its writes are followed by name
             // as before its class was known.
             let mut class = written_class(m, w);
-            let mut fam = class.as_deref().and_then(|c| families.get(c));
+            let mut fam = class.as_deref().and_then(|c| Some(&**families.get(c)?));
             if !(w.via_self && m.class.is_some()) && fam.is_some_and(|f| !f.by_name) {
                 (class, fam) = (None, None);
             }

@@ -76,9 +76,16 @@ complete report still leaves out (changelog, 0.9.0):
   mapping pattern (`case {"kind": k}`) on an object whose class is
   registered with `Mapping`; `ABC.missing` and `Generic.missing` give a
   value from outside, not an `AttributeError`.
-- Not computed: classes that derive from `tuple`, `list`, `dict` and
+- Not computed: classes that derive from `tuple`, `str`, `int` and
   `bytes` with methods of their own, `locals()`, `singledispatch`,
-  `partial(int, base=2)`, `functools.update_wrapper` of outside code.
+  `partial(int, base=2)`, `functools.update_wrapper` of outside code, two
+  names bound by one statement at module level (`A = B = []`).
+- A class derived from `dict` with its own `__setattr__` that stores items:
+  a key another module stores that way at import is missing when the object
+  is iterated or measured by `len`.
+- `copy.copy()` of an object whose class overrides the methods that store
+  its items (`append`, `__setitem__`); the same item popped and added again
+  while an `OrderedDict` is iterated, which CPython notices.
 
 ## From the work on UNKNOWN cases
 

@@ -181,13 +181,28 @@ pub fn written(o: &value::Object, name: &str, b: &Value, a: &Value) -> String {
     if name == value::ITEM_LOG {
         return items_written(o, b, a);
     }
-    if name.starts_with('(') {
+    if value::is_hidden(name) {
         let (b, a) = narrowed(&b.to_string(), &a.to_string(), 0);
         let call = fit(value::placeholder_label(&o.class));
         return format!("{} in {call}", sides("uses", &b, &a));
     }
     let (b, a) = narrowed(&b.to_string(), &a.to_string(), 0);
     sides(&format!("sets {} to", place(o, name)), &b, &a)
+}
+
+/// How the versions gave the outside object other code: `code` is a
+/// function or class of the repository that changed, in the place `name` or
+/// in the arguments of the call that made the object.
+pub fn given(o: &value::Object, name: &str, code: &str) -> String {
+    if name == value::ITEM_LOG || value::is_hidden(name) {
+        return given_to(value::placeholder_label(&o.class), code);
+    }
+    format!("sets {} to code that changed: {code}", place(o, name))
+}
+
+/// [`given`] in the arguments of `call`.
+pub fn given_to(call: &str, code: &str) -> String {
+    format!("gives {} code that changed: {code}", fit(call))
 }
 
 /// The first item the versions wrote into `o` differently.

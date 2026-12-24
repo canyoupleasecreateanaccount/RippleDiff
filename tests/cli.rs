@@ -5083,6 +5083,7 @@ fn exploration_covers_method_kinds() {
         "m.Order.empty",
         "m.Order.tax",
         "m.Order.unit",
+        "m.Remote.fetch",
         "m.uses_legacy",
     ] {
         let e = get(entry);
@@ -5104,10 +5105,10 @@ fn exploration_covers_method_kinds() {
         ["self.limit", "self.discount", "self.label", "amount"]
     );
     assert!(
-        get("m.Remote.fetch")["skipped"]
+        get("m.Count.up")["skipped"]
             .as_str()
             .unwrap()
-            .contains("base class dict")
+            .contains("base class int")
     );
     assert!(
         get("m.legacy")["skipped"]
@@ -9093,9 +9094,10 @@ fn dict_lookups_of_outside_keys_are_questions() {
 }
 
 /// A module-level object that only gets attributes stored on it at import
-/// time (`settings.KEY = ...`) is built; only those attributes are unknown.
+/// time (`settings.KEY = ...`) is built; only those attributes are values
+/// from outside.
 #[test]
-fn attributes_stored_at_import_time_are_the_only_unknown_ones() {
+fn attributes_stored_at_import_time_are_values_of_their_own() {
     let repo = Repo::new();
     repo.write("pkg/__init__.py", "");
     repo.write("pkg/config.py", "class Settings:\n    def __init__(self):\n        self.KEY = \"\"\n        self.ENABLED = True\n\n\nsettings = Settings()\nif not settings.KEY:\n    settings.KEY = \"generated\"\n");
@@ -9112,11 +9114,15 @@ fn attributes_stored_at_import_time_are_the_only_unknown_ones() {
         "{entry}"
     );
     let entry = explored(out.path(), "pkg.app.key");
-    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        entry["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
     assert!(
         entry
             .to_string()
-            .contains("'settings.KEY' is assigned at import time"),
+            .contains("(<external pkg.config.settings.KEY>, 4)"),
         "{entry}"
     );
 }
@@ -11966,22 +11972,21 @@ fn writes_into_new_containers_and_self_attributes_are_followed() {
 
 #[test]
 fn a_logger_configured_at_import_time_is_still_a_logger() {
-    // The logger is configured and used at import time; the real unknown
-    // is `REG.ready`, assigned at import time, and the reason must name it.
+    // The logger is configured and used at import time; what is asked about
+    // is `REG.ready`, assigned at import time, not the logger.
     let before = "import logging\n\nlogging.basicConfig(level=logging.INFO)\nlogger = logging.getLogger(__name__)\nlogger.setLevel(logging.INFO)\nlogger.propagate = False\nlogger.info('loaded')\n\n\nclass Registry:\n    ready = False\n\n\nREG = Registry()\nREG.ready = True\n\n\ndef label(n: int):\n    logger.info('label %s', n)\n    if n > 5 and REG.ready:\n        return 'ready'\n    if n > 1:\n        return 'many'\n    return 'one'\n";
     let after = before.replace("n > 1", "n > 2");
     let out = explore_ok(before, &after);
     let entry = explored(out.path(), "m.label");
-    let reasons: Vec<&str> = entry["cases"]
+    let asked: Vec<&str> = entry["dimensions"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|c| c["unknown"] == true)
-        .filter_map(|c| c["before"]["reason"].as_str())
+        .filter(|d| d["kind"] == "stub")
+        .filter_map(|d| d["name"].as_str())
         .collect();
-    let reasons = reasons.join("; ");
-    assert!(reasons.contains("'REG.ready'"), "{entry}");
-    assert!(!reasons.contains("'logger'"), "{entry}");
+    assert_eq!(asked, ["?bool(m.REG.ready)"], "{entry}");
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
     assert!(
         entry["counts"]["output_changed"].as_u64().unwrap() > 0,
         "{entry}"

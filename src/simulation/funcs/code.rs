@@ -519,7 +519,11 @@ impl<'c> Cx<'c> {
                 .map(|(k, c)| (k.clone(), c.digest.clone()))
                 .collect()
         };
-        of(b) == of(a)
+        let (b, a) = (of(b), of(a));
+        b.len() == a.len()
+            && b.iter()
+                .zip(&a)
+                .all(|(x, y)| x == y || x.0 == y.0 && self.same_import_runs(&x.0))
     }
 
     /// Whether the classes of the analyzed code that the parameters of

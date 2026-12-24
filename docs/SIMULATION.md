@@ -488,7 +488,14 @@ computes the value and runs the top-level statements that change it, in
 the order of the import. When one cannot be run, or their order cannot be
 told, the value is one from outside named by a digest of the code it
 depends on: the same in both versions when that code is the same, and else
-possibly different, with the reason. Modules of tests, examples and docs
+possibly different, with the reason. The digest covers the code that runs
+for the name: the statements that bind it, the functions they call with the
+functions these call, and of a class made there its constructor and what
+that calls. A method nothing calls at import does not count, so a changed
+`Settings.dump` leaves `SETTINGS = Settings()` the same, while a returned
+object of that class still counts as changed by its method. Attributes and
+items that other modules store on the object at import
+(`conf.LIMIT = load()`) are part of it, each with the code that stores it. Modules of tests, examples and docs
 do not count as importers, unless the explored function is in one.
 
 An `if` met while such code runs whose condition cannot be computed is
@@ -1281,6 +1288,23 @@ What this assumes, and each run's diagnostics say so when it applies:
   of that class: `req.origin.id_for(n)` runs `Station.id_for` with the
   external value as `self`.
 
+A class can derive from `dict`, `list`, `set`, `collections.OrderedDict` or
+`collections.defaultdict`. Its objects keep the items in a plain container
+of their own, and the methods the class does not define are written in
+Python (`src/languages/python/library/_builtins.py`) as CPython's behave:
+they read the storage and do not call the methods a subclass overrides
+(`d.get(k)` does not call `d.__getitem__`), `d[k]` calls `__missing__`,
+operators and copies give the types CPython gives, and `json`, `sorted`,
+`dict(d)`, `{**d}` and `f(**d)` read them the way CPython does.
+`self.__dict__ = self` makes the items the attributes. Not computed: copies
+of a class with its own `append` or `__setitem__`, and classes derived from
+`str`, `int`, `tuple` and the other builtin types.
+
+Dict views (`d.keys()`) show later changes of the dict, and iterators read
+their container as they go: a list that grows during its loop gives the new
+items, a dict that gets a key raises `RuntimeError: dictionary changed size
+during iteration`.
+
 A class of the analyzed code can have a base class outside it
 (`class Panel(flask_admin.BaseView)`), also one a call outside gives
 (`declarative_base()`). A class decorator from outside
@@ -1350,7 +1374,18 @@ versions use code outside the repository changed, and what that does to
 the result only that code can tell. `difference` shows where the two
 part. Such a case is not UNKNOWN, and not a finding: `--strict` does not
 count it. It is UNKNOWN as before when a name says that an argument is not
-known, or when the values differ by code or objects of the repository.
+known.
+
+A function, a method or a class of the repository given to code outside it
+(`Thread(target=self.run)`, `app.add_handler(on_text)`) may be called
+there. When its code changed, or the code of what it calls, the case is
+`outside_changed` also when nothing else differs and when a stub answers
+the call: `gives threading.Thread(...) code that changed: m.Job.run`. An
+object given that way does not count, as any change of its class would.
+Only code that surely changed counts: a name that may hold something else
+does not. The same rule names the values two results hold: attributes set
+to a changed function on an object from outside are `sets ... to code that
+changed`.
 
 Two results that hold external values are the same when their known parts
 are equal and their external parts came from the same calls with the same

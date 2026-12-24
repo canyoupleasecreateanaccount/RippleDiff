@@ -45,8 +45,10 @@ use crate::analysis::value::{FlowGraph, FlowLink};
 use crate::model::{EdgeKind, NodeKind, Resolution, SnapshotGraph, Span};
 
 mod found;
+mod moves;
 
 use found::{Found, OfPart, Progress, used};
+use moves::{AllMoves, Move, MovesAt};
 
 /// States one question (where is what a write puts there read, what may a
 /// call call) may go through, with the searches it starts, and
@@ -272,24 +274,8 @@ struct Source {
     to: Path,
 }
 
-/// The object at `from_path` in one place may be the one at `to_path` in
-/// another.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Move {
-    from: u32,
-    from_path: Path,
-    to: u32,
-    to_path: Path,
-    /// Put into the object the place holds (`d[k] = x`, `d.append(x)`),
-    /// which other places may hold too.
-    into: bool,
-    /// Made by the code of a function: the flow of the function follows
-    /// what the read gives (see `Sought::Value`).
-    flows: bool,
-}
-
 /// What a read of a place does with the object.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Use {
     /// Uses it.
     Read,
@@ -796,78 +782,6 @@ struct Waiting {
     call: Option<u32>,
 }
 
-/// The moves from or to a place, each with the first key of its path there
-/// (`HERE_KEY`: the path has none).
-#[derive(Default)]
-struct Moves {
-    all: Vec<(u32, u32)>,
-    /// When they are many: those for any path, and the others by that key.
-    open: Vec<(u32, u32)>,
-    by_key: HashMap<u32, Vec<u32>>,
-}
-
-const FEW_MOVES: usize = 16;
-const HERE_KEY: u32 = SAME - 1;
-
-impl Moves {
-    fn add(&mut self, i: u32, path: &Path) {
-        let one = (i, path.keys().first().copied().unwrap_or(HERE_KEY));
-        self.all.push(one);
-        match self.all.len() {
-            0..=FEW_MOVES => {}
-            n if n == FEW_MOVES + 1 => {
-                for one in self.all.clone() {
-                    self.sort_in(one);
-                }
-            }
-            _ => self.sort_in(one),
-        }
-    }
-
-    fn sort_in(&mut self, (i, key): (u32, u32)) {
-        match key {
-            HERE_KEY | ANY | DEEP | SAME => self.open.push((i, key)),
-            k => self.by_key.entry(k).or_default().push(i),
-        }
-    }
-
-    /// Those that may be for a path, in their order. Gives how many it
-    /// looked at.
-    fn matching(&self, path: &Path, out: &mut Vec<u32>) -> usize {
-        let few = self.all.len() <= FEW_MOVES;
-        let of = if few { &self.all } else { &self.open };
-        match path.keys().first() {
-            // It ends inside the longer ones.
-            None => {
-                let here = of.iter().filter(|m| matches!(m.1, HERE_KEY | DEEP));
-                out.extend(here.map(|m| m.0));
-                of.len()
-            }
-            Some(&(ANY | DEEP | SAME)) => {
-                out.extend(self.all.iter().map(|m| m.0));
-                self.all.len()
-            }
-            Some(k) if few => {
-                let may_be = |m: &&(u32, u32)| m.1 == HERE_KEY || same_key(*k, m.1) || m.1 == DEEP;
-                out.extend(of.iter().filter(may_be).map(|m| m.0));
-                of.len()
-            }
-            Some(k) => {
-                let start = out.len();
-                out.extend(of.iter().map(|m| m.0));
-                let open = out.len();
-                for k in [*k, k ^ ATTR] {
-                    out.extend(self.by_key.get(&k).into_iter().flatten());
-                }
-                if out.len() > open {
-                    out[start..].sort_unstable();
-                }
-                out.len() - start
-            }
-        }
-    }
-}
-
 /// What a search looks at next.
 enum Next {
     /// A state, and the number of the one that led to it.
@@ -907,24 +821,6 @@ enum Over {
     },
 }
 
-/// Moves by place.
-#[derive(Default)]
-struct MovesAt(Vec<Option<Box<Moves>>>);
-
-impl MovesAt {
-    fn add(&mut self, at: u32, i: u32, path: &Path) {
-        let at = at as usize;
-        if self.0.len() <= at {
-            self.0.resize_with(at + 1, || None);
-        }
-        self.0[at].get_or_insert_default().add(i, path);
-    }
-
-    fn get(&self, at: u32) -> Option<&Moves> {
-        self.0.get(at as usize)?.as_deref()
-    }
-}
-
 /// Places that may be the same one, by one of them, with what they were
 /// found for (see `Aliases::same`).
 type SamePlaces = Vec<Option<((u32, u32), Rc<[u32]>)>>;
@@ -957,6 +853,14 @@ struct ValueCall<'m> {
     /// The place of its result.
     result: u32,
 }
+
+/// A call expression, with how it calls (see `Aliases::value_results`): what
+/// the callee holds or a method by a name, and what is handed to other code.
+type CallKey<'m> = (usize, Option<&'m str>, bool);
+
+/// A call expression with the part of its result that is read, for what,
+/// whether reads are counted, and what a `return` around it gives.
+type AskedCall = (usize, Path, Use, bool, Option<TextRange>);
 
 /// The arguments `partial` gives a function: how many positional ones, and
 /// the names of the others (`None` of `**more`).
@@ -1277,8 +1181,7 @@ pub(super) struct Aliases<'m> {
     object_of: HashMap<(Vec<(u32, Path)>, bool), u32>,
     texts: HashMap<String, u32>,
     text_list: Vec<String>,
-    moves: Vec<Move>,
-    known_moves: HashSet<Move>,
+    moves: AllMoves,
     /// See `Move::flows`.
     flows: bool,
     from: MovesAt,
@@ -1411,6 +1314,11 @@ pub(super) struct Aliases<'m> {
     added_to: HashMap<(u32, [u64; 4]), Objects>,
     /// What expressions of the unit being read give (see `found_at`).
     found: HashMap<usize, Vec<Source>>,
+    /// The results of its calls in `value_calls`, and what its calls give,
+    /// by what was asked: a call is asked for each part of what it gives,
+    /// and those of `x.a().b().c()` as often as all after it together.
+    value_results: HashMap<CallKey<'m>, u32>,
+    call_gives: HashMap<AskedCall, Vec<Source>>,
     /// How many arguments `partial(f, x)` gives, by the last part of the
     /// name of the function.
     partials: HashMap<&'m str, BTreeSet<Given<'m>>>,
@@ -1717,8 +1625,7 @@ impl<'m> Aliases<'m> {
             object_of: HashMap::default(),
             texts: HashMap::default(),
             text_list: Vec::new(),
-            moves: Vec::new(),
-            known_moves: HashSet::default(),
+            moves: AllMoves::default(),
             flows: false,
             from: MovesAt::default(),
             to: MovesAt::default(),
@@ -1788,6 +1695,8 @@ impl<'m> Aliases<'m> {
             adds: false,
             added_to: HashMap::default(),
             found: HashMap::default(),
+            value_results: HashMap::default(),
+            call_gives: HashMap::default(),
             quiet: 0,
         };
         a.place(Place::Unknown);
@@ -3199,11 +3108,9 @@ impl<'m> Aliases<'m> {
         if m.from == m.to && m.from_path == m.to_path {
             return;
         }
-        if !self.known_moves.insert(m) {
+        let Some(i) = self.moves.add(&m) else {
             return;
-        }
-        let i = self.moves.len() as u32;
-        self.moves.push(m);
+        };
         self.from.add(m.from, i, &m.from_path);
         self.to.add(m.to, i, &m.to_path);
         for (k, at) in [m.from, m.to].into_iter().enumerate() {
@@ -3271,6 +3178,8 @@ impl<'m> Aliases<'m> {
             return;
         }
         self.found.clear();
+        self.value_results.clear();
+        self.call_gives.clear();
         let graph = self.graph;
         let mut calls: HashMap<[u64; 4], Vec<&'m str>> = HashMap::default();
         for i in self.calls.get(&unit).into_iter().flatten() {
@@ -4308,7 +4217,16 @@ impl<'m> Aliases<'m> {
                 let key = self.key(&s.slice);
                 self.sources(r, &s.value, Path::one(key).then(&path), does)
             }
-            Expr::Call(c) => self.call(r, e, c, path, does),
+            Expr::Call(c) => {
+                let at = std::ptr::from_ref(c) as usize;
+                let key = (at, path, does, self.quiet > 0, r.gives);
+                if let Some(out) = self.call_gives.get(&key) {
+                    return out.clone();
+                }
+                let out = self.call(r, e, c, path, does);
+                self.call_gives.insert(key, out.clone());
+                out
+            }
             Expr::Await(a) => self.sources(r, &a.value, path, does),
             Expr::Named(n) => {
                 let from = self.sources(r, &n.value, HERE, Use::Pass);
@@ -5635,6 +5553,11 @@ impl<'m> Aliases<'m> {
             let path = Path::one(call).then(&path);
             out = self.sources(r, &c.func, path, Use::Pass);
         }
+        let key = (std::ptr::from_ref(c) as usize, method.map(|m| m.1), false);
+        if let Some(result) = self.value_results.get(&key) {
+            out.extend(Self::at(*result, path));
+            return out;
+        }
         let found = self.found_at(r, method.map_or(c.func.as_ref(), |m| m.0));
         let held: Vec<(u32, Path)> = found
             .iter()
@@ -5685,6 +5608,7 @@ impl<'m> Aliases<'m> {
             on,
             result: 0,
         });
+        self.value_results.insert(key, result);
         let i = self.value_calls.len() as u32 - 1;
         self.callee_at[i as usize].clone_from(&held);
         if let Some((_, m)) = method {
@@ -5710,6 +5634,10 @@ impl<'m> Aliases<'m> {
         seen: Vec<(u32, Option<u32>)>,
         handed: bool,
     ) -> u32 {
+        let key = (std::ptr::from_ref(c) as usize, method, handed);
+        if let Some(result) = self.value_results.get(&key) {
+            return *result;
+        }
         let result = self.value_called(ValueCall {
             range: c.range(),
             handed,
@@ -5722,6 +5650,7 @@ impl<'m> Aliases<'m> {
             on: None,
             result: 0,
         });
+        self.value_results.insert(key, result);
         let i = self.value_calls.len() as u32 - 1;
         let held: Vec<(u32, Path)> = held
             .iter()
@@ -9112,7 +9041,7 @@ impl<'m> Aliases<'m> {
         origins: bool,
         sought: Sought,
     ) -> Option<Waiting> {
-        let m = self.moves[i as usize];
+        let m = self.moves.get(i);
         let State { at, path: p, .. } = ahead.of;
         let own = (p, ahead.own);
         let next = match ahead.over {
@@ -10151,37 +10080,6 @@ mod tests {
             Some(Path::one(2))
         );
         assert_eq!(Path::of(&[1, 2]).past(&Path::one(2)), None);
-    }
-
-    #[test]
-    fn moves_found_by_key_are_those_a_look_at_all_finds() {
-        let all: Vec<Move> = paths()
-            .into_iter()
-            .map(|p| Move {
-                from: 0,
-                from_path: p,
-                to: 1,
-                to_path: Path::default(),
-                into: false,
-                flows: false,
-            })
-            .collect();
-        for many in [FEW_MOVES - 1, FEW_MOVES + 1, all.len()] {
-            let all = &all[..many];
-            let mut moves = Moves::default();
-            for (i, m) in all.iter().enumerate() {
-                moves.add(i as u32, &m.from_path);
-            }
-            for p in paths() {
-                let fits = |i: &u32| p.past(&all[*i as usize].from_path).is_some();
-                let mut found = Vec::new();
-                moves.matching(&p, &mut found);
-                assert!(found.is_sorted_by(|a, b| a < b), "{p:?}: {found:?}");
-                found.retain(fits);
-                let want: Vec<u32> = (0..many as u32).filter(fits).collect();
-                assert_eq!(found, want, "{p:?}");
-            }
-        }
     }
 
     #[test]

@@ -3729,7 +3729,9 @@ impl PythonSnapshot {
         let mut names: HashMap<String, BTreeSet<String>> = HashMap::default();
         let mut known: HashSet<String> = HashSet::default();
         let mut queue: Vec<String> = changed.to_vec();
-        let mut tried: HashSet<usize> = HashSet::default();
+        // PyCG may have one call thousands of times, once for each value the
+        // callee came from (`select(...).where(...).where(...)`).
+        let mut tried: HashSet<(&str, &str)> = HashSet::default();
         let mut added: Vec<Edge> = Vec::new();
         let mut traced: HashMap<String, bool> = HashMap::default();
         let mut owners: HashMap<&str, usize> = HashMap::default();
@@ -3806,8 +3808,9 @@ impl PythonSnapshot {
                     }
                 }
             }
-            for (i, u) in self.graph.unresolved_calls.iter().enumerate() {
-                let Some(targets) = u.name.as_ref().and_then(|n| names.get(n)) else {
+            for u in &self.graph.unresolved_calls {
+                let name = u.name.as_deref().unwrap_or("");
+                let Some(targets) = names.get(name) else {
                     continue;
                 };
                 let (Some(caller), Some(source)) =
@@ -3815,14 +3818,13 @@ impl PythonSnapshot {
                 else {
                     continue;
                 };
-                if is_test_or_example(caller) || !tried.insert(i) {
+                if is_test_or_example(caller) || !tried.insert((&u.callsite.id, name)) {
                     continue;
                 }
                 let a = parts.aliases(aliases);
                 let found = a.callees(caller, source);
                 let Some(found) = found else { continue };
                 let mut hit = false;
-                let name = u.name.as_deref().unwrap_or("");
                 let by_name = found.given
                     && !BUILTIN_METHODS.contains(&name)
                     && *owners.entry(name).or_insert_with(|| owners_of(self, name)) <= MAX_OWNERS;
@@ -3886,6 +3888,8 @@ impl PythonSnapshot {
             let callsite = e.callsite.as_ref().filter(|_| called)?;
             Some((None, &e.from, callsite))
         });
+        // Those looked at, with whether what they call is outside.
+        let mut asked: HashMap<&str, bool> = HashMap::default();
         for (i, from, callsite) in without.chain(of_objects) {
             let (Some(caller), Some(source)) = (symbol_of.get(from.as_str()), &callsite.source)
             else {
@@ -3898,6 +3902,11 @@ impl PythonSnapshot {
             if !wanted || done.contains(&callsite.id) || is_test_or_example(caller) {
                 continue;
             }
+            if let Some(outside) = asked.get(callsite.id.as_str()) {
+                from_outside.extend(i.filter(|_| *outside));
+                continue;
+            }
+            asked.insert(&callsite.id, false);
             let a = parts.aliases(aliases);
             let found = a.callees(caller, source);
             let Some(found) = found.filter(|f| f.known || into.is_some()) else {
@@ -3910,6 +3919,7 @@ impl PythonSnapshot {
                 .filter_map(|s| id_of.get(s.as_str()).copied())
                 .collect();
             if targets.is_empty() {
+                asked.insert(&callsite.id, true);
                 from_outside.extend(i);
             } else if targets.len() <= MAX_CALL_TARGETS {
                 added.extend(targets.into_iter().map(|to| Edge {
@@ -6570,9 +6580,10 @@ fn self_attributes(
     let dynamic_followed =
         !sites.dynamic_untracked && dynamic_covered.len() == sites.dynamic_sites.len();
     // Base -> the classes it is a base of (`bases` is the whole chain).
+    // Classes that are all a `dict` have no attribute in common by that.
     let mut subclasses: HashMap<&str, Vec<&str>> = HashMap::default();
     for (s, r) in records {
-        for b in &r.bases {
+        for b in r.bases.iter().filter(|b| !library::is_container(b)) {
             subclasses.entry(b.as_str()).or_default().push(s.as_str());
         }
     }

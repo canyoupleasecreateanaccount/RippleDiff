@@ -37,5 +37,10 @@ class Remote(dict):
         return n + 2
 
 
+class Count(int):
+    def up(self, n: int) -> int:
+        return n + 2
+
+
 def uses_legacy(n: int) -> int:
     return n + 3

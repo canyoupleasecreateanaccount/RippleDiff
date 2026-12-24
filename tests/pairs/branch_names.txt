@@ -1,0 +1,293 @@
+Names a module binds in branches, with `*` or by code: what a function
+that reads them does is compared by what binds them.
+=== base lib.py
+def one(x):
+    return x + 1
+
+
+def two(x):
+    return x + 1
+
+
+class Base:
+    def go(self):
+        return 1
+
+
+class Other:
+    def go(self):
+        return 1
+=== base star.py
+__all__ = ["join_all", "limit"]
+
+
+def join_all(xs):
+    return "".join(xs)
+
+
+limit = 3
+size = 4
+=== base hidden.py
+def set(x):
+    return x + 1
+=== base m.py
+import sys
+from typing import TYPE_CHECKING
+
+import remote
+
+try:
+    import gevent
+except ImportError:
+    gevent = None
+
+try:
+    from lib import one as step
+except ImportError:
+    step = None
+
+try:
+    from lib import two as leap
+except ImportError:
+    leap = None
+
+if TYPE_CHECKING:
+    from lib import Other
+
+if sys.version_info > (3, 20):
+    grow = 1
+else:
+    grow = 2
+
+if remote.old:
+    pick = remote.a
+else:
+    pick = remote.b
+
+
+def handler_same(k):
+    def run(x: "Other"):
+        create_subprocess_exec(x)
+        return gevent.spawn(x), pick
+    n = 1
+    return {"run": run, "n": n}
+
+
+def handler_new_import(k):
+    def run(x):
+        return step(x)
+    n = 1
+    return {"run": run, "n": n}
+
+
+def handler_new_function(k):
+    def run(x):
+        return leap(x)
+    n = 1
+    return {"run": run, "n": n}
+
+
+def handler_new_branch(k):
+    def run(x):
+        return grow
+    n = 1
+    return {"run": run, "n": n}
+
+
+def create_subprocess_exec(x):
+    return remote.create(x)
+=== base d.py
+import remote
+
+
+def params(**given):
+    names = locals()
+    return list(names)
+
+
+def seen():
+    return "x" in globals(), globals().get("y")
+
+
+def closure(payload, k):
+    def run():
+        raise ValueError(payload)
+    n = 1
+    return {"run": run, "n": n}
+=== base e.py
+import remote
+
+for name in remote.names:
+    globals()[name] = remote.make(name)
+
+
+def closure(k):
+    def run():
+        return list(k)
+    n = 1
+    return {"run": run, "n": n}
+=== base s.py
+import remote
+from star import *
+
+
+def closure(k):
+    def run():
+        return list(k), join_all(k)
+    n = 1
+    return {"run": run, "n": n}
+=== base h.py
+import remote
+from hidden import *
+
+
+def closure(k):
+    def run():
+        return set(k)
+    n = 1
+    return {"run": run, "n": n}
+=== head lib.py
+def one(x):
+    return x + 1
+
+
+def two(x):
+    return x + 2
+
+
+class Base:
+    def go(self):
+        return 1
+
+
+class Other:
+    def go(self):
+        return 1
+=== head hidden.py
+def set(x):
+    return x + 2
+=== head m.py
+import sys
+from typing import TYPE_CHECKING
+
+import remote
+
+try:
+    import gevent
+except ImportError:
+    gevent = None
+
+try:
+    from lib import two as step
+except ImportError:
+    step = None
+
+try:
+    from lib import two as leap
+except ImportError:
+    leap = None
+
+if TYPE_CHECKING:
+    from lib import Other
+
+if sys.version_info > (3, 20):
+    grow = 1
+else:
+    grow = 3
+
+if remote.old:
+    pick = remote.a
+else:
+    pick = remote.b
+
+
+def handler_same(k):
+    def run(x: "Other"):
+        create_subprocess_exec(x)
+        return gevent.spawn(x), pick
+    n = 2 - 1
+    return {"run": run, "n": n}
+
+
+def handler_new_import(k):
+    def run(x):
+        return step(x)
+    n = 2 - 1
+    return {"run": run, "n": n}
+
+
+def handler_new_function(k):
+    def run(x):
+        return leap(x)
+    n = 2 - 1
+    return {"run": run, "n": n}
+
+
+def handler_new_branch(k):
+    def run(x):
+        return grow
+    n = 2 - 1
+    return {"run": run, "n": n}
+
+
+def create_subprocess_exec(x):
+    return remote.create(x)
+=== head d.py
+import remote
+
+
+def params(**given):
+    names = locals()
+    return list(names)
+
+
+def seen():
+    return "x" in globals(), globals().get("y")
+
+
+def closure(payload, k):
+    def run():
+        raise ValueError(payload)
+    n = 2 - 1
+    return {"run": run, "n": n}
+=== head e.py
+import remote
+
+for name in remote.names:
+    globals()[name] = remote.make(name)
+
+
+def closure(k):
+    def run():
+        return list(k)
+    n = 2 - 1
+    return {"run": run, "n": n}
+=== head s.py
+import remote
+from star import *
+
+
+def closure(k):
+    def run():
+        return list(k), join_all(k)
+    n = 2 - 1
+    return {"run": run, "n": n}
+=== head h.py
+import remote
+from hidden import *
+
+
+def closure(k):
+    def run():
+        return set(k)
+    n = 2 - 1
+    return {"run": run, "n": n}
+=== expect
+m.handler_same: same
+m.handler_new_import: unknown
+m.handler_new_function: unknown
+m.handler_new_branch: unknown
+d.closure: same
+e.closure: unknown
+s.closure: same
+h.closure: unknown

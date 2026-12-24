@@ -1,0 +1,376 @@
+The value a name gets at import is the same where the import runs the same
+code: a changed method counts only where that code may call it.
+=== base lib.py
+import json
+import remote
+
+COUNT = 0
+
+
+class Field:
+    made = remote.number()
+
+    def __init__(self, name):
+        self.name = name
+
+    def shown(self):
+        return "a"
+
+    def __call__(self):
+        return self.used()
+
+    def used(self):
+        return "a"
+
+
+class Quiet:
+    def __init__(self, name):
+        self.name = name
+
+    def hidden(self):
+        return "a"
+
+
+class Shown(Field):
+    def dump(self):
+        return "a"
+
+
+class Wide(Field):
+    def named_a(self):
+        return "a"
+
+    def pick(self, name):
+        return getattr(self, "named_" + name)()
+
+
+class Handed:
+    def fit(self):
+        return "a"
+
+
+class Based(remote.Base):
+    def fit(self):
+        return "a"
+
+
+class Plain:
+    def fit(self):
+        return "a"
+
+
+class Fixed:
+    def other(self):
+        return "a"
+
+
+class Marked:
+    @remote.mark
+    def fit(self):
+        return "a"
+
+
+def build(x):
+    return remote.make(x.name)
+
+
+def inner(x):
+    def deep():
+        return helper(x)
+    return deep()
+
+
+def helper(x):
+    return remote.make("a", x)
+
+
+for i in remote.rows():
+    UNUSED = build(Quiet("x"))
+for i in remote.rows():
+    CALLED = build(Shown("x")())
+for i in remote.rows():
+    BY_NAME = remote.make(Shown("x").dump())
+for i in remote.rows():
+    BY_TEXT = remote.make(getattr(Shown("x"), "dump")())
+for i in remote.rows():
+    BY_ANY = remote.make(Wide("x").pick("a"))
+for i in remote.rows():
+    HANDED = remote.fit(Handed())
+for i in remote.rows():
+    BASED = remote.make(1, Based() and 1)
+for i in remote.rows():
+    PLAIN = remote.make(1, Plain() and 1)
+for i in remote.rows():
+    MARKED = remote.make(1, Marked() and 1)
+for i in remote.rows():
+    NESTED = inner(1)
+try:
+    from other import CHOSEN as PICKED
+except ImportError:
+    PICKED = remote.make(0)
+LATER = remote.make([])
+if remote.on:
+    LATER = remote.make(Fixed())
+
+
+def later():
+    global LATER
+    LATER = remote.make(helper(2))
+=== head lib.py
+import json
+import remote
+
+COUNT = 0
+
+
+class Field:
+    made = remote.number()
+
+    def __init__(self, name):
+        self.name = name
+
+    def shown(self):
+        return "a"
+
+    def __call__(self):
+        return self.used()
+
+    def used(self):
+        return "b"
+
+
+class Quiet:
+    def __init__(self, name):
+        self.name = name
+
+    def hidden(self):
+        return "b"
+
+
+class Shown(Field):
+    def dump(self):
+        return "b"
+
+
+class Wide(Field):
+    def named_a(self):
+        return "b"
+
+    def pick(self, name):
+        return getattr(self, "named_" + name)()
+
+
+class Handed:
+    def fit(self):
+        return "b"
+
+
+class Based(remote.Base):
+    def fit(self):
+        return "b"
+
+
+class Plain:
+    def fit(self):
+        return "b"
+
+
+class Fixed:
+    def other(self):
+        return "a"
+
+
+class Marked:
+    @remote.mark
+    def fit(self):
+        return "b"
+
+
+def build(x):
+    return remote.make(x.name)
+
+
+def inner(x):
+    def deep():
+        return helper(x)
+    return deep()
+
+
+def helper(x):
+    return remote.make("b", x)
+
+
+for i in remote.rows():
+    UNUSED = build(Quiet("x"))
+for i in remote.rows():
+    CALLED = build(Shown("x")())
+for i in remote.rows():
+    BY_NAME = remote.make(Shown("x").dump())
+for i in remote.rows():
+    BY_TEXT = remote.make(getattr(Shown("x"), "dump")())
+for i in remote.rows():
+    BY_ANY = remote.make(Wide("x").pick("a"))
+for i in remote.rows():
+    HANDED = remote.fit(Handed())
+for i in remote.rows():
+    BASED = remote.make(1, Based() and 1)
+for i in remote.rows():
+    PLAIN = remote.make(1, Plain() and 1)
+for i in remote.rows():
+    MARKED = remote.make(1, Marked() and 1)
+for i in remote.rows():
+    NESTED = inner(1)
+try:
+    from other import CHOSEN as PICKED
+except ImportError:
+    PICKED = remote.make(0)
+LATER = remote.make([])
+if remote.on:
+    LATER = remote.make(Fixed())
+
+
+def later():
+    global LATER
+    LATER = remote.make(helper(2))
+=== base use.py
+import lib
+
+
+def read_unused(k):
+    n = 1
+    return lib.UNUSED.value, n
+
+
+def read_called(k):
+    n = 1
+    return lib.CALLED.value, n
+
+
+def read_by_name(k):
+    n = 1
+    return lib.BY_NAME.value, n
+
+
+def read_by_text(k):
+    n = 1
+    return lib.BY_TEXT.value, n
+
+
+def read_by_any(k):
+    n = 1
+    return lib.BY_ANY.value, n
+
+
+def read_handed(k):
+    n = 1
+    return lib.HANDED.value, n
+
+
+def read_based(k):
+    n = 1
+    return lib.BASED.value, n
+
+
+def read_plain(k):
+    n = 1
+    return lib.PLAIN.value, n
+
+
+def read_marked(k):
+    n = 1
+    return lib.MARKED.value, n
+
+
+def read_nested(k):
+    n = 1
+    return lib.NESTED.value, n
+
+
+def read_later(k):
+    n = 1
+    return lib.LATER.value, n
+
+
+def read_class(k):
+    n = 1
+    return remote.use(lib.Shown), n
+
+
+import remote
+=== head use.py
+import lib
+
+
+def read_unused(k):
+    n = 2 - 1
+    return lib.UNUSED.value, n
+
+
+def read_called(k):
+    n = 2 - 1
+    return lib.CALLED.value, n
+
+
+def read_by_name(k):
+    n = 2 - 1
+    return lib.BY_NAME.value, n
+
+
+def read_by_text(k):
+    n = 2 - 1
+    return lib.BY_TEXT.value, n
+
+
+def read_by_any(k):
+    n = 2 - 1
+    return lib.BY_ANY.value, n
+
+
+def read_handed(k):
+    n = 2 - 1
+    return lib.HANDED.value, n
+
+
+def read_based(k):
+    n = 2 - 1
+    return lib.BASED.value, n
+
+
+def read_plain(k):
+    n = 2 - 1
+    return lib.PLAIN.value, n
+
+
+def read_marked(k):
+    n = 2 - 1
+    return lib.MARKED.value, n
+
+
+def read_nested(k):
+    n = 2 - 1
+    return lib.NESTED.value, n
+
+
+def read_later(k):
+    n = 2 - 1
+    return lib.LATER.value, n
+
+
+def read_class(k):
+    n = 2 - 1
+    return remote.use(lib.Shown), n
+
+
+import remote
+=== expect
+use.read_unused: same
+use.read_called: unknown
+use.read_by_name: unknown
+use.read_by_text: unknown
+use.read_by_any: unknown
+use.read_handed: unknown
+use.read_based: unknown
+use.read_plain: same
+use.read_marked: unknown
+use.read_nested: unknown
+use.read_later: same

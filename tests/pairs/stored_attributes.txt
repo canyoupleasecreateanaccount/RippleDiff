@@ -1,0 +1,92 @@
+Another module stores items and attributes on a module-level object at
+import: what a function reads there is compared by the code that stores it.
+=== base lib.py
+class attrdict(dict):
+    def __getattr__(self, attr):
+        try:
+            return self[attr]
+        except KeyError:
+            raise AttributeError(attr)
+
+    def __setattr__(self, attr, value):
+        self[attr] = value
+
+
+OP = attrdict(AND="AND", OR="OR")
+
+
+class Expr:
+    def __init__(self, a, op):
+        self.a = a
+        self.op = op
+
+    def flat(self):
+        return self.op == OP.AND
+=== head lib.py
+class attrdict(dict):
+    def __getattr__(self, attr):
+        try:
+            return self[attr]
+        except KeyError:
+            raise AttributeError(attr)
+
+    def __setattr__(self, attr, value):
+        self[attr] = value
+
+
+OP = attrdict(AND="AND", OR="OR")
+
+
+class Expr:
+    def __init__(self, a, op):
+        self.a = a
+        self.op = op
+
+    def flat(self):
+        return self.op == OP.AND
+=== base ext.py
+from lib import *
+
+OP.MATCH = "MATCH"
+=== head ext.py
+from lib import *
+
+OP.MATCH = "MATCH"
+=== base use.py
+import lib
+
+
+def make(a):
+    n = 1
+    return lib.Expr(a, lib.OP.AND), n
+
+
+def method(a):
+    n = 1
+    return lib.Expr(a, lib.OP.AND).flat, n
+
+
+def read(a):
+    n = 1
+    return lib.OP.MATCH, n
+=== head use.py
+import lib
+
+
+def make(a):
+    n = 2 - 1
+    return lib.Expr(a, lib.OP.AND), n
+
+
+def method(a):
+    n = 2 - 1
+    return lib.Expr(a, lib.OP.AND).flat, n
+
+
+def read(a):
+    n = 2 - 1
+    return lib.OP.MATCH, n
+=== expect
+use.make: same
+use.method: same
+use.read: same

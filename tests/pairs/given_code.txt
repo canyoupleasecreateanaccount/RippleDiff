@@ -1,0 +1,155 @@
+Code outside the repository is given functions, objects and classes whose
+code changed.
+=== base m.py
+import fastapi
+import remote
+
+
+class Field:
+    def to_sql(self):
+        return "a"
+
+
+class Entity:
+    def __init__(self, name):
+        self.name = name
+
+    def field(self):
+        return Field()
+
+
+class Plain:
+    def __init__(self, name):
+        self.name = name
+
+
+def create_app(k):
+    n = 1
+    async def lifespan(app):
+        await remote.start(k)
+    return fastapi.FastAPI(lifespan=lifespan), n
+
+
+def create_method(k):
+    n = 1
+    return remote.wrap(Entity(1).field), n
+
+
+def create_object(k):
+    n = 1
+    return remote.sql(Entity(1)), n
+
+
+def create_class(k):
+    n = 1
+    return remote.register(Field), n
+
+
+def write_handler(k):
+    n = 1
+    app = remote.App()
+    app.handler = Field
+    return app, n
+
+
+def write_item(k):
+    n = 1
+    app = remote.App()
+    app["handler"] = Field
+    return app, n
+
+
+def same_object(k):
+    n = 1
+    return remote.sql(Plain(1)), n
+
+
+def keep(k):
+    n = 1
+    return {"field": Field, "n": n}
+
+
+def both(k):
+    n = 1
+    return remote.sql(Entity(1)), 1
+=== head m.py
+import fastapi
+import remote
+
+
+class Field:
+    def to_sql(self):
+        return "b"
+
+
+class Entity:
+    def __init__(self, name):
+        self.name = name
+
+    def field(self):
+        return Field()
+
+
+class Plain:
+    def __init__(self, name):
+        self.name = name
+
+
+def create_app(k):
+    n = 2 - 1
+    async def lifespan(app):
+        await remote.start(k + 1)
+    return fastapi.FastAPI(lifespan=lifespan), n
+
+
+def create_method(k):
+    n = 2 - 1
+    return remote.wrap(Entity(1).field), n
+
+
+def create_object(k):
+    n = 2 - 1
+    return remote.sql(Entity(1)), n
+
+
+def create_class(k):
+    n = 2 - 1
+    return remote.register(Field), n
+
+
+def write_handler(k):
+    n = 2 - 1
+    app = remote.App()
+    app.handler = Field
+    return app, n
+
+
+def write_item(k):
+    n = 2 - 1
+    app = remote.App()
+    app["handler"] = Field
+    return app, n
+
+
+def same_object(k):
+    n = 2 - 1
+    return remote.sql(Plain(1)), n
+
+
+def keep(k):
+    n = 2 - 1
+    return {"field": Field, "n": n}
+
+
+def both(k):
+    n = 2 - 1
+    return remote.sql(Entity(1)), 2
+=== expect
+m.create_app: outside_changed
+m.create_method: outside_changed
+m.create_object: same
+m.create_class: outside_changed
+m.write_handler: outside_changed
+m.write_item: outside_changed
+m.same_object: same
+m.both: output_changed

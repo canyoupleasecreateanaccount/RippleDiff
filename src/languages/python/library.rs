@@ -1,6 +1,7 @@
 //! Classes of the standard library written in Python that classes of the
-//! analyzed code derive from: `collections.UserDict`, `UserList` and the
-//! abstract classes of `collections.abc` with the methods they give. The
+//! analyzed code derive from: `collections.UserDict`, `UserList`, the
+//! abstract classes of `collections.abc` with the methods they give, and
+//! `dict`, `list` and `set` with those of `collections` made of them. The
 //! simulation runs their code (`library/*.py`) like analyzed code; the
 //! static analysis does not see it.
 
@@ -54,6 +55,37 @@ const CONCRETE: &str = "_collections_user";
 /// The module of functions the simulation calls itself.
 const FUNCTIONS: &str = "_functions";
 
+/// The module of the builtin containers as base classes, and its classes
+/// with the names code knows them by.
+const BUILTINS: &str = "_builtins";
+pub const CONTAINER_PREFIX: &str = "_builtins.";
+const CONTAINERS: &[(&str, &str)] = &[
+    ("_builtins.dict_", "dict"),
+    ("_builtins.list_", "list"),
+    ("_builtins.set_", "set"),
+    ("_builtins.OrderedDict", "collections.OrderedDict"),
+    ("_builtins.defaultdict", "collections.defaultdict"),
+];
+
+/// The attribute of an object of these classes with what the container
+/// itself keeps.
+pub const HELD: &str = "__held__";
+
+/// The container a class of the analyzed code derives from when it names
+/// `name` as its base.
+fn container(name: &str) -> Option<&'static str> {
+    let name = match name {
+        "typing.Dict" => "dict",
+        "typing.List" => "list",
+        "typing.Set" => "set",
+        "typing.OrderedDict" => "collections.OrderedDict",
+        "typing.DefaultDict" => "collections.defaultdict",
+        name => name,
+    };
+    let found = CONTAINERS.iter().find(|(_, n)| *n == name);
+    found.map(|(class, _)| *class)
+}
+
 /// `iter(function, sentinel)`.
 pub const ITER_UNTIL: &str = "_functions.iter_until";
 
@@ -68,6 +100,11 @@ pub const CLASSMETHOD: &str = "_functions.classmethod";
 pub const GETSET: &str = "_functions.getset_descriptor";
 pub const ABC_DATA: &str = "_functions._abc_data";
 
+/// Whether a class of the library stands for a builtin container.
+pub fn is_container(class: &str) -> bool {
+    CONTAINERS.iter().any(|(own, _)| *own == class)
+}
+
 /// The builtin class whose objects `class` models.
 pub fn builtin_of(class: &str) -> Option<&'static str> {
     match class {
@@ -76,7 +113,10 @@ pub fn builtin_of(class: &str) -> Option<&'static str> {
         CLASSMETHOD => Some("classmethod"),
         GETSET => Some("getset_descriptor"),
         ABC_DATA => Some("_abc_data"),
-        _ => None,
+        class => CONTAINERS
+            .iter()
+            .find(|(c, _)| *c == class)
+            .map(|(_, name)| *name),
     }
 }
 
@@ -105,6 +145,7 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
             include_str!("library/_collections_user.py"),
         ),
         (FUNCTIONS, FUNCTIONS, include_str!("library/_functions.py")),
+        (BUILTINS, BUILTINS, include_str!("library/_builtins.py")),
     ] {
         let parsed = ruff_python_parser::parse_module(text).expect("the library is valid Python");
         let module = ParsedModule::new(format!("<{name}>"), text.to_owned(), parsed);
@@ -137,6 +178,9 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
 
 /// The class of the library a base class of the analyzed code names.
 pub fn base(full: &str) -> Option<String> {
+    if let Some(class) = container(full) {
+        return Some(class.to_owned());
+    }
     let short = full
         .strip_prefix("collections.abc.")
         .or_else(|| full.strip_prefix("typing."))?;
@@ -153,9 +197,14 @@ pub fn abstract_class(symbol: &str) -> Option<&str> {
 
 /// Whether a symbol may be one of the library.
 fn holds(symbol: &str) -> bool {
-    ["_collections_abc.", "collections.User", "_functions."]
-        .iter()
-        .any(|start| symbol.starts_with(start))
+    [
+        "_collections_abc.",
+        "collections.User",
+        "_functions.",
+        "_builtins.",
+    ]
+    .iter()
+    .any(|start| symbol.starts_with(start))
 }
 
 pub fn record(symbol: &str) -> Option<&'static RecordDef> {
@@ -168,7 +217,7 @@ pub fn record(symbol: &str) -> Option<&'static RecordDef> {
 
 /// The index of the names in a module of the library.
 pub fn names_of(module: &str) -> Option<&'static EnumIndex> {
-    matches!(module, ABSTRACT | CONCRETE | FUNCTIONS).then(|| &LIBRARY.enums)
+    matches!(module, ABSTRACT | CONCRETE | FUNCTIONS | BUILTINS).then(|| &LIBRARY.enums)
 }
 
 pub fn function(
@@ -188,7 +237,10 @@ pub fn function(
 }
 
 pub fn is_method(symbol: &str) -> bool {
-    let of_module = symbol.starts_with("_functions.") && symbol.matches('.').count() == 1;
+    let of_module = ["_functions.", "_builtins."]
+        .iter()
+        .any(|m| symbol.starts_with(m))
+        && symbol.matches('.').count() == 1;
     !of_module && function(symbol).is_some()
 }
 
@@ -199,7 +251,7 @@ pub fn module_of(symbol: &str) -> Option<&'static str> {
 }
 
 pub fn module(name: &str) -> Option<&'static ParsedModule> {
-    matches!(name, ABSTRACT | CONCRETE | FUNCTIONS).then(|| LIBRARY.modules.get(name))?
+    matches!(name, ABSTRACT | CONCRETE | FUNCTIONS | BUILTINS).then(|| LIBRARY.modules.get(name))?
 }
 
 #[cfg(test)]
@@ -221,11 +273,19 @@ mod tests {
         }
         assert_eq!(
             LIBRARY.enums.records.len(),
-            ABSTRACT_CLASSES.len() + CLASSES.len() + 6
+            ABSTRACT_CLASSES.len() + CLASSES.len() + CONTAINERS.len() + 6
         );
+        for (class, name) in CONTAINERS {
+            let r = record(class).unwrap_or_else(|| panic!("{class}"));
+            assert!(r.opaque.is_none() && r.mro, "{class}: {:?}", r.opaque);
+            assert_eq!(
+                (base(name).as_deref(), builtin_of(class)),
+                (Some(*class), Some(*name))
+            );
+        }
         assert!(record(PROPERTY).is_some_and(|r| r.opaque.is_none()));
         assert!(record("collections.abc.Mapping").is_none());
-        assert_eq!(base("typing.Set"), None);
+        assert_eq!(base("typing.Set").as_deref(), Some("_builtins.set_"));
         assert_eq!(base("collections.abc.Buffer"), None);
         assert!(function(ITER_UNTIL).is_some() && !is_method(ITER_UNTIL));
     }

@@ -336,7 +336,7 @@ impl<'s> Interp<'s> {
                     }
                 }
                 for name in open {
-                    if name.starts_with('(') {
+                    if value::is_hidden(&name) {
                         return true;
                     }
                     let Some(v) = self.environment_name(&format!("{path}.{name}"), digest) else {
@@ -940,7 +940,7 @@ impl<'s> Interp<'s> {
                     .attrs
                     .borrow()
                     .iter()
-                    .filter(|(k, _)| !k.starts_with('('))
+                    .filter(|(k, _)| !value::is_hidden(k))
                     .map(|(k, _)| k.clone())
                     .collect();
                 own.extend(o.unknown.borrow().iter().map(|(k, _)| k.clone()));

@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 mod effects;
 mod reach;
+pub use reach::bound_at_import;
 
 use super::ParsedModule;
 use super::value::{EnumKind, EnumMember, Value, equals};
@@ -269,6 +270,17 @@ pub struct ClassChange {
     pub by: ChangedBy,
 }
 
+/// A module and the place of a statement in it.
+pub type ImportPlace = (String, [u32; 2]);
+
+/// What changes a name when modules are imported (see
+/// [`EnumIndex::changed_at`]).
+pub enum ChangedAt<'a> {
+    Nowhere,
+    Places(&'a [ImportPlace]),
+    Unknown,
+}
+
 /// Where the code that changes a class attribute at import time is.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -423,6 +435,11 @@ pub struct EnumIndex {
     /// Dotted names of the analyzed modules (modules as values).
     #[serde(default)]
     pub modules: std::collections::BTreeSet<String>,
+    /// The statements that change a module-level name or a class attribute
+    /// when they are imported, by full name; `None` where not all are known.
+    /// `None` in a report's slice, which does not hold their modules.
+    #[serde(skip)]
+    changed_at: Option<BTreeMap<String, Option<Vec<ImportPlace>>>>,
     /// `records` by the last part of their names, made when first asked for.
     #[serde(skip)]
     by_last_name: std::sync::OnceLock<BTreeMap<String, Vec<String>>>,
@@ -2709,7 +2726,7 @@ fn module_state(
         if !is_changed && !stored.is_empty() {
             stored_attrs.insert(name.to_owned(), stored);
         }
-        let expr_ok = !is_changed && !matches!(value, Expr::Lambda(_));
+        let expr_ok = !is_changed;
         let r = ruff_text_size::Ranged::range(value);
         let range = [u32::from(r.start()), u32::from(r.end())];
         match module_object(value, aliases, &lit) {
@@ -3070,8 +3087,10 @@ impl EnumIndex {
         let effects = effects::effects(modules, &all_aliases, &index.modules);
         let analyzed = index.modules.clone();
         let mut reach = reach::Reach::new(modules, &all_aliases, &analyzed);
-        // Changed names whose changing statements are all known.
+        // Changed names whose changing statements are all known; `placed`:
+        // but for what code outside the analyzed one does with them.
         let mut covered: std::collections::BTreeSet<String> = Default::default();
+        let mut placed: std::collections::BTreeSet<String> = Default::default();
         for full in changed.keys().chain(effects.names.keys()) {
             let by = [effects.names.get(full), effects.direct.get(full)];
             let places: Vec<&(String, [u32; 2])> =
@@ -3083,8 +3102,11 @@ impl EnumIndex {
                 || contributors.get(full).into_iter().flatten().all(known);
             let all = reach.changed(full, places.iter().copied())
                 && reach.changed(full, touched.into_iter().flatten());
-            if all && followed && !effects.given_out.contains(full) {
-                covered.insert(full.clone());
+            if all && followed {
+                placed.insert(full.clone());
+                if !effects.given_out.contains_key(full) {
+                    covered.insert(full.clone());
+                }
             }
         }
         for (full, change) in &effects.class_attrs {
@@ -3092,13 +3114,38 @@ impl EnumIndex {
                 covered.insert(full.clone());
             }
         }
+        let known_places = |full: &String| {
+            let by = [&effects.names, &effects.direct, &effects.class_attrs];
+            let by = by
+                .iter()
+                .filter_map(|c| c.get(full))
+                .flat_map(|c| &c.places);
+            let of_objects = touched.get(full).into_iter().flatten().flatten();
+            let given = effects.given_out.get(full).into_iter().flatten();
+            let all: BTreeSet<&ImportPlace> = by.chain(of_objects).chain(given).collect();
+            let changed = changed.contains_key(full) || effects.names.contains_key(full);
+            (placed.contains(full) || covered.contains(full) || !changed)
+                .then(|| all.into_iter().cloned().collect())
+        };
+        index.changed_at = Some(
+            changed
+                .keys()
+                .chain(effects.names.keys())
+                .chain(effects.direct.keys())
+                .chain(effects.class_attrs.keys())
+                .chain(&effects.rebound)
+                .chain(effects.given_out.keys())
+                .map(|full| (full.clone(), known_places(full)))
+                .collect(),
+        );
         let mut replays: BTreeMap<String, std::collections::BTreeSet<[u32; 2]>> = BTreeMap::new();
         // The names only their own module changes, with the statements.
         let mut own: BTreeMap<String, std::collections::BTreeSet<[u32; 2]>> = BTreeMap::new();
         for (full, change) in effects.names.iter().chain(&effects.direct) {
             let module = full.rsplit_once('.').map_or("", |(m, _)| m);
             let all = [effects.names.get(full), effects.direct.get(full)];
-            if !effects.given_out.contains(full) && all.iter().flatten().all(|c| c.only_in(module))
+            if !effects.given_out.contains_key(full)
+                && all.iter().flatten().all(|c| c.only_in(module))
             {
                 own.entry(full.clone())
                     .or_default()
@@ -4644,14 +4691,18 @@ impl EnumIndex {
                 Some("abc.ABC") => def.abc = true,
                 Some("typing.Generic" | "typing.Protocol") => {}
                 // The builtin containers under their `typing` names.
-                Some(
-                    "typing.List" | "typing.Dict" | "typing.Set" | "typing.FrozenSet"
-                    | "typing.Tuple" | "typing.Type",
-                ) => def.opaque = Some(format!("base class {}", parts.join("."))),
+                Some("typing.FrozenSet" | "typing.Tuple" | "typing.Type") => {
+                    def.opaque = Some(format!("base class {}", parts.join(".")))
+                }
                 _ if parts == ["object"] => {}
                 None if parts == ["type"] => {
                     def.of_type = true;
                     def.opaque = Some("base class type".into());
+                }
+                None if parts.len() == 1
+                    && let Some(own) = super::library::base(parts[0]) =>
+                {
+                    def.bases.push(own);
                 }
                 None if around.is_some_and(|l| l.names.contains(parts[0])) => {
                     def.opaque =
@@ -4956,6 +5007,20 @@ impl EnumIndex {
                         continue;
                     }
                     if let [Expr::Name(n)] = a.targets.as_slice() {
+                        // `__getattr__ = dict.get` in a class derived from
+                        // `dict`: that method, whatever it is called by.
+                        if let Some(parts) = dotted(&a.value)
+                            && let [class, method] = parts.as_slice()
+                            && n.id.starts_with("__")
+                            && let Some(own) = super::library::base(class)
+                            && own.starts_with(super::library::CONTAINER_PREFIX)
+                            && def.bases.contains(&own)
+                            && super::library::record(&own)
+                                .is_some_and(|r| r.methods.contains_key(*method))
+                        {
+                            let target = format!("{own}.{method}");
+                            def.method_aliases.insert(n.id.to_string(), target);
+                        }
                         self.class_value(module, &mut def, &n.id, &a.value, &mut expr_candidates);
                         continue;
                     }
@@ -5250,6 +5315,10 @@ impl EnumIndex {
                     return Some(Some((format!("{c}.{name}"), kind.as_str())));
                 }
                 if let Some(target) = r.method_aliases.get(name) {
+                    // `__getattr__ = dict.get`: a method of the library.
+                    if let Some((class, method)) = target.rsplit_once('.') {
+                        return Some(self.find_method(class, method));
+                    }
                     let kind = r.methods.get(target).filter(|k| *k != REBOUND);
                     return Some(kind.map(|k| {
                         let own = r.repeated.get(target).unwrap_or(target);
@@ -5479,8 +5548,33 @@ impl EnumIndex {
             class_digest: self.class_digest.clone(),
             star_outside: self.star_outside.clone(),
             modules: self.modules.clone(),
+            changed_at: None,
             by_last_name: Default::default(),
         }
+    }
+
+    /// The statements that change `full` when they are imported, besides
+    /// those that bind it.
+    pub fn changed_at(&self, full: &str) -> ChangedAt<'_> {
+        match self.changed_at.as_ref().map(|c| c.get(full)) {
+            Some(None) => ChangedAt::Nowhere,
+            Some(Some(Some(places))) => ChangedAt::Places(places),
+            _ => ChangedAt::Unknown,
+        }
+    }
+
+    /// The attributes of `class` that code outside its statement changes
+    /// when it is imported, with the statements.
+    pub fn changed_attributes(&self, class: &str) -> Vec<(&str, &[ImportPlace])> {
+        let from = format!("{class}.");
+        let Some(all) = &self.changed_at else {
+            return Vec::new();
+        };
+        all.range(from.clone()..)
+            .take_while(|(k, _)| k.starts_with(&from))
+            .filter(|(k, _)| !k[from.len()..].contains('.'))
+            .map(|(k, places)| (&k[from.len()..], places.as_deref().unwrap_or_default()))
+            .collect()
     }
 
     /// Full symbols the import names of `module` refer to.
@@ -5506,6 +5600,18 @@ impl EnumIndex {
     /// The value of a module constant by full symbol.
     pub fn constant(&self, symbol: &str) -> Option<Value> {
         self.constants.get(symbol).map(Lit::value)
+    }
+
+    /// Whether the name `symbol` holds a literal that no code can change.
+    pub fn plain_constant(&self, symbol: &str) -> bool {
+        fn plain(lit: &Lit) -> bool {
+            match lit {
+                Lit::None | Lit::Bool(_) | Lit::Int(_) | Lit::Float(_) | Lit::Str(_) => true,
+                Lit::Tuple(items) => items.iter().all(plain),
+                _ => false,
+            }
+        }
+        self.constants.get(symbol).is_some_and(plain)
     }
 
     /// An Enum class: its members and what else its body tells about them.

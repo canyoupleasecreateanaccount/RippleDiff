@@ -41,7 +41,14 @@ const TEXTS: &[(&str, &[&str])] = &[
     ),
     (
         "RuntimeError",
-        &["generator raised StopIteration", "Lock is not acquired."],
+        &[
+            "generator raised StopIteration",
+            "Lock is not acquired.",
+            "Set changed size during iteration",
+            "deque mutated during iteration",
+            "OrderedDict mutated during iteration",
+            "dictionary changed size during iteration",
+        ],
     ),
     (
         "OverflowError",
@@ -87,6 +94,8 @@ const TEXTS: &[(&str, &[&str])] = &[
             "zip() argument * is shorter than argument*",
             "int() base must be >= 2 and <= 36, or 0",
             "not enough values to unpack (expected *, got *)",
+            "attempt to assign sequence of size * to extended slice of size *",
+            "slice step cannot be zero",
             "too many values to unpack (expected *)",
             "value not found in bytearray",
             "length argument must be non-negative",
@@ -133,6 +142,8 @@ const TEXTS: &[(&str, &[&str])] = &[
             "*() got an unexpected keyword argument '*'",
             "sequence item *: expected str instance, * found",
             "can only join an iterable",
+            "must assign iterable to extended slice",
+            "slice indices must be integers or None or have an __index__ method",
             "%* format: a real number is required, not *",
             "%* format: an integer is required, not *",
             "not enough arguments for format string",

@@ -20,6 +20,15 @@ For programs that read `analysis.json`: the schema is 0.9 (0.7 in 0.8.0). A case
   - Exceptions: `e.args`, `str(e)` and `repr(e)` of classes with their own `__init__`, `str()` of a subclass of `KeyError`, the class and attributes of `OSError(errno, ...)`, `StopIteration`, `SystemExit`, `ImportError` and `JSONDecodeError`.
   - Operators: `+=` and the like on attributes, items and lists that are shared; `in` without `__contains__`; `int()`, `float()` and indexing with `__int__` and `__index__`; `any()` and `all()` with `__bool__`; `f"{x:...}"` with `__format__`; the text of containers whose items have their own `__repr__`.
   - Comparing the versions: an object whose class has a base outside the repository is not said to differ inside a container; a returned enum member whose value changed is said to differ.
+  - Lambdas given to module names (`KEY = lambda x: x + 1`): a function that calls a changed one, returns it or gives it to outside code was "same".
+  - A changed function imported under `try:`, in a branch or by `import *`, and returned or kept by a function: "same" before.
+  - Containers changed while they are read: views (`d.keys()`) show later changes, a loop over a list that grows gets the new items, and a dict or set that changes size raises `RuntimeError`.
+  - `",".join(obj)`, `set(obj)`, `OrderedDict(obj)`, `defaultdict(int, obj)` and set methods with an object that has `__iter__` or `keys()`, `d.keys() - {...}`, `x[slice(0, 1)] = ...` and extended slices as targets gave a `TypeError` CPython does not raise; a `bytearray` matched a sequence pattern.
+- Classes derived from `dict`, `list`, `set`, `OrderedDict` and `defaultdict` are run (docs/SIMULATION.md); every use of such an object was UNKNOWN. peewee's functions: 764 UNKNOWN cases to 73.
+- A changed function, method or class given to code outside the repository (`Thread(target=self.run)`, a handler, a callback) is `outside_changed`, also when the call's result is not used or a stub gives it. Such cases counted as "same".
+- A value made at import (`SETTINGS = Settings()`) differs only when the code that runs for it changed. Any change of the class counted, so every function that read the object was UNKNOWN. Attributes and items other modules store on it at import are followed.
+- An input with a dict that has a key `new` stopped the whole run with exit code 2, and so did an input object of a class in a hidden directory (`.github/scripts/check.py`).
+- The reason of an UNKNOWN case is the innermost cause, not the call around it.
 - Explore also runs properties and the methods of enums.
 - `bytearray`, `functools.partial` objects, `inspect.getfullargspec`, more of `re`, `datetime`, `json` and `itertools`, and parts of the standard library written in Python (`src/languages/python/library/`) are computed. The texts of errors are those of CPython 3.13, also for calls with wrong arguments.
 - A case that goes through a set of texts, whose order Python draws for each process, runs in three orders, the same ones for both versions; it was UNKNOWN. It counts as unchanged only when all three give the same.

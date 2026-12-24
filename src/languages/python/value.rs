@@ -124,8 +124,9 @@ pub enum Value {
     Dict(Rc<DictObj>),
     /// `range(start, stop, step)`.
     Range(i64, i64, i64),
-    /// An iterable-only snapshot: dict views, `enumerate`, `zip`.
-    View(ViewKind, Rc<[Value]>),
+    /// `d.keys()`, `d.values()`, `d.items()`: they show what the dict holds
+    /// when they are read.
+    View(ViewKind, Rc<DictObj>),
     /// An instance of a class from the analyzed code.
     Object(Rc<Object>),
     Decimal(Rc<Dec>),
@@ -228,6 +229,8 @@ pub struct GenState {
     /// `cycle`, `repeat` without a count, large combinatoric results).
     /// Consumers that read it to the end see `end` (unknown).
     pub lazy: Option<Lazy>,
+    /// The containers the items not taken yet are read from.
+    pub live: Option<Live>,
     /// The laziness check of a generator run ahead of time
     /// ([`watch`]), until it is exhausted.
     pub watch: Option<u64>,
@@ -373,7 +376,178 @@ impl PartialEq for GroupOwner {
     }
 }
 
+/// What an iterator reads its items from: Python looks at the container
+/// again for each item, which may have changed since the one before.
+#[derive(Debug)]
+pub struct Live {
+    columns: Vec<Column>,
+    row: Row,
+}
+
+/// Two iterators compare by the items they still give.
+impl PartialEq for Live {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// How a row of values makes an item.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Row {
+    /// `iter(v)`: the value of the only column.
+    Item,
+    /// `enumerate(v, start)`.
+    Counted(i64),
+    /// `zip(a, b)`.
+    Zipped,
+    /// `reversed(v)`, from this many items on.
+    Backwards(usize),
+}
+
+#[derive(Debug)]
+struct Column {
+    of: Value,
+    version: u32,
+    /// The keys of a dict, the items of a set or `deque` when the iteration
+    /// began: it may not get others.
+    keys: Vec<Value>,
+    /// What it gives, as last read.
+    items: Vec<Value>,
+}
+
+impl Column {
+    fn new(of: &Value) -> Result<Column, Flow> {
+        let items = iterate(of)?;
+        Ok(Column {
+            version: Column::version(of),
+            keys: Column::keys(of),
+            of: of.clone(),
+            items,
+        })
+    }
+
+    fn version(of: &Value) -> u32 {
+        match of {
+            Value::List(l) => l.version(),
+            Value::Dict(d) | Value::View(_, d) => d.version(),
+            Value::Set(s, _) => s.version(),
+            _ => 0,
+        }
+    }
+
+    fn keys(of: &Value) -> Vec<Value> {
+        match of {
+            Value::Dict(d) | Value::View(_, d) => {
+                d.borrow().iter().map(|(k, _)| k.clone()).collect()
+            }
+            Value::Set(s, _) => s.borrow().clone(),
+            Value::List(l) if matches!(l.kind, ListKind::Deque(_)) => l.borrow().clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Reads the container again when it was written to, after `taken` items
+    /// were given. `Some`: the iteration ends this way.
+    fn refresh(&mut self, taken: usize) -> Option<GenEnd> {
+        // Logged as a read even when it is as it was.
+        match &self.of {
+            Value::List(l) => drop(l.borrow()),
+            Value::Dict(d) | Value::View(_, d) => drop(d.borrow()),
+            Value::Set(s, _) => drop(s.borrow()),
+            _ => return None,
+        }
+        let version = Column::version(&self.of);
+        if version == self.version {
+            return None;
+        }
+        self.version = version;
+        // An OrderedDict finds the next key when it gives one: after the
+        // last key the iteration is over, whatever is added.
+        let ordered =
+            matches!(&self.of, Value::Dict(d) | Value::View(_, d) if d.kind == DictKind::Ordered);
+        if ordered && taken >= self.keys.len() {
+            return Some(GenEnd::Done);
+        }
+        let keys = Column::keys(&self.of);
+        let moved = || keys.iter().zip(&self.keys).any(|(a, b)| !a.same(b));
+        if keys.len() != self.keys.len() || ordered && moved() {
+            let message = match &self.of {
+                Value::Set(..) => "Set changed size during iteration",
+                Value::List(_) => "deque mutated during iteration",
+                _ if ordered => "OrderedDict mutated during iteration",
+                _ => "dictionary changed size during iteration",
+            };
+            return Some(GenEnd::Raise("RuntimeError".into(), message.into()));
+        }
+        // Where Python goes on depends on its hash table.
+        if moved() {
+            return Some(GenEnd::Unknown(
+                "the items of the iterated container changed during the loop".into(),
+            ));
+        }
+        if !matches!(self.of, Value::Set(..)) {
+            match iterate(&self.of) {
+                Ok(items) => self.items = items,
+                Err(Flow::Unknown(why)) => return Some(GenEnd::Unknown(why)),
+                Err(_) => {}
+            }
+        }
+        None
+    }
+}
+
+impl Live {
+    /// The items at `from` and later.
+    fn rows(&self, from: usize) -> Vec<Value> {
+        let columns = &self.columns;
+        let shortest = columns.iter().map(|c| c.items.len()).min().unwrap_or(0);
+        match &self.row {
+            Row::Item => columns[0].items.get(from..).unwrap_or_default().to_vec(),
+            Row::Counted(start) => (from..shortest)
+                .map(|i| {
+                    let n = num_bigint::BigInt::from(*start) + num_bigint::BigInt::from(i);
+                    Value::tuple(vec![int_value(n), columns[0].items[i].clone()])
+                })
+                .collect(),
+            Row::Zipped => (from..shortest)
+                .map(|i| Value::tuple(columns.iter().map(|c| c.items[i].clone()).collect()))
+                .collect(),
+            Row::Backwards(n) => (from..*n)
+                .map_while(|i| columns[0].items.get(n - 1 - i).cloned())
+                .collect(),
+        }
+    }
+}
+
+/// Whether what `v` gives to an iteration may change while it goes on.
+pub fn is_live(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::List(_) | Value::Dict(_) | Value::View(..) | Value::Set(..)
+    )
+}
+
 impl GenState {
+    /// Reads the containers its items come from again.
+    fn refresh(&mut self) {
+        let Some(mut live) = self.live.take() else {
+            return;
+        };
+        let before: Vec<u32> = live.columns.iter().map(|c| c.version).collect();
+        for c in &mut live.columns {
+            if let Some(end) = c.refresh(self.pos) {
+                self.items.truncate(self.pos);
+                self.end = end;
+                return;
+            }
+        }
+        if live.columns.iter().zip(before).any(|(c, v)| c.version != v) {
+            self.items.truncate(self.pos);
+            self.items.extend(live.rows(self.pos));
+        }
+        self.live = Some(live);
+    }
+
     /// Items not taken yet (none for a group its groupby moved past).
     pub fn rest(&self) -> &[Value] {
         let stale = self
@@ -401,6 +575,7 @@ impl GenState {
             }
             return r;
         }
+        self.refresh();
         if let Some(v) = self.rest().first().cloned() {
             self.pos += 1;
             return Ok(Some(v));
@@ -419,6 +594,7 @@ impl GenState {
     /// Takes the remaining items; the generator is then past its end.
     pub fn take_rest(&mut self) -> Vec<Value> {
         watch::advance(self.serial);
+        self.refresh();
         let items = self.rest().to_vec();
         self.past_end();
         items
@@ -428,6 +604,7 @@ impl GenState {
     /// made all its changes (unless how it ends is unknown).
     pub fn past_end(&mut self) {
         self.pos = self.items.len() + 1;
+        self.live = None;
         if !matches!(self.end, GenEnd::Unknown(_))
             && let Some(id) = self.watch.take()
         {
@@ -463,7 +640,8 @@ fn walk_state(v: &Value, marked: bool, mut each: impl FnMut(&Value) -> bool) -> 
             Value::Gen(_) | Value::Coro(_) | Value::Module(_) | Value::Class(_) if marked => {
                 return Err(());
             }
-            Value::Tuple(_) | Value::View(..) | Value::Slice(_) | Value::New(_) => None,
+            Value::Tuple(_) | Value::Slice(_) | Value::New(_) => None,
+            Value::View(_, d) => Some(address(d)),
             _ => continue,
         };
         if let Some(k) = key {
@@ -497,7 +675,10 @@ fn walk_state(v: &Value, marked: bool, mut each: impl FnMut(&Value) -> bool) -> 
                 stack.extend(f.partial.iter().flatten().cloned());
                 stack.extend(f.partial_kwargs.iter().filter_map(|(_, x)| x.clone()));
             }
-            Value::Tuple(items) | Value::View(_, items) => stack.extend(items.iter().cloned()),
+            Value::Tuple(items) => stack.extend(items.iter().cloned()),
+            Value::View(_, d) => {
+                stack.extend(d.quiet().iter().flat_map(|(k, x)| [k.clone(), x.clone()]));
+            }
             Value::Slice(items) => stack.extend(items.iter().cloned()),
             Value::New(n) => stack.extend(n.args.iter().map(|(_, x)| x.clone())),
             _ => {}
@@ -648,6 +829,7 @@ impl Value {
             end,
             owner: None,
             lazy: None,
+            live: None,
             watch: None,
             serial: watch::new_serial(),
         })))
@@ -660,6 +842,20 @@ impl Value {
             g.borrow_mut().kind = Some(kind);
         }
         made
+    }
+
+    /// An iterator over containers that may change while it goes on.
+    pub fn live(kind: Option<ViewKind>, of: &[Value], row: Row) -> Result<Value, Flow> {
+        let columns = of.iter().map(Column::new).collect::<Result<_, _>>()?;
+        let live = Live { columns, row };
+        let name = kind.map_or("iterator", ViewKind::name);
+        let made = Value::generator(name, live.rows(0), GenEnd::Done);
+        if let Value::Gen(g) = &made {
+            let mut g = g.borrow_mut();
+            g.kind = kind;
+            g.live = Some(live);
+        }
+        Ok(made)
     }
 
     /// A generator that makes its items on demand.
@@ -680,6 +876,7 @@ impl Value {
             end: GenEnd::Unknown(reason.into()),
             owner: None,
             lazy: Some(lazy),
+            live: None,
             watch: None,
             serial: watch::new_serial(),
         })))
@@ -818,7 +1015,7 @@ impl PartialEq for Value {
             (Value::Tuple(a), Value::Tuple(b)) => items(a, b),
             (Value::Dict(a), Value::Dict(b)) => a == b,
             (Value::Range(a, b, c), Value::Range(x, y, z)) => (a, b, c) == (x, y, z),
-            (Value::View(k, a), Value::View(j, b)) => k == j && items(a, b),
+            (Value::View(k, a), Value::View(j, b)) => k == j && a == b,
             (Value::Object(a), Value::Object(b)) => a == b,
             (Value::Decimal(a), Value::Decimal(b)) => a == b,
             (Value::Date(a), Value::Date(b)) => a == b,
@@ -1009,7 +1206,34 @@ impl Object {
                 return None;
             }
         }
-        None
+        let own = self.attrs_in_items(name)?;
+        let items = own.borrow();
+        items
+            .iter()
+            .find(|(k, _)| matches!(k, Value::Str(s) if **s == *name))
+            .map(|(_, v)| v.clone())
+    }
+
+    /// The items attribute `name` is one of (see `DICT_SELF`).
+    fn attrs_in_items(&self, name: &str) -> Option<Rc<DictObj>> {
+        if is_hidden(name) || !self.attrs_are_items() {
+            return None;
+        }
+        match self.get(super::library::HELD) {
+            Some(Value::Dict(d)) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Whether `obj.__dict__` is the object itself.
+    pub fn attrs_are_items(&self) -> bool {
+        self.attrs.quiet().iter().any(|(k, _)| k == DICT_SELF)
+    }
+
+    /// `obj.__dict__ = obj`, of an object of a class derived from `dict`.
+    pub fn make_attrs_items(&self) {
+        self.attrs.borrow_mut().retain(|(k, _)| is_hidden(k));
+        self.set(DICT_SELF, Value::Bool(true));
     }
 
     /// `setattr(self, name, v)` with a name from outside the analyzed code,
@@ -1042,6 +1266,10 @@ impl Object {
     }
 
     pub fn set(&self, name: &str, v: Value) {
+        if let Some(items) = self.attrs_in_items(name) {
+            dict_set(&items, Value::str(name), v);
+            return;
+        }
         watch::write(self.attrs.serial(), Some(name));
         self.unknown.borrow_mut().retain(|(k, _)| k != name);
         let reads = self.attrs.may_hold_reads() || is_grown(self, name, &v);
@@ -1130,6 +1358,12 @@ impl Object {
             .find(|(k, _)| k == name)
             .map(|(_, r)| r.clone())
             .or_else(|| watch::pending(self.attrs.serial(), name))
+            .or_else(|| {
+                let items = self.attrs_in_items(name)?;
+                let known = |k: &Value| !matches!(k, Value::Object(o) if is_placeholder(&o.class));
+                (items.poisoned() || !items.borrow().iter().all(|(k, _)| known(k)))
+                    .then(|| "its attributes are its items, which are not all known".into())
+            })
     }
 
     /// Whether some attribute is unknown.
@@ -1150,6 +1384,12 @@ impl Object {
 
     /// Remove attribute `name`; whether it was there.
     pub fn remove(&self, name: &str) -> bool {
+        if let Some(items) = self.attrs_in_items(name) {
+            let before = items.borrow().len();
+            let is = |k: &Value| matches!(k, Value::Str(s) if **s == *name);
+            items.borrow_mut().retain(|(k, _)| !is(k));
+            return before != items.borrow().len();
+        }
         let before = self.attrs.borrow().len() + self.unknown.borrow().len();
         self.attrs.borrow_mut().retain(|(k, _)| k != name);
         self.unknown.borrow_mut().retain(|(k, _)| k != name);
@@ -1203,6 +1443,34 @@ impl ViewKind {
             ViewKind::Reversed => "reversed",
         }
     }
+}
+
+/// What a view of `d` shows now.
+pub fn view_items(kind: ViewKind, d: &DictObj) -> Vec<Value> {
+    d.borrow()
+        .iter()
+        .map(|(k, v)| match kind {
+            ViewKind::Keys => k.clone(),
+            ViewKind::Values => v.clone(),
+            _ => Value::tuple(vec![k.clone(), v.clone()]),
+        })
+        .collect()
+}
+
+/// A set, or the items a view of keys or items shows as one.
+pub fn as_set(v: &Value) -> Option<Value> {
+    match v {
+        Value::Set(..) => Some(v.clone()),
+        Value::View(k, d) if *k != ViewKind::Values => {
+            Some(Value::Set(Rc::new(Tracked::new(view_items(*k, d))), false))
+        }
+        _ => None,
+    }
+}
+
+/// Whether an attribute of an object is one the analyzed code does not see.
+pub fn is_hidden(name: &str) -> bool {
+    name.starts_with('(') || name == super::library::HELD
 }
 
 /// Most elements a container built by the evaluator may hold.
@@ -1448,7 +1716,8 @@ pub fn measure(v: &Value, budget: usize) -> Result<usize, Stop> {
             Value::Object(o) => Some(address(o)),
             Value::Set(items, _) => Some(address(items)),
             Value::Gen(g) => Some(address(g)),
-            Value::Tuple(_) | Value::View(..) | Value::Slice(_) | Value::New(_) => None,
+            Value::Tuple(_) | Value::Slice(_) | Value::New(_) => None,
+            Value::View(_, d) => Some(address(d)),
             _ => return Ok(()),
         };
         if depth >= MAX_DEPTH {
@@ -1478,7 +1747,14 @@ pub fn measure(v: &Value, budget: usize) -> Result<usize, Stop> {
                 Ok(g) => g.rest().iter().try_for_each(&mut each),
                 Err(_) => Ok(()),
             },
-            Value::Tuple(items) | Value::View(_, items) => items.iter().try_for_each(&mut each),
+            Value::Tuple(items) => items.iter().try_for_each(&mut each),
+            Value::View(_, d) => {
+                for (k, x) in d.quiet().iter() {
+                    each(k)?;
+                    each(x)?;
+                }
+                Ok(())
+            }
             Value::Slice(items) => items.iter().try_for_each(&mut each),
             Value::New(n) => n.args.iter().try_for_each(|(_, x)| each(x)),
             _ => Ok(()),
@@ -1787,7 +2063,7 @@ impl Value {
             Value::Tuple(items) => !items.is_empty(),
             Value::Dict(d) => !d.borrow().is_empty(),
             Value::Range(..) => range_len(self) > 0,
-            Value::View(_, items) => !items.is_empty(),
+            Value::View(_, d) => !d.borrow().is_empty(),
             // Classes with __bool__/__len__ are opaque, so instances are true;
             // a NamedTuple is a tuple.
             Value::Object(o) if o.kind == ObjectKind::NamedTuple => !o.fields.is_empty(),
@@ -1845,7 +2121,9 @@ impl Value {
                 a.kind == b.kind && seq(&a.borrow(), &b.borrow(), seen)
             }
             (Value::Tuple(a), Value::Tuple(b)) => seq(a, b, seen),
-            (Value::View(ka, a), Value::View(kb, b)) => ka == kb && seq(a, b, seen),
+            (Value::View(ka, a), Value::View(kb, b)) => {
+                ka == kb && seq(&view_items(*ka, a), &view_items(*kb, b), seen)
+            }
             // Generators: the same function, the items still to come and how
             // they end.
             (Value::Gen(a), Value::Gen(b)) => {
@@ -2304,10 +2582,13 @@ fn repr_at(v: &Value, depth: usize) -> String {
                 (true, false) => format!("frozenset({{{body}}})"),
             }
         }
-        Value::View(k @ (ViewKind::Keys | ViewKind::Values | ViewKind::Items), items) => {
-            format!("{}([{}])", k.name(), join_repr(items, depth))
+        Value::View(k, d) => {
+            let name = match d.kind {
+                DictKind::Ordered => format!("o{}", k.name()),
+                _ => k.name().to_owned(),
+            };
+            format!("{name}([{}])", join_repr(&view_items(*k, d), depth))
         }
-        Value::View(k, _) => format!("<{} object>", k.name()),
         Value::Object(o) if o.kind != ObjectKind::Plain => format!(
             "{}({})",
             o.class_name(),
@@ -2759,9 +3040,8 @@ pub fn holds_unknown_attr(v: &Value) -> bool {
                         .iter()
                         .any(|(k, x)| walk(k, depth + 1, seen) || walk(x, depth + 1, seen))
             }
-            Value::Tuple(items) | Value::View(_, items) => {
-                items.iter().any(|x| walk(x, depth + 1, seen))
-            }
+            Value::Tuple(items) => items.iter().any(|x| walk(x, depth + 1, seen)),
+            Value::View(_, d) => walk(&Value::Dict(d.clone()), depth + 1, seen),
             Value::Set(items, _) => items.borrow().iter().any(|x| walk(x, depth + 1, seen)),
             Value::Gen(g) => g.borrow().items.iter().any(|x| walk(x, depth + 1, seen)),
             _ => false,
@@ -2902,6 +3182,11 @@ pub fn external_named(origin: &str, name: &str) -> Value {
 /// value came from, when their text does not say everything about them (a
 /// function, a bound method, an object of the analyzed code).
 const OPAQUE_ARGS: &str = "(args)";
+
+/// The hidden attribute of an object of a class derived from `dict` whose
+/// `__dict__` is the object itself (`self.__dict__ = self`): its attributes
+/// are its items.
+const DICT_SELF: &str = "(dict)";
 
 /// Starts the digest of the code that computes a module-level value at
 /// import time, kept as the argument of the outside value that stands for
@@ -3393,11 +3678,12 @@ pub fn held_externals(v: &Value) -> Vec<Value> {
                     }
                 }
             }
-            Value::Tuple(items) | Value::View(_, items) => {
+            Value::Tuple(items) => {
                 for x in items.iter() {
                     walk(x, depth + 1, seen, out);
                 }
             }
+            Value::View(_, d) => walk(&Value::Dict(d.clone()), depth + 1, seen, out),
             Value::Set(items, _) => {
                 for x in items.borrow().iter() {
                     walk(x, depth + 1, seen, out);
@@ -3457,9 +3743,8 @@ pub fn holds_external(v: &Value) -> bool {
                         .iter()
                         .any(|(k, x)| walk(k, depth + 1, seen) || walk(x, depth + 1, seen))
             }
-            Value::Tuple(items) | Value::View(_, items) => {
-                items.iter().any(|x| walk(x, depth + 1, seen))
-            }
+            Value::Tuple(items) => items.iter().any(|x| walk(x, depth + 1, seen)),
+            Value::View(_, d) => walk(&Value::Dict(d.clone()), depth + 1, seen),
             Value::Set(items, _) => items.borrow().iter().any(|x| walk(x, depth + 1, seen)),
             Value::Gen(g) => g.borrow().items.iter().any(|x| walk(x, depth + 1, seen)),
             _ => false,
@@ -4296,6 +4581,12 @@ fn sorted_set_items(items: &[Value]) -> Vec<Value> {
 }
 
 pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
+    // Views of keys and items compare as sets do.
+    if let (Value::View(..), _) | (_, Value::View(..)) = (a, b)
+        && let (Some(a), Some(b)) = (as_set(a), as_set(b))
+    {
+        return compare(op, &a, &b);
+    }
     if let (x, y) = (byte_view(a), byte_view(b))
         && (x.is_some() || y.is_some())
     {
@@ -6214,8 +6505,8 @@ fn compare_containers(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
                 (Err(e), _) | (_, Err(e)) => e,
             }
         }
-        (Value::View(..), _) | (_, Value::View(..)) => {
-            unknown("comparing dict views, enumerate or zip objects is outside the subset")
+        (Value::View(..), Value::View(..)) => {
+            unknown("comparing the values() of dicts is outside the subset")
         }
         _ if ordering => raise(
             "TypeError",
@@ -6679,7 +6970,8 @@ pub fn iterate(v: &Value) -> Result<Vec<Value>, Flow> {
     }
     match v {
         Value::List(l) => Ok(l.borrow().clone()),
-        Value::Tuple(items) | Value::View(_, items) => Ok(items.to_vec()),
+        Value::Tuple(items) => Ok(items.to_vec()),
+        Value::View(k, d) => Ok(view_items(*k, d)),
         Value::Dict(d) => Ok(d.borrow().iter().map(|(k, _)| k.clone()).collect()),
         Value::Str(s) => {
             if s.chars().count() > MAX_ITEMS {
@@ -6747,10 +7039,7 @@ pub fn length(v: &Value) -> Flow {
                 );
             }
         },
-        Value::View(k @ (ViewKind::Keys | ViewKind::Values | ViewKind::Items), items) => {
-            let _ = k;
-            items.len() as i64
-        }
+        Value::View(_, d) => d.borrow().len() as i64,
         other => {
             return raise(
                 "TypeError",

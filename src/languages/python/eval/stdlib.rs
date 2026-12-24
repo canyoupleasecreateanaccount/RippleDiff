@@ -125,10 +125,15 @@ impl Interp<'_> {
     /// value it cannot write.
     fn json_object(&self, done: Result<(), JsonErr>) -> Result<(), JsonErr> {
         match done {
-            Err(JsonErr::Object(v)) if self.bases_known(&v) => Err(JsonErr::Raise(
-                "TypeError".into(),
-                format!("Object of type {} is not JSON serializable", v.type_name()),
-            )),
+            Err(JsonErr::Object(v))
+                if self.bases_known(&v)
+                    && !matches!(self.held(&v), Some((Value::Dict(_) | Value::List(_), _))) =>
+            {
+                Err(JsonErr::Raise(
+                    "TypeError".into(),
+                    format!("Object of type {} is not JSON serializable", v.type_name()),
+                ))
+            }
             done => done,
         }
     }
@@ -1086,6 +1091,9 @@ impl Interp<'_> {
                     allow_nan: kw("allow_nan").is_none_or(|v| v.truthy()),
                 };
                 let mut out = String::new();
+                let Some(v) = &self.json_plain(v, 0)? else {
+                    return Ok(None);
+                };
                 let mut done = self.json_object(json_encode(v, &opts, 0, &mut out));
                 // `default=f` is called only for what the encoder cannot
                 // write, so it matters only when encoding without it fails.
@@ -1301,6 +1309,9 @@ impl Interp<'_> {
         if !value::visit(1) {
             return Ok(self.unknown(value::Stop::Items.reason()));
         }
+        let Some(v) = &self.json_plain(v, 0)? else {
+            return Ok(None);
+        };
         let each = |me: &mut Self, items: Vec<Value>| -> R<Option<Vec<Value>>> {
             let mut out = Vec::with_capacity(items.len());
             for x in &items {
@@ -1464,10 +1475,19 @@ impl Interp<'_> {
                 v.type_name()
             )));
         }
-        if deep {
-            return Ok(Some(v.deep_copy()));
+        if let Some(r) = self.copy_held(v, deep) {
+            return r;
         }
-        Ok(Some(match v {
+        Ok(Some(if deep {
+            v.deep_copy()
+        } else {
+            self.shallow_copy(v)
+        }))
+    }
+
+    /// A new container or object with the same items or attributes.
+    pub(super) fn shallow_copy(&self, v: &Value) -> Value {
+        match v {
             Value::List(l) => Value::list_of(l.kind, l.borrow().clone()),
             Value::Dict(d) => Value::dict_of(d.kind.clone(), d.borrow().clone()),
             Value::Set(s, false) => Value::Set(
@@ -1491,7 +1511,7 @@ impl Interp<'_> {
                 custom: o.custom,
             })),
             other => other.clone(),
-        }))
+        }
     }
 }
 
@@ -2096,6 +2116,18 @@ impl Interp<'_> {
         if let Value::Dict(d) = v {
             return Ok(Some(d.borrow().clone()));
         }
+        if matches!(v, Value::Object(_)) && self.has_method(v, "keys") {
+            let made = Value::dict(Vec::new());
+            let Value::Dict(d) = &made else {
+                unreachable!()
+            };
+            // An OrderedDict asks every object but a plain dict.
+            let merged = match what {
+                "OrderedDict" => self.dict_asked(d, v)?,
+                _ => self.dict_merge(d, v)?,
+            };
+            return Ok(merged.map(|()| d.borrow().clone()));
+        }
         let Some(items) = self.all_items(v)? else {
             return Ok(None);
         };
@@ -2116,7 +2148,6 @@ impl Interp<'_> {
                 }
             }
         }
-        let _ = what;
         Ok(Some(out))
     }
 
@@ -2144,6 +2175,16 @@ impl Interp<'_> {
         match source {
             None | Some(Value::None) => {}
             Some(Value::Dict(m)) => pairs.extend(m.borrow().iter().cloned()),
+            Some(it)
+                if self
+                    .held(it)
+                    .is_some_and(|(h, _)| matches!(h, Value::Dict(_))) =>
+            {
+                match self.pairs_of(it, "Counter")? {
+                    Some(held) => pairs.extend(held),
+                    None => return Ok(None),
+                }
+            }
             Some(it) => {
                 let Some(items) = self.all_items(it)? else {
                     return Ok(None);

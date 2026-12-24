@@ -3,7 +3,7 @@
 
 use ruff_python_ast::{self as ast, Expr, Pattern};
 
-use super::value::Value;
+use super::value::{Flow, Value};
 use super::{Abort, Ctl, Frame, Interp, R, dotted, shadowed, value};
 
 /// Whether a pattern matched: `None` when it depends on something unknown,
@@ -159,7 +159,33 @@ impl<'s> Interp<'s> {
         depth: usize,
     ) -> R<Matched> {
         let items: Vec<Value> = match v {
-            Value::List(l) => l.borrow().clone(),
+            Value::List(l) if l.kind != value::ListKind::Bytes => l.borrow().clone(),
+            Value::Object(o) if o.kind == value::ObjectKind::Plain && !self.is_outside(v) => {
+                match self.class_abc(&o.class, "Sequence") {
+                    Some(true) => {}
+                    Some(false) => return Ok(Ok(false)),
+                    None => {
+                        return Ok(Err(
+                            "whether the object is a sequence for a pattern is not known".into(),
+                        ));
+                    }
+                }
+                let items = match self.iterate(v) {
+                    Ok(items) => items,
+                    Err(e) => return Ok(Err(self.pattern_end(e)?)),
+                };
+                // The pattern first compares `len()`.
+                let n = self.call_dunder(v, "__len__", Vec::new())?;
+                if !matches!(n, Some(Value::Int(n)) if n == items.len() as i64) {
+                    return Ok(Err(
+                        "a sequence pattern on an object whose length is not that of its items"
+                            .into(),
+                    ));
+                }
+                items
+            }
+            // A bytearray is none, a deque is.
+            Value::List(_) => return Ok(Ok(false)),
             Value::Tuple(t) => t.to_vec(),
             // str, bytes and mappings are no sequences for `match`.
             Value::Str(_) | Value::Bytes(_) | Value::Dict(_) | Value::Set(..) => {
@@ -219,13 +245,25 @@ impl<'s> Interp<'s> {
         v: &Value,
         depth: usize,
     ) -> R<Matched> {
+        let held = match self.held(v) {
+            Some((held, _)) if !self.overrides(v, "get") && !self.overrides(v, "keys") => {
+                Some(held)
+            }
+            _ => None,
+        };
+        let v = held.as_ref().unwrap_or(v);
         let Value::Dict(d) = v else {
-            return Ok(match v {
-                Value::Object(o) if o.custom => {
-                    Err("a mapping pattern on an object is outside the simulation subset".into())
-                }
-                _ => Ok(false),
-            });
+            return match v {
+                Value::Object(o) if self.is_outside(v) || !o.custom => Ok(Ok(false)),
+                Value::Object(o) => match self.class_abc(&o.class, "Mapping") {
+                    Some(true) => self.object_mapping(f, m, v, depth),
+                    Some(false) => Ok(Ok(false)),
+                    None => Ok(Err(
+                        "whether the object is a mapping for a pattern is not known".into(),
+                    )),
+                },
+                _ => Ok(Ok(false)),
+            };
         };
         let pairs = d.borrow().clone();
         let mut used = Vec::new();
@@ -260,6 +298,81 @@ impl<'s> Interp<'s> {
         Ok(Ok(true))
     }
 
+    /// A mapping pattern on an object of a mapping class: each key by its
+    /// `get()`, the rest by its keys.
+    fn object_mapping(
+        &mut self,
+        f: &mut Frame<'s>,
+        m: &'s ast::PatternMatchMapping,
+        v: &Value,
+        depth: usize,
+    ) -> R<Matched> {
+        let unknown = |me: &mut Self| {
+            me.reason
+                .clone()
+                .unwrap_or_else(|| "an item of a mapping pattern is unknown".into())
+        };
+        if !m.keys.is_empty() {
+            let Some(n) = self.call_dunder(v, "__len__", Vec::new())? else {
+                return Ok(Err(unknown(self)));
+            };
+            if !matches!(n, Value::Int(n) if n >= m.keys.len() as i64) {
+                return Ok(Ok(false));
+            }
+        }
+        let absent = value::plain_object("object");
+        let mut found = Vec::new();
+        for key in &m.keys {
+            let Some(k) = self.eval(f, key, depth)? else {
+                return Ok(Err("unknown key in a mapping pattern".into()));
+            };
+            let args = vec![Some(k.clone()), Some(absent.clone())];
+            let Some(x) = self.call_dunder(v, "get", args)? else {
+                return Ok(Err(unknown(self)));
+            };
+            if matches!(
+                value::identical(&x, &absent),
+                Flow::Value(Value::Bool(true))
+            ) {
+                return Ok(Ok(false));
+            }
+            found.push((k, x));
+        }
+        for ((_, x), p) in found.iter().zip(m.patterns.iter()) {
+            match self.pattern(f, p, x, depth)? {
+                Ok(true) => {}
+                other => return Ok(other),
+            }
+        }
+        if let Some(rest) = &m.rest {
+            let left = Value::dict(Vec::new());
+            let Value::Dict(d) = &left else {
+                unreachable!()
+            };
+            if self.dict_merge(d, v)?.is_none() {
+                return Ok(Err(unknown(self)));
+            }
+            for (k, _) in &found {
+                if let Ok(Some(at)) = value::dict_find(&d.borrow(), k) {
+                    d.borrow_mut().remove(at);
+                }
+            }
+            if let Some(r) = self.bind_pattern_name(f, rest, left)? {
+                return Ok(Err(r));
+            }
+        }
+        Ok(Ok(true))
+    }
+
+    /// Why a pattern's outcome is not known when what it reads ends in `e`.
+    fn pattern_end(&mut self, e: Flow) -> R<String> {
+        self.flow(e)?;
+        Ok(self
+            .reason
+            .clone()
+            .unwrap_or_else(|| "the items of an object in a pattern are unknown".into()))
+    }
+
     fn class_pattern(
         &mut self,
         f: &mut Frame<'s>,
@@ -287,6 +400,9 @@ impl<'s> Interp<'s> {
                 ("tuple", Value::Object(o)) => o.kind == value::ObjectKind::NamedTuple,
                 ("dict", Value::Dict(_)) => true,
                 ("set", Value::Set(_, false)) | ("frozenset", Value::Set(_, true)) => true,
+                (name, Value::Object(o)) if self.held(v).is_some() => {
+                    self.derives_from(&o.class, name) == Some(true)
+                }
                 (_, Value::Object(o)) if o.custom => {
                     return Ok(Err(format!(
                         "a class pattern {}() on an object of the analyzed code",

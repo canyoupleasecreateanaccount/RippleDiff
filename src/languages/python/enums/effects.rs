@@ -59,8 +59,8 @@ pub(super) struct Effects {
     /// The names among `names` a function assigns (`global ready`).
     pub rebound: BTreeSet<String>,
     /// Names given to a function outside the analyzed code, which may change
-    /// them.
-    pub given_out: BTreeSet<String>,
+    /// them, with the statements that do.
+    pub given_out: BTreeMap<String, BTreeSet<super::ImportPlace>>,
     /// What the decorators of a class do to it, for those with one of the
     /// analyzed code.
     pub decorated: BTreeMap<String, Decorated>,
@@ -1552,7 +1552,8 @@ impl Runner<'_, '_> {
                 for a in given {
                     match self.path(run, a).and_then(|(path, _)| self.item(&path)) {
                         Some(Item::Name(full, _)) => {
-                            out.given_out.insert(full);
+                            let places = out.given_out.entry(full).or_default();
+                            places.insert((importer.to_owned(), at));
                         }
                         Some(Item::Class(class, rest)) if rest.is_empty() => {
                             out.open.insert(class);
@@ -1786,13 +1787,11 @@ pub(super) fn effects<'a>(
         for (from, to) in changes {
             to.extend(from.into_iter().filter(|(full, _)| of_it(full)));
         }
-        for (from, to) in [
-            (own.rebound, &mut out.rebound),
-            (own.given_out, &mut out.given_out),
-            (own.open, &mut out.open),
-        ] {
+        for (from, to) in [(own.rebound, &mut out.rebound), (own.open, &mut out.open)] {
             to.extend(from.into_iter().filter(|full| of_it(full)));
         }
+        let given = own.given_out.into_iter();
+        out.given_out.extend(given.filter(|(full, _)| of_it(full)));
     }
     for class in program.decorated.keys() {
         if let Some(what) = runner.decorated(class, &out.open) {

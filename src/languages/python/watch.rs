@@ -43,6 +43,8 @@ pub struct Tracked<T> {
     /// `value::forget_reads`, which looks for them): set by every change
     /// that does not say otherwise.
     reads: Cell<bool>,
+    /// How often it was written to.
+    version: Cell<u32>,
     cell: RefCell<T>,
 }
 
@@ -84,12 +86,18 @@ impl<T> Tracked<T> {
             serial: new_serial(),
             poisoned: Cell::new(false),
             reads: Cell::new(true),
+            version: Cell::new(0),
             cell: RefCell::new(v),
         }
     }
 
     pub fn serial(&self) -> u64 {
         self.serial
+    }
+
+    /// Another number after each write.
+    pub fn version(&self) -> u32 {
+        self.version.get()
     }
 
     pub fn may_hold_reads(&self) -> bool {
@@ -115,6 +123,7 @@ impl<T> Tracked<T> {
         }
         write(self.serial, None);
         self.reads.set(true);
+        self.version.set(self.version.get().wrapping_add(1));
         self.cell.borrow_mut()
     }
 

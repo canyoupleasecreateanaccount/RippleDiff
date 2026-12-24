@@ -1,0 +1,92 @@
+Lambdas given to module names: what a changed one gives differs, and a
+function that only holds it is not the same either.
+=== base m.py
+import remote
+
+K = lambda: 111
+L = lambda x: x + 1
+M = lambda x: [x]
+
+
+def called(k):
+    k = k + 0
+    return K()
+
+
+def called_with(k):
+    k = k + 0
+    return L(k)
+
+
+def unchanged(k):
+    k = k + 0
+    return M(k)
+
+
+def mapped(k):
+    k = k + 0
+    return list(map(L, [k, 2]))
+
+
+def returned(k):
+    k = k + 0
+    return L
+
+
+def given(k):
+    remote.use(L)
+    return k + 0
+
+
+def given_unchanged(k):
+    remote.use(M)
+    return k + 0
+=== head m.py
+import remote
+
+K = lambda: 222
+L = lambda x: x + 2
+M = lambda x: [x]
+
+
+def called(k):
+    k = k + 1 - 1
+    return K()
+
+
+def called_with(k):
+    k = k + 1 - 1
+    return L(k)
+
+
+def unchanged(k):
+    k = k + 1 - 1
+    return M(k)
+
+
+def mapped(k):
+    k = k + 1 - 1
+    return list(map(L, [k, 2]))
+
+
+def returned(k):
+    k = k + 1 - 1
+    return L
+
+
+def given(k):
+    remote.use(L)
+    return k + 1 - 1
+
+
+def given_unchanged(k):
+    remote.use(M)
+    return k + 1 - 1
+=== expect
+m.called: output_changed
+m.called_with: output_changed
+m.unchanged: same
+m.mapped: output_changed
+m.returned: unknown
+m.given: outside_changed
+m.given_unchanged: same

@@ -1,0 +1,77 @@
+A changed function imported in a branch, under `try:` or by another name,
+read by a function the code returns.
+=== base lib.py
+def two(x):
+    return x + 1
+=== head lib.py
+def two(x):
+    return x + 2
+=== base a.py
+from lib import two as leap
+try:
+    from lib import two as jump
+except ImportError:
+    jump = None
+
+
+def f(k):
+    def run(x):
+        return leap(x)
+    k = k + 0
+    return {"run": run}
+
+
+def g(k):
+    def run(x):
+        return jump(x)
+    k = k + 0
+    return {"run": run}
+
+
+def h(k):
+    def run(x):
+        return jump
+    k = k + 0
+    return {"run": run}
+
+
+def i(k):
+    k = k + 0
+    return {"run": jump}
+=== head a.py
+from lib import two as leap
+try:
+    from lib import two as jump
+except ImportError:
+    jump = None
+
+
+def f(k):
+    def run(x):
+        return leap(x)
+    k = k + 1 - 1
+    return {"run": run}
+
+
+def g(k):
+    def run(x):
+        return jump(x)
+    k = k + 1 - 1
+    return {"run": run}
+
+
+def h(k):
+    def run(x):
+        return jump
+    k = k + 1 - 1
+    return {"run": run}
+
+
+def i(k):
+    k = k + 1 - 1
+    return {"run": jump}
+=== expect
+a.f: unknown
+a.g: unknown
+a.h: unknown
+a.i: unknown

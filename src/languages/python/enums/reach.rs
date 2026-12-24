@@ -22,15 +22,21 @@ const MAX_STATEMENTS: usize = 400;
 /// to a computed value (assignments, loop and `with` targets, `:=`, and
 /// names its functions assign through `global`); `bound`: those and
 /// the names of defs, classes and imports; `reads`: names and dotted
-/// pairs (`mod.name`) read anywhere in it.
+/// pairs (`mod.name`) read anywhere in it; `imports`: what the import
+/// statements inside it (in a branch or a function) take.
 #[derive(Default)]
 struct Top {
     values: HashSet<String>,
     bound: HashSet<String>,
     reads: HashSet<String>,
+    imports: HashSet<String>,
 }
 struct V<'t> {
     top: &'t mut Top,
+    module: &'t str,
+    package: bool,
+    /// Inside the top-level statement.
+    inside: bool,
     depth: u32,
     /// Inside a comprehension, whose targets are its own.
     comprehension: u32,
@@ -62,6 +68,41 @@ impl<'a> Visitor<'a> for Assigned {
 }
 impl<'a> Visitor<'a> for V<'_> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if self.inside && matches!(stmt, Stmt::Import(_) | Stmt::ImportFrom(_)) {
+            let taken = super::import_aliases(self.module, self.package, stmt);
+            self.top.imports.extend(taken.into_iter().map(|(_, t)| t));
+        }
+        let outer = std::mem::replace(&mut self.inside, true);
+        self.statement(stmt);
+        self.inside = outer;
+    }
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Name(n) if n.ctx == ast::ExprContext::Load => {
+                self.top.reads.insert(n.id.to_string());
+            }
+            Expr::Name(n) if self.depth == 0 && self.comprehension == 0 => {
+                self.top.values.insert(n.id.to_string());
+                self.top.bound.insert(n.id.to_string());
+            }
+            Expr::Attribute(a) => {
+                if let Expr::Name(n) = a.value.as_ref() {
+                    self.top.reads.insert(format!("{}.{}", n.id, a.attr.id));
+                }
+            }
+            Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
+                self.comprehension += 1;
+                walk_expr(self, expr);
+                self.comprehension -= 1;
+                return;
+            }
+            _ => {}
+        }
+        walk_expr(self, expr);
+    }
+}
+impl V<'_> {
+    fn statement(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::FunctionDef(f) => {
                 if self.depth == 0 {
@@ -105,30 +146,22 @@ impl<'a> Visitor<'a> for V<'_> {
             _ => walk_stmt(self, stmt),
         }
     }
-    fn visit_expr(&mut self, expr: &'a Expr) {
-        match expr {
-            Expr::Name(n) if n.ctx == ast::ExprContext::Load => {
-                self.top.reads.insert(n.id.to_string());
-            }
-            Expr::Name(n) if self.depth == 0 && self.comprehension == 0 => {
-                self.top.values.insert(n.id.to_string());
-                self.top.bound.insert(n.id.to_string());
-            }
-            Expr::Attribute(a) => {
-                if let Expr::Name(n) = a.value.as_ref() {
-                    self.top.reads.insert(format!("{}.{}", n.id, a.attr.id));
-                }
-            }
-            Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
-                self.comprehension += 1;
-                walk_expr(self, expr);
-                self.comprehension -= 1;
-                return;
-            }
-            _ => {}
-        }
-        walk_expr(self, expr);
+}
+
+/// The names a statement binds when it runs, in itself, in the blocks it
+/// runs and through `global` in the functions in it.
+pub fn bound_at_import(stmt: &Stmt) -> HashSet<String> {
+    let mut top = Top::default();
+    V {
+        top: &mut top,
+        module: "",
+        package: false,
+        inside: false,
+        depth: 0,
+        comprehension: 0,
     }
+    .statement(stmt);
+    top.bound
 }
 
 /// A top-level statement: its module and its place there.
@@ -177,6 +210,9 @@ impl<'a> Reach<'a> {
                     let mut top = Top::default();
                     V {
                         top: &mut top,
+                        module: name,
+                        package: super::is_package(m),
+                        inside: false,
                         depth: 0,
                         comprehension: 0,
                     }
@@ -247,6 +283,13 @@ impl<'a> Reach<'a> {
     /// code that statement `i` of `m` reads.
     fn read_by<'s>(&'s self, (m, i): At<'a>, mut add: impl FnMut(&'s str, &'s str)) {
         let aliases = self.aliases.get(m);
+        for full in &self.tops[m][i].imports {
+            if let Some((owner, n)) = full.rsplit_once('.')
+                && self.analyzed.contains(owner)
+            {
+                add(owner, n);
+            }
+        }
         for r in &self.tops[m][i].reads {
             let (head, attr) = match r.split_once('.') {
                 Some((h, a)) => (h, Some(a)),

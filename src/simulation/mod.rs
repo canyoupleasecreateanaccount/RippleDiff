@@ -173,7 +173,9 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
                 && o.get("fields").is_none_or(|x| x.is_object()) =>
         {
             let class = o["object"].as_str().unwrap_or_default();
-            if class.is_empty() || class.starts_with('.') || class.ends_with('.') {
+            // The module may be in a hidden directory (`.github/scripts`).
+            let named = class.strip_prefix('.').map_or(!class.is_empty(), |c| c.contains('.'));
+            if !named || class.ends_with('.') {
                 return Err(InputError(format!("{what}: \"object\" must be a class symbol like \"pkg.models.Order\"")).into());
             }
             let mut attrs = Vec::new();
@@ -377,7 +379,9 @@ pub fn to_json(v: &Value) -> serde_json::Value {
                 .collect();
             // An object shaped like a marker would read back as the marker.
             let marker = |keys: &[&str]| {
-                (keys.len() == 1 && RESERVED_KEYS.contains(&keys[0])) || keys.contains(&"object")
+                (keys.len() == 1 && RESERVED_KEYS.contains(&keys[0]))
+                    || keys.contains(&"object")
+                    || keys.contains(&"new")
             };
             match keys {
                 Some(keys) if !marker(&keys) => serde_json::Value::Object(
@@ -668,7 +672,7 @@ struct SideOutcome {
     unlogged_calls: bool,
     /// The calls stubs gave the results of: the function and the call as
     /// shown (see [`eval::StubCall::shown`]).
-    stubbed: Vec<(String, String)>,
+    stubbed: Vec<funcs::Stubbed>,
     /// The dicts, lists, sets and objects given as inputs, as the run left
     /// them (`None`: what is in one is not known).
     args_after: Vec<(String, Option<Value>)>,
@@ -1191,7 +1195,11 @@ fn run_side_unguarded(
         stubbed: out
             .stub_calls
             .into_iter()
-            .map(|c| (c.callee, c.shown))
+            .map(|c| funcs::Stubbed {
+                callee: c.callee,
+                shown: c.shown,
+                args: c.args,
+            })
             .collect(),
         args_after,
         built_before,
@@ -1265,9 +1273,8 @@ fn holds_code(v: &Value, opaque: bool) -> bool {
                 key(Rc::as_ptr(l) as *const u8 as usize)
                     && l.borrow().iter().any(|x| walk(x, opaque, depth + 1, seen))
             }
-            Value::Tuple(items) | Value::View(_, items) => {
-                items.iter().any(|x| walk(x, opaque, depth + 1, seen))
-            }
+            Value::Tuple(items) => items.iter().any(|x| walk(x, opaque, depth + 1, seen)),
+            Value::View(_, d) => walk(&Value::Dict(d.clone()), opaque, depth + 1, seen),
             Value::Set(items, _) => items
                 .borrow()
                 .iter()
@@ -2088,7 +2095,8 @@ fn paired(
             funcs::other_deeds(
                 (b.outside_log(), &b.stubbed),
                 (a.outside_log(), &a.stubbed),
-                |f| before.function(f).is_some() || after.function(f).is_some(),
+                (before, after),
+                states,
             )
         })
         .flatten();
@@ -2350,6 +2358,40 @@ mod tests {
         }
         fn parsed_module(&self, _: &str) -> Option<&ParsedModule> {
             panic!("parsed_module")
+        }
+    }
+
+    /// Explore writes its inputs as JSON and reads them back for each
+    /// version: a dict that looks like one of the markers is not one.
+    #[test]
+    fn values_written_as_json_read_back_as_they_were() {
+        let dict = |keys: &[&str]| {
+            Value::dict(
+                keys.iter()
+                    .map(|k| (Value::str(k), Value::str("x")))
+                    .collect(),
+            )
+        };
+        let mut all: Vec<Value> = RESERVED_KEYS.iter().map(|k| dict(&[k])).collect();
+        all.extend(RESERVED_KEYS.iter().map(|k| dict(&["info", k])));
+        all.extend([
+            dict(&["object", "fields"]),
+            dict(&["new", "args"]),
+            dict(&["object"]),
+        ]);
+        for class in ["app.Order", ".github.scripts.check.Config"] {
+            let v = serde_json::json!({ "object": class, "fields": { "new": { "a": 1 } } });
+            all.push(value_of(&v).unwrap());
+        }
+        for v in all {
+            let back = value_of(&to_json(&v)).unwrap_or_else(|e| panic!("{v}: {e}"));
+            assert_eq!(back.to_string(), v.to_string());
+        }
+        for class in ["", ".", ".Order", "app."] {
+            assert!(
+                value_of(&serde_json::json!({ "object": class })).is_err(),
+                "{class:?}"
+            );
         }
     }
 

@@ -31,6 +31,8 @@ mod asyncprim;
 mod branches;
 mod bytearrays;
 mod classes;
+mod dynamic;
+mod held;
 mod iobuf;
 mod matching;
 mod members;
@@ -95,6 +97,8 @@ pub struct SharedLookups {
     /// Whether objects of a class have their own value of an attribute the
     /// class gives one too, by class and attribute (see `class_constant`).
     own_values: RwLock<HashMap<String, bool>>,
+    /// See `simulation::funcs::import_runs::digest`.
+    pub import_runs: RwLock<HashMap<String, Option<u64>>>,
 }
 
 /// The constant the class named `label` gives its objects for `name`.
@@ -132,26 +136,71 @@ pub fn class_constant(env: &dyn SimEnv, label: &str, name: &str) -> Option<Value
     (!own).then_some(v)
 }
 
-/// Whether `module` binds `name` when it is imported, also in a branch or
-/// a block; true when it may bind any name.
-pub fn bound_in_module(env: &dyn SimEnv, module: &str, name: &str) -> bool {
-    let Some(parsed) = env.parsed_module(module) else {
-        return false;
+/// The full name of the module-level name `name` of `module`, bound when it
+/// is imported, also in a branch or a block, or passed on by the module of
+/// the code it does `from m import *` of. `None`: nothing binds it. A module
+/// that may bind any name binds this one.
+pub fn bound_as(env: &dyn SimEnv, module: &str, name: &str) -> Option<String> {
+    bound_or_passed(env, module, env.parsed_module(module)?, name, 0)
+}
+
+fn bound_or_passed(
+    env: &dyn SimEnv,
+    module: &str,
+    parsed: &ParsedModule,
+    name: &str,
+    depth: usize,
+) -> Option<String> {
+    let find = || {
+        let (names, stars) = module_names(parsed);
+        let dynamic = dynamic::dynamic(parsed);
+        (!dynamic.any).then(|| {
+            let names = names.into_iter().chain(dynamic.names);
+            // A name no identifier can be marks the `*`.
+            let star = stars.then(|| "*".to_owned());
+            std::sync::Arc::new(names.chain(star).collect::<HashSet<String>>())
+        })
     };
-    let binds = |names: &Option<std::sync::Arc<HashSet<String>>>| {
-        names.as_ref().is_none_or(|n| n.contains(name))
+    let names = match env.module_bindings() {
+        None => find(),
+        Some(shared) => {
+            let key = format!("{}*", parsed.path);
+            let mut known = shared.lock().unwrap_or_else(|p| p.into_inner());
+            known.entry(key).or_insert_with(find).clone()
+        }
     };
-    let Some(shared) = env.module_bindings() else {
-        return binds(&module_bindings(parsed).map(std::sync::Arc::new));
-    };
-    let mut known = shared.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(names) = known.get(&parsed.path) {
-        return binds(names);
+    let here = Some(format!("{module}.{name}"));
+    let Some(names) = names else { return here };
+    if names.contains(name) || depth > 8 {
+        return here;
     }
-    let names = module_bindings(parsed).map(std::sync::Arc::new);
-    let found = binds(&names);
-    known.insert(parsed.path.clone(), names);
+    if !names.contains("*") {
+        return None;
+    }
+    // From one module: what it is there. A module outside the code gives no
+    // builtin another meaning.
+    let mut found = None;
+    for base in star_bases(parsed, module) {
+        let from = match env.parsed_module(&base) {
+            None => (!PY_BUILTIN_NAMES.contains(&name)).then(|| format!("{base}.{name}")),
+            Some(m) if passes(m, name) => bound_or_passed(env, &base, m, name, depth + 1),
+            Some(_) => None,
+        };
+        match (&found, from) {
+            (_, None) => {}
+            (None, from) => found = from,
+            (Some(_), Some(_)) => return here,
+        }
+    }
     found
+}
+
+/// Whether `from m import *` takes the name `name` when `m` has it.
+fn passes(m: &ParsedModule, name: &str) -> bool {
+    match super::enums::literal_all(m) {
+        Some(all) => all.iter().any(|n| n == name),
+        None => !name.starts_with('_'),
+    }
 }
 
 /// Whether a method assigns to the attribute `name` of its object.
@@ -487,14 +536,18 @@ struct Frame<'a> {
 
 /// Where a builtin iterator (`map`, `zip`) takes its items from.
 enum ItemSource {
-    Items(std::vec::IntoIter<Value>),
     Gen(std::rc::Rc<std::cell::RefCell<value::GenState>>),
+    /// An object of the analyzed code with `__next__`.
+    Calls(Value),
 }
 
 impl ItemSource {
     /// Whether other code may read from it too.
     fn shared(&self) -> bool {
-        matches!(self, ItemSource::Gen(g) if std::rc::Rc::strong_count(g) > 2)
+        match self {
+            ItemSource::Gen(g) => std::rc::Rc::strong_count(g) > 2 || g.borrow().live.is_some(),
+            ItemSource::Calls(_) => true,
+        }
     }
 }
 
@@ -1634,17 +1687,24 @@ impl<'s> Interp<'s> {
     }
 
     /// Attributes stored on module-level object `full` at import time
-    /// (`settings.KEY = ...`) are unknown: that code is not run.
-    fn mark_stored(&self, full: &str, v: &Val) {
-        if let (Some(attrs), Some(Value::Object(o))) =
-            (self.snap.enums().module_stored.get(full), v)
-        {
-            let short = full.rsplit('.').next().unwrap_or(full);
-            for attr in attrs {
-                o.set_unknown(
+    /// (`settings.KEY = ...`) are values that code gives: it is not run.
+    fn mark_stored(&mut self, full: &str, v: &Val) {
+        let index = self.snap.enums();
+        let (Some(attrs), Some(Value::Object(o))) = (index.module_stored.get(full), v) else {
+            return;
+        };
+        let digest = index.import_digest(full).cloned();
+        let short = full.rsplit('.').next().unwrap_or(full);
+        for attr in attrs {
+            let given = digest
+                .as_ref()
+                .and_then(|d| self.environment_name(&format!("{full}.{attr}"), d));
+            match given {
+                Some(v) => o.set(attr, v),
+                None => o.set_unknown(
                     attr,
                     format!("module-level '{short}.{attr}' is assigned at import time, which is not modeled"),
-                );
+                ),
             }
         }
     }
@@ -3766,6 +3826,39 @@ impl<'s> Interp<'s> {
     /// all of them, or reports what is wrong.
     fn percent(&mut self, fmt: &str, args: &Value) -> R<Option<Val>> {
         let by_key = fmt.contains("%(");
+        // An object is asked for each key, in their order.
+        let asked = match args {
+            Value::Object(o) if by_key && !self.is_outside(args) => {
+                if o.kind != value::ObjectKind::Plain && !self.has_method(args, "__getitem__") {
+                    return Ok(None);
+                }
+                let mut pairs = Vec::new();
+                for part in fmt.split("%(").skip(1) {
+                    let Some((key, _)) = part.split_once(')') else {
+                        return Ok(None);
+                    };
+                    match self.subscript(args.clone(), Value::str(key), 0) {
+                        Ok(Some(v)) => pairs.push((Value::str(key), v)),
+                        Ok(None) => return Ok(Some(None)),
+                        Err(Abort::Raise { exc, msg }) if msg.ends_with("is not subscriptable") => {
+                            return Err(Abort::Raise {
+                                exc,
+                                msg: "format requires a mapping".into(),
+                            });
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Some(Value::dict(pairs))
+            }
+            _ => None,
+        };
+        if let Some(asked) = &asked {
+            return match self.percent(fmt, asked)? {
+                None => self.flow(value::percent_format(fmt, asked)).map(Some),
+                known => Ok(known),
+            };
+        }
         let items: Vec<Value> = match args {
             Value::Tuple(items) if !by_key => items.to_vec(),
             Value::Dict(d) if by_key => d.borrow().iter().map(|(_, v)| v.clone()).collect(),
@@ -5721,15 +5814,58 @@ impl<'s> Interp<'s> {
         Ok(None)
     }
 
-    /// `obj[key]` of a container.
-    fn index_item(&mut self, obj: &Value, key: &Value, depth: usize) -> R<Val> {
-        if let Some(r) = self.outside_key_item(obj, key) {
+    /// `obj[key]`.
+    fn subscript(&mut self, obj: Value, key: Value, depth: usize) -> R<Val> {
+        if let Value::Object(o) = &obj
+            && value::has_outside_items(&o.class)
+        {
+            return Ok(self.external_subscript(o, &key));
+        }
+        if self.has_method(&obj, "__getitem__") {
+            return self.call_dunder(&obj, "__getitem__", vec![Some(key)]);
+        }
+        let key = match &obj {
+            Value::List(_)
+            | Value::Tuple(_)
+            | Value::Str(_)
+            | Value::Range(..)
+            | Value::Bytes(_) => match self.index_of(key)? {
+                Some(key) => key,
+                None => return Ok(None),
+            },
+            _ => key,
+        };
+        if let Some(r) = self.outside_key_item(&obj, &key) {
             return r;
         }
-        match self.collection_index(obj, key, depth) {
-            Some(r) => r,
-            None => self.flow(value::index(obj, key)),
+        if let Value::Match(m) = &obj {
+            return self.match_method(m, "__getitem__", vec![key], Vec::new());
         }
+        if let Some(r) = self.collection_index(&obj, &key, depth) {
+            return r;
+        }
+        // `os.environ["HOME"]` while a module is imported: the
+        // module could not be imported without that variable, so it
+        // is taken to be set.
+        if self.importing > 0
+            && let (Value::Dict(d), Value::Str(name)) = (&obj, &key)
+            && matches!(self.module_state.get("os.environ"), Some(Some(Value::Dict(e))) if std::rc::Rc::ptr_eq(d, e))
+            && matches!(value::dict_find(&d.borrow(), &key), Ok(None))
+        {
+            let _ = name;
+            return Ok(self.environment_name(&format!("os.environ[{key}]"), ""));
+        }
+        let got = self.flow(value::index(&obj, &key));
+        // `names[i]` for an `i` from outside: one of the items.
+        if self.is_outside(&key) && self.operand(&obj) {
+            let how = if matches!(obj, Value::Str(_)) {
+                "str"
+            } else {
+                "item"
+            };
+            return self.or_outside(how, &[obj, key], got);
+        }
+        got
     }
 
     /// `{"a": 1, "b": 2}[x]` with `x` from outside the analyzed code, or a
@@ -5768,7 +5904,8 @@ impl<'s> Interp<'s> {
     /// object with `keys()` and `[key]`, or of an iterable of pairs. `None`
     /// when one of them is not known.
     fn dict_merge(&mut self, d: &std::rc::Rc<value::DictObj>, src: &Value) -> R<Option<()>> {
-        if let Value::Dict(o) = src {
+        let held = self.dict_storage(src);
+        if let Value::Dict(o) = held.as_ref().unwrap_or(src) {
             let pairs = o.borrow().clone();
             for (k, v) in pairs {
                 self.dict_store(d, k, v)?;
@@ -5776,20 +5913,7 @@ impl<'s> Interp<'s> {
             return Ok(Some(()));
         }
         if matches!(src, Value::Object(_)) && self.has_method(src, "keys") {
-            let Some(keys) = self.call_dunder(src, "keys", Vec::new())? else {
-                return Ok(None);
-            };
-            let keys = match self.iterate(&keys) {
-                Ok(keys) => keys,
-                Err(e) => return Ok(self.flow(e)?.map(|_| ())),
-            };
-            for k in keys {
-                let Some(v) = self.call_dunder(src, "__getitem__", vec![Some(k.clone())])? else {
-                    return Ok(None);
-                };
-                self.dict_store(d, k, v)?;
-            }
-            return Ok(Some(()));
+            return self.dict_asked(d, src);
         }
         let items = match self.iterate(src) {
             Ok(items) => items,
@@ -5821,6 +5945,24 @@ impl<'s> Interp<'s> {
                 });
             };
             self.dict_store(d, k.clone(), v.clone())?;
+        }
+        Ok(Some(()))
+    }
+
+    /// The items of `src` by its `keys()` and `src[key]`, put into `d`.
+    fn dict_asked(&mut self, d: &std::rc::Rc<value::DictObj>, src: &Value) -> R<Option<()>> {
+        let Some(keys) = self.call_dunder(src, "keys", Vec::new())? else {
+            return Ok(None);
+        };
+        let keys = match self.iterate(&keys) {
+            Ok(keys) => keys,
+            Err(e) => return Ok(self.flow(e)?.map(|_| ())),
+        };
+        for k in keys {
+            let Some(v) = self.call_dunder(src, "__getitem__", vec![Some(k.clone())])? else {
+                return Ok(None);
+            };
+            self.dict_store(d, k, v)?;
         }
         Ok(Some(()))
     }
@@ -6948,7 +7090,10 @@ impl<'s> Interp<'s> {
                     }
                     line
                 };
-                let mut line = line;
+                let mut line: Vec<String> = line
+                    .iter()
+                    .map(|c| super::library::builtin_of(c).unwrap_or(c).to_owned())
+                    .collect();
                 if line.last().is_none_or(|c| c != "object") {
                     line.push("object".into());
                 }
@@ -7074,6 +7219,9 @@ impl<'s> Interp<'s> {
         let Value::Object(o) = owner else {
             return None;
         };
+        if o.attrs_are_items() {
+            return Some(owner.clone());
+        }
         let known = o.kind != value::ObjectKind::NamedTuple
             && !value::is_placeholder(&o.class)
             && !o.unresolved
@@ -7092,7 +7240,7 @@ impl<'s> Interp<'s> {
         Some(Value::dict(
             attrs
                 .iter()
-                .filter(|(k, _)| !k.starts_with('('))
+                .filter(|(k, _)| !value::is_hidden(k))
                 .map(|(k, v)| (Value::str(k), v.clone()))
                 .collect(),
         ))
@@ -7113,6 +7261,14 @@ impl<'s> Interp<'s> {
                 .enums()
                 .record_def(&o.class)
                 .is_some_and(|d| !d.slots && d.opaque.is_none());
+        if plain
+            && !o.has_unknown()
+            && matches!(&v, Value::Object(x) if std::rc::Rc::ptr_eq(x, o))
+            && matches!(o.get(super::library::HELD), Some(Value::Dict(_)))
+        {
+            o.make_attrs_items();
+            return None;
+        }
         // The dict and the attributes are one thing: a variable of this
         // function that holds it is not read as a dict of its own, and
         // nothing else may hold it.
@@ -7147,7 +7303,7 @@ impl<'s> Interp<'s> {
         let before: Vec<String> = o.attrs.borrow().iter().map(|(k, _)| k.clone()).collect();
         let unknown = o.unknown_list().into_iter().map(|(k, _)| k);
         for k in before.into_iter().chain(unknown).collect::<Vec<_>>() {
-            if !k.starts_with('(') {
+            if !value::is_hidden(&k) {
                 o.remove(&k);
             }
         }
@@ -7354,7 +7510,8 @@ impl<'s> Interp<'s> {
         if let Value::Class(c) = owner {
             return self.class_dict(c, depth);
         }
-        if slots.only_read(at.range(), depth == 0)
+        let itself = matches!(owner, Value::Object(o) if o.attrs_are_items());
+        if (itself || slots.only_read(at.range(), depth == 0))
             && let Some(d) = self.own_dict(owner)
         {
             return Ok(Some(d));
@@ -9263,7 +9420,7 @@ impl<'s> Interp<'s> {
                         _ if self.has_method(&obj, "__getitem__") => {
                             self.call_dunder(&obj, "__getitem__", vec![Some(key.clone())])?
                         }
-                        _ => self.index_item(&obj, &key, depth)?,
+                        _ => self.subscript(obj.clone(), key.clone(), depth)?,
                     };
                     let rhs = self.eval(f, &s.value, depth);
                     let v = rhs.and_then(|r| self.inplace(s.op, old, r, depth));
@@ -9437,112 +9594,24 @@ impl<'s> Interp<'s> {
                             "unknown iterable: the loop cannot be followed".into(),
                         ));
                     };
-                    // A generator gives its items, then raises or stops
-                    // after the body ran on them.
-                    let (items, mut after) = match &iterable {
-                        // Taken one at a time below: the generator's
-                        // position follows the loop.
-                        Value::Gen(g) => {
-                            let g = g.borrow();
-                            (g.rest().to_vec(), g.end.clone())
+                    // The items are asked for one at a time, as Python does:
+                    // the body may change the container or read from the
+                    // iterator, and an endless one ends with `break`.
+                    let items = match self.item_source(&iterable) {
+                        Ok(items) => items,
+                        Err(flow) => {
+                            self.flow(flow)?;
+                            return Ok(Ctl::Blocked(self.reason.clone().unwrap_or_default()));
                         }
-                        _ => match self.iterate(&iterable) {
-                            Ok(items) => (items, value::GenEnd::Done),
-                            Err(flow) => {
-                                self.flow(flow)?;
-                                return Ok(Ctl::Blocked(self.reason.clone().unwrap_or_default()));
-                            }
-                        },
                     };
-                    // A list is iterated by position, as Python does: items
-                    // the body appends are visited, removed ones are not.
-                    // A dict or set whose size the body changes raises.
-                    let live = match &iterable {
-                        Value::List(l) => Some(l.clone()),
-                        _ => None,
-                    };
-                    let size = |v: &Value| match v {
-                        Value::Dict(d) => Some((d.borrow().len(), "dictionary")),
-                        Value::Set(x, _) => Some((x.borrow().len(), "Set")),
-                        _ => None,
-                    };
-                    let start_size = size(&iterable);
-                    let keys = |v: &Value| match v {
-                        Value::Dict(d) => d.borrow().iter().map(|(k, _)| k.clone()).collect(),
-                        Value::Set(x, _) => x.borrow().clone(),
-                        _ => Vec::new(),
-                    };
-                    let start_keys = keys(&iterable);
-                    // An iterator that makes its items on demand is asked for
-                    // each one (an infinite one ends with `break` or the
-                    // step budget).
-                    // A generator is asked for each item too: one run ahead
-                    // of time can lose its remaining items while the body
-                    // runs (`watch`).
-                    let lazy = match &iterable {
-                        Value::Gen(g) => Some(g.clone()),
-                        _ => None,
-                    };
-                    let mut items = items.into_iter();
-                    let mut pos = 0usize;
                     let mut broke = false;
                     loop {
-                        let item = match (&live, &lazy) {
-                            (Some(l), _) => l.borrow().get(pos).cloned(),
-                            (None, Some(g)) => {
-                                let pulled = g.borrow_mut().pull();
-                                match pulled {
-                                    Ok(Some(v)) => Some(v),
-                                    Ok(None) | Err(Flow::Value(_)) => {
-                                        after = value::GenEnd::Done;
-                                        None
-                                    }
-                                    Err(Flow::Raise { exc, msg }) => {
-                                        after = value::GenEnd::Raise(exc, msg);
-                                        None
-                                    }
-                                    Err(Flow::Unknown(r)) => {
-                                        after = value::GenEnd::Unknown(r);
-                                        None
-                                    }
-                                }
-                            }
-                            (None, None) => items.next(),
+                        let item = match self.next_item(&items) {
+                            Ok(Some(item)) => item,
+                            Ok(None) | Err(Flow::Value(_)) => break,
+                            Err(Flow::Raise { exc, msg }) => return Err(Abort::Raise { exc, msg }),
+                            Err(Flow::Unknown(r)) => return Ok(Ctl::Blocked(r)),
                         };
-                        pos += 1;
-                        if let Some((n, kind)) = start_size
-                            && pos > 1
-                            && size(&iterable).is_some_and(|(m, _)| m != n)
-                        {
-                            return Err(Abort::Raise {
-                                exc: "RuntimeError".into(),
-                                msg: format!("{kind} changed size during iteration"),
-                            });
-                        }
-                        // Same size, other keys: where Python's iterator
-                        // goes on depends on its hash table.
-                        if start_size.is_some() && pos > 1 && {
-                            let now = keys(&iterable);
-                            now.len() != start_keys.len()
-                                || now.iter().zip(&start_keys).any(|(a, b)| !a.same(b))
-                        } {
-                            return Ok(Ctl::Blocked(
-                                "the keys of the iterated dict or set changed during the loop"
-                                    .into(),
-                            ));
-                        }
-                        if let Value::Gen(g) = &iterable
-                            && lazy.is_none()
-                        {
-                            let mut g = g.borrow_mut();
-                            watch::advance(g.serial);
-                            if item.is_some() {
-                                g.pos += 1;
-                            } else {
-                                g.past_end();
-                            }
-                        }
-                        let Some(item) = item else { break };
                         self.step()?;
                         if let Some(ctl) = self.assign(f, &s.target, Some(item), depth)? {
                             return Ok(ctl);
@@ -9557,13 +9626,6 @@ impl<'s> Interp<'s> {
                         }
                     }
                     if !broke {
-                        match after {
-                            value::GenEnd::Done => {}
-                            value::GenEnd::Raise(exc, msg) => {
-                                return Err(Abort::Raise { exc, msg });
-                            }
-                            value::GenEnd::Unknown(r) => return Ok(Ctl::Blocked(r)),
-                        }
                         match self.block(f, &s.orelse, depth)? {
                             Ctl::Normal => {}
                             other => return Ok(other),
@@ -10293,6 +10355,10 @@ impl<'s> Interp<'s> {
                 })
             }
             Value::Set(held, false) => {
+                let r = match self.held(&r) {
+                    Some((r @ Value::Set(..), _)) => r,
+                    _ => r,
+                };
                 let new = self.binop(op, Some(old.clone()), Some(r))?;
                 Ok(match new {
                     Some(Value::Set(n, false)) => {
@@ -10377,17 +10443,44 @@ impl<'s> Interp<'s> {
         {
             return Ok(Some(u));
         }
+        // The left operand's method comes first, unless the right one's class
+        // derives from its class.
+        let r = match (&l, self.held(&r)) {
+            (Value::Set(_, true), Some((held @ Value::Set(_, false), _))) => held,
+            _ => r,
+        };
         if let Some(r) = self.object_binop(op, &l, &r)? {
             return Ok(r);
         }
-        if let (Value::Set(x, frozen), Value::Set(y, _)) = (&l, &r)
-            && let Some(op) = match op {
-                Operator::Sub => Some("-"),
-                Operator::BitOr => Some("|"),
-                Operator::BitAnd => Some("&"),
-                Operator::BitXor => Some("^"),
-                _ => None,
+        let (l, r) = (self.storage(l), self.storage(r));
+        let set_op = match op {
+            Operator::Sub => Some("-"),
+            Operator::BitOr => Some("|"),
+            Operator::BitAnd => Some("&"),
+            Operator::BitXor => Some("^"),
+            _ => None,
+        };
+        // `d.keys() - names`: a set, with whatever is iterated.
+        let shows_set = |v: &Value| matches!(v, Value::View(k, _) if *k != value::ViewKind::Values);
+        if let Some(op) = set_op
+            && (shows_set(&l) || shows_set(&r))
+        {
+            let mut sides = Vec::new();
+            for v in [&l, &r] {
+                let set = match self.set_source(v) {
+                    Ok(items) => self.make_set(items, false),
+                    Err(e) => e,
+                };
+                match self.flow(set)? {
+                    Some(Value::Set(items, _)) => sides.push(items.borrow().clone()),
+                    _ => return Ok(None),
+                }
             }
+            let made = self.set_op(op, &sides[0], &sides[1], false);
+            return self.flow(made);
+        }
+        if let (Value::Set(x, frozen), Value::Set(y, _)) = (&l, &r)
+            && let Some(op) = set_op
         {
             let (x, y) = (x.borrow().clone(), y.borrow().clone());
             let made = self.set_op(op, &x, &y, *frozen);
@@ -11614,13 +11707,13 @@ impl<'s> Interp<'s> {
             Expr::Call(call) => self.call(f, expr, call, depth),
             Expr::EllipsisLiteral(_) => Ok(Some(Value::Class("Ellipsis".into()))),
             Expr::List(l) => {
-                let Some(items) = self.display_items(f, &l.elts, depth)? else {
+                let Some(items) = self.display_items(f, &l.elts, false, depth)? else {
                     return Ok(None);
                 };
                 Ok(Some(Value::list(items)))
             }
             Expr::Tuple(l) => {
-                let Some(items) = self.display_items(f, &l.elts, depth)? else {
+                let Some(items) = self.display_items(f, &l.elts, false, depth)? else {
                     return Ok(None);
                 };
                 Ok(Some(Value::tuple(items)))
@@ -11828,59 +11921,10 @@ impl<'s> Interp<'s> {
                 let Some(key) = self.eval(f, &s.slice, depth)? else {
                     return Ok(None);
                 };
-                if let Value::Object(o) = &obj
-                    && value::has_outside_items(&o.class)
-                {
-                    return Ok(self.external_subscript(o, &key));
-                }
-                if self.has_method(&obj, "__getitem__") {
-                    return self.call_dunder(&obj, "__getitem__", vec![Some(key)]);
-                }
-                let key = match &obj {
-                    Value::List(_)
-                    | Value::Tuple(_)
-                    | Value::Str(_)
-                    | Value::Range(..)
-                    | Value::Bytes(_) => match self.index_of(key)? {
-                        Some(key) => key,
-                        None => return Ok(None),
-                    },
-                    _ => key,
-                };
-                if let Some(r) = self.outside_key_item(&obj, &key) {
-                    return r;
-                }
-                if let Value::Match(m) = &obj {
-                    return self.match_method(m, "__getitem__", vec![key], Vec::new());
-                }
-                if let Some(r) = self.collection_index(&obj, &key, depth) {
-                    return r;
-                }
-                // `os.environ["HOME"]` while a module is imported: the
-                // module could not be imported without that variable, so it
-                // is taken to be set.
-                if self.importing > 0
-                    && let (Value::Dict(d), Value::Str(name)) = (&obj, &key)
-                    && matches!(self.module_state.get("os.environ"), Some(Some(Value::Dict(e))) if std::rc::Rc::ptr_eq(d, e))
-                    && matches!(value::dict_find(&d.borrow(), &key), Ok(None))
-                {
-                    let _ = name;
-                    return Ok(self.environment_name(&format!("os.environ[{key}]"), ""));
-                }
-                let got = self.flow(value::index(&obj, &key));
-                // `names[i]` for an `i` from outside: one of the items.
-                if self.is_outside(&key) && self.operand(&obj) {
-                    let how = if matches!(obj, Value::Str(_)) {
-                        "str"
-                    } else {
-                        "item"
-                    };
-                    return self.or_outside(how, &[obj, key], got);
-                }
-                got
+                self.subscript(obj, key, depth)
             }
             Expr::Set(x) => {
-                let Some(items) = self.display_items(f, &x.elts, depth)? else {
+                let Some(items) = self.display_items(f, &x.elts, true, depth)? else {
                     return Ok(None);
                 };
                 let set = self.make_set(items, false);
@@ -12408,6 +12452,20 @@ impl<'s> Interp<'s> {
                     self.store_outside_item(o, &key, v.clone());
                     return Ok(None);
                 }
+                // An object of the analyzed code gets the slice as a key.
+                if let (Some(o @ Value::Object(_)), Some(lower), Some(upper), Some(v)) =
+                    (&obj, &lower, &upper, &v)
+                    && !self.is_outside(o)
+                    && self.has_method(o, "__setitem__")
+                {
+                    let key = Value::Slice(std::rc::Rc::new([
+                        lower.clone().unwrap_or(Value::None),
+                        upper.clone().unwrap_or(Value::None),
+                        Value::None,
+                    ]));
+                    self.call_dunder(o, "__setitem__", vec![Some(key), Some(v.clone())])?;
+                    return Ok(None);
+                }
                 let (Some(Value::List(l)), Some(lower), Some(upper), Some(v)) =
                     (obj, lower, upper, v)
                 else {
@@ -12416,33 +12474,8 @@ impl<'s> Interp<'s> {
                             .into(),
                     )));
                 };
-                let items = match self.iterate(&v) {
-                    Ok(items) => items,
-                    Err(_) => {
-                        return Err(Abort::Raise {
-                            exc: "TypeError".into(),
-                            msg: "must assign iterable to extended slice".into(),
-                        });
-                    }
-                };
-                let n = l.borrow().len() as i64;
-                let clamp = |b: Option<Value>, default: i64| -> Option<i64> {
-                    match b {
-                        None | Some(Value::None) => Some(default),
-                        Some(v) => value::slice_int(&v)
-                            .map(|i| if i < 0 { (i + n).max(0) } else { i.min(n) }),
-                    }
-                };
-                let (Some(a), Some(b)) = (clamp(lower, 0), clamp(upper, n)) else {
-                    return Err(Abort::Raise {
-                        exc: "TypeError".into(),
-                        msg: "slice indices must be integers or None or have an __index__ method"
-                            .into(),
-                    });
-                };
-                let b = b.max(a);
-                l.borrow_mut().splice(a as usize..b as usize, items);
-                Ok(None)
+                let (lower, upper) = (lower.unwrap_or(Value::None), upper.unwrap_or(Value::None));
+                self.store_slice(&l, &[lower, upper, Value::None], &v)
             }
             // `obj.__dict__[name] = value` stores the attribute past any
             // descriptor or `__setattr__` (a lazily computed attribute).
@@ -12894,9 +12927,16 @@ impl<'s> Interp<'s> {
     }
 
     /// `fmt.format(*args, **kwargs)`: auto-numbered, indexed and named
-    /// fields with `!r`/`!s` and format specs; attribute or item access in
-    /// a field and nested specs are outside the subset.
-    fn str_format(&mut self, fmt: &str, args: &[Value], kwargs: &[(String, Value)]) -> R<Val> {
+    /// fields with `!r`/`!s` and format specs. With `mapping`, the names are
+    /// its keys (`fmt.format_map(mapping)`).
+    fn str_format(
+        &mut self,
+        fmt: &str,
+        args: &[Value],
+        kwargs: &[(String, Value)],
+        mapping: Option<&Value>,
+        depth: usize,
+    ) -> R<Val> {
         // Not known, but the same for the same arguments.
         let whole = |me: &mut Self| {
             let named = kwargs
@@ -12904,6 +12944,7 @@ impl<'s> Interp<'s> {
                 .map(|(k, v)| Value::tuple(vec![Value::str(k), v.clone()]));
             let pieces = std::iter::once(Value::str(fmt))
                 .chain(args.iter().cloned())
+                .chain(mapping.cloned())
                 .chain(named)
                 .collect();
             Ok(me.external_text("format", pieces))
@@ -12918,6 +12959,16 @@ impl<'s> Interp<'s> {
             Err(Abort::Raise {
                 exc: "ValueError".into(),
                 msg: m.into(),
+            })
+        };
+        // The argument a field names.
+        let named = |me: &mut Self, name: &str| -> R<Option<Val>> {
+            Ok(match mapping {
+                Some(m) => Some(me.subscript(m.clone(), Value::str(name), depth)?),
+                None => kwargs
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| Some(v.clone())),
             })
         };
         while i < chars.len() {
@@ -12965,13 +13016,13 @@ impl<'s> Interp<'s> {
                             };
                             let name = &rest[open + 1..open + close];
                             let v = if let Ok(k) = name.parse::<usize>() {
-                                args.get(k)
+                                args.get(k).cloned()
                             } else if name.is_empty() {
                                 return Ok(self.unknown("automatic numbering in nested format specs is outside the simulation subset"));
                             } else {
-                                kwargs.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+                                named(self, name)?.flatten()
                             };
-                            let Some(v) = v.cloned() else {
+                            let Some(v) = v else {
                                 return Ok(self.unknown("a missing nested format field"));
                             };
                             if self.outside_text(&v) {
@@ -13006,7 +13057,7 @@ impl<'s> Interp<'s> {
                             );
                         }
                         auto += 1;
-                        args.get(auto - 1)
+                        args.get(auto - 1).cloned()
                     } else if let Ok(k) = name.parse::<usize>() {
                         if auto > 0 {
                             return err(
@@ -13014,10 +13065,11 @@ impl<'s> Interp<'s> {
                             );
                         }
                         manual = true;
-                        args.get(k)
+                        args.get(k).cloned()
                     } else {
-                        match kwargs.iter().find(|(k, _)| k == name) {
-                            Some((_, v)) => Some(v),
+                        match named(self, name)? {
+                            Some(Some(v)) => Some(v),
+                            Some(None) => return Ok(None),
                             None => {
                                 return Err(Abort::Raise {
                                     exc: "KeyError".into(),
@@ -13026,7 +13078,13 @@ impl<'s> Interp<'s> {
                             }
                         }
                     };
-                    let Some(mut v) = v.cloned() else {
+                    if mapping.is_some() && (name.is_empty() || name.parse::<usize>().is_ok()) {
+                        return Err(Abort::Raise {
+                            exc: "ValueError".into(),
+                            msg: "Format string contains positional fields".into(),
+                        });
+                    }
+                    let Some(mut v) = v else {
                         let at = match name.parse::<usize>() {
                             Ok(at) => at,
                             Err(_) => auto.saturating_sub(1),
@@ -13052,10 +13110,7 @@ impl<'s> Interp<'s> {
                                 Ok(i) if key.bytes().all(|b| b.is_ascii_digit()) => Value::Int(i),
                                 _ => Value::str(key),
                             };
-                            if matches!(v, Value::Object(_)) {
-                                return Ok(self.unknown("item access on an object in a format field is outside the simulation subset"));
-                            }
-                            v = match self.flow(value::index(&v, &key))? {
+                            v = match self.subscript(v, key, depth)? {
                                 Some(x) => x,
                                 None => return Ok(None),
                             };
@@ -13063,11 +13118,13 @@ impl<'s> Interp<'s> {
                         } else if let Some(r) = rest.strip_prefix('.') {
                             let end = r.find(['.', '[']).unwrap_or(r.len());
                             let attr = &r[..end];
-                            v = match &v {
-                                Value::Object(o) if !value::is_synthesized(&o.class) && o.get(attr).is_some() => {
-                                    o.get(attr).unwrap_or(Value::None)
-                                }
-                                _ => return Ok(self.unknown("attribute access in a format field is outside the simulation subset")),
+                            let got = match self.get_attribute(&v, attr, depth)? {
+                                Some(x) => x,
+                                None => self.value_attribute(&v, attr, depth)?,
+                            };
+                            v = match got {
+                                Some(x) => x,
+                                None => return Ok(None),
                             };
                             rest = &r[end..];
                         } else {
@@ -13556,11 +13613,7 @@ impl<'s> Interp<'s> {
                     inside.extend(items.iter().filter(|x| may_show(x)).cloned());
                     (value::address(items), false)
                 }
-                Value::View(_, items) => {
-                    inside.extend(items.iter().filter(|x| may_show(x)).cloned());
-                    (value::address(items), false)
-                }
-                Value::Dict(d) => {
+                Value::Dict(d) | Value::View(_, d) => {
                     for (k, x) in d.borrow().iter() {
                         inside.extend([k, x].into_iter().filter(|x| may_show(x)).cloned());
                     }
@@ -14280,6 +14333,7 @@ impl<'s> Interp<'s> {
         &mut self,
         f: &mut Frame<'s>,
         elts: &[Expr],
+        set: bool,
         depth: usize,
     ) -> R<Option<Vec<Value>>> {
         // Only the display a `for` iterates, not the ones computed for
@@ -14304,7 +14358,11 @@ impl<'s> Interp<'s> {
                     ));
                     return Ok(None);
                 }
-                match self.iterate(&it) {
+                let more = match set {
+                    true => self.set_source(&it),
+                    false => self.iterate(&it),
+                };
+                match more {
                     Ok(more) => items.extend(more),
                     Err(e) => {
                         self.flow(e)?;
@@ -14860,6 +14918,10 @@ impl<'s> Interp<'s> {
                     }
                     None => match args.remove(0) {
                         Some(obj) if obj.type_name() == class => obj,
+                        Some(obj) if let Some(m) = self.held_method(&obj, class, method) => {
+                            args.insert(0, Some(obj));
+                            return self.invoke(&m, Binding::Call { args, kwargs }, depth + 1);
+                        }
                         Some(obj) if self.is_outside(&obj) => {
                             return Ok(self.unknown(format!(
                                 "{class}.{method}() of a value from outside the analyzed code is outside the simulation subset"
@@ -17382,7 +17444,7 @@ impl<'s> Interp<'s> {
                             .snap
                             .enums()
                             .record_def(&o.class)
-                            .is_some_and(|r| r.bases.iter().any(|b| b == class))
+                            .is_some_and(|r| r.bases.iter().any(|b| is_class(b, class)))
                 }
                 _ => false,
             }
@@ -17574,6 +17636,78 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// `l[a:b:step] = v`.
+    fn store_slice(
+        &mut self,
+        l: &std::rc::Rc<value::ListObj>,
+        at: &[Value; 3],
+        v: &Value,
+    ) -> R<Option<Ctl>> {
+        let whole = matches!(at[2], Value::None | Value::Int(1));
+        let mut items = match self.iterate(v) {
+            Ok(items) => items,
+            Err(Flow::Raise { exc, .. }) if exc == "TypeError" && !self.has_items(v) => {
+                return Err(Abort::Raise {
+                    exc,
+                    msg: "must assign iterable to extended slice".into(),
+                });
+            }
+            Err(e) => {
+                self.flow(e)?;
+                return Ok(Some(Ctl::Blocked(self.reason.clone().unwrap_or_default())));
+            }
+        };
+        if l.kind == value::ListKind::Bytes {
+            for x in &mut items {
+                *x = bytearrays::byte(x)?;
+            }
+        }
+        let n = l.borrow().len();
+        if n + items.len() > value::MAX_ITEMS {
+            let Flow::Unknown(why) = value::too_long() else {
+                unreachable!("a limit of the simulation")
+            };
+            return Ok(Some(Ctl::Blocked(why)));
+        }
+        // The places the slice takes, by their positions.
+        let all = Value::list((0..n as i64).map(Value::Int).collect());
+        let Some(taken) = self.flow(value::slice(&all, &at[0], &at[1], &at[2]))? else {
+            return Ok(Some(Ctl::Blocked(self.reason.clone().unwrap_or_default())));
+        };
+        let taken: Vec<usize> = taken
+            .seq_items()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|i| value::slice_int(i).and_then(|i| usize::try_from(i).ok()))
+            .collect();
+        if whole {
+            // An empty slice still says where the items go.
+            let start = match (&taken.first(), value::slice_int(&at[0])) {
+                (Some(i), _) => **i,
+                (None, None) => 0,
+                (None, Some(i)) if i < 0 => (i + n as i64).max(0) as usize,
+                (None, Some(i)) => (i as usize).min(n),
+            };
+            l.borrow_mut().splice(start..start + taken.len(), items);
+            return Ok(None);
+        }
+        if taken.len() != items.len() {
+            return Err(Abort::Raise {
+                exc: "ValueError".into(),
+                msg: format!(
+                    "attempt to assign sequence of size {} to extended slice of size {}",
+                    items.len(),
+                    taken.len()
+                ),
+            });
+        }
+        let mut cells = l.borrow_mut();
+        for (i, x) in taken.into_iter().zip(items) {
+            cells[i] = x;
+        }
+        Ok(None)
+    }
+
     /// `obj[key] = v` for lists and dicts.
     fn store_item(&mut self, obj: &Value, key: Value, v: Value) -> R<Option<Ctl>> {
         match obj {
@@ -17581,6 +17715,7 @@ impl<'s> Interp<'s> {
                 self.dict_store(d, key, v)?;
                 Ok(None)
             }
+            Value::List(l) if let Value::Slice(at) = &key => self.store_slice(l, at, &v),
             Value::List(l) => {
                 let v = match l.kind {
                     value::ListKind::Bytes => bytearrays::byte(&v)?,
@@ -17837,19 +17972,14 @@ impl<'s> Interp<'s> {
                     .unwrap_or_else(|| "unknown iterable".into()),
             ));
         };
-        // A generator that ends normally is taken one item at a time, so
-        // its position follows the comprehension (groups of a groupby).
-        let stepped = match &iterable {
-            Value::Gen(g) if g.borrow().end == value::GenEnd::Done => Some(g.clone()),
-            _ => None,
-        };
-        let items = match matches!(kind, CompKind::Unordered(_)) {
-            _ if stepped.is_some() => Ok(Vec::new()),
-            true => match &iterable {
-                Value::Set(..) => value::iterate_unordered(&iterable),
-                _ => self.iterate(&iterable),
-            },
-            false => self.iterate(&iterable),
+        // One item at a time, as a loop takes them.
+        let items = match &iterable {
+            Value::Set(..) if matches!(kind, CompKind::Unordered(_)) => {
+                value::iterate_unordered(&iterable).and_then(|items| {
+                    self.item_source(&Value::generator("iterator", items, value::GenEnd::Done))
+                })
+            }
+            _ => self.item_source(&iterable),
         };
         let items = match items {
             Ok(items) => items,
@@ -17872,26 +18002,19 @@ impl<'s> Interp<'s> {
             .map(|n| (n.clone(), f.cells.remove(n)))
             .collect();
         let mut end = CompEnd::Done;
-        let mut items = items.into_iter();
         'items: loop {
-            let item = match &stepped {
-                Some(g) => {
-                    let pulled = g.borrow_mut().pull();
-                    match pulled {
-                        Ok(item) => item,
-                        // Its remaining items were lost (`watch`).
-                        Err(Flow::Unknown(r)) => {
-                            end = CompEnd::Unknown(r);
-                            break;
-                        }
-                        Err(e) => {
-                            return Err(self.flow(e).err().unwrap_or_else(|| {
-                                Abort::Budget("an iterator ended in an unexpected way".into())
-                            }));
-                        }
-                    }
+            let item = match self.next_item(&items) {
+                Ok(item) => item,
+                // Its remaining items were lost (`watch`).
+                Err(Flow::Unknown(r)) => {
+                    end = CompEnd::Unknown(r);
+                    break;
                 }
-                None => items.next(),
+                Err(e) => {
+                    return Err(self.flow(e).err().unwrap_or_else(|| {
+                        Abort::Budget("an iterator ended in an unexpected way".into())
+                    }));
+                }
             };
             let Some(item) = item else { break };
             self.step()?;
@@ -18057,7 +18180,15 @@ impl<'s> Interp<'s> {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone().unwrap_or(Value::None)))
                 .collect();
-            return self.str_format(fmt, &args, &kwargs).map(Some);
+            return self.str_format(fmt, &args, &kwargs, None, depth).map(Some);
+        }
+        if let (Value::Str(fmt), "format_map", [m]) = (obj, method, args)
+            && kwargs.is_empty()
+        {
+            return match m {
+                Some(m) => self.str_format(fmt, &[], &[], Some(m), depth).map(Some),
+                None => Ok(Some(None)),
+            };
         }
         if let Value::Tuple(items) = obj
             && matches!(method, "count" | "index")
@@ -18237,6 +18368,14 @@ impl<'s> Interp<'s> {
             }
             let s = s.to_owned();
             if let ("join", [items]) = (method, known.as_slice())
+                && self.has_items(items)
+            {
+                known = match self.iterate(items) {
+                    Ok(items) => vec![Value::list(items)],
+                    Err(e) => return self.flow(e).map(Some),
+                };
+            }
+            if let ("join", [items]) = (method, known.as_slice())
                 && let Some(r) = self.joined_outside(&s, items)
             {
                 return Ok(Some(r));
@@ -18246,7 +18385,10 @@ impl<'s> Interp<'s> {
             all.extend(known);
             return self.or_outside(&format!("str.{method}"), &all, r).map(Some);
         }
-        if matches!(obj, Value::List(_) | Value::Dict(_) | Value::Set(..)) {
+        if matches!(
+            obj,
+            Value::List(_) | Value::Dict(_) | Value::Set(..) | Value::View(..)
+        ) {
             if let Some(r) = self.collection_method(obj, method, args, kwargs, depth) {
                 return r.map(Some);
             }
@@ -18378,6 +18520,10 @@ impl<'s> Interp<'s> {
         };
         match obj {
             Value::Set(items, frozen) => Some(self.set_method(items, *frozen, method, args)),
+            Value::View(kind, d) if *kind != value::ViewKind::Values && method == "isdisjoint" => {
+                let shown = std::rc::Rc::new(watch::Tracked::new(value::view_items(*kind, d)));
+                Some(self.set_method(&shown, false, method, args))
+            }
             Value::List(l) => Some(match (method, args) {
                 ("append", [x]) => {
                     if l.borrow().len() >= value::MAX_ITEMS {
@@ -18510,21 +18656,9 @@ impl<'s> Interp<'s> {
                         None => args.get(1).cloned().unwrap_or(Value::None),
                     }))
                 }
-                ("keys", []) => Ok(Some(Value::View(
-                    value::ViewKind::Keys,
-                    d.borrow().iter().map(|(k, _)| k.clone()).collect(),
-                ))),
-                ("values", []) => Ok(Some(Value::View(
-                    value::ViewKind::Values,
-                    d.borrow().iter().map(|(_, v)| v.clone()).collect(),
-                ))),
-                ("items", []) => Ok(Some(Value::View(
-                    value::ViewKind::Items,
-                    d.borrow()
-                        .iter()
-                        .map(|(k, v)| Value::tuple(vec![k.clone(), v.clone()]))
-                        .collect(),
-                ))),
+                ("keys", []) => Ok(Some(Value::View(value::ViewKind::Keys, d.clone()))),
+                ("values", []) => Ok(Some(Value::View(value::ViewKind::Values, d.clone()))),
+                ("items", []) => Ok(Some(Value::View(value::ViewKind::Items, d.clone()))),
                 ("pop", [k]) | ("pop", [k, _]) => {
                     let found = match self.dict_find(d, k) {
                         Ok(found) => found,
@@ -18580,10 +18714,41 @@ impl<'s> Interp<'s> {
 
     /// The items of `v` one at a time (see [`ItemSource`]).
     fn item_source(&mut self, v: &Value) -> Result<ItemSource, Flow> {
-        Ok(match v {
-            Value::Gen(g) => ItemSource::Gen(g.clone()),
-            other => ItemSource::Items(self.iterate(other)?.into_iter()),
-        })
+        let iterator = match v {
+            Value::Gen(_) => v.clone(),
+            v if value::is_live(v) => Value::live(None, std::slice::from_ref(v), value::Row::Item)?,
+            Value::Object(_) if !self.is_outside(v) && self.has_method(v, "__iter__") => {
+                match self.dunder_value(v, "__iter__")? {
+                    it @ Value::Object(_) if self.has_method(&it, "__next__") => {
+                        return Ok(ItemSource::Calls(it));
+                    }
+                    it @ Value::Gen(_) => it,
+                    Value::Object(o) => {
+                        return Err(value::raise(
+                            "TypeError",
+                            &format!("iter() returned non-iterator of type '{}'", o.class_name()),
+                        ));
+                    }
+                    it => Value::generator("iterator", self.iterate(&it)?, value::GenEnd::Done),
+                }
+            }
+            _ => Value::generator("iterator", self.iterate(v)?, value::GenEnd::Done),
+        };
+        let Value::Gen(g) = iterator else {
+            unreachable!("each of them is a generator")
+        };
+        Ok(ItemSource::Gen(g))
+    }
+
+    /// The next item of `src`, `None` at its end.
+    fn next_item(&mut self, src: &ItemSource) -> Result<Option<Value>, Flow> {
+        match src {
+            ItemSource::Gen(g) => g.borrow_mut().pull(),
+            ItemSource::Calls(v) => match self.call_dunder(v, "__next__", Vec::new()) {
+                Err(Abort::Raise { exc, .. }) if exc == "StopIteration" => Ok(None),
+                r => self.dunder_result(r).map(Some),
+            },
+        }
     }
 
     /// The next items side by side: `Some(None)` at the end of one of
@@ -18596,11 +18761,7 @@ impl<'s> Interp<'s> {
         }
         let mut row = Vec::new();
         for src in srcs {
-            let pulled = match src {
-                ItemSource::Items(items) => Ok(items.next()),
-                ItemSource::Gen(g) => g.borrow_mut().pull(),
-            };
-            match pulled {
+            match self.next_item(src) {
                 Ok(Some(v)) => row.push(v),
                 Ok(None) => return Ok(Some(None)),
                 Err(e) => {
@@ -18610,6 +18771,21 @@ impl<'s> Interp<'s> {
             }
         }
         Ok(Some(Some(row)))
+    }
+
+    /// `enumerate`, `zip` or `reversed` over containers that may change
+    /// while it is read.
+    fn live_rows(&mut self, kind: value::ViewKind, of: &[Value], row: value::Row) -> R<Val> {
+        match Value::live(Some(kind), of, row) {
+            Ok(Value::Gen(g)) => {
+                for _ in 0..=g.borrow().items.len() {
+                    self.step()?;
+                }
+                Ok(Some(Value::Gen(g)))
+            }
+            Ok(v) => Ok(Some(v)),
+            Err(e) => self.flow(e),
+        }
     }
 
     /// An iterator of a builtin (`map`, `zip`), whose items `make` computes
@@ -18726,6 +18902,11 @@ impl<'s> Interp<'s> {
                         Some(Value::Int(i)) => *i,
                         Some(_) => return Ok(self.unknown("enumerate with a non-int start is outside the subset")),
                     };
+                    if value::is_live(it) {
+                        let made = value::ViewKind::Enumerate;
+                        let row = value::Row::Counted(start);
+                        return self.live_rows(made, std::slice::from_ref(it), row);
+                    }
                     let mut src = match self.item_source(it) {
                         Ok(src) => [src],
                         Err(e) => return self.flow(e),
@@ -18748,6 +18929,12 @@ impl<'s> Interp<'s> {
                 }),
                 // Generators are read one item per round, as Python does
                 // (an infinite one stops with the shortest input).
+                ("zip", seqs)
+                    if seqs.iter().any(value::is_live)
+                        && !seqs.iter().any(|s| matches!(s, Value::Gen(_) | Value::Object(_) | Value::Class(_) | Value::Enum(_))) =>
+                {
+                    self.live_rows(value::ViewKind::Zip, seqs, value::Row::Zipped)
+                }
                 ("zip", seqs) => {
                     let mut srcs = Vec::new();
                     for s in seqs {
@@ -18779,6 +18966,11 @@ impl<'s> Interp<'s> {
                     ))),
                 },
                 ("hash", [v]) if !self.has_method(v, "__hash__") => {
+                    if self.held(v).is_some()
+                        && let Err(e) = self.custom_hash(v)
+                    {
+                        return self.flow(e);
+                    }
                     if let Err(e) = value::check_hashable(v) {
                         return self.flow(e);
                     }
@@ -19181,7 +19373,18 @@ impl<'s> Interp<'s> {
                         _ => Ok(None),
                     }
                 }
-                ("reversed", [v @ (Value::List(_) | Value::Tuple(_) | Value::Str(_) | Value::Range(..))]) => {
+                ("reversed", [v @ Value::List(l)]) => {
+                    let row = value::Row::Backwards(l.borrow().len());
+                    self.live_rows(value::ViewKind::Reversed, std::slice::from_ref(v), row)
+                }
+                ("reversed", [v @ (Value::Dict(_) | Value::View(..))]) => {
+                    let (Value::Dict(d) | Value::View(_, d)) = v else {
+                        unreachable!()
+                    };
+                    let row = value::Row::Backwards(d.borrow().len());
+                    self.live_rows(value::ViewKind::Reversed, std::slice::from_ref(v), row)
+                }
+                ("reversed", [v @ (Value::Tuple(_) | Value::Str(_) | Value::Range(..))]) => {
                     match self.iterate(v) {
                         Ok(mut items) => {
                             items.reverse();
@@ -19251,8 +19454,9 @@ impl<'s> Interp<'s> {
                     },
                     depth + 1,
                 ),
-                ("iter", [v]) => match self.iterate(v) {
-                    Ok(items) => Ok(Some(Value::generator("iterator", items, value::GenEnd::Done))),
+                ("iter", [v]) => match self.item_source(v) {
+                    Ok(ItemSource::Gen(g)) => Ok(Some(Value::Gen(g))),
+                    Ok(ItemSource::Calls(v)) => Ok(Some(v)),
                     Err(e) => self.flow(e),
                 },
                 ("next", [Value::Gen(g)] | [Value::Gen(g), _]) => {
@@ -19279,7 +19483,7 @@ impl<'s> Interp<'s> {
                     msg: format!("'{}' object is not an iterator", other.type_name()),
                 }),
                 ("set" | "frozenset", []) => self.flow(value::make_set(Vec::new(), builtin == "frozenset")),
-                ("set" | "frozenset", [it]) => match value::iterate_unordered(it) {
+                ("set" | "frozenset", [it]) => match self.set_source(it) {
                     Ok(items) => {
                         let set = self.make_set(items, builtin == "frozenset");
                         self.flow(set)
@@ -19532,7 +19736,7 @@ impl<'s> Interp<'s> {
         let others = |this: &mut Self| -> R<Option<Vec<Vec<Value>>>> {
             let mut out = Vec::new();
             for a in args {
-                match value::iterate_unordered(a) {
+                match this.set_source(a) {
                     Ok(xs) => out.push(xs),
                     Err(e) => {
                         this.flow(e)?;
@@ -19642,7 +19846,12 @@ impl<'s> Interp<'s> {
                 }
             }
             ("issubset" | "issuperset" | "isdisjoint", [other]) => {
-                let other = match value::iterate_unordered(other) {
+                // `isdisjoint` iterates every object but a plain set.
+                let source = match method == "isdisjoint" && self.overrides(other, "__iter__") {
+                    true => self.iterate(other),
+                    false => self.set_source(other),
+                };
+                let other = match source {
                     Ok(xs) => xs,
                     Err(e) => return self.flow(e),
                 };
@@ -19686,7 +19895,8 @@ impl<'s> Interp<'s> {
         let mut line = vec![class.to_owned()];
         line.extend((if whole { &rec.line } else { &rec.bases }).iter().cloned());
         let known = |c: &String| {
-            whole && (super::enums::LINE_ENDS.contains(&c.as_str()) || is_known_exception(c))
+            c.starts_with(super::library::CONTAINER_PREFIX)
+                || whole && (super::enums::LINE_ENDS.contains(&c.as_str()) || is_known_exception(c))
                 || super::library::module_of(c).is_none()
                     && index.record_def(c).is_some_and(|r| {
                         r.direct.is_some()
@@ -19711,7 +19921,12 @@ impl<'s> Interp<'s> {
             }
             c => {
                 self.class_line(c)?;
-                self.snap.enums().record_def(c)?.direct.clone()?
+                let direct = self.snap.enums().record_def(c)?.direct.clone()?;
+                let known = |c: String| match super::library::builtin_of(&c) {
+                    Some(name) => name.to_owned(),
+                    None => c,
+                };
+                direct.into_iter().map(known).collect()
             }
         };
         Some(if bases.is_empty() {
@@ -19850,7 +20065,7 @@ impl<'s> Interp<'s> {
         }
         let e = self.snap.enums();
         if let Some(r) = e.record_def(c) {
-            if r.bases.iter().any(|b| b == t) {
+            if r.bases.iter().any(|b| is_class(b, t)) {
                 return Some(true);
             }
             if let Some(abc) = abc_name(t) {
@@ -19924,7 +20139,16 @@ impl<'s> Interp<'s> {
         if r.opaque.is_some() || !r.mro || e.abc_registered || self.outside_base(c).is_some() {
             return None;
         }
+        let held = r
+            .bases
+            .iter()
+            .find_map(|b| super::library::builtin_of(b).filter(|_| !b.starts_with("_functions.")));
         let methods: &[&str] = match abc {
+            "Mapping" | "MutableMapping" => {
+                return Some(held.is_some_and(|n| n == "dict" || n.starts_with("collections.")));
+            }
+            "Sequence" | "MutableSequence" => return Some(held == Some("list")),
+            "Set" | "MutableSet" => return Some(held == Some("set")),
             "Hashable" => {
                 use super::enums::RecordKind;
                 for c in std::iter::once(c).chain(r.bases.iter().map(String::as_str)) {
@@ -20102,10 +20326,7 @@ impl<'s> Interp<'s> {
             }
             "getitem" => {
                 arity(2)?;
-                if self.has_method(&args[0], "__getitem__") {
-                    return self.call_dunder(&args[0], "__getitem__", vec![Some(args[1].clone())]);
-                }
-                self.index_item(&args[0], &args[1], 0)
+                self.subscript(args[0].clone(), args[1].clone(), 0)
             }
             // itemgetter(k...) / attrgetter(name...): callables that hold
             // their keys as bound arguments.
@@ -21422,7 +21643,18 @@ impl<'s> Interp<'s> {
         // (`bbrepr = recursive_repr()(_BBRepr().repr)`, `QUOTER = Quoter()`):
         // called as the value it holds when the call graph has no single
         // target for it, or only a method (called without its object).
+        let lambda_called = self.snap.call_targets(id).is_some_and(
+            |t| matches!(t.as_slice(), [t] if is_lambda(t) && self.snap.function(t).is_none()),
+        );
         let module_value = match call.func.as_ref() {
+            Expr::Name(_) | Expr::Attribute(_)
+                if lambda_called
+                    && let Some(parts) = dotted(&call.func)
+                    && !shadowed(f, parts[0]) =>
+            {
+                self.resolve_in(f, &parts)
+                    .is_some_and(|full| self.snap.enums().module_exprs.contains_key(&full))
+            }
             Expr::Name(n) if !shadowed(f, n.id.as_str()) => self
                 .resolve_in(f, &[n.id.as_str()])
                 .filter(|full| {
@@ -21438,7 +21670,9 @@ impl<'s> Interp<'s> {
             _ => false,
         };
         let callee_value = match call.func.as_ref() {
-            Expr::Name(_) if module_value => Some(self.eval(f, &call.func, depth)?),
+            Expr::Name(_) | Expr::Attribute(_) if module_value => {
+                Some(self.eval(f, &call.func, depth)?)
+            }
             Expr::Name(n) if shadowed(f, n.id.as_str()) => Some(self.eval(f, &call.func, depth)?),
             // Also `(lambda x: x + 1)(n)`, `(dumps if fast else slow)(n)`.
             Expr::Call(_)
@@ -21931,6 +22165,14 @@ impl<'s> Interp<'s> {
                     self.dict_store(cell, k, fill.clone())?;
                 }
                 return Ok(Some(out));
+            }
+            // `dict.__init__(self, values)` on an object of a class derived
+            // from it.
+            if let Value::Class(c) = cv
+                && let Some(Some(obj)) = args.first()
+                && let Some(m) = self.held_method(obj, c, method)
+            {
+                return self.invoke(&m, Binding::Call { args, kwargs }, depth + 1);
             }
             // `set.union(a, b)`, `list.append(xs, x)`, `str.upper(s)`: the
             // method on its first argument.
@@ -23333,6 +23575,11 @@ impl<'s> Interp<'s> {
         {
             return Ok(Some(bound));
         }
+        // A lambda of the analyzed code whose value is not known here.
+        if is_lambda(&callee) {
+            let text = f.module.text[call.func.range()].to_owned();
+            return Ok(self.unknown(format!("the lambda {text} holds is not known")));
+        }
         // A call outside the analyzed code without a stub: its result is
         // not known, but it is a value of its own that the run can carry.
         if !self.external_origins.contains(&callee) {
@@ -24049,27 +24296,20 @@ pub(crate) const PY_BUILTIN_NAMES: &[&str] = &[
 /// `for` and `with` blocks), or None when it may bind names in ways the
 /// source does not show (`import *`, `globals()`, `exec`, builtins edits).
 fn module_bindings(module: &ParsedModule) -> Option<HashSet<String>> {
-    if binds_dynamically(module) {
+    let dynamic = dynamic::dynamic(module);
+    if dynamic.any {
         return None;
     }
-    let (names, dynamic) = module_names(module);
-    (!dynamic).then_some(names)
+    let (mut names, star) = module_names(module);
+    names.extend(dynamic.names);
+    (!star).then_some(names)
 }
 
 /// Whether the module may bind names in ways its statements do not show
 /// (`globals()`, `exec`, builtins edits).
 fn binds_dynamically(module: &ParsedModule) -> bool {
-    [
-        "globals()",
-        "exec(",
-        "__builtins__",
-        "builtins",
-        "setattr(sys.modules",
-        "vars()",
-        "locals()",
-    ]
-    .iter()
-    .any(|t| module.text.contains(t))
+    let d = dynamic::dynamic(module);
+    d.any || !d.names.is_empty()
 }
 
 /// Whether the module may bind `name` (see `module_names`).
@@ -24078,12 +24318,12 @@ fn module_binds(module: &ParsedModule, name: &str) -> bool {
 }
 
 /// Names a module binds by its statements, and whether it also has an
-/// `import *`, a `match` or a `type` statement.
+/// `import *`.
 fn module_names(module: &ParsedModule) -> (HashSet<String>, bool) {
     use ruff_python_ast::visitor::{Visitor, walk_except_handler, walk_expr, walk_stmt};
     struct V {
         names: HashSet<String>,
-        dynamic: bool,
+        star: bool,
     }
     struct Globals<'n>(&'n mut HashSet<String>);
     impl<'a> Visitor<'a> for Globals<'_> {
@@ -24123,15 +24363,25 @@ fn module_names(module: &ParsedModule) -> (HashSet<String>, bool) {
                 Stmt::ImportFrom(f) => {
                     for a in &f.names {
                         if a.name.id.as_str() == "*" {
-                            self.dynamic = true;
+                            self.star = true;
+                            continue;
                         }
                         self.names
                             .insert(a.asname.as_ref().unwrap_or(&a.name).id.to_string());
                     }
                 }
-                Stmt::Match(_) | Stmt::TypeAlias(_) => self.dynamic = true,
                 _ => walk_stmt(self, stmt),
             }
+        }
+        fn visit_pattern(&mut self, p: &'a ast::Pattern) {
+            let bound = match p {
+                ast::Pattern::MatchAs(m) => &m.name,
+                ast::Pattern::MatchStar(m) => &m.name,
+                ast::Pattern::MatchMapping(m) => &m.rest,
+                _ => &None,
+            };
+            self.names.extend(bound.iter().map(|n| n.id.to_string()));
+            ruff_python_ast::visitor::walk_pattern(self, p);
         }
         fn visit_except_handler(&mut self, h: &'a ast::ExceptHandler) {
             let ast::ExceptHandler::ExceptHandler(e) = h;
@@ -24151,10 +24401,10 @@ fn module_names(module: &ParsedModule) -> (HashSet<String>, bool) {
     }
     let mut v = V {
         names: Default::default(),
-        dynamic: false,
+        star: false,
     };
     v.visit_body(&module.ast.body);
-    (v.names, v.dynamic)
+    (v.names, v.star)
 }
 
 /// Names bound by an assignment target.
@@ -25052,11 +25302,7 @@ fn collect_stars(st: &Stmt, module: &ParsedModule, name: &str, out: &mut Vec<Str
 /// Whether `from m import *` gives the name `name`, bound by a statement of
 /// `m` itself.
 fn exports(m: &ParsedModule, name: &str) -> bool {
-    m.ast.body.iter().any(|st| binds_at_import(st, name))
-        && match super::enums::literal_all(m) {
-            Some(all) => all.iter().any(|n| n == name),
-            None => !name.starts_with('_'),
-        }
+    m.ast.body.iter().any(|st| binds_at_import(st, name)) && passes(m, name)
 }
 
 /// What a module-level name is bound to when the import ends
@@ -25067,6 +25313,86 @@ enum AtImport<'s> {
     Import(String),
     /// Assigned from an expression.
     Value(&'s Expr),
+}
+
+/// The top-level statements of `module` that bind `name`, when none of them
+/// is a plain assignment, no function assigns it (`global name`) and it does
+/// not come with the `*` of another module of the code.
+pub fn binding_statements<'m>(env: &'m dyn SimEnv, module: &str, name: &str) -> Vec<&'m Stmt> {
+    let Some(m) = env.parsed_module(module) else {
+        return Vec::new();
+    };
+    let passed = |base: &String| {
+        let of = env.parsed_module(base);
+        of.is_some_and(|m| passes(m, name) && bound_or_passed(env, base, m, name, 0).is_some())
+    };
+    if module_names(m).1 && star_bases(m, module).iter().any(passed) {
+        return Vec::new();
+    }
+    use ruff_python_ast::visitor::{Visitor, walk_stmt};
+    struct Global<'n>(&'n str, bool);
+    impl<'a> Visitor<'a> for Global<'_> {
+        fn visit_stmt(&mut self, s: &'a Stmt) {
+            if let Stmt::Global(g) = s {
+                self.1 |= g.names.iter().any(|n| n.id.as_str() == self.0);
+            }
+            walk_stmt(self, s);
+        }
+        fn visit_expr(&mut self, _: &'a Expr) {}
+    }
+    let mut global = Global(name, false);
+    if m.text.contains("global ") {
+        global.visit_body(&m.ast.body);
+    }
+    let found: Vec<&Stmt> = match global.1 {
+        true => Vec::new(),
+        false => m
+            .ast
+            .body
+            .iter()
+            .filter(|st| binds_at_import(st, name))
+            .collect(),
+    };
+    let block = |s: &&Stmt| {
+        matches!(
+            s,
+            Stmt::If(_) | Stmt::Try(_) | Stmt::With(_) | Stmt::Import(_) | Stmt::ImportFrom(_)
+        )
+    };
+    match found.iter().all(block) {
+        true => found,
+        false => Vec::new(),
+    }
+}
+
+/// The texts of [`binding_statements`], and of every `*` a module outside
+/// the code may bind the name with; `None` when there are none.
+pub fn binding_texts(env: &dyn SimEnv, module: &str, name: &str) -> Option<Vec<String>> {
+    let found = binding_statements(env, module, name);
+    let m = env.parsed_module(module)?;
+    (!found.is_empty()).then(|| {
+        let text = |s: &&Stmt| m.text[s.range()].to_owned();
+        let stars = star_bases(m, module);
+        let outside = stars.into_iter().filter(|b| env.parsed_module(b).is_none());
+        found.iter().map(text).chain(outside).collect()
+    })
+}
+
+/// Calls `each` with every import statement `st` runs at import.
+pub fn imports_in(st: &Stmt, each: &mut dyn FnMut(&Stmt)) {
+    use ruff_python_ast::visitor::{Visitor, walk_stmt};
+    struct Imports<'e>(&'e mut dyn FnMut(&Stmt));
+    impl<'a> Visitor<'a> for Imports<'_> {
+        fn visit_stmt(&mut self, s: &'a Stmt) {
+            match s {
+                Stmt::Import(_) | Stmt::ImportFrom(_) => (self.0)(s),
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                _ => walk_stmt(self, s),
+            }
+        }
+        fn visit_expr(&mut self, _: &'a Expr) {}
+    }
+    Imports(each).visit_stmt(st);
 }
 
 /// Whether a module-level statement may bind `name`, in itself or in the
@@ -25421,7 +25747,7 @@ fn is_stdlib_module(full: &str) -> bool {
 
 /// Whether a dotted name is in a standard-library module that the analyzed
 /// code does not define itself.
-fn is_stdlib_path(snap: &dyn SimEnv, full: &str) -> bool {
+pub(crate) fn is_stdlib_path(snap: &dyn SimEnv, full: &str) -> bool {
     let root = full.split('.').next().unwrap_or(full);
     super::stdlib_names::STDLIB_MODULES.contains(&root) && !snap.enums().has_module(root)
 }
@@ -25489,6 +25815,17 @@ const BUILTIN_FUNCTION_VALUES: &[&str] = &[
 
 /// Builtin types whose methods can be held in a value.
 const METHOD_TYPES: &[&str] = &["str", "list", "dict", "set", "frozenset", "tuple", "bytes"];
+
+/// Whether the call graph's `symbol` is a lambda of the analyzed code.
+fn is_lambda(symbol: &str) -> bool {
+    let last = symbol.rsplit('.').next();
+    last.is_some_and(|n| n.starts_with("<lambda"))
+}
+
+/// Whether the class `symbol` of a class line is the one code calls `name`.
+fn is_class(symbol: &str, name: &str) -> bool {
+    symbol == name || super::library::builtin_of(symbol) == Some(name)
+}
 
 /// Builtin types whose methods are held in a value only with their object.
 const HELD_TYPES: &[&str] = &["int", "float", "bool", "Pattern", "Match"];

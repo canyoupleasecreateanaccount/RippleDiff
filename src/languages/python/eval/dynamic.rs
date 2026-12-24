@@ -1,0 +1,206 @@
+//! Names a module binds in ways its statements do not show: through
+//! `globals()`, `exec`, `setattr` on a module or on `builtins`.
+
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::{self as ast, Expr, Stmt};
+
+use super::HashSet;
+use crate::languages::python::ParsedModule;
+
+/// What such code of a module binds.
+#[derive(Default)]
+pub(super) struct Dynamic {
+    /// Names written out (`globals()["name"] = value`).
+    pub names: HashSet<String>,
+    /// It may bind any name.
+    pub any: bool,
+    /// How many functions and classes the code looked at is in: `locals()`
+    /// and `vars()` are the module's names only outside them.
+    depth: usize,
+}
+
+/// See [`Dynamic`].
+pub(super) fn dynamic(module: &ParsedModule) -> Dynamic {
+    let mut d = Dynamic::default();
+    let words = [
+        "globals",
+        "exec",
+        "builtin",
+        "sys.modules",
+        "vars",
+        "locals",
+    ];
+    if words.iter().any(|w| module.text.contains(w)) {
+        d.visit_body(&module.ast.body);
+    }
+    d
+}
+
+/// Functions that only read the names they are given.
+const READERS: &[&str] = &[
+    "dict",
+    "eval",
+    "frozenset",
+    "len",
+    "list",
+    "print",
+    "repr",
+    "set",
+    "sorted",
+    "str",
+    "tuple",
+];
+
+fn is_name(e: &Expr, names: &[&str]) -> bool {
+    matches!(e, Expr::Name(n) if names.contains(&n.id.as_str()))
+}
+
+const BUILTINS: &[&str] = &["builtins", "__builtin__", "__builtins__"];
+
+impl Dynamic {
+    /// `globals()`, or `vars()` and `locals()` of the module.
+    fn is_namespace(&self, e: &Expr) -> bool {
+        let Expr::Call(c) = e else { return false };
+        c.arguments.is_empty()
+            && (is_name(&c.func, &["globals"])
+                || self.depth == 0 && is_name(&c.func, &["vars", "locals"]))
+    }
+
+    fn bind(&mut self, name: &Expr) {
+        match name {
+            Expr::StringLiteral(s) => {
+                self.names.insert(s.value.to_str().to_owned());
+            }
+            other => {
+                self.any = true;
+                self.visit_expr(other);
+            }
+        }
+    }
+
+    /// `e`, where what it is used for only reads the names it holds.
+    fn read(&mut self, e: &Expr) {
+        if !self.is_namespace(e) {
+            self.visit_expr(e);
+        }
+    }
+}
+
+impl<'a> Visitor<'a> for Dynamic {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        let (body, inner) = match stmt {
+            Stmt::FunctionDef(f) => {
+                for d in &f.decorator_list {
+                    self.visit_expr(&d.expression);
+                }
+                self.visit_parameters(&f.parameters);
+                (&f.body, true)
+            }
+            Stmt::ClassDef(c) => {
+                for d in &c.decorator_list {
+                    self.visit_expr(&d.expression);
+                }
+                if let Some(a) = &c.arguments {
+                    self.visit_arguments(a);
+                }
+                (&c.body, true)
+            }
+            _ => return walk_stmt(self, stmt),
+        };
+        self.depth += usize::from(inner);
+        self.visit_body(body);
+        self.depth -= usize::from(inner);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Lambda(l) => {
+                if let Some(p) = &l.parameters {
+                    self.visit_parameters(p);
+                }
+                self.depth += 1;
+                self.visit_expr(&l.body);
+                self.depth -= 1;
+            }
+            _ if self.is_namespace(expr) => self.any = true,
+            Expr::Subscript(s) if self.is_namespace(&s.value) => match s.ctx {
+                ast::ExprContext::Load => self.visit_expr(&s.slice),
+                _ => self.bind(&s.slice),
+            },
+            Expr::Subscript(s)
+                if !s.ctx.is_load()
+                    && matches!(s.value.as_ref(), Expr::Attribute(a) if a.attr.as_str() == "__dict__"
+                        && is_name(&a.value, BUILTINS)) =>
+            {
+                self.bind(&s.slice)
+            }
+            Expr::Attribute(a)
+                if self.is_namespace(&a.value)
+                    && matches!(
+                        a.attr.as_str(),
+                        "get" | "keys" | "values" | "items" | "copy" | "__contains__"
+                    ) => {}
+            Expr::Attribute(a) if !a.ctx.is_load() && is_name(&a.value, BUILTINS) => {
+                self.names.insert(a.attr.to_string());
+            }
+            Expr::Compare(c) => {
+                for e in &c.operands {
+                    self.read(e);
+                }
+            }
+            Expr::Dict(d) => {
+                for item in &d.items {
+                    match &item.key {
+                        Some(k) => {
+                            self.visit_expr(k);
+                            self.visit_expr(&item.value);
+                        }
+                        // `{**globals()}`: a copy.
+                        None => self.read(&item.value),
+                    }
+                }
+            }
+            Expr::Call(c) => {
+                let args = &c.arguments.args;
+                if is_name(&c.func, &["exec"]) {
+                    // With names of its own, those are what it binds.
+                    match args.get(1) {
+                        Some(e) if !self.is_namespace(e) => {}
+                        _ => self.any = true,
+                    }
+                    return;
+                }
+                if is_name(&c.func, &["setattr"])
+                    && let [of, name, value] = &args[..]
+                    && (is_name(of, BUILTINS) || is_modules_item(of))
+                {
+                    self.bind(name);
+                    self.visit_expr(value);
+                    return;
+                }
+                self.visit_expr(&c.func);
+                let reads = is_name(&c.func, READERS);
+                for e in args {
+                    match reads {
+                        true => self.read(e),
+                        false => self.visit_expr(e),
+                    }
+                }
+                for k in &c.arguments.keywords {
+                    match k.arg {
+                        None => self.read(&k.value),
+                        Some(_) => self.visit_expr(&k.value),
+                    }
+                }
+            }
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
+/// `sys.modules[...]`.
+fn is_modules_item(e: &Expr) -> bool {
+    let Expr::Subscript(s) = e else { return false };
+    matches!(s.value.as_ref(), Expr::Attribute(a)
+        if a.attr.as_str() == "modules" && is_name(&a.value, &["sys"]))
+}

@@ -3,8 +3,9 @@
 //! functions that read them; for a test, the checks it removed, added or
 //! gave another expected value, and the analyzed functions it calls.
 
+use crate::fast::HashMap;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{Expr, Stmt};
@@ -208,7 +209,7 @@ struct ReadIndex {
 impl ReadIndex {
     fn new(snap: &PythonSnapshot) -> Self {
         let mut functions = Vec::new();
-        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::default();
         for (symbol, callable) in &snap.callables {
             if callable.kind != NodeKind::Function {
                 continue;

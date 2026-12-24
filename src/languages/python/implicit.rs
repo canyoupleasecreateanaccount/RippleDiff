@@ -5,7 +5,7 @@
 //! decided here, for the flow of values (see `flow`) and for the search for
 //! references to an object (see `alias`).
 
-use std::collections::HashSet;
+use crate::fast::HashSet;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, ExprContext, Operator, Stmt, UnaryOp};

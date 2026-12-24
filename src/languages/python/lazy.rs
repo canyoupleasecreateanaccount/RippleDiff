@@ -20,10 +20,11 @@
 //! name.
 
 use super::{ParsedModule, enums};
+use crate::fast::HashMap;
 use ruff_python_ast::{
     BoolOp, CmpOp, Comprehension, Expr, ModModule, Operator, Pattern, Stmt, UnaryOp,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -325,7 +326,7 @@ fn imported_names(modules: &BTreeMap<String, ParsedModule>) -> BTreeMap<String, 
         let mut v = Uses {
             module: name,
             package: enums::is_package(m),
-            aliases: HashMap::new(),
+            aliases: HashMap::default(),
             attributes: Vec::new(),
             out: std::mem::take(&mut out),
         };
@@ -436,7 +437,7 @@ impl<'m> Reader<'m> {
                 let mut k = k.filter(|k| k.arg.as_ref().is_some_and(|a| a.id.as_str() == name));
                 k.next().map(|k| &k.value).or(c.arguments.args.get(i))
             };
-            let mut env = Env::new();
+            let mut env = Env::default();
             if let Some(e) = given(1, "submodules")
                 && let Some(items) = self.eval(e, &mut env, 0).items()
             {
@@ -474,7 +475,7 @@ impl<'m> Reader<'m> {
         let Some(p) = def.parameters.iter_non_variadic_params().next() else {
             return End::Stuck;
         };
-        let mut env = Env::new();
+        let mut env = Env::default();
         env.insert(p.name().id.to_string(), Value::str(name));
         self.block(&def.body, &mut env, 0)
     }
@@ -700,7 +701,7 @@ impl<'m> Reader<'m> {
             Some(Bound::Value(e)) => {
                 // `TABLE = {**TABLE, ...}`
                 self.known.insert(name, Value::Unknown);
-                match self.eval(e, &mut Env::new(), depth + 1) {
+                match self.eval(e, &mut Env::default(), depth + 1) {
                     v @ (Value::None | Value::Bool(_) | Value::Str(_)) => v,
                     v @ (Value::Items(_) | Value::Dict(_) | Value::Module(_)) => v,
                     _ => Value::Own(name.into()),

@@ -10,8 +10,9 @@
 //! values and pairs before spending any remaining budget on higher-order
 //! combinations.
 
+use crate::fast::{HashMap, HashSet};
 use crate::languages::python::watch::Tracked;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
@@ -158,11 +159,11 @@ impl Visitor<'_> for Literals {
     }
 }
 
-/// Name and attribute chains read in a function body, and calls with only
-/// literal arguments (`date(2024, 1, 1)`, `Decimal("0.2")`).
 /// A call with literal arguments: callee chain, positional and keyword values.
 type LiteralCall = (Vec<String>, Vec<Value>, Vec<(String, Value)>);
 
+/// Name and attribute chains read in a function body, and calls with only
+/// literal arguments (`date(2024, 1, 1)`, `Decimal("0.2")`).
 struct Names(Vec<Vec<String>>, Vec<LiteralCall>);
 
 impl Visitor<'_> for Names {
@@ -1737,6 +1738,32 @@ impl ObjectUse {
     }
 }
 
+/// Whether the call `c` calls the argument `is_it` accepts: `map(f, xs)`,
+/// `sorted(xs, key=f)`, `partial(f, 1)`, `Thread(target=f)`.
+fn calls_argument(c: &ast::ExprCall, is_it: &dyn Fn(&Expr) -> bool) -> bool {
+    let name = match c.func.as_ref() {
+        Expr::Name(n) => n.id.as_str(),
+        Expr::Attribute(a) => a.attr.id.as_str(),
+        _ => return false,
+    };
+    let at = match name {
+        "map" | "filter" | "reduce" | "partial" | "submit" | "to_thread" | "starmap"
+        | "run_sync" => Some(0),
+        "run_in_executor" => Some(1),
+        _ => None,
+    };
+    let keyword = match name {
+        "sorted" | "min" | "max" | "sort" | "groupby" => "key",
+        "Thread" | "Process" => "target",
+        _ => "",
+    };
+    at.and_then(|i| c.arguments.args.get(i)).is_some_and(is_it)
+        || c.arguments
+            .keywords
+            .iter()
+            .any(|k| k.arg.as_ref().is_some_and(|a| a.id.as_str() == keyword) && is_it(&k.value))
+}
+
 fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
     struct V<'a> {
         param: &'a str,
@@ -1780,6 +1807,7 @@ fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
             match expr {
                 Expr::Call(c) if is_param(c.func.as_ref()) => self.out.called = true,
                 Expr::Await(a) if is_param(a.value.as_ref()) => self.out.called = true,
+                Expr::Call(c) if calls_argument(c, &is_param) => self.out.called = true,
                 Expr::Call(c) => {
                     if let Some(a) = self.attr_of_param(c.func.as_ref())
                         && !self.out.deep.iter().any(|x| x == a)
@@ -1866,7 +1894,7 @@ fn calls_named(def: &StmtFunctionDef, last: &str) -> bool {
         c.borrow_mut()
             .entry(std::ptr::from_ref(def) as usize)
             .or_insert_with(|| {
-                let mut v = V(HashSet::new());
+                let mut v = V(HashSet::default());
                 v.visit_body(&def.body);
                 v.0
             })
@@ -3239,7 +3267,25 @@ fn explore_unguarded(
     SPENT.with(|s| s.set(0));
     let mut best = explore_rounds(before, after, entry, &options)?;
     call_returned_functions(before, after, &mut best, &options)?;
+    name_outside_changes(&mut best);
     Ok(best)
+}
+
+/// The cases left unknown only because the versions use outside code
+/// differently say so instead. While the rounds of an entry are compared
+/// they count as unknown: a round that settles them says more.
+fn name_outside_changes(e: &mut Exploration) {
+    for c in &mut e.cases {
+        if !c.outside_changed {
+            continue;
+        }
+        c.unknown = false;
+        c.unknown_reason = None;
+        c.external = true;
+        e.counts.unknown -= 1;
+        e.counts.outside_changed += 1;
+        e.counts.external += 1;
+    }
 }
 
 /// The rule that leaves a case unknown when both versions returned a
@@ -4042,6 +4088,13 @@ const MAX_UNKNOWN_STUBS: usize = 4;
 /// after the rounds (`call_returned_functions`), which settles such cases:
 /// every one of them counts.
 fn same_unknown_reason(cases: &[ExploreCase]) -> Option<String> {
+    /// The rule alone, without the names that differ in this case.
+    fn rule(reason: &str) -> &str {
+        [DIFFERENT_CALLS, DIFFERENT_VALUES, DIFFERENT_QUESTIONS]
+            .into_iter()
+            .find(|r| reason.starts_with(r))
+            .unwrap_or(reason)
+    }
     if cases.len() < EARLY_STOP_CASES || cases.iter().any(|c| !c.unknown || gives_functions(c)) {
         return None;
     }
@@ -4052,7 +4105,7 @@ fn same_unknown_reason(cases: &[ExploreCase]) -> Option<String> {
         let first = get(cases.first()?)?;
         cases.iter().all(|c| get(c) == Some(first)).then_some(first)
     }
-    one(cases, |c| c.unknown_reason.as_deref())
+    one(cases, |c| c.unknown_reason.as_deref().map(rule))
         .map(str::to_owned)
         .or_else(|| {
             one(cases, |c| c.before.reason.as_deref()).map(|r| format!("the old version: {r}"))
@@ -4594,12 +4647,21 @@ fn explore_round(
     let skipped = |reason: String| Exploration::skipped(entry, reason);
     // A method gets `self` from its class's constructor.
     let mut self_class: Option<String> = None;
+    // A method of an Enum class: its first parameter is a member.
+    let mut member_of: Option<Vec<Value>> = None;
     let mut skip_first = false;
     if before.is_method(entry) || after.is_method(entry) {
         match method_kind(after, entry).or_else(|| method_kind(before, entry)) {
             Some(MethodKind::Instance(class)) => {
                 self_class =
                     Some(concrete_receiver(&class, entry, &[after, before]).unwrap_or(class))
+            }
+            Some(MethodKind::Member(class)) => {
+                let members = members_in_both(&class, entry, [before, after]);
+                if members.is_empty() {
+                    return Ok(skipped(format!("no member of {class} is in both versions")));
+                }
+                member_of = Some(members);
             }
             Some(MethodKind::Static) => {}
             // `cls` is bound to the class by the evaluator.
@@ -4643,7 +4705,7 @@ fn explore_round(
                 .chain(p.kwonlyargs.iter())
             {
                 let name = pd.parameter.name.id.to_string();
-                let is_self = (self_class.is_some() || skip_first)
+                let is_self = (self_class.is_some() || member_of.is_some() || skip_first)
                     && p.posonlyargs
                         .iter()
                         .chain(p.args.iter())
@@ -4801,19 +4863,22 @@ fn explore_round(
     // `self` of a method: dataclass fields, or the constructor's parameters.
     // (parameter, class, constructor argument -> dimension index)
     let mut ctor_group: Option<CtorGroup> = None;
-    if let Some(class) = &self_class {
-        let self_name = [after, before]
-            .iter()
-            .find_map(|e| {
-                let (d, _, _) = e.function(entry)?;
-                let p = &d.parameters;
-                p.posonlyargs
-                    .iter()
-                    .chain(p.args.iter())
-                    .next()
-                    .map(|x| x.parameter.name.id.to_string())
-            })
-            .unwrap_or_else(|| "self".into());
+    let self_name = [after, before]
+        .iter()
+        .find_map(|e| {
+            let (d, _, _) = e.function(entry)?;
+            let p = &d.parameters;
+            p.posonlyargs
+                .iter()
+                .chain(p.args.iter())
+                .next()
+                .map(|x| x.parameter.name.id.to_string())
+        })
+        .unwrap_or_else(|| "self".into());
+    if let Some(mut members) = member_of {
+        members.truncate(MAX_VALUES_PER_INPUT);
+        dims.push((self_name, "input", members));
+    } else if let Some(class) = &self_class {
         let def = [after, before]
             .iter()
             .find_map(|e| e.enums().module_record(class).cloned());
@@ -5333,8 +5398,14 @@ fn explore_round(
     };
     // Calls whose result was unknown in an earlier round: the values they
     // return literally, then values for their return annotation.
-    let mut real_call: HashSet<usize> = HashSet::new();
-    for s in unknown_stubs {
+    let mut real_call: HashSet<usize> = HashSet::default();
+    // The clock and the machine, read by code the closure does not show
+    // (the constructor of `self`).
+    let read = |s: &&String| {
+        CLOCK_CALLS.contains(&s.as_str()) || ENVIRONMENT_CALLS.iter().any(|(n, _)| n == s)
+    };
+    clocks.extend(unknown_stubs.iter().filter(read).cloned());
+    for s in unknown_stubs.iter().filter(|s| !read(s)) {
         // A question about a value from outside the analyzed code: both
         // answers.
         if s.starts_with('?') && !fixed_stubs.contains_key(s) {
@@ -5505,10 +5576,10 @@ fn explore_round(
     // for outside code (see `known_split`), by input.
     type Outcome = (RunStatus, Option<String>, Option<String>);
     type Decided = (Vec<(String, bool)>, Vec<(String, bool)>, Outcome, Outcome);
-    let mut decided_alone: HashMap<String, Decided> = HashMap::new();
+    let mut decided_alone: HashMap<String, Decided> = HashMap::default();
     // The values, and pairs of values of two dimensions, the cases so far
     // were run with, and how many there are.
-    let mut tried: HashSet<(usize, usize, usize, usize)> = HashSet::new();
+    let mut tried: HashSet<(usize, usize, usize, usize)> = HashSet::default();
     let pairs: usize = (0..sizes.len())
         .flat_map(|a| (a..sizes.len()).map(move |b| (a, b)))
         .map(|(a, b)| {
@@ -5944,11 +6015,14 @@ fn explore_round(
         let unpaired_questions =
             replaced || renamed || questions_differ(&asked_before, &asked_after);
         // A side that finished past an unknown value it did not use, where
-        // the other side raises: that value may have raised too.
+        // the other side raises: that value may have raised too. Not so
+        // for calls of outside code that both made before their paths
+        // parted: an exception there would end both.
         let assumed = |r: &crate::model::SideRun| {
-            r.diagnostics
-                .iter()
-                .any(|d| d.contains("an exception there is not modeled"))
+            r.diagnostics.iter().any(|d| {
+                d.contains("an exception there is not modeled")
+                    && !(run.shared_calls && d.starts_with("a call outside the analyzed code"))
+            })
         };
         let unsure_error = (run.before.status == RunStatus::Error)
             != (run.after.status == RunStatus::Error)
@@ -6181,6 +6255,44 @@ fn explore_round(
         // reason says it.
         let side_unknown =
             |r: &crate::model::SideRun| matches!(r.status, RunStatus::Unknown | RunStatus::Absent);
+        // Both versions ran to the end, and what they use of the code
+        // outside the repository surely differs.
+        let outside_change = (unknown
+            && !(stub_guess || input_guess || both_reject)
+            && !side_unknown(&run.before)
+            && !side_unknown(&run.after))
+        .then(|| {
+            if unpaired_stubs {
+                // A stub may stand for a function of the analyzed code that
+                // the run could not follow: what it does is not known.
+                let own = |f: &String| before.function(f).is_some() || after.function(f).is_some();
+                (!used_before.symmetric_difference(&used_after).any(own))
+                    .then(|| outside_sides("calls", &used_before, &used_after))
+                    .flatten()
+            } else if unpaired_questions && (replaced || !renamed) {
+                outside_sides("decides on", &keys_before, &keys_after)
+            } else if unpaired_questions {
+                origins_before.iter().find_map(|(key, about)| {
+                    let other = origins_after.get(key).filter(|other| *other != about)?;
+                    let (b, a) = (
+                        about.difference(other).next()?,
+                        other.difference(about).next()?,
+                    );
+                    super::outside::differ(b, a).then(|| super::outside::difference(b, a))
+                })
+            } else if unsure_error {
+                run.lone_call.clone()
+            } else {
+                run.result.outside_change.clone()
+            }
+        })
+        .flatten()
+        .map(
+            |text| match after.module_of(entry).or_else(|| before.module_of(entry)) {
+                Some(module) => super::outside::within(&text, module),
+                None => text,
+            },
+        );
         let unknown_reason = (unknown && !side_unknown(&run.before) && !side_unknown(&run.after))
             .then(|| {
                 if stub_guess {
@@ -6190,11 +6302,19 @@ fn explore_round(
                 } else if both_reject {
                     "both versions fail on a generated value of the wrong kind, each in its own way"
                 } else if unpaired_stubs {
-                    "the versions call different functions outside the analyzed code, so generated stub values do not fit both"
+                    return format!("{DIFFERENT_CALLS} ({})", only_in_one(&used_before, &used_after));
                 } else if unpaired_questions && (replaced || renamed) {
-                    "the versions ask about different values from outside the analyzed code"
+                    let differ = if replaced {
+                        only_in_one(&keys_before, &keys_after)
+                    } else {
+                        renamed_question(&origins_before, &origins_after)
+                    };
+                    return format!("{DIFFERENT_VALUES} ({differ})");
                 } else if unpaired_questions {
-                    "the versions ask different questions about a value from outside the analyzed code"
+                    return format!(
+                        "{DIFFERENT_QUESTIONS} ({})",
+                        only_in_one(&keys_before, &keys_after)
+                    );
                 } else if unsure_error {
                     "only one version raises, and the other went past an unknown value that may have raised too"
                 } else {
@@ -6250,6 +6370,7 @@ fn explore_round(
             }
             None => (inputs, Vec::new(), field_values, stub_values),
         };
+        let difference = outside_change.clone().or(difference);
         let mut case = ExploreCase {
             inputs,
             then_call,
@@ -6265,6 +6386,7 @@ fn explore_round(
             unknown,
             unknown_reason,
             external,
+            outside_changed: outside_change.is_some(),
             difference,
             confidence: None,
             confidence_reason: None,
@@ -6289,8 +6411,13 @@ fn explore_round(
             && tried.len() >= pairs
             && let Some(reason) = same_unknown_reason(&cases)
         {
+            let how = if cases.iter().all(|c| c.outside_changed) {
+                "in all of them the versions use outside code differently".to_owned()
+            } else {
+                format!("all of them ended UNKNOWN for the same reason ({reason})")
+            };
             notes.push(format!(
-                "Explore stopped after {} cases: every pair of input values was in one of them and all of them ended UNKNOWN for the same reason ({reason})",
+                "Explore stopped after {} cases: every pair of input values was in one of them and {how}",
                 cases.len()
             ));
             break;
@@ -6466,6 +6593,11 @@ fn confidence(
             Confidence::Low,
             "an error of a value of the wrong kind, which a made-up input or stub value can cause",
         )
+    } else if run.by_set_order {
+        (
+            Confidence::Medium,
+            "the versions differ in one order of a set and agree in another; the order changes from one run of Python to the next",
+        )
     } else if case.error_changed && !case.output_changed && case.external {
         (
             Confidence::Low,
@@ -6504,7 +6636,15 @@ fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
         let builtin = ["'str'", "'list'", "'dict'", "'tuple'", "'set'"];
         builtin
             .iter()
-            .any(|t| reason.starts_with(&format!("AttributeError: {t} object has no attribute")))
+            .any(|t| {
+                reason.starts_with(&format!("AttributeError: {t} object has no attribute"))
+                    || reason.starts_with(&format!(
+                        "TypeError: {t} object does not support the context manager protocol"
+                    ))
+                    || reason.starts_with(&format!(
+                        "TypeError: {t} object does not support the asynchronous context manager protocol"
+                    ))
+            })
             || scalar.iter().any(|t| {
                 reason.starts_with(&format!("AttributeError: {t} object has no attribute"))
                     || [
@@ -6512,6 +6652,8 @@ fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
                         "is not subscriptable",
                         "is not callable",
                         "cannot be interpreted as an integer",
+                        "does not support the context manager protocol",
+                        "does not support the asynchronous context manager protocol",
                     ]
                     .iter()
                     .any(|tail| reason.starts_with(&format!("TypeError: {t} object {tail}")))
@@ -6706,19 +6848,69 @@ type CtorGroup = (String, String, Vec<(String, usize)>);
 pub enum MethodKind {
     /// Needs an instance of this class.
     Instance(String),
+    /// Needs a member of this Enum class.
+    Member(String),
     /// A static method: called like a function.
     Static,
     /// A classmethod: its first parameter is the class.
     Class,
 }
 
+/// The members of the Enum class `class`, or of the classes made from it
+/// when it has none (`class Base(Enum)` with methods alone), that both
+/// versions have and that use `entry`.
+fn members_in_both(class: &str, entry: &str, envs: [&dyn SimEnv; 2]) -> Vec<Value> {
+    let [before, after] = envs;
+    let index = after.enums();
+    let name = entry.rsplit('.').next().unwrap_or(entry);
+    let name = name.split('#').next().unwrap_or(name);
+    let uses = |c: &str| {
+        index.enum_line(c).contains(&class)
+            && index.find_method(c, name).is_none_or(|(symbol, _)| {
+                symbol
+                    .rsplit_once('.')
+                    .is_some_and(|(owner, _)| owner == class)
+            })
+    };
+    std::iter::once(class)
+        .chain(
+            index
+                .classes
+                .keys()
+                .map(String::as_str)
+                .filter(|c| *c != class && uses(c)),
+        )
+        .map(|c| {
+            let mut both = index.members(c);
+            both.retain(|m| match m {
+                Value::Enum(m) => before.enums().member(&m.class, &m.name).is_some(),
+                _ => false,
+            });
+            both
+        })
+        .find(|members| !members.is_empty())
+        .unwrap_or_default()
+}
+
 /// The kind of a method whose class the evaluator models; `None` for
-/// classmethods, properties and methods of classes it cannot model.
+/// methods of classes it cannot model. A property is run as the method it
+/// is.
 pub fn method_kind(env: &dyn SimEnv, symbol: &str) -> Option<MethodKind> {
     let (owner, name) = symbol.rsplit_once('.')?;
-    let def = env.enums().module_record(owner)?;
-    if def.opaque.is_some() {
+    let of_enum = env.enums().classes.contains_key(owner);
+    let def = match of_enum {
+        true => env.enums().body_of(owner)?,
+        false => env.enums().module_record(owner)?,
+    };
+    if def.opaque.is_some() && !of_enum {
         return None;
+    }
+    let instance = |owner: &str| match of_enum {
+        true => MethodKind::Member(owner.to_owned()),
+        false => MethodKind::Instance(owner.to_owned()),
+    };
+    if def.property_setters.values().any(|s| s == name) {
+        return Some(instance(owner));
     }
     // `f#2`: the class's when it is the last `def f` of the body.
     let name = match name.split_once('#') {
@@ -6727,9 +6919,11 @@ pub fn method_kind(env: &dyn SimEnv, symbol: &str) -> Option<MethodKind> {
         None => name,
     };
     match def.methods.get(name)?.as_str() {
+        // What makes the members, with values no input has.
+        _ if of_enum && matches!(name, "__new__" | "__init__" | "_generate_next_value_") => None,
         // Called with the class, like a class method.
         "staticmethod" if name == "__new__" => Some(MethodKind::Class),
-        "" | "decorated" => Some(MethodKind::Instance(owner.to_owned())),
+        "" | "decorated" | "property" | "cached_property" => Some(instance(owner)),
         "staticmethod" => Some(MethodKind::Static),
         "classmethod" => Some(MethodKind::Class),
         _ => None,
@@ -6840,6 +7034,83 @@ fn settled_values(
         .map(|v| (*v).clone())
         .collect();
     (settled, contradicting)
+}
+
+const DIFFERENT_CALLS: &str = "the versions call different functions outside the analyzed code, so generated stub values do not fit both";
+const DIFFERENT_VALUES: &str =
+    "the versions ask about different values from outside the analyzed code";
+const DIFFERENT_QUESTIONS: &str =
+    "the versions ask different questions about a value from outside the analyzed code";
+
+/// What only one version uses, for a reason: the first name of each side.
+fn only_in_one(before: &BTreeSet<String>, after: &BTreeSet<String>) -> String {
+    let first = |of: &BTreeSet<String>, other: &BTreeSet<String>| {
+        of.difference(other)
+            .next()
+            .map(|n| shortened(n.trim_start_matches('?')))
+    };
+    match (first(before, after), first(after, before)) {
+        (Some(b), Some(a)) => format!("{b} before the change, {a} after"),
+        (Some(b), None) => format!("{b} only before the change"),
+        (None, Some(a)) => format!("{a} only after the change"),
+        (None, None) => "in another order".into(),
+    }
+}
+
+/// What only one version uses of outside code, for a reader.
+fn outside_sides(how: &str, before: &BTreeSet<String>, after: &BTreeSet<String>) -> Option<String> {
+    let first = |of: &BTreeSet<String>, other: &BTreeSet<String>| {
+        let name = of.difference(other).next()?;
+        Some(name.trim_start_matches('?').to_owned())
+    };
+    use super::outside::{fit, sides};
+    Some(match (first(before, after), first(after, before)) {
+        (Some(b), Some(a)) => sides(how, &b, &a),
+        (Some(b), None) => format!("{how} {} only before the change", fit(&b)),
+        (None, Some(a)) => format!("{how} {} only after the change", fit(&a)),
+        (None, None) => return None,
+    })
+}
+
+/// A question both versions ask, about values of another origin in each.
+fn renamed_question(
+    before: &BTreeMap<String, BTreeSet<String>>,
+    after: &BTreeMap<String, BTreeSet<String>>,
+) -> String {
+    before
+        .iter()
+        .find_map(|(key, about)| {
+            let other = after.get(key).filter(|other| *other != about)?;
+            let key = shortened(key.trim_start_matches('?'));
+            // Named alike: a module-level value the versions compute from
+            // other code.
+            Some(
+                match (
+                    about.difference(other).next(),
+                    other.difference(about).next(),
+                ) {
+                    (Some(b), Some(a)) => {
+                        format!(
+                            "{key}: {} before the change, {} after",
+                            shortened(b),
+                            shortened(a)
+                        )
+                    }
+                    (Some(x), None) | (None, Some(x)) => format!("{key}: {}", shortened(x)),
+                    (None, None) => key,
+                },
+            )
+        })
+        .unwrap_or_else(|| "values of another origin".into())
+}
+
+fn shortened(name: &str) -> String {
+    const MOST: usize = 120;
+    if name.chars().count() <= MOST {
+        return name.to_owned();
+    }
+    let start: String = name.chars().take(MOST).collect();
+    format!("{start}...")
 }
 
 /// Whether the two versions asked different questions about one outside
@@ -7081,6 +7352,7 @@ mod tests {
             unknown: false,
             unknown_reason: None,
             external: false,
+            outside_changed: false,
             difference: None,
             confidence: None,
             confidence_reason: None,

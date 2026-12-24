@@ -11,7 +11,7 @@ import os
 import statistics
 import sys
 
-KEYS = ["same", "same_error", "output_changed", "branch_changed", "error_changed", "unknown", "external"]
+KEYS = ["same", "same_error", "output_changed", "branch_changed", "error_changed", "outside_changed", "unknown", "external"]
 sets = []
 for a in sys.argv[1:]:
     if a.startswith("--"):

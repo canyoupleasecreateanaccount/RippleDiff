@@ -21,6 +21,21 @@ pub struct DateTime {
     pub micro: u32,
 }
 
+/// `d.isoformat(sep, timespec)`; `None` for an unknown `timespec`.
+pub fn isoformat(d: &DateTime, sep: &str, timespec: &str) -> Option<String> {
+    let minutes = format!("{}{sep}{:02}:{:02}", d.date, d.hour, d.minute);
+    let seconds = format!("{minutes}:{:02}", d.second);
+    Some(match timespec {
+        "auto" if d.micro == 0 => seconds,
+        "auto" | "microseconds" => format!("{seconds}.{:06}", d.micro),
+        "milliseconds" => format!("{seconds}.{:03}", d.micro / 1000),
+        "seconds" => seconds,
+        "minutes" => minutes,
+        "hours" => format!("{}{sep}{:02}", d.date, d.hour),
+        _ => return None,
+    })
+}
+
 /// Normalized as in CPython: 0 <= seconds < 86400, 0 <= micro < 10^6.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimeDelta {

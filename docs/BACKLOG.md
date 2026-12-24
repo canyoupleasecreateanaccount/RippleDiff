@@ -71,6 +71,22 @@ complete report still leaves out (changelog, 0.9.0):
 
 ## From the work on UNKNOWN cases
 
+- When a case is given the value an outside call returns (a stub), a change
+  of what the versions pass to that call is not noticed: `level("u",
+  timeout=1)` and `level("u", timeout=2)` get the same made-up value, and
+  the case counts as the same. The call is changed code the reader sees in
+  the diff, but the case should say `outside_changed`.
+- Read wrongly: `@enum.member` on a function and `NAME =
+  functools.partial(...)` in the body of an Enum (3.13: not a member); a
+  mapping pattern (`case {"kind": k}`) on an object whose class is
+  registered with `Mapping`; `ABC.missing` and `Generic.missing` give a
+  value from outside, not an `AttributeError`.
+- Not computed: classes that derive from `tuple`, `list`, `dict` and
+  `bytes` with methods of their own, `locals()`, `singledispatch`,
+  `partial(int, base=2)`, `functools.update_wrapper` of outside code.
+
+## From the work on UNKNOWN cases
+
 150 pilot commits with many UNKNOWN cases went from 31,954 to 17,365 of
 them (changelog, 0.9.0). No single cause is large any more: most of
 what is left is by design (results that hold values from outside

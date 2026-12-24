@@ -1,0 +1,232 @@
+//! Classes of the standard library written in Python that classes of the
+//! analyzed code derive from: `collections.UserDict`, `UserList` and the
+//! abstract classes of `collections.abc` with the methods they give. The
+//! simulation runs their code (`library/*.py`) like analyzed code; the
+//! static analysis does not see it.
+
+use crate::fast::HashMap;
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use ruff_python_ast::{AnyNodeRef, StmtFunctionDef};
+
+use super::enums::{EnumIndex, RecordDef};
+use super::{ParsedModule, Scope, Side, index_defs, index_scopes, scope_root};
+
+/// The module of the abstract classes. `collections.abc.Mapping` as code
+/// names it stays a class outside: only a class derived from it has it.
+pub const ABSTRACT: &str = "_collections_abc";
+
+/// Its classes.
+const ABSTRACT_CLASSES: &[&str] = &[
+    "AsyncGenerator",
+    "AsyncIterable",
+    "AsyncIterator",
+    "Awaitable",
+    "ByteString",
+    "Callable",
+    "Collection",
+    "Container",
+    "Coroutine",
+    "Generator",
+    "Hashable",
+    "ItemsView",
+    "Iterable",
+    "Iterator",
+    "KeysView",
+    "Mapping",
+    "MappingView",
+    "MutableMapping",
+    "MutableSequence",
+    "MutableSet",
+    "Reversible",
+    "Sequence",
+    "Set",
+    "Sized",
+    "ValuesView",
+];
+
+/// Its classes that can be used as they are. Code may name `collections`,
+/// which stays a module outside but for them.
+const CLASSES: &[&str] = &["collections.UserDict", "collections.UserList"];
+const CONCRETE: &str = "_collections_user";
+
+/// The module of functions the simulation calls itself.
+const FUNCTIONS: &str = "_functions";
+
+/// `iter(function, sentinel)`.
+pub const ITER_UNTIL: &str = "_functions.iter_until";
+
+/// The class of `property(...)` as a value.
+pub const PROPERTY: &str = "_functions.property";
+
+/// The classes of `staticmethod(f)` and `classmethod(f)` as values.
+pub const STATICMETHOD: &str = "_functions.staticmethod";
+pub const CLASSMETHOD: &str = "_functions.classmethod";
+
+/// Those of what Python adds to the `__dict__` of a class.
+pub const GETSET: &str = "_functions.getset_descriptor";
+pub const ABC_DATA: &str = "_functions._abc_data";
+
+/// The builtin class whose objects `class` models.
+pub fn builtin_of(class: &str) -> Option<&'static str> {
+    match class {
+        PROPERTY => Some("property"),
+        STATICMETHOD => Some("staticmethod"),
+        CLASSMETHOD => Some("classmethod"),
+        GETSET => Some("getset_descriptor"),
+        ABC_DATA => Some("_abc_data"),
+        _ => None,
+    }
+}
+
+/// `functools.partial` of a class or an object.
+pub const PARTIAL: &str = "_functions.partial";
+
+struct Library {
+    modules: BTreeMap<String, ParsedModule>,
+    scopes: Vec<Scope>,
+    index: HashMap<String, usize>,
+    enums: EnumIndex,
+}
+
+static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
+    let mut modules = BTreeMap::new();
+    let (mut scopes, mut callables) = (Vec::new(), BTreeMap::new());
+    for (name, scope, text) in [
+        (
+            ABSTRACT,
+            ABSTRACT,
+            include_str!("library/_collections_abc.py"),
+        ),
+        (
+            CONCRETE,
+            "collections",
+            include_str!("library/_collections_user.py"),
+        ),
+        (FUNCTIONS, FUNCTIONS, include_str!("library/_functions.py")),
+    ] {
+        let parsed = ruff_python_parser::parse_module(text).expect("the library is valid Python");
+        let module = ParsedModule::new(format!("<{name}>"), text.to_owned(), parsed);
+        index_defs(
+            &module.ast.body,
+            scope,
+            &module,
+            name,
+            &mut Vec::new(),
+            &mut HashMap::default(),
+            &mut callables,
+            &mut scopes,
+            Side::After,
+        );
+        modules.insert(name.to_owned(), module);
+    }
+    let mut enums = EnumIndex::build_library(&modules);
+    for public in CLASSES {
+        let class = public.rsplit('.').next().unwrap_or(public);
+        let own = enums.records.remove(&format!("{CONCRETE}.{class}"));
+        enums.records.extend(own.map(|r| ((*public).to_owned(), r)));
+    }
+    Library {
+        enums,
+        index: index_scopes(&scopes),
+        modules,
+        scopes,
+    }
+});
+
+/// The class of the library a base class of the analyzed code names.
+pub fn base(full: &str) -> Option<String> {
+    let short = full
+        .strip_prefix("collections.abc.")
+        .or_else(|| full.strip_prefix("typing."))?;
+    let short = if short == "AbstractSet" { "Set" } else { short };
+    let known = full != "typing.Set" && ABSTRACT_CLASSES.contains(&short);
+    known.then(|| format!("{ABSTRACT}.{short}"))
+}
+
+/// The abstract class of the library a symbol is, without its module.
+pub fn abstract_class(symbol: &str) -> Option<&str> {
+    let short = symbol.strip_prefix(ABSTRACT)?.strip_prefix('.')?;
+    ABSTRACT_CLASSES.contains(&short).then_some(short)
+}
+
+/// Whether a symbol may be one of the library.
+fn holds(symbol: &str) -> bool {
+    ["_collections_abc.", "collections.User", "_functions."]
+        .iter()
+        .any(|start| symbol.starts_with(start))
+}
+
+pub fn record(symbol: &str) -> Option<&'static RecordDef> {
+    let class = CLASSES.contains(&symbol)
+        || builtin_of(symbol).is_some()
+        || symbol == PARTIAL
+        || abstract_class(symbol).is_some();
+    class.then(|| LIBRARY.enums.module_record(symbol)).flatten()
+}
+
+/// The index of the names in a module of the library.
+pub fn names_of(module: &str) -> Option<&'static EnumIndex> {
+    matches!(module, ABSTRACT | CONCRETE | FUNCTIONS).then(|| &LIBRARY.enums)
+}
+
+pub fn function(
+    symbol: &str,
+) -> Option<(
+    &'static StmtFunctionDef,
+    AnyNodeRef<'static>,
+    &'static ParsedModule,
+)> {
+    let library = holds(symbol).then(|| &*LIBRARY)?;
+    let scope = &library.scopes[*library.index.get(symbol)?];
+    let module = library.modules.get(&scope.module)?;
+    match scope_root(&module.ast, scope)? {
+        root @ AnyNodeRef::StmtFunctionDef(def) => Some((def, root, module)),
+        _ => None,
+    }
+}
+
+pub fn is_method(symbol: &str) -> bool {
+    let of_module = symbol.starts_with("_functions.") && symbol.matches('.').count() == 1;
+    !of_module && function(symbol).is_some()
+}
+
+pub fn module_of(symbol: &str) -> Option<&'static str> {
+    let library = holds(symbol).then(|| &*LIBRARY)?;
+    let scope = &library.scopes[*library.index.get(symbol)?];
+    Some(&scope.module)
+}
+
+pub fn module(name: &str) -> Option<&'static ParsedModule> {
+    matches!(name, ABSTRACT | CONCRETE | FUNCTIONS).then(|| LIBRARY.modules.get(name))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_library_has_its_classes() {
+        for c in ABSTRACT_CLASSES {
+            let symbol = format!("{ABSTRACT}.{c}");
+            let r = record(&symbol).unwrap_or_else(|| panic!("{symbol}"));
+            assert!(r.opaque.is_none() && r.mro, "{symbol}: {:?}", r.opaque);
+            assert_eq!(base(&format!("collections.abc.{c}")), Some(symbol));
+        }
+        for c in CLASSES {
+            let r = record(c).unwrap_or_else(|| panic!("{c}"));
+            assert!(r.opaque.is_none() && r.mro, "{c}: {:?}", r.opaque);
+            assert!(is_method(&format!("{c}.__init__")));
+        }
+        assert_eq!(
+            LIBRARY.enums.records.len(),
+            ABSTRACT_CLASSES.len() + CLASSES.len() + 6
+        );
+        assert!(record(PROPERTY).is_some_and(|r| r.opaque.is_none()));
+        assert!(record("collections.abc.Mapping").is_none());
+        assert_eq!(base("typing.Set"), None);
+        assert_eq!(base("collections.abc.Buffer"), None);
+        assert!(function(ITER_UNTIL).is_some() && !is_method(ITER_UNTIL));
+    }
+}

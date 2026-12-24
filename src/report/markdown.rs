@@ -389,13 +389,18 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                 }
                 let _ = writeln!(
                     out,
-                    "  - {}: output changed in {}, branch changed in {}, errors changed in {}, same exception type in {}, unchanged in {}, unknown {} of {}{}",
+                    "  - {}: output changed in {}, branch changed in {}, errors changed in {}, same exception type in {}, unchanged in {}, {}unknown {} of {}{}",
                     code(&e.entry),
                     c.output_changed,
                     c.branch_changed,
                     c.error_changed,
                     c.same_error,
                     c.same,
+                    if c.outside_changed > 0 {
+                        format!("outside code used differently in {}, ", c.outside_changed)
+                    } else {
+                        String::new()
+                    },
                     c.unknown,
                     e.cases.len(),
                     if c.external > 0 {
@@ -407,6 +412,9 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                         String::new()
                     }
                 );
+                for (what, n) in super::prompt::outside_changes(&e.cases, MAX_NAMES) {
+                    let _ = writeln!(out, "    - {} ({n} case(s))", code(&what));
+                }
                 let levels = super::prompt::confidence_counts(&e.cases);
                 if !levels.is_empty() {
                     let _ = writeln!(out, "    - changed output or error by confidence: {levels}");

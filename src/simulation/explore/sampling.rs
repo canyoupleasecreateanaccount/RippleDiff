@@ -1,7 +1,7 @@
 //! Bounded, deterministic coverage of value combinations.
 
+use crate::fast::HashSet;
 use std::cmp::Reverse;
-use std::collections::HashSet;
 
 // The cost of scoring a row increases quadratically with the number of axes.
 // Wider grids still visit every value when the budget allows it.

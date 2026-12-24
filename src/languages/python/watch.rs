@@ -10,8 +10,8 @@
 //! as unknown, since Python would not have changed them yet. Variables of
 //! the functions around it (closure cells) count as attributes.
 
+use crate::fast::{HashMap, HashSet};
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::{Rc, Weak};
 
@@ -24,7 +24,7 @@ thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static WATCHES: RefCell<Watches> = RefCell::new(Watches::default());
     /// Why the state of each poisoned container is unknown (by serial).
-    static POISON: RefCell<HashMap<u64, Rc<str>>> = RefCell::new(HashMap::new());
+    static POISON: RefCell<HashMap<u64, Rc<str>>> = RefCell::new(HashMap::default());
     /// The first read of a poisoned container in this run, if any.
     static HIT: RefCell<Option<Rc<str>>> = const { RefCell::new(None) };
     static HIT_ANY: Cell<bool> = const { Cell::new(false) };
@@ -372,10 +372,10 @@ pub fn start(symbol: &str) -> u64 {
             start,
             running: true,
             symbol: symbol.to_owned(),
-            reads: HashSet::new(),
+            reads: HashSet::default(),
             attrs: Vec::new(),
             conflict: None,
-            yielded: HashSet::new(),
+            yielded: HashSet::default(),
             generator: None,
         });
         id

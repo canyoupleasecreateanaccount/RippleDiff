@@ -153,7 +153,7 @@ pub fn call_changes(
 ) -> Vec<crate::model::CallChange> {
     use crate::model::{CallChange, EdgeKind, SnapshotGraph};
     let relations = |g: &SnapshotGraph| -> BTreeSet<(String, String)> {
-        let symbol: std::collections::HashMap<&str, &str> = g
+        let symbol: crate::fast::HashMap<&str, &str> = g
             .nodes
             .iter()
             .map(|n| (n.id.as_str(), n.symbol.as_str()))

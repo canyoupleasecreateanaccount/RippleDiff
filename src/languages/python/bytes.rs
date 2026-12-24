@@ -401,6 +401,7 @@ pub fn construct(args: &[Value], kwargs: &[(String, Value)]) -> Flow {
         ([Value::Str(_)], []) => raise("TypeError", "string argument without an encoding"),
         ([Value::Str(s), rest @ ..], kw) => encode(s, rest, kw),
         ([Value::Bytes(b)], []) => Flow::Value(Value::Bytes(b.clone())),
+        ([x], []) if let Some(b) = super::value::byte_view(x) => Flow::Value(Value::Bytes(b)),
         ([Value::Int(n)], []) if *n < 0 => raise("ValueError", "negative count"),
         ([Value::Int(n)], []) if *n as usize > MAX_STR_LEN => too_long(),
         ([Value::Int(n)], []) => ok(&vec![0; *n as usize]),
@@ -821,7 +822,8 @@ pub fn method(b: &[u8], name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 let items = super::value::iterate(items)?;
                 let mut out = Vec::new();
                 for (i, item) in items.iter().enumerate() {
-                    let Value::Bytes(x) = item else {
+                    let view = super::value::byte_view(item).map(Value::Bytes);
+                    let Value::Bytes(x) = view.as_ref().unwrap_or(item) else {
                         return Err(raise(
                             "TypeError",
                             &format!(

@@ -16,6 +16,7 @@
 pub mod explore;
 mod funcs;
 mod guard;
+mod outside;
 
 use crate::fast::HashMap;
 use crate::languages::python::watch::Tracked;
@@ -137,6 +138,8 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
                     name: name.to_owned(),
                     kind: EnumKind::Plain,
                     mixin: false,
+                    flag: false,
+                    custom: false,
                     value: None,
                 }))),
                 _ => Err(InputError(format!("{what}: enum member must be a full symbol like \"pkg.module.Color.RED\"")).into()),
@@ -659,6 +662,8 @@ struct SideOutcome {
     result: Option<Result<Val, String>>,
     /// See [`eval::RunResult::external_log`].
     external_log: Option<Vec<Value>>,
+    /// See [`eval::RunResult::unlogged_calls`].
+    unlogged_calls: bool,
     /// The dicts, lists, sets and objects given as inputs, as the run left
     /// them (`None`: what is in one is not known).
     args_after: Vec<(String, Option<Value>)>,
@@ -666,6 +671,9 @@ struct SideOutcome {
     /// in `args_after` whose state was known, as the run started (`None`:
     /// their state was not known then).
     built_before: Vec<(String, Option<Value>)>,
+    /// See [`eval::RunResult::module_state`]; `None`: what is in one is not
+    /// known.
+    module_state: funcs::State,
 }
 
 impl SideOutcome {
@@ -693,8 +701,10 @@ impl SideOutcome {
             entered: BTreeMap::new(),
             result: Some(Ok(None)),
             external_log: None,
+            unlogged_calls: false,
             args_after: Vec::new(),
             built_before: Vec::new(),
+            module_state: Default::default(),
         }
     }
 }
@@ -779,8 +789,10 @@ fn run_side_unguarded(
             entered: BTreeMap::new(),
             result: None,
             external_log: None,
+            unlogged_calls: false,
             args_after: Vec::new(),
             built_before: Vec::new(),
+            module_state: Default::default(),
         });
     };
     let p = &def.parameters;
@@ -792,7 +804,7 @@ fn run_side_unguarded(
         .rsplit_once('.')
         .filter(|(owner, name)| {
             snap.enums()
-                .module_record(owner)
+                .body_of(owner)
                 .is_some_and(|r| r.takes_class(name))
         })
         .and_then(|_| p.posonlyargs.iter().chain(p.args.iter()).next())
@@ -818,7 +830,7 @@ fn run_side_unguarded(
             None => match pd.default.as_deref().map(eval::literal_default) {
                 Some(Some(v)) => (Some(v), eval::Provenance::Default, None),
                 Some(None) => {
-                    diagnostics.push(format!("parameter '{name}' has a non-literal default, which is not evaluated; supply an input"));
+                    diagnostics.push(format!("parameter '{name}' has a default that is not a literal: the value it has once its module is imported"));
                     (
                         None,
                         eval::Provenance::Default,
@@ -983,15 +995,19 @@ fn run_side_unguarded(
         .map(|(n, v, start)| ((n.clone(), v), (n, start)))
         .unzip();
     built_before.extend(given_before);
+    let known = |v: &Value| {
+        crate::languages::python::value::poisoned_in(v).is_none()
+            && crate::languages::python::value::measure(v, eval::TRACE_VALUE_ITEMS).is_ok()
+            && !crate::languages::python::value::holds_unknown_attr(v)
+    };
     let args_after: Vec<(String, Option<Value>)> = given
         .into_iter()
         .chain(built)
-        .map(|(n, v)| {
-            let known = crate::languages::python::value::poisoned_in(&v).is_none()
-                && crate::languages::python::value::measure(&v, eval::TRACE_VALUE_ITEMS).is_ok()
-                && !crate::languages::python::value::holds_unknown_attr(&v);
-            (n, known.then_some(v))
-        })
+        .map(|(n, v)| (n, known(&v).then_some(v)))
+        .collect();
+    let module_state: funcs::State = std::mem::take(&mut out.module_state)
+        .into_iter()
+        .map(|(n, v)| (n, v.filter(|v| known(v))))
         .collect();
     crate::languages::python::value::begin_run();
     diagnostics.extend(out.notes.iter().cloned());
@@ -1156,8 +1172,10 @@ fn run_side_unguarded(
         entered: out.entered,
         result: Some(raw_result),
         external_log: out.external_log,
+        unlogged_calls: out.unlogged_calls,
         args_after,
         built_before,
+        module_state,
     })
 }
 
@@ -1526,12 +1544,88 @@ pub(crate) fn run_summary(
     run_with(spec, before, after, Detail::Summary)
 }
 
+/// New code runs alone: both sides are the same version with the same
+/// inputs, so its one run is both.
+fn runs_alone(spec: &ScenarioSpec, before: &dyn SimEnv, after: &dyn SimEnv) -> bool {
+    std::ptr::addr_eq(before as *const dyn SimEnv, after as *const dyn SimEnv)
+        && spec.inputs_before == spec.inputs_after
+        && spec.stubs_before == spec.stubs_after
+}
+
+/// Runs the case; one that iterates over a set whose order Python draws for
+/// each process runs in several orders, the same one for both versions. What
+/// it reports holds for all of them, or is the difference one of them shows.
 fn run_with(
     spec: &ScenarioSpec,
     before: &dyn SimEnv,
     after: &dyn SimEnv,
     detail: Detail,
 ) -> Result<ScenarioRun> {
+    use crate::languages::python::value::{SET_ORDERS, begin_set_order, set_order_used};
+    begin_set_order(Some(0));
+    let mut run = run_in_order(spec, before, after, detail)?;
+    if !set_order_used() {
+        return Ok(run);
+    }
+    if !runs_alone(spec, before, after) {
+        for order in 1..SET_ORDERS {
+            begin_set_order(Some(order));
+            let mut other = run_in_order(spec, before, after, detail)?;
+            let steps = (
+                run.before.steps + other.before.steps,
+                run.after.steps + other.after.steps,
+            );
+            if difference_shown(&other) > difference_shown(&run) {
+                other.by_set_order = difference_shown(&run) == 0;
+                run = other;
+            }
+            (run.before.steps, run.after.steps) = steps;
+        }
+    }
+    let note = if run.by_set_order {
+        "the order of a set changes from one run of Python to the next: this result is for one order, and the versions agree in another"
+    } else {
+        "the order of a set changes from one run of Python to the next: the case ran in several orders"
+    };
+    for side in [&mut run.before, &mut run.after] {
+        side.diagnostics.push(note.to_owned());
+    }
+    Ok(run)
+}
+
+/// How much a run says against "the versions behave the same": 0 when they
+/// do, then another branch, an outcome that is not known, another outcome.
+fn difference_shown(run: &ScenarioRun) -> u8 {
+    let exc = |r: &SideRun| {
+        r.reason
+            .as_deref()
+            .map(|s| s.split(':').next().unwrap_or(s).to_owned())
+    };
+    let (b, a) = (&run.before, &run.after);
+    match (b.status, a.status) {
+        (RunStatus::Value, RunStatus::Value) => match run.result.comparison {
+            Comparison3::Different => return 3,
+            Comparison3::NotComparable => return 2,
+            Comparison3::Same => {}
+        },
+        (RunStatus::Error, RunStatus::Error) if exc(b) == exc(a) => {}
+        (RunStatus::Value | RunStatus::Error, RunStatus::Value | RunStatus::Error) => return 3,
+        _ => return 2,
+    }
+    let split = run.comparisons.iter().any(|c| {
+        (c.kind == NodeKind::Condition && c.comparison == Comparison3::Different)
+            || c.status_changed
+    });
+    u8::from(split)
+}
+
+fn run_in_order(
+    spec: &ScenarioSpec,
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    detail: Detail,
+) -> Result<ScenarioRun> {
+    crate::languages::python::value::begin_case();
     let b = run_side(
         spec,
         before,
@@ -1539,12 +1633,7 @@ fn run_with(
         &spec.stubs_before,
         detail,
     )?;
-    // New code runs alone: both sides are the same version with the same
-    // inputs, so its one run is both.
-    let alone = std::ptr::addr_eq(before as *const dyn SimEnv, after as *const dyn SimEnv)
-        && spec.inputs_before == spec.inputs_after
-        && spec.stubs_before == spec.stubs_after;
-    let a = if alone {
+    let a = if runs_alone(spec, before, after) {
         b.clone()
     } else {
         run_side(spec, after, &spec.inputs_after, &spec.stubs_after, detail)?
@@ -1737,23 +1826,40 @@ fn paired(
     let (mut rc, rs) = compare(result_state(&b.result), result_state(&a.result));
     let mut not_comparable: Option<String> = None;
     let mut cause = None;
+    let mut outside_change = None;
+    let states = (&b.module_state, &a.module_state);
+    // New code runs alone: its one run stands on both sides, whatever its
+    // result holds.
+    let alone = runs_alone(spec, before, after);
+    if alone && matches!(b.result, Some(Ok(Some(_)))) {
+        rc = Comparison3::Same;
+    }
     // Results holding functions: the same when the code they run is
     // unchanged and what they captured is equal.
     if rc == Comparison3::NotComparable
         && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
         && (holds_function(x) || holds_function(y))
     {
-        match funcs::same_behavior(x, y, before, after) {
+        match funcs::same_behavior(x, y, before, after, states) {
             Ok(true) => rc = Comparison3::Same,
             Ok(false) => rc = Comparison3::Different,
-            Err(why) => cause = why,
+            Err(why) => (cause, outside_change) = (why.cause, why.outside),
         }
+    }
+    // Plain data around values from outside that may differ: where they
+    // surely come from other calls, that is what the change does.
+    else if rc == Comparison3::NotComparable
+        && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
+        && let Err(why) = funcs::same_behavior(x, y, before, after, states)
+    {
+        outside_change = why.outside;
     }
     // A result that holds a value from outside the analyzed code depends
     // on what the run did outside before: the two versions' values are
     // the same only when both made the same outside calls and reads in
     // the same order.
     if rc == Comparison3::Same
+        && !alone
         && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
         && (crate::languages::python::value::holds_external(x)
             || crate::languages::python::value::holds_external(y))
@@ -1764,11 +1870,13 @@ fn paired(
             y,
             before,
             after,
+            states,
         )
     {
         rc = Comparison3::NotComparable;
         let why = "the returned values hold values from outside the analyzed code, and the versions made different outside calls before returning them";
-        not_comparable = Some(match calls {
+        outside_change = calls.outside;
+        not_comparable = Some(match calls.cause {
             Some(calls) => format!("{why} ({calls})"),
             None => why.to_owned(),
         });
@@ -1954,6 +2062,23 @@ fn paired(
             "limits": {"max_depth": spec.limits.max_depth, "max_steps": spec.limits.max_steps},
         }))?)
     };
+    // Where only one version raises: the calls the other made.
+    let lone = match (&b.result, &a.result) {
+        (Some(Ok(_)), Some(Err(_))) => Some((&b, &a, true)),
+        (Some(Err(_)), Some(Ok(_))) => Some((&a, &b, false)),
+        _ => None,
+    };
+    let (shared_calls, lone_call) = match lone {
+        Some((r, _, _)) if r.unlogged_calls => (false, None),
+        Some((r, e, first)) => {
+            let (r, e) = (r.external_log.as_deref(), e.external_log.as_deref());
+            match funcs::calls_shared(r, e, before, after, states, first) {
+                Ok(()) => (true, None),
+                Err(call) => (false, call),
+            }
+        }
+        None => (false, None),
+    };
     Ok(ScenarioRun {
         scenario_id: spec.id.clone(),
         entry: spec.entry.clone(),
@@ -1964,9 +2089,13 @@ fn paired(
             comparison: rc,
             status_changed: rs,
             not_comparable,
+            outside_change,
         },
         comparisons,
         assumptions,
+        by_set_order: false,
+        shared_calls,
+        lone_call,
     })
 }
 

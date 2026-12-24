@@ -265,3 +265,66 @@ class Report:
 def up(n):
     s = Store()
     return Report([s.save]).go(n)
+=== module-lambda: f6 main
+G1 = {'v': predict(1)}
+G2 = lambda: G1
+def f6(a5):
+    c8 = G2()
+    return c8['v']
+def main():
+    return f6(1)
+=== module-lambda-local-class: f6 main
+G1 = {'v': predict(1)}
+G2 = lambda: G1
+def f6(a5):
+    c8 = G2()
+    class K10:
+        def __init__(self, t11):
+            self.t11 = t11
+    return c8['v']
+def main():
+    return f6(1)
+=== module-lambda-partial: f3 f6 main
+import functools
+G1 = {'v': predict(1)}
+G2 = lambda: G1
+def f3():
+    return G1['v']
+def f6(a5):
+    c8 = G2()
+    return c8['v']
+def main():
+    return functools.partial(f6, {'v': 0, 'w': 1})()
+=== class-lambda: f6 main
+class K:
+    get = lambda self: G1
+G1 = {'v': predict(1)}
+def f6(k: K):
+    c8 = k.get()
+    return c8['v']
+def main():
+    return f6(K())
+=== lambda-in-dict: f6 main
+G1 = {'v': predict(1)}
+R = {'a': lambda: G1}
+def f6(a5):
+    c8 = R['a']()
+    return c8['v']
+def main():
+    return f6(1)
+=== module-lambda-item: f6 main
+G1 = {'v': predict(1)}
+G2 = lambda k: G1[k]
+def f6(a5):
+    c8 = G2('v')
+    return c8
+def main():
+    return f6(1)
+=== module-lambda-list: f6 main
+G1 = {'v': predict(1)}
+G2 = lambda k: [G1]
+def f6(a5):
+    for x in G2('v'):
+        return x['v']
+def main():
+    return f6(1)

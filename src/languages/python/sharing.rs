@@ -13,7 +13,7 @@
 //! attribute of it, and so on. Only the syntax is read, so the answer is
 //! conservative: any doubt lowers the depth.
 
-use std::collections::{HashMap, HashSet};
+use crate::fast::{HashMap, HashSet};
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, ExprContext, Operator, Stmt, StmtFunctionDef};
@@ -133,15 +133,15 @@ impl Scope {
         Scope {
             kind: Kind::Module,
             id: 0,
-            locals: HashSet::new(),
-            globals: HashSet::new(),
-            nonlocals: HashSet::new(),
+            locals: HashSet::default(),
+            globals: HashSet::default(),
+            nonlocals: HashSet::default(),
         }
     }
 
     fn function(def: &StmtFunctionDef) -> Scope {
-        let mut globals = HashSet::new();
-        let mut nonlocals = HashSet::new();
+        let mut globals = HashSet::default();
+        let mut nonlocals = HashSet::default();
         declared(&def.body, &mut globals, &mut nonlocals);
         Scope {
             kind: Kind::Function,
@@ -153,7 +153,7 @@ impl Scope {
     }
 
     fn class(c: &ruff_python_ast::StmtClassDef) -> Scope {
-        let mut locals = HashSet::new();
+        let mut locals = HashSet::default();
         for s in &c.body {
             match s {
                 Stmt::Assign(a) => {
@@ -176,8 +176,8 @@ impl Scope {
             kind: Kind::Class,
             id: c.range().start().to_u32() + 1,
             locals,
-            globals: HashSet::new(),
-            nonlocals: HashSet::new(),
+            globals: HashSet::default(),
+            nonlocals: HashSet::default(),
         }
     }
 }
@@ -568,7 +568,7 @@ impl Scan {
         Scan {
             scopes: Vec::new(),
             target,
-            aliases: HashMap::new(),
+            aliases: HashMap::default(),
             grew: false,
             record: false,
             loop_target: None,
@@ -776,7 +776,7 @@ impl Scan {
             }
             e => vec![e],
         };
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         names_in(target, &mut names);
         for n in &names {
             for s in &sources {

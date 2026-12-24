@@ -1,5 +1,5 @@
-//! Hash maps for the evaluator, which looks names up on every step: the
-//! standard hasher took a tenth of the time Explore ran. Seeded per process,
+//! Hash maps for the evaluator and the static phase, which look names up on
+//! every step: the standard hasher took a tenth of the time Explore ran. Seeded per process,
 //! as the names come from the analyzed code; nothing may depend on their
 //! iteration order.
 

@@ -24,6 +24,7 @@ mod kinds;
 #[cfg(feature = "cli")]
 mod lazy;
 pub mod level;
+pub mod library;
 pub mod mutation;
 pub mod names;
 mod on_classes;
@@ -36,7 +37,8 @@ pub mod unicode;
 pub mod value;
 pub mod watch;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::fast::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "cli")]
 use std::ffi::OsString;
 #[cfg(feature = "cli")]
@@ -337,7 +339,7 @@ fn index_defs(
                 // A version check (`if PY2:`, `if sys.version_info[0] == 2:`)
                 // is decided statically: only the branch Python 3 runs
                 // defines anything.
-                let blocks: Vec<&[Stmt]> = match taken_branch(s, &module.ast.body) {
+                let blocks: Vec<&[Stmt]> = match taken_branch(s, &module.ast.body, AnyPython) {
                     Some(Some(b)) => vec![b],
                     Some(None) => Vec::new(),
                     None => std::iter::once(s.body.as_slice())
@@ -479,11 +481,76 @@ fn index_nested(
 /// import there is from the standard library or relative to the package.
 /// Other statements are kept as they are.
 pub fn effective_body(body: &[Stmt]) -> Vec<&Stmt> {
-    fn walk<'a>(stmts: &'a [Stmt], module: &'a [Stmt], out: &mut Vec<&'a Stmt>) {
+    statements_run(body, body, AnyPython)
+}
+
+/// The statements of the body of `c` that run when `module`, which has it,
+/// is imported by the Python the evaluator follows.
+fn class_statements<'a>(c: &'a ruff_python_ast::StmtClassDef, module: &'a [Stmt]) -> Vec<&'a Stmt> {
+    statements_run(&c.body, module, Simulated)
+}
+
+/// The functions `index_defs` finds in the scope of `body`, in its order:
+/// those with the same name get `#2`, `#3`, ... in their symbols.
+fn defs_in_order<'a>(
+    body: &'a [Stmt],
+    module: &[Stmt],
+    out: &mut Vec<&'a ruff_python_ast::StmtFunctionDef>,
+) {
+    for stmt in body {
+        match stmt {
+            Stmt::FunctionDef(f) if !is_overload_stub(f, module) => out.push(f),
+            Stmt::If(s) => match taken_branch(s, module, AnyPython) {
+                Some(b) => defs_in_order(b.unwrap_or_default(), module, out),
+                None => {
+                    defs_in_order(&s.body, module, out);
+                    for c in &s.elif_else_clauses {
+                        defs_in_order(&c.body, module, out);
+                    }
+                }
+            },
+            Stmt::Try(s) => {
+                for b in [&s.body, &s.orelse, &s.finalbody] {
+                    defs_in_order(b, module, out);
+                }
+                for h in &s.handlers {
+                    let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
+                    defs_in_order(&h.body, module, out);
+                }
+            }
+            Stmt::With(s) => defs_in_order(&s.body, module, out),
+            Stmt::For(s) => {
+                defs_in_order(&s.body, module, out);
+                defs_in_order(&s.orelse, module, out);
+            }
+            Stmt::While(s) => {
+                defs_in_order(&s.body, module, out);
+                defs_in_order(&s.orelse, module, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The Python a version check is decided for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForPython {
+    /// 3.8 and every later one: decided when it is the same for all.
+    AnyPython,
+    /// The one the evaluator follows, `SIMULATED_MINOR`.
+    Simulated,
+}
+use ForPython::{AnyPython, Simulated};
+
+/// The evaluator follows CPython 3.13.
+const SIMULATED_MINOR: i64 = 13;
+
+fn statements_run<'a>(body: &'a [Stmt], module: &'a [Stmt], python: ForPython) -> Vec<&'a Stmt> {
+    fn walk<'a>(stmts: &'a [Stmt], module: &'a [Stmt], python: ForPython, out: &mut Vec<&'a Stmt>) {
         for stmt in stmts {
             match stmt {
-                Stmt::If(s) => match taken_branch(s, module) {
-                    Some(Some(b)) => walk(b, module, out),
+                Stmt::If(s) => match taken_branch(s, module, python) {
+                    Some(Some(b)) => walk(b, module, python, out),
                     Some(None) => {}
                     None => out.push(stmt),
                 },
@@ -491,27 +558,27 @@ pub fn effective_body(body: &[Stmt]) -> Vec<&Stmt> {
                 // the name is not a Python 3 builtin, so the handler runs.
                 Stmt::Try(t) if py2_name_guard(t) => {
                     let ruff_python_ast::ExceptHandler::ExceptHandler(h) = &t.handlers[0];
-                    walk(&h.body, module, out);
-                    walk(&t.finalbody, module, out);
+                    walk(&h.body, module, python, out);
+                    walk(&t.finalbody, module, python, out);
                 }
                 // `try: socket_map` / `except NameError: socket_map = {}`:
                 // nothing before binds the name, so the handler runs.
                 Stmt::Try(t) if unbound_name_probe(t, out, module) => {
                     let ruff_python_ast::ExceptHandler::ExceptHandler(h) = &t.handlers[0];
-                    walk(&h.body, module, out);
-                    walk(&t.finalbody, module, out);
+                    walk(&h.body, module, python, out);
+                    walk(&t.finalbody, module, python, out);
                 }
                 Stmt::Try(t) if import_guard_succeeds(t, module) => {
-                    walk(&t.body, module, out);
-                    walk(&t.orelse, module, out);
-                    walk(&t.finalbody, module, out);
+                    walk(&t.body, module, python, out);
+                    walk(&t.orelse, module, python, out);
+                    walk(&t.finalbody, module, python, out);
                 }
                 _ => out.push(stmt),
             }
         }
     }
     let mut out = Vec::new();
-    walk(body, body, &mut out);
+    walk(body, module, python, &mut out);
     out
 }
 
@@ -731,7 +798,7 @@ fn import_guard_succeeds(t: &ruff_python_ast::StmtTry, module: &[Stmt]) -> bool 
                         return false;
                     }
                 }
-                Stmt::If(s) => match taken_branch(s, module) {
+                Stmt::If(s) => match taken_branch(s, module, AnyPython) {
                     Some(Some(b)) => {
                         if !sure(b, module, stdlib, any_import) {
                             return false;
@@ -753,7 +820,11 @@ fn import_guard_succeeds(t: &ruff_python_ast::StmtTry, module: &[Stmt]) -> bool 
 /// The block of `s` that Python 3 runs when every test up to it is a
 /// version check: `Some(Some(block))`, `Some(None)` when no branch runs,
 /// `None` when a test is not decidable.
-fn taken_branch<'a>(s: &'a ruff_python_ast::StmtIf, module: &[Stmt]) -> Option<Option<&'a [Stmt]>> {
+fn taken_branch<'a>(
+    s: &'a ruff_python_ast::StmtIf,
+    module: &[Stmt],
+    python: ForPython,
+) -> Option<Option<&'a [Stmt]>> {
     // `if __name__ == "__main__":` does not run when the module is imported.
     if let Some(main) = main_guard(&s.test) {
         if !main {
@@ -765,13 +836,13 @@ fn taken_branch<'a>(s: &'a ruff_python_ast::StmtIf, module: &[Stmt]) -> Option<O
             Some(_) => None,
         };
     }
-    if version_truth(&s.test, module, 0)? {
+    if version_truth_for(&s.test, module, 0, python)? {
         return Some(Some(&s.body));
     }
     for c in &s.elif_else_clauses {
         match &c.test {
             None => return Some(Some(&c.body)),
-            Some(t) if version_truth(t, module, 0)? => return Some(Some(&c.body)),
+            Some(t) if version_truth_for(t, module, 0, python)? => return Some(Some(&c.body)),
             Some(_) => {}
         }
     }
@@ -801,6 +872,16 @@ fn main_guard(e: &ruff_python_ast::Expr) -> Option<bool> {
 /// Whether `e` is true on Python 3.8 or later, for the version checks
 /// compatibility code uses; `None` for anything else.
 pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u8) -> Option<bool> {
+    version_truth_for(e, module, depth, AnyPython)
+}
+
+/// `version_truth` for one Python.
+fn version_truth_for(
+    e: &ruff_python_ast::Expr,
+    module: &[Stmt],
+    depth: u8,
+    python: ForPython,
+) -> Option<bool> {
     use ruff_python_ast::{CmpOp, Expr, Number, UnaryOp};
     if depth > 4 {
         return None;
@@ -899,14 +980,14 @@ pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u
     }
     let truth = match e {
         Expr::UnaryOp(u) if u.op == UnaryOp::Not => {
-            version_truth(&u.operand, module, depth + 1).map(|b| !b)
+            version_truth_for(&u.operand, module, depth + 1, python).map(|b| !b)
         }
         // Every operand decided (the value is then one of these bools).
         Expr::BoolOp(b) => {
             let values: Option<Vec<bool>> = b
                 .values
                 .iter()
-                .map(|v| version_truth(v, module, depth + 1))
+                .map(|v| version_truth_for(v, module, depth + 1, python))
                 .collect();
             let values = values?;
             Some(if b.op == ruff_python_ast::BoolOp::And {
@@ -982,7 +1063,12 @@ pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u
             }
         }
         // A module constant bound once to a version check.
-        Expr::Name(n) => version_truth(bound_once(module, n.id.as_str())?, module, depth + 1),
+        Expr::Name(n) => version_truth_for(
+            bound_once(module, n.id.as_str())?,
+            module,
+            depth + 1,
+            python,
+        ),
         // `sys.version_info >= (3, 8)`, with the version on either side,
         // or chained (`(2, 6) <= sys.version_info < (3,)`): every link
         // decided.
@@ -991,8 +1077,10 @@ pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u
             for (i, op) in c.ops.iter().enumerate() {
                 let (left, right) = (&c.operands[i], &c.operands[i + 1]);
                 all &= match version_side(left, module) {
-                    Some(side) => version_compare(side, *op, right)?,
-                    None => version_compare(version_side(right, module)?, flipped(*op)?, left)?,
+                    Some(side) => version_compare(side, *op, right, python)?,
+                    None => {
+                        version_compare(version_side(right, module)?, flipped(*op)?, left, python)?
+                    }
                 };
             }
             Some(all)
@@ -1034,7 +1122,7 @@ pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u
         })
     }
     // The version of Python 3.8 or later against `right`.
-    fn version_compare(side: Side, op: CmpOp, right: &Expr) -> Option<bool> {
+    fn version_compare(side: Side, op: CmpOp, right: &Expr, python: ForPython) -> Option<bool> {
         let ord = match side {
             Side::Major => 3i64.cmp(&small_int(right)?),
             Side::Tuple => {
@@ -1044,6 +1132,17 @@ pub(crate) fn version_truth(e: &ruff_python_ast::Expr, module: &[Stmt], depth: u
                     // (3, x, ...) is greater than (3,).
                     [3] => std::cmp::Ordering::Greater,
                     [major] => 3.cmp(major),
+                    [3, minor, rest @ ..] if python == Simulated => {
+                        // (3, 13, x, ...) against (3, 13) is greater, and
+                        // against (3, 13, y) not known.
+                        match SIMULATED_MINOR.cmp(minor) {
+                            std::cmp::Ordering::Equal if rest.is_empty() => {
+                                std::cmp::Ordering::Greater
+                            }
+                            std::cmp::Ordering::Equal => return None,
+                            o => o,
+                        }
+                    }
                     [3, minor] if *minor <= 8 => {
                         // 3.8+ against (3, m): greater, or equal only
                         // at 3.m itself, which a tuple prefix never is.
@@ -2391,7 +2490,7 @@ pub fn stage(
                 fingerprint,
             },
         );
-        let mut seen = HashMap::new();
+        let mut seen = HashMap::default();
         index_defs(
             &module.ast.body,
             name,
@@ -2409,7 +2508,7 @@ pub fn stage(
                 side, Some(module.path.clone())));
         }
     }
-    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+    let mut groups: HashMap<String, Vec<String>> = HashMap::default();
     for symbol in callables.keys() {
         let base = symbol.split_once('#').map_or(symbol.as_str(), |(b, _)| b);
         groups
@@ -2510,12 +2609,12 @@ pub fn stage(
             }
             let mut edges: BTreeMap<String, Edge> = BTreeMap::new();
             // Callsite id -> the PyCG site that owns it.
-            let mut callsite_ids: HashMap<String, String> = HashMap::new();
+            let mut callsite_ids: HashMap<String, String> = HashMap::default();
             let mut unresolved = Vec::new();
 
             // Scopes by module: a large repository has hundreds of thousands
             // of call sites and tens of thousands of scopes.
-            let mut scopes_of: HashMap<&str, Vec<&Scope>> = HashMap::new();
+            let mut scopes_of: HashMap<&str, Vec<&Scope>> = HashMap::default();
             for s in &scopes {
                 scopes_of.entry(s.module.as_str()).or_default().push(s);
             }
@@ -2579,7 +2678,7 @@ pub fn stage(
                             .is_some_and(|p| modules.contains_key(p))
                 })
             };
-            let mut taken: HashMap<(String, (u32, u32)), String> = HashMap::new();
+            let mut taken: HashMap<(String, (u32, u32)), String> = HashMap::default();
             for edge in results.site_edges.iter().filter(|e| !again(&e.site)) {
                 let place = range_of(&edge.site);
                 let name = place.as_ref().and_then(|(m, range)| {
@@ -2709,7 +2808,7 @@ pub fn stage(
             // Calls PyCG says nothing about (after code it takes for the end
             // of a function, in annotations). One by the name of a function
             // of the analyzed code may be a call of it.
-            let mut named: std::collections::HashSet<&str> = Default::default();
+            let mut named: crate::fast::HashSet<&str> = Default::default();
             for (symbol, c) in &callables {
                 let mut parts = symbol.rsplit('.');
                 let last = parts.next().unwrap_or(symbol);
@@ -2779,7 +2878,8 @@ pub fn stage(
 
 #[cfg(feature = "cli")]
 impl Staged {
-    /// Build the value flow and finish the snapshot.
+    /// The snapshot without its value flow, which `PythonSnapshot::link`
+    /// or `PythonSnapshot::find_callers` builds.
     pub fn finish(self) -> PythonSnapshot {
         let Staged {
             side,
@@ -2789,22 +2889,14 @@ impl Staged {
             scopes,
             callables,
             diagnostics,
-            mut counts,
+            counts,
         } = self;
-        let (flow, call_shapes) = build_flow(
-            &modules,
-            &scopes,
-            &callables,
-            &graph,
-            &enums,
-            (side, &HandedFound::new()),
-        );
         let symbol_of: HashMap<&str, &str> = graph
             .nodes
             .iter()
             .map(|n| (n.id.as_str(), n.symbol.as_str()))
             .collect();
-        let mut call_targets: HashMap<String, Vec<String>> = HashMap::new();
+        let mut call_targets: HashMap<String, Vec<String>> = HashMap::default();
         for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
             if let (Some(cs), Some(to)) = (&e.callsite, symbol_of.get(e.to.as_str())) {
                 call_targets
@@ -2814,13 +2906,11 @@ impl Staged {
             }
         }
         drop(symbol_of);
-        counts.flow_functions = flow.functions.len() as u64;
-        counts.flow_incomplete_functions = flow.incomplete.len() as u64;
         PythonSnapshot {
             prefix: side.prefix(),
             graph,
-            flow,
-            call_shapes,
+            flow: FlowGraph::default(),
+            call_shapes: CallShapes::default(),
             enums,
             modules,
             scope_index: index_scopes(&scopes),
@@ -2832,13 +2922,11 @@ impl Staged {
             mutations: Default::default(),
             module_bindings: Default::default(),
             lookups: Default::default(),
-            traced_calls: HashMap::new(),
+            traced_calls: HashMap::default(),
         }
     }
 }
 
-/// Most targets one call site may have in the call graph; a site PyCG
-/// resolves to more is reported as unresolved.
 /// The name a call ends in: `predict` for `self.model.predict(x)`, `Foo` for
 /// `Foo()`; none for `fns[i]()` or `(a or b)()`, or a site that is not a call.
 fn called_name(func: &ruff_python_ast::Expr) -> Option<String> {
@@ -2908,6 +2996,8 @@ fn ends(range: TextRange) -> (u32, u32) {
 #[cfg(feature = "cli")]
 const LEFT_OUT: &str = "PyCG left the call out";
 
+/// Most targets one call site may have in the call graph; a site PyCG
+/// resolves to more is reported as unresolved.
 const MAX_CALL_TARGETS: usize = 32;
 
 /// The causes PyCG gives for a call it followed but could not narrow down
@@ -2924,7 +3014,7 @@ pub(crate) fn lost_track(cause: &str) -> bool {
 /// Symbol -> index of its first scope (a lookup per name the evaluator
 /// reads: a scan of every scope was most of the time on large projects).
 pub(crate) fn index_scopes(scopes: &[Scope]) -> HashMap<String, usize> {
-    let mut index = HashMap::with_capacity(scopes.len());
+    let mut index = HashMap::with_capacity_and_hasher(scopes.len(), Default::default());
     for (i, s) in scopes.iter().enumerate() {
         index.entry(s.symbol.clone()).or_insert(i);
     }
@@ -2943,10 +3033,10 @@ impl eval::SimEnv for PythonSnapshot {
         AnyNodeRef<'_>,
         &ParsedModule,
     )> {
-        PythonSnapshot::function(self, symbol)
+        PythonSnapshot::function(self, symbol).or_else(|| library::function(symbol))
     }
     fn is_method(&self, symbol: &str) -> bool {
-        PythonSnapshot::is_method(self, symbol)
+        PythonSnapshot::is_method(self, symbol) || library::is_method(symbol)
     }
     fn call_targets(&self, callsite: &str) -> Option<&Vec<String>> {
         self.call_targets.get(callsite)
@@ -2961,9 +3051,10 @@ impl eval::SimEnv for PythonSnapshot {
         self.scope_index
             .get(symbol)
             .map(|&i| self.scopes[i].module.as_str())
+            .or_else(|| library::module_of(symbol))
     }
     fn parsed_module(&self, name: &str) -> Option<&ParsedModule> {
-        self.modules.get(name)
+        self.modules.get(name).or_else(|| library::module(name))
     }
     fn mutations(&self) -> Option<&mutation::SharedMutations> {
         Some(&self.mutations)
@@ -3024,7 +3115,7 @@ fn side_of(prefix: &str) -> Side {
 
 /// Makes calls found for call sites without a target part of the graph.
 fn add_calls(graph: &mut SnapshotGraph, added: Vec<Edge>) {
-    let found: std::collections::HashSet<&str> = added
+    let found: crate::fast::HashSet<&str> = added
         .iter()
         .filter_map(|e| e.callsite.as_ref().map(|c| c.id.as_str()))
         .collect();
@@ -3048,7 +3139,7 @@ struct Writes {
     failed: usize,
     /// The functions the code of modules and classes calls when it is
     /// imported.
-    at_import: std::collections::HashSet<String>,
+    at_import: crate::fast::HashSet<String>,
 }
 
 /// Long searches without an answer in a row, after which no more are made:
@@ -3159,12 +3250,12 @@ fn decorator(d: &ruff_python_ast::Decorator) -> Option<&str> {
 /// call when it is imported (`run = lru_cache(work)`), those any code gives
 /// to `partial`, and those set on classes (`Shape.area = compute`): the call
 /// graph has no calls of what these give.
-fn wrapped_functions(modules: &BTreeMap<String, ParsedModule>) -> std::collections::HashSet<&str> {
+fn wrapped_functions(modules: &BTreeMap<String, ParsedModule>) -> crate::fast::HashSet<&str> {
     use ruff_python_ast::Expr;
     use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
     #[derive(Default)]
     struct Given<'m> {
-        names: std::collections::HashSet<&'m str>,
+        names: crate::fast::HashSet<&'m str>,
         in_function: bool,
     }
     impl<'m> Visitor<'m> for Given<'m> {
@@ -3221,8 +3312,8 @@ fn wrapped_functions(modules: &BTreeMap<String, ParsedModule>) -> std::collectio
 }
 
 /// The functions the code of modules and classes calls outside functions.
-fn called_at_import(graph: &SnapshotGraph) -> std::collections::HashSet<String> {
-    let modules: std::collections::HashSet<&str> = graph
+fn called_at_import(graph: &SnapshotGraph) -> crate::fast::HashSet<String> {
+    let modules: crate::fast::HashSet<&str> = graph
         .nodes
         .iter()
         .filter(|n| matches!(n.kind, NodeKind::Module | NodeKind::Class))
@@ -3245,7 +3336,7 @@ fn followed_writes<'a>(
     (parts, aliases): (Parts<'a>, &mut Option<alias::Aliases<'a>>),
     writes: &mut Writes,
 ) -> (Vec<(String, LinkList)>, Vec<String>) {
-    use std::collections::HashSet;
+    use crate::fast::HashSet;
     let adders = aliases.as_ref().is_some_and(|a| a.takes_adders());
     let given = !writes.at_import.is_empty();
     if flow.escapes.is_empty() && flow.added_escapes.is_empty() && !adders && !given {
@@ -3303,24 +3394,24 @@ fn followed_writes<'a>(
             walker.function_at(n)
         })
         .collect();
-    let mut by_number: HashMap<u32, &str> = HashMap::new();
+    let mut by_number: HashMap<u32, &str> = HashMap::default();
     for (node, links) in &followed {
         walker.add_list(node, links);
         by_number.insert(walker.number(node), node);
     }
     let stuck: HashSet<u32> = stuck.iter().map(|n| walker.number(n)).collect();
-    let mut taken: HashSet<String> = HashSet::new();
+    let mut taken: HashSet<String> = HashSet::default();
     // On the whole way of one taken: all they lead to is there too.
-    let mut passed: HashSet<String> = HashSet::new();
+    let mut passed: HashSet<String> = HashSet::default();
     // Many writes are read at the same places.
-    let mut asked: HashMap<Vec<u32>, bool> = HashMap::new();
+    let mut asked: HashMap<Vec<u32>, bool> = HashMap::default();
     let most = max_nodes.min(MAX_FURTHER_NODES);
     for node in plain.reached.keys() {
         let Some(links) = followed.get(node).filter(|_| !passed.contains(node)) else {
             continue;
         };
         let worth = *asked.entry(walker.targets(links)).or_insert_with(|| {
-            let (mut open, mut further) = (false, HashSet::new());
+            let (mut open, mut further) = (false, HashSet::default());
             let t = walker.walk_from(links, most, &mut |n, function| {
                 open |= stuck.contains(&n);
                 further.extend(function.filter(|f| !own.contains(f)));
@@ -3352,7 +3443,7 @@ impl PythonSnapshot {
     /// analyzed code got it. Those found become POSSIBLE calls of the graph.
     /// So do calls on an argument of a function nothing in the analyzed code
     /// calls, when few classes have a method by the name and the call `fits`
-    /// it (the symbol of a function).
+    /// it (the symbol of a function). Then builds the value flow.
     pub fn find_callers(
         &mut self,
         changed: &[String],
@@ -3370,15 +3461,22 @@ impl PythonSnapshot {
             add_calls(&mut self.graph, added);
             self.counts.call_edges = self.graph.edges.len() as u64;
             self.counts.unresolved_calls = self.graph.unresolved_calls.len() as u64;
-            (self.flow, self.call_shapes) = build_flow(
-                &self.modules,
-                &self.scopes,
-                &self.callables,
-                &self.graph,
-                &self.enums,
-                (side_of(self.prefix), &HandedFound::new()),
-            );
         }
+        self.link();
+    }
+
+    /// Builds the value flow of the call graph as it is.
+    pub fn link(&mut self) {
+        (self.flow, self.call_shapes) = build_flow(
+            &self.modules,
+            &self.scopes,
+            &self.callables,
+            &self.graph,
+            &self.enums,
+            (side_of(self.prefix), &HandedFound::new()),
+        );
+        self.counts.flow_functions = self.flow.functions.len() as u64;
+        self.counts.flow_incomplete_functions = self.flow.incomplete.len() as u64;
     }
 
     fn parts(&self) -> Parts<'_> {
@@ -3416,7 +3514,7 @@ impl PythonSnapshot {
             at_import: called_at_import(&self.graph),
             ..Writes::default()
         };
-        let mut asked = std::collections::HashSet::new();
+        let mut asked = crate::fast::HashSet::default();
         let mut handed = AskedHanded::default();
         let mut found: Vec<Edge> = Vec::new();
         let mut graph: Option<SnapshotGraph> = None;
@@ -3429,6 +3527,11 @@ impl PythonSnapshot {
                 break;
             }
             found.extend(more);
+            // Freed before the next ones are built: they are most of the
+            // memory of a snapshot.
+            drop(graph.take());
+            self.flow = FlowGraph::default();
+            self.call_shapes = CallShapes::default();
             let mut with_calls = self.graph.clone();
             add_calls(&mut with_calls, found.clone());
             (self.flow, self.call_shapes) = build_flow(
@@ -3489,11 +3592,11 @@ impl PythonSnapshot {
         (parts, aliases): (Parts<'a>, &mut Option<alias::Aliases<'a>>),
         (writes, asked, handed): (
             &mut Writes,
-            &mut std::collections::HashSet<String>,
+            &mut crate::fast::HashSet<String>,
             &mut AskedHanded,
         ),
     ) -> Vec<Edge> {
-        use std::collections::HashSet;
+        use crate::fast::HashSet;
         let mut found = Vec::new();
         let mut walker = Walker::new(&self.flow);
         for _ in 0..MAX_ROUNDS {
@@ -3506,7 +3609,7 @@ impl PythonSnapshot {
                 }
             };
             let mut out: Vec<String> = Vec::new();
-            let mut into: HashSet<String> = HashSet::new();
+            let mut into: HashSet<String> = HashSet::default();
             // Arguments of calls that may be functions.
             let mut given: Vec<&(String, String)> = Vec::new();
             for id in walked.reached.keys() {
@@ -3597,18 +3700,19 @@ impl PythonSnapshot {
     fn traced_callers<'a>(
         &self,
         changed: &[String],
-        into: Option<&std::collections::HashSet<String>>,
+        into: Option<&crate::fast::HashSet<String>>,
         fits: &dyn Fn(&PythonSnapshot, &UnresolvedCall, &str) -> bool,
         (parts, aliases): (Parts<'a>, &mut Option<alias::Aliases<'a>>),
     ) -> (Vec<Edge>, HashMap<String, bool>, Vec<usize>) {
-        use std::collections::{BTreeSet, HashSet};
+        use crate::fast::HashSet;
+        use std::collections::BTreeSet;
         let symbol_of: HashMap<&str, &str> = self
             .graph
             .nodes
             .iter()
             .map(|n| (n.id.as_str(), n.symbol.as_str()))
             .collect();
-        let mut callers: HashMap<String, Vec<String>> = HashMap::new();
+        let mut callers: HashMap<String, Vec<String>> = HashMap::default();
         for e in self
             .graph
             .edges
@@ -3621,13 +3725,13 @@ impl PythonSnapshot {
                 .push(e.from.clone());
         }
         // Changed functions and their callers, by name and by symbol.
-        let mut names: HashMap<String, BTreeSet<String>> = HashMap::new();
-        let mut known: HashSet<String> = HashSet::new();
+        let mut names: HashMap<String, BTreeSet<String>> = HashMap::default();
+        let mut known: HashSet<String> = HashSet::default();
         let mut queue: Vec<String> = changed.to_vec();
-        let mut tried: HashSet<usize> = HashSet::new();
+        let mut tried: HashSet<usize> = HashSet::default();
         let mut added: Vec<Edge> = Vec::new();
-        let mut traced: HashMap<String, bool> = HashMap::new();
-        let mut owners: HashMap<&str, usize> = HashMap::new();
+        let mut traced: HashMap<String, bool> = HashMap::default();
+        let mut owners: HashMap<&str, usize> = HashMap::default();
         let wrapped = wrapped_functions(parts.modules);
         type At<'s> = (&'s str, [u64; 4]);
         let mut sites: Option<HashMap<At<'_>, (&str, &Callsite)>> = None;
@@ -3774,7 +3878,7 @@ impl PythonSnapshot {
                 let made = nodes.filter(|n| alias::calls_an_object(n.kind, &n.symbol));
                 made.map(|n| n.id.as_str()).collect()
             }
-            None => HashSet::new(),
+            None => HashSet::default(),
         };
         let of_objects = self.graph.edges.iter().filter_map(|e| {
             let called = e.kind == EdgeKind::Calls && objects.contains(e.to.as_str());
@@ -4016,9 +4120,10 @@ fn resolve_self_calls(
     callables: &BTreeMap<String, Callable>,
     enums: &enums::EnumIndex,
 ) {
+    use crate::fast::HashSet;
     use ruff_python_ast::visitor::{Visitor, walk_expr};
     use ruff_python_ast::{Expr, ExprContext};
-    use std::collections::{BTreeSet, HashSet};
+    use std::collections::BTreeSet;
     let records = &enums.records;
     let by_path: HashMap<&str, &ParsedModule> =
         modules.values().map(|m| (m.path.as_str(), m)).collect();
@@ -4026,7 +4131,7 @@ fn resolve_self_calls(
         .iter()
         .map(|(s, c)| (c.id.as_str(), s.as_str()))
         .collect();
-    let mut scope_of: HashMap<&str, &Scope> = HashMap::new();
+    let mut scope_of: HashMap<&str, &Scope> = HashMap::default();
     for s in scopes {
         scope_of.entry(s.symbol.as_str()).or_insert(s);
     }
@@ -4126,11 +4231,11 @@ fn resolve_self_calls(
             walk_expr(self, e);
         }
     }
-    let mut stores = Stores(HashSet::new());
+    let mut stores = Stores(HashSet::default());
     for m in modules.values() {
         stores.visit_body(&m.ast.body);
     }
-    let mut subclasses: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut subclasses: HashMap<&str, Vec<&str>> = HashMap::default();
     for (s, r) in records {
         for b in &r.bases {
             subclasses.entry(b.as_str()).or_default().push(s.as_str());
@@ -4176,7 +4281,7 @@ fn resolve_self_calls(
         }
         None
     };
-    let mut resolved: HashSet<usize> = HashSet::new();
+    let mut resolved: HashSet<usize> = HashSet::default();
     let mut new_edges = Vec::new();
     for (i, class, name) in calls {
         if stores.0.contains(name.as_str()) {
@@ -4286,15 +4391,15 @@ type Operands = BTreeMap<(u32, u32, String), Vec<(Part, String)>>;
 fn implicit_sites<'g>(
     graph: &'g SnapshotGraph,
     modules: &BTreeMap<String, ParsedModule>,
-) -> HashMap<&'g str, std::collections::HashSet<TextRange>> {
-    let own: std::collections::HashSet<&str> = graph
+) -> HashMap<&'g str, crate::fast::HashSet<TextRange>> {
+    let own: crate::fast::HashSet<&str> = graph
         .nodes
         .iter()
         .filter(|n| n.kind == NodeKind::Function)
         .map(|n| n.id.as_str())
         .collect();
     let at: HashMap<&str, &ParsedModule> = modules.values().map(|m| (m.path.as_str(), m)).collect();
-    let mut sites: HashMap<&str, std::collections::HashSet<TextRange>> = HashMap::new();
+    let mut sites: HashMap<&str, crate::fast::HashSet<TextRange>> = HashMap::default();
     for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
         if let Some(c) = &e.callsite
             && c.construct.starts_with(IMPLICIT)
@@ -4353,6 +4458,64 @@ fn implicit_args(
     out
 }
 
+/// Functions whose flow is built before it is linked: the flows of all at
+/// once would take as much memory as the linked graph.
+const FLOWS_AT_ONCE: usize = 1024;
+
+/// Most threads that build the flow of one snapshot; two snapshots are
+/// built at the same time.
+const MAX_FLOW_THREADS: usize = 4;
+
+/// Stack of the thread the analysis runs on.
+///
+/// The parser, the syntax-tree passes and the evaluator recurse; the main
+/// thread's stack (8 MB on Linux and macOS, 1 MB on Windows) is small for
+/// them. `nesting` bounds how deep source text can nest;
+/// the evaluator then needs about 4 KB per nesting level for each active
+/// simulated call: 155 MB measured for 199 levels in a function that
+/// recurses 200 deep, the most a scenario can ask for. The stack is address
+/// space only: memory is committed as it is used.
+pub(crate) const ANALYSIS_STACK_BYTES: usize = 512 << 20;
+
+/// `f` of every index, computed on a few threads.
+fn in_order<T: Send>(range: std::ops::Range<usize>, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let threads = cores.div_ceil(2).min(MAX_FLOW_THREADS);
+    if threads < 2 || range.len() < 64 {
+        return range.map(f).collect();
+    }
+    let next = AtomicUsize::new(range.start);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let from = next.fetch_add(16, Ordering::Relaxed);
+            if from >= range.end {
+                return done;
+            }
+            done.extend((from..range.end.min(from + 16)).map(|i| (i, f(i))));
+        }
+    };
+    let mut done = std::thread::scope(|scope| {
+        // Without a thread the others (or this one) do its part.
+        let others: Vec<_> = (1..threads)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(ANALYSIS_STACK_BYTES)
+                    .spawn_scoped(scope, work)
+                    .ok()
+            })
+            .collect();
+        let mut done = work();
+        for t in others {
+            done.extend(t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+        }
+        done
+    });
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, x)| x).collect()
+}
+
 /// Flow of every function, linked through call sites (ARG_TO_PARAM,
 /// RETURN_TO_CALL) using the CALLS edges of the snapshot graph.
 fn build_flow(
@@ -4364,12 +4527,12 @@ fn build_flow(
     (side, found): (Side, &HandedFound),
 ) -> (FlowGraph, CallShapes) {
     let mut g = FlowGraph::default();
-    let mut infos: HashMap<String, FnInfo> = HashMap::new();
+    let mut infos: HashMap<String, FnInfo> = HashMap::default();
     let mut selves: Vec<MethodSelf> = Vec::new();
     let mut receivers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     // Functions that return a new container, given that the calls listed
     // do (see `flow::FunctionFlow::fresh_return`), by callable id.
-    let mut fresh_returns: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+    let mut fresh_returns: HashMap<String, std::collections::BTreeSet<String>> = HashMap::default();
     let mut globals = GlobalUses::default();
     let on_classes = on_classes::OnClasses::of(modules);
     // Parameters with an object as their default.
@@ -4383,25 +4546,34 @@ fn build_flow(
     // `flow::FunctionFlow::param_keeps`); escapes that follow when no callee
     // keeps a container (see `flow::FunctionFlow::kept_escapes`).
     let mut param_keeps: HashMap<String, (Option<std::collections::BTreeSet<String>>, bool)> =
-        HashMap::new();
+        HashMap::default();
     let mut kept_escapes: Vec<(String, String, std::collections::BTreeSet<String>)> = Vec::new();
     let sites = implicit_sites(graph, modules);
-    let no_sites = std::collections::HashSet::new();
+    let no_sites = crate::fast::HashSet::default();
     // Function -> the parts of the sources of its implicit calls.
-    let mut operands: HashMap<String, Operands> = HashMap::new();
-    for scope in scopes {
-        let Some(module) = modules.get(&scope.module) else {
-            continue;
-        };
-        let Some(root) = scope_root(&module.ast, scope) else {
-            continue;
-        };
+    let mut operands: HashMap<String, Operands> = HashMap::default();
+    let functions = scopes.iter().filter_map(|scope| {
+        let module = modules.get(&scope.module)?;
+        let root = scope_root(&module.ast, scope)?;
         let AnyNodeRef::StmtFunctionDef(def) = root else {
-            continue;
+            return None;
         };
+        Some((scope, module, root, def))
+    });
+    let functions: Vec<_> = functions.collect();
+    let flow_of = |i: usize| {
+        let (scope, module, root, def) = functions[i];
         let id = callables.get(&scope.symbol).map(|c| c.id.as_str());
         let sites = id.and_then(|id| sites.get(id)).unwrap_or(&no_sites);
-        let mut f = flow::build(&scope.symbol, def, root, module, side.prefix(), sites);
+        flow::build(&scope.symbol, def, root, module, side.prefix(), sites)
+    };
+    let flows = (0..functions.len())
+        .step_by(FLOWS_AT_ONCE)
+        .flat_map(|from| {
+            let to = functions.len().min(from + FLOWS_AT_ONCE);
+            in_order(from..to, &flow_of)
+        });
+    for (&(scope, module, _, def), mut f) in functions.iter().zip(flows) {
         if !f.operands.is_empty() {
             operands.insert(scope.symbol.clone(), std::mem::take(&mut f.operands));
         }
@@ -4476,7 +4648,7 @@ fn build_flow(
             passed: std::mem::take(&mut f.self_passed),
         });
         let mut returns = Vec::new();
-        for (id, n) in &f.nodes {
+        for (id, n) in std::mem::take(&mut f.nodes) {
             let kind = match n.kind {
                 flow::FlowKind::Parameter => NodeKind::Parameter,
                 flow::FlowKind::Expression => NodeKind::Expression,
@@ -4491,16 +4663,16 @@ fn build_flow(
                 receivers.insert(id.clone());
             }
             g.nodes.insert(
-                id.clone(),
+                id,
                 FlowNodeInfo {
                     function: scope.symbol.clone(),
                     kind,
-                    label: n.label.clone(),
-                    expression: n.expression.clone(),
-                    span: n.span.clone(),
-                    path: n.path.clone(),
+                    label: n.label,
+                    expression: n.expression,
+                    span: n.span,
+                    path: n.path,
                     key: n.key,
-                    args: n.args.clone(),
+                    args: n.args,
                 },
             );
         }
@@ -4513,15 +4685,15 @@ fn build_flow(
                 resolution: Resolution::Possible,
             });
         }
-        for e in &f.edges {
+        for e in std::mem::take(&mut f.edges) {
             g.links.push(FlowLink {
-                from: e.from.clone(),
-                to: e.to.clone(),
+                from: e.from,
+                to: e.to,
                 kind: match e.kind {
                     flow::FlowEdgeKind::DefUse => EdgeKind::DefUse,
                     flow::FlowEdgeKind::ControlDep => EdgeKind::ControlDep,
                 },
-                slot: e.slot.clone(),
+                slot: e.slot,
                 resolution: Resolution::Resolved,
             });
         }
@@ -4552,7 +4724,7 @@ fn build_flow(
     drop_calls_of_analyzed(&mut g, graph, &mut selves, &mut globals);
     closure_links(&mut g, &globals);
     // Argument slots used at each call node.
-    let mut slots: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+    let mut slots: HashMap<String, std::collections::BTreeSet<String>> = HashMap::default();
     for l in &g.links {
         if l.kind == EdgeKind::DefUse
             && let Some(s) = &l.slot
@@ -4596,7 +4768,7 @@ fn build_flow(
         .map(|(s, c)| (c.id.as_str(), s.clone()))
         .collect();
     // Flow nodes by function, for finding the node around an implicit call.
-    let mut nodes_of: HashMap<&str, Vec<(&String, &FlowNodeInfo)>> = HashMap::new();
+    let mut nodes_of: HashMap<&str, Vec<(&String, &FlowNodeInfo)>> = HashMap::default();
     for (id, n) in &g.nodes {
         if n.kind != NodeKind::Parameter {
             nodes_of
@@ -4605,7 +4777,7 @@ fn build_flow(
                 .push((id, n));
         }
     }
-    let class_names: std::collections::HashSet<&str> = callables
+    let class_names: crate::fast::HashSet<&str> = callables
         .iter()
         .filter(|(_, c)| c.kind == NodeKind::Class)
         .map(|(s, _)| s.rsplit('.').next().unwrap_or(s))
@@ -4620,7 +4792,7 @@ fn build_flow(
         .map(|m| (m.symbol.as_str(), m.module.as_str()))
         .collect();
     // Callables each call node may call.
-    let mut call_targets: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut call_targets: HashMap<&str, Vec<&str>> = HashMap::default();
     for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
         let Some(cs) = &e.callsite else { continue };
         if !cs.construct.starts_with(IMPLICIT) {
@@ -4776,7 +4948,7 @@ fn build_flow(
     );
     nonlocal_links(&mut g, &globals);
     global_links(&mut g, globals, &selves, modules, enums, side.prefix());
-    let attr_sites: std::collections::HashSet<(String, String)> = attr_args.into_keys().collect();
+    let attr_sites: crate::fast::HashSet<(String, String)> = attr_args.into_keys().collect();
     let uncalled = uncalled_functions(modules, callables, graph);
     param_write_back(&mut g, &attr_sites, &uncalled);
     g.given_back.defaults = defaults;
@@ -4796,7 +4968,7 @@ fn build_flow(
         mut held, packed, ..
     } = handed;
     held.retain(|key, _| !known.contains(key));
-    let mut held_by_name: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut held_by_name: HashMap<String, Vec<(String, String)>> = HashMap::default();
     for (key, (method, called)) in &held {
         let object = called.then_some("__call__");
         for name in method.as_deref().into_iter().chain(object) {
@@ -4824,15 +4996,15 @@ pub(crate) struct CallShapes {
     infos: HashMap<String, FnInfo>,
     slots: HashMap<String, std::collections::BTreeSet<String>>,
     receivers: std::collections::BTreeSet<String>,
-    class_names: std::collections::HashSet<String>,
+    class_names: crate::fast::HashSet<String>,
     /// Attributes set on classes, and whether by computed name too (see
     /// `on_classes`).
-    on_classes: (std::collections::HashSet<String>, bool),
+    on_classes: (crate::fast::HashSet<String>, bool),
     /// Arguments that may be methods of objects, or objects that are called:
     /// (call node, slot), and by the name of the method (see `Handed`).
     held: BTreeSet<(String, String)>,
     held_by_name: HashMap<String, Vec<(String, String)>>,
-    packed: std::collections::HashSet<(String, String)>,
+    packed: crate::fast::HashSet<(String, String)>,
 }
 
 impl CallShapes {
@@ -5071,7 +5243,7 @@ fn held_writes(
     fresh_returns: &HashMap<String, std::collections::BTreeSet<String>>,
     call_targets: &HashMap<&str, Vec<&str>>,
 ) {
-    use std::collections::HashSet;
+    use crate::fast::HashSet;
     if g.held_writes.is_empty() {
         return;
     }
@@ -5080,7 +5252,7 @@ fn held_writes(
             .get(call)
             .is_some_and(|t| !t.is_empty() && t.iter().all(|f| proven.contains(f)))
     };
-    let mut proven: HashSet<&str> = HashSet::new();
+    let mut proven: HashSet<&str> = HashSet::default();
     for _ in 0..MAX_FRESH_ROUNDS {
         let more: Vec<&str> = fresh_returns
             .iter()
@@ -5094,7 +5266,7 @@ fn held_writes(
         }
         proven.extend(more);
     }
-    let mut stopped: HashSet<String> = HashSet::new();
+    let mut stopped: HashSet<String> = HashSet::default();
     for h in std::mem::take(&mut g.held_writes) {
         if h.calls.iter().all(|c| new(c, &proven)) {
             continue;
@@ -5128,11 +5300,12 @@ fn held_param_writes(
     selves: &mut [MethodSelf],
     globals: &mut GlobalUses,
 ) {
-    use std::collections::{HashSet, VecDeque};
+    use crate::fast::HashSet;
+    use std::collections::VecDeque;
     if attr_args.is_empty() || g.param_writes.is_empty() {
         return;
     }
-    let mut callers: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    let mut callers: HashMap<&str, Vec<(&str, &str)>> = HashMap::default();
     for l in &g.links {
         if let (EdgeKind::ArgToParam, Some(slot)) = (l.kind, l.slot.as_deref()) {
             callers
@@ -5146,7 +5319,7 @@ fn held_param_writes(
         .iter()
         .map(|(w, p)| (w.as_str(), p.as_str()))
         .collect();
-    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    let mut seen: HashSet<(&str, &str)> = HashSet::default();
     // (caller, write node, key of the object) -> the object.
     let mut derived: BTreeMap<(String, String, String), flow::ArgObject> = BTreeMap::new();
     while let Some((w, p)) = queue.pop_front() {
@@ -5223,10 +5396,10 @@ fn uncalled_functions(
     modules: &BTreeMap<String, ParsedModule>,
     callables: &BTreeMap<String, Callable>,
     graph: &SnapshotGraph,
-) -> std::collections::HashSet<String> {
+) -> crate::fast::HashSet<String> {
+    use crate::fast::HashSet;
     use ruff_python_ast::visitor::{Visitor, walk_expr};
     use ruff_python_ast::{Expr, ExprContext};
-    use std::collections::HashSet;
     struct Names<'m>(HashSet<&'m str>);
     impl<'m> Visitor<'m> for Names<'m> {
         fn visit_expr(&mut self, e: &'m Expr) {
@@ -5251,7 +5424,7 @@ fn uncalled_functions(
         .filter(|e| e.kind == EdgeKind::Calls)
         .map(|e| e.to.as_str())
         .collect();
-    let mut names = Names(HashSet::new());
+    let mut names = Names(HashSet::default());
     for m in modules.values() {
         for s in &m.ast.body {
             names.visit_stmt(s);
@@ -5294,7 +5467,7 @@ fn free_kept_escapes(
         return Vec::new();
     }
     // (call node, slot) -> the parameters the argument binds to.
-    let mut params_of: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+    let mut params_of: HashMap<(&str, &str), Vec<&str>> = HashMap::default();
     for l in &g.links {
         if let (EdgeKind::ArgToParam, Some(slot)) = (l.kind, l.slot.as_deref()) {
             params_of
@@ -5367,15 +5540,16 @@ fn free_kept_escapes(
 /// leaves in the object, as its result: no escape.
 fn param_write_back(
     g: &mut FlowGraph,
-    attr_sites: &std::collections::HashSet<(String, String)>,
-    uncalled: &std::collections::HashSet<String>,
+    attr_sites: &crate::fast::HashSet<(String, String)>,
+    uncalled: &crate::fast::HashSet<String>,
 ) {
-    use std::collections::{HashSet, VecDeque};
+    use crate::fast::HashSet;
+    use std::collections::VecDeque;
     if g.param_writes.is_empty() {
         return;
     }
-    let mut callers: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
-    let mut into_call: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+    let mut callers: HashMap<&str, Vec<(&str, &str)>> = HashMap::default();
+    let mut into_call: HashMap<(&str, &str), Vec<&str>> = HashMap::default();
     for l in &g.links {
         match (l.kind, l.slot.as_deref()) {
             (EdgeKind::ArgToParam, Some(slot)) => callers
@@ -5390,7 +5564,7 @@ fn param_write_back(
         }
     }
     let mut queue: VecDeque<(String, String)> = std::mem::take(&mut g.param_writes).into();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut seen: HashSet<(String, String)> = HashSet::default();
     let mut links = Vec::new();
     let mut escapes = Vec::new();
     let mut back = GivenBack {
@@ -5480,40 +5654,40 @@ struct AttributeSites<'m> {
     loads: HashMap<&'m str, Vec<(&'m str, u32)>>,
     /// Attributes some code stores something other than a container made
     /// there or a literal into (class bodies included).
-    shared: std::collections::HashSet<&'m str>,
+    shared: crate::fast::HashSet<&'m str>,
     /// Attributes some code stores anything into (class bodies included).
-    stored: std::collections::HashSet<&'m str>,
+    stored: crate::fast::HashSet<&'m str>,
     /// Classes whose methods set attributes of `self` by computed name
     /// (`setattr(self, k, v)`), and whether code does of other objects.
-    set_classes: std::collections::HashSet<String>,
+    set_classes: crate::fast::HashSet<String>,
     set_any: bool,
     /// `vars(x)` or `x.__dict__` on an object that may be any instance:
     /// any attribute may be read.
     dynamic_all: bool,
     /// Classes whose methods read `vars(self)`, `self.__dict__` or
     /// `getattr(self, name)`.
-    dynamic_classes: std::collections::HashSet<String>,
+    dynamic_classes: crate::fast::HashSet<String>,
     /// `getattr(x, name)` or `attrgetter(name)` with a computed name on an
     /// object that may be any instance.
     dynamic_named: bool,
     /// (module path, offset) of every read by computed name on an object
     /// that may be an instance: `vars(x)`, `x.__dict__`, `getattr(x, name)`.
-    dynamic_sites: std::collections::HashSet<(&'m str, u32)>,
+    dynamic_sites: crate::fast::HashSet<(&'m str, u32)>,
     /// `attrgetter(name)` with a computed name: the read happens where the
     /// getter is called, which is not known.
     dynamic_untracked: bool,
     /// The same for reads on a module in functions (`getattr(module, name)`),
     /// and the attributes some code stores on a module: such a read gives
     /// no attribute of an instance.
-    module_reads: std::collections::HashSet<(&'m str, u32)>,
-    module_stores: std::collections::HashSet<&'m str>,
+    module_reads: crate::fast::HashSet<(&'m str, u32)>,
+    module_stores: crate::fast::HashSet<&'m str>,
     /// The same for reads on a class (`getattr(cls, name)`), which give only
     /// what is set in classes or on them.
-    class_reads: std::collections::HashSet<(&'m str, u32)>,
-    class_stores: std::collections::HashSet<&'m str>,
+    class_reads: crate::fast::HashSet<(&'m str, u32)>,
+    class_stores: crate::fast::HashSet<&'m str>,
     /// Reads (in `loads`) through a class, not an instance: `Config.attr`,
     /// `cls.attr`, `type(x).attr`, `super().attr`.
-    class_loads: std::collections::HashSet<(&'m str, u32)>,
+    class_loads: crate::fast::HashSet<(&'m str, u32)>,
 }
 
 /// An object that is a class by its name: `Config`, `cls`, `type(x)`,
@@ -5555,12 +5729,12 @@ fn module_names<'m>(
     name: &str,
     m: &'m ParsedModule,
     modules: &BTreeMap<String, ParsedModule>,
-) -> std::collections::HashSet<&'m str> {
+) -> crate::fast::HashSet<&'m str> {
     fn walk<'m>(
         body: &'m [Stmt],
         package: &[&str],
         modules: &BTreeMap<String, ParsedModule>,
-        out: &mut std::collections::HashSet<&'m str>,
+        out: &mut crate::fast::HashSet<&'m str>,
     ) {
         for stmt in body {
             match stmt {
@@ -5619,7 +5793,7 @@ fn module_names<'m>(
     } else {
         &parts[..parts.len().saturating_sub(1)]
     };
-    let mut out = std::collections::HashSet::new();
+    let mut out = crate::fast::HashSet::default();
     walk(&m.ast.body, package, modules, &mut out);
     out
 }
@@ -5629,10 +5803,10 @@ fn module_names<'m>(
 /// nothing but what code from elsewhere gives (`from ase import units`).
 #[derive(Default)]
 struct ModuleNames<'m> {
-    modules: std::collections::HashSet<&'m str>,
-    outside: std::collections::HashSet<&'m str>,
+    modules: crate::fast::HashSet<&'m str>,
+    outside: crate::fast::HashSet<&'m str>,
     /// Bound to anything else.
-    other: std::collections::HashSet<&'m str>,
+    other: crate::fast::HashSet<&'m str>,
 }
 
 impl<'m> ModuleNames<'m> {
@@ -5833,7 +6007,7 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
         class: Vec<String>,
         method_self: Option<(String, &'m str)>,
         /// Names bound to modules (see `module_names`).
-        module_names: std::collections::HashSet<&'m str>,
+        module_names: crate::fast::HashSet<&'m str>,
         /// The same for names bound anywhere, when it was needed.
         bound: Option<ModuleNames<'m>>,
         code: (&'m ParsedModule, &'m BTreeMap<String, ParsedModule>),
@@ -6191,13 +6365,13 @@ const MAX_DYNAMIC_READS: usize = 10;
 /// The classes whose instances a method's `self` may be: the class, its
 /// bases and every subclass of them in the analyzed code.
 struct Family<'r> {
-    classes: std::collections::HashSet<&'r str>,
+    classes: crate::fast::HashSet<&'r str>,
     /// Every class is a plain class of the analyzed code with its bases (no
     /// decorator, custom attribute access, or base or exception from
     /// elsewhere), and no method passes `self` to code from elsewhere.
     closed: bool,
     /// Names of properties and property setters of the classes.
-    properties: std::collections::HashSet<&'r str>,
+    properties: crate::fast::HashSet<&'r str>,
     /// No class of the family has a custom `__setattr__`,
     /// `__getattribute__` or `__delattr__`, or reads attributes of `self`
     /// by computed name: an attribute written is one read by its name.
@@ -6232,7 +6406,7 @@ fn record_links(
     if made.is_empty() {
         return;
     }
-    let mut reads: HashMap<&str, Vec<&flow::AttrRead>> = HashMap::new();
+    let mut reads: HashMap<&str, Vec<&flow::AttrRead>> = HashMap::default();
     for m in selves {
         for r in m.reads.iter().filter(|r| r.consumer.is_some()) {
             let own = m.class.as_deref().filter(|_| r.via_self);
@@ -6329,7 +6503,8 @@ fn self_attributes(
     enums: &enums::EnumIndex,
     prefix: &str,
 ) {
-    use std::collections::{BTreeSet, HashSet};
+    use crate::fast::HashSet;
+    use std::collections::BTreeSet;
     if selves.iter().all(|m| m.writes.is_empty()) {
         return;
     }
@@ -6342,12 +6517,12 @@ fn self_attributes(
         .filter(|e| e.kind == EdgeKind::Calls)
         .filter_map(|e| e.callsite.as_ref().map(|c| c.id.as_str()))
         .collect();
-    let mut by_class: HashMap<&str, Vec<&MethodSelf>> = HashMap::new();
+    let mut by_class: HashMap<&str, Vec<&MethodSelf>> = HashMap::default();
     // Attribute -> its reads, each with the class of the object read from
     // when known: `self`'s in a method, or the class a name was annotated
     // with or made by (`x: Foo`, `x = Foo()`).
     type ClassRead<'r> = (&'r MethodSelf, &'r flow::AttrRead, Option<&'r str>);
-    let mut reads_of: HashMap<&str, Vec<ClassRead>> = HashMap::new();
+    let mut reads_of: HashMap<&str, Vec<ClassRead>> = HashMap::default();
     for m in selves {
         if let Some(c) = &m.class {
             by_class.entry(c.as_str()).or_default().push(m);
@@ -6371,7 +6546,7 @@ fn self_attributes(
     // few and all in functions, they are readers of every attribute
     // written, and do not stop the writes from being followed.
     let mut dynamic_reads: Vec<(&flow::AttrRead, Option<&str>)> = Vec::new();
-    let mut dynamic_covered: HashSet<(&str, u32)> = HashSet::new();
+    let mut dynamic_covered: HashSet<(&str, u32)> = HashSet::default();
     let mut module_reads: Vec<&flow::AttrRead> = Vec::new();
     let mut class_reads: Vec<(&flow::AttrRead, Option<&str>)> = Vec::new();
     for (reader, r, class) in [flow::ANY_ATTRIBUTE, "__dict__"]
@@ -6394,7 +6569,7 @@ fn self_attributes(
     let dynamic_followed =
         !sites.dynamic_untracked && dynamic_covered.len() == sites.dynamic_sites.len();
     // Base -> the classes it is a base of (`bases` is the whole chain).
-    let mut subclasses: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut subclasses: HashMap<&str, Vec<&str>> = HashMap::default();
     for (s, r) in records {
         for b in &r.bases {
             subclasses.entry(b.as_str()).or_default().push(s.as_str());
@@ -6402,7 +6577,7 @@ fn self_attributes(
     }
     // Whether the classes a class is a base of are all ones another of its
     // own bases is a base of too.
-    let mut within: HashMap<(&str, &str), bool> = HashMap::new();
+    let mut within: HashMap<(&str, &str), bool> = HashMap::default();
     let mut is_within = |class: &str, base: &str| -> bool {
         let class = records.get_key_value(class).map(|(c, _)| c.as_str());
         // One of code outside the analyzed code too.
@@ -6434,7 +6609,7 @@ fn self_attributes(
         for b in tops {
             classes.extend(subclasses.get(b.as_str()).into_iter().flatten().copied());
         }
-        let mut properties = HashSet::new();
+        let mut properties = HashSet::default();
         let mut closed = true;
         let mut by_name = true;
         for c in &classes {
@@ -6502,8 +6677,8 @@ fn self_attributes(
             instance_class(enums, &m.module, t).map(str::to_owned)
         })
     };
-    let mut families: HashMap<String, std::rc::Rc<Family>> = HashMap::new();
-    let mut by_tops: HashMap<Vec<String>, std::rc::Rc<Family>> = HashMap::new();
+    let mut families: HashMap<String, std::rc::Rc<Family>> = HashMap::default();
+    let mut by_tops: HashMap<Vec<String>, std::rc::Rc<Family>> = HashMap::default();
     for m in selves.iter().filter(|m| !m.writes.is_empty()) {
         for w in &m.writes {
             if let Some(c) = written_class(m, w) {
@@ -6528,7 +6703,7 @@ fn self_attributes(
         })
         .collect();
     // Property -> the value parameters of its setters, in any class.
-    let mut setters_of: HashMap<&str, Vec<&String>> = HashMap::new();
+    let mut setters_of: HashMap<&str, Vec<&String>> = HashMap::default();
     for (key, param) in setter_params {
         if let Some((_, name)) = key.rsplit_once('.') {
             setters_of.entry(name).or_default().push(param);
@@ -6547,11 +6722,11 @@ fn self_attributes(
     };
     // Whether every read of the attribute by name is one of the reads
     // recorded in functions.
-    let mut covered: HashMap<(&str, bool), bool> = HashMap::new();
+    let mut covered: HashMap<(&str, bool), bool> = HashMap::default();
     let mut new_links = Vec::new();
     // Attribute (and family, when narrowed to it) -> the hub its writes
     // reach its many reads through.
-    let mut attr_hubs: HashMap<String, String> = HashMap::new();
+    let mut attr_hubs: HashMap<String, String> = HashMap::default();
     let mut still_written: BTreeSet<&str> = BTreeSet::new();
     for m in selves {
         for w in &m.writes {
@@ -6858,7 +7033,7 @@ struct GlobalUses {
     /// (function symbol, module, functions it is nested in, writes).
     writes: Vec<(String, String, Vec<String>, Vec<flow::GlobalWrite>)>,
     /// Module path -> offsets of the name reads the flow builder saw.
-    seen: HashMap<String, std::collections::HashSet<u32>>,
+    seen: HashMap<String, crate::fast::HashSet<u32>>,
     /// Function symbol -> its local names.
     locals: HashMap<String, std::collections::BTreeSet<String>>,
     /// (function symbol, functions it is nested in, writes into names it
@@ -6982,10 +7157,10 @@ struct ModuleBindings {
     /// Imports inside functions and class bodies: (module, target).
     inner_imports: Vec<(String, String)>,
     /// Module -> names bound by imports anywhere in it.
-    imported: HashMap<String, std::collections::HashSet<String>>,
+    imported: HashMap<String, crate::fast::HashSet<String>>,
     /// (module, name) of those bound only in `if __name__ == "__main__":`,
     /// which code that imports the module does not get.
-    script: std::collections::HashSet<(String, String)>,
+    script: crate::fast::HashSet<(String, String)>,
 }
 
 impl ModuleBindings {
@@ -7303,11 +7478,11 @@ struct Handed<'c> {
     /// (see `flow::FunctionFlow::held_args`).
     held: BTreeMap<(String, String), (Option<String>, bool)>,
     /// The names functions and classes have.
-    names: std::collections::HashSet<&'c str>,
+    names: crate::fast::HashSet<&'c str>,
     /// (calling function, call node, slot, the argument as written).
     args: Vec<(String, String, String, String)>,
     lambdas: Vec<HandedLambda>,
-    packed: std::collections::HashSet<(String, String)>,
+    packed: crate::fast::HashSet<(String, String)>,
 }
 
 /// Most nodes a lambda is followed to as a value.
@@ -7345,7 +7520,7 @@ type HandedFound = BTreeMap<(String, String), Vec<HandedFunction>>;
 /// The arguments asked about, and those that are functions.
 #[derive(Default)]
 struct AskedHanded {
-    asked: std::collections::HashSet<(String, String)>,
+    asked: crate::fast::HashSet<(String, String)>,
     found: HandedFound,
 }
 
@@ -7461,12 +7636,12 @@ impl<'c> Handed<'c> {
             names: callables.keys().map(last).collect(),
             args: Vec::new(),
             lambdas: Vec::new(),
-            packed: std::collections::HashSet::new(),
+            packed: crate::fast::HashSet::default(),
         }
     }
 
     fn add(&mut self, scope: &Scope, f: &mut flow::FunctionFlow) {
-        let mut calls: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut calls: crate::fast::HashSet<String> = crate::fast::HashSet::default();
         for ((call, slot), text) in std::mem::take(&mut f.named_args) {
             let last = text.rsplit('.').next().unwrap_or(&text);
             if self.names.contains(last.trim()) {
@@ -7624,9 +7799,9 @@ fn lambda_links(
         &HashMap<String, FnInfo>,
     ),
 ) {
-    use std::collections::HashSet;
+    use crate::fast::HashSet;
     type To<'a> = (&'a str, Option<&'a str>, &'a EdgeKind);
-    let mut out: HashMap<&str, Vec<To>> = HashMap::new();
+    let mut out: HashMap<&str, Vec<To>> = HashMap::default();
     if !handed.lambdas.is_empty() {
         for l in &g.links {
             let to = (l.to.as_str(), l.slot.as_deref(), &l.kind);
@@ -7782,13 +7957,13 @@ fn lambda_targets(
             resolution: Resolution::Possible,
         });
     };
-    let mut in_functions: HashMap<&str, Vec<&HandedLambda>> = HashMap::new();
+    let mut in_functions: HashMap<&str, Vec<&HandedLambda>> = HashMap::default();
     for l in &handed.lambdas {
         let symbol = l.symbol.split('#').next().unwrap_or(&l.symbol);
         in_functions.entry(symbol).or_default().push(l);
     }
     // Lambdas of the code of modules, by scope.
-    let mut outside: HashMap<&str, Vec<ModuleLambda>> = HashMap::new();
+    let mut outside: HashMap<&str, Vec<ModuleLambda>> = HashMap::default();
     for (scope, call) in calls {
         let given = slots[call]
             .iter()
@@ -7828,7 +8003,7 @@ struct ModuleLambda {
     params: Vec<flow::Param>,
     /// The calls in its body: the callee (node id), an argument slot and the
     /// names the argument reads.
-    calls: Vec<(String, String, std::collections::HashSet<String>)>,
+    calls: Vec<(String, String, crate::fast::HashSet<String>)>,
 }
 
 /// The lambdas with parameters of a module's or a class's own code.
@@ -7871,7 +8046,7 @@ fn module_lambdas(
             walk_expr(self, e);
         }
     }
-    struct Names(std::collections::HashSet<String>);
+    struct Names(crate::fast::HashSet<String>);
     impl<'a> Visitor<'a> for Names {
         fn visit_expr(&mut self, e: &'a Expr) {
             if let Expr::Name(n) = e {
@@ -7888,7 +8063,7 @@ fn module_lambdas(
     let Some((_, module)) = module.max_by_key(|(m, _)| m.len()) else {
         return Vec::new();
     };
-    let mut callees: HashMap<(u64, u64, u64, u64), Vec<&str>> = HashMap::new();
+    let mut callees: HashMap<(u64, u64, u64, u64), Vec<&str>> = HashMap::default();
     let key = |s: &Span| (s.start_line, s.start_column, s.end_line, s.end_column);
     for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
         if let Some(s) = e.callsite.as_ref().and_then(|c| c.source.as_ref())
@@ -7935,7 +8110,7 @@ fn module_lambdas(
                 (format!("kw:{name}"), &k.value)
             });
             for (slot, a) in positional.chain(keywords) {
-                let mut names = Names(std::collections::HashSet::new());
+                let mut names = Names(crate::fast::HashSet::default());
                 names.visit_expr(a);
                 for t in to {
                     calls.push(((*t).to_owned(), slot.clone(), names.0.clone()));
@@ -7968,8 +8143,8 @@ fn handed_links(
         &SnapshotGraph,
         &enums::EnumIndex,
     ),
-) -> std::collections::HashSet<(String, String)> {
-    let mut known = std::collections::HashSet::new();
+) -> crate::fast::HashSet<(String, String)> {
+    let mut known = crate::fast::HashSet::default();
     let calls: Vec<_> = handed
         .args
         .iter()
@@ -8122,15 +8297,15 @@ fn handed_links(
         }
     }
     if !partials.is_empty() {
-        let mut out: HashMap<&str, Vec<(&str, Option<&str>)>> = HashMap::new();
+        let mut out: HashMap<&str, Vec<(&str, Option<&str>)>> = HashMap::default();
         for l in g.links.iter().filter(|l| l.kind == EdgeKind::DefUse) {
             out.entry(&l.from)
                 .or_default()
                 .push((&l.to, l.slot.as_deref()));
         }
         // Calls the call graph has of the function, by another name.
-        let mut called: HashMap<&str, Vec<&str>> = HashMap::new();
-        let functions: std::collections::HashSet<&str> = partials.iter().map(|p| p.1).collect();
+        let mut called: HashMap<&str, Vec<&str>> = HashMap::default();
+        let functions: crate::fast::HashSet<&str> = partials.iter().map(|p| p.1).collect();
         for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
             if let Some(c) = &e.callsite
                 && functions.contains(e.to.as_str())
@@ -8141,7 +8316,7 @@ fn handed_links(
         for (call, id, offset) in partials {
             let info = &infos[id];
             let mut calls: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-            let (mut at, mut seen) = (vec![call], std::collections::HashSet::new());
+            let (mut at, mut seen) = (vec![call], crate::fast::HashSet::default());
             while let Some(n) = at.pop() {
                 for (to, slot) in out.get(n).into_iter().flatten() {
                     let kind = g.nodes.get(*to).map(|n| &n.kind);
@@ -8262,7 +8437,7 @@ fn nonlocal_readers<'u>(
         }
         readers.extend(reads.iter().filter(|r| r.name == name && !r.declared));
     }
-    let seen: std::collections::HashSet<u32> = readers.iter().map(|r| r.offset).collect();
+    let seen: crate::fast::HashSet<u32> = readers.iter().map(|r| r.offset).collect();
     offsets.iter().all(|o| seen.contains(o)).then_some(readers)
 }
 
@@ -8278,11 +8453,11 @@ struct NameSites {
     module_reads: Vec<(String, u32, String)>,
     /// Names stored or deleted as an attribute of a module, or read through
     /// a module imported in a function.
-    module_attrs: std::collections::HashSet<String>,
+    module_attrs: crate::fast::HashSet<String>,
     /// Names deleted somewhere (`del CACHE`).
-    deleted: std::collections::HashSet<String>,
+    deleted: crate::fast::HashSet<String>,
     /// Modules whose names are read by computed name (`globals()`).
-    dynamic_modules: std::collections::HashSet<String>,
+    dynamic_modules: crate::fast::HashSet<String>,
     /// Imported names (dotted) read by computed name (`getattr(config, n)`).
     dynamic_prefixes: Vec<String>,
     /// `sys.modules`, `importlib.import_module`, `__import__`.
@@ -8292,8 +8467,8 @@ struct NameSites {
 fn name_sites(
     modules: &BTreeMap<String, ParsedModule>,
     bindings: &ModuleBindings,
-    names: &std::collections::HashSet<String>,
-    attrs: &std::collections::HashSet<String>,
+    names: &crate::fast::HashSet<String>,
+    attrs: &crate::fast::HashSet<String>,
 ) -> NameSites {
     use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
     use ruff_python_ast::{Expr, ExprContext};
@@ -8301,8 +8476,8 @@ fn name_sites(
         module: &'a str,
         path: &'a str,
         bindings: &'a ModuleBindings,
-        names: &'a std::collections::HashSet<String>,
-        attrs: &'a std::collections::HashSet<String>,
+        names: &'a crate::fast::HashSet<String>,
+        attrs: &'a crate::fast::HashSet<String>,
         out: &'a mut NameSites,
     }
     impl Scan<'_> {
@@ -8493,7 +8668,7 @@ fn name_aliases(
                     .insert(format!("{module}.{x}"), (t, (m.path.clone(), offset)));
             }
             if let Stmt::ClassDef(c) = s {
-                let bound: std::collections::HashSet<&str> = c
+                let bound: crate::fast::HashSet<&str> = c
                     .body
                     .iter()
                     .flat_map(|s| match s {
@@ -8543,7 +8718,8 @@ fn global_links(
     _enums: &enums::EnumIndex,
     prefix: &str,
 ) {
-    use std::collections::{BTreeSet, HashSet};
+    use crate::fast::HashSet;
+    use std::collections::BTreeSet;
     if uses.writes.is_empty() {
         return;
     }
@@ -8612,15 +8788,15 @@ fn global_links(
         .collect();
     // Names that may stand for each target: its own and the names
     // importing it.
-    let mut names: HashMap<String, BTreeSet<&str>> = HashMap::new();
-    let mut attrs: HashSet<String> = HashSet::new();
+    let mut names: HashMap<String, BTreeSet<&str>> = HashMap::default();
+    let mut attrs: HashSet<String> = HashSet::default();
     for t in &targets {
         let own = t.rsplit_once('.').map_or(*t, |(_, n)| n);
         names.entry(own.to_owned()).or_default().insert(t);
         attrs.insert(own.to_owned());
     }
     // Module-level names that are other names of a target's object.
-    let mut alias_loads: HashSet<(&str, u32)> = HashSet::new();
+    let mut alias_loads: HashSet<(&str, u32)> = HashSet::default();
     for (a, t) in &aliases {
         if let Some(t) = targets.get(t) {
             let own = a.rsplit_once('.').map_or(*a, |(_, n)| n);
@@ -8645,10 +8821,10 @@ fn global_links(
     let watched: HashSet<String> = names.keys().cloned().collect();
     let sites = name_sites(modules, &bindings, &watched, &attrs);
     // Targets something may read without the flow knowing.
-    let mut unknown: HashSet<&str> = HashSet::new();
+    let mut unknown: HashSet<&str> = HashSet::default();
     // Reads of each target: (consumer, slot).
     type Reader<'r> = (&'r Option<String>, &'r Option<String>);
-    let mut reads_of: HashMap<&str, Vec<Reader>> = HashMap::new();
+    let mut reads_of: HashMap<&str, Vec<Reader>> = HashMap::default();
     // Class attributes bound to a target's object (`table = CACHE` in a
     // class body): their reads by name are reads of the target, when all
     // are in functions and few.
@@ -8697,7 +8873,7 @@ fn global_links(
             .iter()
             .map(|(p, o, _)| (p.as_str(), *o))
             .collect();
-        let mut seen_attrs: HashMap<(&str, u32, &str), &flow::AttrRead> = HashMap::new();
+        let mut seen_attrs: HashMap<(&str, u32, &str), &flow::AttrRead> = HashMap::default();
         for m in selves {
             for r in &m.reads {
                 if !r.via_self && wanted.contains(&(m.path.as_str(), r.offset)) {
@@ -8774,7 +8950,7 @@ fn global_links(
     }
     // Targets whose object no other code holds: made at module level (or
     // by every rebinding) as a new dict, list or set.
-    let mut rebinds: HashMap<&str, bool> = HashMap::new();
+    let mut rebinds: HashMap<&str, bool> = HashMap::default();
     for ((_, _, _, writes), targets) in uses.writes.iter().zip(&resolved) {
         for (w, t) in writes.iter().zip(targets) {
             if let (true, Some(t)) = (w.rebind, t) {
@@ -8812,7 +8988,7 @@ fn global_links(
                 .filter(|(_, ts)| ts.contains(t))
                 .all(|(local, _)| sharing.names.get(local).is_none_or(|d| *d > depth))
     };
-    let mut hubs: HashMap<&str, String> = HashMap::new();
+    let mut hubs: HashMap<&str, String> = HashMap::default();
     let mut new_links = Vec::new();
     for ((symbol, _, _, writes), targets) in uses.writes.iter().zip(&resolved) {
         for (w, t) in writes.iter().zip(targets) {

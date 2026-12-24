@@ -4,7 +4,8 @@
 //! code: a plain function there is called with the object as its first
 //! argument.
 
-use std::collections::{BTreeMap, HashSet};
+use crate::fast::HashSet;
+use std::collections::BTreeMap;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Stmt};

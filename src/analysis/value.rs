@@ -178,11 +178,11 @@ pub struct FlowGraph {
     pub owned_args: BTreeMap<(String, String), Option<String>>,
     /// Node ids by function, built on first use once the graph is complete.
     #[serde(skip)]
-    by_function: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>>,
+    by_function: std::sync::OnceLock<crate::fast::HashMap<String, Vec<String>>>,
     /// Resolved argument links (indexes into `links`) by the function of
     /// the call site, built on first use once the graph is complete.
     #[serde(skip)]
-    args_by_function: std::sync::OnceLock<std::collections::HashMap<String, Vec<usize>>>,
+    args_by_function: std::sync::OnceLock<crate::fast::HashMap<String, Vec<usize>>>,
     /// A number of its own, given on first use once the graph is complete
     /// (see `serial`).
     #[serde(skip)]
@@ -251,8 +251,7 @@ impl FlowGraph {
         function: &str,
     ) -> impl Iterator<Item = (&'g String, &'g FlowNodeInfo)> + 'g {
         let index = self.by_function.get_or_init(|| {
-            let mut m: std::collections::HashMap<String, Vec<String>> =
-                std::collections::HashMap::new();
+            let mut m: crate::fast::HashMap<String, Vec<String>> = crate::fast::HashMap::default();
             for (id, n) in &self.nodes {
                 m.entry(n.function.clone()).or_default().push(id.clone());
             }
@@ -270,8 +269,7 @@ impl FlowGraph {
     /// parameters, so the grouping is computed once.
     pub fn arg_links_of<'g>(&'g self, function: &str) -> impl Iterator<Item = &'g FlowLink> + 'g {
         let index = self.args_by_function.get_or_init(|| {
-            let mut m: std::collections::HashMap<String, Vec<usize>> =
-                std::collections::HashMap::new();
+            let mut m: crate::fast::HashMap<String, Vec<usize>> = crate::fast::HashMap::default();
             for (i, link) in self.links.iter().enumerate() {
                 if link.kind != EdgeKind::ArgToParam || link.resolution != Resolution::Resolved {
                     continue;
@@ -365,8 +363,44 @@ struct Place {
 struct Entered {
     /// The calls it came from, and where they were reached.
     calls: Vec<(Place, u32)>,
+    came: Met<(u32, u32)>,
     /// The links it goes back to callers by.
     outs: Vec<Out>,
+    goes: Met<(u32, u32, u32)>,
+}
+
+/// Keys met so far: a few are looked through, more are hashed.
+struct Met<K> {
+    few: Vec<K>,
+    many: HashSet<K>,
+}
+
+impl<K> Default for Met<K> {
+    fn default() -> Self {
+        Met {
+            few: Vec::new(),
+            many: HashSet::default(),
+        }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash> Met<K> {
+    const FEW: usize = 16;
+
+    /// Whether the key is a new one.
+    fn add(&mut self, key: K) -> bool {
+        if !self.many.is_empty() {
+            return self.many.insert(key);
+        }
+        if self.few.contains(&key) {
+            return false;
+        }
+        self.few.push(key);
+        if self.few.len() > Self::FEW {
+            self.many.extend(self.few.drain(..));
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -417,8 +451,7 @@ const NO_CALL: &str = "";
 impl Entered {
     /// Whether the link is another one than those known.
     fn add(&mut self, out: Out) -> bool {
-        let key = |o: &Out| (o.link.to, o.link.slot, o.link.call);
-        let new = !self.outs.iter().any(|o| key(o) == key(&out));
+        let new = self.goes.add((out.link.to, out.link.slot, out.link.call));
         if new {
             self.outs.push(out);
         }
@@ -430,8 +463,8 @@ impl Entered {
 /// of the time of a traversal. Slot 0 is none.
 #[derive(Clone, Default)]
 struct Names {
-    ids: HashMap<String, u32>,
-    list: Vec<String>,
+    ids: HashMap<Rc<str>, u32>,
+    list: Vec<Rc<str>>,
     slots: HashMap<String, u32>,
 }
 
@@ -441,8 +474,9 @@ impl Names {
             return *n;
         }
         let n = self.list.len() as u32;
-        self.list.push(id.to_owned());
-        self.ids.insert(id.to_owned(), n);
+        let id: Rc<str> = id.into();
+        self.list.push(id.clone());
+        self.ids.insert(id, n);
         n
     }
 
@@ -689,7 +723,7 @@ impl<'g> Walker<'g> {
         if let Some(known) = self.info[at] {
             return known;
         }
-        let id = &self.names.list[at];
+        let id = &*self.names.list[at];
         let kind = self.g.nodes.get(id).map(|n| n.kind);
         let info = Info {
             hub: self.g.hubs.contains(id),
@@ -739,7 +773,7 @@ impl<'g> Walker<'g> {
             to_callers,
             truncated,
         } = self.go(seeds, max_nodes, more, &mut |_, _| false);
-        let id = |at: u32| self.names.list[at as usize].clone();
+        let id = |at: u32| self.names.list[at as usize].to_string();
         Traversal {
             reached: reached.into_iter().map(|(at, r)| (id(at), r)).collect(),
             to_callers: to_callers.into_iter().map(id).collect(),
@@ -1006,8 +1040,7 @@ impl<'g> Walker<'g> {
                                 continue;
                             }
                             let into = entered.entry(l.to).or_default();
-                            let same = |c: &(Place, u32)| (c.0.at, c.0.way) == (at, way);
-                            if into.calls.iter().any(same) {
+                            if !into.came.add((at, way)) {
                                 continue;
                             }
                             let call = Place {
@@ -1046,13 +1079,4 @@ impl<'g> Walker<'g> {
             truncated,
         }
     }
-}
-
-/// Functions where the value was found in code, not only as an unused call result.
-pub fn proven_functions(g: &FlowGraph, t: &Traversal) -> BTreeSet<String> {
-    t.reached
-        .iter()
-        .filter(|(_, r)| r.via_value)
-        .filter_map(|(id, _)| g.nodes.get(id).map(|n| n.function.clone()))
-        .collect()
 }

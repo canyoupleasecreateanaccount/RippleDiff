@@ -22,6 +22,8 @@ pub(super) fn kind(i: usize) -> Value {
         name: KINDS[i].into(),
         kind: EnumKind::Int,
         mixin: false,
+        flag: false,
+        custom: false,
         value: Some(Value::Int(i as i64)),
     }))
 }
@@ -46,13 +48,13 @@ fn empty() -> Value {
 }
 
 /// One parameter: (name, kind index, default: absent / known / unknown,
-/// annotated).
-type Param = (String, usize, Option<Option<Value>>, bool);
+/// the text of its annotation).
+type Param = (String, usize, Option<Option<Value>>, Option<String>);
 
 impl Interp<'_> {
     /// The parameters of a def of the snapshot, as CPython's signature lists
     /// them, or why they are not known.
-    fn def_params(&mut self, f: &value::FuncVal) -> Result<Vec<Param>, String> {
+    fn def_params(&mut self, f: &value::FuncVal, depth: usize) -> Result<Vec<Param>, String> {
         if f.lambda.is_some() || !f.partial.is_empty() || !f.partial_kwargs.is_empty() {
             return Err(
                 "the signature of a lambda or partial is outside the simulation subset".into(),
@@ -78,6 +80,10 @@ impl Interp<'_> {
             .to_owned();
         let p = &def.parameters;
         let mut out = Vec::new();
+        let note = |p: &ast::Parameter| {
+            let text = &self.snap.parsed_module(&module)?.text;
+            Some(text[p.annotation.as_ref()?.range()].to_owned())
+        };
         let default = |pd: &ast::ParameterWithDefault| -> Option<Option<Value>> {
             let d = pd.default.as_deref()?;
             let name = pd.parameter.name.id.as_str();
@@ -95,7 +101,7 @@ impl Interp<'_> {
                 pd.parameter.name.id.to_string(),
                 0,
                 default(pd),
-                pd.parameter.annotation.is_some(),
+                note(&pd.parameter),
             ));
         }
         for pd in &p.args {
@@ -103,22 +109,50 @@ impl Interp<'_> {
                 pd.parameter.name.id.to_string(),
                 1,
                 default(pd),
-                pd.parameter.annotation.is_some(),
+                note(&pd.parameter),
             ));
         }
         if let Some(v) = &p.vararg {
-            out.push((v.name.id.to_string(), 2, None, v.annotation.is_some()));
+            out.push((v.name.id.to_string(), 2, None, note(v)));
         }
         for pd in &p.kwonlyargs {
             out.push((
                 pd.parameter.name.id.to_string(),
                 3,
                 default(pd),
-                pd.parameter.annotation.is_some(),
+                note(&pd.parameter),
             ));
         }
         if let Some(v) = &p.kwarg {
-            out.push((v.name.id.to_string(), 4, None, v.annotation.is_some()));
+            out.push((v.name.id.to_string(), 4, None, note(v)));
+        }
+        // A default that is no literal: computed as a call computes it.
+        let given = p.posonlyargs.iter().chain(&p.args).chain(&p.kwonlyargs);
+        let mut todo = Vec::new();
+        for pd in given {
+            let name = pd.parameter.name.id.as_str();
+            if let Some(d) = pd.default.as_deref()
+                && let Some(at) = out.iter().position(|o| o.0 == name && o.2 == Some(None))
+                && !f
+                    .captured
+                    .iter()
+                    .any(|(k, _)| k.strip_prefix(DEFAULT_KEY) == Some(name))
+            {
+                todo.push((at, d, name.to_owned()));
+            }
+        }
+        if !todo.is_empty()
+            && let Some(parsed) = self.snap.parsed_module(&module)
+        {
+            let mut frame = self.module_frame(&module, parsed);
+            frame.symbol = f.symbol.clone();
+            for (at, d, name) in todo {
+                let reason = self.reason.clone();
+                if let Ok((Some(v), _)) = self.param_default(&frame, d, &f.symbol, &name, depth) {
+                    out[at].2 = Some(Some(v));
+                }
+                self.reason = reason;
+            }
         }
         Ok(out)
     }
@@ -139,9 +173,7 @@ impl Interp<'_> {
             Expr::Name(_) | Expr::Attribute(_) => {
                 let parts = dotted(d)?;
                 let full = self.snap.enums().resolve(module, &parts)?;
-                self.snap
-                    .enums()
-                    .constant(&full)
+                self.constant(&full)
                     .or_else(|| self.snap.enums().member_by_symbol(&full))
                     .or_else(|| stdlib_constant(&full))
             }
@@ -150,13 +182,20 @@ impl Interp<'_> {
     }
 
     /// The parameters CPython's signature shows for a callable value.
-    fn callable_params(&mut self, v: &Value) -> Result<Vec<Param>, String> {
+    fn callable_params(&mut self, v: &Value, depth: usize) -> Result<Vec<Param>, String> {
         match v {
+            Value::Func(f) if f.symbol == "<builtin>.object.__init__" && f.bound.is_none() => {
+                Ok(vec![
+                    ("self".into(), 0, None, None),
+                    ("args".into(), 2, None, None),
+                    ("kwargs".into(), 4, None, None),
+                ])
+            }
             Value::Func(f) if f.symbol.starts_with("<builtin>.") => {
                 Err("the signature of a builtin is outside the simulation subset".into())
             }
             Value::Func(f) => {
-                let mut params = self.def_params(f)?;
+                let mut params = self.def_params(f, depth)?;
                 if f.bound.is_some() {
                     if params.first().is_none_or(|p| p.1 > 1) {
                         return Err("a bound method without a first parameter".into());
@@ -195,7 +234,7 @@ impl Interp<'_> {
                     partial_kwargs: Vec::new(),
                     attrs: Default::default(),
                 };
-                self.callable_params(&Value::Func(Rc::new(f)))
+                self.callable_params(&Value::Func(Rc::new(f)), depth)
             }
             _ => Err(format!(
                 "the signature of a {} is outside the simulation subset",
@@ -210,6 +249,7 @@ impl Interp<'_> {
         name: &str,
         args: &[Value],
         kwargs: &[(String, Value)],
+        depth: usize,
     ) -> Val {
         let flags = kwargs.iter().all(|(_, v)| matches!(v, Value::Bool(_)));
         let ([v], true) = (args, flags) else {
@@ -227,12 +267,12 @@ impl Interp<'_> {
                 .collect();
             return self.external_call(name, &args, &kwargs);
         }
-        let params = match self.callable_params(v) {
+        let params = match self.callable_params(v, depth) {
             Ok(p) => p,
             Err(why) => return self.unknown(why),
         };
         if name == "inspect.getfullargspec" {
-            return self.full_arg_spec(v, params);
+            return self.full_arg_spec(v, params, depth);
         }
         let mut items = Vec::new();
         for (pname, k, default, annotated) in params {
@@ -250,7 +290,7 @@ impl Interp<'_> {
                     "the default is not a literal or a constant".into(),
                 ),
             }
-            if annotated {
+            if annotated.is_some() {
                 o.set_unknown("annotation", "annotations are not evaluated".into());
             } else {
                 o.set("annotation", empty());
@@ -270,21 +310,37 @@ impl Interp<'_> {
         Some(sig)
     }
 
-    fn full_arg_spec(&mut self, v: &Value, mut params: Vec<Param>) -> Val {
+    fn full_arg_spec(&mut self, v: &Value, mut params: Vec<Param>, depth: usize) -> Val {
         // getfullargspec keeps the bound first parameter.
         if let Value::Func(f) = v
             && f.bound.is_some()
         {
-            match self.def_params(f) {
+            match self.def_params(f, depth) {
                 Ok(p) => params = p,
                 Err(why) => return self.unknown(why),
             }
         }
-        if params.iter().any(|p| p.3) {
-            return self.unknown(
-                "getfullargspec() of annotated parameters is outside the simulation subset",
-            );
+        // The annotations are not evaluated: one value from outside, the
+        // same while their text is.
+        let mut notes: Vec<String> = params
+            .iter()
+            .filter_map(|p| Some(format!("{}: {}", p.0, p.3.as_ref()?)))
+            .collect();
+        let mut of = v.to_string();
+        if let Value::Func(f) = v {
+            of = f.symbol.clone();
+            if let Some((def, _, module)) = self.snap.function(&f.symbol)
+                && let Some(r) = &def.returns
+            {
+                notes.push(format!("-> {}", &module.text[r.range()]));
+            }
         }
+        let annotations = if notes.is_empty() {
+            Value::dict(Vec::new())
+        } else {
+            let named = format!("inspect.getfullargspec({of}).annotations");
+            self.environment_name(&named, &notes.join(", "))?
+        };
         let mut args = Vec::new();
         let mut defaults = Vec::new();
         let mut kwonly = Vec::new();
@@ -331,7 +387,7 @@ impl Interp<'_> {
                     Value::dict(kwdefaults)
                 },
             ),
-            ("annotations", Value::dict(Vec::new())),
+            ("annotations", annotations),
         ];
         Some(Value::Object(Rc::new(Object {
             class: "inspect.FullArgSpec".into(),

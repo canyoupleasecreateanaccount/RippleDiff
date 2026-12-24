@@ -709,7 +709,7 @@ pub(super) struct SetAttribute<'a> {
 #[derive(Default)]
 pub(super) struct DictUses {
     /// Expressions whose use changes nothing in what they give.
-    only_read: std::collections::HashSet<TextRange>,
+    only_read: crate::fast::HashSet<TextRange>,
 }
 
 impl DictUses {
@@ -1992,7 +1992,7 @@ struct Builder<'a> {
     guards: Vec<String>,
     /// Assignment expressions (`(m := f(x))`) bound before their
     /// statement's own expressions are read, with their value nodes.
-    walrus: std::collections::HashMap<TextRange, String>,
+    walrus: crate::fast::HashMap<TextRange, String>,
     /// Names the function declares `global` or `nonlocal`: a write to one
     /// leaves the function.
     outer: BTreeSet<String>,
@@ -2000,23 +2000,23 @@ struct Builder<'a> {
     captured: BTreeSet<String>,
     /// Value nodes that are a container made in this function (and the
     /// writes into one), with its kind.
-    containers: std::collections::HashMap<String, Fresh>,
+    containers: crate::fast::HashMap<String, Fresh>,
     /// Parameter nodes and the writes into the objects they give, with the
     /// parameter node: the object came from the caller.
-    param_of: std::collections::HashMap<String, String>,
+    param_of: crate::fast::HashMap<String, String>,
     /// Kept marks (see `kept_key`) the statement being built added.
     marked_now: BTreeSet<String>,
     /// Value nodes that hold what a call returned (`d = f(x)`), and the
     /// writes into it, with the call nodes.
-    held: std::collections::HashMap<String, BTreeSet<String>>,
+    held: crate::fast::HashMap<String, BTreeSet<String>>,
     /// Call nodes by the range of their call expression.
-    call_ids: std::collections::HashMap<TextRange, String>,
+    call_ids: crate::fast::HashMap<TextRange, String>,
     /// Calls whose result a `return` gives (see `FunctionFlow::fresh_return`).
     returned_calls: Vec<TextRange>,
     /// Definitions of names bound to what an attribute holds (`info =
     /// im.info`) or to an object in it (`state = self.states[m]`): the
     /// attribute, whether through the first parameter, and how deep.
-    attr_alias: std::collections::HashMap<String, (String, bool, usize)>,
+    attr_alias: crate::fast::HashMap<String, (String, bool, usize)>,
     /// Which objects in the function's own containers other code may hold
     /// (for writes into an item of an item, `d[a][b] = v`).
     items: super::sharing::Sharing,
@@ -2028,20 +2028,20 @@ struct Builder<'a> {
     closure_names: BTreeSet<String>,
     /// Definitions of names that hold an instance of a class, with the
     /// class as written (see `annotated_class`, `constructed_class`).
-    types: std::collections::HashMap<String, String>,
+    types: crate::fast::HashMap<String, String>,
     /// Definitions of `for` targets that hold an item of a container named
     /// by the loop (`for row in rows`), with the name and how deep in it.
-    item_alias: std::collections::HashMap<String, (String, usize)>,
+    item_alias: crate::fast::HashMap<String, (String, usize)>,
     /// Values that escape for another reason than a container given only
     /// to calls (see `FunctionFlow::kept_escapes`).
-    other_escapes: std::collections::HashSet<String>,
+    other_escapes: crate::fast::HashSet<String>,
     /// The call a statement is (`rows.append(v)`), while it is read.
     adding: Option<TextRange>,
     /// The sources of the implicit calls of functions of the analyzed code
     /// in the function (see `FunctionFlow::operands`).
-    sites: &'a std::collections::HashSet<TextRange>,
+    sites: &'a crate::fast::HashSet<TextRange>,
     /// How many slots of `FunctionFlow::operands` each node has.
-    operand_slots: std::collections::HashMap<String, usize>,
+    operand_slots: crate::fast::HashMap<String, usize>,
     /// Links the values of a part of such a source.
     in_operand: bool,
     /// Record the uses of names and the targets written to (see
@@ -3809,8 +3809,7 @@ impl<'a> Builder<'a> {
         let mut state = Some(state);
         let guards_at_entry = self.guards.len();
         for stmt in body {
-            let Some(current) = state.clone() else { break };
-            let mut s = current;
+            let Some(mut s) = state.take() else { break };
             self.note_captured(&s);
             self.bind_walrus(stmt, &mut s);
             // Before the `return` itself counts as keeping the value.
@@ -4348,7 +4347,7 @@ pub(super) fn build(
     root: AnyNodeRef<'_>,
     module: &ParsedModule,
     prefix: &str,
-    sites: &std::collections::HashSet<TextRange>,
+    sites: &crate::fast::HashSet<TextRange>,
 ) -> FunctionFlow {
     build_with(symbol, def, root, module, (prefix, sites), false)
 }
@@ -4363,7 +4362,7 @@ pub(super) fn build_recorded(
     root: AnyNodeRef<'_>,
     module: &ParsedModule,
     prefix: &str,
-    sites: &std::collections::HashSet<TextRange>,
+    sites: &crate::fast::HashSet<TextRange>,
 ) -> FunctionFlow {
     build_with(symbol, def, root, module, (prefix, sites), true)
 }
@@ -4373,7 +4372,7 @@ fn build_with(
     def: &StmtFunctionDef,
     root: AnyNodeRef<'_>,
     module: &ParsedModule,
-    (prefix, sites): (&str, &std::collections::HashSet<TextRange>),
+    (prefix, sites): (&str, &crate::fast::HashSet<TextRange>),
     record: bool,
 ) -> FunctionFlow {
     let mut b = Builder {
@@ -4383,26 +4382,26 @@ fn build_with(
         root,
         flow: FunctionFlow::default(),
         guards: Vec::new(),
-        walrus: std::collections::HashMap::new(),
+        walrus: crate::fast::HashMap::default(),
         outer: outer_names(&def.body),
         captured: captured_names(&def.body),
-        containers: std::collections::HashMap::new(),
-        param_of: std::collections::HashMap::new(),
+        containers: crate::fast::HashMap::default(),
+        param_of: crate::fast::HashMap::default(),
         marked_now: BTreeSet::new(),
-        held: std::collections::HashMap::new(),
-        call_ids: std::collections::HashMap::new(),
+        held: crate::fast::HashMap::default(),
+        call_ids: crate::fast::HashMap::default(),
         returned_calls: Vec::new(),
-        attr_alias: std::collections::HashMap::new(),
+        attr_alias: crate::fast::HashMap::default(),
         items: super::sharing::Sharing::of_function(def),
         globals: global_names(&def.body),
         literals: BTreeSet::new(),
         closure_names: BTreeSet::new(),
-        types: std::collections::HashMap::new(),
-        item_alias: std::collections::HashMap::new(),
-        other_escapes: std::collections::HashSet::new(),
+        types: crate::fast::HashMap::default(),
+        item_alias: crate::fast::HashMap::default(),
+        other_escapes: crate::fast::HashSet::default(),
         adding: None,
         sites,
-        operand_slots: std::collections::HashMap::new(),
+        operand_slots: crate::fast::HashMap::default(),
         in_operand: false,
         record,
     };

@@ -1,0 +1,514 @@
+//! How two versions of a function use code outside the repository
+//! differently: the names of two outside values (`pandas.read_csv('a')#1`,
+//! see `Interp::external_call_as`) say how each was made, and where the
+//! names part, the versions made another call, passed other arguments or
+//! read something else.
+
+use crate::languages::python::value::{self, Value};
+
+/// How much of one side is shown.
+const MOST: usize = 160;
+/// How many values given as arguments are looked into.
+const DEEPEST: usize = 8;
+
+/// The parts of a name: `a.b('x')#1.c[0]` is `a`, `b('x')#1`, `c[0]`.
+fn parts(name: &str) -> Vec<&str> {
+    split(name, |rest| rest.starts_with('.').then_some(1))
+}
+
+/// `text` cut at the separators found outside brackets and quotes.
+fn split(text: &str, separator: impl Fn(&str) -> Option<usize>) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let (mut out, mut start, mut depth, mut i) = (Vec::new(), 0, 0usize, 0);
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match quote {
+            Some(q) => match c {
+                b'\\' => i += 1,
+                _ if c == q => quote = None,
+                _ => {}
+            },
+            None => match c {
+                b'\'' | b'"' => quote = Some(c),
+                b'(' | b'[' | b'{' | b'<' => depth += 1,
+                b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
+                _ if depth == 0 && text.is_char_boundary(i) => {
+                    if let Some(n) = separator(&text[i..]) {
+                        out.push(&text[start..i]);
+                        i += n;
+                        start = i;
+                        continue;
+                    }
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    out.push(&text[start.min(text.len())..]);
+    out
+}
+
+/// A part cut into what is called, its arguments and the call's number:
+/// `b('x')#1` is `b`, `'x'`, `#1`.
+fn call(part: &str) -> Option<(&str, &str, &str)> {
+    let end = part.rfind(")#")?;
+    let open = part.find('(')?;
+    (open < end && open > 0).then(|| (&part[..open], &part[open + 1..end], &part[end + 1..]))
+}
+
+/// The names with the arguments left out.
+fn bare(name: &str) -> String {
+    parts(name)
+        .into_iter()
+        .map(|p| call(p).map_or(p, |(f, _, _)| f))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Whether two outside values with these names were surely made in
+/// different ways. Where a name says that an argument is not known, only
+/// other calls tell.
+pub fn differ(b: &str, a: &str) -> bool {
+    let unknown = |n: &str| n.contains(value::UNKNOWN_ARGUMENT);
+    b != a && (!(unknown(b) || unknown(a)) || bare(b) != bare(a))
+}
+
+/// Where the two names part, as shown to a reader: the calls that differ,
+/// with the arguments that do.
+pub fn difference(b: &str, a: &str) -> String {
+    let (b, a) = parting(b, a, 0);
+    sides("uses", &b, &a)
+}
+
+/// `uses f(1) before the change, f(2) after`.
+pub fn sides(how: &str, b: &str, a: &str) -> String {
+    let (x, y) = (fit(b), fit(a));
+    if x == y {
+        return format!("{how} {x} with other values");
+    }
+    format!("{how} {x} before the change, {y} after")
+}
+
+/// The place `name` of an outside object (`resp.headers['X']`).
+pub fn place(o: &value::Object, name: &str) -> String {
+    let label = value::placeholder_label(&o.class);
+    fit(&match name.starts_with('[') {
+        true => format!("{label}{name}"),
+        false => format!("{label}.{name}"),
+    })
+}
+
+/// How the versions gave the outside object other values: what they wrote
+/// into the place `name`, or the arguments kept for the call that made it.
+pub fn written(o: &value::Object, name: &str, b: &Value, a: &Value) -> String {
+    if name == value::ITEM_LOG {
+        return items_written(o, b, a);
+    }
+    if name.starts_with('(') {
+        let (b, a) = narrowed(&b.to_string(), &a.to_string(), 0);
+        let call = fit(value::placeholder_label(&o.class));
+        return format!("{} in {call}", sides("uses", &b, &a));
+    }
+    let (b, a) = narrowed(&b.to_string(), &a.to_string(), 0);
+    sides(&format!("sets {} to", place(o, name)), &b, &a)
+}
+
+/// The first item the versions wrote into `o` differently.
+fn items_written(o: &value::Object, b: &Value, a: &Value) -> String {
+    let pairs = |v: &Value| match v {
+        Value::Tuple(t) => t.to_vec(),
+        _ => Vec::new(),
+    };
+    let (b, a) = (pairs(b), pairs(a));
+    let at = b.iter().zip(&a).take_while(|(x, y)| x.same(y)).count();
+    let pair = |v: Option<&Value>| match v {
+        Some(Value::Tuple(t)) if t.len() == 2 => Some((t[0].to_string(), t[1].to_string())),
+        _ => None,
+    };
+    let label = fit(value::placeholder_label(&o.class));
+    match (pair(b.get(at)), pair(a.get(at))) {
+        (Some((k, _)), None) => format!(
+            "sets {} only before the change",
+            fit(&format!("{label}[{k}]"))
+        ),
+        (None, Some((k, _))) => format!(
+            "sets {} only after the change",
+            fit(&format!("{label}[{k}]"))
+        ),
+        (Some((k1, x)), Some((k2, y))) if k1 == k2 => {
+            let (x, y) = narrowed(&x, &y, 0);
+            sides(
+                &format!("sets {} to", fit(&format!("{label}[{k1}]"))),
+                &x,
+                &y,
+            )
+        }
+        (Some((k1, _)), Some((k2, _))) => {
+            let (x, y) = narrowed(&k1, &k2, 0);
+            sides(&format!("sets the items of {label} under"), &x, &y)
+        }
+        (None, None) => format!("sets the items of {label} in another way"),
+    }
+}
+
+fn parting(b: &str, a: &str, depth: usize) -> (String, String) {
+    let (pb, pa) = (parts(b), parts(a));
+    let same = pb.iter().zip(&pa).take_while(|(x, y)| x == y).count();
+    // One continues the other: the last part they share, then the rest.
+    let i = same.min(pb.len() - 1).min(pa.len() - 1);
+    let (sb, sa) = (pb[i], pa[i]);
+    if same < pb.len().min(pa.len()) && depth < DEEPEST {
+        if let (Some((f, x, n)), Some((g, y, m))) = (call(sb), call(sa))
+            && f == g
+            && n == m
+        {
+            let (x, y) = (whole(x), whole(y));
+            if let Some((x, y)) = one_differs(&arguments(&x), &arguments(&y))
+                && let Some(inner) = inside(x, y, depth)
+            {
+                return inner;
+            }
+        } else if let Some(inner) = inside(sb, sa, depth) {
+            return inner;
+        }
+    }
+    (shown(&pb, i, sa), shown(&pa, i, sb))
+}
+
+/// The value both texts show, without `name=` before it.
+fn argument(s: &str) -> &str {
+    match s.split_once('=') {
+        Some((k, v)) if k.chars().all(|c| c.is_alphanumeric() || c == '_') => v,
+        _ => s,
+    }
+}
+
+/// The only two items that differ.
+fn one_differs<'t>(b: &[&'t str], a: &[&'t str]) -> Option<(&'t str, &'t str)> {
+    if b.len() != a.len() {
+        return None;
+    }
+    let mut other = b.iter().zip(a).filter(|(x, y)| x != y);
+    let (x, y) = other.next()?;
+    other.next().is_none().then(|| (argument(x), argument(y)))
+}
+
+/// Where two texts of values part, when that is in one value from outside
+/// or in one operand.
+fn inside(b: &str, a: &str, depth: usize) -> Option<(String, String)> {
+    let (b, a) = (whole(b), whole(a));
+    let external = |s: &str| {
+        let s = s.strip_prefix("<external ")?.strip_suffix('>')?;
+        // One value, not `<external a>, <external b>`.
+        (split(&format!("<{s}>"), |r| r.starts_with(',').then_some(1)).len() == 1)
+            .then(|| s.to_owned())
+    };
+    if let (Some(x), Some(y)) = (external(&b), external(&a)) {
+        return Some(parting(&x, &y, depth + 1));
+    }
+    // `(<external a> + 1)`, `(1, <external a>)`.
+    let inner = |s: &str| Some(s.strip_prefix('(')?.strip_suffix(')')?.to_owned());
+    let (x, y) = (inner(&b)?, inner(&a)?);
+    let words = |s: &'static str, t: &'_ str| -> Vec<String> {
+        split(t, |r| r.starts_with(s).then_some(s.len()))
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    };
+    [", ", " "].into_iter().find_map(|s| {
+        let (x, y) = (words(s, &x), words(s, &y));
+        let refs = |v: &'_ [String]| v.iter().map(String::as_str).collect::<Vec<_>>().join("\0");
+        let (x, y) = (refs(&x), refs(&y));
+        let (x, y): (Vec<&str>, Vec<&str>) = (x.split('\0').collect(), y.split('\0').collect());
+        let (x, y) = one_differs(&x, &y)?;
+        inside(x, y, depth + 1)
+    })
+}
+
+/// Two texts of values, or of the one outside value in them that differs.
+fn narrowed(b: &str, a: &str, depth: usize) -> (String, String) {
+    inside(b, a, depth).unwrap_or_else(|| (b.to_owned(), a.to_owned()))
+}
+
+fn arguments(text: &str) -> Vec<&str> {
+    split(text, |r| r.starts_with(", ").then_some(2))
+}
+
+/// The text a shortened one (`...8f148bea`) stands for, when the run kept
+/// it.
+fn whole(text: &str) -> String {
+    value::long_text(text).unwrap_or_else(|| text.to_owned())
+}
+
+/// The part `i` of a name with the module path before it, its arguments
+/// without those that `other`, the same part in the other version, has too.
+fn shown(parts: &[&str], i: usize, other: &str) -> String {
+    let plain = |p: &str| p.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let mut from = i;
+    while from > 0 && plain(parts[from - 1]) {
+        from -= 1;
+    }
+    let mut out = String::new();
+    if from > 0 {
+        out.push_str("...");
+    }
+    for p in &parts[from..i] {
+        out.push_str(p);
+        out.push('.');
+    }
+    let part = parts[i];
+    match (call(part), call(other)) {
+        (Some((f, x, n)), Some((g, y, m))) if f == g && x != y => {
+            let (x, y) = (whole(x), whole(y));
+            let (x, y) = (arguments(&x), arguments(&y));
+            let mut args: Vec<&str> = Vec::new();
+            for (k, v) in x.iter().enumerate() {
+                let kept = if argument(v) != *v {
+                    !y.contains(v)
+                } else {
+                    y.get(k) != Some(v)
+                };
+                match args.last() {
+                    _ if kept => args.push(v),
+                    Some(&"...") => {}
+                    _ => args.push("..."),
+                }
+            }
+            out.push_str(&format!("{f}({})", args.join(", ")));
+            if n != m {
+                out.push_str(n);
+            }
+        }
+        (Some((f, x, n)), other) => {
+            out.push_str(&format!("{f}({})", whole(x)));
+            // The same call made another time.
+            if other.is_some_and(|(g, y, _)| f == g && x == y) {
+                out.push_str(n);
+            }
+        }
+        _ => out.push_str(part),
+    }
+    if parts.len() > i + 1 && other == part {
+        out.push('.');
+        out.push_str(parts[i + 1]);
+    }
+    out
+}
+
+/// A text of outside values for a reader: what was cut out of names is
+/// back, `<external x>` is `x`, and arguments deep inside give way to `...`
+/// until it is short enough.
+pub fn fit(text: &str) -> String {
+    let text = plain(&expanded(text, 0));
+    if text.chars().count() <= MOST {
+        return text;
+    }
+    for depth in (0..DEEPEST).rev() {
+        let short = collapsed(&text, depth);
+        if short.chars().count() <= MOST {
+            return short;
+        }
+    }
+    let text = collapsed(&text, 0);
+    match text.char_indices().nth(MOST) {
+        Some((at, _)) => format!("{}...", &text[..at]),
+        None => text,
+    }
+}
+
+/// The text with the names of `module` as its own code writes them.
+pub fn within(text: &str, module: &str) -> String {
+    let prefix = format!("{module}.");
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(&prefix) {
+        out.push_str(&rest[..at]);
+        let own = !out.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+            || out.ends_with("...");
+        if !own {
+            out.push_str(&prefix);
+        }
+        rest = &rest[at + prefix.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The text with what the run cut out of it (`...8f148bea`, `...#8f148bea`).
+fn expanded(text: &str, depth: usize) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("...") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let hash = usize::from(tail[3..].starts_with('#'));
+        let end = 3 + hash + 8;
+        match tail.get(..end).and_then(value::long_text) {
+            Some(t) if depth < DEEPEST && out.len() < 4000 => {
+                out.push_str(&expanded(&t, depth + 1));
+                rest = &tail[end..];
+            }
+            _ => {
+                out.push_str("...");
+                rest = &tail[3..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The text without the marks of outside values and the number of a first
+/// call.
+fn plain(text: &str) -> String {
+    const MARK: &str = "<external ";
+    let mut out = String::new();
+    // Whether each `<` that is open starts a mark.
+    let mut open: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let c = rest.chars().next().unwrap_or(' ');
+        if rest.starts_with(MARK) {
+            open.push(true);
+            i += MARK.len();
+            continue;
+        }
+        if rest.starts_with("#1") && !rest[2..].starts_with(|c: char| c.is_ascii_digit()) {
+            i += 2;
+            continue;
+        }
+        match c {
+            // `a < b` is no bracket.
+            '<' if !rest[1..].starts_with([' ', '=']) => {
+                open.push(false);
+                out.push(c);
+            }
+            '>' if !out.ends_with(' ') && !out.ends_with('-') => {
+                if open.pop() != Some(true) {
+                    out.push(c);
+                }
+            }
+            c => out.push(c),
+        }
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// The text with the arguments of calls more than `depth` brackets deep
+/// left out.
+fn collapsed(text: &str, depth: usize) -> String {
+    /// Arguments this short stay.
+    const SHORT: usize = 8;
+    let mut out = String::new();
+    // Where each open bracket starts in `out`, and whether it is a call.
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    for c in text.chars() {
+        match c {
+            '(' | '[' => {
+                let called = c == '('
+                    && out.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == ']');
+                out.push(c);
+                open.push((out.len(), called));
+            }
+            ')' | ']' => {
+                if let Some((at, called)) = open.pop()
+                    && called
+                    && open.len() >= depth
+                    && out.len() - at > SHORT
+                {
+                    out.truncate(at);
+                    out.push_str("...");
+                }
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_calls_that_part_are_shown() {
+        for (b, a, expected) in [
+            (
+                "pandas.read_csv('a')#1.assign(Country='DE', x=1)#1.rename()#1",
+                "pandas.read_csv('a')#1.assign(Country='FR', x=1)#1.rename()#1",
+                "uses ...assign(Country='DE', ...) before the change, ...assign(Country='FR', ...) after",
+            ),
+            (
+                "requests.get('u')#1.json()#1",
+                "requests.post('u')#1.json()#1",
+                "uses requests.get('u') before the change, requests.post('u') after",
+            ),
+            (
+                "f(<external g(1)#1>, 2)#1",
+                "f(<external g(3)#1>, 2)#1",
+                "uses g(1) before the change, g(3) after",
+            ),
+            (
+                "(<external m.a> + 1)",
+                "(<external m.b> + 1)",
+                "uses m.a before the change, m.b after",
+            ),
+            (
+                "m.f()#1",
+                "m.f()#2",
+                "uses m.f() before the change, m.f()#2 after",
+            ),
+            (
+                "m.f('(')#1",
+                "m.f('(')#1.g",
+                "uses m.f('(') before the change, m.f('(').g after",
+            ),
+            (
+                "m.a.b",
+                "m.a.c",
+                "uses m.a.b before the change, m.a.c after",
+            ),
+        ] {
+            assert!(differ(b, a), "{b} / {a}");
+            assert_eq!(difference(b, a), expected);
+        }
+    }
+
+    #[test]
+    fn a_long_text_leaves_out_what_is_deep_inside() {
+        let deep = "a.f(<external b.g('0123456789')#1>, <external b.h('0123456789')#2>)#1";
+        assert_eq!(fit(deep), "a.f(b.g('0123456789'), b.h('0123456789')#2)");
+        let long = format!("size=({deep}.shape[0], {deep}.shape[1], {deep}.shape[2])");
+        assert_eq!(
+            fit(&long),
+            "size=(a.f(b.g(...), b.h(...)#2).shape[0], a.f(b.g(...), b.h(...)#2).shape[1], a.f(b.g(...), b.h(...)#2).shape[2])"
+        );
+        value::begin_case();
+        value::keep_long_text("...0123abcd", "<external m.a>, 1");
+        assert_eq!(fit("f(...0123abcd)#1 < 5"), "f(m.a, 1) < 5");
+    }
+
+    #[test]
+    fn names_of_the_module_are_short() {
+        assert_eq!(
+            within("uses a.b.f(a.b.c, x.a.b.d)", "a.b"),
+            "uses f(c, x.a.b.d)"
+        );
+        assert_eq!(within("data.x", "a"), "data.x");
+    }
+
+    #[test]
+    fn an_unknown_argument_says_nothing() {
+        let u = value::UNKNOWN_ARGUMENT;
+        assert!(!differ(
+            &format!("f({u}...1a)#1"),
+            &format!("f({u}...2b)#1")
+        ));
+        assert!(differ(&format!("f({u})#1.g"), &format!("f({u})#1.h")));
+    }
+}

@@ -404,8 +404,6 @@ impl Dec {
         Dec { neg, coef, exp }.fix()
     }
 
-    /// `(self // o, self % o)`: the quotient truncates toward zero and the
-    /// remainder has the sign of `self`, as for Decimal in CPython.
     /// `self ** n` for an integer `n`: the exact power, correctly rounded
     /// to the context precision once (as CPython's decimal).
     pub fn pow_int(&self, n: i64) -> Result<Dec, DecError> {
@@ -440,6 +438,8 @@ impl Dec {
         }
     }
 
+    /// `(self // o, self % o)`: the quotient truncates toward zero and the
+    /// remainder has the sign of `self`, as for Decimal in CPython.
     pub fn divmod(&self, o: &Dec) -> Result<(Dec, Dec), DecError> {
         if o.is_zero() {
             return Err(if self.is_zero() {

@@ -16,6 +16,7 @@ const FLAGS = [
   ['branch_changed', 'branch changed'],
   ['error_changed', 'error changed'],
   ['same_error', 'same exception type'],
+  ['outside_changed', 'outside code used differently'],
   ['unknown', 'unknown'],
   ['external', 'relies on outside code'],
   ['all', 'all cases'],
@@ -232,7 +233,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
           </p>
           <table className="rd-table" data-testid="explore-table">
             <thead>
-              <tr><th>Function</th><th>Cases</th><th>Unchanged</th><th>Output changed</th><th>Branch changed</th><th>Error changed</th><th>Same exception type</th><th>Unknown</th><th>Confidence of changes</th></tr>
+              <tr><th>Function</th><th>Cases</th><th>Unchanged</th><th>Output changed</th><th>Branch changed</th><th>Error changed</th><th>Outside code used differently</th><th>Same exception type</th><th>Unknown</th><th>Confidence of changes</th></tr>
             </thead>
             <tbody>
               {rows.map((ex) => (
@@ -240,12 +241,12 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                   onClick={() => setSelected(ex.entry)} onKeyDown={(e) => e.key === 'Enter' && setSelected(ex.entry)} data-entry={ex.entry}>
                   <td title={ex.entry}>{shortSymbol(ex.entry)}</td>
                   {ex.skipped ? (
-                    <td colSpan={8} className="rd-muted">
+                    <td colSpan={9} className="rd-muted">
                       skipped: {ex.skipped}
                       {(ex.notes || []).map((n) => <div key={n} data-testid="explore-note">{n}</div>)}
                     </td>
                   ) : ex.new_code ? (
-                    <td colSpan={8} data-testid="explore-new-code">
+                    <td colSpan={9} data-testid="explore-new-code">
                       new code, run alone (nothing to compare): returns a value in {ex.counts.same}, raises in {ex.counts.same_error},
                       unknown in {ex.counts.unknown} of {ex.cases.length}
                       {(ex.notes || []).slice(1).map((n) => <div key={n} className="rd-muted">{n}</div>)}
@@ -259,6 +260,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                       <td className={ex.counts.output_changed ? 'rd-hot' : ''}>{ex.counts.output_changed}</td>
                       <td className={ex.counts.branch_changed ? 'rd-hot' : ''}>{ex.counts.branch_changed}</td>
                       <td className={ex.counts.error_changed ? 'rd-hot' : ''}>{ex.counts.error_changed}</td>
+                      <td data-testid="explore-outside">{ex.counts.outside_changed ?? 0}</td>
                       <td>{ex.counts.same_error ?? ex.cases.filter(sameError).length}</td>
                       <td>{ex.counts.unknown}</td>
                       <td data-testid="explore-confidence">{confidenceCounts(ex)}</td>
@@ -267,7 +269,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                 </tr>
               ))}
               {[...errors.entries()].map(([entry, err]) => (
-                <tr key={entry}><td>{shortSymbol(entry)}</td><td colSpan={8} className="rd-error">{err}</td></tr>
+                <tr key={entry}><td>{shortSymbol(entry)}</td><td colSpan={9} className="rd-error">{err}</td></tr>
               ))}
             </tbody>
           </table>
@@ -307,6 +309,15 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                     {c.output_changed && <span className="rd-badge b-output">output</span>}
                     {c.branch_changed && <span className="rd-badge b-branch">branch</span>}
                     {c.error_changed && <span className="rd-badge b-removed">error</span>}
+                    {c.outside_changed && (
+                      <span
+                        className="rd-badge b-branch"
+                        title="Both versions ran to the end and use code outside the analyzed repository differently. What they give depends on that code, so it is not compared."
+                        data-testid="explore-outside-badge"
+                      >
+                        outside code used differently
+                      </span>
+                    )}
                     {c.confidence && (
                       <span className={`rd-badge b-conf-${c.confidence}`} title={c.confidence_reason || undefined} data-testid="explore-confidence-badge">
                         {c.confidence} confidence

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: &str = "0.8";
+pub const SCHEMA_VERSION: &str = "0.9";
 
 #[derive(Serialize, Debug)]
 pub struct AnalysisReport {
@@ -753,6 +753,11 @@ pub struct ResultComparison {
     /// exploration case reports it as its `unknown_reason`).
     #[serde(skip)]
     pub not_comparable: Option<String>,
+    /// How the versions surely use code outside the repository differently,
+    /// where that is why the values could not be compared (not serialized,
+    /// see `ExploreCase::outside_changed`).
+    #[serde(skip)]
+    pub outside_change: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -767,6 +772,16 @@ pub struct ScenarioRun {
     pub comparisons: Vec<CellComparison>,
     /// What the results rely on: stubs, defaults, differing stub calls.
     pub assumptions: Vec<String>,
+    /// The versions differ in one order of a set and not in another one.
+    #[serde(skip)]
+    pub by_set_order: bool,
+    /// Only one version raises, and the other called no outside code that
+    /// this one had not called too.
+    #[serde(skip)]
+    pub shared_calls: bool,
+    /// Else the first one only it called, as shown to a reader.
+    #[serde(skip)]
+    pub lone_call: Option<String>,
 }
 
 /// Changed symbols whose impact scopes overlap, reviewed together.
@@ -849,9 +864,16 @@ pub struct ExploreCase {
     /// value was answered by a generated stub. The outcome holds only
     /// under the assumptions listed in docs/SIMULATION.md.
     pub external: bool,
+    /// Both versions ran to the end and use code outside the analyzed
+    /// repository differently: another call, other arguments, or a decision
+    /// about another outside value (`difference` says which). What they
+    /// give depends on that code, so nothing else is said about the case.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside_changed: bool,
     /// What differs when the returned values are equal but the case still
     /// counts as an output change (an argument the function leaves
-    /// different, such as `self` after `__init__`).
+    /// different, such as `self` after `__init__`), or how the versions use
+    /// outside code differently (`outside_changed`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub difference: Option<String>,
     /// How far a changed output or error can be trusted, for cases that
@@ -896,6 +918,9 @@ pub struct ExploreCounts {
     pub branch_changed: u32,
     pub error_changed: u32,
     pub unknown: u32,
+    /// Cases in which the versions use code outside the analyzed
+    /// repository differently (`outside_changed` of a case).
+    pub outside_changed: u32,
     /// Cases that are not unknown and rely on code outside the analyzed
     /// repository (`external` of a case).
     pub external: u32,

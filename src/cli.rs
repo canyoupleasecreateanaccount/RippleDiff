@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::fast::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::value;
-use crate::languages::python::{self, Side, flow};
+use crate::languages::python::{self, ANALYSIS_STACK_BYTES, Side, flow};
 use crate::model::{self};
 use crate::model::{
     AnalysisReport, Analyzer, ChangeStatus, Comparison, ComparisonMode, Completeness, Diagnostic,
@@ -181,8 +182,9 @@ const LARGE_PYTHON_BYTES: u64 = 20_000_000;
 
 /// Largest snapshot (bytes of Python) whose two commits are analyzed at
 /// the same time: each call graph analysis of a larger one may take
-/// gigabytes.
-const PARALLEL_STATIC_BYTES: u64 = 5_000_000;
+/// gigabytes. Up to this size the value flow, which both commits have at
+/// once anyway, takes more.
+const PARALLEL_STATIC_BYTES: u64 = 40_000_000;
 const LARGE_PYCG_CAP: u32 = 100;
 
 /// Most seconds spent exploring with --explore.
@@ -227,17 +229,6 @@ fn prune(graph: &mut model::SnapshotGraph, symbols: &BTreeSet<String>) {
         .retain(|e| keep.contains(&e.from) && keep.contains(&e.to));
     graph.unresolved_calls.retain(|u| keep.contains(&u.caller));
 }
-
-/// Stack of the thread the analysis runs on.
-///
-/// The parser, the syntax-tree passes and the evaluator recurse; the main
-/// thread's stack (8 MB on Linux and macOS, 1 MB on Windows) is small for
-/// them. `languages::python::nesting` bounds how deep source text can nest;
-/// the evaluator then needs about 4 KB per nesting level for each active
-/// simulated call: 155 MB measured for 199 levels in a function that
-/// recurses 200 deep, the most a scenario can ask for. The stack is address
-/// space only: memory is committed as it is used.
-const ANALYSIS_STACK_BYTES: usize = 512 << 20;
 
 /// Run the CLI and return the process exit code.
 pub fn run(cli: Cli) -> i32 {
@@ -316,7 +307,7 @@ fn load(
     cap: PycgCap,
     cache_dir: Option<&std::path::Path>,
 ) -> Result<Loaded> {
-    load_from(
+    let mut l = load_from(
         repo,
         base,
         head,
@@ -325,7 +316,80 @@ fn load(
         source_root,
         cap,
         cache_dir,
-    )
+    )?;
+    at_once(|| l.before.link(), || l.after.link())?;
+    Ok(l)
+}
+
+/// What the values of a changed function reach in one version.
+#[derive(Default)]
+struct Reach {
+    nodes: Vec<ValueNode>,
+    functions: BTreeSet<String>,
+    /// Those of `functions` where the value was found in code (see
+    /// `value::Reached::via_value`).
+    proven: BTreeSet<String>,
+    truncated: bool,
+}
+
+impl Reach {
+    /// Of each function by its `seeds`; nothing for one the version has not.
+    fn of<'s>(
+        flow: &value::FlowGraph,
+        seeds: impl Iterator<Item = Option<&'s [String]>>,
+        max_nodes: usize,
+    ) -> Vec<Reach> {
+        let mut walker = value::Walker::new(flow);
+        let mut reach = |seeds: &[String]| {
+            let t = walker.walk(seeds, max_nodes, &mut |_| None);
+            let (mut functions, mut proven) = (BTreeSet::new(), BTreeSet::new());
+            let found = t.reached.into_iter().filter_map(|(id, r)| {
+                let n = flow.nodes.get(&id)?;
+                functions.insert(n.function.as_str());
+                if r.via_value {
+                    proven.insert(n.function.as_str());
+                }
+                Some(ValueNode {
+                    id,
+                    kind: n.kind,
+                    function: n.function.clone(),
+                    label: n.label.clone(),
+                    distance: r.distance,
+                    resolution: r.resolution,
+                    boundary: r.boundary,
+                })
+            });
+            let mut nodes: Vec<ValueNode> = found.collect();
+            nodes.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.id.cmp(&b.id)));
+            let names = |all: BTreeSet<&str>| all.into_iter().map(str::to_owned).collect();
+            Reach {
+                nodes,
+                functions: names(functions),
+                proven: names(proven),
+                truncated: t.truncated,
+            }
+        };
+        seeds
+            .map(|s| s.map(&mut reach).unwrap_or_default())
+            .collect()
+    }
+}
+
+/// Both at the same time, `before` on a thread of its own.
+fn at_once<B: Send, A>(
+    before: impl FnOnce() -> B + Send,
+    after: impl FnOnce() -> A,
+) -> Result<(B, A)> {
+    std::thread::scope(|scope| {
+        let before = std::thread::Builder::new()
+            .stack_size(ANALYSIS_STACK_BYTES)
+            .spawn_scoped(scope, before)?;
+        let after = after();
+        let before = before
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p));
+        Ok((before, after))
+    })
 }
 
 /// `head` is a commit, or with `patch` the patch applied to `base`.
@@ -408,23 +472,15 @@ fn load_from(
             cache_dir,
         )
     };
-    let analyze = |snap: &git::Snapshot, side: Side| stage(snap, side).map(python::Staged::finish);
     // The two commits are analyzed at once, unless they are large enough
     // for the memory of two call graph analyses to matter.
     let (before, after) = if largest <= PARALLEL_STATIC_BYTES {
-        std::thread::scope(|scope| {
-            let before = std::thread::Builder::new()
-                .stack_size(ANALYSIS_STACK_BYTES)
-                .spawn_scoped(scope, || analyze(&before_snap, Side::Before))?;
-            let after = analyze(&after_snap, Side::After);
-            let before = before
-                .join()
-                .unwrap_or_else(|p| std::panic::resume_unwind(p));
-            Ok::<_, anyhow::Error>((before?, after?))
-        })?
+        let (before, after) = at_once(
+            || stage(&before_snap, Side::Before),
+            || stage(&after_snap, Side::After),
+        )?;
+        (before?.finish(), after?.finish())
     } else {
-        // Both call graphs first: PyCG takes the most memory, and the flow
-        // of the other snapshot is not built yet while it runs.
         let before = stage(&before_snap, Side::Before)?;
         let after = stage(&after_snap, Side::After)?;
         (before.finish(), after.finish())
@@ -527,11 +583,6 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         args.cache_dir.as_deref(),
     )?;
 
-    let mut scenario_runs = Vec::new();
-    for spec in &specs {
-        scenario_runs.push(simulation::run(spec, &before, &after)?);
-    }
-
     let mut diagnostics: Vec<Diagnostic> = before
         .diagnostics
         .iter()
@@ -581,13 +632,20 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         changed.iter().filter_map(|c| side(c).clone()).collect()
     };
     let (of_before, of_after) = (ids(|c| &c.before_id), ids(|c| &c.after_id));
-    std::thread::scope(|s| {
-        s.spawn(|| before.find_callers(&of_before, &completeness::fits));
-        after.find_callers(&of_after, &completeness::fits);
-    });
+    at_once(
+        || before.find_callers(&of_before, &completeness::fits),
+        || after.find_callers(&of_after, &completeness::fits),
+    )?;
     for (counts, snap) in [(&mut before_counts, &before), (&mut after_counts, &after)] {
         counts.call_edges = snap.counts.call_edges;
         counts.unresolved_calls = snap.counts.unresolved_calls;
+        counts.flow_functions = snap.counts.flow_functions;
+        counts.flow_incomplete_functions = snap.counts.flow_incomplete_functions;
+    }
+    // They need the value flow for the nodes a run did not reach.
+    let mut scenario_runs = Vec::new();
+    for spec in &specs {
+        scenario_runs.push(simulation::run(spec, &before, &after)?);
     }
     let mut impacts = Vec::new();
     for c in &changed {
@@ -646,30 +704,20 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             .cloned()
             .collect()
     });
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            before.follow_values(&all_before, args.max_nodes, &completeness::fits);
-        });
-        after.follow_values(&all_after, args.max_nodes, &completeness::fits);
-    });
-    let mut walkers = [&before, &after].map(|s| value::Walker::new(&s.flow));
-    for ((c, impact), seeds) in changed.iter().zip(impacts.iter_mut()).zip(&seeds) {
-        let mut run = |side: usize| {
-            seeds[side]
-                .as_ref()
-                .map(|s| walkers[side].walk(s, args.max_nodes, &mut |_| None))
-        };
-        let (tb, ta) = (run(0), run(1));
-        flow_truncated |=
-            tb.as_ref().is_some_and(|t| t.truncated) || ta.as_ref().is_some_and(|t| t.truncated);
-        let proven_b = tb
-            .as_ref()
-            .map(|t| value::proven_functions(&before.flow, t))
-            .unwrap_or_default();
-        let proven_a = ta
-            .as_ref()
-            .map(|t| value::proven_functions(&after.flow, t))
-            .unwrap_or_default();
+    at_once(
+        || before.follow_values(&all_before, args.max_nodes, &completeness::fits),
+        || after.follow_values(&all_after, args.max_nodes, &completeness::fits),
+    )?;
+    let of = |side: usize| seeds.iter().map(move |s| s[side].as_deref());
+    let (reach_before, reach_after) = at_once(
+        || Reach::of(&before.flow, of(0), args.max_nodes),
+        || Reach::of(&after.flow, of(1), args.max_nodes),
+    )?;
+    let reach = reach_before.into_iter().zip(reach_after);
+    for ((c, impact), (tb, ta)) in changed.iter().zip(impacts.iter_mut()).zip(reach) {
+        let truncated = tb.truncated || ta.truncated;
+        flow_truncated |= truncated;
+        let (proven_b, proven_a) = (tb.proven, ta.proven);
         for caller in &mut impact.callers {
             let flow = if caller.snapshots.contains(&"after") {
                 &after.flow
@@ -700,7 +748,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             (&before, c.before_id.clone(), &proven_b)
         };
         if let Some(own) = own {
-            let symbol_of: std::collections::HashMap<&str, (&str, model::NodeKind)> = snap
+            let symbol_of: crate::fast::HashMap<&str, (&str, model::NodeKind)> = snap
                 .graph
                 .nodes
                 .iter()
@@ -743,47 +791,20 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         if c.after_id.is_some() {
             scope_after.insert(c.symbol.clone());
         }
-        let nodes = |snap: &python::PythonSnapshot,
-                     t: &Option<value::Traversal>,
-                     scope: &mut BTreeSet<String>|
-         -> Vec<ValueNode> {
-            let Some(t) = t else { return Vec::new() };
-            let mut v: Vec<ValueNode> = t
-                .reached
-                .iter()
-                .filter_map(|(id, r)| {
-                    let n = snap.flow.nodes.get(id)?;
-                    scope.insert(n.function.clone());
-                    Some(ValueNode {
-                        id: id.clone(),
-                        kind: n.kind,
-                        function: n.function.clone(),
-                        label: n.label.clone(),
-                        distance: r.distance,
-                        resolution: r.resolution,
-                        boundary: r.boundary,
-                    })
-                })
-                .collect();
-            v.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.id.cmp(&b.id)));
-            v
-        };
-        let before_nodes = nodes(&before, &tb, &mut scope_before);
-        let after_nodes = nodes(&after, &ta, &mut scope_after);
-        reached_before.extend(before_nodes.iter().map(|n| n.function.clone()));
-        reached_after.extend(after_nodes.iter().map(|n| n.function.clone()));
-        reached_nodes.extend(
-            before_nodes
-                .iter()
-                .chain(&after_nodes)
-                .map(|n| n.id.clone()),
-        );
+        scope_before.extend(tb.functions.iter().cloned());
+        scope_after.extend(ta.functions.iter().cloned());
+        reached_before.extend(tb.functions);
+        reached_after.extend(ta.functions);
+        for n in tb.nodes.iter().chain(&ta.nodes) {
+            if !reached_nodes.contains(&n.id) {
+                reached_nodes.insert(n.id.clone());
+            }
+        }
         value_impacts.push(ValueImpact {
             changed_symbol: c.symbol.clone(),
-            before: before_nodes,
-            after: after_nodes,
-            truncated: tb.as_ref().is_some_and(|t| t.truncated)
-                || ta.as_ref().is_some_and(|t| t.truncated),
+            before: tb.nodes,
+            after: ta.nodes,
+            truncated,
         });
     }
     let mut node_matches = Vec::new();

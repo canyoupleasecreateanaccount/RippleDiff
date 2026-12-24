@@ -10,7 +10,8 @@
 //! receives. The evaluator uses this to keep a caller's objects known when a
 //! callee stops early without being able to change them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::fast::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
@@ -191,7 +192,7 @@ const PURE_METHODS: &[&str] = &[
 ];
 
 /// Logger methods that write a message and change nothing the simulation reads.
-const LOG_MESSAGES: &[&str] = &[
+pub(super) const LOG_MESSAGES: &[&str] = &[
     "debug",
     "info",
     "warning",
@@ -204,7 +205,7 @@ const LOG_MESSAGES: &[&str] = &[
 ];
 
 /// Names conventionally bound to a logger.
-fn is_logger_name(name: &str) -> bool {
+pub(super) fn is_logger_name(name: &str) -> bool {
     matches!(
         name.trim_start_matches('_').to_ascii_lowercase().as_str(),
         "log" | "logger"

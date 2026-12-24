@@ -8,7 +8,8 @@
 //! function hides what the change calls, and a changed file that could not
 //! be analyzed hides the change itself. Everything else is a note.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::fast::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use ruff_python_ast::{Expr, StmtFunctionDef};
 
@@ -328,7 +329,7 @@ fn self_classes(snap: &PythonSnapshot, class: &str) -> Option<HashSet<String>> {
         r.class_decorators.is_empty() && (r.mro || !r.multiple_bases)
     };
     let r = records.get(class).filter(|r| plain(r))?;
-    let mut out: HashSet<String> = HashSet::from([class.to_owned()]);
+    let mut out: HashSet<String> = HashSet::from_iter([class.to_owned()]);
     out.extend(r.bases.iter().cloned());
     for (sub, sr) in records {
         if sr.bases.iter().any(|b| b == class) {
@@ -568,11 +569,11 @@ impl Coverage {
         let mut named_out_of_scope: BTreeSet<String> = BTreeSet::new();
         let mut from_outside: BTreeSet<String> = BTreeSet::new();
         let mut outside_as: BTreeSet<String> = BTreeSet::new();
-        let mut resolved: HashSet<&str> = HashSet::new();
+        let mut resolved: HashSet<&str> = HashSet::default();
         for (snap, _) in [before, after] {
             let modules = snap.modules_by_path();
             let stored = std::cell::OnceCell::new();
-            let mut families: HashMap<String, Option<HashSet<String>>> = HashMap::new();
+            let mut families: HashMap<String, Option<HashSet<String>>> = HashMap::default();
             let symbol_of: HashMap<&str, &str> = snap
                 .callables
                 .iter()

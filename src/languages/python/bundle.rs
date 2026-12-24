@@ -6,7 +6,8 @@
 //! call targets of their call sites, which of them are methods, and their
 //! flow nodes (for NOT_EXECUTED cells and before/after alignment).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use crate::fast::HashMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ruff_python_ast::{AnyNodeRef, StmtFunctionDef};
 use ruff_text_size::{TextRange, TextSize};
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::enums::EnumIndex;
 use super::eval::SimEnv;
-use super::{ParsedModule, PythonSnapshot, Scope, scope_root};
+use super::{ParsedModule, PythonSnapshot, Scope, library, scope_root};
 use crate::analysis::value::FlowGraph;
 
 pub const BUNDLE_VERSION: &str = "1";
@@ -62,7 +63,7 @@ impl PythonSnapshot {
     pub fn bundle(&self, functions: &BTreeSet<String>) -> BundleData {
         let scope_of: HashMap<&str, &Scope> =
             self.scopes.iter().map(|s| (s.symbol.as_str(), s)).collect();
-        let mut sites_by_fn: HashMap<&str, Vec<(&String, &Vec<String>)>> = HashMap::new();
+        let mut sites_by_fn: HashMap<&str, Vec<(&String, &Vec<String>)>> = HashMap::default();
         for (id, targets) in &self.call_targets {
             // `<p>:call:<function>@<path>`
             let Some(rest) = id.splitn(3, ':').nth(2) else {
@@ -119,13 +120,24 @@ impl PythonSnapshot {
                         .filter(|k| k.rsplit_once('.').is_some_and(|(o, _)| o == f))
                         .cloned(),
                 );
-                // Enum classes with methods (custom ordering): their methods run
-                // when members are compared.
-                for e in self.enums_named_in(&f) {
-                    for m in &self.enums.classes[&e].methods {
-                        let symbol = format!("{e}.{m}");
-                        if scope_of.contains_key(symbol.as_str()) && !closure.contains(&symbol) {
-                            queue.push_back(symbol);
+                // Enum classes and what they derive from: their methods run on
+                // members, when they are made, compared or shown.
+                let mut enums = self.enums_named_in(&f);
+                if let Some((owner, _)) = f.rsplit_once('.')
+                    && self.enums.classes.contains_key(owner)
+                {
+                    enums.push(owner.to_owned());
+                }
+                for e in &enums {
+                    for c in self.enums.enum_line(e) {
+                        if !records_seen.insert(c.to_owned()) {
+                            continue;
+                        }
+                        for symbol in self.enums.symbols_in(c) {
+                            if scope_of.contains_key(symbol.as_str()) && !closure.contains(&symbol)
+                            {
+                                queue.push_back(symbol);
+                            }
                         }
                     }
                 }
@@ -137,8 +149,7 @@ impl PythonSnapshot {
                         continue;
                     };
                     records.extend(def.bases.iter().cloned());
-                    for m in def.methods.keys() {
-                        let symbol = format!("{r}.{m}");
+                    for symbol in self.enums.symbols_in(&r) {
                         if scope_of.contains_key(symbol.as_str()) && !closure.contains(&symbol) {
                             queue.push_back(symbol);
                         }
@@ -264,17 +275,11 @@ impl PythonSnapshot {
 }
 
 impl PythonSnapshot {
-    /// Enum classes with methods that a function's body names.
+    /// Enum classes that a function's body names.
     fn enums_named_in(&self, function: &str) -> Vec<String> {
-        self.named_in(function, |full| {
-            self.enums
-                .classes
-                .get(full)
-                .is_some_and(|c| !c.methods.is_empty())
-        })
+        self.named_in(function, |full| self.enums.classes.contains_key(full))
     }
 
-    /// Record classes that a function's body or annotations name.
     /// Full symbols the module-level expressions of `module` name.
     fn module_expr_refs(&self, module: &str) -> Vec<String> {
         use ruff_python_ast::visitor::{Visitor, walk_expr};
@@ -310,6 +315,13 @@ impl PythonSnapshot {
             .range(prefix.clone()..)
             .take_while(|(k, _)| k.starts_with(&prefix))
             .filter(|(k, _)| !k[prefix.len()..].contains('.'))
+            .chain(
+                // What the module sets on its classes.
+                self.enums
+                    .class_updates
+                    .range(prefix.clone()..)
+                    .take_while(|(k, _)| k.starts_with(&prefix)),
+            )
             .flat_map(|(_, rs)| rs.iter())
             .map(|r| TextRange::new(TextSize::new(r[0]), TextSize::new(r[1])))
             .collect();
@@ -318,6 +330,20 @@ impl PythonSnapshot {
             if updates.contains(&ruff_text_size::Ranged::range(stmt)) {
                 names.visit_stmt(stmt);
                 continue;
+            }
+            // The decorators and keywords of a class a run applies.
+            if let ruff_python_ast::Stmt::ClassDef(c) = stmt
+                && self
+                    .enums
+                    .made_by_code
+                    .contains(&format!("{prefix}{}", c.name.as_str()))
+            {
+                for d in &c.decorator_list {
+                    names.visit_expr(&d.expression);
+                }
+                for k in c.arguments.iter().flat_map(|a| a.keywords.iter()) {
+                    names.visit_expr(&k.value);
+                }
             }
             let value = match stmt {
                 ruff_python_ast::Stmt::Assign(a) => Some(a.value.as_ref()),
@@ -373,6 +399,7 @@ impl PythonSnapshot {
         }
     }
 
+    /// Record classes that a function's body or annotations name.
     fn records_named_in(&self, function: &str) -> Vec<String> {
         self.named_in(function, |full| self.enums.records.contains_key(full))
     }
@@ -523,7 +550,10 @@ impl SimEnv for SimBundle {
     }
 
     fn function(&self, symbol: &str) -> Option<(&StmtFunctionDef, AnyNodeRef<'_>, &ParsedModule)> {
-        let scope = &self.scopes[*self.scope_index.get(symbol)?];
+        let Some(&at) = self.scope_index.get(symbol) else {
+            return library::function(symbol);
+        };
+        let scope = &self.scopes[at];
         let module = self.modules.get(&scope.module)?;
         match scope_root(&module.ast, scope)? {
             root @ AnyNodeRef::StmtFunctionDef(def) => Some((def, root, module)),
@@ -532,7 +562,7 @@ impl SimEnv for SimBundle {
     }
 
     fn is_method(&self, symbol: &str) -> bool {
-        self.methods.contains(symbol)
+        self.methods.contains(symbol) || library::is_method(symbol)
     }
 
     fn call_targets(&self, callsite: &str) -> Option<&Vec<String>> {
@@ -551,9 +581,10 @@ impl SimEnv for SimBundle {
         self.scope_index
             .get(symbol)
             .map(|&i| self.scopes[i].module.as_str())
+            .or_else(|| library::module_of(symbol))
     }
 
     fn parsed_module(&self, name: &str) -> Option<&ParsedModule> {
-        self.modules.get(name)
+        self.modules.get(name).or_else(|| library::module(name))
     }
 }

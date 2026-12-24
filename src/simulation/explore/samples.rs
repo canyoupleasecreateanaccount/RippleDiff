@@ -3,7 +3,8 @@
 //! outside the source root), and the rows of `@pytest.mark.parametrize`
 //! tests that pass their parameters on to it. The code is only read.
 
-use std::collections::{BTreeMap, HashMap};
+use crate::fast::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
@@ -30,7 +31,7 @@ struct Signature {
 
 /// Collect samples for `entries` from the `.py` files under `root`.
 pub fn mine(root: &Path, files: &[String], entries: &[String], env: &dyn SimEnv) -> Samples {
-    let mut sigs: HashMap<&str, Signature> = HashMap::new();
+    let mut sigs: HashMap<&str, Signature> = HashMap::default();
     for entry in entries {
         // Instance methods need a receiver whose class a call site does not
         // say; plain functions, static and class methods are mined.
@@ -96,7 +97,7 @@ pub fn mine(root: &Path, files: &[String], entries: &[String], env: &dyn SimEnv)
             sigs: &sigs,
             module: &module,
             package: rel.ends_with("__init__.py"),
-            imports: vec![HashMap::new()],
+            imports: vec![HashMap::default()],
             params: Vec::new(),
             out: &mut out,
         };
@@ -294,7 +295,7 @@ impl Calls<'_> {
 
 /// `@pytest.mark.parametrize("a, b", [(1, 2), (3, 4)])`: values by name.
 fn parametrized(def: &ast::StmtFunctionDef) -> HashMap<String, Vec<Value>> {
-    let mut out: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut out: HashMap<String, Vec<Value>> = HashMap::default();
     for d in &def.decorator_list {
         let Expr::Call(c) = &d.expression else {
             continue;
@@ -370,7 +371,7 @@ impl Visitor<'_> for Calls<'_> {
                 for d in &f.decorator_list {
                     self.visit_expr(&d.expression);
                 }
-                self.imports.push(HashMap::new());
+                self.imports.push(HashMap::default());
                 self.params.push(parametrized(f));
                 self.visit_body(&f.body);
                 self.params.pop();

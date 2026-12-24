@@ -22,6 +22,8 @@ const MAX_ENTRIES: usize = 12;
 const MAX_CASES: usize = 4;
 /// Most functions without a difference listed.
 const MAX_QUIET: usize = 20;
+/// Differences in the use of outside code shown per function.
+const MAX_OUTSIDE: usize = 6;
 /// Longest value shown; longer ones are cut.
 const MAX_VALUE: usize = 300;
 /// Most lines of one code block.
@@ -143,13 +145,27 @@ fn write_case(out: &mut String, j: usize, label: &str, case: &ExploreCase) {
 }
 
 /// An unknown case where both versions returned, with results RippleDiff
-/// cannot compare (values from outside calls with different arguments):
-/// often the only trace of a change in what is sent outside.
+/// cannot compare (functions that changed, values it does not know).
 fn incomparable(c: &ExploreCase) -> bool {
     c.unknown
         && c.before.status == RunStatus::Value
         && c.after.status == RunStatus::Value
         && matches!((&c.before.result, &c.after.result), (Some(a), Some(b)) if a.repr != b.repr)
+}
+
+/// How the versions use outside code differently in these cases, the most
+/// frequent ones first, each with its number of cases.
+pub(super) fn outside_changes(cases: &[ExploreCase], most: usize) -> Vec<(String, usize)> {
+    let mut seen: std::collections::BTreeMap<&str, usize> = Default::default();
+    for c in cases.iter().filter(|c| c.outside_changed) {
+        *seen
+            .entry(c.difference.as_deref().unwrap_or("?"))
+            .or_default() += 1;
+    }
+    let mut all: Vec<(String, usize)> = seen.into_iter().map(|(d, n)| (d.to_owned(), n)).collect();
+    all.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    all.truncate(most);
+    all
 }
 
 fn differs(c: &ExploreCase) -> bool {
@@ -385,6 +401,31 @@ Answer briefly: one line per finding, then the bugs.\n"
             found.len() - MAX_ENTRIES
         );
     }
+    let outside: Vec<_> = explored
+        .iter()
+        .filter(|e| e.counts.outside_changed > 0)
+        .take(MAX_ENTRIES)
+        .collect();
+    if !outside.is_empty() {
+        let _ = writeln!(out, "## Code outside the repository used differently\n");
+        let _ = writeln!(
+            out,
+            "In these cases both versions ran to the end but use code outside the repository differently: another call, other arguments, or a decision about another outside value. RippleDiff does not know what that code gives, so it does not compare the results. Check that each change is intended and right for that code.\n"
+        );
+        for e in &outside {
+            let _ = writeln!(
+                out,
+                "### {}: {} of {} cases\n",
+                code(&e.entry),
+                e.counts.outside_changed,
+                e.cases.len()
+            );
+            for (what, n) in outside_changes(&e.cases, MAX_OUTSIDE) {
+                let _ = writeln!(out, "- {} ({n} case(s))", code(&what));
+            }
+            let _ = writeln!(out);
+        }
+    }
     let opaque: Vec<_> = explored
         .iter()
         .filter(|e| e.cases.iter().any(incomparable))
@@ -394,7 +435,7 @@ Answer briefly: one line per finding, then the bugs.\n"
         let _ = writeln!(out, "## Results RippleDiff could not compare\n");
         let _ = writeln!(
             out,
-            "In these cases both versions returned, but the results hold values from outside calls made with different arguments, so RippleDiff counts them as unknown. Check whether the change in what is sent outside is intended.\n"
+            "In these cases both versions returned, but RippleDiff cannot say whether their results are the same (they hold functions that changed, or values it does not know), so it counts them as unknown. Check whether the difference is intended.\n"
         );
         for e in &opaque {
             let all: Vec<&ExploreCase> = e.cases.iter().filter(|c| incomparable(c)).collect();
@@ -452,7 +493,10 @@ Answer briefly: one line per finding, then the bugs.\n"
     let quiet: Vec<_> = explored
         .iter()
         .filter(|e| {
-            !e.new_code && !e.cases.iter().any(differs) && !e.cases.iter().any(incomparable)
+            !e.new_code
+                && e.counts.outside_changed == 0
+                && !e.cases.iter().any(differs)
+                && !e.cases.iter().any(incomparable)
         })
         .collect();
     if !quiet.is_empty() {

@@ -609,21 +609,21 @@ impl<'m> Aliases<'m> {
     pub(super) fn calls_of(&mut self, k: u32, found: &Found) -> &BTreeSet<u32> {
         let known = self.of_part(k).calls.take();
         let (from, mut calls) = known.clone().unwrap_or_default();
-        let mut join = |a: &Self, of: &[Waiting], p: &Path, call: u32| {
+        let mut join = |a: &Self, of: &[Waiting], p: &Path, new: &[u32]| {
             let called = |s: &Waiting| {
                 let rest = a.path_numbers.list[s.path as usize].past(p);
                 rest.is_some_and(|r| r.least() == 0)
             };
-            if !calls.contains(&call) && of.iter().any(called) {
-                calls.insert(call);
+            if new.iter().any(|c| !calls.contains(c)) && of.iter().any(called) {
+                calls.extend(new);
             }
         };
         match known {
             None => {
                 for of in found.by_place() {
                     for q in self.same(of[0].at).iter() {
-                        for (p, call) in self.called_at.get(q).into_iter().flatten() {
-                            join(self, of, p, *call);
+                        for (p, new) in self.called_at.get(q).into_iter().flat_map(|c| &c.calls) {
+                            join(self, of, p, new);
                         }
                     }
                 }
@@ -632,7 +632,7 @@ impl<'m> Aliases<'m> {
                 for i in from..self.called_log.len() {
                     let (q, p, call) = self.called_log[i];
                     for at in self.visited_with(q).iter() {
-                        join(self, found.at(*at), &p, call);
+                        join(self, found.at(*at), &p, &[call]);
                     }
                 }
             }

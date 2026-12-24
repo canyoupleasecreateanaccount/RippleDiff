@@ -39,6 +39,8 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "inspect.isfunction",
     "inspect.ismethod",
     "inspect.isroutine",
+    "inspect.isdatadescriptor",
+    "inspect.ismethoddescriptor",
     "functools.update_wrapper",
     "inspect.iscoroutinefunction",
     "inspect.isgeneratorfunction",
@@ -119,6 +121,18 @@ fn int_arg(v: &Value, what: &str) -> R<i64> {
 }
 
 impl Interp<'_> {
+    /// An object of a class derived from no type `json` writes is one more
+    /// value it cannot write.
+    fn json_object(&self, done: Result<(), JsonErr>) -> Result<(), JsonErr> {
+        match done {
+            Err(JsonErr::Object(v)) if self.bases_known(&v) => Err(JsonErr::Raise(
+                "TypeError".into(),
+                format!("Object of type {} is not JSON serializable", v.type_name()),
+            )),
+            done => done,
+        }
+    }
+
     /// Items of an iterable and how it ends: a generator that raises (or is
     /// unknown) after its items reports that instead of raising now.
     fn items_and_end(&mut self, v: &Value) -> R<Option<(Vec<Value>, GenEnd)>> {
@@ -165,6 +179,23 @@ impl Interp<'_> {
         {
             return Ok(self.unknown(format!("{name}() of an object with an unknown attribute")));
         }
+        // These take a `bytearray` as they take `bytes`.
+        let args: Vec<Value> = if [
+            "struct.",
+            "base64.",
+            "binascii.",
+            "hashlib.",
+            "hmac.",
+            "zlib.",
+        ]
+        .iter()
+        .any(|m| name.starts_with(m))
+            || name == "json.loads"
+        {
+            args.into_iter().map(super::bytearrays::frozen).collect()
+        } else {
+            args
+        };
         let kw = |k: &str| kwargs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let allowed: &[&str] = match name {
             "itertools.product" => &["repeat"],
@@ -254,7 +285,7 @@ impl Interp<'_> {
             };
         }
         if matches!(name, "inspect.signature" | "inspect.getfullargspec") {
-            return Ok(self.signature_call(name, &args, &kwargs));
+            return Ok(self.signature_call(name, &args, &kwargs, depth));
         }
         if let Some(pred) = name.strip_prefix("inspect.") {
             let [v] = args.as_slice() else {
@@ -306,7 +337,21 @@ impl Interp<'_> {
                     )),
                 });
             }
+            let has = |method: &str| self.has_method(v, method);
             let r = match (pred, v) {
+                ("isdatadescriptor", Value::Object(_)) => has("__set__") || has("__delete__"),
+                // Of `staticmethod` and `classmethod` too.
+                ("ismethoddescriptor" | "isroutine", Value::Object(_)) => {
+                    has("__get__") && !has("__set__") && !has("__delete__")
+                }
+                // Slots and methods of builtin types are.
+                ("ismethoddescriptor", Value::Func(f))
+                    if f.symbol.starts_with("<builtin>.") && f.symbol.matches('.').count() > 1 =>
+                {
+                    return Ok(self.unknown(format!(
+                        "{name}() of this value is outside the simulation subset"
+                    )));
+                }
                 // `functools.partial` objects are not routines.
                 ("isroutine", Value::Func(f)) => {
                     f.partial.is_empty() && f.partial_kwargs.is_empty()
@@ -1041,14 +1086,14 @@ impl Interp<'_> {
                     allow_nan: kw("allow_nan").is_none_or(|v| v.truthy()),
                 };
                 let mut out = String::new();
-                let mut done = json_encode(v, &opts, 0, &mut out);
+                let mut done = self.json_object(json_encode(v, &opts, 0, &mut out));
                 // `default=f` is called only for what the encoder cannot
                 // write, so it matters only when encoding without it fails.
                 let failed = match &done {
                     Err(JsonErr::Raise(exc, msg)) => {
                         exc == "TypeError" && msg.ends_with("is not JSON serializable")
                     }
-                    Err(JsonErr::Unknown(_)) => true,
+                    Err(_) => true,
                     Ok(()) => false,
                 };
                 if let Some(f) = kw("default").filter(|f| failed && !matches!(f, Value::None)) {
@@ -1068,7 +1113,7 @@ impl Interp<'_> {
                         return Ok(None);
                     };
                     out.clear();
-                    done = json_encode(&w, &opts, 0, &mut out);
+                    done = self.json_object(json_encode(&w, &opts, 0, &mut out));
                 }
                 match done {
                     Ok(()) => Ok(Some(Value::str(&out))),
@@ -1084,10 +1129,14 @@ impl Interp<'_> {
                                 .iter()
                                 .map(|(k, v)| Value::tuple(vec![Value::str(k), v.clone()])),
                         );
-                        self.external_note();
+                        self.external_called();
                         Ok(self.external_text("json.dumps", pieces))
                     }
                     Err(JsonErr::Unknown(r)) => Ok(self.unknown(r)),
+                    Err(JsonErr::Object(v)) => Ok(self.unknown(format!(
+                        "json.dumps() of {} objects is outside the simulation subset",
+                        v.type_name()
+                    ))),
                 }
             }
             "json.loads" => {
@@ -1108,6 +1157,21 @@ impl Interp<'_> {
                     // analyzed code: what it holds comes from outside too.
                     [v @ Value::Object(o)] if value::is_placeholder(&o.class) => {
                         return Ok(self.external_call("json.loads", &[Some(v.clone())], &[]));
+                    }
+                    [
+                        v @ (Value::None
+                        | Value::Bool(_)
+                        | Value::Int(_)
+                        | Value::Float(_)
+                        | Value::List(_)
+                        | Value::Tuple(_)
+                        | Value::Dict(_)
+                        | Value::Set(..)),
+                    ] => {
+                        return Err(type_error(format!(
+                            "the JSON object must be str, bytes or bytearray, not {}",
+                            v.type_name()
+                        )));
                     }
                     _ => {
                         return Ok(self.unknown(
@@ -1387,7 +1451,7 @@ impl Interp<'_> {
                 "__getstate__",
                 "__setstate__",
             ];
-            if hooks.iter().any(|h| has_method(self.snap, v, h)) || o.unresolved {
+            if hooks.iter().any(|h| self.has_method(v, h)) || o.unresolved {
                 return Ok(self.unknown(format!(
                     "copying {} (custom copy hooks) is outside the simulation subset",
                     o.class
@@ -1442,6 +1506,8 @@ struct JsonOpts {
 
 enum JsonErr {
     Raise(String, String),
+    /// An object whose class has methods a rule on values does not see.
+    Object(Value),
     Unknown(String),
 }
 
@@ -1539,7 +1605,7 @@ fn json_encode_at(
         Value::List(l) if l.kind != ListKind::Plain => {
             return Err(JsonErr::Raise(
                 "TypeError".into(),
-                "Object of type deque is not JSON serializable".into(),
+                format!("Object of type {} is not JSON serializable", v.type_name()),
             ));
         }
         Value::List(_) | Value::Tuple(_) => {
@@ -1671,6 +1737,9 @@ fn json_encode_at(
                 format!("Object of type {} is not JSON serializable", v.type_name()),
             ));
         }
+        Value::Object(o) if !value::is_placeholder(&o.class) => {
+            return Err(JsonErr::Object(v.clone()));
+        }
         Value::Object(_) | Value::Enum(_) => {
             return Err(JsonErr::Unknown(format!(
                 "json.dumps() of {} objects is outside the simulation subset",
@@ -1741,6 +1810,17 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// After a comma: an error at it when `end` follows.
+    fn no_end(&mut self, end: &str, what: &str) -> Result<(), String> {
+        let comma = self.pos - 1;
+        self.ws();
+        if self.s[self.pos..].starts_with(end) {
+            self.pos = comma;
+            return Err(self.err(&format!("Illegal trailing comma before end of {what}")));
+        }
+        Ok(())
+    }
+
     fn value(&mut self, depth: usize) -> Result<Value, String> {
         if depth > 200 {
             return Err(self.err("Nesting too deep"));
@@ -1779,6 +1859,7 @@ impl<'a> JsonParser<'a> {
                     if !self.eat(",") {
                         return Err(self.err("Expecting ',' delimiter"));
                     }
+                    self.no_end("}", "object")?;
                 }
             }
             '[' => {
@@ -1798,6 +1879,7 @@ impl<'a> JsonParser<'a> {
                     if !self.eat(",") {
                         return Err(self.err("Expecting ',' delimiter"));
                     }
+                    self.no_end("]", "array")?;
                 }
             }
             '"' => Ok(Value::str(&self.string()?)),
@@ -1986,7 +2068,7 @@ fn op_type_name(v: &Value) -> String {
         Value::Dict(d) if matches!(d.kind, DictKind::Ordered | DictKind::Default(_)) => {
             format!("collections.{}", v.type_name())
         }
-        Value::List(l) if l.kind != ListKind::Plain => "collections.deque".into(),
+        Value::List(l) if matches!(l.kind, ListKind::Deque(_)) => "collections.deque".into(),
         other => other.type_name().to_owned(),
     }
 }
@@ -2002,7 +2084,7 @@ fn deque_maxlen(v: &Value) -> Option<Option<usize>> {
     match v {
         Value::List(l) => match l.kind {
             ListKind::Deque(m) => Some(m),
-            ListKind::Plain => None,
+            ListKind::Plain | ListKind::Bytes => None,
         },
         _ => None,
     }
@@ -2038,6 +2120,18 @@ impl Interp<'_> {
         Ok(Some(out))
     }
 
+    /// What a Counter holds for `k`; a `KeyError` when nothing.
+    fn count_of(&mut self, d: &std::rc::Rc<value::DictObj>, k: &Value) -> R<Val> {
+        match self.dict_find(d, k) {
+            Ok(Some(at)) => Ok(Some(d.borrow()[at].1.clone())),
+            Ok(None) => Err(Abort::Raise {
+                exc: "KeyError".into(),
+                msg: k.to_string(),
+            }),
+            Err(e) => self.flow(e),
+        }
+    }
+
     /// Adds (or subtracts) counts into a Counter: `update`/`subtract`.
     fn count_into(
         &mut self,
@@ -2060,7 +2154,7 @@ impl Interp<'_> {
         pairs.extend(kwargs.iter().map(|(k, v)| (Value::str(k), v.clone())));
         for (k, n) in pairs {
             self.step()?;
-            let old = match self.flow(value::index(&Value::Dict(d.clone()), &k)) {
+            let old = match self.count_of(d, &k) {
                 Ok(v) => v,
                 Err(Abort::Raise { exc, .. }) if exc == "KeyError" => Some(Value::Int(0)),
                 Err(e) => return Err(e),
@@ -2069,7 +2163,7 @@ impl Interp<'_> {
             let Some(new) = self.binop(sign, Some(old), Some(n))? else {
                 return Ok(None);
             };
-            self.must(value::dict_set(d, k, new))?;
+            self.dict_store(d, k, new)?;
         }
         Ok(Some(Value::None))
     }
@@ -2145,7 +2239,7 @@ impl Interp<'_> {
                 let d = Value::dict_of(DictKind::Ordered, Vec::new());
                 if let Value::Dict(cell) = &d {
                     for (k, v) in pairs {
-                        self.must(value::dict_set(cell, k, v))?;
+                        self.dict_store(cell, k, v)?;
                     }
                 }
                 Ok(Some(d))
@@ -2175,7 +2269,7 @@ impl Interp<'_> {
                 let d = Value::dict_of(DictKind::Default(factory), Vec::new());
                 if let Value::Dict(cell) = &d {
                     for (k, v) in pairs {
-                        self.must(value::dict_set(cell, k, v))?;
+                        self.dict_store(cell, k, v)?;
                     }
                 }
                 Ok(Some(d))
@@ -2196,7 +2290,7 @@ impl Interp<'_> {
                     && m.kind != DictKind::Counter
                 {
                     for (k, v) in m.borrow().iter() {
-                        self.must(value::dict_set(cell, k.clone(), v.clone()))?;
+                        self.dict_store(cell, k.clone(), v.clone())?;
                     }
                     let Some(_) = self.count_into(cell, None, &kwargs, ast::Operator::Add)? else {
                         return Ok(None);
@@ -2249,7 +2343,7 @@ impl Interp<'_> {
         if !matches!(d.kind, DictKind::Default(_) | DictKind::Counter) {
             return None;
         }
-        match value::dict_find(&d.borrow(), key) {
+        match self.dict_find(d, key) {
             Ok(Some(_)) => return None,
             Ok(None) => {}
             Err(_) => return None,
@@ -2295,7 +2389,7 @@ impl Interp<'_> {
                         other => self.call_value(other, Vec::new(), Vec::new(), depth)?,
                     };
                     let Some(v) = v else { return Ok(None) };
-                    self.must(value::dict_set(d, key.clone(), v.clone()))?;
+                    self.dict_store(d, key.clone(), v.clone())?;
                     Ok(Some(v))
                 })()
             }
@@ -2351,7 +2445,7 @@ impl Interp<'_> {
         };
         if let Value::List(l) = obj {
             let ListKind::Deque(maxlen) = l.kind else {
-                unreachable!()
+                return self.byte_array_method(l, method, args, kwargs);
             };
             // Trims from the other end to keep at most `maxlen` items.
             let trim = |items: &mut Vec<Value>, left: bool| {
@@ -2541,7 +2635,7 @@ impl Interp<'_> {
                     ([k], [(n, l)]) if n == "last" => (k, l.truthy()),
                     _ => return Err(type_error("move_to_end() takes 1 or 2 arguments")),
                 };
-                let found = match value::dict_find(&d.borrow(), key) {
+                let found = match self.dict_find(d, key) {
                     Ok(f) => f,
                     Err(e) => return self.flow(e),
                 };
@@ -2608,9 +2702,6 @@ impl Interp<'_> {
         }
     }
 
-    /// `+`, `-`, `|`, `&` of two Counters and `+` of two deques; other
-    /// operators on collections are unknown unless they act as on plain
-    /// lists and dicts (`None`: the generic rules apply).
     /// Augmented assignment that changes a dict in place: `Counter`'s
     /// `__iadd__`, `__isub__`, `__ior__` and `__iand__` take any mapping,
     /// and `d |= x` updates any dict like `d.update(x)`. `None` leaves the
@@ -2643,7 +2734,7 @@ impl Interp<'_> {
                 _ => return None,
             };
             for (k, v) in pairs {
-                if let Err(e) = self.must(value::dict_set(d, k, v)) {
+                if let Err(e) = self.dict_store(d, k, v) {
                     return Some(Err(e));
                 }
             }
@@ -2694,7 +2785,7 @@ impl Interp<'_> {
             }
         };
         let set = |this: &mut Self, k: Value, n: i64| -> Result<(), Abort> {
-            this.must(value::dict_set(d, k, Value::Int(n))).map(|_| ())
+            this.dict_store(d, k, Value::Int(n))
         };
         match op {
             ast::Operator::BitAnd => {
@@ -2750,6 +2841,9 @@ impl Interp<'_> {
         Some(Ok(Some(target.clone())))
     }
 
+    /// `+`, `-`, `|`, `&` of two Counters and `+` of two deques; other
+    /// operators on collections are unknown unless they act as on plain
+    /// lists and dicts (`None`: the generic rules apply).
     pub(super) fn collection_binop(
         &mut self,
         op: ast::Operator,
@@ -2769,6 +2863,11 @@ impl Interp<'_> {
             if !numeric {
                 return Some(Ok(self.unknown(
                     "Counter arithmetic on non-int counts is outside the simulation subset",
+                )));
+            }
+            if a.iter().chain(&b).any(|(k, _)| super::holds_custom(k)) {
+                return Some(Ok(self.unknown(
+                    "Counter arithmetic on keys with their own `__eq__` is outside the simulation subset",
                 )));
             }
             let get = |m: &[(Value, Value)], k: &Value| -> i64 {
@@ -2853,7 +2952,7 @@ impl Interp<'_> {
                         unreachable!()
                     };
                     for (k, v) in y.borrow().clone() {
-                        if let Err(e) = self.must(value::dict_set(cell, k, v)) {
+                        if let Err(e) = self.dict_store(cell, k, v) {
                             return Some(Err(e));
                         }
                     }

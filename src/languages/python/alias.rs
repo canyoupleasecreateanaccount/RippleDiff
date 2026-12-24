@@ -584,15 +584,41 @@ impl Trail {
 /// one or not, and for origins only or not.
 type About = (Sought, bool, bool);
 
-/// The calls of what the states hold.
-struct CallsAt<'v>(&'v mut BTreeSet<u32>);
+/// The calls of what a place holds, by the path there: a place that may be
+/// any attribute has thousands of them at a few paths.
+#[derive(Default)]
+struct CalledAt {
+    number: HashMap<Path, usize>,
+    calls: Vec<(Path, Vec<u32>)>,
+}
 
-impl<'m> OnStates<'m> for CallsAt<'_> {
+impl CalledAt {
+    fn add(&mut self, path: Path, call: u32) {
+        let i = *self.number.entry(path).or_insert(self.calls.len());
+        if i == self.calls.len() {
+            self.calls.push((path, Vec::new()));
+        }
+        self.calls[i].1.push(call);
+    }
+}
+
+/// The calls of what the states hold, and how many of those of a place at a
+/// path (by its number) are among them.
+#[derive(Default)]
+struct CallsAt {
+    found: BTreeSet<u32>,
+    taken: HashMap<(u32, usize), usize>,
+}
+
+impl<'m> OnStates<'m> for CallsAt {
     fn visit(&mut self, a: &mut Aliases<'m>, s: &State, places: &[u32]) -> Result<(), Stop> {
         for q in places {
-            for (p, call) in a.called_at.get(q).into_iter().flatten() {
+            let of = a.called_at.get(q).map_or(&[][..], |c| &c.calls);
+            for (i, (p, calls)) in of.iter().enumerate() {
                 if s.path.past(p).is_some_and(|rest| rest.least() == 0) {
-                    self.0.insert(*call);
+                    let taken = self.taken.entry((*q, i)).or_default();
+                    self.found.extend(&calls[*taken..]);
+                    *taken = calls.len();
                 }
             }
         }
@@ -600,7 +626,7 @@ impl<'m> OnStates<'m> for CallsAt<'_> {
     }
 
     fn known(&mut self, a: &mut Aliases<'m>, part: u32, found: &Found) -> Result<(), Stop> {
-        self.0.extend(a.calls_of(part, found));
+        self.found.extend(a.calls_of(part, found));
         Ok(())
     }
 }
@@ -1289,7 +1315,7 @@ pub(super) struct Aliases<'m> {
     /// Where the callee of each is held.
     callee_at: Vec<Vec<(u32, Path)>>,
     /// The calls of what a place holds at a path.
-    called_at: HashMap<u32, Vec<(Path, u32)>>,
+    called_at: HashMap<u32, CalledAt>,
     /// Functions and lambdas (with their offset) whose calls through
     /// variables are bound.
     /// (`Some`: why not).
@@ -1388,6 +1414,9 @@ pub(super) struct Aliases<'m> {
     /// How many arguments `partial(f, x)` gives, by the last part of the
     /// name of the function.
     partials: HashMap<&'m str, BTreeSet<Given<'m>>>,
+    /// See `Aliases::given_before`: by the name of the function, when
+    /// `partial` is given one of the name.
+    given_by: std::cell::RefCell<HashMap<Option<&'m str>, Rc<[Given<'m>]>>>,
     /// Parameters that got an argument from no place.
     given_values: HashSet<u32>,
     /// Reads are not counted while this is not 0 (see `found_at`).
@@ -1751,6 +1780,7 @@ impl<'m> Aliases<'m> {
             skip_unknown: false,
             attribute: false,
             partials: HashMap::default(),
+            given_by: Default::default(),
             given_values: HashSet::default(),
             getter_units: Vec::new(),
             adders: HashMap::default(),
@@ -1860,7 +1890,6 @@ impl<'m> Aliases<'m> {
         }
     }
 
-    /// Classes joined through their bases of the analyzed code.
     /// An item of a named tuple is what the field at its place holds.
     fn join_tuple_fields(&mut self) {
         let records = &self.enums.records;
@@ -1879,6 +1908,7 @@ impl<'m> Aliases<'m> {
         }
     }
 
+    /// Classes joined through their bases of the analyzed code.
     fn find_families(&mut self) {
         fn root(p: &mut [usize], mut i: usize) -> usize {
             while p[i] != i {
@@ -1893,18 +1923,19 @@ impl<'m> Aliases<'m> {
             .enumerate()
             .map(|(i, k)| (k.as_str(), i))
             .collect();
-        // Classes in classes and functions have no records.
+        // Classes in functions have no records, and those of a class body name
+        // their bases as that body sees them.
         let mut inner: Vec<InnerClass<'m>> = Vec::new();
         for (name, m) in self.modules {
             inner_classes(&m.ast.body, name, name, false, &mut inner);
         }
         let mut taken: HashSet<&str> = HashSet::default();
-        inner.retain(|c| !index.contains_key(c.symbol.as_str()));
         let inner: Vec<&InnerClass<'m>> =
             inner.iter().filter(|c| taken.insert(&c.symbol)).collect();
         let mut index = index;
         for c in &inner {
-            index.insert(&c.symbol, index.len());
+            let next = index.len();
+            index.entry(&c.symbol).or_insert(next);
         }
         let mut parent: Vec<usize> = (0..index.len()).collect();
         for c in &inner {
@@ -1933,9 +1964,6 @@ impl<'m> Aliases<'m> {
             }
         }
         for c in &inner {
-            let f = root(&mut parent, index[c.symbol.as_str()]) as u32 + 1;
-            self.families.insert(c.symbol.clone(), f);
-            self.classes.entry(f).or_default().push(c.symbol.clone());
             if let Some((_, name)) = c.symbol.rsplit_once('.') {
                 self.inner
                     .entry(name.to_owned())
@@ -1975,6 +2003,11 @@ impl<'m> Aliases<'m> {
                 }
                 also.push((own, first));
             }
+        }
+        for c in inner.iter().filter(|c| !records.contains_key(&c.symbol)) {
+            let f = root(&mut parent, index[c.symbol.as_str()]) as u32 + 1;
+            self.families.insert(c.symbol.clone(), f);
+            self.classes.entry(f).or_default().push(c.symbol.clone());
         }
         for (own, i) in also {
             let f = root(&mut parent, i) as u32 + 1;
@@ -2694,6 +2727,7 @@ impl<'m> Aliases<'m> {
             let some = |g: &Given| g.0 > 0 || !g.1.is_empty();
             for (name, given) in partials.into_iter().filter(|p| some(&p.1)) {
                 self.partials.entry(name).or_default().insert(given);
+                self.given_by.borrow_mut().clear();
             }
             self.stored.extend(stored);
             for (attr, unit, base) in stored_on {
@@ -5167,7 +5201,7 @@ impl<'m> Aliases<'m> {
                 let i = self.value_calls.len() as u32 - 1;
                 self.callee_at[i as usize].clone_from(&held);
                 for (at, p) in held {
-                    self.called_at.entry(at).or_default().push((p, i));
+                    self.called_at.entry(at).or_default().add(p, i);
                     self.called_log.push((at, p, i));
                 }
                 self.see_result(r, c, result, path, does);
@@ -5657,7 +5691,7 @@ impl<'m> Aliases<'m> {
             self.method_calls.entry(m).or_default().push(i);
         } else {
             for (at, p) in held {
-                self.called_at.entry(at).or_default().push((p, i));
+                self.called_at.entry(at).or_default().add(p, i);
                 self.called_log.push((at, p, i));
             }
         }
@@ -5699,7 +5733,7 @@ impl<'m> Aliases<'m> {
             self.method_calls.entry(m).or_default().push(i);
         } else {
             for (at, p) in held {
-                self.called_at.entry(at).or_default().push((p, i));
+                self.called_at.entry(at).or_default().add(p, i);
                 self.called_log.push((at, p, i));
             }
         }
@@ -5774,16 +5808,22 @@ impl<'m> Aliases<'m> {
     }
 
     /// The arguments `partial` may give a function before a call.
-    fn given_before(&self, unit: u32, frame: u32) -> Vec<Given<'m>> {
+    fn given_before(&self, unit: u32, frame: u32) -> Rc<[Given<'m>]> {
         if self.partials.is_empty() {
-            return Vec::new();
+            return Rc::default();
         }
         let def = self.units[unit as usize].def.filter(|_| frame == 0);
         let name = def.map(|d| d.name.id.as_str());
-        let of = |n: &str| Some(n) == name || !self.functions_named.contains(n);
-        let found = self.partials.iter().filter(|(n, _)| of(n));
-        let all: BTreeSet<Given<'m>> = found.flat_map(|(_, g)| g).cloned().collect();
-        all.into_iter().collect()
+        let name = name.filter(|n| self.partials.contains_key(n));
+        let known = self.given_by.borrow().get(&name).cloned();
+        known.unwrap_or_else(|| {
+            let of = |n: &str| Some(n) == name || !self.functions_named.contains(n);
+            let found = self.partials.iter().filter(|(n, _)| of(n));
+            let all: BTreeSet<Given<'m>> = found.flat_map(|(_, g)| g).cloned().collect();
+            let all: Rc<[Given]> = all.into_iter().collect();
+            self.given_by.borrow_mut().insert(name, all.clone());
+            all
+        })
     }
 
     /// The parameters of a function or a lambda (by its offset), with how
@@ -5927,16 +5967,15 @@ impl<'m> Aliases<'m> {
 
     /// The calls of what the states hold.
     fn calls_from(&mut self, start: Vec<State>) -> (BTreeSet<u32>, Result<(), Stop>) {
-        let mut found: BTreeSet<u32> = BTreeSet::new();
+        let mut calls = CallsAt::default();
         // A chain of functions each given to the next.
         if self.inside > MAX_INSIDE {
-            return (found, Err(Stop::Places));
+            return (calls.found, Err(Stop::Places));
         }
         self.inside += 1;
-        let mut calls = CallsAt(&mut found);
         let done = self.walk(start, MAX_VALUE_STATES, false, Sought::Code, &mut calls);
         self.inside -= 1;
-        (found, done)
+        (calls.found, done)
     }
 
     /// The function takes the arguments of the call. One it does not take
@@ -5965,7 +6004,7 @@ impl<'m> Aliases<'m> {
     /// The function takes the arguments of the call after `given` others.
     fn fits_after(
         &self,
-        call: &ValueCall,
+        call: &ValueCall<'m>,
         (unit, frame): (u32, u32),
         (p, skip): (&Parameters, usize),
         given: usize,
@@ -5973,16 +6012,16 @@ impl<'m> Aliases<'m> {
         let before = self.given_before(unit, frame);
         let (values, named) = (&call.values, &call.named);
         self.takes(values, named, (p, skip), &(given, Vec::new()))
-            || before.iter().any(|g| {
-                let g = (g.0 + given, g.1.clone());
-                self.takes(values, named, (p, skip), &g)
+            || before.iter().any(|g| match given {
+                0 => self.takes(values, named, (p, skip), g),
+                _ => self.takes(values, named, (p, skip), &(g.0 + given, g.1.clone())),
             })
     }
 
     /// The class of the object the call is on, or the one the called value
     /// was taken from (`area = shape.area`), may hold the function
     /// (`Shape.area = compute_area`), which then gets the object first.
-    fn fits_method(&self, call: &ValueCall, unit: u32, frame: u32) -> bool {
+    fn fits_method(&self, call: &ValueCall<'m>, unit: u32, frame: u32) -> bool {
         let Some((p, 0)) = self.parameters(unit, frame) else {
             return false;
         };
@@ -9378,6 +9417,7 @@ impl<'m> Aliases<'m> {
                     .callers_of(l.unit)
                     .iter()
                     .any(|c| !self.units[*c as usize].outside_scope)
+                && !(l.attr == Some(CALL) && self.calls_lambda(l.unit, l.offset))
             {
                 continue;
             }
@@ -9402,6 +9442,21 @@ impl<'m> Aliases<'m> {
             return Err(Stop::Reads);
         }
         Ok(())
+    }
+
+    /// The call at `offset` is one of a lambda, which has no `return` whose
+    /// value is followed to the call.
+    fn calls_lambda(&self, unit: u32, offset: u32) -> bool {
+        let code = self.units[unit as usize].code;
+        self.calls.get(&unit).into_iter().flatten().any(|i| {
+            let e = &self.graph.edges[*i];
+            let last = e.to.rsplit('.').next();
+            let at = e.callsite.as_ref().and_then(|c| c.source.as_ref());
+            last.is_some_and(|n| n.starts_with("<lambda"))
+                && at
+                    .and_then(|s| code.range(s))
+                    .is_some_and(|r| r.start().to_u32() == offset)
+        })
     }
 
     /// Links a value the code of a module outside its functions reads to

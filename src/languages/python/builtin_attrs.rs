@@ -1198,3 +1198,95 @@ pub const TYPE_ATTRS: &[&str] = &[
     "__weakrefoffset__",
     "mro",
 ];
+
+/// The names in the `__dict__` of a class of Python itself (CPython 3.13),
+/// in order; `None` for one that is not listed.
+pub fn class_dict_names(class: &str) -> Option<&'static str> {
+    Some(match class {
+        "object" => {
+            "__new__ __repr__ __hash__ __str__ __getattribute__ __setattr__ __delattr__ __lt__ __le__ __eq__ __ne__ __gt__ __ge__ __init__ __reduce_ex__ __reduce__ __getstate__ __subclasshook__ __init_subclass__ __format__ __sizeof__ __dir__ __class__ __doc__"
+        }
+        "abc.ABC" => {
+            "__module__ __firstlineno__ __doc__ __slots__ __static_attributes__ __abstractmethods__ _abc_impl"
+        }
+        "typing.Generic" => "__class_getitem__ __init_subclass__ __doc__ __module__",
+        "ArithmeticError"
+        | "AssertionError"
+        | "BufferError"
+        | "BytesWarning"
+        | "DeprecationWarning"
+        | "EOFError"
+        | "EncodingWarning"
+        | "Exception"
+        | "FloatingPointError"
+        | "FutureWarning"
+        | "GeneratorExit"
+        | "ImportWarning"
+        | "IndexError"
+        | "KeyboardInterrupt"
+        | "LookupError"
+        | "MemoryError"
+        | "NotImplementedError"
+        | "OverflowError"
+        | "PendingDeprecationWarning"
+        | "PythonFinalizationError"
+        | "RecursionError"
+        | "ReferenceError"
+        | "ResourceWarning"
+        | "RuntimeError"
+        | "RuntimeWarning"
+        | "StopAsyncIteration"
+        | "SyntaxWarning"
+        | "SystemError"
+        | "TypeError"
+        | "UnicodeError"
+        | "UnicodeWarning"
+        | "UserWarning"
+        | "ValueError"
+        | "Warning"
+        | "ZeroDivisionError" => "__new__ __init__ __doc__",
+        "AttributeError" => "__str__ __init__ __getstate__ __reduce__ name obj __doc__",
+        "BaseException" => {
+            "__new__ __repr__ __str__ __getattribute__ __init__ __reduce__ __setstate__ with_traceback add_note __suppress_context__ __dict__ args __traceback__ __context__ __cause__ __doc__"
+        }
+        "BaseExceptionGroup" => {
+            "__new__ __repr__ __str__ __init__ __class_getitem__ derive split subgroup message exceptions __doc__"
+        }
+        "BlockingIOError"
+        | "BrokenPipeError"
+        | "ChildProcessError"
+        | "ConnectionAbortedError"
+        | "ConnectionError"
+        | "ConnectionRefusedError"
+        | "ConnectionResetError"
+        | "FileExistsError"
+        | "FileNotFoundError"
+        | "IndentationError"
+        | "InterruptedError"
+        | "IsADirectoryError"
+        | "ModuleNotFoundError"
+        | "NotADirectoryError"
+        | "PermissionError"
+        | "ProcessLookupError"
+        | "TabError"
+        | "TimeoutError"
+        | "UnboundLocalError"
+        | "_IncompleteInputError" => "__init__ __doc__",
+        "ExceptionGroup" => "__module__ __weakref__ __doc__",
+        "ImportError" => "__str__ __init__ __reduce__ msg name path name_from __doc__",
+        "KeyError" => "__str__ __init__ __doc__",
+        "NameError" => "__str__ __init__ name __doc__",
+        "OSError" => {
+            "__new__ __str__ __init__ __reduce__ errno strerror filename filename2 characters_written __doc__"
+        }
+        "StopIteration" => "__init__ value __doc__",
+        "SyntaxError" => {
+            "__str__ __init__ msg filename lineno offset text end_lineno end_offset print_file_and_line __doc__"
+        }
+        "SystemExit" => "__init__ code __doc__",
+        "UnicodeDecodeError" | "UnicodeEncodeError" | "UnicodeTranslateError" => {
+            "__new__ __str__ __init__ encoding object start end reason __doc__"
+        }
+        _ => return None,
+    })
+}

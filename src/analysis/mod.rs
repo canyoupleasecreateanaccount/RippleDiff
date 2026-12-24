@@ -9,7 +9,8 @@ pub mod change_sets;
 pub mod parts;
 pub mod value;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use crate::fast::HashMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::model::{Caller, Impact, ImpactKind, NodeKind, Resolution, SnapshotGraph};
 
@@ -31,7 +32,7 @@ fn callers_in(graph: &SnapshotGraph, target: &str, max_nodes: usize) -> Traversa
         .iter()
         .map(|n| (n.id.as_str(), (n.symbol.as_str(), n.kind)))
         .collect();
-    let mut incoming: HashMap<&str, Vec<(&str, Resolution)>> = HashMap::new();
+    let mut incoming: HashMap<&str, Vec<(&str, Resolution)>> = HashMap::default();
     for e in graph
         .edges
         .iter()
@@ -47,7 +48,7 @@ fn callers_in(graph: &SnapshotGraph, target: &str, max_nodes: usize) -> Traversa
         list.sort();
         list.dedup_by(|later, first| later.0 == first.0);
     }
-    let mut reached: HashMap<String, Reached> = HashMap::new();
+    let mut reached: HashMap<String, Reached> = HashMap::default();
     reached.insert(
         target.to_owned(),
         Reached {

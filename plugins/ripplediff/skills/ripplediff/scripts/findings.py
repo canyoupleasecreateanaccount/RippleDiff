@@ -57,6 +57,14 @@ def sample(c):
     }
 
 
+def outside_changes(e, most):
+    """How the versions use outside code differently, with the cases of each."""
+    seen = collections.Counter(
+        c.get("difference") or "?" for c in e["cases"] if c.get("outside_changed")
+    )
+    return [{"difference": d, "cases": n} for d, n in seen.most_common(most)]
+
+
 def differs(case):
     return case["output_changed"] or case["branch_changed"] or case["error_changed"]
 
@@ -137,6 +145,17 @@ def summarize(report, max_cases):
                 "cases_total": len(e["cases"]),
                 "samples": [sample(c) for c in hits[:max_cases]],
             })
+    outside = []
+    for e in explored:
+        # Absent before schema 0.9.
+        n = e["counts"].get("outside_changed", 0)
+        if n:
+            outside.append({
+                "entry": e["entry"],
+                "count": n,
+                "cases_total": len(e["cases"]),
+                "changes": outside_changes(e, max_cases),
+            })
     changed = {s["symbol"] for s in report["changed_symbols"]}
     unresolved = []
     for snap in ("before", "after"):
@@ -166,6 +185,7 @@ def summarize(report, max_cases):
         "top_unknown_reasons": reasons.most_common(8),
         "unresolved_calls": unresolved,
         "findings": findings,
+        "outside_code_used_differently": outside,
         "not_comparable": opaque,
         "new_code": [
             {"entry": e["entry"], "notes": e.get("notes", []), "tried": tried(e)}
@@ -176,7 +196,7 @@ def summarize(report, max_cases):
              "tried": tried(e)}
             for e in explored
             if not e.get("new_code")
-            and not any(differs(c) or incomparable(c) for c in e["cases"])
+            and not any(differs(c) or incomparable(c) or c.get("outside_changed") for c in e["cases"])
         ],
         "changed_inputs_tried": {
             e["entry"]: tried(e) for e in explored if e["entry"] in changed
@@ -217,6 +237,12 @@ def show(s):
             show_sample(c)
         for name, vals in f["tried"].items():
             print("    tried %s: %s" % (name, vals))
+    if s["outside_code_used_differently"]:
+        print("\nCode outside the repository used differently (what it gives is not known, so the results are not compared; check that each change is intended):")
+        for f in s["outside_code_used_differently"]:
+            print("\n* %s: %d of %d cases" % (f["entry"], f["count"], f["cases_total"]))
+            for c in f["changes"]:
+                print("  - %s (%d cases)" % (c["difference"], c["cases"]))
     if s["not_comparable"]:
         print("\nNot comparable (both versions returned values from outside calls with different arguments; check what is sent outside):")
         for f in s["not_comparable"]:

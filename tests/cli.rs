@@ -4858,48 +4858,72 @@ fn batteries_match_cpython() {
         .collect();
     files.sort();
     assert!(!files.is_empty());
-    for file in files {
-        let module = std::fs::read_to_string(&file).unwrap();
-        let meta = Command::new("python3")
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let one = || {
+        let mut wrong = Vec::new();
+        while let Some(file) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            let name = file.file_stem().unwrap().to_string_lossy();
+            wrong.extend(
+                battery_file(file)
+                    .into_iter()
+                    .map(|w| format!("{name}: {w}")),
+            );
+        }
+        wrong
+    };
+    let wrong: Vec<String> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..4).map(|_| scope.spawn(one)).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The cases of one file of `tests/batteries` whose outcome is not the one
+/// CPython has.
+fn battery_file(file: &Path) -> Vec<String> {
+    let module = std::fs::read_to_string(file).unwrap();
+    let meta = Command::new("python3")
             .args(["-I", "-c"])
             .arg("import ast, json, sys\nt = ast.parse(open(sys.argv[1]).read())\nparams = {f.name: [a.arg for a in f.args.args] for f in t.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}\ncases = next(ast.literal_eval(s.value) for s in t.body if isinstance(s, ast.Assign) and getattr(s.targets[0], 'id', None) == 'CASES')\nprint(json.dumps([params, cases]))")
-            .arg(&file)
+            .arg(file)
             .output()
             .unwrap();
-        let meta: Value =
-            serde_json::from_slice(&meta.stdout).unwrap_or_else(|_| panic!("{}", file.display()));
-        let params: std::collections::HashMap<String, Vec<&'static str>> = meta[0]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| {
-                let names = v
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|n| &*String::leak(n.as_str().unwrap().to_owned()))
-                    .collect();
-                (k.clone(), names)
-            })
-            .collect();
-        let cases: Vec<(&str, Value)> = meta[1]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| {
-                (
-                    &*String::leak(c[0].as_str().unwrap().to_owned()),
-                    c[1].clone(),
-                )
-            })
-            .collect();
-        eprintln!("battery {}: {} cases", file.display(), cases.len());
-        battery(&module, &cases, &|e| params[e].clone());
-    }
+    let meta: Value =
+        serde_json::from_slice(&meta.stdout).unwrap_or_else(|_| panic!("{}", file.display()));
+    let params: std::collections::HashMap<String, Vec<&'static str>> = meta[0]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| {
+            let names = v
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| &*String::leak(n.as_str().unwrap().to_owned()))
+                .collect();
+            (k.clone(), names)
+        })
+        .collect();
+    let cases: Vec<(&str, Value)> = meta[1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                &*String::leak(c[0].as_str().unwrap().to_owned()),
+                c[1].clone(),
+            )
+        })
+        .collect();
+    battery(&module, &cases, &|e| params[e].clone())
 }
 
 /// Like `differential`, with one CPython process for all cases.
-fn battery(module: &str, cases: &[(&str, Value)], params: &dyn Fn(&str) -> Vec<&'static str>) {
+fn battery(
+    module: &str,
+    cases: &[(&str, Value)],
+    params: &dyn Fn(&str) -> Vec<&'static str>,
+) -> Vec<String> {
     let repo = scenario_repo(module, &format!("{module}\n# head\n"));
     let out = tempfile::tempdir().unwrap();
     let mut files = Vec::new();
@@ -4982,7 +5006,7 @@ print(json.dumps(out))
             wrong.push(format!("{entry}{args}: {got}\n    CPython: {want:?}"));
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    wrong
 }
 
 /// Explore reads many annotation forms (Optional, unions, aliases,
@@ -6735,10 +6759,10 @@ def outside_index(n):
     return [1, 2, 3][Thing(n)]
 "#;
 
-/// A dict key with its own `__hash__` is not hashed by the evaluator: the
-/// store must not be skipped (it left the dict empty and the result
-/// "known"). An object whose class has a base class outside the analyzed
-/// code is such a key too, and what else that base may define (`__eq__`,
+/// A dict key with its own `__hash__` is found by it (the store was once
+/// skipped, which left the dict empty and the result "known"). An object
+/// whose class has a base class outside the analyzed code has a hash that
+/// is not known, and what else that base may define (`__eq__`,
 /// `__index__`, other base classes) is not known either.
 #[test]
 fn keys_with_their_own_hash_do_not_vanish() {
@@ -6746,10 +6770,11 @@ fn keys_with_their_own_hash_do_not_vanish() {
     let repo = scenario_repo(OWN_HASH, &after);
     let out = tempfile::tempdir().unwrap();
     let entries = [
-        ("display", "hashing an object"),
-        ("store", "hashing an object"),
         ("outside_key", "hashing an object"),
-        ("outside_member", "comparing objects"),
+        (
+            "outside_member",
+            "comparing an object whose base class is outside the analyzed code",
+        ),
         (
             "outside_instance",
             "isinstance() of an object whose class has a base class outside",
@@ -6760,7 +6785,7 @@ fn keys_with_their_own_hash_do_not_vanish() {
     for (i, entry) in entries
         .iter()
         .map(|(e, _)| *e)
-        .chain(["outside_base_instance"])
+        .chain(["outside_base_instance", "display", "store"])
         .enumerate()
     {
         let spec = serde_json::json!({
@@ -6783,6 +6808,10 @@ fn keys_with_their_own_hash_do_not_vanish() {
     // The base class the object is built from is known.
     let direct = &r["scenario_runs"][entries.len()]["after"];
     assert_eq!(direct["result"]["repr"], "True", "{direct}");
+    for i in 1..=2 {
+        let own = &r["scenario_runs"][entries.len() + i]["after"];
+        assert_eq!(own["result"]["repr"], "[1, 4]", "{own}");
+    }
 }
 
 const OVERLOADS: &str = r#"
@@ -7710,7 +7739,10 @@ fn reworded_questions_about_one_value_are_not_a_change() {
     // a false value that is not `""` would need another type: UNKNOWN.
     for case in is_url["cases"].as_array().unwrap() {
         if case["before"]["result"] != case["after"]["result"] {
-            assert_eq!(case["unknown"], true, "{case}");
+            assert!(
+                case["unknown"] == true || case["outside_changed"] == true,
+                "{case}"
+            );
         }
     }
     assert!(is_url["counts"]["same"].as_u64().unwrap() > 0, "{is_url}");
@@ -7723,10 +7755,15 @@ fn reworded_questions_about_one_value_are_not_a_change() {
     );
     assert_eq!(enabled["counts"]["output_changed"], 0, "{enabled}");
     // Where the two answers give the same result, the versions agree on
-    // the value the case assumes; where they do not, it is UNKNOWN.
+    // the value the case assumes; where they do not, they decide on
+    // different outside values.
     for case in enabled["cases"].as_array().unwrap() {
         let differ = case["before"]["result"] != case["after"]["result"];
-        assert_eq!(case["unknown"], differ, "{case}");
+        assert_eq!(
+            case["unknown"] == true || case["outside_changed"] == true,
+            differ,
+            "{case}"
+        );
     }
     // One outside dependency in place of another (`search` before,
     // `finditer` after): how their answers relate is not known, so only
@@ -7736,7 +7773,11 @@ fn reworded_questions_about_one_value_are_not_a_change() {
     assert_eq!(is_pem["counts"]["output_changed"], 0, "{is_pem}");
     for case in is_pem["cases"].as_array().unwrap() {
         let differ = case["before"]["result"] != case["after"]["result"];
-        assert_eq!(case["unknown"], differ, "{case}");
+        assert_eq!(
+            case["unknown"] == true || case["outside_changed"] == true,
+            differ,
+            "{case}"
+        );
     }
     // One question names another call in each version: `bool(get()#1)`
     // is about `get("pid")` before and about `get("url")` after.
@@ -7744,13 +7785,20 @@ fn reworded_questions_about_one_value_are_not_a_change() {
     assert!(!alive["cases"].as_array().unwrap().is_empty(), "{alive}");
     assert_eq!(alive["counts"]["output_changed"], 0, "{alive}");
     // A case whose answers give both versions the same result and path
-    // fits one world (both values truthy): the same. Others are UNKNOWN.
+    // fits one world (both values truthy): the same. In others the
+    // versions decide on different outside values.
     for case in alive["cases"].as_array().unwrap() {
         if case["before"]["result"] != case["after"]["result"] {
-            assert_eq!(case["unknown"], true, "{case}");
+            assert!(
+                case["unknown"] == true || case["outside_changed"] == true,
+                "{case}"
+            );
         }
     }
-    assert!(alive["counts"]["unknown"].as_u64().unwrap() > 0, "{alive}");
+    assert!(
+        alive["counts"]["outside_changed"].as_u64().unwrap() > 0,
+        "{alive}"
+    );
     // A check only the new version makes is a change.
     let status = entry("m.status");
     assert_eq!(status["counts"]["unknown"], 0, "{status}");
@@ -7986,11 +8034,11 @@ def registered(x: int):
 "#;
 
 /// A class decorator may replace the methods of its class (`setattr(cls,
-/// k, wrap(v))` for each of them): a method of such a class is UNKNOWN,
-/// not its undecorated body. A decorator that only registers the class
-/// leaves its methods alone.
+/// k, wrap(v))` for each of them): a call runs what it set, not the
+/// undecorated body. A decorator that only registers the class leaves its
+/// methods alone.
 #[test]
-fn class_decorators_that_may_replace_methods_are_unknown() {
+fn class_decorators_that_replace_methods_are_followed() {
     let after = CLASS_DECORATORS.replace("return x + 1", "return x + 2");
     let repo = scenario_repo(CLASS_DECORATORS, &after);
     let out = tempfile::tempdir().unwrap();
@@ -8019,14 +8067,13 @@ fn class_decorators_that_may_replace_methods_are_unknown() {
         !wrapped["cases"].as_array().unwrap().is_empty(),
         "{wrapped}"
     );
-    assert_eq!(wrapped["counts"]["output_changed"], 0, "{wrapped}");
     assert_eq!(
-        wrapped["counts"]["unknown"].as_u64().unwrap() as usize,
+        wrapped["counts"]["same"].as_u64().unwrap() as usize,
         wrapped["cases"].as_array().unwrap().len(),
         "{wrapped}"
     );
-    assert!(
-        wrapped.to_string().contains("class decorator @m.wrap_all"),
+    assert_eq!(
+        wrapped["cases"][0]["after"]["result"]["type"], "NoneType",
         "{wrapped}"
     );
     let registered = entry("m.registered");
@@ -8249,10 +8296,9 @@ fn the_verify_prompt_lists_findings_and_code_of_both_versions() {
         "### `m.ratio` — before (`m.py`, line 4)",
         "    if b == 0:",
         "### `m.ratio` — after (`m.py`, line 4)",
-        // Outside calls with different arguments: unknown, but listed.
-        "## Results RippleDiff could not compare",
+        // Outside calls with different arguments: how they differ.
         "### `m.rate`:",
-        "not comparable — inputs: country=",
+        "- `uses requests.get(",
         // A backtick fence in the code gets a longer fence around it.
         "````python\ndef label(s):\n    return s.strip() + ' ```'\n````",
     ] {
@@ -8808,15 +8854,18 @@ fn pydantic_model_fields_kept_by_validation_are_set() {
         let origin = k["inputs"]["origin"]["repr"].as_str().unwrap();
         let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
         let valid = origin != "''" && (1..=48).contains(&n);
-        assert_eq!(k["unknown"] == false, valid, "{k}");
+        assert_eq!(k["output_changed"] == true, valid, "{k}");
         if valid {
             let repr = k["before"]["result"]["repr"].as_str().unwrap();
             let want = format!("[{}, 'all', 'train', 'x', {}]", n * 2, origin.len() - 2);
             assert_eq!(repr, want, "{k}");
-            assert!(k["output_changed"] == true, "{k}");
+        } else {
+            // What the model would hold is not known, only that the
+            // versions compute different things from it.
+            assert!(k["unknown"] == true || k["outside_changed"] == true, "{k}");
         }
     }
-    assert!(cases.iter().any(|k| k["unknown"] == false), "{entry}");
+    assert!(cases.iter().any(|k| k["output_changed"] == true), "{entry}");
     for name in ["m.missing", "m.checked"] {
         let entry = explored(out.path(), name);
         assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
@@ -9011,13 +9060,16 @@ fn items_written_into_outside_objects_are_kept() {
     assert!(entry.to_string().contains("['k'] (as written)>"), "{entry}");
     // What two versions wrote differently into an outside object that
     // is not a dict, even into one it gave (`s.headers`), is not the
-    // same object.
+    // same object: the versions use the outside code differently.
     let before = "import requests\n\n\ndef session(token: str, n: int):\n    s = requests.Session()\n    s.headers[\"Authorization\"] = token\n    s.headers[\"X-N\"] = str(n)\n    return s\n";
     let after = before.replace("str(n)", "str(n + 1)");
     let out = explore_ok(before, &after);
     let entry = explored(out.path(), "m.session");
     assert_eq!(entry["counts"]["same"], 0, "{entry}");
-    assert!(entry.to_string().contains("may differ"), "{entry}");
+    assert!(
+        entry["counts"]["outside_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
 }
 
 /// A dict of the analyzed code looked up with a value from outside it
@@ -9831,7 +9883,8 @@ fn defaults_that_call_a_class_are_one_shared_object() {
 
 /// An object built at import time runs its constructor methods only:
 /// another method that changes a module name (`CONFIG.redirects.update`)
-/// does not make that name unknown, unless it is called at import time.
+/// does not make that name unknown, also when it is called at import
+/// time: the change is made then.
 #[test]
 fn objects_built_at_import_time_run_their_constructors_only() {
     let before = "class Config:\n    def __init__(self):\n        self.size = 4\n        self.redirects = {2: \"a\"}\n\n\nCONFIG = Config()\n\n\nclass Pool:\n    def __init__(self):\n        self.items = []\n        self._setup()\n\n    def _setup(self):\n        self.items.append(1)\n\n    def get(self, k):\n        CONFIG.redirects.update({k: \"b\"})\n        return CONFIG.redirects.get(k)\n\n\npool = Pool()\n\n\ndef size(n: int):\n    return CONFIG.size * n, len(pool.items)\n";
@@ -9846,17 +9899,26 @@ fn objects_built_at_import_time_run_their_constructors_only() {
         let want = format!("({}, 1)", 4 * n);
         assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
     }
-    // `pool.get(3)` at import time may change `CONFIG`, and so may a
+    // `pool.get(3)` at import time changes `CONFIG`, and so does a
     // function `pool` is passed to then.
-    for line in [
-        "pool.get(3)\n",
-        "\n\ndef register(p):\n    return p.get(4)\n\n\nregister(pool)\n",
+    for (line, redirects) in [
+        ("pool.get(3)\n", "{2: 'a', 3: 'b'}"),
+        (
+            "\n\ndef register(p):\n    return p.get(4)\n\n\nregister(pool)\n",
+            "{2: 'a', 4: 'b'}",
+        ),
     ] {
-        let called = before.replace("pool = Pool()\n", &format!("pool = Pool()\n{line}"));
+        let called = before
+            .replace("pool = Pool()\n", &format!("pool = Pool()\n{line}"))
+            .replace("len(pool.items)", "CONFIG.redirects");
         let after = called.replace("CONFIG.size * n", "CONFIG.size + n");
         let out = explore_ok(&called, &after);
         let entry = explored(out.path(), "m.size");
-        assert!(entry["counts"]["unknown"].as_u64().unwrap() > 0, "{entry}");
+        for k in entry["cases"].as_array().unwrap() {
+            let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+            let want = format!("({}, {redirects})", 4 * n);
+            assert_eq!(k["before"]["result"]["repr"], want.as_str(), "{k}");
+        }
     }
 }
 
@@ -10232,7 +10294,10 @@ fn methods_passed_outside_call_outside_through_their_object() {
     let out = explore_ok(before, changed);
     let entry = explored(out.path(), "m.Disk.put");
     assert_eq!(entry["counts"]["same"], 0, "{entry}");
-    assert!(entry["counts"]["unknown"].as_u64().unwrap() > 0, "{entry}");
+    assert!(
+        entry["counts"]["outside_changed"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
 }
 
 /// An unchanged helper of the analyzed code that stops on an outside
@@ -10252,6 +10317,129 @@ fn helpers_stopped_by_outside_values_are_stubbed() {
     assert!(stubbed, "{entry}");
     assert!(entry["counts"]["same"].as_u64().unwrap() > 0, "{entry}");
     assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+}
+
+/// A registry that class decorators of other modules fill (through a local
+/// name and a nested function) is not the empty dict its class body writes:
+/// what the imports leave in it is one value, the same while their code is.
+/// Conditions of the import that only raise or write a message do not stop
+/// the classes from being made; one that changes the registry leaves its
+/// value open.
+#[test]
+fn registries_filled_by_other_modules_are_not_read_as_empty() {
+    let repo = Repo::new();
+    repo.write("k/__init__.py", "from k.csv import Csv\n");
+    repo.write(
+        "k/registry.py",
+        r#"import logging
+import zlib
+from collections import defaultdict
+
+logger = logging.getLogger(__name__)
+EXTRA = []
+
+
+class Registry:
+    _registry = defaultdict(dict)
+
+    @classmethod
+    def register(cls, name, exist_ok=False):
+        registry = Registry._registry[cls]
+
+        def add(subclass):
+            if name in registry:
+                if exist_ok:
+                    logger.info("%s again", name)
+                else:
+                    raise ValueError(name)
+            registry[name] = (subclass, None)
+            return subclass
+
+        return add
+
+    @classmethod
+    def make(cls, name):
+        found, _ = Registry._registry[cls][name]
+        return found()
+
+
+def extra(cls):
+    if zlib.crc32(cls.__name__.encode()) % 2:
+        EXTRA.append(cls.__name__)
+    return cls
+"#,
+    );
+    repo.write(
+        "k/base.py",
+        "from k.registry import Registry\n\n\nclass Reader(Registry):\n    pass\n",
+    );
+    repo.write(
+        "k/csv.py",
+        "from k.base import Reader\nfrom k.registry import extra\n\n\n@extra\n@Reader.register(\"csv\")\nclass Csv(Reader):\n    def __init__(self, sep=2):\n        self.sep = sep\n\n    def width(self):\n        return self.sep + 1\n",
+    );
+    let uses = r#"from k.base import Reader
+from k.csv import Csv
+from k.registry import EXTRA
+
+
+def names(n: int):
+    if n > 100:
+        return n
+    return sorted(Reader._registry[Reader])
+
+
+def made(n: int):
+    if n > 100:
+        return n
+    return Reader.make("csv").width()
+
+
+def width(n: int):
+    if n > 100:
+        return n
+    return Csv(n).width()
+
+
+def extras(n: int):
+    if n > 100:
+        return n
+    return list(EXTRA)
+"#;
+    repo.write("k/uses.py", uses);
+    repo.commit("before");
+    repo.write("k/uses.py", &uses.replace("n > 100", "n >= 101"));
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let results = |name: &str| {
+        let entry = explored(out.path(), name);
+        assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+        assert_eq!(entry["counts"]["same_error"], 0, "{entry}");
+        assert!(entry["counts"]["same"].as_u64().unwrap() > 0, "{entry}");
+        entry["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["after"]["result"]["repr"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(results("k.uses.width").contains(&"2".to_owned()));
+    for name in ["k.uses.names", "k.uses.made", "k.uses.extras"] {
+        let given = results(name);
+        assert!(
+            given.iter().any(|r| r.contains("<external k.")),
+            "{given:?}"
+        );
+    }
 }
 
 /// What one module changes at import time is its own name, or the name it
@@ -10774,7 +10962,15 @@ fn wrong_kind_stubs_run_again_and_unknown_cases_say_why() {
     assert!(
         reasons
             .iter()
-            .any(|r| r.contains("call different functions outside")),
+            .all(|r| !r.contains("call different functions outside")),
+        "{unpack}"
+    );
+    assert!(
+        unpack["cases"].as_array().unwrap().iter().any(|c| {
+            c["difference"]
+                .as_str()
+                .is_some_and(|d| d.contains("zlib.adler32") && d.contains("zlib.crc32"))
+        }),
         "{unpack}"
     );
 }
@@ -13829,7 +14025,7 @@ fn explore_splits_urls_and_rates_findings_by_confidence() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let stdout = String::from_utf8_lossy(&o.stdout);
     let data = report(out.path());
-    assert_eq!(data["schema_version"], "0.8");
+    assert_eq!(data["schema_version"], "0.9");
     let e = exploration(&data, "m.app_url");
     let changed: Vec<&Value> = e["cases"]
         .as_array()

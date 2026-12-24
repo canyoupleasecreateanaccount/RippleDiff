@@ -470,20 +470,29 @@ Changes made while functions run are kept for the rest of the run
 from an expression that reads no name of the class body (`_parse =
 re.compile(...)`) and mutable literals (`registry = []`) are computed and
 kept the same way, one object shared through the class, its subclasses and
-instances. A name whose object may change at
-import time, in any module (`REGISTRY` filled by `@register`, a store or
-method call at module level or in a class body, or in a function or
-class used at import time, such as `setup()` called at module level), is
-not computed or built and stays unknown, as is one whose expression is
-unknown, with the reason (`module-level X: ...`). The exception is a
-dict, list or set display or comprehension, or an object of a class or
-factory of the analyzed code, bound once at module level and changed
-only by later top-level statements of its own module that call a method
-on it or store an item into it (`SPECS = {...}`, then
-`SPECS.update({...})` and `SPECS["x"] = ...`; `limiter = Limiter()`,
-then `limiter.cleanup()` in a `try` whose handlers only `pass`): a run
-computes it, then runs those statements in order, as the import does;
-when one of them cannot be run the name is unknown, with the reason. An
+instances.
+
+What the import of the modules does to such a value before any function is
+called belongs to it (`src/languages/python/enums/effects.rs` finds it,
+`eval/classes.rs` runs it): `REGISTRY` filled by `@register("csv")` from
+other modules, by `setup()` called at module level or by
+`Base.__init_subclass__`; a class changed by its decorator or by
+`Shape.area = compute`; a name rebound by a function that runs then. The
+changes are found through every name the code gives the object: an import,
+a local variable, an argument, what a function returns, a loop. A run
+computes the value and runs the top-level statements that change it, in
+the order of the import. When one cannot be run, or their order cannot be
+told, the value is one from outside named by a digest of the code it
+depends on: the same in both versions when that code is the same, and else
+possibly different, with the reason. Modules of tests, examples and docs
+do not count as importers, unless the explored function is in one.
+
+An `if` met while such code runs whose condition cannot be computed is
+settled when its branches allow it: a branch that ends in `raise` was not
+taken, since the import succeeded, and one that only logs or sets local
+names is skipped, with those names unknown. An unknown `assert` held.
+
+An
 object that only gets
 attributes stored on it at import time (`settings = Settings()`, then
 `settings.KEY = token_hex(32)` under an `if`) is built; only those
@@ -565,9 +574,19 @@ type tuples kept in module constants work. Against the `collections.abc`
 and `typing` ABCs (`Mapping`, `Sequence`, `Iterable`, `Hashable`,
 `Callable`, `Awaitable`, `Coroutine` and the like) a builtin value, a
 generator, a function or a coroutine object gives CPython's answer.
-Enum classes (`Enum`, `IntEnum`, `StrEnum`, mixins) are read without
-running them; a method an Enum class defines is that method, also on a
-member of a `str` Enum.
+Enum classes (`Enum`, `IntEnum`, `StrEnum`, `Flag`, `IntFlag`, mixins, and
+the choices classes of Django) are read without running them where their
+members are plain, and else their body runs: `auto()`, `_missing_`,
+`_ignore_`, `_generate_next_value_`, `__new__` and `__init__` of members,
+aliases. A method an Enum class defines is that method, also on a member
+of a `str` Enum. Members of two versions are the same when their class,
+name and value are.
+
+The body of a class runs as a function's does when it holds more than
+methods and assignments (`if`, `for`, `with`, imports, `f = deco(f)`).
+`C.__dict__`, `vars(C)`, `dir(C)`, `C.__mro__` and `C.__subclasses__()`
+give what the class has; `issubclass`, `isinstance` and `except` go by its
+line of bases, the classes registered with an ABC and `__subclasshook__`.
 
 Annotations give the kinds of values: `Annotated[T, ...]` is `T`, the
 `numbers` ABCs are numbers (`Integral` integers, `Number`, `Real` and the
@@ -860,8 +879,11 @@ hashes change between processes. The evaluator keeps a set's items but
 not that order: operations whose result does not depend on it are exact
 (`in`, `len`, `|`, `&`, `-`, `^`, subset comparisons, the set methods,
 `sorted`, `min`, `max`, `any`, `all`, `sum` of ints, `set(...)`, set
-comprehensions); iterating a set where order matters (`for`, `list(s)`,
-`s.pop()`) is unknown. A set in a result is shown with its items sorted.
+comprehensions). A case that iterates a set of such items where order
+matters (`for`, `list(s)`, `s.pop()`) runs in three orders, the same ones
+for both versions: it is unchanged when the versions agree in each of
+them, and else shows a difference one of them gives, with a note. A set
+in a result is shown with its items sorted.
 
 ## Values from outside the analyzed code
 
@@ -1260,11 +1282,20 @@ used. A known result (`return n + 1` after `q.put(x)`) is compared as
 usual; that the versions called outside code differently is not a
 difference of the result.
 
+When the names of the two values say that the versions made them in
+different ways (another call, other arguments, `client.get(url)` and
+`client.get(url, timeout=5)`), the case is `outside_changed`: how the
+versions use code outside the repository changed, and what that does to
+the result only that code can tell. `difference` shows where the two
+part. Such a case is not UNKNOWN, and not a finding: `--strict` does not
+count it. It is UNKNOWN as before when a name says that an argument is not
+known, or when the values differ by code or objects of the repository.
+
 Two results that hold external values are the same when their known parts
 are equal and their external parts came from the same calls with the same
 arguments; they differ when a known part differs; when only the external
-parts differ they are not comparable (UNKNOWN), since the two values
-cannot be told apart or alike. An external value computed from code or
+parts differ they are not comparable (`outside_changed` or UNKNOWN, see
+above), since the two values cannot be told apart or alike. An external value computed from code or
 objects of the analyzed code, or from what the code wrote into an outside
 object, is the same only when those are (as above); the reason of such a
 case says so, apart from the reason for results that hold functions, and

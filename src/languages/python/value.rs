@@ -1112,6 +1112,20 @@ pub fn int_value(b: BigInt) -> Value {
     }
 }
 
+/// The int of a literal as written (`0xFF_FF`).
+pub fn big_literal(text: &str) -> Option<Value> {
+    let clean = text.replace('_', "").to_ascii_lowercase();
+    let (digits, base) = match clean.get(..2) {
+        Some("0x") => (&clean[2..], 16),
+        Some("0o") => (&clean[2..], 8),
+        Some("0b") => (&clean[2..], 2),
+        _ => (clean.as_str(), 10),
+    };
+    let long = digits.len() as u64 > MAX_INT_DIGITS;
+    let n = BigInt::parse_bytes(digits.as_bytes(), base).filter(|_| !long)?;
+    Some(int_value(n))
+}
+
 /// Any int-like value (bool, int, big int) as a big integer.
 pub fn as_bigint(v: &Value) -> Option<BigInt> {
     match v {
@@ -1969,6 +1983,9 @@ impl Value {
             Value::TimeDelta(_) => "timedelta",
             Value::Class(_) => "type",
             Value::BigInt(_) => "int",
+            Value::Func(f) if !f.partial.is_empty() || !f.partial_kwargs.is_empty() => {
+                "functools.partial"
+            }
             Value::Func(f) if f.symbol.starts_with("<builtin>.") => "builtin_function_or_method",
             Value::Func(f) if f.bound.is_some() => "method",
             Value::Func(_) => "function",
@@ -2234,7 +2251,7 @@ impl Value {
 
     /// The value an `IntEnum`/`StrEnum` member stands for in arithmetic and
     /// comparisons; other values unchanged. `Err` when it is not known.
-    fn underlying(&self) -> Result<&Value, Flow> {
+    pub fn underlying(&self) -> Result<&Value, Flow> {
         match self {
             Value::Enum(m) if m.kind == EnumKind::Other => Err(unknown(format!(
                 "what {} does as a member of another class is outside the simulation subset",
@@ -4626,6 +4643,19 @@ pub fn compare(op: CmpOp, a: &Value, b: &Value) -> Flow {
     let ordering = matches!(op, CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE);
     let result =
         |eq: bool| Flow::Value(Value::Bool(if matches!(op, CmpOp::Eq) { eq } else { !eq }));
+    // `int | None == None | int`: the same types in any order.
+    if let (Value::Object(x), Value::Object(y)) = (a, b)
+        && x.class == UNION_CLASS
+        && y.class == UNION_CLASS
+        && !ordering
+        && let (Some(x), Some(y)) = (union_members(a), union_members(b))
+    {
+        let same = |p: &Value, q: &Value| match (p, q) {
+            (Value::Class(p), Value::Class(q)) => p == q,
+            _ => matches!((p, q), (Value::None, Value::None)),
+        };
+        return result(x.len() == y.len() && x.iter().all(|p| y.iter().any(|q| same(p, q))));
+    }
     let not_supported = || {
         let sym = match op {
             CmpOp::Lt => "<",
@@ -5233,8 +5263,9 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                 )),
             }
         }
-        ("lower" | "upper" | "swapcase" | "title" | "capitalize", []) if !ascii => {
+        ("lower" | "casefold" | "upper" | "swapcase" | "title" | "capitalize", []) if !ascii => {
             let r = match method {
+                "casefold" => super::unicode::casefold(s),
                 "lower" => super::unicode::lower(s),
                 "upper" => super::unicode::upper(s),
                 "swapcase" => super::unicode::swapcase(s),

@@ -49,12 +49,16 @@ fn empty() -> Value {
 
 /// One parameter: (name, kind index, default: absent / known / unknown,
 /// the text of its annotation).
-type Param = (String, usize, Option<Option<Value>>, Option<String>);
+pub(super) type Param = (String, usize, Option<Option<Value>>, Option<String>);
 
 impl Interp<'_> {
     /// The parameters of a def of the snapshot, as CPython's signature lists
     /// them, or why they are not known.
-    fn def_params(&mut self, f: &value::FuncVal, depth: usize) -> Result<Vec<Param>, String> {
+    pub(super) fn def_params(
+        &mut self,
+        f: &value::FuncVal,
+        depth: usize,
+    ) -> Result<Vec<Param>, String> {
         if f.lambda.is_some() || !f.partial.is_empty() || !f.partial_kwargs.is_empty() {
             return Err(
                 "the signature of a lambda or partial is outside the simulation subset".into(),
@@ -63,12 +67,7 @@ impl Interp<'_> {
         let Some((def, _, _)) = self.snap.function(&f.symbol) else {
             return Err("the signature of this callable is outside the simulation subset".into());
         };
-        if !f.raw
-            && def
-                .decorator_list
-                .iter()
-                .any(|d| !is_method_kind_decorator(&d.expression))
-        {
+        if !f.raw && self.has_decorators(&f.symbol) {
             return Err(
                 "the signature of a decorated function is outside the simulation subset".into(),
             );

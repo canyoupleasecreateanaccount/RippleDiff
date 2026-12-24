@@ -1744,6 +1744,48 @@ fn paired_nodes(
     pairs
 }
 
+/// How long computing one module-level value for a comparison may take.
+const IMPORT_LIMITS: eval::Limits = eval::Limits {
+    max_steps: 20_000,
+    max_depth: 60,
+};
+
+/// The first module-level name or class attribute that both versions have
+/// alike once their modules are imported and that the runs left with
+/// different values, with those values.
+fn left_in_modules(
+    states: (&funcs::State, &funcs::State),
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+) -> Option<(String, Value, Value)> {
+    let known = |v: &Value| Some((CellStatus::Value, Some(v.clone())));
+    // `m.x@12`: the value of an expression in a class body.
+    let names: BTreeSet<&String> = states.0.keys().chain(states.1.keys()).collect();
+    names
+        .into_iter()
+        .filter(|n| !n.contains('@'))
+        .find_map(|name| {
+            let start = |env| eval::value_at_import(env, name, IMPORT_LIMITS);
+            let (vb, va) = match (states.0.get(name), states.1.get(name)) {
+                (Some(Some(b)), Some(Some(a))) => (b.clone(), a.clone()),
+                (Some(Some(b)), None) => (b.clone(), start(after)??),
+                (None, Some(Some(a))) => (start(before)??, a.clone()),
+                _ => return None,
+            };
+            if compare(known(&vb), known(&va)).0 != Comparison3::Different {
+                return None;
+            }
+            // What the import itself gives differently is no doing of the
+            // function.
+            let alike = match (start(before)?, start(after)?) {
+                (None, None) => true,
+                (Some(b), Some(a)) => compare(known(&b), known(&a)).0 == Comparison3::Same,
+                _ => false,
+            };
+            alike.then(|| (name.clone(), vb, va))
+        })
+}
+
 /// The scenario run from its two sides: cells paired by node and compared.
 fn paired(
     spec: &ScenarioSpec,
@@ -2006,6 +2048,20 @@ fn paired(
                 ));
             }
         }
+    }
+    // So is what it left in module-level names and class attributes.
+    if rc == Comparison3::Same
+        && !alone
+        && matches!(b.result, Some(Ok(Some(_))))
+        && matches!(a.result, Some(Ok(Some(_))))
+        && let Some((name, vb, va)) = left_in_modules(states, before, after)
+    {
+        rc = Comparison3::Different;
+        let diffs = differing_attrs(&vb, &va);
+        assumptions.push(format!(
+            "the function leaves '{name}' different: {}",
+            left_difference(&name, &vb, &va, diffs.as_deref())
+        ));
     }
     // What a scenario says about its stubs and defaults; Explore shows them
     // its own way.

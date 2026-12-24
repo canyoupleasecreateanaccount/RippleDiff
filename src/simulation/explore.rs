@@ -51,11 +51,21 @@ use sampling::combinations;
 
 mod receiver;
 pub mod samples;
+mod tables;
 
 pub const DEFAULT_MAX_CASES: usize = 64;
 /// Upper bound for a requested number of cases.
 pub const HARD_MAX_CASES: usize = 4096;
 const MAX_VALUES_PER_INPUT: usize = 10;
+/// Keys of a container a parameter is looked up in: of entries the change
+/// touches, and of others.
+const MAX_CHANGED_KEYS: usize = 5;
+const MAX_OTHER_KEYS: usize = 2;
+
+/// A function a parameter reaches: its definition, the name it has there,
+/// its module, the version (after, before) and its symbol.
+type Owner<'a> = (&'a StmtFunctionDef, String, Option<String>, usize, String);
+
 const MAX_VALUES_PER_STUB: usize = 4;
 
 #[derive(Default)]
@@ -5490,20 +5500,21 @@ fn explore_round(
             // The functions with their modules, for the constants they read,
             // and the version each comes from (after, before).
             let entry_module = after.module_of(entry).or_else(|| before.module_of(entry));
-            let mut owners: Vec<(&StmtFunctionDef, String, Option<String>, usize)> = Vec::new();
+            let mut owners: Vec<Owner> = Vec::new();
             for (side, env) in [after, before].into_iter().enumerate() {
                 if let Some((d, _, _)) = env.function(entry) {
-                    owners.push((d, name.clone(), entry_module.map(str::to_owned), side));
+                    let module = entry_module.map(str::to_owned);
+                    owners.push((d, name.clone(), module, side, entry.to_owned()));
                 }
             }
             for (side, env) in [after, before].into_iter().enumerate() {
                 for (sym, d, p) in passed_to(env, entry, name) {
-                    owners.push((d, p, env.module_of(&sym).map(str::to_owned), side));
+                    owners.push((d, p, env.module_of(&sym).map(str::to_owned), side, sym));
                 }
             }
             // What each version's code compares with, with its own constants.
             let mut sided: [Vec<Value>; 2] = Default::default();
-            for ((d, p, module, side), (env_side, env)) in owners
+            for ((d, p, module, side, _), (env_side, env)) in owners
                 .iter()
                 .flat_map(|o| [after, before].into_iter().enumerate().map(move |e| (o, e)))
             {
@@ -5533,6 +5544,32 @@ fn explore_round(
                     .filter(|v| in_side(0, v) != in_side(1, v))
                     .cloned()
                     .collect();
+            }
+            // The keys of the containers it is looked up in: those whose
+            // entries the change touches, then a few others.
+            let mut keys: [Vec<tables::Entry>; 2] = Default::default();
+            for (d, p, _, side, symbol) in &owners {
+                let env = [after, before][*side];
+                for (key, text) in tables::looked_up(env, symbol, d, p) {
+                    if generated.iter().any(|g| g.type_name() == key.type_name())
+                        && !keys[*side].iter().any(|(k, _)| k.same(&key))
+                    {
+                        keys[*side].push((key, text));
+                    }
+                }
+            }
+            let of = |s: usize, k: &Value| keys[s].iter().find(|(x, _)| x.same(k)).map(|e| e.1);
+            let (mut changed_keys, mut others) = (0, 0);
+            for (k, _) in keys.iter().flatten() {
+                let (count, most, to) = if entry_defs.len() == 2 && of(0, k) != of(1, k) {
+                    (&mut changed_keys, MAX_CHANGED_KEYS, &mut one_sided)
+                } else {
+                    (&mut others, MAX_OTHER_KEYS, &mut own)
+                };
+                if *count < most && !to.iter().any(|x| x.same(k)) {
+                    to.push(k.clone());
+                    *count += 1;
+                }
             }
         }
         // A dimension keeps only its first values: the literals that tell
@@ -6678,7 +6715,7 @@ fn explore_round(
                 let left: Vec<&str> = run
                     .assumptions
                     .iter()
-                    .filter(|a| a.starts_with("the function leaves its argument"))
+                    .filter(|a| a.starts_with("the function leaves "))
                     .map(String::as_str)
                     .collect();
                 if left.is_empty() {
@@ -6968,12 +7005,12 @@ fn confidence(
     } else if case.output_changed && !case.external && case.stubs.is_empty() {
         (
             Confidence::High,
-            "what the function returns or leaves in its arguments changed for these inputs, with no value made up for code outside the repository",
+            "what the function returns or leaves in its arguments, module-level names or class attributes changed for these inputs, with no value made up for code outside the repository",
         )
     } else if case.output_changed && !case.external {
         (
             Confidence::High,
-            "what the function returns or leaves in its arguments changed for these inputs, with made-up results of calls outside the repository but no question about those results",
+            "what the function returns or leaves in its arguments, module-level names or class attributes changed for these inputs, with made-up results of calls outside the repository but no question about those results",
         )
     } else if case.external {
         (

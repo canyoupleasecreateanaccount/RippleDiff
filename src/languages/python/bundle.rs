@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::enums::EnumIndex;
 use super::eval::SimEnv;
+use super::rebinding::{To, visit_at};
 use super::{ParsedModule, PythonSnapshot, Scope, library, scope_root};
 use crate::analysis::value::FlowGraph;
 
@@ -104,6 +105,11 @@ impl PythonSnapshot {
                             queue.push_back(t.clone());
                         }
                     }
+                }
+                // What is registered with it (`functools.singledispatch`).
+                for r in self.enums.dispatch.registered(&f).unwrap_or_default() {
+                    expr_modules.insert(r.module.clone());
+                    queue.extend(r.function.clone());
                 }
                 // Classes the function names (constructors, annotations, method
                 // owners): all their methods can run on an instance.
@@ -356,6 +362,19 @@ impl PythonSnapshot {
                 names.visit_expr(v);
             }
         }
+        // What binds the name of a function again (`show = traced(show)`).
+        let mut defs: Vec<String> = Vec::new();
+        for (_, all) in self.enums.rebound.in_module(module) {
+            for b in all {
+                match &b.to {
+                    To::Def(symbol) => defs.push(symbol.clone()),
+                    To::Wrapped(at) | To::Value(at) | To::Block(at) => {
+                        let range = TextRange::new(at[0].into(), at[1].into());
+                        visit_at(&pm.ast.body, range, &mut names);
+                    }
+                }
+            }
+        }
         // Names imported from another module that a run computes there.
         let mut out: Vec<String> = self
             .enums
@@ -365,6 +384,7 @@ impl PythonSnapshot {
                 self.enums.module_exprs.contains_key(t) || self.enums.module_objects.contains_key(t)
             })
             .collect();
+        out.extend(defs);
         for parts in names.0 {
             let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
             for n in (1..=parts.len()).rev() {

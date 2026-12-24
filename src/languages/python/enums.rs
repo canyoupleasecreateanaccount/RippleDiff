@@ -268,6 +268,9 @@ pub struct ClassChange {
     /// same value.
     pub digest: String,
     pub by: ChangedBy,
+    /// The statements that do it, in order, for [`ChangedBy::Stated`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<[u32; 2]>,
 }
 
 /// A module and the place of a statement in it.
@@ -289,6 +292,8 @@ pub enum ChangedBy {
     Class,
     /// Elsewhere in the module of the class: see `module_replays`.
     Module,
+    /// The attribute of a function, by `f.x = value` in its module.
+    Stated,
     /// In the import of another module.
     Elsewhere,
 }
@@ -319,6 +324,12 @@ pub struct EnumIndex {
     /// Whether it registers one that is not known by name.
     #[serde(default)]
     pub abc_registered: bool,
+    /// The functions `functools.singledispatch` makes of several.
+    #[serde(default)]
+    pub dispatch: super::dispatch::Dispatchers,
+    /// Names of functions the import binds more than once.
+    #[serde(default)]
+    pub rebound: super::rebinding::Rebound,
     /// Module-level dicts of flags (`kw_only = {"kw_only": True}`), given
     /// to a decorator with `**`; only while the index is built.
     #[serde(skip)]
@@ -383,6 +394,16 @@ pub struct EnumIndex {
     /// The last parts of its keys.
     #[serde(default)]
     pub class_changed_names: std::collections::BTreeSet<String>,
+    /// Functions and methods to which code of the import gives attributes
+    /// under names it computes, or that it gives to code outside the
+    /// analyzed one. (Those with attributes of known names are in
+    /// `class_changed`.)
+    #[serde(default)]
+    pub open_functions: std::collections::BTreeSet<String>,
+    /// Names of attributes that code of the import stores on something it
+    /// gets elsewhere, which may be a function; `*`: a computed name.
+    #[serde(default)]
+    pub loose_attributes: std::collections::BTreeSet<String>,
     /// Top-level statements of a module that change its names and classes
     /// through the functions they run (`@register("csv")`), when nothing
     /// outside the module does: a run repeats them, in order.
@@ -639,7 +660,7 @@ pub const REBOUND: &str = "rebound";
 
 /// In `RecordDef::body_names`: the body may bind any name
 /// (`locals()[name] = ...`).
-const ANY_NAME: &str = "*";
+pub(super) const ANY_NAME: &str = "*";
 
 impl RecordDef {
     /// Whether `name` is a field that a generated `__init__` sets, or that
@@ -1817,6 +1838,53 @@ fn class_updates(m: &ParsedModule) -> BTreeMap<String, Vec<[u32; 2]>> {
         }
     }
     out
+}
+
+/// The statement at `range` that changes attributes of a function or method
+/// `owner` of the module itself: `f.x = value`, `f.x += 1`, `f.x.append(1)`
+/// at the top level, or `f.x = value` in the class body `owner` names where
+/// the value reads no name of that body.
+pub fn states_attribute<'m>(m: &'m ParsedModule, owner: &str, range: [u32; 2]) -> Option<&'m Stmt> {
+    use ruff_text_size::Ranged;
+    let at = |s: &Stmt| [s.range().start().to_u32(), s.range().end().to_u32()] == range;
+    let attribute = |e: &Expr| match e {
+        Expr::Attribute(_) => true,
+        Expr::Subscript(s) => s.value.is_attribute_expr(),
+        _ => false,
+    };
+    let mut body = super::effective_body(&m.ast.body);
+    if let Some(s) = body.iter().copied().find(|s| at(s)) {
+        let states = match s {
+            Stmt::Assign(a) => a.targets.iter().all(attribute),
+            Stmt::AugAssign(a) => attribute(&a.target),
+            Stmt::Expr(e) => matches!(&*e.value, Expr::Call(c)
+                if matches!(&*c.func, Expr::Attribute(a) if a.value.is_attribute_expr())),
+            _ => false,
+        };
+        return states.then_some(s);
+    }
+    let (path, _) = owner.rsplit_once('.')?;
+    let mut bound = Vec::new();
+    for part in path.split('.') {
+        let class = body.iter().copied().find_map(|s| match s {
+            Stmt::ClassDef(c) if c.name.as_str() == part => Some(c),
+            _ => None,
+        })?;
+        bound = class.body.iter().flat_map(names_bound_by).collect();
+        body = class.body.iter().collect();
+    }
+    let s = body.into_iter().find(|s| at(s))?;
+    let Stmt::Assign(a) = s else { return None };
+    struct Reads<'b>(&'b [String], bool);
+    impl ruff_python_ast::visitor::Visitor<'_> for Reads<'_> {
+        fn visit_expr(&mut self, e: &Expr) {
+            self.1 |= matches!(e, Expr::Name(n) if self.0.iter().any(|b| *b == n.id.as_str()));
+            ruff_python_ast::visitor::walk_expr(self, e);
+        }
+    }
+    let mut reads = Reads(&bound, false);
+    ruff_python_ast::visitor::Visitor::visit_expr(&mut reads, &a.value);
+    (!reads.1 && a.targets.iter().all(Expr::is_attribute_expr)).then_some(s)
 }
 
 /// Whether the top-level statement of module `m` at `range` is that of its
@@ -3168,6 +3236,9 @@ impl EnumIndex {
             by.extend(change.importers);
             by.extend(change.code);
         }
+        let functions = effects.functions;
+        index.open_functions = effects.open_functions;
+        index.loose_attributes = effects.loose;
         for (full, change) in effects.class_attrs {
             let module = (1..full.split('.').count())
                 .rev()
@@ -3175,7 +3246,19 @@ impl EnumIndex {
                 .find(|m| modules.contains_key(m))
                 .unwrap_or_default();
             let class = full.rsplit_once('.').map_or("", |(c, _)| c);
-            let by = if !change.only_in(&module) {
+            let by = if functions.contains(class) {
+                let stated = change.only_in(&module)
+                    && modules.get(&module).is_some_and(|m| {
+                        let owner = &class[module.len() + 1..];
+                        let stated = |at: &[u32; 2]| states_attribute(m, owner, *at).is_some();
+                        change.statements.iter().all(stated)
+                    });
+                if stated {
+                    ChangedBy::Stated
+                } else {
+                    ChangedBy::Elsewhere
+                }
+            } else if !change.only_in(&module) {
                 ChangedBy::Elsewhere
             } else if modules.get(&module).is_some_and(|m| {
                 change
@@ -3207,7 +3290,18 @@ impl EnumIndex {
             });
             let last = full.rsplit('.').next().unwrap_or(&full).to_owned();
             index.class_changed_names.insert(last);
-            index.class_changed.insert(full, ClassChange { digest, by });
+            let statements = match by {
+                ChangedBy::Stated => change.statements.into_iter().collect(),
+                _ => Vec::new(),
+            };
+            index.class_changed.insert(
+                full,
+                ClassChange {
+                    digest,
+                    by,
+                    statements,
+                },
+            );
         }
         for (name, m) in modules {
             let aliases = all_aliases[name].clone();
@@ -3901,7 +3995,10 @@ impl EnumIndex {
         index.class_digest = index
             .records
             .iter()
-            .filter(|(_, r)| !r.class_exprs.is_empty())
+            .filter(|(_, r)| {
+                let computed = |n: &String| !r.class_attrs.contains_key(n);
+                !r.class_exprs.is_empty() || r.body_names.iter().any(computed)
+            })
             .filter_map(|(c, r)| Some((c.clone(), reach.digest(c, &r.module)?)))
             .collect();
         index.hides_text = index.records.values().any(|r| r.no_repr);
@@ -4846,6 +4943,9 @@ impl EnumIndex {
                         _ => String::new(),
                     };
                     def.body_names.insert(name.clone());
+                    // The outermost of `@property`, `@classmethod` and the
+                    // like gives the kind (`@classmethod @retry def f`).
+                    let mut given = false;
                     for d in &f.decorator_list {
                         // `@abstractmethod` keeps the kind the others give.
                         if dotted(&d.expression)
@@ -4859,15 +4959,22 @@ impl EnumIndex {
                             .and_then(|p| self.resolve(module, &p))
                             .is_some_and(|r| r == "functools.cached_property")
                         {
-                            kind = "cached_property".into();
+                            if !given {
+                                kind = "cached_property".into();
+                                given = true;
+                            }
                             continue;
                         }
-                        match dotted(&d.expression).as_deref() {
-                            Some(["property"]) => kind = "property".into(),
-                            Some(["staticmethod"]) => kind = "staticmethod".into(),
-                            Some(["classmethod"]) => kind = "classmethod".into(),
-                            Some([.., "setter" | "deleter"]) => kind = "setter".into(),
-                            _ => kind = "decorated".into(),
+                        let of = match dotted(&d.expression).as_deref() {
+                            Some(["property"]) => "property",
+                            Some(["staticmethod"]) => "staticmethod",
+                            Some(["classmethod"]) => "classmethod",
+                            Some([.., "setter" | "deleter"]) => "setter",
+                            _ => "decorated",
+                        };
+                        if !given {
+                            kind = of.into();
+                            given = of != "decorated";
                         }
                     }
                     // A setter or deleter does not replace its property.
@@ -5106,6 +5213,7 @@ impl EnumIndex {
             }
         }
         last_bindings(&mut def, &body);
+        changed_in_body(&mut def, &body);
         def
     }
 
@@ -5147,6 +5255,34 @@ impl EnumIndex {
             }
         }
         None
+    }
+
+    /// The class (`class` or the nearest base) whose body binds `name` with
+    /// statements that are neither one constant nor one expression: its
+    /// value is known once the body has run.
+    pub fn bound_by_statements(&self, class: &str, name: &str) -> Option<String> {
+        for c in self.line_of(class)? {
+            let r = self.body_of(c)?;
+            let again = r.methods.get(name).is_some_and(|k| k == REBOUND);
+            if r.body_names.contains(name) || again {
+                let known = r.class_attrs.contains_key(name)
+                    || r.class_exprs.contains_key(name)
+                    || r.nested.contains(name)
+                    || r.fields.iter().any(|f| f.name == name)
+                    || r.method_aliases.contains_key(name);
+                return (!known).then(|| c.to_owned());
+            }
+            if r.methods.contains_key(name) || r.binds(name) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Whether code of the class body gives `name` a value: an expression,
+    /// or statements.
+    pub fn computes_attr(&self, class: &str, name: &str) -> bool {
+        self.class_expr(class, name).is_some() || self.bound_by_statements(class, name).is_some()
     }
 
     /// Whether the body of `class` or of a base binds `name` (a class
@@ -5523,6 +5659,8 @@ impl EnumIndex {
             hides_text: self.hides_text,
             registered: self.registered.clone(),
             abc_registered: self.abc_registered,
+            dispatch: self.dispatch.clone(),
+            rebound: self.rebound.clone(),
             flag_dicts: BTreeMap::new(),
             type_aliases: self.type_aliases.clone(),
             annotation_aliases: self.annotation_aliases.clone(),
@@ -5539,6 +5677,8 @@ impl EnumIndex {
             made_by_code: self.made_by_code.clone(),
             class_changed: self.class_changed.clone(),
             class_changed_names: self.class_changed_names.clone(),
+            open_functions: self.open_functions.clone(),
+            loose_attributes: self.loose_attributes.clone(),
             module_replays: self.module_replays.clone(),
             module_replayed: self.module_replayed.clone(),
             module_stored: self.module_stored.clone(),
@@ -5909,6 +6049,15 @@ impl EnumIndex {
         self.aliases
             .get(module)
             .or_else(|| super::library::names_of(module)?.aliases.get(module))
+    }
+
+    /// The last binding of the module-level name `full`, when the way it is
+    /// bound is followed (`rebinding`, `dispatch`).
+    pub fn last_binding(&self, full: &str) -> Option<usize> {
+        match self.rebound.bindings(full).len() {
+            0 => self.dispatch.value(full).map(|_| 0),
+            n => Some(n - 1),
+        }
     }
 
     /// What `name` imported (or bound) at the top of `module` stands for,
@@ -6532,6 +6681,35 @@ fn unpacked(a: &ast::StmtAssign) -> Vec<(&str, &Expr)> {
         }
     }
     out
+}
+
+/// Leaves out of the values read from one expression those that statements
+/// of the class body change after it (`codes = {}`, then `codes[k] = v` in a
+/// loop), and those computed from them: the body has to run for them.
+fn changed_in_body(def: &mut RecordDef, body: &[&Stmt]) {
+    if def.class_exprs.is_empty() {
+        return;
+    }
+    let mut changed: std::collections::BTreeSet<String> = body
+        .iter()
+        .flat_map(|s| super::eval::class_spaces::names_changed_by(s))
+        .filter(|n| def.class_exprs.contains_key(n))
+        .collect();
+    while !changed.is_empty() {
+        def.class_exprs.retain(|n, _| !changed.contains(n));
+        let from = |s: &&&Stmt| match s {
+            Stmt::Assign(a) => expr_names(&a.value).iter().any(|n| changed.contains(n)),
+            Stmt::AnnAssign(a) => {
+                let value = a.value.iter();
+                value
+                    .flat_map(|e| expr_names(e))
+                    .any(|n| changed.contains(&n))
+            }
+            _ => false,
+        };
+        let next = body.iter().filter(from).flat_map(|s| names_bound_in(s));
+        changed = next.filter(|n| def.class_exprs.contains_key(n)).collect();
+    }
 }
 
 /// Keeps of what the statements of a class body bind each name to only the

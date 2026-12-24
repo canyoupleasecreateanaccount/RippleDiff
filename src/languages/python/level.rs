@@ -6,12 +6,13 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::Ranged;
 
+use super::enums::{RecordKind, names_bound_in};
 use super::readers::{Readers, chain, constructor_texts, target_chains};
-use super::{ParsedModule, PythonSnapshot, enums::RecordKind};
+use super::{ParsedModule, PythonSnapshot};
 use crate::model::{ChangedSymbol, Impact, NodeKind};
 
 /// Readers listed per changed name.
@@ -31,6 +32,11 @@ struct Body {
     /// it (`LIMITS["a"] = 1`, `LIMITS.update(...)`, `m.Client.retries = 5`),
     /// by the name chain they change.
     changes: BTreeMap<String, Vec<String>>,
+    /// The conditions of the statements around those, and whole loops, by
+    /// the name chain they give or change a value of.
+    under: BTreeMap<String, Vec<String>>,
+    /// Every name bound here, in the blocks of statements too.
+    bound: BTreeSet<String>,
     /// The statement of a class without its body.
     header: String,
 }
@@ -76,9 +82,77 @@ fn target_names(target: &Expr, out: &mut Vec<String>) {
     }
 }
 
+/// The names a statement with blocks gives a value or whose value it
+/// changes, as chains.
+#[derive(Default)]
+struct Given(BTreeSet<String>);
+
+impl Given {
+    fn add(&mut self, target: &Expr) {
+        let mut chains = Vec::new();
+        target_chains(target, &mut chains);
+        self.0.extend(chains.iter().map(|c| c.join(".")));
+    }
+}
+
+impl<'a> Visitor<'a> for Given {
+    fn visit_stmt(&mut self, s: &'a Stmt) {
+        match s {
+            Stmt::FunctionDef(d) => {
+                self.0.insert(d.name.id.to_string());
+            }
+            Stmt::ClassDef(c) => {
+                self.0.insert(c.name.id.to_string());
+            }
+            Stmt::Assign(a) => a.targets.iter().for_each(|t| self.add(t)),
+            Stmt::AnnAssign(a) if a.value.is_some() => self.add(&a.target),
+            Stmt::AugAssign(a) => self.add(&a.target),
+            Stmt::Delete(d) => d.targets.iter().for_each(|t| self.add(t)),
+            Stmt::For(f) => {
+                self.add(&f.target);
+                walk_stmt(self, s);
+            }
+            Stmt::Expr(e) => {
+                if let Expr::Call(c) = e.value.as_ref()
+                    && let Expr::Attribute(f) = c.func.as_ref()
+                {
+                    self.add(&f.value);
+                }
+            }
+            _ => walk_stmt(self, s),
+        }
+    }
+
+    fn visit_expr(&mut self, _: &'a Expr) {}
+}
+
+/// What the names a statement with blocks sets depend on besides their own
+/// statements: its conditions, or all of a loop.
+fn conditions(stmt: &Stmt, module: &ParsedModule, body: &mut Body) {
+    let text = |e: &Expr| squash(&module.text[e.range()]);
+    let on = match stmt {
+        Stmt::If(i) => {
+            let more = i.elif_else_clauses.iter().filter_map(|c| c.test.as_ref());
+            let tests: Vec<String> = std::iter::once(&*i.test).chain(more).map(text).collect();
+            tests.join(" / ")
+        }
+        Stmt::For(_) | Stmt::While(_) | Stmt::Match(_) | Stmt::Delete(_) => {
+            squash(&module.text[stmt.range()])
+        }
+        _ => return,
+    };
+    let mut given = Given::default();
+    given.visit_stmt(stmt);
+    for name in given.0 {
+        body.under.entry(name).or_default().push(on.clone());
+    }
+}
+
 fn collect(stmts: &[Stmt], module: &ParsedModule, body: &mut Body) {
     let text = |s: &Stmt| squash(&module.text[s.range()]);
     for stmt in stmts {
+        conditions(stmt, module, body);
+        body.bound.extend(names_bound_in(stmt));
         let mut changed = Vec::new();
         match stmt {
             Stmt::Assign(a) => a
@@ -329,14 +403,14 @@ impl<'a> Levels<'a> {
             .filter(|n| old.names.get(*n) != new.names.get(*n))
             .map(|n| format!("{symbol}.{n}"))
             .collect();
+        // A method of a base class reads it as `self.name`.
+        let bases: BTreeSet<&str> = snaps
+            .iter()
+            .filter(|_| in_both && kind == NodeKind::Class)
+            .filter_map(|s| s.enums.line_of(symbol))
+            .flat_map(|line| line.into_iter().skip(1))
+            .collect();
         if kind == NodeKind::Class {
-            // A method of a base class reads it as `self.name`.
-            let bases: BTreeSet<&str> = snaps
-                .iter()
-                .filter(|_| in_both)
-                .filter_map(|s| s.enums.line_of(symbol))
-                .flat_map(|line| line.into_iter().skip(1))
-                .collect();
             let of_bases: Vec<String> = names
                 .iter()
                 .filter_map(|n| n.rsplit_once('.'))
@@ -369,8 +443,19 @@ impl<'a> Levels<'a> {
                 _ => symbol,
             };
             let mut names = names.clone();
-            for chain in old.changes.keys().chain(new.changes.keys()) {
-                if old.changes.get(chain) == new.changes.get(chain) {
+            let all = [&old.changes, &old.under, &new.changes, &new.under];
+            let all: BTreeSet<&String> = all.into_iter().flat_map(|m| m.keys()).collect();
+            for chain in all {
+                if old.changes.get(chain) == new.changes.get(chain)
+                    && old.under.get(chain) == new.under.get(chain)
+                {
+                    continue;
+                }
+                // A name of the class body, not of the module.
+                if kind == NodeKind::Class && bodies.iter().any(|b| b.bound.contains(chain)) {
+                    names.insert(format!("{symbol}.{chain}"));
+                    let of_bases = bases.iter().map(|b| format!("{b}.{chain}"));
+                    names.extend(of_bases);
                     continue;
                 }
                 let parts: Vec<&str> = chain.split('.').collect();

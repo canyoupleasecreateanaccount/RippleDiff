@@ -113,12 +113,20 @@ pub fn builtin_of(class: &str) -> Option<&'static str> {
         CLASSMETHOD => Some("classmethod"),
         GETSET => Some("getset_descriptor"),
         ABC_DATA => Some("_abc_data"),
+        SINGLEDISPATCH | DISPATCHED => Some("function"),
+        SINGLEDISPATCHMETHOD => Some("singledispatchmethod"),
         class => CONTAINERS
             .iter()
             .find(|(c, _)| *c == class)
             .map(|(_, name)| *name),
     }
 }
+
+/// What `functools.singledispatch` and `singledispatchmethod` make, and a
+/// method of the latter as an object has it.
+pub const SINGLEDISPATCH: &str = "_functions.singledispatch";
+pub const SINGLEDISPATCHMETHOD: &str = "_functions.singledispatchmethod";
+const DISPATCHED: &str = "_functions.dispatched_method";
 
 /// `functools.partial` of a class or an object.
 pub const PARTIAL: &str = "_functions.partial";
@@ -273,7 +281,7 @@ mod tests {
         }
         assert_eq!(
             LIBRARY.enums.records.len(),
-            ABSTRACT_CLASSES.len() + CLASSES.len() + CONTAINERS.len() + 6
+            ABSTRACT_CLASSES.len() + CLASSES.len() + CONTAINERS.len() + 9
         );
         for (class, name) in CONTAINERS {
             let r = record(class).unwrap_or_else(|| panic!("{class}"));

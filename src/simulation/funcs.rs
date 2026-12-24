@@ -1330,6 +1330,13 @@ impl Cx<'_> {
                     return false;
                 }
             }
+            if !self.same_import_changes(&s) {
+                self.cause = Some(Cause::Other(altered(&s)));
+                return false;
+            }
+            if !self.same_bindings(&s, &mut todo) {
+                return false;
+            }
             for (side, env) in [self.before, self.after].into_iter().enumerate() {
                 let Some((def, _, _)) = env.function(&s) else {
                     return false;
@@ -1472,6 +1479,30 @@ impl Cx<'_> {
                 Name::Unsafe
             };
         }
+        // What statements of the module put into it (`TABLE["a"] = f`).
+        if b.module_updates.contains_key(full) || a.module_updates.contains_key(full) {
+            let key = format!("updates {full}");
+            let same = if self.classes.insert(key.clone()) {
+                let mut called = Vec::new();
+                let same = self.same_updates(full, &mut called)
+                    && called.iter().all(|f| self.code_unchanged(f));
+                if !same {
+                    self.classes_failed.insert(key, self.cause.clone());
+                }
+                same
+            } else {
+                !self.classes_failed.contains_key(&key)
+            };
+            if !same {
+                let left = |s: &State| matches!(s.get(full), Some(Some(_)));
+                let both = left(self.states.0) && left(self.states.1);
+                return if both && self.same_state(full) {
+                    Name::Ok
+                } else {
+                    Name::Unsafe
+                };
+            }
+        }
         // A type alias (`Handler = Callable[[Request], Response]`).
         if let (Some(x), Some(y)) = (b.type_aliases.get(full), a.type_aliases.get(full))
             && x == y
@@ -1499,7 +1530,9 @@ impl Cx<'_> {
             return Name::Ok;
         }
         // An alias of a builtin (`_map, _filter = map, filter`).
-        if builtin_alias(self.before, full) && builtin_alias(self.after, full) {
+        if let Some(builtin) = builtin_alias(self.before, full)
+            && builtin_alias(self.after, full) == Some(builtin)
+        {
             return Name::Ok;
         }
         // A sentinel instance (`EMPTY = EmptyType()`) of an unchanged class
@@ -1972,6 +2005,14 @@ impl Cx<'_> {
             self.cause = Some(Cause::Other(altered(class)));
             return false;
         }
+        let mut called = Vec::new();
+        if !std::iter::once(class)
+            .chain(rb.bases.iter().map(String::as_str))
+            .all(|c| self.same_class_body(c, &mut called))
+            || !called.iter().all(|f| self.code_unchanged(f))
+        {
+            return false;
+        }
         let methods: Vec<String> = std::iter::once(class.to_owned())
             .chain(rb.bases.iter().cloned())
             .flat_map(|c| {
@@ -1995,9 +2036,9 @@ impl Cx<'_> {
     }
 }
 
-/// The cause for a class with the same source.
-fn altered(class: &str) -> String {
-    format!("the code that changes the class {class} at import time may have changed")
+/// The cause for a class or function with the same source.
+fn altered(symbol: &str) -> String {
+    format!("the code that changes the attributes of {symbol} at import time may have changed")
 }
 
 enum Name {
@@ -2220,6 +2261,24 @@ fn find_class<'a>(body: &'a [Stmt], path: &str) -> Option<&'a ruff_python_ast::S
     }
 }
 
+/// The statement of the class `full` and its module.
+pub(crate) fn class_at<'e>(
+    env: &'e dyn SimEnv,
+    full: &str,
+) -> Option<(
+    &'e ruff_python_ast::StmtClassDef,
+    &'e crate::languages::python::ParsedModule,
+)> {
+    let mut end = full.len();
+    while let Some(i) = full[..end].rfind('.') {
+        if let Some(m) = env.parsed_module(&full[..i]) {
+            return Some((find_class(&m.ast.body, &full[i + 1..])?, m));
+        }
+        end = i;
+    }
+    None
+}
+
 /// The source of a lambda inside `container`.
 fn lambda_text(env: &dyn SimEnv, container: &str, start: u32, end: u32) -> Option<String> {
     let m = env.parsed_module(module_around(env, container)?)?;
@@ -2329,25 +2388,56 @@ impl<'a> Visitor<'a> for ReadsAll<'_> {
     }
 }
 
-/// `full` is a module name bound once, at the top level, to a builtin
-/// function (`_map = map`, `_map, _filter = map, filter`).
-fn builtin_alias(env: &dyn SimEnv, full: &str) -> bool {
-    let Some((module, short)) = full.rsplit_once('.') else {
-        return false;
-    };
-    let Some(m) = env.parsed_module(module) else {
-        return false;
-    };
-    let builtin = |e: &Expr| {
-        matches!(e, Expr::Name(n) if matches!(n.id.as_str(),
-            "map" | "filter" | "zip" | "range" | "len" | "sorted" | "reversed" | "iter"
-                | "next" | "isinstance" | "getattr" | "setattr" | "hasattr" | "callable"
-                | "min" | "max" | "sum" | "any" | "all" | "abs" | "repr" | "str" | "int"
-                | "float" | "bool" | "list" | "tuple" | "dict" | "set" | "frozenset"
-                | "enumerate" | "type" | "id" | "hash" | "chr" | "ord"))
-    };
+/// The builtin a module name is another name of, when it is bound once, at
+/// the top level (`_map = map`, `_map, _filter = map, filter`).
+fn builtin_alias<'e>(env: &'e dyn SimEnv, full: &str) -> Option<&'e str> {
+    let (module, short) = full.rsplit_once('.')?;
+    let m = env.parsed_module(module)?;
+    fn builtin(e: &Expr) -> Option<&str> {
+        let name = e.as_name_expr()?.id.as_str();
+        matches!(
+            name,
+            "map"
+                | "filter"
+                | "zip"
+                | "range"
+                | "len"
+                | "sorted"
+                | "reversed"
+                | "iter"
+                | "next"
+                | "isinstance"
+                | "getattr"
+                | "setattr"
+                | "hasattr"
+                | "callable"
+                | "min"
+                | "max"
+                | "sum"
+                | "any"
+                | "all"
+                | "abs"
+                | "repr"
+                | "str"
+                | "int"
+                | "float"
+                | "bool"
+                | "list"
+                | "tuple"
+                | "dict"
+                | "set"
+                | "frozenset"
+                | "enumerate"
+                | "type"
+                | "id"
+                | "hash"
+                | "chr"
+                | "ord"
+        )
+        .then_some(name)
+    }
     let mut found = 0;
-    let mut ok = false;
+    let mut of = None;
     for stmt in &m.ast.body {
         let mut names = Names::default();
         names.visit_stmt(stmt);
@@ -2358,18 +2448,18 @@ fn builtin_alias(env: &dyn SimEnv, full: &str) -> bool {
         if let Stmt::Assign(a) = stmt
             && a.targets.len() == 1
         {
-            ok = match (&a.targets[0], a.value.as_ref()) {
-                (Expr::Name(n), v) => n.id.as_str() == short && builtin(v),
+            let named = |t: &Expr| matches!(t, Expr::Name(n) if n.id.as_str() == short);
+            of = match (&a.targets[0], a.value.as_ref()) {
                 (Expr::Tuple(t), Expr::Tuple(v)) if t.elts.len() == v.elts.len() => {
-                    t.elts.iter().zip(&v.elts).any(|(t, v)| {
-                        matches!(t, Expr::Name(n) if n.id.as_str() == short) && builtin(v)
-                    })
+                    let mut pairs = t.elts.iter().zip(&v.elts);
+                    pairs.find(|(t, _)| named(t)).and_then(|(_, v)| builtin(v))
                 }
-                _ => false,
+                (t, v) if named(t) => builtin(v),
+                _ => None,
             };
         }
     }
-    found == 1 && ok
+    of.filter(|_| found == 1)
 }
 
 /// The captured-variable key prefix of a closure cell (see the evaluator).

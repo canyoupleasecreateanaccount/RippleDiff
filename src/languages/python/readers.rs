@@ -462,12 +462,23 @@ impl<'a> Readers<'a> {
                     under.push(&f.iter);
                     self.body(&f.body, symbol, place, &under);
                 }
+                // Whether it is defined depends on the condition.
+                Stmt::FunctionDef(d) if !under.is_empty() => {
+                    let mut reads = Reads::default();
+                    under.iter().for_each(|e| reads.visit_expr(e));
+                    if !reads.chains.is_empty() {
+                        let unit = Unit::Value(format!("{symbol}.{}", d.name.as_str()));
+                        let unit = self.unit(unit);
+                        self.register(&reads, place, unit);
+                    }
+                }
                 Stmt::ClassDef(c) => {
                     let class = format!("{symbol}.{}", c.name.as_str());
                     let Some((class, _)) = self.snap.callables.get_key_value(&class) else {
                         continue;
                     };
                     let mut reads = Reads::default();
+                    under.iter().for_each(|e| reads.visit_expr(e));
                     for d in &c.decorator_list {
                         reads.visit_expr(&d.expression);
                     }

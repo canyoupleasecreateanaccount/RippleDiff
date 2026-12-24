@@ -12,6 +12,12 @@ complete report still leaves out (changelog, 0.9.0):
 - A function of a module's own code that writes a changed value into its
   argument (`F = lambda d, v: d.update(v=v)` at module level, given to
   other code) is not followed, and the report does not say so.
+- A function name that a `def` binds first and that is then bound to a
+  lambda, to what a call returns or to a `functools.partial`
+  (`def show(x): ...` and later `show = lambda x: work(x)`): the callers of
+  `show` are not in the report of a change in `work`. Three names in the
+  10,400 files of 120 pilot repositories. A wrapper (`show = traced(show)`)
+  and a second `def` are followed.
 - An operator on an object whose class only code outside the repository
   passes on: with `rule = functools.partial(pick, 1)(Rule())` the method
   `__eq__` that `rule == changed` calls is not in the report (what the
@@ -731,6 +737,12 @@ goal is 30%. The sixth pilot ranks the first reason a run became unknown
   (read as an outside value), `obj.__dict__` beyond lookups by name,
   and a class attribute whose call gives an unknown value (an assignment
   to it is stored as if it were no descriptor).
+- Class bodies: a class defined in both branches of an `if` (its attributes
+  are outside values), names deleted by the body (`del i`, `except E as
+  err`), the same statements in the body of an enum, and a module-level
+  container that a function called by the body changes (`handler =
+  note("made")` where `note` appends to `SEEN`): readers of `SEEN` are not
+  found when the argument changes.
 - Explore builds a str for parameters used as `pathlib.Path` or as a
   dict through an attribute (`self.cfg.get(...)` on a stub result):
   `str.get()/exists()/resolve() with these arguments` in the sixth pilot.

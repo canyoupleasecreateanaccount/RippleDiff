@@ -2356,8 +2356,7 @@ impl Interp<'_> {
         key: &Value,
         depth: usize,
     ) -> Option<R<Val>> {
-        if let Some(maxlen) = deque_maxlen(obj) {
-            let _ = maxlen;
+        if deque_maxlen(obj).is_some() {
             let Value::List(l) = obj else { return None };
             let i = match key {
                 Value::Int(i) => *i,

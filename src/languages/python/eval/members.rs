@@ -557,7 +557,7 @@ impl<'s> Interp<'s> {
         {
             return Ok(Some(Some(v)));
         }
-        if let Some(v) = self.class_expr_value(class, name, Some(&me), depth)? {
+        if let Some(v) = self.class_name_read(class, name, Some(&me), depth)? {
             return Ok(Some(v));
         }
         if let Some((symbol, kind)) = index.find_method(class, "__getattr__")

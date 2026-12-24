@@ -14,7 +14,7 @@ use ruff_text_size::{Ranged, TextRange};
 use super::value::{self, FuncVal, Value};
 use super::{Abort, Binding, Ctl, Frame, Interp, R, Val, dotted, is_known_exception};
 use crate::languages::python::ParsedModule;
-use crate::languages::python::enums::{CUSTOM_DUNDERS, ChangedBy};
+use crate::languages::python::enums::{CUSTOM_DUNDERS, ChangedBy, states_attribute};
 
 /// Statements of one module a run repeats, and the steps it takes for
 /// them, at most.
@@ -41,6 +41,7 @@ impl<'s> Interp<'s> {
             yields: None,
             watch: None,
             cm: None,
+            class_body: None,
         }
     }
 
@@ -68,10 +69,64 @@ impl<'s> Interp<'s> {
                 }
                 return;
             }
+            ChangedBy::Stated => {
+                self.run_statements(full, &change.statements);
+                self.module_state.contains_key(full)
+            }
             ChangedBy::Elsewhere => false,
         };
         if !known {
             self.set_from_import(full, &change.digest);
+        }
+    }
+
+    /// Runs the statements at `ranges` that set the attribute `full` of a
+    /// function of the same module.
+    fn run_statements(&mut self, full: &str, ranges: &[[u32; 2]]) {
+        let snap = self.snap;
+        let Some((function, attr)) = full.rsplit_once('.') else {
+            return;
+        };
+        let module = snap
+            .module_of(function)
+            .and_then(|name| Some((name, snap.parsed_module(name)?)));
+        let Some((name, module)) = module else {
+            return;
+        };
+        let owner = function.get(name.len() + 1..).unwrap_or_default();
+        let asked = self.asked();
+        self.reason = None;
+        self.import_begins();
+        let depth = self.depth_now;
+        let mut frame = self.module_frame(name, module);
+        let top = |s: &Stmt| {
+            let body = crate::languages::python::effective_body(&module.ast.body);
+            body.into_iter().any(|t| std::ptr::eq(t, s))
+        };
+        let done = depth < self.limits.max_depth
+            && ranges.iter().all(|&range| {
+                let Some(s) = states_attribute(module, owner, range) else {
+                    return false;
+                };
+                // `act.label = "A"` in the class body.
+                if let Stmt::Assign(a) = s
+                    && !top(s)
+                {
+                    let Ok(Some(v)) = self.eval(&mut frame, &a.value, depth + 1) else {
+                        return false;
+                    };
+                    self.store_class_attr(function, attr, Some(v));
+                    return true;
+                }
+                matches!(
+                    self.block(&mut frame, std::slice::from_ref(s), depth + 1),
+                    Ok(Ctl::Normal)
+                )
+            });
+        self.import_ends();
+        self.forget_asked(asked);
+        if !done || self.module_state.get(full).is_some_and(Option::is_none) {
+            self.module_state.remove(full);
         }
     }
 
@@ -610,7 +665,7 @@ impl<'s> Interp<'s> {
 
     /// The class statement of a class of the analyzed code, and those of its
     /// body that run.
-    fn class_body(&self, class: &str) -> Option<(&'s ast::StmtClassDef, Vec<&'s Stmt>)> {
+    pub(super) fn class_body(&self, class: &str) -> Option<(&'s ast::StmtClassDef, Vec<&'s Stmt>)> {
         let snap = self.snap;
         let rec = snap.enums().record_def(class)?;
         let path = class.strip_prefix(&format!("{}.", rec.module))?;

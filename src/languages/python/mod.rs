@@ -16,6 +16,7 @@ pub mod bytes;
 mod cache;
 pub mod dates;
 pub mod decimal;
+pub mod dispatch;
 pub mod enums;
 pub mod eval;
 pub mod flow;
@@ -30,8 +31,10 @@ pub mod names;
 mod on_classes;
 pub mod paths;
 pub mod readers;
+pub mod rebinding;
 pub mod regex;
 pub mod sharing;
+pub mod stdlib_classes;
 pub mod stdlib_exceptions;
 pub mod stdlib_names;
 pub mod unicode;
@@ -2823,6 +2826,7 @@ pub fn stage(
             }
             let on_classes = on_classes::OnClasses::of(&modules);
             named.extend(&on_classes.made);
+            named.extend(dispatch::names(&modules));
             for (m, calls) in &mut calls_of {
                 for (at, (name, held)) in std::mem::take(calls) {
                     let known = name.as_deref().is_some_and(|n| named.contains(n));
@@ -2861,8 +2865,11 @@ pub fn stage(
         .values()
         .filter(|c| c.kind != NodeKind::Module)
         .count() as u64;
-    let enums = enums::EnumIndex::build(&modules);
+    let mut enums = enums::EnumIndex::build(&modules);
+    enums.dispatch = dispatch::Dispatchers::of(&modules, &scopes, &enums);
+    enums.rebound = rebinding::Rebound::of(&modules, &scopes);
     resolve_self_calls(&mut graph, &modules, &scopes, &callables, &enums);
+    dispatched_calls(&mut graph, &callables, &enums.dispatch);
     counts.call_edges = graph.edges.len() as u64;
     counts.unresolved_calls = graph.unresolved_calls.len() as u64;
     Ok(Staged {
@@ -3775,7 +3782,20 @@ impl PythonSnapshot {
                         .insert(id.clone());
                 }
                 names.entry(last.to_owned()).or_default().insert(id.clone());
-                if !wrapped.contains(last) && !around.is_some_and(|a| wrapped.contains(a)) {
+                // Who calls `show` calls what is registered with it.
+                let through = self.enums.dispatch.dispatchers(symbol);
+                for d in through {
+                    let name = d.rsplit('.').next().unwrap_or(d);
+                    names.entry(name.to_owned()).or_default().insert(id.clone());
+                }
+                let is_wrapped = |s: &String| {
+                    let name = s.rsplit('.').next().unwrap_or(s);
+                    wrapped.contains(name)
+                };
+                if !wrapped.contains(last)
+                    && !around.is_some_and(|a| wrapped.contains(a))
+                    && !through.iter().any(is_wrapped)
+                {
                     continue;
                 }
                 let sites = sites.get_or_insert_with(|| {
@@ -3790,7 +3810,11 @@ impl PythonSnapshot {
                         .filter_map(|(from, c)| Some((place_of(c.source.as_ref()?), (from, c))))
                         .collect()
                 });
-                for at in parts.aliases(aliases).calls_of_wrapped(symbol) {
+                let mut calls = parts.aliases(aliases).calls_of_wrapped(symbol);
+                for d in through {
+                    calls.extend(parts.aliases(aliases).calls_of_wrapped(d));
+                }
+                for at in calls {
                     let Some((from, callsite)) = sites.get(&place_of(&at)) else {
                         continue;
                     };
@@ -3830,7 +3854,9 @@ impl PythonSnapshot {
                     && *owners.entry(name).or_insert_with(|| owners_of(self, name)) <= MAX_OWNERS;
                 for to in targets {
                     let symbol = symbol_of[to.as_str()];
+                    let through = self.enums.dispatch.dispatchers(symbol);
                     if !found.symbols.contains(symbol)
+                        && !through.iter().any(|d| found.symbols.contains(d))
                         && !(by_name && self.is_method(symbol) && fits(self, u, symbol))
                     {
                         continue;
@@ -3912,11 +3938,15 @@ impl PythonSnapshot {
             let Some(found) = found.filter(|f| f.known || into.is_some()) else {
                 continue;
             };
-            let targets: Vec<&str> = found
+            let registered = found.symbols.iter();
+            let registered = registered.flat_map(|s| self.enums.dispatch.functions(s));
+            let targets: std::collections::BTreeSet<&str> = found
                 .symbols
                 .iter()
+                .map(|s| s.as_str())
+                .chain(registered)
                 .filter(|s| !is_test_or_example(s))
-                .filter_map(|s| id_of.get(s.as_str()).copied())
+                .filter_map(|s| id_of.get(s).copied())
                 .collect();
             if targets.is_empty() {
                 asked.insert(&callsite.id, true);
@@ -4345,6 +4375,48 @@ fn resolve_self_calls(
     graph.edges.extend(new_edges);
     graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
     graph.edges.dedup_by(|a, b| a.id == b.id);
+}
+
+/// A call of a function made by `functools.singledispatch` may run each
+/// function registered with it.
+fn dispatched_calls(
+    graph: &mut SnapshotGraph,
+    callables: &BTreeMap<String, Callable>,
+    dispatch: &dispatch::Dispatchers,
+) {
+    if dispatch.is_empty() {
+        return;
+    }
+    let targets: HashMap<&str, Vec<&str>> = dispatch
+        .iter()
+        .filter_map(|d| {
+            let to = dispatch.functions(d);
+            let to = to.filter_map(|f| Some(callables.get(f)?.id.as_str()));
+            Some((callables.get(d)?.id.as_str(), to.collect()))
+        })
+        .collect();
+    let mut added = Vec::new();
+    for e in &mut graph.edges {
+        let calls = e.kind == EdgeKind::Calls;
+        let Some(to) = targets
+            .get(e.to.as_str())
+            .filter(|to| calls && !to.is_empty())
+        else {
+            continue;
+        };
+        added.extend(e.callsite.iter().flat_map(|c| {
+            to.iter().map(|to| Edge {
+                id: format!("{}->{to}", c.id),
+                to: (*to).to_owned(),
+                resolution: Resolution::Possible,
+                ..e.clone()
+            })
+        }));
+        e.resolution = Resolution::Possible;
+    }
+    if !added.is_empty() {
+        add_calls(graph, added);
+    }
 }
 
 /// `cache.set(k, v)` with a `set` the analyzed code defines puts nothing

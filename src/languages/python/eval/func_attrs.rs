@@ -1,0 +1,657 @@
+//! Attributes of functions. A function of a module or a class is one object
+//! for the whole run: what code sets on it (`f.calls = 0`) is kept by its
+//! symbol, as the attributes of classes are, and what the import set is
+//! computed when it is read. A function made in a run, and the one a
+//! decorator gets, keep their attributes themselves.
+
+use ruff_python_ast::{self as ast, Expr, Stmt};
+use ruff_text_size::Ranged;
+
+use super::names::{names_of, no_annotations, parameters};
+use super::value::{self, FuncVal, Value};
+use super::{Abort, Interp, R, Val, dotted, is_identity_decorator, is_method_kind_decorator};
+
+/// What every function has besides the names answered here.
+const FUNCTION_DUNDERS: &[&str] = &[
+    "__annotations__",
+    "__builtins__",
+    "__call__",
+    "__class__",
+    "__closure__",
+    "__code__",
+    "__defaults__",
+    "__delattr__",
+    "__dict__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__get__",
+    "__getattribute__",
+    "__getstate__",
+    "__globals__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__kwdefaults__",
+    "__le__",
+    "__lt__",
+    "__module__",
+    "__name__",
+    "__ne__",
+    "__new__",
+    "__qualname__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+    "__type_params__",
+];
+
+/// Those of them that builtin functions do not have.
+const PYTHON_ONLY: &[&str] = &[
+    "__annotations__",
+    "__builtins__",
+    "__closure__",
+    "__code__",
+    "__defaults__",
+    "__dict__",
+    "__globals__",
+    "__kwdefaults__",
+    "__type_params__",
+];
+
+/// The class of `f.__code__`.
+const CODE: &str = "types.CodeType";
+
+impl<'s> Interp<'s> {
+    /// Whether `fv` is a function of a module or a method of a class of one:
+    /// one object for the whole run.
+    pub(super) fn one_function(&self, fv: &FuncVal) -> bool {
+        !fv.raw
+            && fv.lambda.is_none()
+            && fv.captured.is_empty()
+            && fv.partial.is_empty()
+            && fv.partial_kwargs.is_empty()
+            && self.of_module_or_class(&fv.symbol)
+    }
+
+    fn of_module_or_class(&self, symbol: &str) -> bool {
+        let Some((owner, _)) = symbol.rsplit_once('.') else {
+            return false;
+        };
+        self.snap.function(symbol).is_some()
+            && (self.snap.module_of(symbol) == Some(owner)
+                || self.snap.enums().records.contains_key(owner)
+                || self.snap.enums().classes.contains_key(owner))
+    }
+
+    /// `func.name = v`; `false` when the function is not one it can be set
+    /// on (`self.reason` says why).
+    pub(super) fn set_func_attr(
+        &mut self,
+        fv: &FuncVal,
+        name: &str,
+        v: Val,
+        depth: usize,
+    ) -> R<bool> {
+        if fv.bound.is_some() || fv.symbol.starts_with("<builtin>.") {
+            return Err(Abort::Raise {
+                exc: "AttributeError".into(),
+                msg: format!(
+                    "'{}' object has no attribute '{name}' and no __dict__ for setting new attributes",
+                    if fv.symbol.starts_with("<builtin>.") {
+                        "builtin_function_or_method"
+                    } else {
+                        "method"
+                    }
+                ),
+            });
+        }
+        if self.one_function(fv) {
+            if self.decorators_replace(fv)
+                && let Ok(Value::Object(o)) = self.decorated(&fv.symbol, depth)?
+            {
+                return self.set_attr(&o, name, v, depth);
+            }
+            self.store_class_attr(&fv.symbol, name, v);
+            return Ok(true);
+        }
+        let Some(v) = v else {
+            return Ok(false);
+        };
+        fv.set_attr(name, v);
+        Ok(true)
+    }
+
+    /// What code set as `name` on the function `fv` itself, not through its
+    /// decorators; `Some(None)` when that is not known.
+    pub(super) fn stored_on(&self, fv: &FuncVal, name: &str) -> Option<Val> {
+        if let Some(v) = fv.attr(name) {
+            return Some(Some(v));
+        }
+        if !self.one_function(fv) {
+            return None;
+        }
+        let full = format!("{}.{name}", fv.symbol);
+        if let Some(v) = self.module_state.get(&full) {
+            return Some(v.clone());
+        }
+        (self.snap.enums().class_changed.contains_key(&full)).then_some(None)
+    }
+
+    /// The attribute `name` of the function `f` (`obj` is `f` as a value).
+    /// `None` when it has none, `Some(None)` when that is not known.
+    pub(super) fn func_attribute(
+        &mut self,
+        obj: &Value,
+        f: &FuncVal,
+        name: &str,
+        depth: usize,
+    ) -> R<Option<Val>> {
+        if f.attrs_unknown() {
+            return Ok(Some(self.unknown(super::FUNC_ATTRS_WHY)));
+        }
+        if let Some(v) = f.attr(name) {
+            return Ok(Some(Some(v)));
+        }
+        let builtin = f.symbol.starts_with("<builtin>.");
+        let partial = !f.partial.is_empty() || !f.partial_kwargs.is_empty();
+        if partial {
+            return Ok(match name {
+                "func" => Some(Some(Value::Func(std::rc::Rc::new(FuncVal {
+                    symbol: f.symbol.clone(),
+                    captured: f.captured.clone(),
+                    bound: f.bound.clone(),
+                    raw: f.raw,
+                    lambda: f.lambda.clone(),
+                    partial: Vec::new(),
+                    partial_kwargs: Vec::new(),
+                    attrs: Default::default(),
+                })))),
+                "args" => {
+                    let held: Option<Vec<Value>> = f.partial.iter().cloned().collect();
+                    Some(held.map(Value::tuple))
+                }
+                "keywords" => {
+                    let held = f.partial_kwargs.iter();
+                    let held = held.map(|(k, v)| Some((Value::str(k), v.clone()?)));
+                    Some(held.collect::<Option<Vec<_>>>().map(Value::dict))
+                }
+                "__class__" => Some(self.type_value(obj)),
+                "__module__" => Some(Some(Value::str("functools"))),
+                "__call__" | "__dict__" | "__doc__" | "__reduce__" | "__setstate__" => {
+                    let why = "of a partial is outside the simulation subset";
+                    Some(self.unknown(format!("attribute .{name} {why}")))
+                }
+                _ => None,
+            });
+        }
+        let mut kept = true;
+        if self.one_function(f) {
+            if let Some(v) = self.stored_in(&f.symbol, name, None) {
+                return Ok(Some(v));
+            }
+            if self.made_by_others(f) {
+                let reason = self.reason.clone();
+                match self.decorated(&f.symbol, depth)? {
+                    Ok(made @ Value::Func(_)) => {
+                        let Value::Func(d) = &made else {
+                            unreachable!()
+                        };
+                        self.reason = reason;
+                        return self.func_attribute(&made, d, name, depth);
+                    }
+                    Ok(made @ Value::Object(_)) => {
+                        self.reason = reason;
+                        if let Some(v) = self.get_attribute(&made, name, depth)? {
+                            return Ok(Some(v));
+                        }
+                    }
+                    Ok(_) => self.reason = reason,
+                    // What it gives back has these of the function, as
+                    // `functools.wraps` makes them.
+                    Err(_) if matches!(name, "__name__" | "__qualname__" | "__doc__") => {
+                        self.reason = reason;
+                    }
+                    Err(_) => kept = false,
+                }
+            }
+        }
+        let known = match name {
+            "__class__" => return Ok(Some(self.type_value(obj))),
+            "__name__" => Some(Value::str(f.symbol.rsplit('.').next().unwrap_or(&f.symbol))),
+            "__qualname__" => self.qualname_of(obj),
+            "__doc__" => self.doc_of(obj),
+            "__self__" if f.bound.is_some() => f.bound.clone(),
+            _ if builtin || !kept => None,
+            "__func__" if f.bound.is_some() => Some(unbound(f)),
+            "__module__" => self.snap.module_of(&f.symbol).map(Value::str),
+            "__code__" => self.code_object(f),
+            "__defaults__" | "__kwdefaults__" => self.defaults_of(f, name, depth),
+            "__annotations__" if !self.annotated(f) => Some(Value::dict(Vec::new())),
+            "__isabstractmethod__" if self.is_abstract(f) => Some(Value::Bool(true)),
+            _ => None,
+        };
+        if known.is_some() {
+            return Ok(Some(known));
+        }
+        let every = FUNCTION_DUNDERS.binary_search(&name).is_ok();
+        let lacks = if builtin {
+            // `len.calls`, not `os.path.join.calls`, which is no builtin.
+            let own = matches!(name, "__objclass__" | "__self__" | "__text_signature__");
+            let known = own || every && !PYTHON_ONLY.contains(&name);
+            !known && (builtin_function(&f.symbol) || f.symbol.starts_with("<builtin>.object."))
+        } else {
+            !every && kept && self.surely_lacks(f, name)
+        };
+        if lacks {
+            return Ok(None);
+        }
+        Ok(Some(self.unknown(match name {
+            "__qualname__" | "__doc__" => {
+                format!("{name} of this function is outside the simulation subset")
+            }
+            _ => format!("attribute .{name} of a function is outside the simulation subset"),
+        })))
+    }
+
+    /// `f.__dict__` as a dict of its own; `None` when not all of it, or its
+    /// order, is known.
+    pub(super) fn func_dict(&mut self, f: &FuncVal, depth: usize) -> R<Option<Value>> {
+        let index = self.snap.enums();
+        let one = self.one_function(f);
+        let of = format!("{}.", f.symbol);
+        if f.attrs_unknown()
+            || f.bound.is_some()
+            || f.symbol.starts_with("<builtin>.")
+            || !f.partial.is_empty()
+            || !f.partial_kwargs.is_empty()
+            || f.lambda.is_none()
+                && (f.raw || one)
+                && (index.open_functions.contains(&f.symbol) || !index.loose_attributes.is_empty())
+            || !self.surely_lacks(f, "")
+        {
+            return Ok(None);
+        }
+        let mut out: Vec<(String, Value)> = f.attrs.borrow().clone();
+        if one {
+            if self.made_by_others(f) {
+                match self.decorated(&f.symbol, depth)? {
+                    Ok(Value::Func(d)) if !d.attrs_unknown() => out = d.attrs.borrow().clone(),
+                    _ => return Ok(None),
+                }
+            }
+            // In the order of the first statement that sets each.
+            let changed = self.snap.enums().class_changed.range(of.clone()..);
+            let mut set: Vec<(Option<[u32; 2]>, String)> = changed
+                .take_while(|(k, _)| k.starts_with(&of))
+                .map(|(k, c)| (c.statements.first().copied(), k.clone()))
+                .collect();
+            set.sort();
+            if set.len() > 1 && set.iter().any(|(at, _)| at.is_none()) {
+                return Ok(None);
+            }
+            let mut later: Vec<String> = Vec::new();
+            for full in self.module_state.keys().filter(|k| k.starts_with(&of)) {
+                if !set.iter().any(|(_, k)| k == full) {
+                    later.push(full.clone());
+                }
+            }
+            if later.len() > 1 {
+                return Ok(None);
+            }
+            for full in set.into_iter().map(|(_, k)| k).chain(later) {
+                let name = &full[of.len()..];
+                if name.contains('.') || FUNCTION_DUNDERS.contains(&name) {
+                    continue;
+                }
+                let Some(Some(v)) = self.stored_in(&f.symbol, name, None) else {
+                    return Ok(None);
+                };
+                match out.iter_mut().find(|(k, _)| k == name) {
+                    Some(slot) => slot.1 = v,
+                    None => out.push((name.to_owned(), v)),
+                }
+            }
+        }
+        Ok(Some(Value::dict(
+            out.into_iter()
+                .filter(|(k, _)| !FUNCTION_DUNDERS.contains(&k.as_str()))
+                .map(|(k, v)| (Value::str(&k), v))
+                .collect(),
+        )))
+    }
+
+    /// Whether decorators make something of the function (or of the method
+    /// `f` is bound from).
+    fn made_by_others(&self, f: &FuncVal) -> bool {
+        self.has_decorators(&f.symbol)
+    }
+
+    /// Whether no code sets `name` on the function `f`, which the run has
+    /// not set either.
+    fn surely_lacks(&self, f: &FuncVal, name: &str) -> bool {
+        // Nothing decorates a lambda.
+        if f.lambda.is_some() {
+            return true;
+        }
+        let index = self.snap.enums();
+        // One a decorator just got: what the others set is on it.
+        let new = self.decorating.contains(&f.symbol);
+        let set_later = || {
+            self.of_module_or_class(&f.symbol)
+                && f.lambda.is_none()
+                && (index.open_functions.contains(&f.symbol)
+                    || index.loose_attributes.contains(name)
+                    || index.loose_attributes.contains("*")
+                    || index
+                        .class_changed
+                        .contains_key(&format!("{}.{name}", f.symbol)))
+        };
+        // Outside decorators the run takes for the function itself may put
+        // attributes on it (`functools.cache` does).
+        let marked = || {
+            let Some((def, _, _)) = self.snap.function(&f.symbol) else {
+                return true;
+            };
+            let module = self.snap.module_of(&f.symbol).unwrap_or_default();
+            f.lambda.is_none()
+                && def.decorator_list.iter().any(|d| {
+                    if is_method_kind_decorator(&d.expression) {
+                        return false;
+                    }
+                    let head = match &d.expression {
+                        Expr::Call(c) => c.func.as_ref(),
+                        e => e,
+                    };
+                    let full = dotted(head).and_then(|p| index.resolve(module, &p));
+                    full.is_none_or(|full| {
+                        let only_dunders = full.starts_with("typing.") || full.starts_with("abc.");
+                        (is_identity_decorator(&full) && !(only_dunders && !name.starts_with("__")))
+                            || self.registers_and_returns(&full)
+                    })
+                })
+        };
+        (new || !set_later()) && !marked()
+    }
+
+    /// `locals()`, `vars()` or `dir()` at `at`: a new dict of the variables
+    /// that have a value there, or their names sorted.
+    pub(super) fn names_here(
+        &mut self,
+        f: &super::Frame<'s>,
+        what: &str,
+        at: ruff_text_size::TextRange,
+    ) -> R<Val> {
+        let outside = |me: &mut Self, why: &str| Ok(me.unknown(format!("{what}() {why}")));
+        let snap = self.snap;
+        let Some((def, _, module)) = snap.function(&f.symbol) else {
+            return outside(self, "outside a function is outside the simulation subset");
+        };
+        if in_other_function(&def.body, at) {
+            return outside(
+                self,
+                "in a lambda or a generator expression is outside the simulation subset",
+            );
+        }
+        let Some(names) = names_of(def, no_annotations(module)) else {
+            return outside(self, "of this function is outside the simulation subset");
+        };
+        let own = |n: &String| names.variables.contains(n) || names.cells.contains(n);
+        let mut free: Vec<&String> = f.cells.keys().filter(|n| !own(n)).collect();
+        free.sort();
+        let cells = names.cells.iter().filter(|n| !names.variables.contains(n));
+        let mut out: Vec<(Value, Value)> = Vec::new();
+        for name in names.variables.iter().chain(cells).chain(free) {
+            let v = match f.cells.get(name) {
+                Some(&id) => match self.cell_bound.get(id) {
+                    Some(true) => {
+                        let serial = self.cell_serials.get(id).copied().unwrap_or(0);
+                        if let Some(why) = crate::languages::python::watch::read_variable(serial) {
+                            return outside(self, &format!("with '{name}': {why}"));
+                        }
+                        self.cell_store.get(id).cloned().flatten()
+                    }
+                    _ => continue,
+                },
+                None => match f.env.get(name) {
+                    Some(v) => v.clone(),
+                    None if f.imports.contains_key(name) || f.supers.contains(name) => {
+                        return outside(
+                            self,
+                            &format!("with the name '{name}' is outside the simulation subset"),
+                        );
+                    }
+                    None => continue,
+                },
+            };
+            let Some(v) = v else {
+                return outside(self, &format!("with '{name}', whose value is not known"));
+            };
+            out.push((Value::str(name), v));
+        }
+        if what == "dir" {
+            out.sort_by_key(|(k, _)| k.to_string());
+            return Ok(Some(Value::list(out.into_iter().map(|(k, _)| k).collect())));
+        }
+        Ok(Some(Value::dict(out)))
+    }
+
+    /// `f.__code__.co_varnames[:n]` and `[i]` where only the parameters of
+    /// the function, which come first, are known.
+    pub(super) fn parameters_read(
+        &mut self,
+        f: &mut super::Frame<'s>,
+        s: &Expr,
+        depth: usize,
+    ) -> R<Option<Value>> {
+        let Expr::Subscript(s) = s else {
+            return Ok(None);
+        };
+        let of = match &*s.value {
+            Expr::Attribute(a) if a.attr.as_str() == "co_varnames" => &a.value,
+            _ => return Ok(None),
+        };
+        let Some(Value::Object(code)) = self.eval(f, of, depth)? else {
+            return Ok(None);
+        };
+        let Some(Value::Tuple(names)) = code.get(PARAMETERS).filter(|_| code.class == CODE) else {
+            return Ok(None);
+        };
+        let mut at = |me: &mut Self, e: Option<&Expr>, or: usize| -> R<Option<usize>> {
+            Ok(match e {
+                None => Some(or),
+                Some(e) => match me.eval(f, e, depth)? {
+                    Some(Value::Int(n)) => usize::try_from(n).ok(),
+                    _ => None,
+                },
+            })
+        };
+        Ok(match &*s.slice {
+            Expr::Slice(l) if l.step.is_none() && l.upper.is_some() => {
+                let from = at(self, l.lower.as_deref(), 0)?;
+                let to = at(self, l.upper.as_deref(), 0)?;
+                from.zip(to)
+                    .filter(|(_, to)| *to <= names.len())
+                    .map(|(from, to)| {
+                        Value::tuple(names.get(from..to).unwrap_or_default().to_vec())
+                    })
+            }
+            Expr::Slice(_) => None,
+            i => at(self, Some(i), 0)?.and_then(|i| names.get(i).cloned()),
+        })
+    }
+
+    fn is_abstract(&self, f: &FuncVal) -> bool {
+        self.snap.function(&f.symbol).is_some_and(|(def, _, _)| {
+            f.lambda.is_none()
+                && def.decorator_list.iter().any(|d| {
+                    dotted(&d.expression).is_some_and(|p| p.last() == Some(&"abstractmethod"))
+                })
+        })
+    }
+
+    fn annotated(&self, f: &FuncVal) -> bool {
+        self.snap.function(&f.symbol).is_none_or(|(def, _, _)| {
+            f.lambda.is_none()
+                && (def.returns.is_some()
+                    || def.parameters.iter().any(|p| p.annotation().is_some()))
+        })
+    }
+
+    /// `f.__defaults__` or `f.__kwdefaults__`.
+    fn defaults_of(&mut self, f: &FuncVal, name: &str, depth: usize) -> Val {
+        let params = self.def_params(f, depth).ok()?;
+        let mut out = Vec::new();
+        for (p, kind, default, _) in params {
+            let Some(d) = default else { continue };
+            if (kind == 3) == (name == "__kwdefaults__") {
+                out.push((Value::str(&p), d?));
+            }
+        }
+        Some(if out.is_empty() {
+            Value::None
+        } else if name == "__kwdefaults__" {
+            Value::dict(out)
+        } else {
+            Value::tuple(out.into_iter().map(|(_, v)| v).collect())
+        })
+    }
+
+    /// `f.__code__`: what code reads of it to learn about the parameters.
+    fn code_object(&mut self, f: &FuncVal) -> Val {
+        if f.lambda.is_some() {
+            return None;
+        }
+        let (def, _, module) = self.snap.function(&f.symbol)?;
+        let p = &def.parameters;
+        let texts = |names: &[&str]| Value::tuple(names.iter().map(|n| Value::str(n)).collect());
+        let int = |n: usize| Value::Int(n as i64);
+        let obj = value::plain_object(CODE);
+        let Value::Object(o) = &obj else {
+            unreachable!()
+        };
+        o.set("co_name", Value::str(def.name.as_str()));
+        if let Some(q) = self.qualname(&f.symbol) {
+            o.set("co_qualname", Value::str(&q));
+        }
+        o.set("co_argcount", int(p.posonlyargs.len() + p.args.len()));
+        o.set("co_posonlyargcount", int(p.posonlyargs.len()));
+        o.set("co_kwonlyargcount", int(p.kwonlyargs.len()));
+        match names_of(def, no_annotations(module)) {
+            Some(names) => {
+                let of =
+                    |names: &[String]| texts(&names.iter().map(String::as_str).collect::<Vec<_>>());
+                o.set("co_nlocals", int(names.variables.len()));
+                o.set("co_varnames", of(&names.variables));
+                o.set("co_cellvars", of(&names.cells));
+            }
+            None => {
+                o.set_unknown(
+                    "co_varnames",
+                    "the order of the local names of this function is outside the simulation subset"
+                        .into(),
+                );
+                o.set(PARAMETERS, texts(&parameters(&def.parameters)));
+            }
+        }
+        if let Some(flags) = flags(def, self.of_module_or_class(&f.symbol), module) {
+            o.set("co_flags", int(flags));
+        }
+        // Two functions with the same parameters have different code.
+        let text = &module.text[def.range()];
+        let code = self.environment_name(&format!("{}.__code__.co_code", f.symbol), text)?;
+        o.set("co_code", code);
+        Some(obj)
+    }
+}
+
+/// Whether `at` is in a lambda or a generator expression of `body`.
+fn in_other_function(body: &[Stmt], at: ruff_text_size::TextRange) -> bool {
+    use ruff_python_ast::visitor::{Visitor, walk_expr};
+    struct V(ruff_text_size::TextRange, bool);
+    impl Visitor<'_> for V {
+        fn visit_expr(&mut self, e: &Expr) {
+            self.1 |= matches!(e, Expr::Lambda(_) | Expr::Generator(_))
+                && e.range().contains_range(self.0);
+            walk_expr(self, e);
+        }
+    }
+    let mut v = V(at, false);
+    v.visit_body(body);
+    v.1
+}
+
+/// Hidden attribute of a code object whose `co_varnames` is not known: the
+/// parameters, which come first in it.
+const PARAMETERS: &str = "(parameters)";
+
+/// Whether `symbol` is a function of `builtins` (not a class).
+fn builtin_function(symbol: &str) -> bool {
+    symbol
+        .strip_prefix("<builtin>.")
+        .is_some_and(|n| !n.contains('.') && !super::is_builtin_class(n))
+}
+
+/// The type CPython names when `v.x` is not there: a bound method looks in
+/// its function.
+pub(super) fn looked_in(v: &Value) -> &str {
+    match v.type_name() {
+        "method" => "function",
+        t => t,
+    }
+}
+
+/// The function of the bound method `f`.
+fn unbound(f: &FuncVal) -> Value {
+    Value::Func(std::rc::Rc::new(FuncVal {
+        symbol: f.symbol.clone(),
+        captured: f.captured.clone(),
+        bound: None,
+        raw: f.raw,
+        lambda: f.lambda.clone(),
+        partial: Vec::new(),
+        partial_kwargs: Vec::new(),
+        attrs: f.attrs.clone(),
+    }))
+}
+
+/// `co_flags` of a function of a module or a class (Python 3.13).
+fn flags(
+    def: &ast::StmtFunctionDef,
+    outer: bool,
+    module: &crate::languages::python::ParsedModule,
+) -> Option<usize> {
+    if !outer {
+        return None;
+    }
+    let future = module.ast.body.iter().any(|s| {
+        matches!(s, Stmt::ImportFrom(i)
+            if i.module.as_ref().is_some_and(|m| m.as_str() == "__future__"))
+    });
+    if future {
+        return None;
+    }
+    let yields = super::is_generator(&def.body);
+    let kind = match (def.is_async, yields) {
+        (false, false) => 0,
+        (false, true) => 0x20,
+        (true, false) => 0x80,
+        (true, true) => 0x200,
+    };
+    Some(
+        3 + kind
+            + if def.parameters.vararg.is_some() {
+                4
+            } else {
+                0
+            }
+            + if def.parameters.kwarg.is_some() { 8 } else { 0 },
+    )
+}

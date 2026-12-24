@@ -1,0 +1,236 @@
+Class attributes made by statements of the class body: loops, conditions,
+chained targets, decorators that register methods. A change in what they
+make is found, and is no proof that both versions run the same code.
+=== base conf.py
+FLAG = True
+EXTRA = "br"
+
+
+def label(x):
+    return x + "!"
+=== head conf.py
+FLAG = False
+EXTRA = "zs"
+
+
+def label(x):
+    return x + "?"
+=== base m.py
+import conf
+from conf import FLAG
+
+
+def reg(table, key):
+    def deco(fn):
+        table[key] = fn
+        return fn
+
+    return deco
+
+
+class Loop:
+    codes = {}
+    for i, k in enumerate(["a", "b"]):
+        codes[k] = i
+
+    def get(self, k: str):
+        return self.codes[k]
+
+
+class Chain:
+    kind = klass = int
+
+    def make(self, x: str):
+        return self.klass(x)
+
+
+class Branch:
+    names = ["x"]
+    if FLAG:
+        names += ["y"]
+
+    def has(self, n: str):
+        return n in self.names
+
+
+class Extra:
+    names = ["gz"]
+    names.append(conf.EXTRA)
+
+    def has(self, n: str):
+        return n in self.names
+
+
+class Labels:
+    first = second = conf.label("a")
+
+    def show(self, x: int):
+        return self.second * x
+
+
+class Method:
+    if FLAG:
+
+        def act(self, x: int):
+            return x + 1
+
+    else:
+
+        def act(self, x: int):
+            return x + 2
+
+
+def use_method(x: int):
+    return Method().act(x)
+
+
+class Table:
+    _handlers = {}
+
+    @reg(_handlers, "a")
+    def do_a(self, x):
+        return x + 1
+
+    @reg(_handlers, "b")
+    def do_b(self, x):
+        return x + 2
+
+    def run(self, x: int):
+        return self._handlers["a"](self, x)
+
+
+class Same:
+    codes = {}
+    for i, k in enumerate(["a", "b"]):
+        codes[k] = i
+    low = high = 3
+
+    def get(self, k: str):
+        return self.codes.get(k), self.low
+
+
+def use_same(k: str):
+    return Same().get(k)
+
+
+class Order:
+    parts = []
+    parts.append("a")
+    parts.append("b")
+
+    def join(self, sep: str):
+        return sep.join(self.parts)
+=== head m.py
+import conf
+from conf import FLAG
+
+
+def reg(table, key):
+    def deco(fn):
+        table[key] = fn
+        return fn
+
+    return deco
+
+
+class Loop:
+    codes = {}
+    for i, k in enumerate(["a", "b"], 1):
+        codes[k] = i
+
+    def get(self, k: str):
+        return self.codes[k]
+
+
+class Chain:
+    kind = klass = float
+
+    def make(self, x: str):
+        return self.klass(x)
+
+
+class Branch:
+    names = ["x"]
+    if FLAG:
+        names += ["y"]
+
+    def has(self, n: str):
+        return n in self.names
+
+
+class Extra:
+    names = ["gz"]
+    names.append(conf.EXTRA)
+
+    def has(self, n: str):
+        return n in self.names
+
+
+class Labels:
+    first = second = conf.label("a")
+
+    def show(self, x: int):
+        return self.second * x
+
+
+class Method:
+    if FLAG:
+
+        def act(self, x: int):
+            return x + 1
+
+    else:
+
+        def act(self, x: int):
+            return x + 2
+
+
+def use_method(x: int):
+    return Method().act(x)
+
+
+class Table:
+    _handlers = {}
+
+    @reg(_handlers, "a")
+    def do_a(self, x):
+        return x + 3
+
+    @reg(_handlers, "b")
+    def do_b(self, x):
+        return x + 2
+
+    def run(self, x: int):
+        return self._handlers["a"](self, x)
+
+
+class Same:
+    codes = {}
+    for i, k in enumerate(["a", "b"]):
+        codes[k] = i
+    low = high = 3
+
+    def get(self, k: str):
+        return self.codes.get(k), self.low
+
+
+def use_same(k: str):
+    return Same().get(k)
+
+
+class Order:
+    parts = []
+    parts.append("b")
+    parts.append("a")
+
+    def join(self, sep: str):
+        return sep.join(self.parts)
+=== expect
+m.Loop.get: same_error output_changed
+m.Chain.make: same_error output_changed
+m.Branch.has: same output_changed
+m.Extra.has: same output_changed
+m.Labels.show: same output_changed
+m.use_method: output_changed
+m.Table.run: output_changed
+m.Order.join: output_changed

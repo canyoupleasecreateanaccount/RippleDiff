@@ -385,7 +385,7 @@ fn generators_of(expr: &Expr) -> &[ruff_python_ast::Comprehension] {
 }
 
 /// The names a target binds.
-pub(super) fn target_names<'m>(t: &'m Expr, out: &mut Vec<&'m str>) {
+pub(crate) fn target_names<'m>(t: &'m Expr, out: &mut Vec<&'m str>) {
     match t {
         Expr::Name(n) => out.push(n.id.as_str()),
         Expr::Tuple(t) => t.elts.iter().for_each(|e| target_names(e, out)),

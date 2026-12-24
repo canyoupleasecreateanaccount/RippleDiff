@@ -231,10 +231,14 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   set). Waiting for another task (a held lock, an unset event) is
   unknown. `async with` on an `@asynccontextmanager` function of the
   analyzed code runs it up to its `yield`, as `with` runs a
-  `@contextmanager`; on a manager from outside the analyzed code
-  (`async with httpx.AsyncClient() as client`) the `as` target is a value
-  from outside, and on an unknown manager it is unknown; either is assumed
-  not to suppress exceptions. Other managers are outside the subset.
+  `@contextmanager`, also when the function is defined inside another one; on
+  an object with `__aenter__` and `__aexit__` it
+  awaits both, and a true result of `__aexit__` swallows the exception. On
+  a manager from outside the analyzed code
+  (`async with httpx.AsyncClient() as client`), and on an object that
+  inherits the two methods from a class outside it, the `as` target is a
+  value from outside, and on an unknown manager it is unknown; these are
+  assumed not to suppress exceptions.
 - `match` statements: literal, singleton, capture, wildcard and `|`
   patterns, sequence patterns with `*rest` (lists, tuples, NamedTuples;
   str and bytes are no sequences), mapping patterns with `**rest`, class
@@ -474,7 +478,12 @@ Changes made while functions run are kept for the rest of the run
 from an expression that reads no name of the class body (`_parse =
 re.compile(...)`) and mutable literals (`registry = []`) are computed and
 kept the same way, one object shared through the class, its subclasses and
-instances.
+instances. For the other names of a class body (`first = second = {}`,
+`LEVEL += 1`, a name set in an `if`, a `for` or a `try`, a method defined
+in one, a container a loop or a decorator fills: `@register(_handlers,
+"add") def add`) the body runs once, statement by statement, when a run
+first reads one of them. A statement that cannot be run leaves the names it
+binds, and the containers it reads, unknown; the others keep their values.
 
 What the import of the modules does to such a value before any function is
 called belongs to it (`src/languages/python/enums/effects.rs` finds it,
@@ -547,11 +556,40 @@ about the conditions it cannot compute (`?import fast works`). A name that
 only functions bind through `global` raises `NameError` until one of them
 runs.
 
+The name of a function that the import binds more than once stands for the
+last thing bound to it: `show = traced(show)` for what `traced` returned, a
+second `def show` for the second function, `show = lambda x: ...` for the
+lambda. A `def` in a branch counts when the branch runs. Recursive calls
+inside the first `show` reach the last one, as in Python.
+
+`functools.singledispatch` and `singledispatchmethod` choose the function
+registered for the class of the argument: `@show.register(int)`, a type
+taken from the annotation (also a union), `show.register(int, handler)`,
+several registrations on one function, `show.dispatch(cls)` and
+`show.registry`. What any module of the analyzed code registers when it is
+imported counts as registered; the case says so when that is another module
+than the dispatcher's.
+
+Functions have attributes: `f.calls = 0` set by the module, by a decorator
+or by the function itself, `f.__name__`, `__qualname__`, `__module__`,
+`__doc__`, `__defaults__`, `__dict__`, `__wrapped__` and, of `f.__code__`,
+`co_varnames`, `co_argcount`, `co_flags` and `co_name`. Reading one that
+nothing sets is an `AttributeError`; that is only said when the analyzed
+code sets no attribute of that name on a function the run cannot follow.
+`f.__annotations__` of an annotated function is UNKNOWN.
+
 Modules of the analyzed code are values (`token_module = block_token`,
 `token_module.add_token(t)`, `mod.__name__`, `mod.__file__`); assigning a module
 attribute (`token._root_node = self`) sets that module's global for the
 rest of the run. A module's repr includes its file path in CPython and is
 not compared.
+
+What a function leaves behind in module-level names, class attributes,
+attributes of functions and `os.environ` is compared as its result is
+(the case says `the function leaves 'm.LEVEL' different`): `def set_level(n): global LEVEL; LEVEL = n` returns
+`None` in both versions and differs. The value a name has when the module
+is imported does not count: a changed constant is a difference of the
+functions that read it, not of every function that runs.
 
 ## Functions Explore runs
 
@@ -630,7 +668,12 @@ included, through imports and re-exports) and the rows of
 `@pytest.mark.parametrize` tests that pass their parameters on to it, up to
 six per parameter. These files are parsed, never run; instance methods are
 not mined, since a call site does not say the receiver's class. A
-parameter used as a dict (`p["age"]`, `p.get("name")`, `"k" in p`) gets
+parameter looked up in a container (`HANDLERS[kind]`,
+`self.codes.get(code)`, `name in NAMES`, a dict of the function itself) gets
+keys of it, read from the code that fills the container in the module, the
+class body or the constructor. First come the keys of entries the change
+touches: added, removed, written differently, or naming a function or class
+whose code changed. A parameter used as a dict (`p["age"]`, `p.get("name")`, `"k" in p`) gets
 dict shapes with exactly the keys read: all keys present with two value
 sets (a literal the code compares a key with, and its neighbour, come
 first), an empty dict, and dicts each missing one key. A parameter
@@ -809,7 +852,8 @@ Its `notes` list each changed name (an assignment at module level or in
 the class body, a pydantic or dataclass field, an `Enum` member) with its
 old and new value as written, and the functions that read it: a name
 chain in their body that resolves to it, or `self.name` in a method of
-the class. Other statements added or removed (a module-level call, a
+the class. The readers of a name are explored too when the condition of an
+`if` around it changed, or a loop that sets it. Other statements added or removed (a module-level call, a
 class header) are listed as they are. A changed test is skipped as well;
 its `notes` list the checks (`assert`, `assert*` calls, `pytest.raises`)
 it removed or added, those that kept their subject but changed the
@@ -1555,7 +1599,7 @@ first line of the message.
 
 ## Outside the subset
 
-`asyncio` beyond `sleep`, `gather`, `wait_for`, `shield`, `run` and its locks and events, `@asynccontextmanager` outside a one-item `async with` (except as an Explore entry), pydantic validation beyond the values a field keeps, generators that change containers the code reading them looks at in between,
+`asyncio` beyond `sleep`, `gather`, `wait_for`, `shield`, `run` and its locks and events, `__enter__()` and `__aenter__()` of an `@contextmanager` or `@asynccontextmanager` object called by name, pydantic validation beyond the values a field keeps, generators that change containers the code reading them looks at in between,
 metaclasses that make or change the class (`__new__`, `__prepare__`), classes with `__getattribute__`, classes with a builtin type as base,
 aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration

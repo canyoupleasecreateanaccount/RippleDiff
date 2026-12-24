@@ -11,13 +11,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use ruff_python_ast::comparable::ComparableStmt;
 use ruff_python_ast::visitor::transformer::{self, Transformer};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, Stmt, StmtClassDef};
-use ruff_text_size::Ranged;
+use ruff_python_ast::{Expr, Stmt, StmtClassDef, StmtFunctionDef};
+use ruff_text_size::{Ranged, TextRange};
 
-use super::{Cx, Name, State, class_source, find_class, name_of_module};
+use super::{Cause, Cx, Name, State, class_source, name_of_module};
 use crate::languages::python::PythonSnapshot;
 use crate::languages::python::enums;
 use crate::languages::python::eval::{SimEnv, enclosing_function};
+use crate::languages::python::flow::target_names;
+use crate::languages::python::rebinding::{To, visit_at};
+use crate::languages::python::value::Value;
 use crate::model::{ChangedSymbol, Impact, NodeKind};
 
 /// How the source of a function or a class of the two versions compares.
@@ -150,14 +153,7 @@ pub(super) fn class_code(before: &dyn SimEnv, after: &dyn SimEnv, full: &str) ->
 }
 
 fn class_statement<'e>(env: &'e dyn SimEnv, full: &str) -> Option<&'e StmtClassDef> {
-    let mut end = full.len();
-    while let Some(i) = full[..end].rfind('.') {
-        if let Some(m) = env.parsed_module(&full[..i]) {
-            return find_class(&m.ast.body, &full[i + 1..]);
-        }
-        end = i;
-    }
-    None
+    super::class_at(env, full).map(|(class, _)| class)
 }
 
 /// How the own statements of a changed definition compare: a `def`, or a
@@ -437,6 +433,12 @@ impl<'c> Cx<'c> {
                 }
                 continue;
             }
+            // `Settings.LIMIT`: that name of the class, not all of it.
+            if let Some(name) = rest.next()
+                && self.class_name_unchanged(&full, name, todo)
+            {
+                continue;
+            }
             match self.module_name(&full) {
                 Name::Function => todo.push(full),
                 Name::Ok => {}
@@ -445,6 +447,245 @@ impl<'c> Cx<'c> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the constant `name` of `class`, or the expression that gives
+    /// it, is the same in both versions, and so are the values it reads.
+    fn class_name_unchanged(&mut self, class: &str, name: &str, todo: &mut Vec<String>) -> bool {
+        let mut given: [Option<(Option<Value>, String, String)>; 2] = Default::default();
+        let mut called = Vec::new();
+        for (env, given) in [self.before, self.after].into_iter().zip(&mut given) {
+            let index = env.enums();
+            if !index.records.contains_key(class) {
+                return false;
+            }
+            let Some(line) = index.line_of(class) else {
+                return false;
+            };
+            // Set by other code of the import, or found by a metaclass.
+            if line.iter().any(|c| {
+                index.class_changed.contains_key(&format!("{c}.{name}"))
+                    || index.records.get(*c).is_none_or(|r| r.opaque.is_some())
+            }) {
+                return false;
+            }
+            if let Some(v) = index.class_attr(class, name) {
+                if matches!(v, Value::Class(_)) {
+                    return false;
+                }
+                *given = Some((Some(v), String::new(), String::new()));
+                continue;
+            }
+            let Some((owner, [start, end])) = index.class_expr(class, name) else {
+                return false;
+            };
+            let Some((module, parsed)) = env
+                .module_of(&owner)
+                .and_then(|m| Some((m, env.parsed_module(m)?)))
+            else {
+                return false;
+            };
+            let range = TextRange::new(start.into(), end.into());
+            let mut reads = Reads::default();
+            visit_at(&parsed.ast.body, range, &mut reads);
+            // Another name of the class body.
+            let body = index.body_of(&owner);
+            if reads.dynamic
+                || reads
+                    .chains
+                    .iter()
+                    .any(|c| body.is_none_or(|b| b.body_names.contains(c[0])))
+                || self
+                    .check_reads(env, module, &reads, false, &mut called)
+                    .is_err()
+            {
+                return false;
+            }
+            *given = Some((None, owner, parsed.text[range].to_owned()));
+        }
+        let [Some((vb, ob, tb)), Some((va, oa, ta))] = given else {
+            return false;
+        };
+        let same = ob == oa
+            && tb == ta
+            && match (vb, va) {
+                (Some(b), Some(a)) => b.same(&a),
+                (None, None) => true,
+                _ => false,
+            };
+        if same {
+            todo.append(&mut called);
+        }
+        same
+    }
+
+    /// Whether the statements that bind the name of the function `symbol`
+    /// again (`show = traced(show)`) and those that register others with
+    /// it (`@show.register`) are the same. The functions and names they
+    /// hold are to check: `todo`.
+    pub(super) fn same_bindings(&mut self, symbol: &str, todo: &mut Vec<String>) -> bool {
+        let name = symbol.split('#').next().unwrap_or(symbol);
+        let sides = [self.before, self.after];
+        if sides.iter().all(|e| {
+            let e = e.enums();
+            e.rebound.bindings(name).is_empty() && e.dispatch.registered(symbol).is_none()
+        }) {
+            return true;
+        }
+        let mut texts: [Vec<&str>; 2] = Default::default();
+        for (env, texts) in sides.into_iter().zip(&mut texts) {
+            let index = env.enums();
+            let module = env.module_of(symbol).unwrap_or_default();
+            let mut places: Vec<(&str, [u32; 2])> = Vec::new();
+            for b in index.rebound.bindings(name) {
+                match &b.to {
+                    To::Def(s) => {
+                        texts.push("def");
+                        todo.push(s.clone());
+                    }
+                    To::Wrapped(at) | To::Value(at) | To::Block(at) => places.push((module, *at)),
+                }
+            }
+            if index.rebound.has_blocks(name) {
+                let numbered = (2..).map(|n| format!("{name}#{n}"));
+                let all = std::iter::once(name.to_owned()).chain(numbered);
+                todo.extend(all.take_while(|s| env.function(s).is_some()));
+            }
+            for r in index.dispatch.registered(symbol).unwrap_or_default() {
+                places.push((&r.module, r.at));
+                todo.extend(r.function.clone());
+            }
+            for (module, at) in places {
+                let Some(parsed) = env.parsed_module(module) else {
+                    return false;
+                };
+                let range = TextRange::new(at[0].into(), at[1].into());
+                texts.push(&parsed.text[range]);
+                let mut reads = Reads::default();
+                visit_at(&parsed.ast.body, range, &mut reads);
+                if let Err(full) = self.check_reads(env, module, &reads, true, todo) {
+                    if self.cause.is_none() {
+                        self.cause = Some(Cause::Other(format!(
+                            "what the import makes of {symbol} reads {full}, which may differ"
+                        )));
+                    }
+                    return false;
+                }
+            }
+        }
+        let same = texts[0] == texts[1];
+        if !same {
+            self.cause = Some(Cause::Other(format!(
+                "what the import makes of {symbol} may have changed"
+            )));
+        }
+        same
+    }
+
+    /// Whether the statements of a module that change what its name `full`
+    /// holds (`TABLE["a"] = f`, `TABLE.update(...)`) are the same and read
+    /// the same values. The functions they name go to `todo`.
+    pub(super) fn same_updates(&mut self, full: &str, todo: &mut Vec<String>) -> bool {
+        let Some((module, _)) = full.rsplit_once('.') else {
+            return false;
+        };
+        let mut texts: [Vec<&str>; 2] = Default::default();
+        for (env, texts) in [self.before, self.after].into_iter().zip(&mut texts) {
+            let Some(ranges) = env.enums().module_updates.get(full) else {
+                continue;
+            };
+            let Some(parsed) = env.parsed_module(module) else {
+                return false;
+            };
+            for at in ranges {
+                let range = TextRange::new(at[0].into(), at[1].into());
+                texts.push(&parsed.text[range]);
+                let mut reads = Reads::default();
+                visit_at(&parsed.ast.body, range, &mut reads);
+                // The name itself.
+                reads
+                    .chains
+                    .retain(|c| !full.ends_with(&format!(".{}", c[0])));
+                if self.check_reads(env, module, &reads, false, todo).is_err() {
+                    return false;
+                }
+            }
+        }
+        texts[0] == texts[1]
+    }
+
+    /// Whether the statements in the body of `class` that give its
+    /// attributes are the same and read the same values. The functions they
+    /// call go to `todo`.
+    pub(super) fn same_class_body(&mut self, class: &str, todo: &mut Vec<String>) -> bool {
+        let mut texts: [Vec<&str>; 2] = Default::default();
+        for (env, texts) in [self.before, self.after].into_iter().zip(&mut texts) {
+            let (Some(statement), Some(module)) =
+                (class_statement(env, class), env.module_of(class))
+            else {
+                continue;
+            };
+            let Some(parsed) = env.parsed_module(module) else {
+                continue;
+            };
+            let mut bound: BTreeSet<&str> = BTreeSet::new();
+            for s in &statement.body {
+                let mut reads = Reads::default();
+                match s {
+                    Stmt::FunctionDef(StmtFunctionDef { name, .. })
+                    | Stmt::ClassDef(StmtClassDef { name, .. }) => {
+                        bound.insert(name.as_str());
+                        continue;
+                    }
+                    Stmt::Expr(e) if e.value.is_string_literal_expr() => continue,
+                    Stmt::AnnAssign(a) => match &a.value {
+                        Some(v) => reads.visit_expr(v),
+                        None => continue,
+                    },
+                    Stmt::Assign(a) => {
+                        reads.visit_expr(&a.value);
+                        for t in a.targets.iter().filter(|t| !t.is_name_expr()) {
+                            reads.visit_expr(t);
+                        }
+                    }
+                    _ => reads.visit_stmt(s),
+                }
+                texts.push(&parsed.text[s.range()]);
+                reads.chains.retain(|c| !bound.contains(c[0]));
+                for f in &reads.functions {
+                    let numbered = (2..).map(|n| format!("{class}.{f}#{n}"));
+                    let all = std::iter::once(format!("{class}.{f}")).chain(numbered);
+                    todo.extend(all.take_while(|s| env.function(s).is_some()));
+                }
+                self.dynamic |= reads.dynamic;
+                self.members_read(env, class, module, &reads);
+                if let Err(full) = self.check_reads(env, module, &reads, false, todo) {
+                    self.cause = Some(Cause::Other(format!(
+                        "the body of {class} reads {full}, which may differ"
+                    )));
+                    return false;
+                }
+                bound.extend(match s {
+                    Stmt::Assign(a) => {
+                        let mut names = Vec::new();
+                        a.targets.iter().for_each(|t| target_names(t, &mut names));
+                        names
+                    }
+                    Stmt::AnnAssign(a) => a
+                        .target
+                        .as_name_expr()
+                        .map(|n| n.id.as_str())
+                        .into_iter()
+                        .collect(),
+                    _ => reads.bound.iter().copied().collect(),
+                });
+            }
+        }
+        let same = texts[0] == texts[1];
+        if !same {
+            self.cause = Some(Cause::Changed(format!("the class {class}")));
+        }
+        same
     }
 
     fn module_unchanged(&self, name: &str) -> bool {
@@ -508,10 +749,11 @@ impl<'c> Cx<'c> {
     }
 
     /// Whether code of the import outside its statement changes the
-    /// attributes of `class` in the same way in both versions.
-    pub(super) fn same_import_changes(&self, class: &str) -> bool {
+    /// attributes of `class` in the same way in both versions. What it does
+    /// to docstrings counts as the docstrings of the statement do.
+    pub(super) fn same_import_changes(&mut self, class: &str) -> bool {
         let (b, a) = (self.before.enums(), self.after.enums());
-        let of = |e: &enums::EnumIndex| -> Vec<(String, String)> {
+        let of = |e: &enums::EnumIndex| -> BTreeMap<String, String> {
             let from = format!("{class}.");
             e.class_changed
                 .range(from.clone()..)
@@ -520,10 +762,19 @@ impl<'c> Cx<'c> {
                 .collect()
         };
         let (b, a) = (of(b), of(a));
-        b.len() == a.len()
-            && b.iter()
-                .zip(&a)
-                .all(|(x, y)| x == y || x.0 == y.0 && self.same_import_runs(&x.0))
+        let names: BTreeSet<&String> = b.keys().chain(a.keys()).collect();
+        for name in names {
+            if b.get(name) == a.get(name) {
+                continue;
+            }
+            if name.ends_with(".__doc__") {
+                self.described = true;
+            } else if !b.contains_key(name) || !a.contains_key(name) || !self.same_import_runs(name)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether the classes of the analyzed code that the parameters of

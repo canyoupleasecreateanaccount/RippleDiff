@@ -68,8 +68,17 @@ pub(super) struct Effects {
     /// function outside the analyzed code.
     open: BTreeSet<String>,
     /// Class attributes, as `module.Class.attribute` of the class that binds
-    /// them.
+    /// them, and attributes of functions and methods (`module.f.attribute`)
+    /// but for what their own decorators set.
     pub class_attrs: BTreeMap<String, Change>,
+    /// Functions and methods with attributes stored under computed names, or
+    /// given to a function outside the analyzed code.
+    pub open_functions: BTreeSet<String>,
+    /// The functions and methods among the owners in `class_attrs`.
+    pub functions: BTreeSet<String>,
+    /// The names of attributes stored on something the walk cannot tell,
+    /// which may be a function; `*`: a computed name.
+    pub loose: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +99,9 @@ pub(super) enum Decorated {
 struct Code<'a> {
     module: usize,
     def: Option<&'a ast::StmtFunctionDef>,
+    /// The top-level statement (in a class: the statement of its body) that
+    /// defines it, for one not in a function.
+    at: [u32; 2],
     /// The class of a method, and its first parameter unless static.
     class: Option<String>,
     this: Option<String>,
@@ -438,15 +450,18 @@ impl<'a> Walk<'a, '_> {
     fn touch(&mut self, receiver: &Expr, how: How) {
         let mut found = Vec::new();
         sources(receiver, false, &mut found);
-        for of in found {
+        for mut of in found {
             let at = self.at;
             if self.in_class_body()
-                && self
-                    .classes
-                    .last()
-                    .is_some_and(|(_, names)| names.contains(&of.path[0]))
+                && let Some((class, names)) = self.classes.last()
+                && names.contains(&of.path[0])
             {
-                continue;
+                // `act.label = "A"` after `def act` in the class.
+                let full = format!("{class}.{}", of.path[0]);
+                if !self.program.functions.contains_key(&full) {
+                    continue;
+                }
+                of.path[0] = full;
             }
             let how = how.clone();
             self.code().touches.push(Touched { of, how, at });
@@ -526,7 +541,8 @@ impl<'a> Walk<'a, '_> {
             .or_insert(path);
     }
 
-    /// The decorators of a definition; a class decorator gets the class.
+    /// The decorators of a definition, which get the class or the function
+    /// `made`.
     fn decorators(&mut self, list: &'a [ast::Decorator], made: Option<&str>) {
         for d in list {
             let (func, called) = match &d.expression {
@@ -562,7 +578,8 @@ impl<'a> Visitor<'a> for Walk<'a, '_> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         match stmt {
             Stmt::FunctionDef(f) => {
-                self.decorators(&f.decorator_list, None);
+                let made = self.defined(f.name.as_str());
+                self.decorators(&f.decorator_list, made.as_deref());
                 for d in f.parameters.iter_non_variadic_params() {
                     if let Some(e) = &d.default {
                         self.visit_expr(e);
@@ -596,6 +613,7 @@ impl<'a> Visitor<'a> for Walk<'a, '_> {
                 let code = Code {
                     module: self.module,
                     def: Some(f),
+                    at: self.at,
                     this: class
                         .as_ref()
                         .filter(|_| !decorated("staticmethod"))
@@ -832,6 +850,15 @@ impl<'a> Visitor<'a> for Walk<'a, '_> {
 }
 
 impl<'a> Walk<'a, '_> {
+    /// The full name of the function `name` defined here; `None` inside a
+    /// function.
+    fn defined(&self, name: &str) -> Option<String> {
+        (self.depth == 0).then(|| match self.classes.last() {
+            Some((class, _)) => format!("{class}.{name}"),
+            None => format!("{}.{name}", self.program.names[self.module]),
+        })
+    }
+
     /// The function returns `e`, or yields it (`part` of what it gives).
     fn gives(&mut self, e: &Expr, part: bool) {
         let mut found = Vec::new();
@@ -896,6 +923,8 @@ fn is_new_call(c: &ast::ExprCall) -> bool {
 /// What a dotted path of the analyzed code names.
 enum Item {
     Function(usize),
+    /// A function and the attributes that follow it.
+    OfFunction(usize, Vec<String>),
     /// A class and what follows it.
     Class(String, Vec<String>),
     /// Another module-level name and what follows it.
@@ -951,6 +980,52 @@ struct Runner<'a, 'p> {
 }
 
 impl Runner<'_, '_> {
+    /// Whether `name` is the full name of a class or a function.
+    fn full_name(&self, name: &str) -> bool {
+        name.contains('.')
+            && (self.program.classes.contains_key(name)
+                || self.program.functions.contains_key(name))
+    }
+
+    /// The function or method the full path `path` names, its full symbol
+    /// and the attributes that follow it.
+    fn function_at(&self, path: &[String]) -> Option<(usize, String, Vec<String>)> {
+        let (f, rest) = match self.item(path)? {
+            Item::Function(f) => (f, Vec::new()),
+            Item::OfFunction(f, rest) => (f, rest),
+            Item::Class(class, rest) => {
+                let (first, rest) = rest.split_first()?;
+                (self.method(&class, first)?, rest.to_vec())
+            }
+            Item::Name(..) => return None,
+        };
+        let code = &self.program.codes[f];
+        let of = code
+            .class
+            .as_ref()
+            .unwrap_or(self.program.names[code.module]);
+        Some((f, format!("{of}.{}", code.def?.name), rest))
+    }
+
+    /// Whether the full path `path` names an object that is no function: a
+    /// class, a container or an object of a class.
+    fn no_function(&self, path: &[String]) -> bool {
+        match self.item(path) {
+            Some(Item::Class(_, rest)) => rest.is_empty(),
+            Some(Item::Name(full, rest)) if rest.is_empty() => match self.program.held.get(&full) {
+                Some(Held::Container) => true,
+                Some(Held::Made(callee)) => {
+                    let module = full.rsplit_once('.').map_or("", |(m, _)| m);
+                    let mut path = vec![module.to_owned()];
+                    path.extend(callee.iter().cloned());
+                    matches!(self.item(&path), Some(Item::Class(_, rest)) if rest.is_empty())
+                }
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
     /// What the full path `parts` names, through imports and re-exports.
     fn item(&self, parts: &[String]) -> Option<Item> {
         let mut parts: Vec<String> = parts
@@ -965,7 +1040,11 @@ impl Runner<'_, '_> {
             let full = format!("{module}.{}", parts[at]);
             let rest = parts[at + 1..].to_vec();
             if let Some(f) = self.program.functions.get(&full) {
-                return rest.is_empty().then_some(Item::Function(*f));
+                return Some(if rest.is_empty() {
+                    Item::Function(*f)
+                } else {
+                    Item::OfFunction(*f, rest)
+                });
             }
             if self.program.classes.contains_key(&full) {
                 let (mut class, mut rest) = (full, rest);
@@ -1087,8 +1166,8 @@ impl Runner<'_, '_> {
             at = code.parent;
         }
         let module = self.program.names[self.program.codes[run.code].module];
-        // A class decorator gets the full name.
-        if self.program.classes.contains_key(&parts[0]) {
+        // A decorator gets the full name.
+        if self.full_name(&parts[0]) {
             return Some((parts, false));
         }
         parts.insert(0, module.clone());
@@ -1209,8 +1288,8 @@ impl Runner<'_, '_> {
             }
             at = code.parent;
         }
-        // A class decorator gets the full name.
-        if self.program.classes.contains_key(root) {
+        // A decorator gets the full name.
+        if self.full_name(root) {
             return found(of.path.clone(), false, out);
         }
         let module = self.program.codes[run.code].module;
@@ -1249,6 +1328,7 @@ impl Runner<'_, '_> {
         };
         match self.item(path)? {
             Item::Function(f) => Some((f, None, false)),
+            Item::OfFunction(..) => None,
             Item::Class(class, rest) => match &rest[..] {
                 [m] => of_class(class, m, instance),
                 _ => None,
@@ -1298,6 +1378,7 @@ impl Runner<'_, '_> {
             path.extend(parts.iter().cloned());
             let code = match self.item(&path)? {
                 Item::Function(f) => f,
+                Item::OfFunction(..) => return None,
                 Item::Class(class, rest) => match &rest[..] {
                     [m] => self.method(&class, m)?,
                     _ => return Some(Decorated::Changed),
@@ -1427,11 +1508,27 @@ impl Runner<'_, '_> {
         queue: &mut VecDeque<Run>,
     ) {
         let code = &self.program.codes[run.code];
-        let touched = code.touches.iter().flat_map(|t| {
+        let mut loose = BTreeSet::new();
+        let mut touched = Vec::new();
+        for t in &code.touches {
             let mut places = Vec::new();
             self.places(run, &t.of, &mut Met::default(), &mut places);
-            places.into_iter().map(move |p| (t, p))
-        });
+            if let How::Stored(attr) = &t.how {
+                let told = |p: &Place| {
+                    !p.part
+                        && if p.instance {
+                            p.path.len() == 1
+                        } else {
+                            self.no_function(&p.path) || self.function_at(&p.path).is_some()
+                        }
+                };
+                if places.is_empty() || !places.iter().all(told) {
+                    loose.insert(attr.clone());
+                }
+            }
+            touched.extend(places.into_iter().map(|p| (t, p)));
+        }
+        out.loose.extend(loose);
         for (t, place) in touched {
             let at = if top { t.at } else { run.at };
             let Place {
@@ -1460,6 +1557,31 @@ impl Runner<'_, '_> {
                 How::Method(m) => Some(m.clone()),
                 How::Stored(_) | How::Rebound | How::Other => None,
             };
+            // An attribute of a function: `f.x = 1`, `f.x.append(1)`.
+            if let Some((f, symbol, rest)) = self.function_at(&path) {
+                let attr = match (rest.first(), how) {
+                    (Some(attr), _) => attr,
+                    (None, How::Stored(attr)) => attr,
+                    (None, _) => continue,
+                };
+                let reads = rest.len() == 1
+                    && method
+                        .as_ref()
+                        .is_some_and(|m| READING_METHODS.contains(&m.as_str()));
+                if reads || self.program.codes[f].at == at && importer == self.module_name(f) {
+                    continue;
+                }
+                if attr == "*" {
+                    out.open_functions.insert(symbol);
+                    continue;
+                }
+                let entry = out.class_attrs.entry(format!("{symbol}.{attr}"));
+                out.functions.insert(symbol);
+                entry
+                    .or_default()
+                    .add(importer, self.program.names[code.module], at);
+                continue;
+            }
             let entry = match self.item(&path) {
                 Some(Item::Class(class, rest)) => {
                     let attr = match (rest.first(), how) {
@@ -1558,11 +1680,25 @@ impl Runner<'_, '_> {
                         Some(Item::Class(class, rest)) if rest.is_empty() => {
                             out.open.insert(class);
                         }
-                        _ => {}
+                        _ => {
+                            let of = self.path(run, a).and_then(|(p, _)| self.function_at(&p));
+                            if let Some((f, symbol, rest)) = of
+                                && rest.is_empty()
+                                && !(self.program.codes[f].at == at
+                                    && importer == self.module_name(f))
+                            {
+                                out.open_functions.insert(symbol);
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// The module of the code `i`.
+    fn module_name(&self, i: usize) -> &str {
+        self.program.names[self.program.codes[i].module]
     }
 
     /// Whether `callee` is a function of one of `READING_MODULES`.
@@ -1709,7 +1845,7 @@ impl Runner<'_, '_> {
                     start(f, Some(class), true);
                 }
             }
-            None => return false,
+            Some(Item::OfFunction(..)) | None => return false,
         }
         true
     }
@@ -1787,7 +1923,12 @@ pub(super) fn effects<'a>(
         for (from, to) in changes {
             to.extend(from.into_iter().filter(|(full, _)| of_it(full)));
         }
-        for (from, to) in [(own.rebound, &mut out.rebound), (own.open, &mut out.open)] {
+        for (from, to) in [
+            (own.rebound, &mut out.rebound),
+            (own.open, &mut out.open),
+            (own.open_functions, &mut out.open_functions),
+            (own.functions, &mut out.functions),
+        ] {
             to.extend(from.into_iter().filter(|full| of_it(full)));
         }
         let given = own.given_out.into_iter();

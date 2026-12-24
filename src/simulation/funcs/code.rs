@@ -639,6 +639,22 @@ pub struct ChangedMembers {
     reached: BTreeSet<String>,
 }
 
+/// The attributes a method reads of its own object, by the name of its
+/// first parameter.
+struct OfSelf<'a>(&'a str, Vec<&'a str>);
+
+impl<'a> Visitor<'a> for OfSelf<'a> {
+    fn visit_expr(&mut self, e: &'a Expr) {
+        if let Expr::Attribute(a) = e
+            && let Expr::Name(n) = a.value.as_ref()
+            && n.id.as_str() == self.0
+        {
+            self.1.push(a.attr.id.as_str());
+        }
+        walk_expr(self, e);
+    }
+}
+
 /// Special methods that run only where the class itself is named, or when
 /// the object is copied or goes away.
 const EXPLICIT: &[&str] = &[
@@ -716,6 +732,91 @@ impl ChangedMembers {
     /// Whether the change is in the function or in what it calls.
     pub fn reaches(&self, function: &str) -> bool {
         self.reached.contains(function)
+    }
+
+    /// For the method `entry` with an object of `class`, which runs none of
+    /// them: the nearest subclass that inherits the method and overrides
+    /// what it reads through `self` with a changed one. On an object of
+    /// `class` the change never shows, whatever the inputs.
+    pub fn subclass_running(
+        &self,
+        class: &str,
+        entry: &str,
+        snaps: [&dyn SimEnv; 2],
+    ) -> Option<String> {
+        if self.by_name.is_empty() {
+            return None;
+        }
+        let method = entry.rsplit('.').next()?;
+        // The names read through `self` in what `method` runs on an object
+        // of `receiver` include a changed member the receiver has.
+        let runs = |env: &dyn SimEnv, receiver: &str| -> bool {
+            let en = env.enums();
+            let Some(line) = en.line_of(receiver) else {
+                return false;
+            };
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut todo = vec![method.to_owned()];
+            while let Some(name) = todo.pop() {
+                let Some(owner) = line.iter().find(|c| {
+                    en.body_of(c)
+                        .is_some_and(|r| r.methods.contains_key(&name) || r.binds(&name))
+                }) else {
+                    continue;
+                };
+                if self.by_name.get(&name).is_some_and(|o| o.contains(*owner)) {
+                    return true;
+                }
+                let symbol = format!("{owner}.{name}");
+                let Some((def, _, _)) = env.function(&symbol) else {
+                    continue;
+                };
+                let Some(own) = def.parameters.iter().next().map(|p| p.name().id.as_str()) else {
+                    continue;
+                };
+                let mut read = OfSelf(own, Vec::new());
+                read.visit_body(&def.body);
+                for n in read.1 {
+                    if seen.len() < 200 && seen.insert(n.to_owned()) {
+                        todo.push(n.to_owned());
+                    }
+                }
+            }
+            false
+        };
+        if snaps.iter().any(|e| runs(*e, class)) {
+            return None;
+        }
+        let of_class = snaps[1].enums().line_of(class)?;
+        let changed: BTreeSet<&str> = self
+            .by_name
+            .values()
+            .flatten()
+            .map(String::as_str)
+            .filter(|c| !of_class.contains(c))
+            .collect();
+        let records = &snaps[1].enums().records;
+        let mut heirs: Vec<(usize, &str)> = records
+            .iter()
+            .filter(|(n, r)| {
+                changed.contains(n.as_str()) || r.bases.iter().any(|b| changed.contains(b.as_str()))
+            })
+            .filter_map(|(n, r)| Some((r.bases.iter().position(|b| b == class)?, n.as_str())))
+            .filter(|(_, n)| {
+                snaps.iter().all(|e| {
+                    let en = e.enums();
+                    en.module_record(n).is_some_and(|d| d.opaque.is_none())
+                        && en.abstract_left(n).is_empty()
+                        && en.find_method(n, method).is_some_and(|(s, _)| s == entry)
+                })
+            })
+            .collect();
+        heirs.sort();
+        heirs
+            .into_iter()
+            .take(20)
+            .find(|(_, n)| snaps.iter().any(|e| runs(*e, n)))
+            .map(|(_, n)| n.to_owned())
     }
 
     /// The one of them that `name` read of an object of `class` (`None`: of

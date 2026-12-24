@@ -26,7 +26,7 @@ struct Traversal {
     truncated: bool,
 }
 
-fn callers_in(graph: &SnapshotGraph, target: &str, max_nodes: usize) -> Traversal {
+fn callers_in(graph: &SnapshotGraph, targets: &[&str], max_nodes: usize) -> Traversal {
     let symbols: HashMap<&str, (&str, NodeKind)> = graph
         .nodes
         .iter()
@@ -49,15 +49,18 @@ fn callers_in(graph: &SnapshotGraph, target: &str, max_nodes: usize) -> Traversa
         list.dedup_by(|later, first| later.0 == first.0);
     }
     let mut reached: HashMap<String, Reached> = HashMap::default();
-    reached.insert(
-        target.to_owned(),
-        Reached {
-            distance: 0,
-            resolution: Resolution::Resolved,
-            parent: None,
-        },
-    );
-    let mut queue = VecDeque::from([target.to_owned()]);
+    let mut queue = VecDeque::new();
+    for target in targets {
+        reached.insert(
+            (*target).to_owned(),
+            Reached {
+                distance: 0,
+                resolution: Resolution::Resolved,
+                parent: None,
+            },
+        );
+        queue.push_back((*target).to_owned());
+    }
     let mut truncated = false;
     while let Some(current) = queue.pop_front() {
         let (dist, res) = {
@@ -107,6 +110,21 @@ fn callers_in(graph: &SnapshotGraph, target: &str, max_nodes: usize) -> Traversa
     Traversal { callers, truncated }
 }
 
+/// The functions that call one of the nodes `targets`, directly or not,
+/// with the distance to the nearest.
+pub fn callers_of(
+    graph: &SnapshotGraph,
+    targets: &[&str],
+    max_nodes: usize,
+) -> BTreeMap<String, u32> {
+    let mut out: BTreeMap<String, u32> = BTreeMap::new();
+    for (symbol, distance, _, _) in callers_in(graph, targets, max_nodes).callers.into_values() {
+        let at = out.entry(symbol).or_insert(distance);
+        *at = distance.min(*at);
+    }
+    out
+}
+
 pub fn impact(
     changed_symbol: &str,
     before: Option<(&SnapshotGraph, &str)>,
@@ -120,7 +138,7 @@ pub fn impact(
         let Some((graph, target)) = side else {
             continue;
         };
-        let t = callers_in(graph, target, max_nodes);
+        let t = callers_in(graph, &[target], max_nodes);
         truncated |= t.truncated;
         for (_, (symbol, distance, resolution, path)) in t.callers {
             let entry = merged.entry(symbol.clone()).or_insert_with(|| Caller {

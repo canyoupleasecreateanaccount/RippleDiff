@@ -15311,6 +15311,83 @@ fn pairs_of_versions_show_the_expected_outcomes() {
     }
 }
 
+/// The functions that read what a change sets at import, and their
+/// callers, belong to its change set: the summary names their changed
+/// results. What reads other names of the module is not run.
+#[test]
+fn readers_of_a_changed_constant_are_in_its_change_set() {
+    let repo = Repo::new();
+    repo.write("conf.py", "LIMIT = 3\nOTHER = 7\n");
+    repo.write(
+        "m.py",
+        "import conf
+
+
+def over(x: int):
+    from conf import LIMIT
+
+    return x > LIMIT
+
+
+def label(x: int):
+    return \"big\" if over(x) else \"small\"
+
+
+def other(x: int):
+    return x > conf.OTHER
+",
+    );
+    repo.commit("before");
+    repo.write("conf.py", "LIMIT = 4\nOTHER = 7\n");
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--explore", "--no-html"],
+    );
+    assert!(result.status.success());
+    let data = report(out.path());
+    for entry in ["m.over", "m.label"] {
+        let e = exploration(&data, entry);
+        assert!(e["counts"]["output_changed"].as_u64() > Some(0), "{e:#}");
+    }
+    let entries = data["explorations"].as_array().unwrap();
+    assert!(!entries.iter().any(|e| e["entry"] == "m.other"));
+    let sets = data["change_sets"].as_array().unwrap();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(
+        sets[0]["scope_functions"],
+        serde_json::json!(["conf", "m.label", "m.over"])
+    );
+    let summary = std::fs::read_to_string(out.path().join("summary.md")).unwrap();
+    assert!(summary.contains("`m.over`: output changed in"), "{summary}");
+    assert!(
+        summary.contains("`m.label`: output changed in"),
+        "{summary}"
+    );
+}
+
+/// A parameter whose default value changed is left out of some cases.
+#[test]
+fn a_changed_default_value_is_left_out_of_some_cases() {
+    let before = "def fetch(url: str, timeout: int = 10):\n    return (url, timeout)\n";
+    let after = before.replace("10", "30");
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.fetch");
+    let cases = e["cases"].as_array().unwrap();
+    let without = cases
+        .iter()
+        .filter(|c| c["inputs"].get("timeout").is_none())
+        .count();
+    assert!(without > 0 && without * 2 < cases.len(), "{e:#}");
+    assert_eq!(e["counts"]["output_changed"], without);
+    assert_eq!(
+        e["notes"][0],
+        format!("the default value of 'timeout' changed: the first {without} case(s) leave it out")
+    );
+}
+
 /// Every `tests/values/*.txt` file holds a small project (`=== file PATH`,
 /// NNN is 1 in the old version and 2 in the new one) and what CPython gives
 /// for calls of its functions in both (`=== values`, written by

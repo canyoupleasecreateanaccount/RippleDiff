@@ -1,0 +1,102 @@
+A method of a base class that reaches the change only through what a
+subclass overrides runs on an object of the subclass, unless none can be
+made.
+=== base m.py
+class Step:
+    size = 1
+
+    def __init__(self, n: int):
+        self.n = n
+
+    def one(self):
+        raise NotImplementedError
+
+    def two(self):
+        return self.n
+
+    def name(self):
+        return "step"
+
+    def run(self, x: int):
+        return self.wrapped(x) * 2
+
+    def wrapped(self, x: int):
+        return self.one() + x
+
+    def sized(self, x: int):
+        return x + self.size
+
+    def titled(self, x: int):
+        return f"{self.name()} {x}"
+
+
+class First(Step):
+    def one(self):
+        return 3
+
+
+class Second(Step):
+    size = 3
+
+    def one(self):
+        return 1
+
+
+class Broken(Step):
+    def __init__(self, n: int):
+        raise RuntimeError("never made")
+
+    def name(self):
+        return "3"
+=== head m.py
+class Step:
+    size = 1
+
+    def __init__(self, n: int):
+        self.n = n
+
+    def one(self):
+        raise NotImplementedError
+
+    def two(self):
+        return self.n
+
+    def name(self):
+        return "step"
+
+    def run(self, x: int):
+        return self.wrapped(x) * 2
+
+    def wrapped(self, x: int):
+        return self.one() + x
+
+    def sized(self, x: int):
+        return x + self.size
+
+    def titled(self, x: int):
+        return f"{self.name()} {x}"
+
+
+class First(Step):
+    def one(self):
+        return 4
+
+
+class Second(Step):
+    size = 4
+
+    def one(self):
+        return 1
+
+
+class Broken(Step):
+    def __init__(self, n: int):
+        raise RuntimeError("never made")
+
+    def name(self):
+        return "4"
+=== expect
+m.Step.run: output_changed
+m.Step.wrapped: output_changed
+m.Step.sized: output_changed
+m.Step.titled: same

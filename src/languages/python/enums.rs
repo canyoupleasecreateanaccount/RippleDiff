@@ -5811,6 +5811,13 @@ impl EnumIndex {
         self.names_in(module)?.get(name).map(String::as_str)
     }
 
+    /// The names `module` imports or binds to others, with what they stand
+    /// for.
+    pub fn imported(&self, module: &str) -> &BTreeMap<String, String> {
+        static NONE: BTreeMap<String, String> = BTreeMap::new();
+        self.names_in(module).unwrap_or(&NONE)
+    }
+
     /// The dotted target a name chain refers to, following re-exports.
     pub fn resolve(&self, module: &str, parts: &[&str]) -> Option<String> {
         let (first, rest) = parts.split_first()?;
@@ -6773,6 +6780,29 @@ pub fn timedelta_us(v: &[i64; 7]) -> i128 {
 
 /// Names an `import` or `from ... import` statement binds (local name ->
 /// absolute dotted target), for imports inside function bodies.
+/// The names the imports inside a function bind, with what they stand for.
+pub fn local_aliases(
+    parsed: &ParsedModule,
+    module: &str,
+    def: &ast::StmtFunctionDef,
+) -> BTreeMap<String, String> {
+    struct Imports<'a>(&'a str, bool, BTreeMap<String, String>);
+    impl ruff_python_ast::visitor::Visitor<'_> for Imports<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Import(_) | Stmt::ImportFrom(_) => {
+                    self.2.extend(import_aliases(self.0, self.1, stmt));
+                }
+                _ => ruff_python_ast::visitor::walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, _: &Expr) {}
+    }
+    let mut found = Imports(module, is_package(parsed), BTreeMap::new());
+    ruff_python_ast::visitor::Visitor::visit_body(&mut found, &def.body);
+    found.2
+}
+
 pub fn import_aliases(module: &str, package: bool, stmt: &Stmt) -> Vec<(String, String)> {
     let mut out = Vec::new();
     match stmt {

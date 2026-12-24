@@ -1,12 +1,14 @@
 //! Independent change sets: a pull request can touch unrelated code. Two
 //! changed symbols belong to the same set when their impact scopes overlap:
-//! the symbol itself, its callers, and the functions its returned value
-//! reaches. One changed function calling another therefore joins them too.
+//! the symbol itself, its callers, the functions its returned value reaches,
+//! and those that read a value it sets at import. One changed function
+//! calling another therefore joins them too.
 //! Each set becomes its own page in report.html, named after its
 //! widest-reaching change.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::languages::python::level::Reached;
 use crate::model::{
     ChangeSet, ChangedSymbol, Impact, ImpactKind, NodeKind, ScenarioRun, ValueFlow, ValueImpact,
 };
@@ -25,16 +27,22 @@ fn find(parent: &mut [usize], i: usize) -> usize {
     r
 }
 
+/// `at_import`: for each changed symbol, the functions it reaches through
+/// values made at import.
 pub fn group(
     changed: &[ChangedSymbol],
     impacts: &[Impact],
     values: &[ValueImpact],
+    at_import: &[Reached],
     runs: &[ScenarioRun],
 ) -> Vec<ChangeSet> {
     let scope: Vec<BTreeSet<String>> = changed
         .iter()
-        .map(|c| {
+        .zip(at_import)
+        .map(|(c, reached)| {
             let mut s = BTreeSet::from([c.symbol.clone()]);
+            s.extend(reached.readers.keys().cloned());
+            s.extend(reached.of_calls.keys().cloned());
             if let Some(i) = impacts.iter().find(|i| i.changed_symbol == c.symbol) {
                 s.extend(i.callers.iter().map(|x| x.symbol.clone()));
             }

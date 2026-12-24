@@ -29,6 +29,7 @@ pub mod mutation;
 pub mod names;
 mod on_classes;
 pub mod paths;
+pub mod readers;
 pub mod regex;
 pub mod sharing;
 pub mod stdlib_exceptions;

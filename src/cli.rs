@@ -9,6 +9,7 @@ use crate::fast::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::value;
+use crate::languages::python::level::{self, Levels};
 use crate::languages::python::{self, ANALYSIS_STACK_BYTES, Side, flow};
 use crate::model::{self};
 use crate::model::{
@@ -373,6 +374,39 @@ impl Reach {
             .map(|s| s.map(&mut reach).unwrap_or_default())
             .collect()
     }
+}
+
+/// The functions the changed symbol `c` reaches through values made at
+/// import: those that read one, with their callers.
+fn reached_at_import(
+    levels: &Levels,
+    c: &model::ChangedSymbol,
+    impact: &model::Impact,
+    snaps: [&python::PythonSnapshot; 2],
+    max_nodes: usize,
+) -> level::Reached {
+    if c.same_code || simulation::explore::is_test_or_example(&c.symbol) {
+        return level::Reached::default();
+    }
+    let mut found = levels.reached(c, impact);
+    let mut callers: BTreeMap<String, u32> = BTreeMap::new();
+    for snap in snaps {
+        let ids: Vec<&str> = found
+            .readers
+            .keys()
+            .filter_map(|f| Some(snap.callables.get(f)?.id.as_str()))
+            .collect();
+        for (f, distance) in analysis::callers_of(&snap.graph, &ids, max_nodes) {
+            if !simulation::explore::is_test_or_example(&f) {
+                let at = callers.entry(f).or_insert(distance + 1);
+                *at = (distance + 1).min(*at);
+            }
+        }
+    }
+    for (f, steps) in callers {
+        found.readers.entry(f).or_insert(steps);
+    }
+    found
 }
 
 /// Both at the same time, `before` on a thread of its own.
@@ -1075,8 +1109,19 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     diagnostics.sort();
     diagnostics.dedup();
 
-    let change_sets =
-        analysis::change_sets::group(&changed, &impacts, &value_impacts, &scenario_runs);
+    let levels = Levels::new(&before, &after);
+    let at_import: Vec<level::Reached> = changed
+        .iter()
+        .zip(&impacts)
+        .map(|(c, i)| reached_at_import(&levels, c, i, [&before, &after], args.max_nodes))
+        .collect();
+    let change_sets = analysis::change_sets::group(
+        &changed,
+        &impacts,
+        &value_impacts,
+        &at_import,
+        &scenario_runs,
+    );
     let mut explorations = Vec::new();
     let mut explore_samples = simulation::explore::samples::Samples::new();
     if args.explore {
@@ -1114,15 +1159,16 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 }
             }
         }
-        // The functions that read a value a changed module or class body
-        // sets, as near as the callers of a changed function.
-        let levels = crate::languages::python::level::Levels::new(&before, &after);
-        for c in changed
-            .iter()
-            .filter(|c| matches!(c.kind, model::NodeKind::Class | model::NodeKind::Module))
-        {
-            for r in levels.changed_readers(&c.symbol, c.kind) {
-                include(&r, (1, 1));
+        // The functions that read a value the change sets at import are as
+        // near as the direct callers of a changed function; what they lead
+        // to comes after the other callers, and those that hold what a call
+        // of a changed function gave at import come last.
+        for r in &at_import {
+            for (f, steps) in &r.readers {
+                include(f, (if *steps == 1 { 1 } else { 2 }, *steps));
+            }
+            for (f, steps) in &r.of_calls {
+                include(f, (3, *steps));
             }
         }
         // A nested function runs only inside its enclosing call: explore the
@@ -1234,19 +1280,16 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         explorations.extend(done);
         // Explore runs functions: say why a changed class or module body
         // (attributes, bases, module-level code) has no exploration of its own.
-        for c in changed
+        for (c, reached) in changed
             .iter()
-            .filter(|c| matches!(c.kind, model::NodeKind::Class | model::NodeKind::Module))
+            .zip(&at_import)
+            .filter(|(c, _)| matches!(c.kind, model::NodeKind::Class | model::NodeKind::Module))
         {
             let prefix = format!("{}.", c.symbol);
-            let read_here: BTreeSet<String> = levels
-                .changed_readers(&c.symbol, c.kind)
-                .into_iter()
-                .collect();
             let through = explorations
                 .iter()
                 .filter(|e| e.skipped.is_none())
-                .filter(|e| e.entry.starts_with(&prefix) || read_here.contains(&e.entry))
+                .filter(|e| e.entry.starts_with(&prefix) || reached.readers.contains_key(&e.entry))
                 .count();
             let what = if c.kind == model::NodeKind::Class {
                 "class"

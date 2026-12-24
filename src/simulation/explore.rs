@@ -15,13 +15,14 @@ use crate::languages::python::watch::Tracked;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
+use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, Number, Operator, Stmt, StmtFunctionDef};
 
 use crate::languages::python::dates::{Date, DateTime, TimeDelta};
 use crate::languages::python::decimal::Dec;
 use crate::languages::python::enums::{
-    EnumIndex, FieldDefault, Lit, RecordDef, RecordKind, dotted,
+    EnumIndex, FieldDefault, Lit, RecordDef, RecordKind, dotted, local_aliases,
 };
 use crate::languages::python::eval::{
     CLOCK_CALLS, ENVIRONMENT_CALLS, SIMULATED_CALLS, STDLIB_CALLS, STDLIB_METHODS, SimEnv,
@@ -194,8 +195,50 @@ impl Visitor<'_> for Names {
             }
             return;
         }
+        // `getattr(config, "LIMIT")`.
+        if let Expr::Call(c) = expr
+            && matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "getattr")
+            && let [of, Expr::StringLiteral(name), ..] = &*c.arguments.args
+            && let Some(parts) = dotted(of)
+        {
+            let parts = parts.into_iter().map(str::to_owned);
+            self.0
+                .push(parts.chain([name.value.to_str().to_owned()]).collect());
+        }
         walk_expr(self, expr);
     }
+}
+
+/// Whether the parameter `name` of `function` has a default value in both
+/// versions, and another one in each.
+fn default_changed(before: &dyn SimEnv, after: &dyn SimEnv, function: &str, name: &str) -> bool {
+    fn of<'a>(
+        env: &'a dyn SimEnv,
+        function: &str,
+        name: &str,
+    ) -> Option<(ComparableExpr<'a>, Vec<Option<Value>>)> {
+        let (def, _, _) = env.function(function)?;
+        let value = def.parameters.find(name)?.default()?;
+        // Constants it names.
+        let mut names = Names(Vec::new(), Vec::new());
+        names.visit_expr(value);
+        let module = env.module_of(function)?;
+        let constants = names.0.iter().map(|parts| {
+            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+            env.enums().constant(&env.enums().resolve(module, &parts)?)
+        });
+        Some((ComparableExpr::from(value), constants.collect()))
+    }
+    let (Some((a, of_a)), Some((b, of_b))) =
+        (of(before, function, name), of(after, function, name))
+    else {
+        return false;
+    };
+    a != b
+        || of_a.iter().zip(&of_b).any(|(x, y)| match (x, y) {
+            (Some(x), Some(y)) => x.type_tag() != y.type_tag() || !x.same(y),
+            (x, y) => x.is_some() != y.is_some(),
+        })
 }
 
 /// The URLs a docstring shows: `scheme://...` up to the first space or
@@ -3292,9 +3335,40 @@ fn explore_unguarded(
         changed,
         answer_rest: None,
         untyped_as_objects: false,
+        receiver: None,
     };
     SPENT.with(|s| s.set(0));
-    let mut best = explore_rounds(before, after, entry, &options)?;
+    // A method of a base class that only a subclass gives changed code to.
+    let heir = changed.and_then(|c| {
+        let Some(MethodKind::Instance(class)) = method_kind(after, entry) else {
+            return None;
+        };
+        let class = concrete_receiver(&class, entry, &[after, before]).unwrap_or(class);
+        c.subclass_running(&class, entry, [before, after])
+    });
+    let on_heir = match &heir {
+        Some(heir) => {
+            let on_heir = explore_rounds(
+                before,
+                after,
+                entry,
+                &ExploreOptions {
+                    receiver: Some(heir),
+                    ..options
+                },
+            )?;
+            // One that cannot be built says nothing.
+            (on_heir.same_code || unbuilt(&on_heir) * 2 < on_heir.cases.len()).then_some(on_heir)
+        }
+        None => None,
+    };
+    let mut best = match on_heir {
+        Some(on_heir) => on_heir,
+        None => {
+            SPENT.with(|s| s.set(0));
+            explore_rounds(before, after, entry, &options)?
+        }
+    };
     call_returned_functions(before, after, &mut best, &options)?;
     name_outside_changes(&mut best);
     note_hidden(&mut best);
@@ -3428,6 +3502,7 @@ fn call_returned_functions(
                 changed: None,
                 answer_rest: None,
                 untyped_as_objects: false,
+                receiver: None,
             };
             let explored = explore_rounds(before, after, &function, &nested)?;
             if explored.skipped.is_some() || explored.cases.is_empty() {
@@ -3812,6 +3887,19 @@ fn drop_undefined(best: &mut Exploration) {
 /// Whether two cases ran on the same values.
 fn same_case(a: &ExploreCase, b: &ExploreCase) -> bool {
     a.inputs == b.inputs && a.then_call == b.then_call && a.fields == b.fields && a.stubs == b.stubs
+}
+
+/// The cases with an input no version could build, whatever the error.
+fn unbuilt(e: &Exploration) -> usize {
+    let failed = |r: &CaseResult| {
+        r.reason.as_deref().is_some_and(|reason| {
+            reason.starts_with("input '") && reason.contains("' cannot be built in this version (")
+        })
+    };
+    e.cases
+        .iter()
+        .filter(|c| failed(&c.before) || failed(&c.after))
+        .count()
 }
 
 /// The cases whose input the constructor turned away with an error about the kind of value it got.
@@ -4625,6 +4713,9 @@ struct ExploreOptions<'a> {
     /// Whether constructor parameters whose type nothing tells get objects
     /// from outside the analyzed code (see `turned_away`).
     untyped_as_objects: bool,
+    /// The class of `self`, when not the method's own (see
+    /// `ChangedMembers::subclass_running`).
+    receiver: Option<&'a str>,
 }
 
 fn accepts_new_input(annotation: Option<&str>, value: &Value) -> bool {
@@ -4777,6 +4868,7 @@ fn explore_round(
         changed,
         answer_rest,
         untyped_as_objects,
+        receiver,
     } = options;
     let skipped = |reason: String| Exploration::skipped(entry, reason);
     // A method gets `self` from its class's constructor.
@@ -4787,8 +4879,10 @@ fn explore_round(
     if before.is_method(entry) || after.is_method(entry) {
         match method_kind(after, entry).or_else(|| method_kind(before, entry)) {
             Some(MethodKind::Instance(class)) => {
-                self_class =
-                    Some(concrete_receiver(&class, entry, &[after, before]).unwrap_or(class))
+                self_class = Some(match receiver {
+                    Some(heir) => heir.to_owned(),
+                    None => concrete_receiver(&class, entry, &[after, before]).unwrap_or(class),
+                })
             }
             Some(MethodKind::Member(class)) => {
                 let members = members_in_both(&class, entry, [before, after]);
@@ -4908,7 +5002,7 @@ fn explore_round(
     let mut compared: [BTreeSet<String>; 2] = Default::default();
     for (side, env) in [before, after].into_iter().enumerate() {
         for f in closure(env, entry) {
-            if let Some((def, _, _)) = env.function(&f) {
+            if let Some((def, _, parsed)) = env.function(&f) {
                 lits.visit_body(&def.body);
                 let mut own = Literals::default();
                 own.visit_body(&def.body);
@@ -4924,11 +5018,23 @@ fn explore_round(
                 }
                 // Module constants the function reads are boundaries too.
                 let module = env.module_of(&f).unwrap_or_default();
+                let imported = local_aliases(parsed, module, def);
+                let resolve = |parts: &[&str]| match imported.get(parts[0]) {
+                    Some(base) => Some(
+                        env.enums().resolve_dotted(
+                            std::iter::once(base.as_str())
+                                .chain(parts[1..].iter().copied())
+                                .collect::<Vec<_>>()
+                                .join("."),
+                        ),
+                    ),
+                    None => env.enums().resolve(module, parts),
+                };
                 let mut names = Names(Vec::new(), Vec::new());
                 names.visit_body(&def.body);
                 for parts in names.0 {
                     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-                    let full = env.enums().resolve(module, &parts);
+                    let full = resolve(&parts);
                     if let Some(v) = full.as_deref().and_then(|full| env.enums().constant(full)) {
                         lits.add(&v);
                     }
@@ -4965,7 +5071,7 @@ fn explore_round(
                 }
                 for (parts, args, kwargs) in names.1 {
                     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-                    if let Some(full) = env.enums().resolve(module, &parts)
+                    if let Some(full) = resolve(&parts)
                         && STDLIB_CALLS.contains(&full.as_str())
                         && let Flow::Value(v) = stdlib_construct(&full, &args, &kwargs)
                     {
@@ -5732,6 +5838,23 @@ fn explore_round(
     // Reserve at most a quarter of the existing budget for caller replay.
     let preferred = &preferred[..preferred.len().min(max_cases / 4)];
     let mut preferred_vectors = prefer_inputs(&mut dims, &params, preferred);
+    // A parameter whose default value changed: the usual call leaves it out,
+    // and no value given for it can show the change.
+    let mut defaults: BTreeSet<String> = params
+        .iter()
+        .filter(|(name, _, _)| default_changed(before, after, entry, name))
+        .map(|(name, _, _)| name.clone())
+        .collect();
+    if let Some((own, class, args)) = &ctor_group
+        && let [Some(a), Some(b)] =
+            [before, after].map(|e| Some(e.enums().find_method(class, "__init__")?.0))
+        && a == b
+    {
+        let changed = args
+            .iter()
+            .filter(|(name, _)| default_changed(before, after, &a, name));
+        defaults.extend(changed.map(|(name, _)| format!("{own}.{name}")));
+    }
     for v in follow_vectors(&dims, earlier, max_cases / 4) {
         if !preferred_vectors.contains(&v) {
             preferred_vectors.push(v);
@@ -5744,10 +5867,38 @@ fn explore_round(
     let mut counts = ExploreCounts::default();
     let mut cases = Vec::new();
     let ordinary = combinations(&sizes, max_cases.max(1));
-    let vectors = preferred_vectors.iter().cloned().chain(
-        ordinary
-            .into_iter()
-            .filter(|idx| !preferred_vectors.contains(idx)),
+    // Cases that leave the changed defaults out, first; their values count
+    // for nothing there.
+    let mut without: Vec<Vec<usize>> = Vec::new();
+    if !defaults.is_empty() {
+        let of_defaults: Vec<bool> = dims
+            .iter()
+            .map(|(name, _, _)| {
+                defaults.contains(name)
+                    || name
+                        .split_once('.')
+                        .is_some_and(|(param, _)| defaults.contains(param))
+            })
+            .collect();
+        for v in preferred_vectors.iter().chain(&ordinary) {
+            let v: Vec<usize> = v
+                .iter()
+                .zip(&of_defaults)
+                .map(|(i, left_out)| if *left_out { 0 } else { *i })
+                .collect();
+            if without.len() < max_cases.div_ceil(4) && !without.contains(&v) {
+                without.push(v);
+            }
+        }
+    }
+    let leaving_out = without.len();
+    let total = total.saturating_add(leaving_out as u64);
+    let vectors = without.into_iter().chain(
+        preferred_vectors.iter().cloned().chain(
+            ordinary
+                .into_iter()
+                .filter(|idx| !preferred_vectors.contains(idx)),
+        ),
     );
     // The conditions each version decides for an input with no value given
     // for outside code (see `known_split`), by input.
@@ -5768,6 +5919,14 @@ fn explore_round(
         })
         .sum();
     let mut notes = Vec::new();
+    if leaving_out > 0 {
+        let names: Vec<String> = defaults.iter().map(|n| format!("'{n}'")).collect();
+        notes.push(format!(
+            "the default value of {} changed: the first {leaving_out} case(s) leave {} out",
+            names.join(", "),
+            if names.len() == 1 { "it" } else { "them" }
+        ));
+    }
     let mut open_questions = false;
     let mut ran: Vec<RanCase> = Vec::new();
     // The cases this round answered itself, and those it had no time for.
@@ -5858,6 +6017,7 @@ fn explore_round(
                 class: class.clone(),
                 args: args
                     .iter()
+                    .filter(|(_, d)| k >= leaving_out || !defaults.contains(&dims[*d].0))
                     .map(|(n, d)| (n.clone(), dims[*d].2[idx[*d]].clone()))
                     .collect(),
             }));
@@ -5884,6 +6044,15 @@ fn explore_round(
             let v = make_record(class, def, values);
             inputs.insert(param.clone(), typed(&v));
             spec_inputs.insert(param.clone(), json(&v));
+        }
+        if k < leaving_out {
+            for name in &defaults {
+                inputs.remove(name);
+                spec_inputs.remove(name);
+                field_values.retain(|f, _| {
+                    f != name && f.split_once('.').is_none_or(|(param, _)| param != name)
+                });
+            }
         }
         // A function another one returns: run one of that function's
         // cases and call what it returned with these inputs.

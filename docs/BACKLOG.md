@@ -464,7 +464,13 @@ numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
 
 - Readers of a changed module or class value are named in the notes.
   Done in 0.9.0: Explore runs them too, as near as the callers of a
-  changed function.
+  changed function, with those that get the value by a local import, a
+  default, a decorator or an object made at import. Left: a table or a
+  class attribute that the import of another module sets
+  (`@register("a")` in `handlers.py`, `m.Client.retries = 5`) is one value
+  from outside, as nothing tells whether a run has imported that module;
+  its readers are UNKNOWN when the code that sets it changed. Where the
+  reader's module imports it, directly or not, it could be run.
 - Changed values written to an attribute or item: done, see "Writes"
   above.
 - Names of unresolved calls (`partial` in 76 runs): the class of the

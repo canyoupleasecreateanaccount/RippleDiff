@@ -1,0 +1,106 @@
+A changed default value: some cases leave the parameter out, as no value
+given for it shows the change.
+=== base conf.py
+STEP = 3
+=== head conf.py
+STEP = 4
+=== base m.py
+from dataclasses import dataclass
+
+import conf
+from conf import STEP
+
+
+class Box:
+    def __init__(self, n: int = 3):
+        self.n = n
+
+    def plus(self, k: int = 3):
+        return self.n + k
+
+
+def literal(x: int, y: int = 3):
+    return x + y
+
+
+def keyword(x: int, *, name="v3"):
+    return f"{x}{name}"
+
+
+def constant(x: int, y: int = STEP):
+    return x + y
+
+
+def both(x: int = 3, y: int = 3):
+    return x - y
+
+
+def items(xs: list[int] = [3]):
+    return len(xs) + xs[0] if xs else 0
+
+
+def nothing(x: int, y: "int | None" = None if 3 == 3 else 5):
+    return x if y is None else x + y
+
+
+def unused(x: int, y: int = 3):
+    return x
+
+
+def same(x: int, y: int = 1):
+    return x + y + 3 - 3
+=== head m.py
+from dataclasses import dataclass
+
+import conf
+from conf import STEP
+
+
+class Box:
+    def __init__(self, n: int = 4):
+        self.n = n
+
+    def plus(self, k: int = 4):
+        return self.n + k
+
+
+def literal(x: int, y: int = 4):
+    return x + y
+
+
+def keyword(x: int, *, name="v4"):
+    return f"{x}{name}"
+
+
+def constant(x: int, y: int = STEP):
+    return x + y
+
+
+def both(x: int = 4, y: int = 4):
+    return x - y
+
+
+def items(xs: list[int] = [4]):
+    return len(xs) + xs[0] if xs else 0
+
+
+def nothing(x: int, y: "int | None" = None if 4 == 3 else 5):
+    return x if y is None else x + y
+
+
+def unused(x: int, y: int = 4):
+    return x
+
+
+def same(x: int, y: int = 1):
+    return x + y + 4 - 4
+=== expect
+m.Box.plus: same output_changed
+m.literal: same output_changed
+m.keyword: same output_changed
+m.constant: same output_changed
+m.both: same
+m.items: same output_changed
+m.nothing: same output_changed
+m.unused: same
+m.same: same

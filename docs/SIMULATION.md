@@ -194,7 +194,11 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
 - Inherited methods, fields and abstract methods follow Python's method
   resolution order (C3) over the classes of the analyzed code. Explore
   builds `self` for a method of an abstract class from the nearest
-  concrete subclass that inherits the method.
+  concrete subclass that inherits the method. A method of a base class
+  that runs changed code only through what a subclass overrides
+  (`self.step()`, `self.size`) gets an object of that subclass, unless
+  most of them cannot be built: on an object of the base class the change
+  never shows.
 - No effect on values: loggers and their methods, `logging` module
   functions, `warnings.warn`/`simplefilter`/`filterwarnings`,
   `threading.Lock`/`RLock` (`with`, `acquire`, `release`),
@@ -542,7 +546,25 @@ attribute (`token._root_node = self`) sets that module's global for the
 rest of the run. A module's repr includes its file path in CPython and is
 not compared.
 
+## Functions Explore runs
+
+The changed functions come first, then their callers and what reads a
+value the change sets at import, as near as a direct caller: a module
+constant or class attribute (`conf.LIMIT`, `from conf import LIMIT as L`,
+an import inside the function, `getattr(conf, "LIMIT")`, `self.size` in the
+class, its subclasses and its bases), an object, table or call result made
+at import from one, a decorator, a default value, an attribute a changed
+constructor sets another way. Functions that hold what a call of a changed
+function gave at import come last. All of them belong to the change set of
+the symbol that leads to them, so the summary and the pages of the report
+show their results.
+
 ## Inputs Explore builds
+
+A parameter whose default value changed is left out of up to a quarter of
+the cases, the first ones, as the usual call does; a note says so. No value
+given for it can show the change. The same goes for the constructor's
+parameters when Explore builds `self`.
 
 For a parameter used through its attributes (`config.verbose`,
 `getattr(config, "limit")`) without a modeled type, Explore builds objects

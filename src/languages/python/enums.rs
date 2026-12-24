@@ -423,6 +423,9 @@ pub struct EnumIndex {
     /// Dotted names of the analyzed modules (modules as values).
     #[serde(default)]
     pub modules: std::collections::BTreeSet<String>,
+    /// `records` by the last part of their names, made when first asked for.
+    #[serde(skip)]
+    by_last_name: std::sync::OnceLock<BTreeMap<String, Vec<String>>>,
 }
 
 /// A module-level object built by a constructor call with constant
@@ -622,6 +625,19 @@ pub const REBOUND: &str = "rebound";
 const ANY_NAME: &str = "*";
 
 impl RecordDef {
+    /// Whether `name` is a field that a generated `__init__` sets, or that
+    /// of a class from outside in the class's line may set (`outside`, as a
+    /// pydantic model has it): what the class gives for it is a default.
+    pub fn has_field(&self, name: &str, outside: bool) -> bool {
+        match self.kind {
+            RecordKind::Plain => {
+                self.annotations.contains_key(name)
+                    && (outside || !self.class_decorators.is_empty())
+            }
+            _ => self.fields.iter().any(|f| f.name == name),
+        }
+    }
+
     /// Whether the class body binds `name`, or may bind it.
     pub fn binds(&self, name: &str) -> bool {
         self.body_names.contains(name)
@@ -5177,6 +5193,48 @@ impl EnumIndex {
         left.into_iter().collect()
     }
 
+    /// The classes (not Enums) whose name is `label`, whatever module
+    /// defines them.
+    pub fn named_classes<'a>(&'a self, label: &'a str) -> impl Iterator<Item = &'a String> {
+        let by_name = self.by_last_name.get_or_init(|| {
+            let mut all: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for class in self.records.keys() {
+                let last = class.rsplit('.').next().unwrap_or(class);
+                all.entry(last.to_owned()).or_default().push(class.clone());
+            }
+            all
+        });
+        by_name.get(label).into_iter().flatten()
+    }
+
+    /// The method `name` of the class named `label`, with its decorator
+    /// kind; `None` when several have that name and do not agree.
+    pub fn method_of_named(&self, label: &str, name: &str) -> Option<(String, &str)> {
+        let mut found: Option<(String, &str)> = None;
+        for class in self.named_classes(label) {
+            let method = self.find_method(class, name)?;
+            if found.as_ref().is_some_and(|f| *f != method) {
+                return None;
+            }
+            found = Some(method);
+        }
+        found
+    }
+
+    /// The class-level constant `name` of the class named `label`; `None`
+    /// when several have that name and do not agree.
+    pub fn attr_of_named(&self, label: &str, name: &str) -> Option<Value> {
+        let mut found: Option<Value> = None;
+        for class in self.named_classes(label) {
+            let v = self.class_attr(class, name)?;
+            if found.as_ref().is_some_and(|f| !f.same(&v)) {
+                return None;
+            }
+            found = Some(v);
+        }
+        found
+    }
+
     /// The symbol of method `name` for instances of `class` (own class
     /// first, then bases), with its decorator kind.
     pub fn find_method(&self, class: &str, name: &str) -> Option<(String, &str)> {
@@ -5421,6 +5479,7 @@ impl EnumIndex {
             class_digest: self.class_digest.clone(),
             star_outside: self.star_outside.clone(),
             modules: self.modules.clone(),
+            by_last_name: Default::default(),
         }
     }
 
@@ -5638,7 +5697,7 @@ impl EnumIndex {
     }
 
     /// A class and those it derives from, as names are looked up in them.
-    fn line_of<'a>(&'a self, class: &'a str) -> Option<Vec<&'a str>> {
+    pub fn line_of<'a>(&'a self, class: &'a str) -> Option<Vec<&'a str>> {
         match self.record_def(class) {
             Some(rec) => Some(
                 std::iter::once(class)

@@ -727,6 +727,33 @@ analyzed code, plus `None` when it is optional or defaults to `None`:
 a function that only passes it on runs, and what it reads from it is a
 question or stays UNKNOWN as for any outside value.
 
+When the parameter is annotated with a class of the analyzed code whose
+constructor Explore cannot run, the made-up object keeps what that class
+defines: a property or a class constant the code reads from it
+(`settings.limit`) is computed by the class, not made up, so a change of
+it shows.
+
+A function near the change whose run executes the same code in both
+versions is not run: no input can tell the versions apart. That is the
+case for a caller of a function whose docstring, comments or annotations
+changed, or for one Explore would include because of a call PyCG could
+not narrow down. The code compared is that of the function and of all it
+reaches: the functions and methods it may call, the classes it uses with
+their bases, decorators and class bodies, the constants it reads, and what
+importing the modules does to them. Docstrings and annotations count only
+when some of that code reads them (`f.__doc__`, `get_type_hints(f)`,
+`inspect`). Such an exploration is `skipped` with `same_code: true`, and a
+changed symbol that differs only in this way is marked `same_code` too.
+When the code reads an attribute a changed class defines from an object
+nothing tells the class of, the reason names it: "unless it is given an
+object with the changed `close` of m.Client".
+
+When a stub gives the result of a call of a function the change reaches,
+the run does not show what the change does there. The cases still count,
+since the rest of the function ran, and a note of the exploration says in
+how many of the cases without a difference this happened, with the names
+of the functions.
+
 A function defined inside a module-level function that never calls it (a
 route of `def create_app(): app = FastAPI(); @app.get("/") def
 index(): ...`) runs with the enclosing function's variables: Explore runs
@@ -1279,8 +1306,20 @@ standard-library function that only computes (`pathlib.Path(p)`,
 `re.compile`, `urllib.parse`, `uuid.UUID`, `shlex.quote`,
 `html.escape`): what such a read or call gives is compared where it is
 used. A known result (`return n + 1` after `q.put(x)`) is compared as
-usual; that the versions called outside code differently is not a
-difference of the result.
+usual.
+
+When the results are the same but the versions used outside code
+differently, the case is `outside_changed` too: another call
+(`requests.post(url, json=...)` with other arguments, a new
+`subprocess.run(...)`, other text given to `file.write()`), a call fewer
+or more, or the same calls in another order. This also holds for calls
+whose result nothing uses, and for calls a stub answers: both versions
+get the same made-up value whatever they pass, and the arguments are
+compared. Not compared are calls that only log (`logging`, `loguru`,
+`structlog`, `logbook`), reads of the clock, the environment and the
+command line, and arguments whose value is not known: then only the
+function called counts. `difference` names the first such call
+(`uses requests.post('u', timeout=2) only after the change`).
 
 When the names of the two values say that the versions made them in
 different ways (another call, other arguments, `client.get(url)` and

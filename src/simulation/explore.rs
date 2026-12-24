@@ -20,10 +20,12 @@ use ruff_python_ast::{self as ast, Expr, Number, Operator, Stmt, StmtFunctionDef
 
 use crate::languages::python::dates::{Date, DateTime, TimeDelta};
 use crate::languages::python::decimal::Dec;
-use crate::languages::python::enums::{FieldDefault, Lit, RecordDef, RecordKind, dotted};
+use crate::languages::python::enums::{
+    EnumIndex, FieldDefault, Lit, RecordDef, RecordKind, dotted,
+};
 use crate::languages::python::eval::{
     CLOCK_CALLS, ENVIRONMENT_CALLS, SIMULATED_CALLS, STDLIB_CALLS, STDLIB_METHODS, SimEnv,
-    environment_values, literal_default, stdlib_construct,
+    class_constant, environment_values, literal_default, stdlib_construct,
 };
 use crate::languages::python::value::Flow;
 use crate::languages::python::value::{Object, ObjectKind, Value};
@@ -3178,7 +3180,16 @@ pub fn explore(
     fixed_stubs: &BTreeMap<String, Value>,
     max_cases: usize,
 ) -> Result<Exploration> {
-    explore_with_inputs(before, after, entry, fixed_stubs, max_cases, &[], None)
+    explore_with_inputs(
+        before,
+        after,
+        entry,
+        fixed_stubs,
+        max_cases,
+        &[],
+        None,
+        None,
+    )
 }
 
 /// [`explore`] with the repository's own inputs for the entry's parameters
@@ -3191,9 +3202,21 @@ pub fn explore_with_samples(
     max_cases: usize,
     samples: Option<&BTreeMap<String, Vec<Value>>>,
 ) -> Result<Exploration> {
-    explore_with_inputs(before, after, entry, fixed_stubs, max_cases, &[], samples)
+    explore_with_inputs(
+        before,
+        after,
+        entry,
+        fixed_stubs,
+        max_cases,
+        &[],
+        samples,
+        None,
+    )
 }
 
+/// [`explore`] with inputs to try first. With `changed`, an entry whose run
+/// is the same code in both versions is skipped.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn explore_with_inputs(
     before: &dyn SimEnv,
     after: &dyn SimEnv,
@@ -3202,6 +3225,7 @@ pub(crate) fn explore_with_inputs(
     max_cases: usize,
     preferred: &[Inputs],
     samples: Option<&BTreeMap<String, Vec<Value>>>,
+    changed: Option<&super::funcs::ChangedMembers>,
 ) -> Result<Exploration> {
     // Each case's runs are guarded on their own; this catches a panic in
     // choosing the inputs, so one entry point cannot end the analysis.
@@ -3216,6 +3240,7 @@ pub(crate) fn explore_with_inputs(
             max_cases,
             preferred,
             samples,
+            changed,
         )
     });
     match explored {
@@ -3227,6 +3252,7 @@ pub(crate) fn explore_with_inputs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn explore_unguarded(
     before: &dyn SimEnv,
     after: &dyn SimEnv,
@@ -3235,6 +3261,7 @@ fn explore_unguarded(
     max_cases: usize,
     preferred: &[Inputs],
     samples: Option<&BTreeMap<String, Vec<Value>>>,
+    changed: Option<&super::funcs::ChangedMembers>,
 ) -> Result<Exploration> {
     CALLED.with(|c| c.borrow_mut().clear());
     // New code has no old version: run the new one alone, and say what
@@ -3248,6 +3275,7 @@ fn explore_unguarded(
             max_cases,
             preferred,
             samples,
+            None,
         )?;
         if exploration.skipped.is_none() {
             exploration.new_code = true;
@@ -3261,6 +3289,7 @@ fn explore_unguarded(
         preferred,
         samples,
         made_by: &[],
+        changed,
         answer_rest: None,
         untyped_as_objects: false,
     };
@@ -3268,6 +3297,7 @@ fn explore_unguarded(
     let mut best = explore_rounds(before, after, entry, &options)?;
     call_returned_functions(before, after, &mut best, &options)?;
     name_outside_changes(&mut best);
+    note_hidden(&mut best);
     Ok(best)
 }
 
@@ -3276,6 +3306,16 @@ fn explore_unguarded(
 /// they count as unknown: a round that settles them says more.
 fn name_outside_changes(e: &mut Exploration) {
     for c in &mut e.cases {
+        // They gave the same, and did something else outside on the way.
+        if let Some(what) = c.other_deeds.take() {
+            c.outside_changed = true;
+            c.difference = Some(what);
+            e.counts.same -= 1;
+            e.counts.outside_changed += 1;
+            e.counts.external += u32::from(!c.external);
+            c.external = true;
+            continue;
+        }
         if !c.outside_changed {
             continue;
         }
@@ -3286,6 +3326,37 @@ fn name_outside_changes(e: &mut Exploration) {
         e.counts.outside_changed += 1;
         e.counts.external += 1;
     }
+}
+
+/// Starts the note of [`note_hidden`].
+pub const HIDDEN_CHANGE: &str = "a stub gave the result of a function the change reaches, so what the change does there is not seen, in";
+
+/// Says which functions the change reaches a stub stood in for in cases
+/// that found no difference: what the change does there is not in them.
+fn note_hidden(e: &mut Exploration) {
+    const NAMED: usize = 3;
+    let quiet = |c: &&ExploreCase| {
+        !(c.unknown || c.output_changed || c.branch_changed || c.error_changed)
+            && !c.hidden.is_empty()
+    };
+    let hidden: BTreeSet<&str> = e
+        .cases
+        .iter()
+        .filter(quiet)
+        .flat_map(|c| c.hidden.iter().map(String::as_str))
+        .collect();
+    if hidden.is_empty() {
+        return;
+    }
+    let mut names = Vec::from_iter(hidden.iter().take(NAMED).copied()).join(", ");
+    if hidden.len() > NAMED {
+        names.push_str(&format!(", {} more", hidden.len() - NAMED));
+    }
+    let note = format!(
+        "{HIDDEN_CHANGE} {} of the cases without a difference ({names})",
+        e.cases.iter().filter(quiet).count()
+    );
+    e.notes.push(note);
 }
 
 /// The rule that leaves a case unknown when both versions returned a
@@ -3354,6 +3425,7 @@ fn call_returned_functions(
                 preferred: &[],
                 samples: None,
                 made_by: &makers,
+                changed: None,
                 answer_rest: None,
                 untyped_as_objects: false,
             };
@@ -4115,6 +4187,32 @@ fn same_unknown_reason(cases: &[ExploreCase]) -> Option<String> {
         })
 }
 
+/// Why a function whose run executes the same code in both versions is not
+/// explored.
+pub const SAME_CODE: &str = "the code it runs is the same in both versions";
+
+/// The classes of the objects `v` holds.
+fn classes_in(v: &Value, out: &mut BTreeSet<String>) {
+    match v {
+        Value::Object(o) => {
+            if out.insert(o.class.clone()) {
+                for (_, v) in o.attrs.borrow().iter() {
+                    classes_in(v, out);
+                }
+            }
+        }
+        Value::List(l) => l.borrow().iter().for_each(|v| classes_in(v, out)),
+        Value::Tuple(t) => t.iter().for_each(|v| classes_in(v, out)),
+        Value::Dict(d) => {
+            for (k, v) in d.borrow().iter() {
+                classes_in(k, out);
+                classes_in(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The function has the same source in both versions (or exists in one).
 fn unchanged(before: &dyn SimEnv, after: &dyn SimEnv, symbol: &str) -> bool {
     let text = |e: &dyn SimEnv| {
@@ -4265,6 +4363,38 @@ fn unpack_counts(def: &StmtFunctionDef, callee: &str) -> BTreeSet<usize> {
         calls.counts.extend(found);
     }
     calls.counts
+}
+
+/// Whether the class named `label` gives its objects the attribute `name`
+/// and the change is in it: a property that runs changed code, or a
+/// constant with another value.
+fn changed_in_class(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    label: &str,
+    name: &str,
+    changed: Option<&super::funcs::ChangedMembers>,
+) -> bool {
+    let (b, a) = (before.enums(), after.enums());
+    let getter = |e: &'_ EnumIndex| {
+        e.method_of_named(label, name)
+            .filter(|(_, k)| matches!(*k, "property" | "cached_property"))
+            .map(|(s, _)| s)
+    };
+    match (getter(b), getter(a)) {
+        (Some(x), Some(y)) => {
+            x != y || !unchanged(before, after, &x) || changed.is_some_and(|c| c.reaches(&x))
+        }
+        (None, None) => match (
+            class_constant(before, label, name),
+            class_constant(after, label, name),
+        ) {
+            (Some(x), Some(y)) => !x.same(&y),
+            _ => false,
+        },
+        // An attribute in one version, a property in the other.
+        _ => b.named_classes(label).next().is_some() && a.named_classes(label).next().is_some(),
+    }
 }
 
 /// An object that stands for a value from outside the analyzed code in a
@@ -4486,6 +4616,9 @@ struct ExploreOptions<'a> {
     /// one of these cases of that function (in turn) and calls what it
     /// returned with the entry's inputs (see `call_returned_functions`).
     made_by: &'a [ExploreCase],
+    /// What the change does to classes: given, the entry is explored only
+    /// if its run is not the same code in both versions.
+    changed: Option<&'a super::funcs::ChangedMembers>,
     /// Have the cases of this round that a question holds up answer it (and
     /// those after it) themselves, and keep the others: the last round.
     answer_rest: Option<&'a Exploration>,
@@ -4641,6 +4774,7 @@ fn explore_round(
         preferred,
         samples,
         made_by,
+        changed,
         answer_rest,
         untyped_as_objects,
     } = options;
@@ -5099,12 +5233,36 @@ fn explore_round(
         // `opts=None` used as `opts.verbose`: None or an object.
         let nullable = matches!(default, Some(Value::None));
         if (default.is_none() || nullable) && !modeled && !usage_typed {
+            let label = ty
+                .as_deref()
+                .map(|t| t.rsplit(['.', ':']).next().unwrap_or(t).to_owned())
+                .unwrap_or_else(|| name.clone());
+            // What the class of the parameter gives and the change is in
+            // (a property) is read from there: a made-up value for it
+            // would hide the change. A property reads attributes itself.
             let mut attrs: Vec<String> = Vec::new();
-            for (d, p) in &users {
-                for a in attribute_reads(d, p).into_iter().flatten() {
-                    if !attrs.contains(&a) {
-                        attrs.push(a);
+            let mut at = 0;
+            while at < users.len() {
+                let (d, p) = users[at].clone();
+                at += 1;
+                for a in attribute_reads(d, &p).into_iter().flatten() {
+                    if attrs.contains(&a) {
+                        continue;
                     }
+                    if ty.is_some() && changed_in_class(before, after, &label, &a, options.changed)
+                    {
+                        for env in [after, before] {
+                            let getter = env.enums().method_of_named(&label, &a);
+                            if let Some((def, _, _)) = getter.and_then(|(s, _)| env.function(&s))
+                                && let Some(me) = def.parameters.iter().next()
+                                && !users.iter().any(|(d, _)| std::ptr::eq(*d, def))
+                            {
+                                users.push((def, me.name().id.to_string()));
+                            }
+                        }
+                        continue;
+                    }
+                    attrs.push(a);
                 }
             }
             // Attributes that are called or read through are methods or
@@ -5144,10 +5302,6 @@ fn explore_round(
                     idx.push((attr.clone(), dims.len()));
                     dims.push((format!("{name}.{attr}"), "field", values));
                 }
-                let label = ty
-                    .as_deref()
-                    .map(|t| t.rsplit(['.', ':']).next().unwrap_or(t).to_owned())
-                    .unwrap_or_else(|| name.clone());
                 let presence = nullable.then(|| {
                     dims.push((
                         name.clone(),
@@ -5291,6 +5445,29 @@ fn explore_round(
         }
         values.truncate(MAX_VALUES_PER_INPUT);
         dims.push((name.clone(), "input", values));
+    }
+    // The same code gives the same results on any input: nothing to compare.
+    if let Some(changed) = changed
+        && unknown_stubs.is_empty()
+        && earlier.is_empty()
+    {
+        let mut classes: BTreeSet<String> = self_class.iter().cloned().collect();
+        classes.extend(groups.iter().map(|g| g.1.clone()));
+        for v in dims.iter().flat_map(|d| &d.2) {
+            classes_in(v, &mut classes);
+        }
+        let reason = match super::funcs::same_code(before, after, entry, &classes, changed) {
+            super::funcs::SameCode::No => None,
+            super::funcs::SameCode::Yes => Some(SAME_CODE.to_owned()),
+            super::funcs::SameCode::Unless(member) => Some(format!(
+                "{SAME_CODE}, unless it is given an object with the changed {member}"
+            )),
+        };
+        if let Some(reason) = reason {
+            let mut same = skipped(reason);
+            same.same_code = true;
+            return Ok(same);
+        }
     }
     let fns: Vec<String> = functions.into_iter().collect();
     let mut stubs: BTreeSet<String> = boundaries(before, &fns, fixed_stubs);
@@ -6255,6 +6432,7 @@ fn explore_round(
         // reason says it.
         let side_unknown =
             |r: &crate::model::SideRun| matches!(r.status, RunStatus::Unknown | RunStatus::Absent);
+        let module = after.module_of(entry).or_else(|| before.module_of(entry));
         // Both versions ran to the end, and what they use of the code
         // outside the repository surely differs.
         let outside_change = (unknown
@@ -6287,12 +6465,10 @@ fn explore_round(
             }
         })
         .flatten()
-        .map(
-            |text| match after.module_of(entry).or_else(|| before.module_of(entry)) {
-                Some(module) => super::outside::within(&text, module),
-                None => text,
-            },
-        );
+        .map(|text| match module {
+            Some(module) => super::outside::within(&text, module),
+            None => text,
+        });
         let unknown_reason = (unknown && !side_unknown(&run.before) && !side_unknown(&run.after))
             .then(|| {
                 if stub_guess {
@@ -6388,6 +6564,20 @@ fn explore_round(
             external,
             outside_changed: outside_change.is_some(),
             difference,
+            other_deeds: same
+                .then(|| run.result.other_deeds.clone())
+                .flatten()
+                .map(|text| match module {
+                    Some(module) => super::outside::within(&text, module),
+                    None => text,
+                }),
+            hidden: options.changed.map_or_else(Vec::new, |changed| {
+                used_before
+                    .union(&used_after)
+                    .filter(|f| changed.reaches(f))
+                    .cloned()
+                    .collect()
+            }),
             confidence: None,
             confidence_reason: None,
         };
@@ -6431,6 +6621,7 @@ fn explore_round(
     Ok(Exploration {
         entry: entry.to_owned(),
         skipped: None,
+        same_code: false,
         new_code: false,
         open_questions,
         ran,
@@ -7353,6 +7544,8 @@ mod tests {
             unknown_reason: None,
             external: false,
             outside_changed: false,
+            other_deeds: None,
+            hidden: Vec::new(),
             difference: None,
             confidence: None,
             confidence_reason: None,

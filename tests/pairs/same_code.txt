@@ -1,0 +1,283 @@
+A function whose run executes the same code in both versions is not run:
+docstrings, annotations and comments do not count. What it reads from
+other modules, classes, decorators and registries does.
+=== base conf.py
+LIMIT = 1
+
+
+def inc(x):
+    return x + 1
+
+
+class Settings:
+    size = 1
+
+    @property
+    def limit(self):
+        return 1
+
+
+class Amount:
+    def __init__(self, n: int):
+        self.n = n
+
+    def __add__(self, other):
+        return Amount(self.n + other + 1)
+
+
+class Door:
+    def shut(self):
+        return 1
+=== head conf.py
+LIMIT = 2
+
+
+def inc(x):
+    return x + 2
+
+
+class Settings:
+    size = 2
+
+    @property
+    def limit(self):
+        return 2
+
+
+class Amount:
+    def __init__(self, n: int):
+        self.n = n
+
+    def __add__(self, other):
+        return Amount(self.n + other + 2)
+
+
+class Door:
+    def shut(self):
+        return 2
+=== base handlers.py
+from regs import register
+
+
+@register("a")
+def handle(x):
+    return x + 1
+=== head handlers.py
+from regs import register
+
+
+@register("a")
+def handle(x):
+    return x + 2
+=== base m.py
+import conf
+from conf import Settings, inc
+from regs import HANDLERS, twice
+import handlers
+
+
+def described(x: int, y: int = 1):
+    """One."""
+    z: int = x
+    return z + y
+
+
+def caller(x: int):
+    return described(x) * 2
+
+
+class Box:
+    """One."""
+
+    def __init__(self, n: int):
+        """One."""
+        self.n = n
+
+    def plus(self, x: int):
+        return self.n + x
+
+
+def box(n: int):
+    return Box(n).plus(1)
+
+
+def constant(x: int):
+    return x > conf.LIMIT
+
+
+def local_name(x: int):
+    import conf as c
+
+    return x + described(1) > c.LIMIT
+
+
+def inner(xs: list[int]):
+    """One."""
+
+    def go(x):
+        return inc(x)
+
+    return list(map(go, xs))
+
+
+def declared(s: Settings):
+    """One."""
+    return s.limit
+
+
+def of_class(x: int):
+    """One."""
+    return x + Settings.size
+
+
+@twice
+def decorated(x: int):
+    """One."""
+    return x
+
+
+def registered(x: int):
+    """One."""
+    return HANDLERS["a"](x)
+
+
+def added(n: int):
+    """One."""
+    return (conf.Amount(n) + 1).n
+
+
+def closes(thing):
+    """One."""
+    thing.shut()
+    return 1
+=== head m.py
+import conf
+from conf import Settings, inc
+from regs import HANDLERS, twice
+import handlers
+
+
+def described(x: int, y: "int" = 1) -> int:
+    """Another text."""
+    # the first one
+    z: "int" = x
+    return z + y
+
+
+def caller(x: int):
+    return described(x) * 2
+
+
+class Box:
+    """Another text."""
+
+    def __init__(self, n: int):
+        """Another text."""
+        self.n = n
+
+    def plus(self, x: int):
+        return self.n + x
+
+
+def box(n: int):
+    return Box(n).plus(1)
+
+
+def constant(x: int):
+    return x > conf.LIMIT
+
+
+def local_name(x: int):
+    import conf as c
+
+    return x + described(1) > c.LIMIT
+
+
+def inner(xs: list[int]):
+    """Another text."""
+
+    def go(x):
+        return inc(x)
+
+    return list(map(go, xs))
+
+
+def declared(s: Settings):
+    """Another text."""
+    return s.limit
+
+
+def of_class(x: int):
+    """Another text."""
+    return x + Settings.size
+
+
+@twice
+def decorated(x: int):
+    """Another text."""
+    return x
+
+
+def registered(x: int):
+    """Another text."""
+    return HANDLERS["a"](x)
+
+
+def added(n: int):
+    """Another text."""
+    return (conf.Amount(n) + 1).n
+
+
+def closes(thing):
+    """Another text."""
+    thing.shut()
+    return 1
+=== base regs.py
+import functools
+
+HANDLERS = {}
+
+
+def twice(f):
+    @functools.wraps(f)
+    def run(*args):
+        return f(*args) * 1
+
+    return run
+
+
+def register(name):
+    def keep(f):
+        HANDLERS[name] = f
+        return f
+
+    return keep
+=== head regs.py
+import functools
+
+HANDLERS = {}
+
+
+def twice(f):
+    @functools.wraps(f)
+    def run(*args):
+        return f(*args) * 2
+
+    return run
+
+
+def register(name):
+    def keep(f):
+        HANDLERS[name] = f
+        return f
+
+    return keep
+=== expect
+m.described: same_code
+m.constant: same output_changed
+m.inner: same output_changed
+m.declared: output_changed
+m.of_class: output_changed
+m.decorated: same output_changed
+m.added: output_changed
+m.closes: same_code

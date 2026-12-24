@@ -50,6 +50,7 @@ pub fn compare(
                 status,
                 before_id: b.map(|c| c.id.clone()),
                 after_id: a.map(|c| c.id.clone()),
+                same_code: false,
             });
         }
     }

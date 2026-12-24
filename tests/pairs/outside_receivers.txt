@@ -92,6 +92,6 @@ def sig(f):
         return list(s.parameters) or None
     return None
 === expect
-pkg.m.Inc.low: same_error
+pkg.m.Inc.low: same_code
 pkg.m.R.first: same
 pkg.m.sig: same

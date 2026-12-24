@@ -1,0 +1,743 @@
+//! Whether two versions have the same code: of one function or class, and
+//! of everything a run of a function can execute.
+//!
+//! Docstrings, annotations and formatting are not executed by a call, so
+//! they do not count, as long as none of the code reads them (`f.__doc__`,
+//! `typing.get_type_hints(f)`).
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use ruff_python_ast::comparable::ComparableStmt;
+use ruff_python_ast::visitor::transformer::{self, Transformer};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::{Expr, Stmt, StmtClassDef};
+use ruff_text_size::Ranged;
+
+use super::{Cx, Name, State, class_source, find_class, name_of_module};
+use crate::languages::python::PythonSnapshot;
+use crate::languages::python::enums;
+use crate::languages::python::eval::{SimEnv, enclosing_function};
+use crate::model::{ChangedSymbol, Impact, NodeKind};
+
+/// How the source of a function or a class of the two versions compares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Code {
+    /// The same but for formatting and comments.
+    Same,
+    /// The same code: a docstring or an annotation differs.
+    Described,
+    Changed,
+}
+
+/// Leaves out of a definition what running it does not execute: docstrings,
+/// annotations of local variables and those of functions nothing decorates
+/// (a decorator may read them). An annotation that calls something stays.
+struct Executed {
+    in_class: Cell<bool>,
+}
+
+fn drop_docstring(body: &mut ruff_python_ast::Suite) {
+    if let Some(Stmt::Expr(e)) = body.first()
+        && e.value.is_string_literal_expr()
+    {
+        body.remove(0);
+    }
+}
+
+fn calls(e: &Expr) -> bool {
+    struct Calls(bool);
+    impl<'a> Visitor<'a> for Calls {
+        fn visit_expr(&mut self, e: &'a Expr) {
+            self.0 |= matches!(e, Expr::Call(_) | Expr::Named(_));
+            walk_expr(self, e);
+        }
+    }
+    let mut c = Calls(false);
+    c.visit_expr(e);
+    c.0
+}
+
+impl Transformer for Executed {
+    fn visit_stmt(&self, stmt: &mut Stmt) {
+        match stmt {
+            Stmt::FunctionDef(f) => {
+                drop_docstring(&mut f.body);
+                if f.decorator_list.is_empty() {
+                    f.returns = f.returns.take().filter(|r| calls(r));
+                    let p = f.parameters.as_mut();
+                    for a in p
+                        .posonlyargs
+                        .iter_mut()
+                        .chain(&mut p.args)
+                        .chain(&mut p.kwonlyargs)
+                        .map(|a| &mut a.parameter)
+                        .chain(p.vararg.as_deref_mut())
+                        .chain(p.kwarg.as_deref_mut())
+                    {
+                        a.annotation = a.annotation.take().filter(|r| calls(r));
+                    }
+                }
+                let outer = self.in_class.replace(false);
+                transformer::walk_stmt(self, stmt);
+                self.in_class.set(outer);
+            }
+            Stmt::ClassDef(c) => {
+                drop_docstring(&mut c.body);
+                let outer = self.in_class.replace(true);
+                transformer::walk_stmt(self, stmt);
+                self.in_class.set(outer);
+            }
+            Stmt::AnnAssign(a) if !self.in_class.get() && a.target.is_name_expr() => {
+                *a.annotation = Expr::NoneLiteral(Default::default());
+                transformer::walk_stmt(self, stmt);
+            }
+            _ => transformer::walk_stmt(self, stmt),
+        }
+    }
+}
+
+fn compare(mut b: Stmt, mut a: Stmt) -> Code {
+    if ComparableStmt::from(&b) == ComparableStmt::from(&a) {
+        return Code::Same;
+    }
+    let executed = Executed {
+        in_class: Cell::new(false),
+    };
+    executed.visit_stmt(&mut b);
+    executed.visit_stmt(&mut a);
+    if ComparableStmt::from(&b) == ComparableStmt::from(&a) {
+        Code::Described
+    } else {
+        Code::Changed
+    }
+}
+
+/// How the `def` of `symbol` compares ([`Code::Changed`] when a version has
+/// none).
+pub(crate) fn function_code(before: &dyn SimEnv, after: &dyn SimEnv, symbol: &str) -> Code {
+    let (Some((b, _, bm)), Some((a, _, am))) = (before.function(symbol), after.function(symbol))
+    else {
+        return Code::Changed;
+    };
+    if bm.text[b.range()] == am.text[a.range()] {
+        return Code::Same;
+    }
+    compare(Stmt::FunctionDef(b.clone()), Stmt::FunctionDef(a.clone()))
+}
+
+/// How the class statement `full` compares, without the bodies of its
+/// methods; `None` when it is not one in both versions.
+pub(super) fn class_code(before: &dyn SimEnv, after: &dyn SimEnv, full: &str) -> Option<Code> {
+    let (text_b, _) = class_source(before, full)?;
+    let (text_a, _) = class_source(after, full)?;
+    if text_b == text_a {
+        return Some(Code::Same);
+    }
+    let header = |class: &StmtClassDef| {
+        let mut class = class.clone();
+        for s in &mut class.body {
+            if let Stmt::FunctionDef(f) = s {
+                f.body.clear();
+            }
+        }
+        Stmt::ClassDef(class)
+    };
+    Some(compare(
+        header(class_statement(before, full)?),
+        header(class_statement(after, full)?),
+    ))
+}
+
+fn class_statement<'e>(env: &'e dyn SimEnv, full: &str) -> Option<&'e StmtClassDef> {
+    let mut end = full.len();
+    while let Some(i) = full[..end].rfind('.') {
+        if let Some(m) = env.parsed_module(&full[..i]) {
+            return find_class(&m.ast.body, &full[i + 1..]);
+        }
+        end = i;
+    }
+    None
+}
+
+/// How the own statements of a changed definition compare: a `def`, or a
+/// class or module body without the definitions in it.
+pub(crate) fn definition_code(
+    before: &PythonSnapshot,
+    after: &PythonSnapshot,
+    symbol: &str,
+    kind: NodeKind,
+) -> Code {
+    fn own(body: &[Stmt]) -> Vec<Stmt> {
+        body.iter()
+            .filter(|s| !matches!(s, Stmt::FunctionDef(_) | Stmt::ClassDef(_)))
+            .cloned()
+            .collect()
+    }
+    match kind {
+        NodeKind::Function => function_code(before, after, symbol),
+        NodeKind::Class => {
+            let of = |env: &PythonSnapshot| {
+                let mut class = class_statement(env, symbol)?.clone();
+                class.body = own(&class.body).into();
+                Some(Stmt::ClassDef(class))
+            };
+            match (of(before), of(after)) {
+                (Some(b), Some(a)) => compare(b, a),
+                _ => Code::Changed,
+            }
+        }
+        NodeKind::Module => {
+            let of = |env: &PythonSnapshot| {
+                let mut body: ruff_python_ast::Suite =
+                    own(&env.parsed_module(symbol)?.ast.body).into();
+                drop_docstring(&mut body);
+                Some(body)
+            };
+            let (Some(b), Some(a)) = (of(before), of(after)) else {
+                return Code::Changed;
+            };
+            if b.len() == a.len()
+                && b.into_iter()
+                    .zip(a)
+                    .all(|(b, a)| compare(b, a) != Code::Changed)
+            {
+                Code::Described
+            } else {
+                Code::Changed
+            }
+        }
+        _ => Code::Changed,
+    }
+}
+
+/// Whether product code of the snapshot may read docstrings, annotations or
+/// the source of functions.
+pub(crate) fn reads_descriptions(snap: &PythonSnapshot) -> bool {
+    snap.modules.iter().any(|(name, m)| {
+        INTROSPECTION.iter().any(|w| m.text.contains(w))
+            && !crate::simulation::explore::is_test_or_example(name)
+            && {
+                let mut reads = Reads {
+                    everything: true,
+                    ..Reads::default()
+                };
+                reads.visit_body(&m.ast.body);
+                reads.introspects
+            }
+    })
+}
+
+/// What code reads by name.
+#[derive(Default)]
+pub(super) struct Reads<'a> {
+    /// Names with the attributes read through them (`config.limits.MAX`).
+    pub(super) chains: BTreeSet<Vec<&'a str>>,
+    /// Attributes read of what other expressions give (`make().x`).
+    pub(super) loose: BTreeSet<&'a str>,
+    /// Names the function binds itself, except by an import.
+    pub(super) bound: BTreeSet<&'a str>,
+    /// Names it declares `global`.
+    pub(super) globals: BTreeSet<&'a str>,
+    /// `import` statements in the function.
+    pub(super) imports: Vec<&'a Stmt>,
+    /// Functions and classes defined in it.
+    pub(super) functions: Vec<&'a str>,
+    pub(super) classes: Vec<&'a StmtClassDef>,
+    /// It may read docstrings, annotations or the source of functions.
+    pub(super) introspects: bool,
+    /// It may reach any name of a module (`globals()`, `eval(...)`).
+    pub(super) dynamic: bool,
+    /// Visit the bodies of functions defined in the code too.
+    everything: bool,
+}
+
+/// Attributes and functions that give what a definition says besides its
+/// code.
+const INTROSPECTION: &[&str] = &[
+    "__doc__",
+    "__annotations__",
+    "__annotate__",
+    "__signature__",
+    "__wrapped__",
+    "getdoc",
+    "getcomments",
+    "getsource",
+    "getsourcelines",
+    "getfullargspec",
+    "getargspec",
+    "get_annotations",
+    "get_type_hints",
+    "signature",
+];
+
+const DYNAMIC: &[&str] = &[
+    "globals",
+    "eval",
+    "exec",
+    "__import__",
+    "import_module",
+    "__globals__",
+    "__code__",
+];
+
+impl<'a> Reads<'a> {
+    fn word(&mut self, name: &str) {
+        self.introspects |= INTROSPECTION.contains(&name);
+        self.dynamic |= DYNAMIC.contains(&name);
+    }
+
+    /// The names an annotation holds, also in a string (`"Order | None"`).
+    fn annotation(&mut self, e: &'a Expr) {
+        if let Expr::StringLiteral(s) = e {
+            self.chains.extend(
+                s.value
+                    .to_str()
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+                    .filter(|w| !w.is_empty())
+                    .map(|w| w.split('.').collect()),
+            );
+        } else {
+            self.visit_expr(e);
+        }
+    }
+
+    pub(super) fn parameters(&mut self, p: &'a ruff_python_ast::Parameters) {
+        for a in p {
+            self.bound.insert(a.name().as_str());
+        }
+    }
+}
+
+impl<'a> Visitor<'a> for Reads<'a> {
+    fn visit_expr(&mut self, e: &'a Expr) {
+        match e {
+            Expr::Attribute(_) => {
+                let mut parts = Vec::new();
+                let mut at = e;
+                while let Expr::Attribute(a) = at {
+                    self.word(a.attr.as_str());
+                    parts.push(a.attr.as_str());
+                    at = a.value.as_ref();
+                }
+                if let Expr::Name(n) = at {
+                    parts.push(n.id.as_str());
+                    parts.reverse();
+                    self.word(n.id.as_str());
+                    self.chains.insert(parts);
+                } else {
+                    self.loose.extend(parts);
+                    self.visit_expr(at);
+                }
+            }
+            Expr::Name(n) => {
+                if n.ctx.is_load() {
+                    self.word(n.id.as_str());
+                    self.chains.insert(vec![n.id.as_str()]);
+                } else {
+                    self.bound.insert(n.id.as_str());
+                }
+            }
+            Expr::StringLiteral(s) => {
+                let text = s.value.to_str();
+                if text.len() < 20 {
+                    self.word(text);
+                }
+            }
+            _ => walk_expr(self, e),
+        }
+    }
+
+    fn visit_stmt(&mut self, s: &'a Stmt) {
+        match s {
+            _ if self.everything => walk_stmt(self, s),
+            Stmt::FunctionDef(f) => {
+                self.bound.insert(f.name.as_str());
+                self.functions.push(f.name.as_str());
+                for d in &f.decorator_list {
+                    self.visit_expr(&d.expression);
+                }
+                for d in f.parameters.iter().filter_map(|p| p.default()) {
+                    self.visit_expr(d);
+                }
+            }
+            Stmt::ClassDef(c) => {
+                self.bound.insert(c.name.as_str());
+                self.classes.push(c);
+                for d in &c.decorator_list {
+                    self.visit_expr(&d.expression);
+                }
+                if let Some(args) = &c.arguments {
+                    self.visit_arguments(args);
+                }
+                for s in &c.body {
+                    if !matches!(s, Stmt::FunctionDef(_)) {
+                        self.visit_stmt(s);
+                    }
+                }
+            }
+            Stmt::Import(_) | Stmt::ImportFrom(_) => self.imports.push(s),
+            Stmt::Global(g) => {
+                for n in &g.names {
+                    self.chains.insert(vec![n.as_str()]);
+                    self.globals.insert(n.as_str());
+                }
+            }
+            _ => walk_stmt(self, s),
+        }
+    }
+}
+
+impl<'c> Cx<'c> {
+    /// What the names `reads` holds stand for in `module`: the functions to
+    /// check go to `todo`; `Err` names one that may differ. `decorator`:
+    /// the names of a decorator, where an object from outside the analyzed
+    /// code (`app` in `@app.get("/")`) runs no code of ours.
+    pub(super) fn check_reads(
+        &mut self,
+        env: &dyn SimEnv,
+        module: &str,
+        reads: &Reads<'_>,
+        decorator: bool,
+        todo: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let package = env
+            .parsed_module(module)
+            .is_some_and(|m| m.path.ends_with("__init__.py"));
+        let local: BTreeMap<String, String> = reads
+            .imports
+            .iter()
+            .flat_map(|s| enums::import_aliases(module, package, s))
+            .collect();
+        let index = env.enums();
+        for chain in &reads.chains {
+            let (root, rest) = (chain[0], &chain[1..]);
+            let full = match local.get(root) {
+                Some(target) => index.resolve_dotted(target.clone()),
+                // `global x`: the module's name, bound here or not.
+                None if reads.bound.contains(root) && !reads.globals.contains(root) => continue,
+                None => match name_of_module(env, module, root) {
+                    Some(full) => full,
+                    None => continue,
+                },
+            };
+            let mut full = full;
+            let mut rest = rest.iter();
+            // Through modules of the code to the name in the last one.
+            while index.modules.contains(&full) {
+                let Some(next) = rest.next() else {
+                    break;
+                };
+                full = index.resolve_dotted(format!("{full}.{next}"));
+            }
+            if index.modules.contains(&full) {
+                // The module itself is used (`getattr(handlers, name)`).
+                if !self.module_unchanged(&full) {
+                    return Err(full);
+                }
+                continue;
+            }
+            match self.module_name(&full) {
+                Name::Function => todo.push(full),
+                Name::Ok => {}
+                Name::Unsafe if decorator && self.made_outside(env, &full) => {}
+                Name::Unsafe => return Err(full),
+            }
+        }
+        Ok(())
+    }
+
+    fn module_unchanged(&self, name: &str) -> bool {
+        match (
+            self.before.parsed_module(name),
+            self.after.parsed_module(name),
+        ) {
+            (Some(b), Some(a)) => b.text == a.text,
+            _ => false,
+        }
+    }
+
+    /// Notes the attributes the function `symbol` reads of objects.
+    pub(super) fn members_read(
+        &mut self,
+        env: &dyn SimEnv,
+        symbol: &str,
+        module: &str,
+        reads: &Reads<'_>,
+    ) {
+        let this = env
+            .is_method(symbol)
+            .then(|| {
+                let (def, _, _) = env.function(symbol)?;
+                let first = def.parameters.iter().next()?.name().as_str();
+                Some((first, symbol.rsplit_once('.')?.0))
+            })
+            .flatten();
+        for chain in &reads.chains {
+            let mut rest = &chain[1..];
+            if let Some((name, class)) = this
+                && name == chain[0]
+                && let Some((first, more)) = rest.split_first()
+            {
+                self.members
+                    .insert((Some(class.to_owned()), (*first).to_owned()));
+                rest = more;
+            } else if !reads.bound.contains(chain[0])
+                && env.enums().resolve(module, &[chain[0]]).is_some()
+            {
+                // Of a module, a class or an object of the module: checked
+                // by name (`check_reads`), at least the first one.
+                rest = rest.get(1..).unwrap_or_default();
+            }
+            self.members
+                .extend(rest.iter().map(|a| (None, (*a).to_owned())));
+        }
+        self.members
+            .extend(reads.loose.iter().map(|a| (None, (*a).to_owned())));
+    }
+
+    /// A module-level object of a class outside the analyzed code.
+    fn made_outside(&self, env: &dyn SimEnv, full: &str) -> bool {
+        let e = env.enums();
+        e.module_objects.get(full).is_some_and(|o| {
+            !e.records.contains_key(&o.class)
+                && !e.classes.contains_key(&o.class)
+                && env.function(&o.class).is_none()
+                && class_source(env, &o.class).is_none()
+        })
+    }
+
+    /// Whether code of the import outside its statement changes the
+    /// attributes of `class` in the same way in both versions.
+    pub(super) fn same_import_changes(&self, class: &str) -> bool {
+        let (b, a) = (self.before.enums(), self.after.enums());
+        let of = |e: &enums::EnumIndex| -> Vec<(String, String)> {
+            let from = format!("{class}.");
+            e.class_changed
+                .range(from.clone()..)
+                .take_while(|(k, _)| k.starts_with(&from))
+                .map(|(k, c)| (k.clone(), c.digest.clone()))
+                .collect()
+        };
+        of(b) == of(a)
+    }
+
+    /// Whether the classes of the analyzed code that the parameters of
+    /// `entry` and the results of the functions it runs are declared to be
+    /// of are the same in both versions.
+    fn declared_same(&mut self, entry: &str) -> bool {
+        let mut declared: BTreeSet<String> = BTreeSet::new();
+        for env in [self.before, self.after] {
+            for f in std::iter::once(entry).chain(self.checked.iter().map(String::as_str)) {
+                let (Some((def, _, _)), Some(module)) = (env.function(f), env.module_of(f)) else {
+                    continue;
+                };
+                let mut reads = Reads::default();
+                if f == entry {
+                    for p in &def.parameters {
+                        if let Some(a) = p.annotation() {
+                            reads.annotation(a);
+                        }
+                    }
+                }
+                if let Some(r) = &def.returns {
+                    reads.annotation(r);
+                }
+                declared.extend(
+                    reads
+                        .chains
+                        .iter()
+                        .filter_map(|c| env.enums().resolve(module, c)),
+                );
+            }
+        }
+        declared.iter().all(|c| self.objects_same(c))
+    }
+
+    /// Whether an object of `class` behaves the same in both versions
+    /// (a class outside the analyzed code does).
+    fn objects_same(&mut self, class: &str) -> bool {
+        let (b, a) = (self.before.enums(), self.after.enums());
+        if b.records.contains_key(class) || a.records.contains_key(class) {
+            return self.class_unchanged(class);
+        }
+        if b.classes.contains_key(class) || a.classes.contains_key(class) {
+            return self.enum_unchanged(class);
+        }
+        match self.plain_class_unchanged(class) {
+            Some(same) => same,
+            None => {
+                class_source(self.before, class).is_none()
+                    && class_source(self.after, class).is_none()
+            }
+        }
+    }
+}
+
+/// Whether a run of `entry` executes the same code in both versions, so
+/// that no input can tell them apart.
+pub enum SameCode {
+    No,
+    /// On any input.
+    Yes,
+    /// Unless an input holds an object with this changed member of a class
+    /// (`close` of `m.Client`), which the code may reach by its name.
+    Unless(String),
+}
+
+/// See [`SameCode`]. `classes` are those of the objects the inputs to run
+/// it on hold.
+pub fn same_code(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    entry: &str,
+    classes: &BTreeSet<String>,
+    changed: &ChangedMembers,
+) -> SameCode {
+    let none = State::default();
+    let mut cx = Cx::new(before, after, (&none, &none));
+    let mut entries = vec![entry.to_owned()];
+    // A function inside another one reads what that one computed.
+    while let Some(outer) = enclosing_function(after, &entries[entries.len() - 1]) {
+        entries.push(outer);
+    }
+    let owner = [before, after]
+        .iter()
+        .any(|e| e.is_method(entry))
+        .then(|| entry.rsplit_once('.').map(|(class, _)| class.to_owned()))
+        .flatten();
+    if !entries.iter().all(|f| cx.code_unchanged(f))
+        || !owner
+            .iter()
+            .chain(classes)
+            .filter(|c| !c.starts_with('<'))
+            .all(|c| cx.objects_same(c))
+        || !cx.declared_same(entry)
+        || cx.dynamic
+    {
+        return SameCode::No;
+    }
+    if let Some((name, class)) = &changed.implicit {
+        return SameCode::Unless(format!("`{name}` of {class}"));
+    }
+    cx.members
+        .iter()
+        .find_map(|(class, name)| changed.owner(before, after, class.as_deref(), name))
+        .map_or(SameCode::Yes, SameCode::Unless)
+}
+
+/// The members of classes the change adds, removes or changes: an object
+/// whose class is not known may have them.
+#[derive(Default)]
+pub struct ChangedMembers {
+    /// The classes, by the name of the member.
+    by_name: BTreeMap<String, BTreeSet<String>>,
+    /// A special method among them that an operator or a statement calls,
+    /// and its class.
+    implicit: Option<(String, String)>,
+    /// The changed functions and all that call them.
+    reached: BTreeSet<String>,
+}
+
+/// Special methods that run only where the class itself is named, or when
+/// the object is copied or goes away.
+const EXPLICIT: &[&str] = &[
+    "__init__",
+    "__new__",
+    "__post_init__",
+    "__init_subclass__",
+    "__class_getitem__",
+    "__del__",
+    "__reduce__",
+    "__getstate__",
+    "__setstate__",
+];
+
+impl ChangedMembers {
+    pub fn new(
+        changed: &[ChangedSymbol],
+        impacts: &[Impact],
+        before: &PythonSnapshot,
+        after: &PythonSnapshot,
+    ) -> ChangedMembers {
+        let mut out = ChangedMembers::default();
+        for (c, i) in changed.iter().zip(impacts).filter(|(c, _)| !c.same_code) {
+            out.reached.insert(c.symbol.clone());
+            out.reached
+                .extend(i.callers.iter().map(|c| c.symbol.clone()));
+        }
+        let mut add = |class: &str, name: &str| {
+            let name = name.split('#').next().unwrap_or(name);
+            if name.starts_with("__") && name.ends_with("__") {
+                if out.implicit.is_none() && !EXPLICIT.contains(&name) {
+                    out.implicit = Some((name.to_owned(), class.to_owned()));
+                }
+            } else {
+                out.by_name
+                    .entry(name.to_owned())
+                    .or_default()
+                    .insert(class.to_owned());
+            }
+        };
+        for c in changed
+            .iter()
+            .filter(|c| !c.same_code && !crate::simulation::explore::is_test_or_example(&c.symbol))
+        {
+            match c.kind {
+                NodeKind::Function => {
+                    if let Some((owner, name)) = c.symbol.rsplit_once('.')
+                        && [before, after].iter().any(|e| e.is_method(&c.symbol))
+                    {
+                        add(owner, name);
+                    }
+                }
+                NodeKind::Class => {
+                    for env in [before, after] {
+                        let Some(class) = class_statement(env, &c.symbol) else {
+                            continue;
+                        };
+                        let mut reads = Reads::default();
+                        for s in &class.body {
+                            if !matches!(s, Stmt::FunctionDef(_)) {
+                                reads.visit_stmt(s);
+                            }
+                        }
+                        for n in reads.bound {
+                            add(&c.symbol, n);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Whether the change is in the function or in what it calls.
+    pub fn reaches(&self, function: &str) -> bool {
+        self.reached.contains(function)
+    }
+
+    /// The one of them that `name` read of an object of `class` (`None`: of
+    /// any) may be.
+    fn owner(
+        &self,
+        before: &dyn SimEnv,
+        after: &dyn SimEnv,
+        class: Option<&str>,
+        name: &str,
+    ) -> Option<String> {
+        let owners = self.by_name.get(name)?;
+        let derives = |a: &str, b: &str| {
+            [before, after].iter().any(|e| {
+                e.enums()
+                    .record_def(a)
+                    .is_none_or(|r| r.bases.iter().any(|x| x == b))
+            })
+        };
+        owners
+            .iter()
+            .find(|o| class.is_none_or(|c| *o == c || derives(o, c) || derives(c, o)))
+            .map(|o| format!("`{name}` of {o}"))
+    }
+}

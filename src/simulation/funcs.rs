@@ -14,9 +14,15 @@ use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::Ranged;
 
 use super::outside;
-use crate::languages::python::eval::SimEnv;
+
+mod code;
+
+use crate::languages::python::eval::{SimEnv, bound_in_module};
 use crate::languages::python::value::{self, FuncVal, Value};
 use crate::model::NodeKind;
+pub(crate) use code::{
+    ChangedMembers, Code, SameCode, definition_code, function_code, reads_descriptions, same_code,
+};
 
 /// What a run left in the module-level names and class attributes it read
 /// or set, by full symbol (`None`: not known).
@@ -108,6 +114,65 @@ pub fn same_outside_accesses(
         (_, Some(v)) => more("only after the change", v),
     }
 }
+
+/// What one of the runs that gave the same did outside the analyzed code
+/// and the other did not: a call whose result nothing used (`requests.post`
+/// with another body), or one a stub gave the result of. `None`: nothing,
+/// or it is not known. `log` as in [`same_outside_accesses`]; `stubbed`
+/// are the calls stubs answered: the function and the call as shown.
+pub fn other_deeds(
+    (log_b, stubbed_b): (Option<&[Value]>, &[(String, String)]),
+    (log_a, stubbed_a): (Option<&[Value]>, &[(String, String)]),
+    own: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let calls = |log: &[Value]| -> Vec<String> {
+        log.iter()
+            .filter(|v| outside_name(v).is_some() && changes_outside(v))
+            .filter_map(|v| match v {
+                Value::Object(o) => Some(value::placeholder_label(&o.class).to_owned()),
+                _ => None,
+            })
+            // Attributes and items read are no deeds.
+            .filter(|n| outside::ends_in_call(n))
+            .filter(|n| !LOGGERS.iter().any(|l| n.starts_with(l)))
+            .collect()
+    };
+    if let (Some(b), Some(a)) = (log_b, log_a)
+        && let Some(text) = outside::calls_differ(&calls(b), &calls(a))
+    {
+        return Some(text);
+    }
+    let of = |stubbed: &[(String, String)], own_ones: bool| -> Vec<String> {
+        stubbed
+            .iter()
+            .filter(|(callee, shown)| {
+                own(callee) == own_ones && !shown.is_empty() && call_changes_outside(callee)
+            })
+            .map(|(_, shown)| shown.clone())
+            .collect()
+    };
+    let (b, a) = (of(stubbed_b, false), of(stubbed_a, false));
+    if let Some(text) = outside::calls_differ(&b, &a) {
+        return Some(text);
+    }
+    // A function of the analyzed code whose run stopped: only one that
+    // both runs call as often tells something by its arguments.
+    let (b, a) = (of(stubbed_b, true), of(stubbed_a, true));
+    let head = |n: &str| n.split('(').next().unwrap_or(n).to_owned();
+    let names: BTreeSet<String> = b.iter().map(|n| head(n)).collect();
+    names.iter().find_map(|f| {
+        let of =
+            |v: &[String]| -> Vec<String> { v.iter().filter(|n| head(n) == *f).cloned().collect() };
+        let (b, a) = (of(&b), of(&a));
+        (b.len() == a.len())
+            .then(|| outside::calls_differ(&b, &a))
+            .flatten()
+    })
+}
+
+/// Loggers from outside the standard library: what the versions log is not
+/// compared, as with `logging`.
+const LOGGERS: &[&str] = &["loguru.", "structlog.", "logbook."];
 
 /// How much of a run's outside log concerns the outside values `result`
 /// holds: up to the last entry that gave one of them, one they were read
@@ -220,6 +285,7 @@ const PURE: &[&str] = &[
     "hashlib.",
     "base64.",
     "binascii.",
+    "zlib.",
     "pathlib.Path",
     "pathlib.PurePath",
     "pathlib.PurePosixPath",
@@ -415,15 +481,30 @@ fn changes_outside(v: &Value) -> bool {
     };
     let module_function = !head.contains(['(', ')', '[', '#']);
     if module_function {
-        return !PURE.iter().any(|p| {
-            head.strip_prefix(p)
-                .is_some_and(|rest| (p.ends_with('.') && !rest.contains('.')) || rest.is_empty())
-        });
+        return call_changes_outside(head);
     }
     let Some((receiver, method)) = head.rsplit_once('.') else {
         return true;
     };
     !(READING.contains(&method) || (DATA_READING.contains(&method) && plain_data(receiver)))
+}
+
+/// The same for a function of a module, given its name.
+fn call_changes_outside(function: &str) -> bool {
+    !PURE.iter().any(|p| {
+        function
+            .strip_prefix(p)
+            .is_some_and(|rest| (p.ends_with('.') && !rest.contains('.')) || rest.is_empty())
+    })
+}
+
+/// The full name `name` has as one of the names of `module`. `None`: the
+/// module has none (a builtin).
+fn name_of_module(env: &dyn SimEnv, module: &str, name: &str) -> Option<String> {
+    env.enums().resolve(module, &[name]).or_else(|| {
+        // Bound in a way the index does not follow, as in a branch.
+        bound_in_module(env, module, name).then(|| format!("{module}.{name}"))
+    })
 }
 
 impl<'a> Cx<'a> {
@@ -439,6 +520,10 @@ impl<'a> Cx<'a> {
             pairs: HashSet::default(),
             cause: None,
             outside: None,
+            described: false,
+            introspects: false,
+            dynamic: false,
+            members: BTreeSet::new(),
         }
     }
 }
@@ -465,6 +550,15 @@ struct Cx<'a> {
     /// The first outside values found surely made in different ways (see
     /// [`Unproven::outside`]).
     outside: Option<String>,
+    /// Code found the same but for a docstring or an annotation, and code
+    /// that may read one: both at once are not the same.
+    described: bool,
+    introspects: bool,
+    /// Code that may reach any name of its module (`globals()`).
+    dynamic: bool,
+    /// Attributes the code reads of objects, with the class of the object
+    /// where it is the receiver of a method.
+    members: BTreeSet<(Option<String>, String)>,
 }
 
 /// The address of a shared value that holds others.
@@ -1021,7 +1115,7 @@ impl Cx<'_> {
                 if names.1.contains(n) || local.1.contains(n) {
                     continue;
                 }
-                let Some(full) = env.enums().resolve(&module, &[n.as_str()]) else {
+                let Some(full) = name_of_module(env, &module, n) else {
                     continue;
                 };
                 let ok = match self.module_name(&full) {
@@ -1076,20 +1170,36 @@ impl Cx<'_> {
                 self.cause.clone_from(why);
                 return false;
             }
-            if !unchanged_text(self.before, self.after, &s) {
-                self.cause = Some(format!("{s} changed"));
-                return false;
+            match function_code(self.before, self.after, &s) {
+                Code::Same => {}
+                Code::Described => self.described = true,
+                Code::Changed => {
+                    self.cause = Some(format!("{s} changed"));
+                    return false;
+                }
             }
             for (side, env) in [self.before, self.after].into_iter().enumerate() {
                 let Some((def, _, _)) = env.function(&s) else {
                     return false;
                 };
                 let module = env.module_of(&s).unwrap_or_default().to_owned();
-                let mut names = Names::default();
-                for p in def.parameters.iter() {
-                    names.1.insert(p.name().to_string());
+                let mut reads = code::Reads::default();
+                reads.parameters(&def.parameters);
+                reads.visit_body(&def.body);
+                for d in def.parameters.iter().filter_map(|p| p.default()) {
+                    reads.visit_expr(d);
                 }
-                names.visit_body(&def.body);
+                let mut decorators = code::Reads::default();
+                for d in &def.decorator_list {
+                    decorators.visit_expr(&d.expression);
+                }
+                self.members_read(env, &s, &module, &reads);
+                self.introspects |= reads.introspects;
+                self.dynamic |= reads.dynamic;
+                if self.described && self.introspects {
+                    self.cause = Some(format!("a docstring or an annotation {s} may read changed"));
+                    return false;
+                }
                 let receiver = receivers
                     .filter(|_| s == symbol)
                     .map(|(b, a)| if side == 0 { b } else { a })
@@ -1121,7 +1231,7 @@ impl Cx<'_> {
                         continue;
                     }
                     let local_callee = is_identifier(&n.label)
-                        && (names.1.contains(&n.label)
+                        && (reads.bound.contains(n.label.as_str())
                             || env.enums().resolve(&module, &[n.label.as_str()]).is_none());
                     if local_callee {
                         continue;
@@ -1145,23 +1255,28 @@ impl Cx<'_> {
                         }
                     }
                 }
-                for n in names.0 {
-                    if names.1.contains(&n) {
-                        continue;
+                // What functions and classes defined in it run.
+                todo.extend(
+                    reads
+                        .functions
+                        .iter()
+                        .map(|f| format!("{s}.{f}"))
+                        .chain(reads.classes.iter().flat_map(|c| {
+                            c.body.iter().filter_map(|m| {
+                                let m = m.as_function_def_stmt()?;
+                                Some(format!("{s}.{}.{}", c.name, m.name))
+                            })
+                        }))
+                        .filter(|f| env.function(f).is_some()),
+                );
+                let checked = self
+                    .check_reads(env, &module, &reads, false, &mut todo)
+                    .and_then(|()| self.check_reads(env, &module, &decorators, true, &mut todo));
+                if let Err(full) = checked {
+                    if self.cause.is_none() {
+                        self.cause = Some(format!("{s} reads {full}, which may differ"));
                     }
-                    let Some(full) = env.enums().resolve(&module, &[n.as_str()]) else {
-                        continue;
-                    };
-                    match self.module_name(&full) {
-                        Name::Function => todo.push(full),
-                        Name::Ok => {}
-                        Name::Unsafe => {
-                            if self.cause.is_none() {
-                                self.cause = Some(format!("{s} reads {full}, which may differ"));
-                            }
-                            return false;
-                        }
-                    }
+                    return false;
                 }
             }
         }
@@ -1304,7 +1419,7 @@ impl Cx<'_> {
             let mut names = Names::default();
             names.visit_expr(parsed.expr());
             let ok = names.0.iter().filter(|n| !names.1.contains(*n)).all(|n| {
-                let Some(name) = self.before.enums().resolve(module, &[n.as_str()]) else {
+                let Some(name) = name_of_module(self.before, module, n) else {
                     return true;
                 };
                 match self.module_name(&name) {
@@ -1409,8 +1524,8 @@ impl Cx<'_> {
     /// is the same and everything its body reads is unchanged. `None` when
     /// `full` is not a class statement in both versions.
     fn plain_class_unchanged(&mut self, full: &str) -> Option<bool> {
-        let (tb, module) = class_source(self.before, full)?;
-        let (ta, _) = class_source(self.after, full)?;
+        let (_, module) = class_source(self.before, full)?;
+        let code = code::class_code(self.before, self.after, full)?;
         if let Some(why) = self.classes_failed.get(full) {
             self.cause.clone_from(why);
             return Some(false);
@@ -1418,7 +1533,8 @@ impl Cx<'_> {
         if !self.classes.insert(full.to_owned()) {
             return Some(true);
         }
-        let same = if tb == ta {
+        self.described |= code == Code::Described;
+        let same = if code != Code::Changed && self.same_import_changes(full) {
             self.class_body_unchanged(full, &module)
         } else {
             self.cause = Some(format!("the class {full} changed"));
@@ -1509,7 +1625,7 @@ impl Cx<'_> {
             if names.1.contains(&n) {
                 continue;
             }
-            let Some(name) = self.before.enums().resolve(module, &[n.as_str()]) else {
+            let Some(name) = name_of_module(self.before, module, &n) else {
                 continue;
             };
             let ok = match self.module_name(&name) {
@@ -1572,7 +1688,11 @@ impl Cx<'_> {
             self.cause = Some(format!("the class {class} is not one the run follows"));
             return false;
         };
-        if !same_definition(self.before, self.after, class) {
+        if !same_definition(self.before, self.after, class)
+            || !std::iter::once(class)
+                .chain(rb.bases.iter().map(String::as_str))
+                .all(|c| self.same_import_changes(c))
+        {
             self.cause = Some(format!("the class {class} changed"));
             return false;
         }
@@ -1709,18 +1829,6 @@ fn outside_attribute_call(label: &str, this: &str, obj: &value::Object) -> bool 
         && obj.attrs.borrow().iter().any(|(k, v)| {
             k == attr && matches!(v, Value::Object(o) if value::is_external(&o.class))
         })
-}
-
-/// The same `def` source in both versions.
-fn unchanged_text(before: &dyn SimEnv, after: &dyn SimEnv, symbol: &str) -> bool {
-    let text = |e: &dyn SimEnv| {
-        e.function(symbol)
-            .map(|(d, _, m)| m.text[d.range()].to_owned())
-    };
-    match (text(before), text(after)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
 }
 
 /// The source of the class statement `full` and its module.

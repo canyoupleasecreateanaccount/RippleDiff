@@ -187,6 +187,10 @@
           },
           "after_id": {
             "$ref": "#/$defs/optional_id"
+          },
+          "same_code": {
+            "description": "Only docstrings or annotations differ, and none of the analyzed code reads those: what runs is the same in both versions.",
+            "type": "boolean"
           }
         }
       }
@@ -1305,6 +1309,10 @@
               "null"
             ]
           },
+          "same_code": {
+            "description": "Skipped because everything a call of the entry runs is the same code in both versions (docstrings, annotations nothing reads and formatting aside), so no input can tell them apart. skipped says it, and names a changed member of a class when an object of that class given as an input would be an exception.",
+            "type": "boolean"
+          },
           "new_code": {
             "description": "The entry is new in this change: each case runs the new version alone, so nothing is compared; counts.same are cases that return a value and counts.same_error cases that raise.",
             "type": "boolean"
@@ -1363,7 +1371,7 @@
             ],
             "properties": {
               "same": {
-                "description": "Cases with equal returned values and no branch change.",
+                "description": "Cases with equal returned values, no branch change and no known difference in what the versions do outside the repository.",
                 "type": "integer",
                 "minimum": 0
               },
@@ -1389,7 +1397,7 @@
                 "minimum": 0
               },
               "outside_changed": {
-                "description": "Cases in which the versions use code outside the analyzed repository differently (outside_changed of a case).",
+                "description": "Cases in which the versions use code outside the analyzed repository, or a function whose result a stub gives, differently (outside_changed of a case).",
                 "type": "integer",
                 "minimum": 0
               },
@@ -1524,7 +1532,7 @@
                   "type": "boolean"
                 },
                 "outside_changed": {
-                  "description": "Both versions ran to the end and use code outside the analyzed repository differently: another call, other arguments, or a decision about another outside value (difference says which). What they give depends on that code, so nothing else is said about the case.",
+                  "description": "Both versions ran to the end and use code outside the analyzed repository, or a function whose result a stub gives, differently: another call, other arguments, or a decision about another outside value (difference says which). What they give or do there depends on that code, so nothing else is said about the case.",
                   "type": "boolean"
                 },
                 "difference": {

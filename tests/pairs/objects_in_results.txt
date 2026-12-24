@@ -238,8 +238,8 @@ app.again: output_changed
 app.caller: same output_changed
 app.coro_result: same
 app.gen_diff: output_changed
-app.make: same
+app.make: same_code
 app.save: same output_changed
-app.show: same
+app.show: same_code
 app.sig: same
 app.table_same: same

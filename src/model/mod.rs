@@ -272,6 +272,10 @@ pub struct ChangedSymbol {
     pub status: ChangeStatus,
     pub before_id: Option<String>,
     pub after_id: Option<String>,
+    /// Only a docstring or an annotation differs, and none of the analyzed
+    /// code reads those: what runs is the same in both versions.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub same_code: bool,
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -758,6 +762,10 @@ pub struct ResultComparison {
     /// see `ExploreCase::outside_changed`).
     #[serde(skip)]
     pub outside_change: Option<String>,
+    /// What the versions did differently outside the repository although
+    /// they gave the same (not serialized, see `ExploreCase::outside_changed`).
+    #[serde(skip)]
+    pub other_deeds: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -865,9 +873,10 @@ pub struct ExploreCase {
     /// under the assumptions listed in docs/SIMULATION.md.
     pub external: bool,
     /// Both versions ran to the end and use code outside the analyzed
-    /// repository differently: another call, other arguments, or a decision
-    /// about another outside value (`difference` says which). What they
-    /// give depends on that code, so nothing else is said about the case.
+    /// repository, or a function whose result a stub gives, differently:
+    /// another call, other arguments, or a decision about another outside
+    /// value (`difference` says which). What they give or do there depends
+    /// on that code, so nothing else is said about the case.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub outside_changed: bool,
     /// What differs when the returned values are equal but the case still
@@ -876,6 +885,13 @@ pub struct ExploreCase {
     /// outside code differently (`outside_changed`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub difference: Option<String>,
+    /// The same outcome, after the versions did something else outside: the
+    /// case becomes `outside_changed` once the rounds are over.
+    #[serde(skip)]
+    pub other_deeds: Option<String>,
+    /// Functions the change reaches that a stub stood in for.
+    #[serde(skip)]
+    pub hidden: Vec<String>,
     /// How far a changed output or error can be trusted, for cases that
     /// have one (docs/SIMULATION.md, "Confidence of a finding").
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -941,6 +957,10 @@ pub struct Exploration {
     pub entry: String,
     /// Why the entry was not explored (for example a parameter of an unsupported type).
     pub skipped: Option<String>,
+    /// Skipped because everything a call of the entry runs is the same code
+    /// in both versions: no input can tell them apart.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub same_code: bool,
     /// The entry is new in this change: each case runs the new version
     /// alone, since there is no old one, so nothing is compared. `same`
     /// counts the cases that return a value and `same_error` those that
@@ -974,6 +994,7 @@ impl Exploration {
         Self {
             entry: entry.to_owned(),
             skipped: Some(reason),
+            same_code: false,
             new_code: false,
             open_questions: false,
             ran: Vec::new(),

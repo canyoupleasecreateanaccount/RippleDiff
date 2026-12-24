@@ -18,6 +18,8 @@ mod funcs;
 mod guard;
 mod outside;
 
+pub(crate) use funcs::ChangedMembers;
+
 use crate::fast::HashMap;
 use crate::languages::python::watch::Tracked;
 use std::collections::{BTreeMap, BTreeSet};
@@ -664,6 +666,9 @@ struct SideOutcome {
     external_log: Option<Vec<Value>>,
     /// See [`eval::RunResult::unlogged_calls`].
     unlogged_calls: bool,
+    /// The calls stubs gave the results of: the function and the call as
+    /// shown (see [`eval::StubCall::shown`]).
+    stubbed: Vec<(String, String)>,
     /// The dicts, lists, sets and objects given as inputs, as the run left
     /// them (`None`: what is in one is not known).
     args_after: Vec<(String, Option<Value>)>,
@@ -677,6 +682,14 @@ struct SideOutcome {
 }
 
 impl SideOutcome {
+    /// The values the run got from outside; `None` when not all of them, or
+    /// not all calls, are known.
+    fn outside_log(&self) -> Option<&[Value]> {
+        self.external_log
+            .as_deref()
+            .filter(|_| !self.unlogged_calls)
+    }
+
     /// The outcome of a side whose run (or the comparison of its values)
     /// could not be finished: unknown, with nothing recorded.
     fn unknown(reason: String) -> Self {
@@ -702,6 +715,7 @@ impl SideOutcome {
             result: Some(Ok(None)),
             external_log: None,
             unlogged_calls: false,
+            stubbed: Vec::new(),
             args_after: Vec::new(),
             built_before: Vec::new(),
             module_state: Default::default(),
@@ -790,6 +804,7 @@ fn run_side_unguarded(
             result: None,
             external_log: None,
             unlogged_calls: false,
+            stubbed: Vec::new(),
             args_after: Vec::new(),
             built_before: Vec::new(),
             module_state: Default::default(),
@@ -1173,6 +1188,11 @@ fn run_side_unguarded(
         result: Some(raw_result),
         external_log: out.external_log,
         unlogged_calls: out.unlogged_calls,
+        stubbed: out
+            .stub_calls
+            .into_iter()
+            .map(|c| (c.callee, c.shown))
+            .collect(),
         args_after,
         built_before,
         module_state,
@@ -2062,6 +2082,16 @@ fn paired(
             "limits": {"max_depth": spec.limits.max_depth, "max_steps": spec.limits.max_steps},
         }))?)
     };
+    // Runs that gave the same: what they did outside on the way.
+    let other_deeds = (rc == Comparison3::Same && !alone)
+        .then(|| {
+            funcs::other_deeds(
+                (b.outside_log(), &b.stubbed),
+                (a.outside_log(), &a.stubbed),
+                |f| before.function(f).is_some() || after.function(f).is_some(),
+            )
+        })
+        .flatten();
     // Where only one version raises: the calls the other made.
     let lone = match (&b.result, &a.result) {
         (Some(Ok(_)), Some(Err(_))) => Some((&b, &a, true)),
@@ -2090,6 +2120,7 @@ fn paired(
             status_changed: rs,
             not_comparable,
             outside_change,
+            other_deeds,
         },
         comparisons,
         assumptions,
@@ -2244,6 +2275,40 @@ pub fn template(
     }
     out.insert("stubs".into(), serde_json::to_value(stubs)?);
     Ok(serde_json::Value::Object(out))
+}
+
+/// Marks the changed definitions that differ only in docstrings and
+/// annotations, unless some of the analyzed code reads those.
+pub fn mark_same_code(
+    changed: &mut [crate::model::ChangedSymbol],
+    before: &crate::languages::python::PythonSnapshot,
+    after: &crate::languages::python::PythonSnapshot,
+) {
+    let mut found: Vec<usize> = Vec::new();
+    for (i, c) in changed.iter().enumerate() {
+        if c.status == crate::model::ChangeStatus::Modified
+            && funcs::definition_code(before, after, &c.symbol, c.kind) != funcs::Code::Changed
+        {
+            found.push(i);
+        }
+    }
+    if found.is_empty() || [before, after].iter().any(|s| funcs::reads_descriptions(s)) {
+        return;
+    }
+    for i in found {
+        changed[i].same_code = true;
+    }
+}
+
+/// What the change touches (see
+/// [`explore::explore_with_inputs`]).
+pub(crate) fn changed_members(
+    changed: &[crate::model::ChangedSymbol],
+    impacts: &[crate::model::Impact],
+    before: &crate::languages::python::PythonSnapshot,
+    after: &crate::languages::python::PythonSnapshot,
+) -> ChangedMembers {
+    funcs::ChangedMembers::new(changed, impacts, before, after)
 }
 
 #[cfg(all(test, panic = "unwind"))]

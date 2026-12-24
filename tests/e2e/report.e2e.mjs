@@ -175,11 +175,17 @@ async function waitDone(page) {
   const { ctx, page, blocked, errors } = await open(setsHtml);
   // Several sets: the report opens on the overview.
   const rows = page.locator('[data-testid="change-sets"] tbody tr');
-  assert.equal(await rows.count(), 2);
+  assert.equal(await rows.count(), 3);
   const overview = await page.textContent('[data-testid="change-sets"]');
   assert.match(overview, /m\.price and 1 more/);
   assert.match(overview, /m\.tax/);
   assert.match(overview, /1 run/);
+  // A changed docstring: marked, and the function is not run.
+  await page.click('[data-testid="change-sets"] >> text=m.told');
+  await page.waitForSelector('[data-testid="same-code"]');
+  assert.match(await page.textContent('[data-testid="explore-summary"]'), /1 not run: the code they run is the same.*0 skipped/);
+  await page.goBack();
+  await page.waitForSelector('[data-testid="change-sets"]');
   // Open the tax set: only its change and its scenario are on the page.
   await page.click('[data-testid="change-sets"] >> text=m.tax');
   await page.waitForSelector('[data-testid="changed"]');

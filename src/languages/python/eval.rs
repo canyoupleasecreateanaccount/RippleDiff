@@ -92,6 +92,97 @@ pub struct SharedLookups {
     /// What the bodies of functions say, by symbol and place.
     bodies: RwLock<HashMap<String, HashMap<u32, std::sync::Arc<BodyFacts>>>>,
     names: RwLock<HashMap<String, String>>,
+    /// Whether objects of a class have their own value of an attribute the
+    /// class gives one too, by class and attribute (see `class_constant`).
+    own_values: RwLock<HashMap<String, bool>>,
+}
+
+/// The constant the class named `label` gives its objects for `name`.
+/// `None`: it gives none, or the objects have a value of their own, a field
+/// or an attribute a method sets, for which that of the class is a default.
+pub fn class_constant(env: &dyn SimEnv, label: &str, name: &str) -> Option<Value> {
+    let index = env.enums();
+    let v = index.attr_of_named(label, name)?;
+    let find = || {
+        index.named_classes(label).any(|class| {
+            let line = index.line_of(class).unwrap_or_default();
+            let outside = line.iter().any(|c| index.body_of(c).is_none());
+            line.iter().any(|c| {
+                index.body_of(c).is_some_and(|r| r.has_field(name, outside))
+                    || index
+                        .symbols_in(c)
+                        .iter()
+                        .filter_map(|m| env.function(m))
+                        .any(|(def, _, _)| sets_attribute(def, name))
+            })
+        })
+    };
+    let Some(known) = env.lookups().map(|l| &l.own_values) else {
+        return (!find()).then_some(v);
+    };
+    let key = format!("{label}.{name}");
+    let own = known.read().ok().and_then(|k| k.get(&key).copied());
+    let own = own.unwrap_or_else(|| {
+        let own = find();
+        if let Ok(mut known) = known.write() {
+            known.insert(key, own);
+        }
+        own
+    });
+    (!own).then_some(v)
+}
+
+/// Whether `module` binds `name` when it is imported, also in a branch or
+/// a block; true when it may bind any name.
+pub fn bound_in_module(env: &dyn SimEnv, module: &str, name: &str) -> bool {
+    let Some(parsed) = env.parsed_module(module) else {
+        return false;
+    };
+    let binds = |names: &Option<std::sync::Arc<HashSet<String>>>| {
+        names.as_ref().is_none_or(|n| n.contains(name))
+    };
+    let Some(shared) = env.module_bindings() else {
+        return binds(&module_bindings(parsed).map(std::sync::Arc::new));
+    };
+    let mut known = shared.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(names) = known.get(&parsed.path) {
+        return binds(names);
+    }
+    let names = module_bindings(parsed).map(std::sync::Arc::new);
+    let found = binds(&names);
+    known.insert(parsed.path.clone(), names);
+    found
+}
+
+/// Whether a method assigns to the attribute `name` of its object.
+fn sets_attribute(def: &ast::StmtFunctionDef, name: &str) -> bool {
+    use ruff_python_ast::visitor::{Visitor, walk_expr};
+    struct Sets<'a> {
+        own: Option<&'a str>,
+        name: &'a str,
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for Sets<'a> {
+        fn visit_expr(&mut self, e: &'a Expr) {
+            if let Expr::Attribute(a) = e
+                && a.ctx.is_store()
+                && a.attr.as_str() == self.name
+                && let Expr::Name(n) = a.value.as_ref()
+                && Some(n.id.as_str()) == self.own
+            {
+                self.found = true;
+            }
+            walk_expr(self, e);
+        }
+    }
+    let first = def.parameters.iter().next();
+    let mut sets = Sets {
+        own: first.map(|p| p.name().as_str()),
+        name,
+        found: false,
+    };
+    sets.visit_body(&def.body);
+    sets.found
 }
 
 /// Paths of the nodes of one function, by their range and the kind asked.
@@ -264,6 +355,9 @@ pub struct StubCall {
     pub callsite: String,
     pub callee: String,
     pub args: Vec<Val>,
+    /// The call as the run made it (`requests.post('u', timeout=1)#1`);
+    /// empty for a value the run only reads (the clock, `sys.argv`).
+    pub shown: String,
 }
 
 pub enum Abort {
@@ -514,6 +608,9 @@ pub struct Interp<'s> {
     /// where `lazy` is a class), by function: Python decorates once, so
     /// the object keeps its state for the whole run.
     decorated_objects: HashMap<String, Value>,
+    /// The module-level functions the run set attributes on (`f.calls = 0`):
+    /// a read of the name gives the same object.
+    marked: HashMap<String, Value>,
     /// Short names of the classes with a base class outside the analyzed
     /// code (built on first use).
     outside_based: Option<HashSet<String>>,
@@ -974,20 +1071,51 @@ impl<'s> Interp<'s> {
     /// The method `name` resolves to on the analyzed class(es) whose name
     /// is `label`, when they all agree (`None` for no such class).
     fn synthesized_method(&self, label: &str, name: &str) -> Option<String> {
-        let enums = self.snap.enums();
-        let mut found: Option<String> = None;
-        for class in enums
-            .records
-            .keys()
-            .filter(|c| c.rsplit('.').next() == Some(label))
-        {
-            let symbol = enums.find_method(class, name)?.0;
-            if found.as_ref().is_some_and(|f| *f != symbol) {
-                return None;
-            }
-            found = Some(symbol);
+        self.snap
+            .enums()
+            .method_of_named(label, name)
+            .map(|(symbol, _)| symbol)
+    }
+
+    /// What an input made up for a parameter (`s: Settings`) gives for an
+    /// attribute it was not given: a property of the class runs on it, a
+    /// constant of the class is read from there. `None`: neither.
+    fn given_by_class(
+        &mut self,
+        obj: &Value,
+        o: &value::Object,
+        name: &str,
+        depth: usize,
+    ) -> R<Option<Val>> {
+        let label = value::synthesized_label(&o.class);
+        let index = self.snap.enums();
+        let Some((symbol, kind)) = index.method_of_named(label, name) else {
+            return Ok(class_constant(self.snap, label, name).map(Some));
+        };
+        let cached = kind == "cached_property";
+        if !cached && kind != "property" {
+            return Ok(None);
         }
-        found
+        if let Some(v) = self.stubs.get(&symbol) {
+            self.stub_used(name, &symbol, &[], &[]);
+            return Ok(Some(Some(v.deep_copy())));
+        }
+        let r = match cached {
+            true => self.cached_property(o, name, &symbol, obj, depth),
+            false => self.invoke(
+                &symbol,
+                Binding::Call {
+                    args: vec![Some(obj.clone())],
+                    kwargs: Vec::new(),
+                },
+                depth + 1,
+            ),
+        };
+        // Not settled on this object: a place a stub can fill.
+        if matches!(r, Ok(None) | Err(Abort::Budget(_))) && !self.unknown_calls.contains(&symbol) {
+            self.unknown_calls.push(symbol);
+        }
+        r.map(Some)
     }
 
     /// What `o.method(...)` gives when `o` came from outside the analyzed
@@ -1541,7 +1669,7 @@ impl<'s> Interp<'s> {
             "__file__" => Value::str(&format!("/checkout/{}", m.path.trim_start_matches("./"))),
             _ => match m.ast.body.first() {
                 Some(Stmt::Expr(e)) => match e.value.as_ref() {
-                    Expr::StringLiteral(s) => Value::str(s.value.to_str()),
+                    Expr::StringLiteral(s) => value::docstring(s.value.to_str())?,
                     _ => Value::None,
                 },
                 _ => Value::None,
@@ -1581,6 +1709,9 @@ impl<'s> Interp<'s> {
         {
             return Ok(Some(Some(Value::Class(full.into()))));
         }
+        if let Some(v) = self.marked.get(full) {
+            return Ok(Some(Some(v.clone())));
+        }
         if qualified && self.snap.function(full).is_some() && !self.snap.is_method(full) {
             return Ok(Some(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
                 symbol: full.to_owned(),
@@ -1603,11 +1734,7 @@ impl<'s> Interp<'s> {
             }
             return Ok(Some(match self.stubs.get(full) {
                 Some(v) => {
-                    self.stub_used(StubCall {
-                        callsite: full.to_owned(),
-                        callee: full.to_owned(),
-                        args: Vec::new(),
-                    });
+                    self.stub_read(full, full);
                     let v = Some(v.deep_copy());
                     self.module_state.insert(full.to_owned(), v.clone());
                     v
@@ -2869,6 +2996,7 @@ impl<'s> Interp<'s> {
             unlogged_calls: false,
             inherited: HashMap::default(),
             decorated_objects: HashMap::default(),
+            marked: HashMap::default(),
             outside_based: None,
             external_log_full: false,
             ids: Vec::new(),
@@ -3483,28 +3611,7 @@ impl<'s> Interp<'s> {
         }
         // The arguments are part of where the value came from: the same
         // call with other arguments gives another value.
-        let show = |v: &Val| match v {
-            Some(v) => v.to_string(),
-            None => value::UNKNOWN_ARGUMENT.to_owned(),
-        };
-        let mut parts: Vec<String> = args.iter().map(show).collect();
-        parts.extend(kwargs.iter().map(|(k, v)| match k.as_str() {
-            SPREAD => format!("**{}", show(v)),
-            _ => format!("{k}={}", show(v)),
-        }));
-        let mut text = parts.join(", ");
-        if text.len() > 48 {
-            let hash = fnv(&text);
-            let unknown = if text.contains(value::UNKNOWN_ARGUMENT) {
-                value::UNKNOWN_ARGUMENT
-            } else {
-                ""
-            };
-            let short = format!("{unknown}...{:08x}", hash as u32);
-            value::keep_long_text(&short, &text);
-            text = short;
-        }
-        let suffix = format!("({text})#{n}");
+        let suffix = format!("({})#{n}", arguments_text(args, kwargs));
         let (Some(origin), Some(asked)) = (
             value::grown_label(shown, &suffix),
             value::grown_label(name, &format!("()#{n}")),
@@ -5172,9 +5279,39 @@ impl<'s> Interp<'s> {
     }
 
     /// A stub's value taken in place of an outside call.
-    fn stub_used(&mut self, call: StubCall) {
+    fn stub_used(&mut self, callsite: &str, callee: &str, args: &[Val], kwargs: &[(String, Val)]) {
         self.assumed();
-        self.stub_calls.push(call);
+        let n = 1 + self
+            .stub_calls
+            .iter()
+            .filter(|c| c.callee == callee)
+            .count();
+        let shown = format!(
+            "{}({})#{n}",
+            callee.strip_prefix("<builtin>.").unwrap_or(callee),
+            arguments_text(args, kwargs)
+        );
+        self.stub_calls.push(StubCall {
+            callsite: callsite.to_owned(),
+            callee: callee.to_owned(),
+            args: args
+                .iter()
+                .chain(kwargs.iter().map(|(_, v)| v))
+                .cloned()
+                .collect(),
+            shown,
+        });
+    }
+
+    /// The same for a value the run only reads.
+    fn stub_read(&mut self, place: &str, name: &str) {
+        self.assumed();
+        self.stub_calls.push(StubCall {
+            callsite: place.to_owned(),
+            callee: name.to_owned(),
+            args: Vec::new(),
+            shown: String::new(),
+        });
     }
 
     /// The run takes a value given for something outside the analyzed
@@ -6874,8 +7011,7 @@ impl<'s> Interp<'s> {
     }
 
     /// `__doc__` of a class of the analyzed code: its docstring, `None` when
-    /// the class itself has none. One of more lines is a value of its own,
-    /// the same while the text is (Python 3.13 strips its indentation).
+    /// the class itself has none.
     fn doc_of_class(&mut self, class: &str) -> Option<Val> {
         let rec = self.snap.enums().record_def(class)?;
         if rec.kind != super::enums::RecordKind::Plain || !rec.class_decorators.is_empty() {
@@ -6896,15 +7032,13 @@ impl<'s> Interp<'s> {
             Some(Stmt::Expr(e)) if let Expr::StringLiteral(s) = &*e.value => s.value.to_str(),
             _ => return Some(Some(Value::None)),
         };
-        if !text.contains('\n') {
-            return Some(Some(Value::str(text)));
-        }
-        Some(self.environment_name(&format!("{class}.__doc__"), text))
+        Some(match value::docstring(text) {
+            Some(d) => Some(d),
+            None => self.environment_name(&format!("{class}.__doc__"), text),
+        })
     }
 
-    /// `__doc__` of a function value, when it is known: a docstring of one
-    /// line or `None`. Python 3.13 strips the indentation of the other
-    /// lines, so a longer one depends on the version.
+    /// `__doc__` of a function value, when it is known.
     pub(super) fn doc_of(&self, v: &Value) -> Option<Value> {
         let Value::Func(fv) = v else {
             return None;
@@ -6927,10 +7061,7 @@ impl<'s> Interp<'s> {
         let (def, _, _) = self.snap.function(&fv.symbol)?;
         match def.body.first() {
             Some(Stmt::Expr(e)) => match &*e.value {
-                Expr::StringLiteral(s) => {
-                    let text = s.value.to_str();
-                    (!text.contains('\n')).then(|| Value::str(text))
-                }
+                Expr::StringLiteral(s) => value::docstring(s.value.to_str()),
                 _ => Some(Value::None),
             },
             _ => Some(Value::None),
@@ -9167,6 +9298,20 @@ impl<'s> Interp<'s> {
                         self.store_class_attr(c, at.attr.id.as_str(), v?);
                         continue;
                     }
+                    // `f.__doc__ += NOTE`, `config.count += 1`.
+                    if let Some(Value::Func(_) | Value::Module(_)) = &owner
+                        && dotted(&at.value).is_some()
+                    {
+                        let old = self.eval(f, &s.target, depth)?;
+                        let rhs = self.eval(f, &s.value, depth);
+                        let v = rhs.and_then(|r| self.inplace(s.op, old, r, depth));
+                        let label = f.module.text[s.target.range()].to_owned();
+                        self.record(f, id, NodeKind::Expression, label, &v, Provenance::Computed);
+                        if let Some(ctl) = self.assign(f, &s.target, v?, depth)? {
+                            return Ok(ctl);
+                        }
+                        continue;
+                    }
                     let Some(Value::Object(o)) = owner else {
                         return Ok(Ctl::Blocked("augmented assignment to an attribute of an unknown or non-object value".into()));
                     };
@@ -11261,6 +11406,11 @@ impl<'s> Interp<'s> {
                         }
                         return Ok(v);
                     }
+                    if value::is_synthesized(&o.class)
+                        && let Some(v) = self.given_by_class(&obj, o, attr, depth)?
+                    {
+                        return Ok(v);
+                    }
                     // An object synthesized by exploration has only the
                     // attributes the explored function reads.
                     // An object whose class is not known (an input built
@@ -12392,6 +12542,14 @@ impl<'s> Interp<'s> {
                     // `func.flag = value` (decorators mark functions).
                     (Some(Value::Func(fv)), Some(v)) => {
                         fv.set_attr(a.attr.id.as_str(), v);
+                        if !fv.raw
+                            && fv.bound.is_none()
+                            && fv.captured.is_empty()
+                            && fv.lambda.is_none()
+                            && fv.partial.is_empty()
+                        {
+                            self.marked.insert(fv.symbol.clone(), Value::Func(fv));
+                        }
                         Ok(None)
                     }
                     (Some(other), Some(_)) if has_dict(&other) => {
@@ -14020,6 +14178,9 @@ impl<'s> Interp<'s> {
     /// A module-level name as a value: a function, a class, or a builtin type.
     fn name_value(&self, f: &Frame<'s>, name: &str) -> Val {
         if let Some(full) = self.resolve_in(f, &[name]) {
+            if let Some(v) = self.marked.get(&full) {
+                return Some(v.clone());
+            }
             if self.snap.function(&full).is_some() && !self.snap.is_method(&full) {
                 return Some(Value::Func(std::rc::Rc::new(value::FuncVal {
                     symbol: full,
@@ -15621,6 +15782,11 @@ impl<'s> Interp<'s> {
                 }
                 if let Some(why) = o.reason_of(name) {
                     return Ok(Some(self.unknown_attr(name, &why)));
+                }
+                if value::is_synthesized(&o.class)
+                    && let Some(v) = self.given_by_class(obj, o, name, depth)?
+                {
+                    return Ok(Some(v));
                 }
                 if let Some(got) = stdlib::url_result_attr(o, name) {
                     return Ok(Some(match got? {
@@ -21608,13 +21774,7 @@ impl<'s> Interp<'s> {
             if let Some(symbol) = found
                 && let Some(v) = self.stubs.get(&symbol)
             {
-                let mut all = args.clone();
-                all.extend(kwargs.iter().map(|(_, v)| v.clone()));
-                self.stub_used(StubCall {
-                    callsite: id.to_owned(),
-                    callee: symbol,
-                    args: all,
-                });
+                self.stub_used(id, &symbol, &args, &kwargs);
                 return Ok(Some(v.deep_copy()));
             }
             if let Some(r) = self.member_call(m, method, &args, &kwargs, depth)? {
@@ -22017,11 +22177,7 @@ impl<'s> Interp<'s> {
             if CLOCK_CALLS.contains(&name.as_str()) {
                 return match self.stubs.get(&name) {
                     Some(v) => {
-                        self.stub_used(StubCall {
-                            callsite: id.to_owned(),
-                            callee: name.clone(),
-                            args: Vec::new(),
-                        });
+                        self.stub_read(id, &name);
                         Ok(Some(v.deep_copy()))
                     }
                     None => {
@@ -22082,11 +22238,7 @@ impl<'s> Interp<'s> {
                             ));
                         }
                     };
-                    self.stub_used(StubCall {
-                        callsite: id.to_owned(),
-                        callee: "os.getcwd".into(),
-                        args: Vec::new(),
-                    });
+                    self.stub_read(id, "os.getcwd");
                     format!("{cwd}/{p}")
                 };
                 return stdlib::posix_path("normpath", &[Value::str(&path)]).map(Some);
@@ -22271,13 +22423,7 @@ impl<'s> Interp<'s> {
             if let Some((symbol, _)) = &found
                 && let Some(v) = self.stubs.get(symbol)
             {
-                let mut all_args = args.clone();
-                all_args.extend(kwargs.iter().map(|(_, v)| v.clone()));
-                self.stub_used(StubCall {
-                    callsite: id.to_owned(),
-                    callee: symbol.clone(),
-                    args: all_args,
-                });
+                self.stub_used(id, symbol, &args, &kwargs);
                 return Ok(Some(v.deep_copy()));
             }
             return match found {
@@ -22688,13 +22834,7 @@ impl<'s> Interp<'s> {
                 return Ok(self.external_on(o, &format!(".{method}"), &args, &kwargs));
             };
             if let Some(v) = self.stubs.get(&t.symbol) {
-                let mut all_args = args;
-                all_args.extend(kwargs.into_iter().map(|(_, v)| v));
-                self.stub_used(StubCall {
-                    callsite: id.to_owned(),
-                    callee: t.symbol,
-                    args: all_args,
-                });
+                self.stub_used(id, &t.symbol, &args, &kwargs);
                 return Ok(Some(v.deep_copy()));
             }
             let mut all = match t.kind.as_str() {
@@ -22747,13 +22887,7 @@ impl<'s> Interp<'s> {
             }
         };
         if let Some(v) = self.stubs.get(&callee) {
-            let mut all_args = args.clone();
-            all_args.extend(kwargs.iter().map(|(_, v)| v.clone()));
-            self.stub_used(StubCall {
-                callsite: id.to_owned(),
-                callee: callee.clone(),
-                args: all_args,
-            });
+            self.stub_used(id, &callee, &args, &kwargs);
             return Ok(Some(v.deep_copy()));
         }
         // `object()`: a fresh object known only by its identity (a local
@@ -26461,6 +26595,31 @@ fn is_derived_reason(reason: &str) -> bool {
         || reason.starts_with("not reached")
         || reason.contains("stopped before finishing")
         || reason.starts_with("no value for parameter")
+}
+
+/// The arguments of a call in the name of what it gives.
+fn arguments_text(args: &[Val], kwargs: &[(String, Val)]) -> String {
+    let show = |v: &Val| match v {
+        Some(v) => v.to_string(),
+        None => value::UNKNOWN_ARGUMENT.to_owned(),
+    };
+    let mut parts: Vec<String> = args.iter().map(show).collect();
+    parts.extend(kwargs.iter().map(|(k, v)| match k.as_str() {
+        SPREAD => format!("**{}", show(v)),
+        _ => format!("{k}={}", show(v)),
+    }));
+    let text = parts.join(", ");
+    if text.len() <= 48 {
+        return text;
+    }
+    let unknown = if text.contains(value::UNKNOWN_ARGUMENT) {
+        value::UNKNOWN_ARGUMENT
+    } else {
+        ""
+    };
+    let short = format!("{unknown}...{:08x}", fnv(&text) as u32);
+    value::keep_long_text(&short, &text);
+    short
 }
 
 /// Methods that change their receiver.

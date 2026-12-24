@@ -15,6 +15,7 @@ use crate::model::{
     AnalysisReport, CaseResult, ChangeStatus, ComparisonMode, Confidence, ExploreCase, NodeKind,
     RunStatus, SnapshotGraph, TypedValue,
 };
+use crate::simulation::explore::HIDDEN_CHANGE;
 
 /// Most functions with differences listed.
 const MAX_ENTRIES: usize = 12;
@@ -515,7 +516,31 @@ Answer briefly: one line per finding, then the bugs.\n"
         }
         let _ = writeln!(out);
     }
-    let skipped = report.explorations.len() - explored.len();
+    let hidden: Vec<_> = explored
+        .iter()
+        .filter_map(|e| Some((e, e.notes.iter().find(|n| n.starts_with(HIDDEN_CHANGE))?)))
+        .collect();
+    if !hidden.is_empty() {
+        let _ = writeln!(
+            out,
+            "In these functions a case without a difference does not clear the change: check what the named functions do now.\n"
+        );
+        for (e, note) in hidden.iter().take(MAX_QUIET) {
+            let _ = writeln!(out, "- {}: {note}", code(&e.entry));
+        }
+        if hidden.len() > MAX_QUIET {
+            let _ = writeln!(out, "- and {} more", hidden.len() - MAX_QUIET);
+        }
+        let _ = writeln!(out);
+    }
+    let same = report.explorations.iter().filter(|e| e.same_code).count();
+    if same > 0 {
+        let _ = writeln!(
+            out,
+            "{same} function(s) were not run because the code they run is the same in both versions.\n"
+        );
+    }
+    let skipped = report.explorations.len() - explored.len() - same;
     if skipped > 0 {
         let _ = writeln!(
             out,

@@ -710,6 +710,46 @@ pub struct FuncVal {
 /// followed, and it may have set any of them.
 pub const FUNC_ATTRS_UNKNOWN: &str = "(attributes)";
 
+/// The docstring Python 3.13 makes of the text in the source: tabs become
+/// spaces, and the indentation all lines after the first share goes.
+/// `None` for one too long for a value.
+pub fn docstring(text: &str) -> Option<Value> {
+    let mut plain = String::with_capacity(text.len());
+    let mut column = 0;
+    for c in text.chars() {
+        match c {
+            '\t' => {
+                let n = 8 - column % 8;
+                plain.extend(std::iter::repeat_n(' ', n));
+                column += n;
+            }
+            _ => {
+                plain.push(c);
+                column = if matches!(c, '\n' | '\r') {
+                    0
+                } else {
+                    column + 1
+                };
+            }
+        }
+    }
+    let (first, rest) = match plain.split_once('\n') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (plain.as_str(), None),
+    };
+    let mut out = first.trim_start_matches(' ').to_owned();
+    if let Some(rest) = rest {
+        let indent = |l: &str| l.len() - l.trim_start_matches(' ').len();
+        let margin = rest.split('\n').filter(|l| indent(l) < l.len());
+        let margin = margin.map(indent).min().unwrap_or(0);
+        for l in rest.split('\n') {
+            out.push('\n');
+            out.push_str(&l[margin.min(indent(l))..]);
+        }
+    }
+    (out.len() <= MAX_STR_LEN).then(|| Value::str(&out))
+}
+
 impl FuncVal {
     /// Whether code the simulation could not follow may have set
     /// attributes on the function.

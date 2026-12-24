@@ -8,6 +8,8 @@ import { check, editorValue, specToJson } from './values.js';
 // `ripplediff analyze --explore` are shown until the reviewer reruns.
 
 const MAX_ROWS = 200;
+// Starts the note about stubs that stand in for functions the change reaches (src/simulation/explore.rs).
+const HIDDEN_CHANGE = 'a stub gave the result of a function the change reaches';
 const CASE_LIMITS = [64, 256, 1024];
 const FLAGS = [
   ['changed', 'any change'],
@@ -182,6 +184,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
 
   const rows = [...results.values()];
   const skippedCount = rows.filter((ex) => ex.skipped).length;
+  const sameCodeCount = rows.filter((ex) => ex.same_code).length;
   const withChanges = rows.filter((ex) => !ex.new_code && ex.cases.some(changedCase));
   const current = selected && results.get(selected);
   const shown = current
@@ -216,7 +219,8 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
             numbers the code compares against and their neighbours (10 → 9, 10, 11), strings it compares against, defaults, Enum members, None for Optional.</li>
           <li>Calls the simulator cannot run (network, files, missing objects) become stubs: Explore tries a few return values
             for them: values the function returns literally, values of its return annotation, then None and boundary numbers.
-            A stub is never placed on a function the change edits, so it cannot hide the change.</li>
+            A stub is never placed on a function the change edits. When it stands in for one that calls such a function,
+            the function’s “Cases” cell says so: what the change does there is not seen.</li>
           <li>Each input and stub is a dimension. When there are more combinations than the case limit,
             Explore uses a deterministic sample within the budget. “64 of 2400” means 64 cases out of 2400 combinations. Raise
             “Cases per function” to run more.</li>
@@ -229,7 +233,8 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
           <p role="status" data-testid="explore-summary">
             {withChanges.length} of {rows.length - skippedCount} explored function(s) behaved differently for at least one case
             {embedded.size > 0 && results === embedded ? ' (results from the CLI run)' : ''}.
-            {' '}{skippedCount} skipped.
+            {sameCodeCount > 0 && ` ${sameCodeCount} not run: the code they run is the same in both versions.`}
+            {' '}{skippedCount - sameCodeCount} skipped.
           </p>
           <table className="rd-table" data-testid="explore-table">
             <thead>
@@ -242,7 +247,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                   <td title={ex.entry}>{shortSymbol(ex.entry)}</td>
                   {ex.skipped ? (
                     <td colSpan={9} className="rd-muted">
-                      skipped: {ex.skipped}
+                      {ex.same_code ? 'not run' : 'skipped'}: {ex.skipped}
                       {(ex.notes || []).map((n) => <div key={n} data-testid="explore-note">{n}</div>)}
                     </td>
                   ) : ex.new_code ? (
@@ -255,6 +260,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                     <>
                       <td title={[ex.combinations > ex.cases.length ? `${ex.cases.length} sampled cases out of ${ex.combinations} combinations of the input and stub values` : 'every combination was run', ...(ex.notes || [])].join('\n')}>
                         {ex.cases.length}{ex.combinations > ex.cases.length ? ` of ${ex.combinations}` : ''}
+                        {(ex.notes || []).filter((n) => n.startsWith(HIDDEN_CHANGE)).map((n) => <div key={n} className="rd-muted" data-testid="explore-hidden">{n}</div>)}
                       </td>
                       <td>{sameCount(ex)}</td>
                       <td className={ex.counts.output_changed ? 'rd-hot' : ''}>{ex.counts.output_changed}</td>
@@ -312,7 +318,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                     {c.outside_changed && (
                       <span
                         className="rd-badge b-branch"
-                        title="Both versions ran to the end and use code outside the analyzed repository differently. What they give depends on that code, so it is not compared."
+                        title="Both versions ran to the end and use code outside the analyzed repository, or a function whose result a stub gives, differently. What they give or do there depends on that code, so it is not compared."
                         data-testid="explore-outside-badge"
                       >
                         outside code used differently

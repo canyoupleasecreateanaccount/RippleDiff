@@ -71,11 +71,6 @@ complete report still leaves out (changelog, 0.9.0):
 
 ## From the work on UNKNOWN cases
 
-- When a case is given the value an outside call returns (a stub), a change
-  of what the versions pass to that call is not noticed: `level("u",
-  timeout=1)` and `level("u", timeout=2)` get the same made-up value, and
-  the case counts as the same. The call is changed code the reader sees in
-  the diff, but the case should say `outside_changed`.
 - Read wrongly: `@enum.member` on a function and `NAME =
   functools.partial(...)` in the body of an Enum (3.13: not a member); a
   mapping pattern (`case {"kind": k}`) on an object whose class is
@@ -198,14 +193,11 @@ Left:
   loaded machine can end a function's rounds earlier: codex-autoresearch's
   `status` had 39 changed cases in one run and 10 in another of the same
   build. `--explore-seconds 0` gives the same results on every run.
-- Arguments of a stubbed call are not compared: a stub gives both versions
-  the same value whatever they pass. Princess-connection-farm's
-  `Jiaohuan.goto_menu` now calls `self.goto(HuodongMenu, ...)` instead of
-  `self.goto(HuodongMapBase, ...)` and every case is the same; the 0.8.0
-  build called it a branch change only because the module's constants
-  built more objects at import. A call whose arguments differ between the
-  versions, and whose result the function returns or drops, is a change
-  of what the function does.
+- Arguments of a stubbed call of the analyzed code are not compared (those
+  of a call of outside code are): a stub gives both versions the same value
+  whatever they pass. Princess-connection-farm's `Jiaohuan.goto_menu` now
+  calls `self.goto(HuodongMenu, ...)` instead of
+  `self.goto(HuodongMapBase, ...)` and every case is the same.
 
 ## From the full rerun after 0.8.0
 

@@ -628,6 +628,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         }
         changed.retain(|c| &c.symbol == symbol);
     }
+    simulation::mark_same_code(&mut changed, &before, &after);
+    let changed = changed;
     let ids = |side: fn(&crate::model::ChangedSymbol) -> &Option<String>| -> Vec<String> {
         changed.iter().filter_map(|c| side(c).clone()).collect()
     };
@@ -676,6 +678,10 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             };
             let of = |snap: &python::PythonSnapshot, present: bool, side: Side| {
                 present.then(|| {
+                    // A new docstring changes no value.
+                    if c.same_code {
+                        return Vec::new();
+                    }
                     let mut seeds = snap.flow.returns_of(&c.symbol);
                     seeds.extend(
                         aligned
@@ -815,6 +821,14 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     }
     let call_changes = diff::call_changes(&before.graph, &after.graph);
     let changed_symbols: BTreeSet<String> = changed.iter().map(|c| c.symbol.clone()).collect();
+    // Without those that run the same code: nothing goes out from them.
+    let (live, live_impacts): (Vec<model::ChangedSymbol>, Vec<model::Impact>) = changed
+        .iter()
+        .zip(&impacts)
+        .filter(|(c, _)| !c.same_code)
+        .map(|(c, i)| (c.clone(), i.clone()))
+        .unzip();
+    let live_symbols: BTreeSet<&str> = live.iter().map(|c| c.symbol.as_str()).collect();
     // Value flow that is not fully modeled matters where the changed values
     // go: a construct the flow does not model (a loop without a fixpoint, an
     // unsupported statement or target) in a changed function or one the
@@ -842,7 +856,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 });
                 if gap
                     && !simulation::explore::is_test_or_example(function)
-                    && (changed_symbols.contains(function) || reached.contains(function))
+                    && (live_symbols.contains(function.as_str()) || reached.contains(function))
                 {
                     flow_affecting.insert(function);
                 } else {
@@ -939,11 +953,11 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let flow_followed = {
         let is_function =
             |f: &str| before.flow.functions.contains(f) || after.flow.functions.contains(f);
-        let reach: BTreeSet<&str> = changed_symbols
+        let reach: BTreeSet<&str> = reached_before
             .iter()
-            .chain(&reached_before)
             .chain(&reached_after)
             .map(String::as_str)
+            .chain(live_symbols.iter().copied())
             .chain(written_in.iter().copied())
             .chain(flow_affecting.iter().copied())
             .filter(|f| is_function(f) && !simulation::explore::is_test_or_example(f))
@@ -958,8 +972,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         }
     };
     let coverage = completeness::Coverage::new(
-        &changed,
-        &impacts,
+        &live,
+        &live_impacts,
         (&before, &before_snap),
         (&after, &after_snap),
         &diagnostics,
@@ -1084,7 +1098,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             include(symbol, (0, 0));
         }
         for set in &change_sets {
-            for i in impacts
+            for i in live_impacts
                 .iter()
                 .filter(|i| set.changed_symbols.contains(&i.changed_symbol))
             {
@@ -1183,42 +1197,10 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 entries.push((entry, priority));
             }
         }
-        // Explore runs functions: say why a changed class or module body
-        // (attributes, bases, module-level code) has no exploration of its own.
-        for c in changed
-            .iter()
-            .filter(|c| matches!(c.kind, model::NodeKind::Class | model::NodeKind::Module))
-        {
-            let prefix = format!("{}.", c.symbol);
-            let read_here: BTreeSet<String> = levels
-                .changed_readers(&c.symbol, c.kind)
-                .into_iter()
-                .collect();
-            let through = entries
-                .iter()
-                .filter(|(e, _)| e.starts_with(&prefix) || read_here.contains(e))
-                .count();
-            let what = if c.kind == model::NodeKind::Class {
-                "class"
-            } else {
-                "module"
-            };
-            let reason = if through > 0 {
-                format!(
-                    "a {what}-level change: explored through {through} function(s) defined in it or reading what it changed"
-                )
-            } else {
-                format!(
-                    "a {what}-level change: Explore runs functions, and no explorable function in scope uses it"
-                )
-            };
-            let mut skipped = model::Exploration::skipped(&c.symbol, reason);
-            skipped.notes = levels.notes(&c.symbol, c.kind);
-            explorations.push(skipped);
-        }
         entries.sort_by(|(left, p), (right, q)| p.cmp(q).then_with(|| left.cmp(right)));
         let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
         let replay = simulation::explore::Replay::new(&before, &after, &entries);
+        let members = simulation::changed_members(&changed, &impacts, &before, &after);
         // Inputs the repository itself passes (tests, call sites). The mining
         // parses files itself, also outside the source root: give it only
         // files within the nesting limit.
@@ -1245,10 +1227,45 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             &fixed,
             &specs,
             &explore_samples,
+            &members,
             args,
             threads,
         )?;
         explorations.extend(done);
+        // Explore runs functions: say why a changed class or module body
+        // (attributes, bases, module-level code) has no exploration of its own.
+        for c in changed
+            .iter()
+            .filter(|c| matches!(c.kind, model::NodeKind::Class | model::NodeKind::Module))
+        {
+            let prefix = format!("{}.", c.symbol);
+            let read_here: BTreeSet<String> = levels
+                .changed_readers(&c.symbol, c.kind)
+                .into_iter()
+                .collect();
+            let through = explorations
+                .iter()
+                .filter(|e| e.skipped.is_none())
+                .filter(|e| e.entry.starts_with(&prefix) || read_here.contains(&e.entry))
+                .count();
+            let what = if c.kind == model::NodeKind::Class {
+                "class"
+            } else {
+                "module"
+            };
+            let reason = if through > 0 {
+                format!(
+                    "a {what}-level change: explored through {through} function(s) defined in it or reading what it changed"
+                )
+            } else {
+                format!(
+                    "a {what}-level change: Explore runs functions, and no explorable function in scope uses it"
+                )
+            };
+            let mut skipped = model::Exploration::skipped(&c.symbol, reason);
+            skipped.notes = levels.notes(&c.symbol, c.kind);
+            explorations.push(skipped);
+        }
         if omitted > 0 {
             diagnostics.push(Diagnostic {
                 code: "RD501",
@@ -1511,6 +1528,7 @@ fn explore_entries(
     fixed: &std::collections::BTreeMap<String, python::value::Value>,
     specs: &[simulation::ScenarioSpec],
     samples: &simulation::explore::samples::Samples,
+    changed: &simulation::ChangedMembers,
     args: &AnalyzeArgs,
     threads: usize,
 ) -> Result<Explored> {
@@ -1592,6 +1610,7 @@ fn explore_entries(
                     cases,
                     replay.inputs_for(entry),
                     samples.get(entry),
+                    Some(changed),
                 )?;
                 let spent = simulation::explore::spent_steps();
                 replay.observe(&exploration);

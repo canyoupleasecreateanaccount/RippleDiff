@@ -231,6 +231,6 @@ pkg.m.pick: output_changed
 pkg.m.res: output_changed
 pkg.m.rev: output_changed
 pkg.m.root: output_changed
-pkg.m.run: same
+pkg.m.run: outside_changed
 pkg.m.star: output_changed
 pkg.m.total: output_changed

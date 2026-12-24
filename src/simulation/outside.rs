@@ -4,6 +4,8 @@
 //! names part, the versions made another call, passed other arguments or
 //! read something else.
 
+use std::collections::BTreeSet;
+
 use crate::languages::python::value::{self, Value};
 
 /// How much of one side is shown.
@@ -58,6 +60,15 @@ fn call(part: &str) -> Option<(&str, &str, &str)> {
     (open < end && open > 0).then(|| (&part[..open], &part[open + 1..end], &part[end + 1..]))
 }
 
+/// Whether the name is that of what a call or an `await` gave.
+pub fn ends_in_call(name: &str) -> bool {
+    parts(name).last().is_some_and(|p| {
+        // `f()#1[0]` is an item of what the call gave.
+        call(p).is_some_and(|(_, _, n)| n[1..].bytes().all(|b| b.is_ascii_digit()))
+            || p.starts_with("(await ")
+    })
+}
+
 /// The names with the arguments left out.
 fn bare(name: &str) -> String {
     parts(name)
@@ -73,6 +84,70 @@ fn bare(name: &str) -> String {
 pub fn differ(b: &str, a: &str) -> bool {
     let unknown = |n: &str| n.contains(value::UNKNOWN_ARGUMENT);
     b != a && (!(unknown(b) || unknown(a)) || bare(b) != bare(a))
+}
+
+/// What a call did, for [`calls_differ`]: its name with the arguments, or
+/// without them where one is not known in either version. Which call of
+/// several gave a value (`#2`) says nothing here: a version that reads
+/// once more counts on from there.
+fn deed(name: &str, known: bool) -> String {
+    let text = match known {
+        true => plain(&expanded(name, 0)),
+        false => bare(name),
+    };
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(")#") {
+        out.push_str(&rest[..=at]);
+        rest = rest[at + 2..].trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The first calls of code outside the repository that only one of two
+/// runs made, given the names of all they made, in order. `None`: the runs
+/// made the same ones, or it is not known.
+pub fn calls_differ(b: &[String], a: &[String]) -> Option<String> {
+    // The arguments of a call are not all known: the text it stands for
+    // was not kept, or a value in it is not known.
+    let unsure = |n: &&String| {
+        let whole = expanded(n, 0);
+        whole.contains(value::UNKNOWN_ARGUMENT) || whole.contains("...")
+    };
+    let open: BTreeSet<String> = b
+        .iter()
+        .chain(a)
+        .filter(|n| unsure(n))
+        .map(|n| deed(n, false))
+        .collect();
+    let deeds = |names: &[String]| -> Vec<String> {
+        names
+            .iter()
+            .map(|n| deed(n, !open.contains(&deed(n, false))))
+            .collect()
+    };
+    let (db, da) = (deeds(b), deeds(a));
+    // The first one made more often than in the other run.
+    let only = |x: &[String], y: &[String]| {
+        (0..x.len()).find(|i| {
+            let count = |v: &[String]| v.iter().filter(|d| **d == x[*i]).count();
+            count(&x[..=*i]) > count(y)
+        })
+    };
+    match (only(&db, &da), only(&da, &db)) {
+        (Some(i), Some(k)) => Some(difference(&b[i], &a[k])),
+        (Some(i), None) => Some(format!("uses {} only before the change", fit(&b[i]))),
+        (None, Some(k)) => Some(format!("uses {} only after the change", fit(&a[k]))),
+        (None, None) => {
+            let at = db.iter().zip(&da).position(|(x, y)| x != y)?;
+            Some(format!(
+                "uses the same outside code in another order: {} before the change, {} after",
+                fit(&b[at]),
+                fit(&a[at])
+            ))
+        }
+    }
 }
 
 /// Where the two names part, as shown to a reader: the calls that differ,
@@ -290,9 +365,13 @@ fn shown(parts: &[&str], i: usize, other: &str) -> String {
         }
         _ => out.push_str(part),
     }
-    if parts.len() > i + 1 && other == part {
+    // A module or an attribute alone (`sys`) says little: on to the call
+    // or to the end of the name.
+    let mut at = i;
+    while at + 1 < parts.len() && ((at == i && other == part) || plain(parts[at])) {
+        at += 1;
         out.push('.');
-        out.push_str(parts[i + 1]);
+        out.push_str(parts[at]);
     }
     out
 }
@@ -477,6 +556,47 @@ mod tests {
             assert!(differ(b, a), "{b} / {a}");
             assert_eq!(difference(b, a), expected);
         }
+    }
+
+    #[test]
+    fn calls_of_one_run_only_are_named() {
+        let names = |v: &[&str]| v.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        for (b, a, expected) in [
+            (&["r.get('a')#1"][..], &["r.get('a')#1"][..], None),
+            // The numbers tell calls apart, not versions.
+            (&["r.get('a')#2"], &["r.get('a')#1"], None),
+            (
+                &["r.post('a', json=1)#1"],
+                &["r.post('a', json=2)#1"],
+                Some("uses r.post(..., json=1) before the change, r.post(..., json=2) after"),
+            ),
+            (
+                &["r.get('a')#1"],
+                &["r.get('a')#1", "r.get('a')#2"],
+                Some("uses r.get('a')#2 only after the change"),
+            ),
+            (
+                &["r.get('a')#1", "r.get('b')#1"],
+                &["r.get('b')#1"],
+                Some("uses r.get('a') only before the change"),
+            ),
+            (
+                &["r.get('a')#1", "r.get('b')#1"],
+                &["r.get('b')#1", "r.get('a')#1"],
+                Some(
+                    "uses the same outside code in another order: r.get('a') before the change, r.get('b') after",
+                ),
+            ),
+        ] {
+            assert_eq!(
+                calls_differ(&names(b), &names(a)).as_deref(),
+                expected,
+                "{b:?} / {a:?}"
+            );
+        }
+        // An argument that is not known tells nothing.
+        let unknown = format!("r.get({})#1", value::UNKNOWN_ARGUMENT);
+        assert_eq!(calls_differ(&[unknown], &names(&["r.get('a')#1"])), None);
     }
 
     #[test]

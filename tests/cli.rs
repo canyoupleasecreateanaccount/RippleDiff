@@ -7766,16 +7766,13 @@ fn reworded_questions_about_one_value_are_not_a_change() {
         );
     }
     // One outside dependency in place of another (`search` before,
-    // `finditer` after): how their answers relate is not known, so only
-    // answers that give the same result are compared.
+    // `finditer` after): how their answers relate is not known, so no case
+    // counts as changed or as the same.
     let is_pem = entry("m.is_pem");
     assert!(!is_pem["cases"].as_array().unwrap().is_empty(), "{is_pem}");
-    assert_eq!(is_pem["counts"]["output_changed"], 0, "{is_pem}");
     for case in is_pem["cases"].as_array().unwrap() {
-        let differ = case["before"]["result"] != case["after"]["result"];
-        assert_eq!(
+        assert!(
             case["unknown"] == true || case["outside_changed"] == true,
-            differ,
             "{case}"
         );
     }
@@ -12789,7 +12786,17 @@ fn outside_calls_after_the_returned_value_do_not_make_it_unknown() {
     );
     let data = explore_files(&[("m.py", FETCH, &later)]);
     let e = exploration(&data, "m.fetch");
-    assert!(e["counts"]["same"].as_u64().unwrap() > 0, "{e}");
+    // The results are the same; the new call is told.
+    assert!(e["counts"]["outside_changed"].as_u64().unwrap() > 0, "{e}");
+    assert!(
+        e["cases"].as_array().unwrap().iter().any(|c| {
+            c["difference"].as_str().is_some_and(|d| {
+                d.starts_with("uses requests.post('https://log.example/seen'")
+                    && d.ends_with("only after the change")
+            })
+        }),
+        "{e}"
+    );
     assert!(
         unknown_reasons(&e)
             .iter()
@@ -15125,9 +15132,115 @@ fn computed_method_names_of_changed_functions_are_resolved() {
     assert!(!returned.contains("m.Phone.other"), "{returned:?}");
 }
 
+/// A stub stands in for `middle`, which calls the changed function: the
+/// cases without a difference say nothing about the change, and the
+/// report tells it.
+#[test]
+fn a_stub_that_hides_the_change_is_told() {
+    let before = "def changed(n: int) -> int:
+    return n + 1
+
+
+def middle(n: int) -> int:
+    k = eval(\"n\")
+    return k + changed(n)
+
+
+def caller(n: int):
+    return middle(n) > 1
+
+
+def other(n: int):
+    changed(n)
+    return n
+";
+    let after = before.replacen("n + 1", "n + 2", 1);
+    let data = explore_files(&[("m.py", before, &after)]);
+    let note = |entry: &str| {
+        exploration(&data, entry)["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|n| n.as_str().unwrap().to_owned())
+            .find(|n| n.starts_with("a stub gave the result of a function the change reaches"))
+    };
+    let told = note("m.caller").expect("the note");
+    assert!(
+        told.ends_with("cases without a difference (m.middle)"),
+        "{told}"
+    );
+    assert_eq!(note("m.other"), None);
+}
+
+/// Docstrings, comments and annotations change nothing a run does, unless
+/// code reads them.
+#[test]
+fn functions_with_the_same_code_are_not_run() {
+    let before = "class Door:
+    def shut(self):
+        return 1
+
+
+def told(n: int):
+    \"\"\"One.\"\"\"
+    return n
+
+
+def closes(thing):
+    \"\"\"One.\"\"\"
+    thing.shut()
+    return 1
+
+
+def caller(n: int):
+    return told(n)
+";
+    let after = before
+        .replace("One.", "Two.")
+        .replacen("return 1", "return 2", 1);
+    let data = explore_files(&[("m.py", before, &after)]);
+    let why = |entry: &str| {
+        let e = exploration(&data, entry);
+        assert_eq!(e["same_code"], true, "{e:#}");
+        e["skipped"].as_str().unwrap().to_owned()
+    };
+    let same = "the code it runs is the same in both versions";
+    assert_eq!(why("m.told"), same);
+    assert_eq!(
+        why("m.closes"),
+        format!("{same}, unless it is given an object with the changed `shut` of m.Door")
+    );
+    let marked: Vec<&str> = data["changed_symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["same_code"] == true)
+        .map(|c| c["symbol"].as_str().unwrap())
+        .collect();
+    assert_eq!(marked, ["m.closes", "m.told"]);
+    // Nothing is followed from a docstring.
+    assert!(
+        !data["explorations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["entry"] == "m.caller"),
+    );
+
+    let read = |text: &str| format!("{text}\n\ndef shows(n: int):\n    return told.__doc__\n");
+    let data = explore_files(&[("m.py", &read(before), &read(&after))]);
+    let marked = data["changed_symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["same_code"] == true);
+    assert!(!marked, "{}", data["changed_symbols"]);
+}
+
 /// Every `tests/pairs/*.txt` file holds a small project in two versions
 /// (`=== base PATH`, `=== head PATH`) and the outcomes its functions show
-/// (`=== expect`, `entry: outcome ...`). None of them may stay unknown.
+/// (`=== expect`, `entry: outcome ...`; `same_code`: not run, because the
+/// code is the same). None of them may stay unknown.
 #[test]
 fn pairs_of_versions_show_the_expected_outcomes() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pairs");
@@ -15178,9 +15291,10 @@ fn pairs_of_versions_show_the_expected_outcomes() {
         let data = explore_files(&files);
         for (entry, outcomes) in expected {
             let e = exploration(&data, entry);
-            let shown: Vec<&str> = [
+            let mut shown: Vec<&str> = [
                 "same",
                 "same_error",
+                "outside_changed",
                 "output_changed",
                 "branch_changed",
                 "error_changed",
@@ -15189,6 +15303,9 @@ fn pairs_of_versions_show_the_expected_outcomes() {
             .into_iter()
             .filter(|k| e["counts"][k].as_u64().unwrap_or(0) > 0)
             .collect();
+            if e["same_code"] == true {
+                shown.push("same_code");
+            }
             assert_eq!(shown, outcomes, "{}: {entry}: {e:#}", file.display());
         }
     }

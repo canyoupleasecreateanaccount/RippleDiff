@@ -20,6 +20,7 @@ pub mod dispatch;
 pub mod enums;
 pub mod eval;
 pub mod flow;
+mod hooks;
 mod implicit;
 mod kinds;
 #[cfg(feature = "cli")]
@@ -5870,6 +5871,11 @@ struct AttributeSites<'m> {
     /// (`setattr(self, k, v)`), and whether code does of other objects.
     set_classes: crate::fast::HashSet<String>,
     set_any: bool,
+    /// Classes with a `__setattr__` that only keeps the value under its
+    /// name (see `hooks`).
+    plain_hooks: crate::fast::HashSet<String>,
+    /// Those where it is an item of the object, too (`self[name] = value`).
+    item_hooks: crate::fast::HashSet<String>,
     /// `vars(x)` or `x.__dict__` on an object that may be any instance:
     /// any attribute may be read.
     dynamic_all: bool,
@@ -6223,6 +6229,11 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
         /// How many functions we are in.
         functions: usize,
         dicts: flow::DictUses,
+        /// Reads and writes by the name an attribute hook is given that do
+        /// what Python does without the hook: they are counted where the
+        /// attribute is read or set (see `hooks`).
+        own_reads: crate::fast::HashSet<TextRange>,
+        own_sets: crate::fast::HashSet<TextRange>,
     }
     fn fresh(e: &Expr) -> bool {
         flow::fresh_kind(e).is_some() || flow::is_literal(e)
@@ -6311,7 +6322,9 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                 return;
             }
             let module = &self.code.0.ast.body;
-            if not_an_instance(object) || names::holds_class(module, object) {
+            // `super().__getattribute__(name)`
+            let own = !all && flow::is_super(object);
+            if !own && (not_an_instance(object) || names::holds_class(module, object)) {
                 if inside {
                     self.sites.class_reads.insert((self.path, at.to_u32()));
                 }
@@ -6325,8 +6338,8 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                 return;
             }
             self.sites.dynamic_sites.insert((self.path, at.to_u32()));
-            if let (Expr::Name(n), Some((class, first))) = (object, &self.method_self)
-                && n.id.as_str() == *first
+            if let Some((class, first)) = &self.method_self
+                && (own || matches!(object, Expr::Name(n) if n.id.as_str() == *first))
             {
                 self.sites.dynamic_classes.insert(class.clone());
                 return;
@@ -6427,6 +6440,19 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                     {
                         self.method_self = Some((class.clone(), p.parameter.name.id.as_str()));
                     }
+                    if let Some((class, _)) = &self.method_self {
+                        self.own_reads
+                            .extend(hooks::own_reads(f).into_iter().flatten());
+                        if let Some(s) = hooks::Setter::of(f) {
+                            if s.is_plain() {
+                                self.sites.plain_hooks.insert(class.clone());
+                            }
+                            if !s.items.is_empty() {
+                                self.sites.item_hooks.insert(class.clone());
+                            }
+                            self.own_sets.extend(s.own);
+                        }
+                    }
                     let class = std::mem::take(&mut self.class);
                     self.functions += 1;
                     walk_stmt(self, stmt);
@@ -6446,6 +6472,9 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                 names.outside(f)
             });
             for set in sets {
+                if self.own_sets.contains(&expr.range()) {
+                    continue;
+                }
                 match set.name {
                     Some(name) => self.set_named(set.object, name, set.value.is_some_and(fresh)),
                     None => self.set_others(set.object),
@@ -6500,6 +6529,8 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                             Some((object, Expr::StringLiteral(s), _)) => {
                                 self.load_from(object, s.value.to_str(), expr.range().start())
                             }
+                            // Followed at the reads of the attribute.
+                            Some(_) if self.own_reads.contains(&expr.range()) => {}
                             Some((object, ..)) => self.dynamic(object, false, expr.range().start()),
                             None => {}
                         },
@@ -6544,6 +6575,8 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
             code: (m, modules),
             functions: 0,
             dicts: Default::default(),
+            own_reads: Default::default(),
+            own_sets: Default::default(),
         };
         for stmt in m.ast.body.iter().filter(|s| !script_block(s)) {
             scan.visit_stmt(stmt);
@@ -6581,9 +6614,9 @@ struct Family<'r> {
     closed: bool,
     /// Names of properties and property setters of the classes.
     properties: crate::fast::HashSet<&'r str>,
-    /// No class of the family has a custom `__setattr__`,
-    /// `__getattribute__` or `__delattr__`, or reads attributes of `self`
-    /// by computed name: an attribute written is one read by its name.
+    /// No class of the family has a `__setattr__` that does something else
+    /// with a value than keep it, or reads attributes of `self` by computed
+    /// name: an attribute written is one read by its name.
     by_name: bool,
 }
 
@@ -6726,6 +6759,22 @@ fn self_attributes(
         .filter(|e| e.kind == EdgeKind::Calls)
         .filter_map(|e| e.callsite.as_ref().map(|c| c.id.as_str()))
         .collect();
+    // Attributes that functions set on objects which keep them as items, by
+    // the function: they are read by other expressions, too.
+    let item_sets: HashSet<(&str, &str)> = graph
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Calls)
+        .filter_map(|e| {
+            let construct = &e.callsite.as_ref()?.construct;
+            let attr = construct
+                .strip_prefix(IMPLICIT)?
+                .strip_prefix("hook:Store:")?;
+            let class = e.to.splitn(3, ':').nth(2)?.rsplit_once('.')?.0;
+            let kept = sites.item_hooks.contains(class);
+            kept.then_some((e.from.splitn(3, ':').nth(2)?, attr))
+        })
+        .collect();
     let mut by_class: HashMap<&str, Vec<&MethodSelf>> = HashMap::default();
     // Attribute -> its reads, each with the class of the object read from
     // when known: `self`'s in a method, or the class a name was annotated
@@ -6829,9 +6878,7 @@ fn self_attributes(
             };
             let dynamic = !dynamic_followed && sites.dynamic_classes.contains(c);
             by_name &= !dynamic
-                && ["__getattribute__", "__setattr__", "__delattr__"]
-                    .iter()
-                    .all(|m| !r.methods.contains_key(*m));
+                && (!r.methods.contains_key("__setattr__") || sites.plain_hooks.contains(c));
             properties.extend(
                 r.methods
                     .iter()
@@ -7052,7 +7099,8 @@ fn self_attributes(
                 && other_reads <= MAX_OTHER_READS_BY_NAME
                 && (!all_properties.contains(attr) || w.into == flow::WriteInto::Attribute)
                 && (w.into == flow::WriteInto::Attribute || sites.stored.contains(attr))
-                && fam.is_none_or(|fam| fam.by_name);
+                && fam.is_none_or(|fam| fam.by_name)
+                && !item_sets.contains(&(m.symbol.as_str(), attr));
             if closed || by_name {
                 if by_name {
                     g.by_name.insert(w.node.clone());

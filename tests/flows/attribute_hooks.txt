@@ -1,0 +1,456 @@
+What attribute hooks (`__setattr__`, `__getattribute__`, `__getattr__`) do
+with a value, and attributes set by a computed name.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== hook-super: Box.get
+class Box:
+    def __setattr__(self, name, value):
+        if name == 'locked':
+            raise AttributeError(name)
+        super().__setattr__(name, value)
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+    def other(self):
+        return self.size
+
+=== hook-object: Box.get
+class Box:
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value)
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+    def other(self):
+        return self.size
+
+=== hook-changes: Box.get
+class Box:
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, [value])
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+
+=== hook-other-name: Box.get
+class Box:
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name + '_', value)
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate_
+
+=== hook-dict-item: Row.get Row.__getattr__ spawn
+class Row(dict):
+    def __setattr__(self, name, value):
+        self[name] = value
+    def __getattr__(self, name):
+        return self[name]
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+def spawn():
+    r = Row()
+    r.put()
+    return r['rate']
+
+=== hook-dict-mapped: Row.get Row.__getattr__ spawn key
+class Row(dict):
+    def __setattr__(self, name, value):
+        self[name.strip('_')] = value
+    def __getattr__(self, name):
+        return self[name.strip('_')]
+    def put(self):
+        self.rate_ = predict(1)
+    def get(self):
+        return self.rate_
+def spawn():
+    r = Row()
+    r.put()
+    return r['rate']
+def key():
+    r = Row()
+    r.put()
+    return list(r.values())
+
+=== hook-forward: Wrap.get spawn Wrap.__getattr__
+class Inner:
+    pass
+class Wrap:
+    def __init__(self, inner):
+        object.__setattr__(self, '_inner', inner)
+    def __setattr__(self, name, value):
+        setattr(self._inner, name, value)
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+def spawn():
+    i = Inner()
+    Wrap(i).put()
+    return i.rate
+
+=== hook-both: Conf.get spawn
+class Conf:
+    log = []
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        Conf.log.append(value)
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+def spawn():
+    Conf().put()
+    return Conf.log[-1]
+
+=== hook-setter-name: State.get spawn State.set_rate
+class State:
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if hasattr(self, f'set_{name}'):
+            getattr(self, f'set_{name}')(value)
+    def set_rate(self, value):
+        self.__dict__['copy'] = value
+        return value
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+def spawn():
+    s = State()
+    s.put()
+    return s.copy
+
+=== hook-in-attr-dict: Conf.get Conf.__getattr__ spawn
+class Conf:
+    def __init__(self):
+        object.__setattr__(self, 'data', {})
+    def __setattr__(self, name, value):
+        self.data[name] = value
+    def __getattr__(self, name):
+        return self.data[name]
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+def spawn():
+    c = Conf()
+    c.put()
+    return c.data['rate']
+
+=== hook-other-object: get
+class Box:
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+def put(box: Box):
+    box.rate = predict(1)
+def get(box: Box):
+    return box.rate
+def run():
+    b = Box()
+    put(b)
+
+=== hook-item-write: Box.get
+class Box:
+    def __init__(self):
+        self.rows = {}
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+    def put(self):
+        self.rows['k'] = predict(1)
+    def get(self):
+        return self.rows['k']
+
+=== hook-getattribute: Box.get
+class Box:
+    def __getattribute__(self, name):
+        return super().__getattribute__(name)
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+
+=== hook-getattribute-changed: Box.get fix Box.__getattribute__
+def fix(value):
+    return value + 1
+class Box:
+    def __getattribute__(self, name):
+        value = super().__getattribute__(name)
+        if name == 'rate':
+            return fix(value)
+        return value
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+
+=== hook-getattribute-forward: Loop.get Loop.__getattribute__
+class Loop:
+    OWN = {'_real', 'put', 'get'}
+    def __init__(self, real):
+        self._real = real
+    def __getattribute__(self, name):
+        if name in Loop.OWN:
+            return super().__getattribute__(name)
+        return getattr(self._real, name)
+    def put(self):
+        self._real = predict(1)
+    def get(self):
+        return self._real
+
+=== hook-delattr: Box.get
+class Box:
+    def __delattr__(self, name):
+        super().__delattr__(name)
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+
+=== hook-delattr-moves: Box.get
+class Box:
+    def __init__(self):
+        self.old = {}
+    def __delattr__(self, name):
+        self.old[name] = getattr(self, name)
+        super().__delattr__(name)
+    def put(self):
+        self.rate = predict(1)
+        del self.rate
+    def get(self):
+        return self.old['rate']
+
+=== hook-frozen: Rec.get
+class Rec:
+    def __init__(self):
+        object.__setattr__(self, 'rate', predict(1))
+    def __setattr__(self, name, value):
+        raise AttributeError('frozen')
+    def get(self):
+        return self.rate
+
+=== hook-base: Sub.get Sub.__setattr__
+class Base:
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+class Sub(Base):
+    def __setattr__(self, key, val):
+        if val is None:
+            return
+        Base.__setattr__(self, key, val)
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+
+=== hook-setattr-call: get
+class Box:
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+def get():
+    b = Box()
+    setattr(b, 'rate', predict(1))
+    return b.rate
+
+=== hook-setattr-loop: get
+class Box:
+    def __init__(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+def get():
+    b = Box(rate=predict(1))
+    return b.rate
+
+=== hook-vars: Box.get
+class Box:
+    def __setattr__(self, name, value):
+        self.__dict__[name] = value
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+    def other(self):
+        return self.size
+
+=== hook-rebound: Box.get
+class Box:
+    def __setattr__(self, name, value):
+        if name == 'rate':
+            name = '_rate'
+        super().__setattr__(name, value)
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self._rate
+
+=== hook-validator: Conf.get check Conf.__getattr__
+def check(value):
+    return value > 1
+class Conf:
+    def __init__(self):
+        super().__setattr__('data', {})
+        super().__setattr__('ok', check)
+    def __setattr__(self, name, value):
+        if self.ok(value):
+            self.data[name] = value
+    def __getattr__(self, name):
+        return self.data[name]
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+
+=== getattr-hook-computed: Conf.get spawn
+class Conf:
+    def __getattr__(self, name):
+        return None
+    def put(self):
+        self.rate = predict(1)
+    def get(self, k):
+        return getattr(self, k)
+def spawn():
+    c = Conf()
+    c.put()
+    return c.get('rate')
+
+=== getattr-hook-object: spawn
+class Conf:
+    def __getattr__(self, name):
+        return None
+def fill(c):
+    setattr(c, 'ra' + 'te', predict(1))
+def spawn(k):
+    c = Conf()
+    fill(c)
+    return getattr(c, k)
+
+=== getattr-hook-items: spawn
+class Row(dict):
+    def __setattr__(self, name, value):
+        self[name] = value
+    def __getattr__(self, name):
+        return 0
+def spawn(k):
+    r = Row()
+    r.rate = predict(1)
+    return r.get('rate')
+
+=== hook-items-unknown: read run
+class Row(dict):
+    def __setattr__(self, name, value):
+        self[name] = value
+def fill(rows):
+    for r in rows:
+        r.rate = predict(1)
+def read(rows):
+    fill(rows)
+    return rows[0]['rate']
+def run():
+    return read([Row(), Row()])
+
+=== hook-changed-guard: Box.get allowed
+def allowed(name):
+    return predict(1) > 1
+class Box:
+    def __setattr__(self, name, value):
+        if allowed(name):
+            super().__setattr__(name, value)
+    def put(self):
+        self.rate = 5
+    def get(self):
+        return self.rate
+
+=== hook-type-check: Box.get
+class Box:
+    def __setattr__(self, name, value):
+        if name == 'size' and not isinstance(value, int):
+            raise TypeError(value)
+        elif value is None:
+            pass
+        else:
+            object.__setattr__(self, name, value)
+    def put(self):
+        self.rate = predict(1)
+    def get(self):
+        return self.rate
+    def other(self):
+        return self.size
+def spawn():
+    b = Box()
+    b.put()
+    b.size = 5
+    return b.other()
+
+=== hook-limit: Box.other
+LIMIT = predict(1)
+class Box:
+    def __setattr__(self, name, value):
+        if value > LIMIT:
+            value.check()
+        object.__setattr__(self, name, value)
+        if value > LIMIT:
+            object.__setattr__(self, 'big', True)
+    def put(self):
+        self.rate = 5
+    def get(self):
+        return self.rate
+    def other(self):
+        return self.big
+
+=== set-by-p1: get
+class Box:
+    def __init__(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+def get():
+    b = Box(rate=predict(1))
+    return b.rate
+
+=== set-by-p2: get
+class Box:
+    def __init__(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def size(self):
+        return super().__repr__()
+def get():
+    b = Box(rate=predict(1))
+    return b.rate
+
+=== set-by-p3: Box.get
+class Box:
+    def keep(self, k, v):
+        setattr(self, k, v)
+    def put(self):
+        self.keep('rate', predict(1))
+    def get(self):
+        return self.rate
+
+=== set-by-p4: Box.get
+class Box:
+    def keep(self, k, v):
+        object.__setattr__(self, k, v)
+    def put(self):
+        self.keep('rate', predict(1))
+    def get(self):
+        return self.rate
+
+=== set-by-p5: Box.get
+class Box:
+    def keep(self, k, v):
+        super().__setattr__(k, v)
+    def put(self):
+        self.keep('rate', predict(1))
+    def get(self):
+        return self.rate

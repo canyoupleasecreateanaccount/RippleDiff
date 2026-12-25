@@ -95,7 +95,7 @@ impl<'c> Implicit<'c> {
             ("subscript", Part::Value) => [last.filter(|n| *n > 1), None],
             // Both functions of a property that is read and set are targets
             // of each read and of each assignment.
-            ("accessor" | "getattr", Part::Left | Part::Argument(0))
+            ("accessor" | "getattr" | "hook", Part::Left | Part::Argument(0))
                 if match store {
                     true => count > 1,
                     false => count == 1 || self.method.starts_with("__"),
@@ -103,9 +103,11 @@ impl<'c> Implicit<'c> {
             {
                 [Some(0), None]
             }
-            ("accessor" | "getattr", Part::Value | Part::Argument(2)) if store => [last, None],
+            ("accessor" | "getattr" | "hook", Part::Value | Part::Argument(2)) if store => {
+                [last, None]
+            }
             ("convert" | "protocol" | "iterate", Part::Argument(_)) => [Some(0), None],
-            ("operator" | "subscript" | "accessor" | "getattr", _) => [None, None],
+            ("operator" | "subscript" | "accessor" | "getattr" | "hook", _) => [None, None],
             (_, Part::Whole) => [Some(0), None],
             _ => [None, None],
         };
@@ -127,7 +129,7 @@ impl<'c> Implicit<'c> {
             ("operator", "__contains__" | "__eq__" | "__ne__") => Gives::Nothing,
             ("operator", _) | ("subscript", "__getitem__") => Gives::Value,
             // Properties are followed by their names.
-            ("getattr", _) if self.name == "Load" => Gives::Value,
+            ("getattr" | "hook", _) if self.name == "Load" => Gives::Value,
             ("iterate", "__next__" | "__anext__" | "__getitem__") => Gives::Item,
             ("iterate", _) => Gives::Items,
             ("enter", _) => Gives::Entered,

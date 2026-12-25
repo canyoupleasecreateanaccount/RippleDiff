@@ -251,8 +251,9 @@ reason; a faster Explore and less memory on large commits;
 - Writes. A write into an object is now followed by asking, for each
   place the object can be named from, what else can hold it
   ([ADR 0005](adr/0005-object-references.md)); before, 21,800 places on
-  the 300 commits were left. What stays partial: attribute hooks
-  (`__getattr__`, `__setattr__`), code that names attributes by a text it
+  the 300 commits were left. What stays partial: attribute hooks whose
+  code does not show where a value goes (one that only keeps it, changes
+  it or passes it on is followed), code that names attributes by a text it
   computes (`getattr(obj, name)`, `importlib.import_module(text)`), and
   searches that reach their limit on large code bases (Tautulli, pipenv,
   get-physics-done). A class or function taken by its name in a text or

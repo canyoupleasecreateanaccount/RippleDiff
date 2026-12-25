@@ -38,7 +38,7 @@ use super::kinds::{Kind, Sought};
 use super::names::{self, Like};
 use super::{
     BUILTIN_METHODS, ModuleBindings, NameTarget, ParsedModule, Scope, body_range, enums, flow,
-    held_method, scope_root,
+    held_method, hooks, scope_root,
 };
 use crate::analysis::parts::{Divided, Parts};
 use crate::analysis::value::{FlowGraph, FlowLink};
@@ -343,6 +343,34 @@ struct Target {
     /// Where in it the value goes; `None`: the value takes the whole place
     /// (`global X; X = v`).
     key: Option<u32>,
+    /// What the attribute hooks of the class do with the value is known.
+    hooks: Hooked,
+}
+
+/// Which `__setattr__` a written value was given to in the call graph, so
+/// that it is followed there: of a write that is not listed, a hook may do
+/// something the search does not see.
+#[derive(Clone, Debug)]
+enum Hooked {
+    /// The write goes past the hooks (`super().__setattr__("rate", v)`).
+    Past,
+    /// Those of the classes of these families.
+    By(Vec<u32>),
+}
+
+impl Default for Hooked {
+    fn default() -> Self {
+        Hooked::By(Vec::new())
+    }
+}
+
+impl Hooked {
+    fn covers(&self, family: u32) -> bool {
+        match self {
+            Hooked::Past => true,
+            Hooked::By(families) => families.contains(&family),
+        }
+    }
 }
 
 /// What a search does with the states it comes to.
@@ -704,15 +732,13 @@ impl<'m> OnStates<'m> for ReadsAt {
             return Err(Stop::Computed);
         }
         let attribute = self.key.is_some_and(|k| k & ATTR != 0);
-        // Custom attribute access may store the value elsewhere.
         if p.len() == 0
             && back
-            && attribute
             && let Some(f) = match place {
                 Place::Instance(f) => Some(*f),
                 _ => a.instances.get(&at).copied(),
             }
-            && a.hooked.contains(&f)
+            && a.is_hooked(f)
         {
             return Err(Stop::Hooks);
         }
@@ -1131,8 +1157,14 @@ pub(super) struct Aliases<'m> {
     methods: HashMap<u32, Vec<u32>>,
     /// Those by a name.
     methods_by: HashMap<(u32, &'m str), Vec<u32>>,
-    /// Families with a class that has custom attribute access.
+    /// Families with a class whose `__setattr__` does more with a value than
+    /// keep it, those where it keeps attributes as the items of the object,
+    /// and the calls and targets that keep one (see `hooks`).
     hooked: HashSet<u32>,
+    item_hooked: HashSet<u32>,
+    own_sets: HashSet<(u32, TextRange)>,
+    /// Calls that give what an attribute hook gives without a change.
+    own_reads: HashSet<(u32, TextRange)>,
     /// Families whose constructors may give an object made before
     /// (`__new__`, a metaclass, a class decorator).
     kept: HashSet<u32>,
@@ -1271,8 +1303,9 @@ pub(super) struct Aliases<'m> {
     lost: bool,
     /// It goes on past objects that came from other code.
     skip_unknown: bool,
-    /// The question is about an attribute.
-    attribute: bool,
+    /// The question is about an attribute set in an object of a family (0:
+    /// not known), with the hooks that get the value.
+    set: Option<(Hooked, u32)>,
     /// States from which a search for reads goes through too many.
     /// The number of moves when each place last got one from (to) it.
     moved: [Vec<u32>; 2],
@@ -1598,6 +1631,9 @@ impl<'m> Aliases<'m> {
             methods: HashMap::default(),
             methods_by: HashMap::default(),
             hooked: HashSet::default(),
+            item_hooked: HashSet::default(),
+            own_sets: HashSet::default(),
+            own_reads: HashSet::default(),
             kept: HashSet::default(),
             tuples: HashSet::default(),
             functions_named: HashSet::default(),
@@ -1685,7 +1721,7 @@ impl<'m> Aliases<'m> {
             given_to: HashMap::default(),
             getters: HashMap::default(),
             skip_unknown: false,
-            attribute: false,
+            set: None,
             partials: HashMap::default(),
             given_by: Default::default(),
             given_values: HashSet::default(),
@@ -1937,12 +1973,6 @@ impl<'m> Aliases<'m> {
             }
             self.families.insert(k.clone(), f);
             self.classes.entry(f).or_default().push(k.clone());
-            if ["__setattr__", "__getattribute__", "__delattr__"]
-                .iter()
-                .any(|m| r.methods.contains_key(*m))
-            {
-                self.hooked.insert(f);
-            }
             if matches!(r.kind, enums::RecordKind::NamedTuple) {
                 self.kept.insert(f);
                 self.tuples.insert(f);
@@ -2016,6 +2046,7 @@ impl<'m> Aliases<'m> {
             self.named.entry(def.name.id.as_str()).or_default().push(id);
             if in_class {
                 self.methods.entry(family).or_default().push(id);
+                self.find_hook(id, def, family);
                 self.methods_by
                     .entry((family, def.name.id.as_str()))
                     .or_default()
@@ -2030,6 +2061,47 @@ impl<'m> Aliases<'m> {
                 }
             }
         }
+    }
+
+    /// What a method that handles the attributes of its class does.
+    fn find_hook(&mut self, unit: u32, def: &StmtFunctionDef, family: u32) {
+        if let Some(reads) = hooks::own_reads(def) {
+            self.own_reads.extend(reads.into_iter().map(|r| (unit, r)));
+        }
+        if def.name.id.as_str() != "__setattr__" || self.units[unit as usize].outside_scope {
+            return;
+        }
+        let setter = hooks::Setter::of(def);
+        if !setter
+            .as_ref()
+            .is_some_and(|s| !s.own.is_empty() && !s.more)
+        {
+            self.hooked.insert(family);
+        }
+        if let Some(s) = setter {
+            if !s.items.is_empty() {
+                self.item_hooked.insert(family);
+            }
+            self.own_sets.extend(s.own.into_iter().map(|r| (unit, r)));
+        }
+    }
+
+    /// A hook of the family may do something with the attribute asked about
+    /// that is not followed.
+    fn is_hooked(&self, family: u32) -> bool {
+        self.set.as_ref().is_some_and(|(hooks, of)| {
+            !hooks.covers(family)
+                && (self.hooked.contains(&family)
+                    || *of != family && self.item_hooked.contains(&family))
+        })
+    }
+
+    /// The hooks the call graph has for the attribute set at `at`.
+    fn hooks_at(&self, r: &Reader<'m>, at: TextRange) -> Hooked {
+        let called = r.implicit.get(&at).into_iter().flatten();
+        let units = called.map(|(u, _)| &self.units[*u as usize]);
+        let hooks = units.filter(|u| u.def.is_some_and(|d| d.name.id.as_str() == "__setattr__"));
+        Hooked::By(hooks.map(|u| u.family).collect())
     }
 
     /// The annotations of attributes and module-level names.
@@ -2616,6 +2688,18 @@ impl<'m> Aliases<'m> {
                 weak,
                 ..
             } = scan;
+            parents.extend(found);
+            // Parents first: whether a name is one of a function around it.
+            for (u, p) in parents.drain(..) {
+                if self.units[p as usize].def.is_some() {
+                    self.units[u as usize].parent = Some(p);
+                    self.units[p as usize].nested.push(u);
+                }
+            }
+            // What tests and examples do is not followed.
+            if self.units[self.module_unit[name.as_str()] as usize].outside_scope {
+                continue;
+            }
             for (class, a) in based {
                 if self.has_outside_base(name, a) {
                     self.from_outside.insert(class);
@@ -2665,22 +2749,9 @@ impl<'m> Aliases<'m> {
                 self.stored_by.insert((family.unwrap_or(0), attr));
             }
             self.values.extend(values);
-            parents.extend(found);
             for (outer, u) in defaulted {
                 self.defaulted.entry(outer).or_default().push(u);
             }
-            // Parents first: whether a name is one of a function around it.
-            for (u, p) in parents.drain(..) {
-                if self.units[p as usize].def.is_some() {
-                    self.units[u as usize].parent = Some(p);
-                    self.units[p as usize].nested.push(u);
-                }
-            }
-            // What tests and examples do is not followed.
-            let tests = self.units[self.module_unit[name.as_str()] as usize].outside_scope;
-            let open = open.into_iter().filter(|_| !tests);
-            let held = held.into_iter().filter(|_| !tests);
-            let whole = whole.into_iter().filter(|_| !tests);
             for u in open {
                 self.open_modules.insert(name.clone());
                 self.open_units.insert(u);
@@ -2690,12 +2761,10 @@ impl<'m> Aliases<'m> {
                 self.held_modules.entry(m.to_owned()).or_default().push(u);
             }
             self.getter_units.extend(getters);
-            if !tests {
-                self.adds |= !adders.is_empty();
-                self.adder_units.extend(adders);
-                self.takers.extend(takers);
-                self.any_readers.extend(any_readers);
-            }
+            self.adds |= !adders.is_empty();
+            self.adder_units.extend(adders);
+            self.takers.extend(takers);
+            self.any_readers.extend(any_readers);
             let mut known: HashMap<(String, u32), Option<String>> = HashMap::default();
             for (e, u) in whole {
                 let Some(text) = dotted_text(e) else { continue };
@@ -3490,6 +3559,7 @@ impl<'m> Aliases<'m> {
                             objects: objects.map(|h| (h.at, h.from)).collect(),
                             family: 0,
                             key: Some(ANY),
+                            hooks: Hooked::default(),
                         },
                     );
                 }
@@ -3817,6 +3887,7 @@ impl<'m> Aliases<'m> {
                                 objects,
                                 family,
                                 key: Some(self.attr_key(n.id.as_str())),
+                                hooks: Hooked::Past,
                             })
                         }
                         // `global X; X = v` and `nonlocal x; x = v`.
@@ -3824,6 +3895,7 @@ impl<'m> Aliases<'m> {
                             objects: vec![(at, HERE)],
                             family: 0,
                             key: None,
+                            hooks: Hooked::default(),
                         }),
                     };
                     if let Some(written) = written {
@@ -3875,6 +3947,7 @@ impl<'m> Aliases<'m> {
                             objects: vec![(at, HERE)],
                             family: 0,
                             key: None,
+                            hooks: Hooked::default(),
                         },
                     );
                     return;
@@ -3893,12 +3966,14 @@ impl<'m> Aliases<'m> {
                     self.set_property(from, attr, family, &objects);
                     self.attr_key(attr)
                 };
+                let hooks = self.hooks_at(r, target.range());
                 self.targets.insert(
                     (r.unit, target.range()),
                     Target {
                         objects,
                         family,
                         key: Some(key),
+                        hooks,
                     },
                 );
             }
@@ -3907,6 +3982,10 @@ impl<'m> Aliases<'m> {
                 let held = self.found_at(r, &s.value);
                 let key = self.key(&s.slice);
                 let slice = matches!(s.slice.as_ref(), Expr::Slice(_));
+                // `self.__dict__[name] = value` in a hook: the attribute has
+                // it where it is set.
+                let own = self.own_sets.contains(&(r.unit, target.range()))
+                    && flow::attributes_of(&s.value).is_some();
                 let mut objects = Vec::new();
                 for h in held.iter().filter(|h| h.to.len() == 0) {
                     objects.push((h.at, h.from));
@@ -3921,7 +4000,7 @@ impl<'m> Aliases<'m> {
                             })
                             .collect();
                         self.assign(&items, h.at, &h.from, true);
-                    } else {
+                    } else if !own {
                         let at = h.from.then(&Path::one(key));
                         self.assign(from, h.at, &at, true);
                     }
@@ -3932,6 +4011,7 @@ impl<'m> Aliases<'m> {
                         objects,
                         family: 0,
                         key: Some(key),
+                        hooks: Hooked::default(),
                     },
                 );
             }
@@ -4891,7 +4971,16 @@ impl<'m> Aliases<'m> {
             self.asked.insert((r.unit, at), asked);
         }
         if !called.is_empty() || !made.is_empty() {
-            let out = self.analyzed_call(r, c, method, &called, &made, path);
+            // `setattr(x, name, v)` and `Base.__setattr__(x, name, v)` of an
+            // object with a hook set the attribute, too.
+            if let Some(set) = flow::set_call(c) {
+                self.set_attribute(r, c, set);
+            }
+            let mut out = self.analyzed_call(r, c, method, &called, &made, path);
+            // The same of `getattr(x, name)` and `x.__getattribute__(name)`.
+            if flow::get_call(c).is_some() && !self.own_reads.contains(&(r.unit, c.range())) {
+                out.extend(self.named_attribute(r, c, path, does));
+            }
             self.result_read(r, c, &out, does);
             return out;
         }
@@ -7286,6 +7375,10 @@ impl<'m> Aliases<'m> {
         let out = match name {
             "__getattribute__" => {
                 done = true;
+                if self.own_reads.contains(&(r.unit, c.range())) {
+                    // The read the hook is called for has it.
+                    return Vec::new();
+                }
                 self.named_attribute(r, c, path, does)
             }
             "get" | "pop" | "setdefault" | "popleft" | "popitem" | "get_nowait" | "__getitem__"
@@ -7486,11 +7579,20 @@ impl<'m> Aliases<'m> {
             }
             name => {
                 self.read(r, name);
-                for (at, p) in &objects {
-                    self.assign(&from, *at, &p.then(&Path::one(ANY)), true);
+                // In a hook: the attribute has it where it is set.
+                if !self.own_sets.contains(&(r.unit, c.range())) {
+                    for (at, p) in &objects {
+                        self.assign(&from, *at, &p.then(&Path::one(ANY)), true);
+                    }
                 }
                 ANY
             }
+        };
+        let base = matches!(c.func.as_ref(), Expr::Attribute(f)
+            if flow::is_super(&f.value) || c.arguments.args.len() > 2);
+        let hooks = match base {
+            true => Hooked::Past,
+            false => self.hooks_at(r, c.range()),
         };
         self.targets.insert(
             (r.unit, c.range()),
@@ -7498,6 +7600,7 @@ impl<'m> Aliases<'m> {
                 objects,
                 family,
                 key: Some(key),
+                hooks,
             },
         );
     }
@@ -7565,6 +7668,7 @@ impl<'m> Aliases<'m> {
                 objects: objects.map(|h| (h.at, h.from)).collect(),
                 family: 0,
                 key: Some(key),
+                hooks: Hooked::default(),
             },
         );
     }
@@ -8799,7 +8903,12 @@ impl<'m> Aliases<'m> {
                 now.trail.states.push(s);
                 match self.stops.get(&(about, s)) {
                     Some((Stop::Unknown, _)) if self.skip_unknown => {}
-                    Some((Stop::Hooks, _)) if !self.attribute => {}
+                    // It depends on the hooks that get the value.
+                    Some((Stop::Hooks, _))
+                        if self.set.as_ref().is_none_or(|(hooks, of)| match hooks {
+                            Hooked::By(f) => !f.is_empty() || self.item_hooked.contains(of),
+                            Hooked::Past => true,
+                        }) => {}
                     Some((Stop::Places, states)) if most > *states => {}
                     Some((stop, _)) => {
                         now.last = number;
@@ -9202,6 +9311,24 @@ impl<'m> Aliases<'m> {
     /// give the object away: from a function no analyzed code calls, a
     /// `return` gives it to other code.
     fn readers(&mut self, target: &Target) -> Result<Vec<Load>, Stop> {
+        let mut found = self.readers_at(target)?;
+        let of_items = match &target.hooks {
+            Hooked::By(families) => families.iter().any(|f| self.item_hooked.contains(f)),
+            Hooked::Past => false,
+        };
+        if let Some(k) = target.key.filter(|k| k & ATTR != 0)
+            && (of_items || self.item_hooked.contains(&target.family))
+        {
+            // `self[name] = value` in `__setattr__`
+            found.extend(self.readers_at(&Target {
+                key: Some(k & !ATTR),
+                ..target.clone()
+            })?);
+        }
+        Ok(found)
+    }
+
+    fn readers_at(&mut self, target: &Target) -> Result<Vec<Load>, Stop> {
         let way = match target.key {
             Some(_) => Way::Back(0),
             None => Way::On(None),
@@ -9219,7 +9346,7 @@ impl<'m> Aliases<'m> {
         self.bind_adders();
         self.bind_getters()?;
         let attribute = target.key.is_some_and(|k| k & ATTR != 0);
-        self.attribute = attribute;
+        self.set = attribute.then(|| (target.hooks.clone(), target.family));
         let sought = match target.key {
             Some(_) => Sought::Written,
             None => Sought::Value,
@@ -9469,6 +9596,7 @@ impl<'m> Aliases<'m> {
                     objects,
                     family,
                     key: Some(key),
+                    hooks: Hooked::default(),
                 };
                 targets.push((c.range(), target));
             }
@@ -9486,6 +9614,7 @@ impl<'m> Aliases<'m> {
                     objects,
                     family: 0,
                     key: Some(ANY),
+                    hooks: Hooked::default(),
                 };
                 targets.push((c.range(), target));
             }
@@ -9511,6 +9640,7 @@ impl<'m> Aliases<'m> {
                 objects: vec![(given, HERE)],
                 family: 0,
                 key: None,
+                hooks: Hooked::default(),
             };
             targets.push((TextRange::empty(at.into()), target));
         }
@@ -9600,6 +9730,7 @@ impl<'m> Aliases<'m> {
             objects,
             family: 0,
             key: Some(ANY),
+            hooks: Hooked::default(),
         })
     }
 

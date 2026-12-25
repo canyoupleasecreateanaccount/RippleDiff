@@ -522,11 +522,12 @@ impl Coverage {
         let mut notes = Vec::new();
 
         // Names a call to a changed function or class, or to one of their
-        // callers, would use. Module bodies are not called.
-        let mut names = BTreeSet::new();
-        // Name -> the symbols a call by that name may be.
-        let mut candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut add = |symbol: &str, names: &mut BTreeSet<String>| {
+        // callers, would use, with the symbols a call by that name may be.
+        // By snapshot: a call the old version has can only be one of what
+        // changes or calls it there. Module bodies are not called.
+        type Candidates = BTreeMap<String, BTreeSet<String>>;
+        let mut candidates: [Candidates; 2] = Default::default();
+        let mut add = |symbol: &str, side: usize| {
             let mut found = BTreeSet::new();
             call_names(symbol, &mut found);
             for n in found {
@@ -539,18 +540,27 @@ impl Coverage {
                         .map_or(symbol, |(o, _)| o)
                         .to_owned()
                 };
-                candidates.entry(n.clone()).or_default().insert(target);
-                names.insert(n);
+                candidates[side].entry(n).or_default().insert(target);
             }
         };
         for c in changed.iter().filter(|c| c.kind != NodeKind::Module) {
-            add(&c.symbol, &mut names);
-        }
-        for i in impacts {
-            for c in &i.callers {
-                add(&c.symbol, &mut names);
+            for (side, id) in [&c.before_id, &c.after_id].into_iter().enumerate() {
+                if id.is_some() {
+                    add(&c.symbol, side);
+                }
             }
         }
+        for c in impacts.iter().flat_map(|i| &i.callers) {
+            let bare = c.symbol.split('#').next().unwrap_or(&c.symbol);
+            let sides = [("before", before.0), ("after", after.0)];
+            for (side, (name, snap)) in sides.into_iter().enumerate() {
+                let kind = snap.callables.get(bare).map(|c| c.kind);
+                if c.snapshots.contains(&name) && kind != Some(NodeKind::Module) {
+                    add(&c.symbol, side);
+                }
+            }
+        }
+        let names: BTreeSet<String> = candidates.iter().flat_map(|c| c.keys().cloned()).collect();
         let changed_ids: BTreeSet<&str> = changed
             .iter()
             .flat_map(|c| [c.before_id.as_deref(), c.after_id.as_deref()])
@@ -570,7 +580,7 @@ impl Coverage {
         let mut from_outside: BTreeSet<String> = BTreeSet::new();
         let mut outside_as: BTreeSet<String> = BTreeSet::new();
         let mut resolved: HashSet<&str> = HashSet::default();
-        for (snap, _) in [before, after] {
+        for ((snap, _), candidates) in [before, after].into_iter().zip(&candidates) {
             let modules = snap.modules_by_path();
             let stored = std::cell::OnceCell::new();
             let mut families: HashMap<String, Option<HashSet<String>>> = HashMap::default();
@@ -592,7 +602,7 @@ impl Coverage {
                 let name = u
                     .name
                     .as_ref()
-                    .filter(|n| names.contains(*n) && !outside(&u.cause));
+                    .filter(|n| candidates.contains_key(*n) && !outside(&u.cause));
                 // A call in tests, examples, docs or benchmarks, or one that
                 // can only be a call of a function of them, reaches product
                 // code only as tests pass it there: outside the scope.

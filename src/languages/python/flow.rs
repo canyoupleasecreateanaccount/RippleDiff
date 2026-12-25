@@ -855,7 +855,7 @@ pub(super) fn sets(c: &ruff_python_ast::ExprCall) -> Vec<SetAttribute<'_>> {
 }
 
 /// `super()`.
-fn is_super(e: &Expr) -> bool {
+pub(super) fn is_super(e: &Expr) -> bool {
     matches!(e, Expr::Call(c) if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super"))
 }
 
@@ -2044,6 +2044,11 @@ struct Builder<'a> {
     operand_slots: crate::fast::HashMap<String, usize>,
     /// Links the values of a part of such a source.
     in_operand: bool,
+    /// The function is a `__setattr__`: what it does with the value, and
+    /// for the tests that only decide whether to keep it (by their nodes)
+    /// the nodes that stand for what else they decide by.
+    hook: Option<super::hooks::Setter>,
+    keep_tests: crate::fast::HashMap<String, String>,
     /// Record the uses of names and the targets written to (see
     /// `build_recorded`).
     record: bool,
@@ -2821,8 +2826,13 @@ impl<'a> Builder<'a> {
         let Some([object, name, value]) = set_call(c) else {
             return;
         };
-        let w = self.expr_node(at, self.snippet(at.range()));
-        self.uses(value, Some(&w), None, state);
+        let w = if self.keeps_attribute(at.range()) {
+            self.kept_node(at)
+        } else {
+            let w = self.expr_node(at, self.snippet(at.range()));
+            self.uses(value, Some(&w), None, state);
+            w
+        };
         self.written_by(at, &w);
         if self.module_getattr().is_some()
             && self.module_getattr() == name.as_name_expr().map(|n| n.id.as_str())
@@ -2938,8 +2948,66 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The call or target in a `__setattr__` keeps the value under the name
+    /// of the attribute.
+    fn keeps_attribute(&self, at: TextRange) -> bool {
+        self.hook.as_ref().is_some_and(|h| h.own.contains(&at))
+    }
+
+    /// The node of a write in a `__setattr__` that keeps the value: that is
+    /// followed from where the attribute is set, and so are the tests of it.
+    /// Here only what else decides whether and where it is kept.
+    fn kept_node(&mut self, at: &Expr) -> String {
+        let label = self.snippet(at.range());
+        self.kept_guard(|b| b.expr_node(at, label))
+    }
+
+    /// Makes a node guarded by what a test decides by besides the value.
+    fn kept_guard(&mut self, make: impl FnOnce(&mut Self) -> String) -> String {
+        let other = self.guards.last().and_then(|g| self.keep_tests.get(g));
+        let Some(other) = other.cloned() else {
+            return make(self);
+        };
+        let guard = self.guards.pop();
+        self.guards.push(other);
+        let made = make(self);
+        self.guards.pop();
+        self.guards.extend(guard);
+        made
+    }
+
+    /// Notes what a test in a `__setattr__` decides by besides the value.
+    fn note_keep_test(&mut self, test: &Expr, cond: &str, state: &State) {
+        let looks =
+            |h: &super::hooks::Setter| h.looks.iter().any(|r| test.range().contains_range(*r));
+        if !self.hook.as_ref().is_some_and(looks) {
+            return;
+        }
+        let path = self.path(test.range(), &|_| true);
+        let key = hash_of(ComparableExpr::from(test));
+        let kind = FlowKind::Condition;
+        let node =
+            self.kept_guard(|b| b.node(kind, "keep", path, test.range(), "if".into(), key, false));
+        for e in super::hooks::looked_at(test) {
+            let looks = |h: &super::hooks::Setter| h.looks.contains(&e.range());
+            if !self.hook.as_ref().is_some_and(looks) {
+                self.uses(e, Some(&node), None, state);
+            }
+        }
+        self.keep_tests.insert(cond.to_owned(), node);
+    }
+
     /// Bind assignment targets to the node that produced the value.
     fn bind(&mut self, target: &Expr, node: &str, state: &mut State) {
+        if self.keeps_attribute(target.range()) {
+            // As in `set_by_call`.
+            let w = self.kept_node(target);
+            self.uses(target, Some(&w), None, state);
+            self.flow.incomplete.insert(ATTRIBUTE_WRITE.into());
+            self.flow.escapes.insert(w.clone());
+            self.other_escapes.insert(w);
+            return;
+        }
         if self.record {
             self.flow.written.push((node.to_owned(), target.range()));
         }
@@ -3991,6 +4059,7 @@ impl<'a> Builder<'a> {
                             }
                             let c = self.cond_node(t);
                             self.uses(t, Some(&c), None, &s);
+                            self.note_keep_test(t, &c, &s);
                             self.guards.push(c);
                             guards_pushed += 1;
                         }
@@ -4403,6 +4472,8 @@ fn build_with(
         sites,
         operand_slots: crate::fast::HashMap::default(),
         in_operand: false,
+        hook: super::hooks::Setter::of(def),
+        keep_tests: crate::fast::HashMap::default(),
         record,
     };
     b.flow.locals = local_names(def);

@@ -660,7 +660,7 @@ impl<'m> Aliases<'m> {
                 Place::Instance(f) => Some(f),
                 _ => self.instances.get(at),
             };
-            f.is_some_and(|f| self.hooked.contains(f))
+            f.is_some_and(|f| self.is_hooked(*f))
         };
         let done = if reads.open.1 || key.is_some() && reads.names {
             Err(Stop::Computed)

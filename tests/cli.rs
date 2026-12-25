@@ -887,8 +887,12 @@ fn values_follow_the_bound_argument_only() {
 #[test]
 fn methods_bind_self_and_unknown_flow_is_reported() {
     let repo = Repo::new();
-    let src = "COUNT = 0\n\n\nclass Cart:\n    def __setattr__(self, name, value):\n        object.__setattr__(self, name, [value])\n\n    def subtotal(self, n):\n        return n * 10\n\n    def total(self, n):\n        s = self.subtotal(n)\n        return s + 1\n\n    def store(self, n):\n        self.cached = self.subtotal(n)\n\n\ndef ignore():\n    cart = Cart()\n    cart.subtotal(1)\n    return 0\n\n\ndef ignore_global():\n    global COUNT\n    cart = Cart()\n    cart.subtotal(1)\n    COUNT = COUNT + 1\n";
+    let src = "class Cart:\n    def subtotal(self, n):\n        return n * 10\n\n    def total(self, n):\n        s = self.subtotal(n)\n        return s + 1\n\n    def store(self, n):\n        globals()[self.key] = self.subtotal(n)\n\n\ndef ignore():\n    cart = Cart()\n    cart.subtotal(1)\n    return 0\n";
     repo.write("m.py", src);
+    repo.write(
+        "g.py",
+        "from m import Cart\n\nCOUNT = 0\n\n\ndef ignore_global():\n    global COUNT\n    cart = Cart()\n    cart.subtotal(1)\n    COUNT = COUNT + 1\n",
+    );
     repo.commit("before");
     repo.write("m.py", &src.replace("n * 10", "n * 20"));
     repo.commit("after");
@@ -900,9 +904,9 @@ fn methods_bind_self_and_unknown_flow_is_reported() {
     );
     let r = report(out.path());
     assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.Cart.total"), "PROVEN");
-    // store writes the value to an attribute: the value is used (PROVEN), and the
+    // store writes the value to a global name: the value is used (PROVEN), and the
     // write itself is a possible effect that is not tracked further (RD401):
-    // the class stores attributes in its own way.
+    // the name is computed.
     assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.Cart.store"), "PROVEN");
     assert!(
         r["diagnostics"].as_array().unwrap().iter().any(
@@ -912,7 +916,7 @@ fn methods_bind_self_and_unknown_flow_is_reported() {
     // Fully modeled and the result is ignored: NONE. A write to a global
     // name is followed to its reads too: it does not carry the value.
     assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.ignore"), "NONE");
-    assert_eq!(value_flow(&r, "m.Cart.subtotal", "m.ignore_global"), "NONE");
+    assert_eq!(value_flow(&r, "m.Cart.subtotal", "g.ignore_global"), "NONE");
     assert_eq!(r["completeness"]["static_status"], "partial");
 }
 
@@ -11532,9 +11536,9 @@ fn only_attribute_writes_of_changed_values_make_flow_partial() {
         ),
         "{c}"
     );
-    // A class that stores attributes in its own way.
+    // A global name that is computed: any module may read it.
     let c = completeness(
-        "class Record:\n    def __setattr__(self, k, v):\n        object.__setattr__(self, k, [v])\n\n    def store(self, n):\n        self.v = predict(n)\n        return 0\n\n\ndef run(n):\n    return Record().store(n)\n",
+        "class Record:\n    def store(self, n):\n        globals()[self.key] = predict(n)\n        return 0\n\n\ndef run(n):\n    return Record().store(n)\n",
     );
     assert_eq!(c["static_status"], "partial", "{c}");
     assert!(
@@ -11559,7 +11563,7 @@ fn partial_status_says_how_much_of_the_changed_flow_is_followed() {
     let src = |k: i32| {
         format!(
             "def predict(n):\n    return n + {k}\n\n\n\
-             class Record:\n    def __setattr__(self, k, v):\n        object.__setattr__(self, k, [v])\n\n    def store(self, n):\n        self.v = predict(n)\n        return 0\n\n\n\
+             class Record:\n    def store(self, n):\n        globals()[self.key] = predict(n)\n        return 0\n\n\n\
              def run(n):\n    return Record().store(n)\n\n\n\
              def double(n):\n    return predict(n) * 2\n\n\n\
              def total(n):\n    return double(n) + 1\n"
@@ -11815,6 +11819,56 @@ fn gaps_in_tests_and_examples_do_not_make_a_change_partial() {
     assert!(c["reasons"].to_string().contains("(`predict`)"), "{c}");
 }
 
+/// An unresolved call may be a call of what has its name in that version:
+/// not of a function only the other version has, and never of a module.
+#[test]
+fn unresolved_calls_are_checked_against_the_functions_of_their_version() {
+    let run = |before: [&str; 3], after: [&str; 3]| {
+        let repo = Repo::new();
+        for ([m, limits, pick], say) in [(before, "before"), (after, "after")] {
+            repo.write("m.py", m);
+            repo.write("limits.py", limits);
+            repo.write(
+                "pick.py",
+                &format!("import sys\n\nimport m\n\n\ndef pick(name):\n    return {pick}\n"),
+            );
+            repo.write(
+                "serve.py",
+                "import sys\n\nfrom pick import pick\n\n\ndef serve(name):\n    return pick(name).load(1)\n\n\ndef other(name):\n    return sys.modules[name].limits(1)\n",
+            );
+            repo.commit(say);
+        }
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        let said = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{said}");
+        report(out.path())["completeness"].clone()
+    };
+    let limits = |n: i32| {
+        format!(
+            "import sys\n\n\ndef show(name):\n    return sys.modules[name].x({n})\n\n\nLIMIT = show('m')\n"
+        )
+    };
+    let old = "def predict(n):\n    return n + 1\n";
+    let new = "def predict(n):\n    return n + 2\n\n\ndef load(n):\n    return predict(n)\n";
+    // Only the old version does not know what `pick` gives, and has no
+    // `load`.
+    let c = run(
+        [old, &limits(1), "sys.modules[name]"],
+        [new, &limits(1), "m"],
+    );
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let c = run(
+        [new, &limits(1), "sys.modules[name]"],
+        [old, &limits(1), "m"],
+    );
+    assert_eq!(c["static_status"], "partial", "{c}");
+    assert!(c["reasons"].to_string().contains("(`load`)"), "{c}");
+    // The body of `limits` changes: a module is not called.
+    let c = run([old, &limits(1), "m"], [old, &limits(2), "m"]);
+    assert_eq!(c["static_status"], "complete", "{c}");
+}
+
 /// A function only the new version has writes the changed value into an
 /// object others hold: the write is counted on that side too.
 #[test]
@@ -11824,7 +11878,7 @@ fn writes_in_added_functions_make_a_change_partial() {
     repo.commit("before");
     repo.write(
         "m.py",
-        "def predict(n):\n    return n + 2\n\n\nclass Record:\n    def __setattr__(self, k, v):\n        object.__setattr__(self, k, [v])\n\n    def keep(self, n):\n        self.v = predict(n)\n\n\ndef run(n):\n    Record().keep(n)\n",
+        "def predict(n):\n    return n + 2\n\n\nclass Record:\n    def keep(self, n):\n        globals()[self.key] = predict(n)\n\n\ndef run(n):\n    Record().keep(n)\n",
     );
     repo.commit("after");
     let out = tempfile::tempdir().unwrap();
@@ -12681,10 +12735,19 @@ fn writes_to_attributes_of_other_objects_are_followed_by_name() {
     assert_eq!(c["static_status"], "complete", "{c}");
     let reached = reached_functions(&r, "m.predict");
     assert!(reached.iter().any(|f| f == "m.show"), "{reached:?}");
-    // A class with a custom `__setattr__` may store the value elsewhere.
-    let r = run(
-        "class Record:\n    def __setattr__(self, k, v):\n        object.__setattr__(self, k, [v])\n\n    def put(self, n):\n        self.v = predict(n)\n\n    def get(self):\n        return self.v\n",
-    );
+    // A class with a custom `__setattr__` stores what the hook makes of it.
+    let class = |hook: &str| {
+        format!(
+            "class Record:\n    def __setattr__(self, k, v):\n        {hook}\n\n    def put(self, n):\n        self.v = predict(n)\n\n    def get(self):\n        return self.v\n"
+        )
+    };
+    let r = run(&class("object.__setattr__(self, k, [v])"));
+    let c = &r["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let reached = reached_functions(&r, "m.predict");
+    assert!(reached.iter().any(|f| f == "m.Record.get"), "{reached:?}");
+    // A hook that does not show where it stores the value.
+    let r = run(&class("exec('self.' + k + ' = v')"));
     let c = &r["completeness"];
     assert_eq!(c["static_status"], "partial", "{c}");
     assert!(c["reasons"].to_string().contains("m.Record.put"), "{c}");

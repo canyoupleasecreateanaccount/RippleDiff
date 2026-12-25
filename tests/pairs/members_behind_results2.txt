@@ -1,0 +1,337 @@
+Changed properties and methods of objects in what a stopped function gives, and objects with other values given to outside code.
+=== base m.py
+import ext
+
+
+def limit():
+    return 1
+
+
+class Box:
+    def __init__(self, k: int):
+        self.k = k
+
+    def other(self):
+        return limit()
+
+    @property
+    def size(self):
+        return limit()
+
+
+class Cup:
+    def __init__(self, k: int):
+        self.k = k
+
+    def other(self):
+        return 5
+
+
+def first(xs, k: int):
+    if "%*d" % (5, k) > "3":
+        k += 1
+    return xs[0]
+
+
+def table(xs, k: int):
+    if "%*d" % (5, k) > "3":
+        k += 1
+    return {x.k: x for x in xs}
+
+
+def i1(k: int):
+    limit()
+    f = getattr(first([Box(1), Box(2)], k), "oth" + "er")
+    return f()
+
+
+def i2(k: int):
+    limit()
+    out = []
+    for name, b in table([Cup(1), Box(2)], k).items():
+        out.append(b.other())
+    return out
+
+
+def i3(k: int):
+    limit()
+    return first([Cup(1), Box(2)], k).size
+
+
+def i4(k: int):
+    limit()
+    t = table([Cup(1), Box(2)], k)
+    return [t[i].other() for i in t]
+
+
+def i5(k: int):
+    limit()
+    t = table([Cup(1), Box(2)], k)
+    return list(map(lambda b: b.other(), t.values()))
+
+
+def i6(k: int):
+    limit()
+    return first([lambda: 3, limit], k)()
+
+
+def i7(k: int):
+    limit()
+    x = first([Cup(1), Box(2)], k)
+    return x.size + 1 if isinstance(x, Box) else 0
+
+
+def i8(k: int):
+    limit()
+    x = first([Cup(1), Box(2)], k)
+    return "%s" % (x.size,)
+
+
+
+def i9(k: int):
+    limit()
+    x = first([Cup(1), Box(2)], k)
+    ext.save(x)
+    return 1
+
+
+def i10(k: int):
+    limit()
+    return ext.dumps([first([Cup(1), Box(2)], k)])
+
+
+def i11(k: int):
+    limit()
+    x = first([Cup(1), Box(2)], k)
+    if x.size > 3:
+        return 1
+    return 2
+
+
+def i12(k: int):
+    limit()
+    return first([Cup(1), Box(2)], k).k + 1
+
+
+def i13(k: int):
+    limit()
+    match first([Cup(1), Box(2)], k):
+        case Box(size=1):
+            return 1
+        case _:
+            return 2
+
+
+def i14(k: int):
+    limit()
+    ext.save(Box(k))
+    return 1
+
+
+def i15(k: int):
+    limit()
+    match ext.get(k):
+        case Box(size=1):
+            return 1
+        case _:
+            return 2
+
+
+def i16(k: int):
+    ext.save(Cup(limit()))
+    return 1
+
+
+def i17(k: int):
+    ext.save(first([Cup(limit())], k))
+    return 1
+
+
+def i18(k: int):
+    ext.save(first([limit()], k))
+    return 1
+
+
+def i19(k: int):
+    a = Cup(limit())
+    table([a], k)
+    ext.save(a)
+    return 1
+=== head m.py
+import ext
+
+
+def limit():
+    return 2
+
+
+class Box:
+    def __init__(self, k: int):
+        self.k = k
+
+    def other(self):
+        return limit()
+
+    @property
+    def size(self):
+        return limit()
+
+
+class Cup:
+    def __init__(self, k: int):
+        self.k = k
+
+    def other(self):
+        return 5
+
+
+def first(xs, k: int):
+    if "%*d" % (5, k) > "3":
+        k += 1
+    return xs[0]
+
+
+def table(xs, k: int):
+    if "%*d" % (5, k) > "3":
+        k += 1
+    return {x.k: x for x in xs}
+
+
+def i1(k: int):
+    limit()
+    f = getattr(first([Box(1), Box(2)], k), "oth" + "er")
+    return f()
+
+
+def i2(k: int):
+    limit()
+    out = []
+    for name, b in table([Cup(1), Box(2)], k).items():
+        out.append(b.other())
+    return out
+
+
+def i3(k: int):
+    limit()
+    return first([Cup(1), Box(2)], k).size
+
+
+def i4(k: int):
+    limit()
+    t = table([Cup(1), Box(2)], k)
+    return [t[i].other() for i in t]
+
+
+def i5(k: int):
+    limit()
+    t = table([Cup(1), Box(2)], k)
+    return list(map(lambda b: b.other(), t.values()))
+
+
+def i6(k: int):
+    limit()
+    return first([lambda: 3, limit], k)()
+
+
+def i7(k: int):
+    limit()
+    x = first([Cup(1), Box(2)], k)
+    return x.size + 1 if isinstance(x, Box) else 0
+
+
+def i8(k: int):
+    limit()
+    x = first([Cup(1), Box(2)], k)
+    return "%s" % (x.size,)
+
+
+
+def i9(k: int):
+    limit()
+    x = first([Cup(1), Box(2)], k)
+    ext.save(x)
+    return 1
+
+
+def i10(k: int):
+    limit()
+    return ext.dumps([first([Cup(1), Box(2)], k)])
+
+
+def i11(k: int):
+    limit()
+    x = first([Cup(1), Box(2)], k)
+    if x.size > 3:
+        return 1
+    return 2
+
+
+def i12(k: int):
+    limit()
+    return first([Cup(1), Box(2)], k).k + 1
+
+
+def i13(k: int):
+    limit()
+    match first([Cup(1), Box(2)], k):
+        case Box(size=1):
+            return 1
+        case _:
+            return 2
+
+
+def i14(k: int):
+    limit()
+    ext.save(Box(k))
+    return 1
+
+
+def i15(k: int):
+    limit()
+    match ext.get(k):
+        case Box(size=1):
+            return 1
+        case _:
+            return 2
+
+
+def i16(k: int):
+    ext.save(Cup(limit()))
+    return 1
+
+
+def i17(k: int):
+    ext.save(first([Cup(limit())], k))
+    return 1
+
+
+def i18(k: int):
+    ext.save(first([limit()], k))
+    return 1
+
+
+def i19(k: int):
+    a = Cup(limit())
+    table([a], k)
+    ext.save(a)
+    return 1
+=== expect
+m.i1: outside_changed
+m.i2: same outside_changed output_changed
+m.i3: outside_changed
+m.i4: same outside_changed output_changed
+m.i5: same outside_changed output_changed
+m.i6: outside_changed
+m.i7: same output_changed
+m.i8: outside_changed
+m.i9: same
+m.i10: outside_changed
+m.i11: unknown
+m.i12: same
+m.i13: same output_changed branch_changed
+m.i14: same
+m.i15: same output_changed branch_changed
+m.i16: outside_changed
+m.i17: outside_changed
+m.i18: outside_changed
+m.i19: outside_changed

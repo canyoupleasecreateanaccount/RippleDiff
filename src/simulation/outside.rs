@@ -395,6 +395,59 @@ pub fn given_to(call: &str, code: &str) -> String {
     format!("gives {} code that changed: {code}", fit(call))
 }
 
+/// How the versions gave `call` objects or containers with other values: `b`
+/// and `a` are what it got.
+pub fn given_other(call: &str, b: &[Value], a: &[Value]) -> String {
+    let call = fit(call);
+    let found = (b.iter().zip(a)).find_map(|(b, a)| first_other(b, a, 0));
+    match found {
+        Some((place, b, a)) => {
+            let (b, a) = narrowed(&b, &a, 0);
+            let what = format!("gives {call} an object with {place}");
+            sides(&what, &b, &a)
+        }
+        None => format!("gives {call} other values"),
+    }
+}
+
+/// The first place in two values where they show as different (`.k[0]`),
+/// and what is there.
+fn first_other(b: &Value, a: &Value, depth: usize) -> Option<(String, String, String)> {
+    if depth > 6 {
+        return None;
+    }
+    let items = |b: &[Value], a: &[Value]| {
+        (b.iter().zip(a).enumerate()).find_map(|(i, (b, a))| {
+            let (place, b, a) = first_other(b, a, depth + 1)?;
+            Some((format!("[{i}]{place}"), b, a))
+        })
+    };
+    let inner = match (b, a) {
+        (Value::List(b), Value::List(a)) => items(&b.borrow(), &a.borrow()),
+        (Value::Tuple(b), Value::Tuple(a)) => items(b, a),
+        (Value::Dict(b), Value::Dict(a)) => {
+            let (b, a) = (b.borrow(), a.borrow());
+            b.iter().zip(a.iter()).find_map(|((k, b), (l, a))| {
+                let (place, b, a) = first_other(b, a, depth + 1).filter(|_| k.same(l))?;
+                Some((format!("[{k}]{place}"), b, a))
+            })
+        }
+        (Value::Object(b), Value::Object(a)) if b.class == a.class => {
+            let (b, a) = (b.attrs.borrow(), a.attrs.borrow());
+            b.iter().find_map(|(k, x)| {
+                let (_, y) = a.iter().find(|(n, _)| n == k && !value::is_hidden(k))?;
+                let (place, b, a) = first_other(x, y, depth + 1)?;
+                Some((format!(".{k}{place}"), b, a))
+            })
+        }
+        _ => None,
+    };
+    inner.or_else(|| {
+        let (b, a) = (b.to_string(), a.to_string());
+        (b != a).then_some((String::new(), b, a))
+    })
+}
+
 /// The first item the versions wrote into `o` differently.
 fn items_written(o: &value::Object, b: &Value, a: &Value) -> String {
     let pairs = |v: &Value| match v {

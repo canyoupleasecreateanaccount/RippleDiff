@@ -1,4 +1,4 @@
-//! Public report model (`analysis.json`), schema version 0.7.
+//! Public report model (`analysis.json`), schema version 0.9.
 //!
 //! Language-neutral and serialized independently of internal indexes
 //! (SDD §8). All collections are sorted before serialization so identical
@@ -659,6 +659,28 @@ impl Lit {
         })
     }
 
+    /// Where this value stands to another number or text; `None` for
+    /// values Python does not order.
+    fn order(&self, other: &Lit) -> Option<std::cmp::Ordering> {
+        use Lit::*;
+        let whole = |l: &Lit| match l {
+            Bool(b) => Some(i64::from(*b)),
+            Int(i) => Some(*i),
+            _ => Option::None,
+        };
+        let number = |l: &Lit| match l {
+            Float(f) => Some(*f),
+            l => whole(l).map(|i| i as f64),
+        };
+        if let (Str(a), Str(b)) = (self, other) {
+            return Some(a.cmp(b));
+        }
+        if let (Some(a), Some(b)) = (whole(self), whole(other)) {
+            return Some(a.cmp(&b));
+        }
+        number(self)?.partial_cmp(&number(other)?)
+    }
+
     /// Python's truth value, where it is certain.
     pub fn truthy(&self) -> Option<bool> {
         match self {
@@ -672,6 +694,36 @@ impl Lit {
     }
 }
 
+/// `<`, `<=`, `>` and `>=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Order {
+    /// `a < b` as `b > a`.
+    pub fn turned(self) -> Order {
+        match self {
+            Order::Lt => Order::Gt,
+            Order::Le => Order::Ge,
+            Order::Gt => Order::Lt,
+            Order::Ge => Order::Le,
+        }
+    }
+
+    fn holds(self, of: std::cmp::Ordering) -> bool {
+        match self {
+            Order::Lt => of.is_lt(),
+            Order::Le => of.is_le(),
+            Order::Gt => of.is_gt(),
+            Order::Ge => of.is_ge(),
+        }
+    }
+}
+
 /// What a question asks about a value from outside.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fact {
@@ -679,6 +731,8 @@ pub enum Fact {
     Eq(Lit),
     /// `bool(x)`.
     Truthy,
+    /// `x < lit` and the like, with a number or a text.
+    Order(Order, Lit),
 }
 
 /// An answered question with its meaning and answer.
@@ -693,40 +747,178 @@ pub struct QuestionFact {
 
 /// Whether some value answers all `facts` (about one value) as they were
 /// answered: `Some(false)` when they contradict each other (`x == 1` and
-/// `x == 2`, or `x == 0` and `bool(x)`), `None` when it is not certain.
+/// `x == 2`, `x == 0` and `bool(x)`, `x > 3` and `x < 2`), `None` when it is
+/// not certain. A value that was ordered against numbers is taken to be a
+/// number, one ordered against texts a text; NaN is left out.
 pub fn facts_fit(facts: &[&QuestionFact]) -> Option<bool> {
     let equal = facts.iter().find_map(|f| match &f.fact {
         Fact::Eq(lit) if f.answer => Some(lit),
         _ => None,
     });
+    if let Some(v) = equal {
+        return answers_hold(v, facts);
+    }
+    let whole = facts.first().is_some_and(|f| is_whole(&f.about));
+    let ordered = facts.iter().find_map(|f| match &f.fact {
+        Fact::Order(_, lit) => Some(lit),
+        _ => None,
+    });
+    let falsy = facts
+        .iter()
+        .any(|f| matches!(f.fact, Fact::Truthy) && !f.answer);
+    if whole || ordered.is_some() {
+        let text = matches!(ordered, Some(Lit::Str(_)));
+        if falsy {
+            let zero = match text {
+                true => Lit::Str(String::new()),
+                false => Lit::Int(0),
+            };
+            return answers_hold(&zero, facts);
+        }
+        return within_bounds(facts, whole, text);
+    }
     // Without an equality that holds, some other value fits: equal to none
     // of the literals, with either truth value. A false value that is not
     // a false literal it was compared with (`not x` but `x != ""`) needs
     // another type than the literal (`0`, `None`, `[]`), which the outside
     // code may never return: not certain.
-    let Some(v) = equal else {
-        let falsy = facts
-            .iter()
-            .any(|f| matches!(f.fact, Fact::Truthy) && !f.answer);
-        let unequal_falsy = facts
-            .iter()
-            .any(|f| matches!(&f.fact, Fact::Eq(lit) if !f.answer && lit.truthy() == Some(false)));
-        return if falsy && unequal_falsy {
-            None
-        } else {
-            Some(true)
-        };
-    };
+    let unequal_falsy = facts
+        .iter()
+        .any(|f| matches!(&f.fact, Fact::Eq(lit) if !f.answer && lit.truthy() == Some(false)));
+    if falsy && unequal_falsy {
+        None
+    } else {
+        Some(true)
+    }
+}
+
+/// Whether the value named so is a whole number from zero up: `len(x)`.
+fn is_whole(about: &str) -> bool {
+    about.starts_with("len(") && about.ends_with(')')
+}
+
+/// Whether `v` answers all `facts` as they were answered.
+fn answers_hold(v: &Lit, facts: &[&QuestionFact]) -> Option<bool> {
     for f in facts {
         let holds = match &f.fact {
             Fact::Eq(lit) => v.equals(lit)?,
             Fact::Truthy => v.truthy()?,
+            Fact::Order(_, Lit::Enum(_)) => return None,
+            Fact::Order(op, lit) => match (v, v.order(lit)) {
+                (Lit::Enum(_), _) => return None,
+                (_, Some(of)) => op.holds(of),
+                // `None < 5` raises: neither answer is one.
+                (_, None) => return Some(false),
+            },
         };
         if holds != f.answer {
             return Some(false);
         }
     }
     Some(true)
+}
+
+/// The same for a number (`whole`: one like `len(x)`) or a text that equals
+/// none of the literals and is not false: whether the answers about its
+/// order leave room for one.
+fn within_bounds(facts: &[&QuestionFact], whole: bool, text: bool) -> Option<bool> {
+    // The bounds, and whether the bound itself is left out.
+    let mut low: Option<(&Lit, bool)> = None;
+    let mut high: Option<(&Lit, bool)> = None;
+    let mut out: Vec<&Lit> = Vec::new();
+    let zero = Lit::Int(0);
+    if whole {
+        low = Some((&zero, false));
+    }
+    for f in facts {
+        let (op, lit) = match &f.fact {
+            Fact::Order(op, lit) => (*op, lit),
+            Fact::Eq(lit) => {
+                out.push(lit);
+                continue;
+            }
+            Fact::Truthy => {
+                out.push(&zero);
+                continue;
+            }
+        };
+        if matches!(lit, Lit::Str(_)) != text || lit.order(lit).is_none() {
+            return None;
+        }
+        // `not x < 5` is `x >= 5`.
+        let (up, open) = match (op, f.answer) {
+            (Order::Lt, true) | (Order::Ge, false) => (true, true),
+            (Order::Le, true) | (Order::Gt, false) => (true, false),
+            (Order::Gt, true) | (Order::Le, false) => (false, true),
+            (Order::Ge, true) | (Order::Lt, false) => (false, false),
+        };
+        let bound = if up { &mut high } else { &mut low };
+        let tighter = bound.is_none_or(|(old, old_open)| {
+            let of = lit.order(old);
+            let of = if up { of.map(|o| o.reverse()) } else { of };
+            of.is_some_and(|o| o.is_gt() || (o.is_eq() && open && !old_open))
+        });
+        if tighter {
+            *bound = Some((lit, open));
+        }
+    }
+    let excluded = |v: &Lit| {
+        out.iter()
+            .any(|lit| lit.equals(v) == Some(true) || (**lit == zero && v.truthy() == Some(false)))
+    };
+    if let (Some((l, l_open)), Some((h, h_open))) = (low, high) {
+        let of = l.order(h)?;
+        if of.is_gt() || (of.is_eq() && (l_open || h_open || excluded(l))) {
+            return Some(false);
+        }
+        if of.is_eq() || text {
+            return Some(true);
+        }
+    }
+    if text {
+        return Some(true);
+    }
+    // Between two whole numbers (`x > 3`, `x < 4`) only a fraction fits,
+    // which the outside code may never return.
+    let nearest = |(v, open): (&Lit, bool), up: bool| -> Option<i64> {
+        let step = |i: i64| {
+            if up {
+                i.checked_sub(1)
+            } else {
+                i.checked_add(1)
+            }
+        };
+        match v {
+            Lit::Int(i) if open => step(*i),
+            Lit::Int(i) => Some(*i),
+            Lit::Bool(b) if open => step(i64::from(*b)),
+            Lit::Bool(b) => Some(i64::from(*b)),
+            Lit::Float(f) if f.abs() < 1e15 => {
+                let near = if up { f.floor() } else { f.ceil() } as i64;
+                if open && near as f64 == *f {
+                    step(near)
+                } else {
+                    Some(near)
+                }
+            }
+            _ => None,
+        }
+    };
+    let (Some(l), Some(h)) = (low, high) else {
+        return Some(true);
+    };
+    let (Some(first), Some(last)) = (nearest(l, false), nearest(h, true)) else {
+        return None;
+    };
+    const FEW: i64 = 64;
+    let none_left =
+        last < first || (last - first < FEW && (first..=last).all(|i| excluded(&Lit::Int(i))));
+    match none_left {
+        true if whole => Some(false),
+        true if matches!(l.0, Lit::Float(_)) || matches!(h.0, Lit::Float(_)) => Some(true),
+        true => None,
+        false => Some(true),
+    }
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -1137,6 +1329,86 @@ mod fact_tests {
         assert_eq!(
             fit(&[eq(Lit::Enum("m.C.A".into()), true), eq(Lit::Int(1), false)]),
             None
+        );
+    }
+
+    #[test]
+    fn answers_about_the_order_fit_one_number_or_text() {
+        let eq = |v: i64, a: bool| fact(Fact::Eq(Lit::Int(v)), a);
+        let is = |op: Order, v: i64, a: bool| fact(Fact::Order(op, Lit::Int(v)), a);
+        let fit = |facts: &[QuestionFact]| facts_fit(&facts.iter().collect::<Vec<_>>());
+        use Order::*;
+        // `x >= 400` and not `x > 400`: 400. The other way round: nothing.
+        assert_eq!(fit(&[is(Ge, 400, true), is(Gt, 400, false)]), Some(true));
+        assert_eq!(fit(&[is(Ge, 400, false), is(Gt, 400, true)]), Some(false));
+        assert_eq!(
+            fit(&[is(Ge, 400, true), is(Gt, 400, false), eq(400, false)]),
+            Some(false)
+        );
+        assert_eq!(fit(&[is(Gt, 3, true), is(Lt, 9, true)]), Some(true));
+        assert_eq!(fit(&[is(Gt, 9, true), is(Lt, 3, true)]), Some(false));
+        // Only a fraction is above 3 and below 4.
+        assert_eq!(fit(&[is(Gt, 3, true), is(Lt, 4, true)]), None);
+        assert_eq!(
+            fit(&[
+                is(Gt, 3, true),
+                fact(Fact::Order(Lt, Lit::Float(3.5)), true)
+            ]),
+            Some(true)
+        );
+        assert_eq!(fit(&[is(Gt, 3, true), eq(5, true)]), Some(true));
+        assert_eq!(fit(&[is(Gt, 3, true), eq(2, true)]), Some(false));
+        // `None > 3` raises.
+        assert_eq!(
+            fit(&[is(Gt, 3, false), fact(Fact::Eq(Lit::None), true)]),
+            Some(false)
+        );
+        assert_eq!(
+            fit(&[is(Gt, 3, true), fact(Fact::Truthy, false)]),
+            Some(false)
+        );
+        assert_eq!(
+            fit(&[is(Lt, 3, true), fact(Fact::Truthy, false)]),
+            Some(true)
+        );
+        let text = |op: Order, v: &str, a: bool| fact(Fact::Order(op, Lit::Str(v.into())), a);
+        assert_eq!(fit(&[text(Lt, "b", true), text(Gt, "a", true)]), Some(true));
+        assert_eq!(
+            fit(&[text(Lt, "a", true), text(Gt, "b", true)]),
+            Some(false)
+        );
+        // Compared with a number and a text.
+        assert_eq!(fit(&[text(Lt, "a", true), is(Gt, 1, true)]), None);
+    }
+
+    #[test]
+    fn a_length_is_a_whole_number_from_zero() {
+        let len = |f: Fact, a: bool| QuestionFact {
+            about: "len(load()#1)".into(),
+            ..fact(f, a)
+        };
+        let is = |op: Order, v: i64, a: bool| len(Fact::Order(op, Lit::Int(v)), a);
+        let fit = |facts: &[QuestionFact]| facts_fit(&facts.iter().collect::<Vec<_>>());
+        assert_eq!(
+            fit(&[is(Order::Gt, 0, true), is(Order::Ge, 1, false)]),
+            Some(false)
+        );
+        assert_eq!(fit(&[is(Order::Lt, 0, true)]), Some(false));
+        assert_eq!(
+            fit(&[is(Order::Lt, 1, true), len(Fact::Truthy, true)]),
+            Some(false)
+        );
+        assert_eq!(
+            fit(&[len(Fact::Eq(Lit::Int(0)), false), len(Fact::Truthy, false)]),
+            Some(false)
+        );
+        assert_eq!(
+            fit(&[
+                len(Fact::Eq(Lit::Int(0)), false),
+                len(Fact::Eq(Lit::Int(1)), false),
+                is(Order::Lt, 2, true)
+            ]),
+            Some(false)
         );
     }
 }

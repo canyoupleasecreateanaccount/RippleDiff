@@ -764,6 +764,8 @@ struct SideOutcome {
     module_state: funcs::State,
     /// Why what those hold that are `None` there is not known.
     module_unknown: BTreeMap<String, String>,
+    /// See [`eval::RunResult::changed_given`].
+    changed_given: BTreeSet<eval::CallNumber>,
 }
 
 /// What a run left in an input.
@@ -868,6 +870,7 @@ impl SideOutcome {
             built_before: Vec::new(),
             module_state: Default::default(),
             module_unknown: BTreeMap::new(),
+            changed_given: BTreeSet::new(),
         }
     }
 }
@@ -883,6 +886,40 @@ const ANSWER_REST: &str = "?";
 fn run_side(
     spec: &ScenarioSpec,
     snap: &dyn SimEnv,
+    unchanged: Option<Same<'_>>,
+    side_inputs: &BTreeMap<String, serde_json::Value>,
+    side_stubs: &BTreeMap<String, serde_json::Value>,
+    detail: Detail,
+) -> Result<SideOutcome> {
+    /// Runs of one version that keep what more and more calls are given.
+    const TURNS: usize = 4;
+    let mut keep = std::rc::Rc::new(BTreeSet::new());
+    let mut steps = 0;
+    for turn in 1.. {
+        let unchanged = unchanged.map(|same| (same, keep.clone()));
+        let mut out = run_side_once(spec, snap, unchanged, side_inputs, side_stubs, detail)?;
+        steps += out.run.steps;
+        out.run.steps = steps;
+        let more = std::mem::take(&mut out.changed_given);
+        if turn == TURNS || more.is_empty() {
+            return Ok(out);
+        }
+        std::rc::Rc::make_mut(&mut keep).extend(more);
+    }
+    unreachable!("the last turn returns")
+}
+
+/// See [`eval::Unchanged`].
+type Same<'a> = &'a dyn Fn(&str) -> Option<std::rc::Rc<eval::ReadNames>>;
+
+/// See [`Same`], and the calls whose arguments the run keeps as they are
+/// given.
+type SameKept<'a> = (Same<'a>, std::rc::Rc<BTreeSet<eval::CallNumber>>);
+
+fn run_side_once(
+    spec: &ScenarioSpec,
+    snap: &dyn SimEnv,
+    unchanged: Option<SameKept<'_>>,
     side_inputs: &BTreeMap<String, serde_json::Value>,
     side_stubs: &BTreeMap<String, serde_json::Value>,
     detail: Detail,
@@ -892,7 +929,7 @@ fn run_side(
     // defense (a recorded generator or function still shares its items
     // with the run).
     let guarded = guard::guarded(|| {
-        let outcome = run_side_unguarded(spec, snap, side_inputs, side_stubs, detail);
+        let outcome = run_side_unguarded(spec, snap, unchanged, side_inputs, side_stubs, detail);
         let (_, stop) = crate::languages::python::value::end_run();
         (outcome, stop)
     });
@@ -907,6 +944,7 @@ fn run_side(
 fn run_side_unguarded(
     spec: &ScenarioSpec,
     snap: &dyn SimEnv,
+    unchanged: Option<SameKept<'_>>,
     side_inputs: &BTreeMap<String, serde_json::Value>,
     side_stubs: &BTreeMap<String, serde_json::Value>,
     detail: Detail,
@@ -964,6 +1002,7 @@ fn run_side_unguarded(
             built_before: Vec::new(),
             module_state: Default::default(),
             module_unknown: BTreeMap::new(),
+            changed_given: BTreeSet::new(),
         });
     };
     let p = &def.parameters;
@@ -1114,6 +1153,9 @@ fn run_side_unguarded(
     if let Some(seed) = answer_rest {
         interp.answer_rest(seed);
     }
+    if let Some((same, keep)) = unchanged {
+        interp = interp.unchanged(std::rc::Rc::new(same), keep);
+    }
     let interp = match detail {
         Detail::Full => interp,
         Detail::Summary => interp.statuses_only(),
@@ -1191,6 +1233,9 @@ fn run_side_unguarded(
     let around = std::mem::take(&mut out.around);
     let mut module_unknown: BTreeMap<String, String> = BTreeMap::new();
     for (n, v) in &out.module_state {
+        if n.starts_with(eval::READ_KEY) {
+            continue;
+        }
         let why = match v {
             None => out.module_reasons.get(n).cloned(),
             Some(v) if known(v) => continue,
@@ -1400,6 +1445,7 @@ fn run_side_unguarded(
         stopped: out.stopped,
         given_unknown: out.given_unknown,
         unlogged_calls: out.unlogged_calls,
+        changed_given: out.changed_given,
         stubbed: out
             .stub_calls
             .into_iter()
@@ -1922,12 +1968,14 @@ fn run_in_order(
             own_arguments(spec, &spec.inputs_after, after, before),
         )
     };
+    let unchanged = |symbol: &str| funcs::unchanged(before, after, symbol);
+    let unchanged: Option<Same<'_>> = (!alone).then_some(&unchanged);
     let side =
         |env: &dyn SimEnv, own: Option<OwnArguments>, inputs, stubs| -> Result<SideOutcome> {
             let Some((inputs, left_out)) = own else {
-                return run_side(spec, env, inputs, stubs, detail);
+                return run_side(spec, env, unchanged, inputs, stubs, detail);
             };
-            let mut side = run_side(spec, env, &inputs, stubs, detail)?;
+            let mut side = run_side(spec, env, unchanged, &inputs, stubs, detail)?;
             side.run.diagnostics.extend(left_out);
             Ok(side)
         };
@@ -2647,8 +2695,8 @@ fn paired(
     let other_deeds = (rc == Comparison3::Same && !alone)
         .then(|| {
             funcs::other_deeds(
-                (b.outside_log(), &b.stubbed),
-                (a.outside_log(), &a.stubbed),
+                (b.outside_log(), &b.stubbed, &b.stopped),
+                (a.outside_log(), &a.stubbed, &a.stopped),
                 (before, after),
                 states,
             )

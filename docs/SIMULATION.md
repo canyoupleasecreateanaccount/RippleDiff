@@ -1281,17 +1281,27 @@ dispatch (`section in (..., "indexers")`) is tried.
 
 Explore answers each question on its own, so two questions about one
 value can get answers that do not fit together (`x == ""` and `bool(x)`
-both true). Plain questions (`x == <literal>`, `x is None`, `bool(x)`)
+both true). Plain questions (`x == <literal>`, `x is None`, `bool(x)`,
+`x < <number or text>` and the other three orders)
 say what the value is: within a run, once `x == 200` is answered yes,
-`x == 204` is no and `bool(x)` is yes whatever the stubs say, and an
-answer that cannot fit the earlier ones (`bool(x)` no, then `x == "dev"`)
+`x == 204` is no, `x > 100` is yes and `bool(x)` is yes whatever the
+stubs say, and an
+answer that cannot fit the earlier ones (`bool(x)` no, then `x == "dev"`;
+`x > 9` yes, then `x > 5`)
 follows from them. Where the answers both versions used fit one value,
 the versions may ask different plain questions about it (the order of
-the checks changed, `x == 200` became `x in (200, 204)`): both runs hold
-for that value. A false value that is not a false literal it was compared
+the checks changed, `x == 200` became `x in (200, 204)`, `x >= 400`
+became `x > 400`): both runs hold
+for that value, so a moved bound is a changed output for the values
+between the bounds and for no other. A value that was put in order with
+numbers is taken to be a number, one put in order with texts a text;
+`len(x)` is a whole number from 0 up. A false value that is not a false
+literal it was compared
 with (`not x`, but `x != ""`) would need another type (`0`, `None`) that
 the outside code may never return, so such answers do not count as
-fitting. Answers no value fits in both versions (`x == "dev"`
+fitting, and neither do those that only a fraction between two whole
+numbers fits (`x > 399`, not `x >= 400`). Answers no value fits in both
+versions (`x == "dev"`
 true in one, `x == "prod"` true in the other) are no input, and Explore
 drops such a combination. A case lists the answers the runs used, not the
 stubs' (with `x == 'auto'` true, `x == 'multinomial'` is listed false),
@@ -1617,7 +1627,8 @@ Where that state can be told apart, it is marked as unknown instead of
 stopping the run: the objects a callee that stopped may have changed (the
 arguments the analysis below names, and all they hold), and the receiver
 of `out.append(x)` when it is a local or an attribute an object holds
-itself. The caller goes on; reading such an object through any name,
+itself. Such marks stay where no value from outside stands for the state
+(below). The caller goes on; reading such an object through any name,
 returning it or passing it to a stub makes the case UNKNOWN with the
 callee's reason (`m.fill stopped before finishing (...) after receiving a
 mutable object, so that object's state is unknown`), and a caller that
@@ -1630,29 +1641,40 @@ outside code only (`log.info("total %s", total(order))`), is then not
 called the same: the case stays UNKNOWN with the callee's reason, unless
 another part of the result surely differs.
 
-A callee that stops early is checked first: a conservative analysis of
-its code (and of the code it calls) says which parameters it may change
-in place (attribute or item assignment, in-place operators, methods not
-known to be read-only, passing the object to code that may change it) and
-whether it may change a module constant. When it can change neither what
-it received nor module state, the caller goes on with its objects known
-and only the call's result unknown. Only the code from the point where
-the callee stopped on is checked: changes made before the stop already
-happened in the simulated run. A stop inside a loop, `try` or `with`
-checks the whole statement, since its body may run again.
+A callee that stops early is checked first: an analysis of its code (and
+of the code it calls) says what it may still change of the objects it can
+reach: which attributes of an argument, the objects those attributes hold,
+module constants, and containers and objects a class holds. Only that
+becomes unknown, and the caller goes on; when it can change nothing, only
+the call's result is unknown. The analysis follows an object through
+names, attributes, containers, loops, `with`, `match`, results of calls
+and methods that return `self` or a part of it, uses the classes of the
+arguments the run gave (an overridden method, a builtin container), and
+takes whatever it cannot follow as a change. Only the code from the point
+where the callee stopped on is checked: changes made before the stop
+already happened in the simulated run. A stop inside a loop, `try` or
+`with` checks the whole statement, since its body may run again. A later
+assignment makes an attribute known again.
 
-When the only changes it may make to an argument are stores to that
-parameter's own attributes (`state.token = value`, `self.count += 1`, directly or in a method or
-function that receives the parameter and only does such stores) and
-the argument is a plain object of the analyzed code, those attributes
-become unknown and the caller goes on: reading one of them is unknown,
-the object's other attributes stay known, and a later assignment makes
-the attribute known again. Changes through another name, a nested
-attribute (`state.items[0] = 1`), a method or a call still stop the
-caller. A method of the analyzed code that stops makes unknown only the
-objects its attributes held that it may still change (the list
-`self.items` holds after `self.items.append(x)`), not the object it ran
-on: its other attributes stay known (`h.size`).
+A callee that is the same in both versions (its code, the code it calls
+and the names they read, as for functions that run the same code above)
+and that stops gives the same result in both for the same arguments. Its
+result is then a value from outside named after the call
+(`<external m.render(3)#1>`), and what it may still change becomes such
+values too (`(m.Box.n after m.Box.fill(...)#1)`), so the caller goes on,
+as it does after a call of outside code, and the cases ask the same kinds
+of questions about these values. Two of them are the same when the
+function, its arguments and what the function reads are; a call with
+another argument is `outside_changed`. This holds only when both versions
+run and only where a stub for the function could not do better: a callee
+that stopped at a question that a stub can answer stops the case, and the
+next round answers it.
+
+A value from outside that `isinstance` or a class pattern found to be an
+object of a class of the analyzed code (`if isinstance(x, Box): return
+x.size`) uses the members of that class that the change reaches: the
+property or method runs with the value as `self`. Members that are the
+same in both versions stay values from outside.
 
 The reason of an UNKNOWN result names where the run stopped and, when
 that came from an earlier unknown value (a callee that stopped, a

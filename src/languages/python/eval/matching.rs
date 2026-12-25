@@ -139,6 +139,12 @@ impl<'s> Interp<'s> {
                     .unwrap_or_else(|| "custom comparison result is unknown".into()))),
             };
         }
+        let outside = |v: &Value| matches!(v, Value::Object(o) if value::is_external(&o.class));
+        if outside(v) || outside(want) {
+            let equal = self.equal_items(want, v)?;
+            let why = || self.reason.clone().unwrap_or_default();
+            return Ok(equal.ok_or_else(why));
+        }
         match value::equals(v, want) {
             Ok(b) => Ok(Ok(b)),
             Err(value::Flow::Raise { exc, msg }) => Err(Abort::Raise { exc, msg }),
@@ -513,7 +519,7 @@ impl<'s> Interp<'s> {
                         });
                     }
                     for (p, name) in args.patterns.iter().zip(names.iter()) {
-                        match self.attribute_for_pattern(v, name)? {
+                        match self.attribute_for_pattern(v, name, depth)? {
                             Err(r) => return Ok(Err(r)),
                             Ok(None) => return Ok(Ok(false)),
                             Ok(Some(x)) => match self.pattern(f, p, &x, depth)? {
@@ -526,7 +532,7 @@ impl<'s> Interp<'s> {
             }
         }
         for kw in &args.keywords {
-            match self.attribute_for_pattern(v, kw.attr.id.as_str())? {
+            match self.attribute_for_pattern(v, kw.attr.id.as_str(), depth)? {
                 Err(r) => return Ok(Err(r)),
                 Ok(None) => return Ok(Ok(false)),
                 Ok(Some(x)) => match self.pattern(f, &kw.pattern, &x, depth)? {
@@ -540,8 +546,30 @@ impl<'s> Interp<'s> {
 
     /// `getattr(v, name)` for a class pattern: `Ok(None)` when the
     /// attribute is missing (no match).
-    fn attribute_for_pattern(&mut self, v: &Value, name: &str) -> R<Result<Option<Value>, String>> {
+    fn attribute_for_pattern(
+        &mut self,
+        v: &Value,
+        name: &str,
+        depth: usize,
+    ) -> R<Result<Option<Value>, String>> {
+        if let Some(found) = self.changed_member(v, name, depth)? {
+            return Ok(match found {
+                Some(x) => Ok(Some(x)),
+                None => Err(self.reason.clone().unwrap_or_default()),
+            });
+        }
         match v {
+            // A question about an outside value is left to be answered.
+            Value::Object(o) if value::is_external(&o.class) && o.get(name).is_none() => {
+                let Some(x) = o.grow(name) else {
+                    return Ok(Err(format!(
+                        "attribute .{name} of {} is not known",
+                        value::placeholder_label(&o.class)
+                    )));
+                };
+                self.external_seen(&x);
+                Ok(Ok(Some(x)))
+            }
             Value::Object(o) => {
                 if let Some(r) = o.unknown_reason(name) {
                     return Ok(Err(r));
@@ -555,10 +583,17 @@ impl<'s> Interp<'s> {
                         || r.class_attrs.contains_key(name)
                         || r.class_exprs.contains_key(name)
                 });
-                if class_level || enums.find_method(&o.class, name).is_some() {
-                    return Ok(Err(format!(
-                        "attribute .{name} in a class pattern comes from the class"
-                    )));
+                if value::is_placeholder(&o.class)
+                    || class_level
+                    || enums.find_method(&o.class, name).is_some()
+                {
+                    let args = vec![Some(v.clone()), Some(Value::str(name))];
+                    return match self.call_builtin("getattr", args, Vec::new(), depth) {
+                        Ok(Some(x)) => Ok(Ok(Some(x))),
+                        Ok(None) => Ok(Err(self.reason.clone().unwrap_or_default())),
+                        Err(Abort::Raise { exc, .. }) if exc == "AttributeError" => Ok(Ok(None)),
+                        Err(e) => Err(e),
+                    };
                 }
                 Ok(Ok(None))
             }

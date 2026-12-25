@@ -18,7 +18,7 @@ use super::{Cause, Cx, Name, State, class_source, name_of_module};
 use crate::fast::HashMap;
 use crate::languages::python::PythonSnapshot;
 use crate::languages::python::enums;
-use crate::languages::python::eval::{SimEnv, enclosing_function};
+use crate::languages::python::eval::{ReadNames, SimEnv, enclosing_function};
 use crate::languages::python::flow::target_names;
 use crate::languages::python::rebinding::{To, visit_at};
 use crate::languages::python::value::Value;
@@ -1081,6 +1081,74 @@ impl<'c> Cx<'c> {
             }
         }
         declared.iter().all(|c| self.objects_same(c))
+    }
+
+    /// Whether an object of `class` behaves the same in both versions for
+    /// code that reads only `names`: those members of the class, and what
+    /// operators and statements call.
+    pub(super) fn parts_unchanged(&mut self, class: &str, names: &ReadNames) -> bool {
+        // They make another object of the class, or name its methods.
+        const WHOLE: &[&str] = &["__class__", "type", "copy", "deepcopy", "replace", "dumps"];
+        if names.open || WHOLE.iter().any(|n| names.names.contains(*n)) {
+            return self.class_unchanged(class);
+        }
+        let (b, a) = (self.before.enums(), self.after.enums());
+        let (Some(line), Some(other)) = (b.line_of(class), a.line_of(class)) else {
+            return self.class_unchanged(class);
+        };
+        let bodies: Vec<_> = (line.iter().filter_map(|c| b.body_of(c)))
+            .chain(line.iter().filter_map(|c| a.body_of(c)))
+            .collect();
+        let opaque = |e: &crate::languages::python::enums::EnumIndex| {
+            line.iter()
+                .any(|c| e.records.get(*c).is_none_or(|r| r.opaque.is_some()))
+        };
+        if line != other || bodies.len() != 2 * line.len() || opaque(b) || opaque(a) {
+            return self.class_unchanged(class);
+        }
+        if !line.iter().all(|c| self.same_import_changes(c)) {
+            return false;
+        }
+        let special = (bodies.iter().flat_map(|r| r.methods.keys()))
+            .filter(|n| n.starts_with("__") && !EXPLICIT.contains(&n.as_str()));
+        let mut seen: BTreeSet<String> = special.cloned().collect();
+        seen.extend(names.names.iter().cloned());
+        let mut todo: Vec<String> = seen.iter().cloned().collect();
+        while let Some(name) = todo.pop() {
+            let own = |m: Option<(String, &str)>| m.map(|(m, kind)| (m, kind.to_owned()));
+            let methods = [b, a].map(|e| own(e.find_method(class, &name)));
+            let read = match &methods {
+                [Some((m, kind)), Some(same)] if (m, kind) == (&same.0, &same.1) => {
+                    super::unchanged(self.before, self.after, m)
+                }
+                [None, None] => {
+                    // An attribute of the class, or none of its members.
+                    let mut called = Vec::new();
+                    let ok = !bodies.iter().any(|r| r.body_names.contains(&name))
+                        || self.class_name_unchanged(class, &name, &mut called)
+                            && called.iter().all(|f| self.code_unchanged(f));
+                    if !ok {
+                        self.cause = Some(Cause::Other(format!("{class}.{name} may differ")));
+                        return false;
+                    }
+                    continue;
+                }
+                _ => None,
+            };
+            let Some(read) = read else {
+                self.cause = Some(Cause::Changed(format!("{class}.{name}")));
+                return false;
+            };
+            if read.open {
+                return self.class_unchanged(class);
+            }
+            todo.extend(
+                (read.names.iter())
+                    .filter(|n| seen.insert((*n).clone()))
+                    .cloned(),
+            );
+        }
+        true
     }
 
     /// Whether an object of `class` behaves the same in both versions

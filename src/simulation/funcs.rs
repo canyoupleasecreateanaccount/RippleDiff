@@ -21,7 +21,7 @@ mod facts;
 mod import_runs;
 
 use crate::languages::python::enums;
-use crate::languages::python::eval::{self, CELL_KEY, SimEnv, bound_as};
+use crate::languages::python::eval::{self, CELL_KEY, READ_KEY, SimEnv, bound_as};
 use crate::languages::python::value::{self, FuncVal, Value};
 pub(crate) use code::{
     ChangedMembers, Code, SameCode, definition_code, reads_descriptions, same_code,
@@ -141,10 +141,11 @@ pub struct Stubbed {
 /// with another body), or one a stub gave the result of. `None`: nothing,
 /// or it is not known. `log` as in [`same_outside_accesses`]; `stubbed`
 /// are the calls stubs answered. Also the same calls, where they were
-/// given a function, an object or a class whose code changed.
+/// given a function or a class whose code changed, or objects with other
+/// values, and what the functions that `stopped` before their end got.
 pub fn other_deeds(
-    (log_b, stubbed_b): (Option<&[Value]>, &[Stubbed]),
-    (log_a, stubbed_a): (Option<&[Value]>, &[Stubbed]),
+    (log_b, stubbed_b, stopped_b): Deeds<'_>,
+    (log_a, stubbed_a, stopped_a): Deeds<'_>,
     (before, after): (&dyn SimEnv, &dyn SimEnv),
     states: (&State, &State),
 ) -> Option<String> {
@@ -210,24 +211,53 @@ pub fn other_deeds(
             for ((_, x), (_, y)) in logged {
                 if let (Value::Object(o), Value::Object(p)) = (x, y)
                     && let (Some(b), Some(a)) = (value::opaque_args(o), value::opaque_args(p))
-                    && let Some(code) = cx.changed_code(&b, &a)
                 {
-                    return Some(outside::given_to(value::placeholder_label(&o.class), &code));
+                    let call = value::placeholder_label(&o.class);
+                    if let Some(code) = cx.changed_code(&b, &a) {
+                        return Some(outside::given_to(call, &code));
+                    }
+                    if cx.other_values(&b, &a) {
+                        return Some(outside::given_other(call, &[b], &[a]));
+                    }
                 }
             }
             let (b, a) = (made(stubbed_b, false), made(stubbed_a, false));
             for (x, y) in b.iter().zip(&a).filter(|(x, y)| x.shown == y.shown) {
                 for (b, a) in x.args.iter().zip(&y.args) {
-                    if let (Some(b), Some(a)) = (b, a)
-                        && let Some(code) = cx.changed_code(b, a)
-                    {
+                    let (Some(b), Some(a)) = (b, a) else { continue };
+                    if let Some(code) = cx.changed_code(b, a) {
                         return Some(outside::given_to(&x.shown, &code));
                     }
+                    if cx.other_values(b, a) {
+                        let (b, a) = (std::slice::from_ref(b), std::slice::from_ref(a));
+                        return Some(outside::given_other(&x.shown, b, a));
+                    }
+                }
+            }
+            // Functions that are the same in both versions.
+            let kept = |c: &'_ eval::StoppedCall| -> Option<Vec<Value>> {
+                let given = c.given.as_ref()?;
+                let whole =
+                    matches!(given.first(), Some(Value::Str(s)) if s.starts_with(value::RESULT_OF));
+                (whole && !c.symbol.is_empty()).then(|| given.clone())
+            };
+            for (x, y) in stopped_b.iter().zip(stopped_a) {
+                if x.symbol != y.symbol {
+                    break;
+                }
+                if let (Some(b), Some(a)) = (kept(x), kept(y))
+                    && b.len() == a.len()
+                    && b.iter().zip(&a).any(|(b, a)| cx.other_values(b, a))
+                {
+                    return Some(outside::given_other(&x.symbol, &b, &a));
                 }
             }
             None
         })
 }
+
+/// What a run did outside the analyzed code: see [`other_deeds`].
+type Deeds<'a> = (Option<&'a [Value]>, &'a [Stubbed], &'a [eval::StoppedCall]);
 
 /// The runs of functions that stopped before their end, and the values
 /// given to outside calls that are not known.
@@ -265,7 +295,18 @@ pub fn open_deeds(
             (Some(c), _) => return Some(told(c, "")),
             (None, c) => return Some(told(c?, "")),
         };
-        if b.symbol.is_empty() || !(library(&b.symbol) || cx.code_unchanged(&b.symbol)) {
+        if b.symbol.is_empty() {
+            return Some(told(a, ""));
+        }
+        // What the run changed that it reads is among what it is given.
+        let whole = [b, a].iter().all(|c| {
+            let first = c.given.as_ref().and_then(|g| g.first());
+            matches!(first, Some(Value::Str(s)) if s.starts_with(value::RESULT_OF))
+        });
+        cx.within = cx.names_for(&b.symbol);
+        let same_code =
+            library(&b.symbol) || cx.within.is_some() && whole || cx.code_unchanged(&b.symbol);
+        if !same_code {
             return Some(told(a, ""));
         }
         let same = b
@@ -666,6 +707,9 @@ impl<'a> Cx<'a> {
             pairs: HashSet::default(),
             receivers: HashSet::default(),
             returned: false,
+            within: None,
+            names: HashMap::default(),
+            passed: false,
             named: None,
             cause: None,
             outside: None,
@@ -678,6 +722,32 @@ impl<'a> Cx<'a> {
             around: BTreeSet::new(),
         }
     }
+}
+
+/// What the function can read, when it is the same in both versions, with
+/// all it calls and reads as the import leaves that (see
+/// [`eval::Unchanged`]).
+pub fn unchanged(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    symbol: &str,
+) -> Option<Rc<eval::ReadNames>> {
+    let none = State::default();
+    let facts = Facts::of(before, after);
+    facts.unchanged.get(symbol.to_owned(), |f| {
+        let mut cx = Cx::new(before, after, (&none, &none));
+        if !cx.code_unchanged(f) || cx.dynamic {
+            return None;
+        }
+        let mut out = eval::ReadNames::default();
+        for f in &cx.checked {
+            for side in cx.sides(f, &cx.function_facts(f)).iter().flatten() {
+                out.names.extend(side.names.iter().cloned());
+                out.open |= side.open;
+            }
+        }
+        Some(Rc::new(out))
+    })
 }
 
 struct Cx<'a> {
@@ -696,7 +766,7 @@ struct Cx<'a> {
     /// Values found the same (or being compared), by their addresses:
     /// outside values keep what they were made from, so one value is reached
     /// in many ways.
-    pairs: HashSet<(usize, usize, bool)>,
+    pairs: HashSet<(usize, usize, u8, usize)>,
     /// The objects of methods passed on, compared so far: a method may be
     /// held by its own object (`self.load = self._load`).
     receivers: HashSet<(usize, usize)>,
@@ -705,6 +775,15 @@ struct Cx<'a> {
     /// class shows in the methods, which are explored themselves; it counts
     /// where other code gets the object.
     returned: bool,
+    /// The values compared were given to a function that is the same in both
+    /// versions: what it, and all it calls, can read. Of the classes of
+    /// objects only that counts.
+    within: Option<Rc<eval::ReadNames>>,
+    /// See [`Cx::names_for`].
+    names: HashMap<String, Option<Rc<eval::ReadNames>>>,
+    /// The values compared were given to code outside, which may use all of
+    /// an object.
+    passed: bool,
     /// The name of the outside value whose origin is being compared.
     named: Option<String>,
     /// The last change that made values not comparable.
@@ -805,15 +884,42 @@ const MAX_DEPTH: usize = 200;
 const MAX_NAMED: usize = 120;
 
 impl Cx<'_> {
+    /// What of the objects `function` was given counts for what it gives,
+    /// when it is the same in both versions: what it can read of them, and
+    /// what the run read of a value from outside, as it may give them back.
+    fn names_for(&mut self, function: &str) -> Option<Rc<eval::ReadNames>> {
+        if let Some(names) = self.names.get(function) {
+            return names.clone();
+        }
+        let names = unchanged(self.before, self.after, function).map(|own| {
+            let read = |s: &State| -> Vec<String> {
+                s.keys()
+                    .filter_map(|n| Some(n.strip_prefix(READ_KEY)?.to_owned()))
+                    .collect()
+            };
+            let mut names = own.names.clone();
+            names.extend(read(self.states.0));
+            names.extend(read(self.states.1));
+            Rc::new(eval::ReadNames {
+                names,
+                open: own.open,
+            })
+        });
+        self.names.insert(function.to_owned(), names.clone());
+        names
+    }
+
     fn same(&mut self, x: &Value, y: &Value, depth: usize) -> Option<bool> {
         // Objects that hold each other (`self.page = self.get_page()`, a
         // value made from `self`): a pair met again while it is compared is
         // the same unless something else in it differs.
         let returned = self.returned;
         self.returned &= plainly_held(x) && plainly_held(y);
-        let pair = address(x)
-            .zip(address(y))
-            .map(|(b, a)| (b, a, self.returned));
+        let pair = address(x).zip(address(y)).map(|(b, a)| {
+            let within = self.within.as_ref().map_or(0, |w| Rc::as_ptr(w) as usize);
+            let mode = u8::from(self.returned) | u8::from(self.passed) << 1;
+            (b, a, mode, within)
+        });
         let same = match pair.is_some_and(|p| !self.pairs.insert(p)) {
             true => Some(true),
             false => self.compare(x, y, depth),
@@ -852,6 +958,10 @@ impl Cx<'_> {
                     && a.starts_with(value::IMPORT_DIGEST) =>
             {
                 self.same_import_of_named()
+            }
+            // What a function that could not be followed to its end gives.
+            (Value::Str(b), Value::Str(a)) if b == a && b.starts_with(value::RESULT_OF) => {
+                unchanged(self.before, self.after, &b[value::RESULT_OF.len()..]).map(|_| true)
             }
             (Value::Func(f), Value::Func(g)) => self.same_func(f, g, depth).then_some(true),
             // A module of the code given as a value: its text says whether
@@ -1077,8 +1187,19 @@ impl Cx<'_> {
                     let (_, v2) = b.iter().find(|(k, _)| k == name)?;
                     let earlier = self.cause.take();
                     let label = value::placeholder_label(&o.class).to_owned();
-                    let named = self.named.replace(label);
+                    let named = self.named.replace(label.clone());
+                    // What an operator is given it does not pass on.
+                    let given = value::result_of(v1);
+                    let passed = self.passed;
+                    self.passed |= given.is_none() && !label.starts_with('(');
+                    let names = match given {
+                        Some(f) if !self.passed => self.names_for(f),
+                        _ => None,
+                    };
+                    let within = std::mem::replace(&mut self.within, names);
                     let same = self.same(v1, v2, depth + 1);
+                    self.within = within;
+                    self.passed = passed;
                     self.named = named;
                     if same != Some(true) {
                         let inner = self.cause.take();
@@ -1151,7 +1272,12 @@ impl Cx<'_> {
                     )));
                     return None;
                 }
-                if !self.returned && !self.class_unchanged_on(&o.class, Some((o, p))) {
+                let same_code = self.returned
+                    || match self.within.clone() {
+                        Some(names) => self.parts_unchanged(&o.class, &names),
+                        None => self.class_unchanged_on(&o.class, Some((o, p))),
+                    };
+                if !same_code {
                     return None;
                 }
                 let (a, b) = (o.attrs.borrow().clone(), p.attrs.borrow().clone());
@@ -1218,6 +1344,17 @@ impl Cx<'_> {
                 _ => None,
             }
         })
+    }
+
+    /// Whether two equal lists of arguments hold other data or objects with
+    /// other attributes. What only the code of a class tells is not asked:
+    /// see [`Cx::changed_code`].
+    fn other_values(&mut self, x: &Value, y: &Value) -> bool {
+        (self.cause, self.outside) = (None, None);
+        self.returned = true;
+        let same = self.same(x, y, 0);
+        self.returned = false;
+        same == Some(false)
     }
 
     /// An object whose class or a base of it defines `__call__`.

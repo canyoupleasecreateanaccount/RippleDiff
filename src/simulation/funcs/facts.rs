@@ -30,6 +30,8 @@ type ModuleNames = Vec<(String, String)>;
 #[derive(Default)]
 pub(super) struct Facts {
     functions: Table<String, Rc<Function>>,
+    /// See [`super::unchanged`].
+    pub(super) unchanged: Table<String, Option<Rc<eval::ReadNames>>>,
     /// See [`Cx::later_def`]: by function and variable.
     pub(super) later: Table<(String, String), Option<Rc<BTreeSet<String>>>>,
     /// See [`Cx::later_import`]: by function and variable.
@@ -107,6 +109,11 @@ pub(super) struct Side {
     pub(super) dynamic: bool,
     /// The attributes it reads of objects.
     pub(super) members: Vec<Member>,
+    /// The names of all variables and attributes it reads, its decorators
+    /// too, also as an import calls them.
+    pub(super) names: BTreeSet<String>,
+    /// It may read an attribute whose name it computes.
+    pub(super) open: bool,
     /// The name of its first parameter, and the attributes read of it.
     pub(super) this: Option<(String, BTreeSet<String>)>,
     pub(super) calls: Vec<Call>,
@@ -177,7 +184,38 @@ impl<'c> Cx<'c> {
             attrs.visit_body(&def.body);
             (name, attrs.1)
         });
+        let stand = [
+            self.stand_for(env, module, &reads, false),
+            self.stand_for(env, module, &decorators, true),
+        ];
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for r in [&reads, &decorators] {
+            let parts = r.chains.iter().flatten().chain(&r.loose);
+            names.extend(parts.map(|n| (*n).to_owned()));
+        }
+        for r in stand.iter().flatten() {
+            if let Read::Name { full, .. } | Read::Module(full) = r {
+                names.extend(full.rsplit('.').next().map(str::to_owned));
+            }
+        }
+        const COMPUTED: &[&str] = &[
+            "getattr",
+            "hasattr",
+            "setattr",
+            "delattr",
+            "vars",
+            "dir",
+            "__dict__",
+            "attrgetter",
+            "methodcaller",
+            "getattr_static",
+            "getmembers",
+        ];
+        let open = COMPUTED.iter().any(|n| names.contains(*n));
+        let [read, decorated] = stand;
         Some(Side {
+            names,
+            open,
             introspects: reads.introspects,
             dynamic: reads.dynamic,
             members: code::members_read(env, symbol, module, &reads),
@@ -193,8 +231,8 @@ impl<'c> Cx<'c> {
                 }))
                 .filter(|f| env.function(f).is_some())
                 .collect(),
-            reads: self.stand_for(env, module, &reads, false),
-            decorators: self.stand_for(env, module, &decorators, true),
+            reads: read,
+            decorators: decorated,
         })
     }
 

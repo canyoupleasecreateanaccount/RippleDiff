@@ -14,7 +14,7 @@ use crate::fast::{HashMap, HashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::visitor::{Visitor, walk_except_handler, walk_expr, walk_pattern, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange};
 
@@ -44,9 +44,41 @@ pub struct MutationDetail {
     /// The attributes among `held` something is stored into by a statement
     /// (`self.items[k] = v`), which changes an object from outside too.
     pub stored: BTreeMap<String, BTreeSet<String>>,
+    /// Those of all these that are not only given to functions from outside,
+    /// which are taken to leave what they are given as it is.
+    pub touched: BTreeSet<String>,
+    /// What the result may refer to: parameters, or what an attribute of
+    /// one holds (see [`part`]).
+    pub returns: BTreeSet<String>,
+    /// All it gives is surely from outside.
+    pub outside_result: bool,
+    /// What it stores where: by parameter or [`part`], what that may refer
+    /// to when the function ends.
+    kept: BTreeMap<String, Kept>,
+    /// Those of all these changed deeper than the object itself: what was
+    /// stored into them before may have changed too.
+    deep: BTreeSet<String>,
+}
+
+/// What a place of an analyzed function got: parameters, or [`part`]s.
+#[derive(Clone, Debug, Default)]
+struct Kept {
+    /// The place itself may refer to these.
+    direct: BTreeSet<String>,
+    /// Something it holds may.
+    inside: BTreeSet<String>,
 }
 
 impl MutationDetail {
+    /// Whose code changes `param`.
+    fn by(&self, param: &str) -> By {
+        match (self.written.contains(param), self.touched.contains(param)) {
+            (true, _) => By::Own,
+            (_, true) => By::Method,
+            _ => By::Outside,
+        }
+    }
+
     fn all(&self) -> BTreeSet<String> {
         let mut out = self.whole.clone();
         out.extend(self.attrs.keys().cloned());
@@ -55,16 +87,66 @@ impl MutationDetail {
     }
 }
 
+/// Whose code changes a parameter.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum By {
+    /// A function from outside that gets it.
+    Outside,
+    /// A method called on it, or a function not known: outside code when
+    /// the object is from outside.
+    Method,
+    Own,
+}
+
+/// What is known of the values a function is given, by parameter, or by
+/// parameter and attribute (see [`part`]): the class of the analyzed code
+/// the object there has, or [`OUTSIDE`].
+pub type Kinds = BTreeMap<String, String>;
+
+/// Marks a value from outside in [`Kinds`].
+pub const OUTSIDE: &str = "\u{0}outside";
+
+/// Marks a list, dict or set in [`Kinds`].
+pub const CONTAINER: &str = "\u{0}container";
+
+/// Marks what a variable of the function that is not one of its parameters
+/// refers to, followed by its name.
+const VARIABLE: &str = "\u{0}variable:";
+
+/// The name of what the attribute `attr` of the parameter `param` holds.
+pub fn part(param: &str, attr: &str) -> String {
+    format!("{param}\u{1}{attr}")
+}
+
+/// The parameter and the attribute of a [`part`].
+fn parted(name: &str) -> Option<(&str, &str)> {
+    name.split_once('\u{1}')
+}
+
+/// The entries of `kinds` about `from`, for a parameter `to`.
+fn kinds_as(kinds: &Kinds, from: &str, to: &str) -> Kinds {
+    let of = |k: &str| match parted(k) {
+        Some((p, attr)) if p == from => Some(part(to, attr)),
+        None if k == from => Some(to.to_owned()),
+        _ => None,
+    };
+    kinds
+        .iter()
+        .filter_map(|(k, v)| Some((of(k)?, v.clone())))
+        .collect()
+}
+
 /// How a callee changes one of its parameters when it does not change it
 /// in any way: the attributes it sets, and the attributes whose objects
 /// it changes.
 struct ParamChange {
     attrs: BTreeSet<String>,
     held: BTreeSet<String>,
-    /// See [`MutationDetail::written`].
-    written: bool,
+    by: By,
     /// See [`MutationDetail::stored`].
     stored: BTreeSet<String>,
+    /// Those of `held` changed deeper, see [`MutationDetail::deep`].
+    deep: BTreeSet<String>,
 }
 
 /// Marks a change to state outside the function's parameters that the
@@ -74,6 +156,10 @@ pub const EXTERNAL: &str = "\u{0}module";
 /// Marks an assignment to an attribute of a class of the analyzed code
 /// (`Pool.instance = p`), followed by `Class.name`.
 pub const CLASS_ATTR: &str = "\u{0}class:";
+
+/// Marks a change to the object an attribute of a class holds
+/// (`Pool.members.append(p)`), followed by `Class.name`.
+pub const CLASS_HELD: &str = "\u{0}held:";
 
 /// Marks an assignment to a module-level name (`global x; x = 1`), followed
 /// by `module.name`.
@@ -294,9 +380,84 @@ const KEEP_DECORATORS: &[&str] = &[
     "abstractmethod",
     "override",
     "final",
+    // The body runs once, around the block of the `with`.
+    "contextmanager",
+    "asynccontextmanager",
 ];
 
-type AfterKey = (String, Option<TextRange>);
+/// Methods of the builtin containers that keep what they are given in the
+/// container, and change nothing else.
+const FILLING: &[&str] = &[
+    "append",
+    "appendleft",
+    "add",
+    "extend",
+    "extendleft",
+    "insert",
+    "setdefault",
+    "update",
+];
+
+/// Methods of the builtin containers that change only the container.
+const EMPTYING: &[&str] = &[
+    "clear", "pop", "popleft", "popitem", "remove", "discard", "reverse",
+];
+
+/// Calls that give a new container.
+const CONTAINERS: &[&str] = &[
+    "list",
+    "dict",
+    "set",
+    "defaultdict",
+    "OrderedDict",
+    "Counter",
+    "deque",
+];
+
+/// Builtins whose result refers to nothing they are given.
+const PLAIN_RESULTS: &[&str] = &[
+    "len",
+    "str",
+    "repr",
+    "int",
+    "float",
+    "bool",
+    "isinstance",
+    "issubclass",
+    "callable",
+    "hasattr",
+    "hash",
+    "id",
+    "ord",
+    "chr",
+    "hex",
+    "oct",
+    "bin",
+    "ascii",
+    "format",
+    "print",
+];
+
+/// Functions of the standard library that change what they are given.
+fn changes_given(full: &str) -> bool {
+    const PREFIXES: &[&str] = &["heapq.", "bisect.insort", "operator.i", "copy.", "ctypes."];
+    const NAMES: &[&str] = &[
+        "random.shuffle",
+        "operator.setitem",
+        "operator.delitem",
+        "operator.concat",
+        "functools.update_wrapper",
+        "functools.wraps",
+        "functools.reduce",
+        "struct.pack_into",
+        "collections.deque",
+        "next",
+    ];
+    NAMES.contains(&full) || PREFIXES.iter().any(|p| full.starts_with(p))
+}
+
+type DoneKey = (String, Kinds);
+type AfterKey = (String, Option<TextRange>, Kinds);
 
 /// What the runs on one snapshot found (see `MutationCache`): results no
 /// cut of a recursion or of a deep chain went into, which depend on the
@@ -310,18 +471,18 @@ type AfterKey = (String, Option<TextRange>);
 /// analyzed again for every case Explore ran.
 #[derive(Default)]
 pub struct SharedMutations {
-    done: Mutex<HashMap<String, Option<MutationDetail>>>,
+    done: Mutex<HashMap<DoneKey, Option<MutationDetail>>>,
     after: Mutex<HashMap<AfterKey, Option<MutationDetail>>>,
     top_done: Mutex<HashMap<String, Option<MutationDetail>>>,
     top_after: Mutex<HashMap<AfterKey, Option<MutationDetail>>>,
 }
 
 impl SharedMutations {
-    fn done(&self, symbol: &str) -> Option<Option<MutationDetail>> {
+    fn done(&self, key: &DoneKey) -> Option<Option<MutationDetail>> {
         self.done
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(symbol)
+            .get(key)
             .cloned()
     }
 
@@ -336,11 +497,11 @@ impl SharedMutations {
 
 #[derive(Default)]
 pub struct MutationCache {
-    done: HashMap<String, Option<MutationDetail>>,
+    done: HashMap<DoneKey, Option<MutationDetail>>,
     after: HashMap<AfterKey, Option<MutationDetail>>,
     /// Results a cut (a recursion, a deep chain) went into: they depend on
     /// where the analysis started, and stay with this analysis.
-    cut_done: HashSet<String>,
+    cut_done: HashSet<DoneKey>,
     /// Cuts so far, and uses of results with one: a result is shared when
     /// this does not grow while it is found.
     cuts: u64,
@@ -351,24 +512,24 @@ impl MutationCache {
     pub fn mutated(&mut self, env: &dyn SimEnv, symbol: &str) -> Mutated {
         // A run's own cache holds the answers to its questions only (the
         // analyses behind them start from nothing).
-        if let Some(m) = self.done.get(symbol) {
+        let key = (symbol.to_owned(), Kinds::new());
+        if let Some(m) = self.done.get(&key) {
             return m.clone().map(|d| d.all());
         }
         if let Some(s) = env.mutations() {
-            let found = [&s.done, &s.top_done].into_iter().find_map(|m| {
-                m.lock()
-                    .unwrap_or_else(|p| p.into_inner())
+            let found = s.done(&key).or_else(|| {
+                (s.top_done.lock().unwrap_or_else(|p| p.into_inner()))
                     .get(symbol)
                     .cloned()
             });
             if let Some(m) = found {
-                self.done.insert(symbol.to_owned(), m.clone());
+                self.done.insert(key, m.clone());
                 return m.map(|d| d.all());
             }
         }
         // From nothing this run cached (see `SharedMutations`).
         let mut fresh = MutationCache::default();
-        let result = fresh.analyze_detail(env, symbol, &mut Vec::new());
+        let result = fresh.analyze_detail(env, symbol, &Kinds::new(), &mut Vec::new());
         if fresh.cuts > 0
             && let Some(s) = env.mutations()
         {
@@ -377,7 +538,7 @@ impl MutationCache {
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(symbol.to_owned(), result.clone());
         }
-        self.done.insert(symbol.to_owned(), result.clone());
+        self.done.insert(key, result.clone());
         result.map(|d| d.all())
     }
 
@@ -390,19 +551,21 @@ impl MutationCache {
     /// The parameters `symbol` may change from `stop` on, a statement of
     /// its body where a run stopped (what ran before is already known).
     pub fn mutated_after(&mut self, env: &dyn SimEnv, symbol: &str, stop: TextRange) -> Mutated {
-        self.mutated_after_detail(env, symbol, Some(stop))
+        self.mutated_after_detail(env, symbol, Some(stop), Kinds::new())
             .map(|d| d.all())
     }
 
     /// `mutated_after` (or `mutated` without a stop), split into whole
-    /// changes and attribute stores.
+    /// changes and attribute stores. `kinds` tells what it was given, as
+    /// its attributes are at the stop.
     pub fn mutated_after_detail(
         &mut self,
         env: &dyn SimEnv,
         symbol: &str,
         stop: Option<TextRange>,
+        kinds: Kinds,
     ) -> Option<MutationDetail> {
-        let key = (symbol.to_owned(), stop);
+        let key = (symbol.to_owned(), stop, kinds);
         if let Some(m) = self.after.get(&key) {
             return m.clone();
         }
@@ -419,11 +582,11 @@ impl MutationCache {
             return m;
         }
         let (def, _, _) = env.function(symbol)?;
-        let module = env.module_of(symbol).unwrap_or_default().to_owned();
         let mut stack = vec![symbol.to_owned()];
         // From nothing this run cached (see `SharedMutations`).
         let mut fresh = MutationCache::default();
-        let result = Analysis::run(&mut fresh, env, symbol, &module, def, &mut stack, stop);
+        let kinds = key.2.clone();
+        let result = Analysis::run(&mut fresh, env, symbol, def, &mut stack, stop, kinds);
         if let Some(s) = env.mutations() {
             let shared = if fresh.cuts == 0 {
                 &s.after
@@ -439,18 +602,16 @@ impl MutationCache {
         result
     }
 
-    fn analyze(&mut self, env: &dyn SimEnv, symbol: &str, stack: &mut Vec<String>) -> Mutated {
-        self.analyze_detail(env, symbol, stack).map(|d| d.all())
-    }
-
     fn analyze_detail(
         &mut self,
         env: &dyn SimEnv,
         symbol: &str,
+        kinds: &Kinds,
         stack: &mut Vec<String>,
     ) -> Option<MutationDetail> {
-        if let Some(m) = self.done.get(symbol) {
-            if self.cut_done.contains(symbol) {
+        let key = (symbol.to_owned(), kinds.clone());
+        if let Some(m) = self.done.get(&key) {
+            if self.cut_done.contains(&key) {
                 self.cuts += 1;
             }
             return m.clone();
@@ -460,27 +621,26 @@ impl MutationCache {
             self.cuts += 1;
             return None;
         }
-        if let Some(m) = env.mutations().and_then(|s| s.done(symbol)) {
-            self.done.insert(symbol.to_owned(), m.clone());
+        if let Some(m) = env.mutations().and_then(|s| s.done(&key)) {
+            self.done.insert(key, m.clone());
             return m;
         }
         let (def, _, _) = env.function(symbol)?;
-        let module = env.module_of(symbol).unwrap_or_default().to_owned();
         stack.push(symbol.to_owned());
         let cuts = self.cuts;
-        let result = Analysis::run(self, env, symbol, &module, def, stack, None);
+        let result = Analysis::run(self, env, symbol, def, stack, None, kinds.clone());
         stack.pop();
         if self.cuts == cuts {
             if let Some(s) = env.mutations() {
                 s.done
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .insert(symbol.to_owned(), result.clone());
+                    .insert(key.clone(), result.clone());
             }
         } else {
-            self.cut_done.insert(symbol.to_owned());
+            self.cut_done.insert(key.clone());
         }
-        self.done.insert(symbol.to_owned(), result.clone());
+        self.done.insert(key, result.clone());
         result
     }
 }
@@ -513,8 +673,11 @@ struct Analysis<'a, 'c> {
     module: String,
     /// The class of `self` when the function is a method.
     owner: Option<String>,
+    /// Whether it is a class method.
+    on_class: bool,
     first: Option<String>,
-    /// Local name -> parameters whose objects it may refer to.
+    /// Local name -> parameters whose objects it may refer to, or a
+    /// [`part`] of one.
     aliases: BTreeMap<String, BTreeSet<String>>,
     /// Names bound in the function (parameters included).
     locals: BTreeSet<String>,
@@ -526,8 +689,32 @@ struct Analysis<'a, 'c> {
     stored: BTreeMap<String, BTreeSet<String>>,
     /// See [`MutationDetail::written`].
     written: BTreeSet<String>,
-    /// Reading what outside code does with the parameters.
-    given: bool,
+    /// See [`MutationDetail::touched`].
+    touched: BTreeSet<String>,
+    /// See [`MutationDetail::returns`].
+    returns: BTreeSet<String>,
+    /// Whose code does with the parameters what is being read.
+    by: By,
+    kinds: Kinds,
+    /// Entries of `kinds` about attributes that were made use of.
+    used: BTreeSet<String>,
+    /// The attributes of parameters stored anywhere in the function.
+    stores: BTreeMap<String, BTreeSet<String>>,
+    /// Changes to what an attribute held when a variable got it.
+    by_alias: BTreeMap<(String, String), By>,
+    /// Variables that hold only new containers the function makes.
+    fresh: BTreeSet<String>,
+    /// Variables that got a value surely from outside, and those that got
+    /// another one.
+    from_outside: BTreeSet<String>,
+    others: BTreeSet<String>,
+    /// Whether it gives a value surely from outside, and another one.
+    gives: (bool, bool),
+    /// What the function stored where, see [`MutationDetail::kept`]; also
+    /// by [`VARIABLE`].
+    kept: BTreeMap<String, Kept>,
+    /// See [`MutationDetail::deep`].
+    deep: BTreeSet<String>,
     /// Names declared `global`.
     globals: BTreeSet<String>,
     /// Parameters never rebound in the body.
@@ -547,17 +734,39 @@ impl<'a, 'c> Analysis<'a, 'c> {
         cache: &'c mut MutationCache,
         env: &'a dyn SimEnv,
         symbol: &str,
-        module: &str,
         def: &StmtFunctionDef,
         stack: &'c mut Vec<String>,
         stop: Option<TextRange>,
+        kinds: Kinds,
     ) -> Option<MutationDetail> {
+        let mut kinds = kinds;
+        loop {
+            match Self::read(cache, env, symbol, def, stack, stop, kinds.clone()) {
+                // Attributes the function gives new values: what they held
+                // when it was called tells nothing.
+                Err(stale) => kinds.retain(|k, _| !stale.contains(k)),
+                Ok(found) => return found,
+            }
+        }
+    }
+
+    /// `Err`: the entries of `kinds` that do not hold all the time.
+    fn read(
+        cache: &mut MutationCache,
+        env: &dyn SimEnv,
+        symbol: &str,
+        def: &StmtFunctionDef,
+        stack: &mut Vec<String>,
+        stop: Option<TextRange>,
+        kinds: Kinds,
+    ) -> Result<Option<MutationDetail>, BTreeSet<String>> {
+        let module = env.module_of(symbol).unwrap_or_default();
         for d in &def.decorator_list {
             let keep = dotted(&d.expression)
                 .is_some_and(|p| p.last().is_some_and(|last| KEEP_DECORATORS.contains(last)))
                 || matches!(&d.expression, Expr::Call(c) if dotted(&c.func).is_some_and(|p| p.last().is_some_and(|l| KEEP_DECORATORS.contains(l))));
             if !keep {
-                return None;
+                return Ok(None);
             }
         }
         let (positional, kwonly, vararg, kwarg) = signature(def);
@@ -586,6 +795,15 @@ impl<'a, 'c> Analysis<'a, 'c> {
                         self.0.insert(n.id.to_string());
                     }
                     walk_expr(self, e);
+                }
+                fn visit_pattern(&mut self, p: &ast::Pattern) {
+                    self.0.extend(captured(p));
+                    walk_pattern(self, p);
+                }
+                fn visit_except_handler(&mut self, h: &ast::ExceptHandler) {
+                    let ast::ExceptHandler::ExceptHandler(e) = h;
+                    self.0.extend(e.name.iter().map(|n| n.id.to_string()));
+                    walk_except_handler(self, h);
                 }
                 fn visit_stmt(&mut self, s: &Stmt) {
                     match s {
@@ -620,6 +838,9 @@ impl<'a, 'c> Analysis<'a, 'c> {
             cache,
             env,
             module: module.to_owned(),
+            on_class: (owner.as_ref())
+                .and_then(|o| env.enums().record_def(o)?.methods.get(def.name.id.as_str()))
+                .is_some_and(|k| k == "classmethod"),
             owner,
             first: positional.first().cloned(),
             locals,
@@ -629,7 +850,19 @@ impl<'a, 'c> Analysis<'a, 'c> {
             held_changes: BTreeMap::new(),
             stored: BTreeMap::new(),
             written: BTreeSet::new(),
-            given: false,
+            touched: BTreeSet::new(),
+            returns: BTreeSet::new(),
+            by: By::Own,
+            kinds,
+            used: BTreeSet::new(),
+            stores: BTreeMap::new(),
+            by_alias: BTreeMap::new(),
+            fresh: fresh_containers(def),
+            from_outside: BTreeSet::new(),
+            others: BTreeSet::new(),
+            gives: (false, false),
+            kept: BTreeMap::new(),
+            deep: BTreeSet::new(),
             globals: BTreeSet::new(),
             stable,
             all: false,
@@ -638,13 +871,46 @@ impl<'a, 'c> Analysis<'a, 'c> {
             active: true,
             forced: false,
         };
-        // Twice, so aliases made later in a loop reach earlier uses.
-        for _ in 0..2 {
+        // Again until nothing is new, so aliases made later in a loop reach
+        // earlier uses.
+        let mut known = 0;
+        for pass in 0.. {
             a.visit_body(&def.body);
-            if a.all {
-                return None;
+            if a.all || pass > 8 {
+                return Ok(None);
+            }
+            let now = a.known();
+            if pass > 0 && now == known {
+                break;
+            }
+            known = now;
+        }
+        let stored = |stores: &BTreeMap<String, BTreeSet<String>>, p: &str, attr: &str| {
+            stores.get(p).is_some_and(|s| s.contains(attr))
+        };
+        let stale: BTreeSet<String> = (a.used.iter())
+            .filter(|u| {
+                parted(u).is_some_and(|(p, attr)| {
+                    let open = a.mutated.contains(p) && a.touched.contains(p);
+                    open || stored(&a.stores, p, attr)
+                })
+            })
+            .cloned()
+            .collect();
+        if !stale.is_empty() {
+            return Err(stale);
+        }
+        // `c = self.items; self.items = []; c.append(1)` changes a list that
+        // `self.items` does not hold any more.
+        for ((p, attr), by) in std::mem::take(&mut a.by_alias) {
+            if stored(&a.stores, &p, &attr) {
+                a.by = by;
+                a.note(&p);
+                a.mutated.insert(p);
             }
         }
+        let kept = a.kept_places();
+        let returns = a.beyond(&a.returns);
         let attrs = a
             .attr_changes
             .into_iter()
@@ -655,46 +921,458 @@ impl<'a, 'c> Analysis<'a, 'c> {
             .into_iter()
             .filter(|(p, _)| !a.mutated.contains(p))
             .collect();
-        Some(MutationDetail {
+        Ok(Some(MutationDetail {
             whole: a.mutated,
             attrs,
             held,
             written: a.written,
             stored: a.stored,
-        })
+            touched: a.touched,
+            returns,
+            outside_result: a.gives == (true, false),
+            kept,
+            deep: a.deep,
+        }))
     }
 
-    /// Parameters an expression's value may refer to.
-    fn refs(&self, e: &Expr) -> BTreeSet<String> {
-        struct Names<'x>(&'x BTreeMap<String, BTreeSet<String>>, BTreeSet<String>);
-        impl Visitor<'_> for Names<'_> {
-            fn visit_expr(&mut self, e: &Expr) {
-                if let Expr::Name(n) = e
-                    && let Some(ps) = self.0.get(n.id.as_str())
-                {
-                    self.1.extend(ps.iter().cloned());
-                }
-                walk_expr(self, e);
+    /// How much is known of what the names of the function may refer to:
+    /// this only grows.
+    fn known(&self) -> usize {
+        let names = self.aliases.values().map(|s| s.len() + 1).sum::<usize>();
+        let kept = self.kept.values().map(|k| k.direct.len() + k.inside.len());
+        names + kept.sum::<usize>() + self.others.len()
+    }
+
+    /// What `refs` refer to beyond the variables of the function.
+    fn beyond(&self, refs: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<&String> = refs.iter().collect();
+        while let Some(r) = todo.pop() {
+            if !r.starts_with(VARIABLE) {
+                out.insert(r.clone());
+            } else if seen.insert(r)
+                && let Some(kept) = self.kept.get(r)
+            {
+                todo.extend(kept.direct.iter().chain(&kept.inside));
             }
         }
-        let mut v = Names(&self.aliases, BTreeSet::new());
-        v.visit_expr(e);
-        v.1
+        out
     }
 
-    /// The parameters behind the root name of `a.b[c].d`.
-    fn root_refs(&self, e: &Expr) -> BTreeSet<String> {
+    /// See [`MutationDetail::kept`].
+    fn kept_places(&self) -> BTreeMap<String, Kept> {
+        let places = self.kept.iter().filter(|(p, _)| !p.starts_with(VARIABLE));
+        let places = places.map(|(place, kept)| {
+            let (variables, direct): (BTreeSet<_>, BTreeSet<_>) =
+                (kept.direct.iter().cloned()).partition(|r| r.starts_with(VARIABLE));
+            let mut inside = self.beyond(&variables);
+            inside.extend(self.beyond(&kept.inside));
+            (place.clone(), Kept { direct, inside })
+        });
+        places
+            .filter(|(_, k)| !k.direct.is_empty() || !k.inside.is_empty())
+            .collect()
+    }
+
+    /// What an expression's value may refer to: parameters, or a [`part`]
+    /// of one.
+    fn refs(&mut self, e: &Expr) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.collect_refs(e, &mut out);
+        out
+    }
+
+    fn collect_refs(&mut self, e: &Expr, out: &mut BTreeSet<String>) {
+        match e {
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                if let Some(ps) = self.aliases.get(name) {
+                    out.extend(ps.iter().cloned());
+                }
+                if self.locals.contains(name) && !self.stable.contains(name) {
+                    out.insert(format!("{VARIABLE}{name}"));
+                }
+                return;
+            }
+            Expr::Attribute(_) | Expr::Subscript(_) => {
+                if let Some((p, attr)) = self.held_root(e) {
+                    out.insert(part(&p, &attr));
+                    return;
+                }
+                if let Some(held) = self.held_by_class(e) {
+                    out.insert(held);
+                    return;
+                }
+            }
+            // New values.
+            Expr::Compare(_) | Expr::FString(_) => return,
+            Expr::UnaryOp(u) if u.op == ast::UnaryOp::Not => return,
+            Expr::Call(c) => {
+                if matches!(c.func.as_ref(), Expr::Name(n) if PLAIN_RESULTS.contains(&n.id.as_str()))
+                    && self.is_pure_builtin(&c.func)
+                {
+                    return;
+                }
+                if let Some(found) = self.result_refs(c) {
+                    out.extend(found);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        struct Children<'x>(Vec<&'x Expr>);
+        impl<'x> Visitor<'x> for Children<'x> {
+            fn visit_expr(&mut self, e: &'x Expr) {
+                self.0.push(e);
+            }
+        }
+        let mut children = Children(Vec::new());
+        walk_expr(&mut children, e);
+        for c in children.0 {
+            self.collect_refs(c, out);
+        }
+    }
+
+    /// What the result of a call of a function of the analyzed code may
+    /// refer to. `None`: not known.
+    fn result_refs(&mut self, c: &ast::ExprCall) -> Option<BTreeSet<String>> {
+        let (symbol, offset) = self.target(&c.func)?;
+        // A constructor gives an object that may hold what it is given.
+        if self.class_named(&c.func).is_some() {
+            return None;
+        }
+        let kinds = self.kinds_for(c, &symbol, offset);
+        let d = self
+            .cache
+            .analyze_detail(self.env, &symbol, &kinds, self.stack)?;
+        Some(self.refs_of_callee(c, &symbol, offset, &d.returns))
+    }
+
+    /// What `refs` of the function `symbol`, called with `c`, refer to
+    /// here.
+    fn refs_of_callee(
+        &mut self,
+        c: &ast::ExprCall,
+        symbol: &str,
+        offset: usize,
+        refs: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for r in refs {
+            if r.starts_with('\u{0}') {
+                out.insert(r.clone());
+                continue;
+            }
+            let (param, attr) = parted(r).map_or((r.as_str(), None), |(p, a)| (p, Some(a)));
+            let Some(given) = self.given_to(c, symbol, offset, param) else {
+                // `super().m()`: this function's own object.
+                let own = self.first.as_ref().and_then(|f| self.aliases.get(f));
+                let own = own.cloned().unwrap_or_default();
+                out.extend(
+                    own.into_iter()
+                        .map(|p| match (attr, self.stable.contains(&p)) {
+                            (Some(attr), true) => part(&p, attr),
+                            _ => p,
+                        }),
+                );
+                continue;
+            };
+            for given in given {
+                match (attr, self.stable_name(given)) {
+                    (Some(attr), Some(p)) => {
+                        out.insert(part(&p, attr));
+                    }
+                    _ => out.extend(self.refs(given)),
+                }
+            }
+        }
+        out
+    }
+
+    /// What the call `c` may give the parameter `param` of `symbol`, all
+    /// it gives when that is not known; without a value it has its
+    /// default. `None`: the object this function is a method of.
+    fn given_to<'e>(
+        &self,
+        c: &'e ast::ExprCall,
+        symbol: &str,
+        offset: usize,
+        param: &str,
+    ) -> Option<Vec<&'e Expr>> {
+        let args = &c.arguments;
+        let all = || {
+            args.args
+                .iter()
+                .chain(args.keywords.iter().map(|k| &k.value))
+                .collect()
+        };
+        let Some((def, _, _)) = self.env.function(symbol) else {
+            return Some(all());
+        };
+        let (positional, kwonly, _, _) = signature(def);
+        let at = positional.iter().position(|p| p == param);
+        if at.is_some_and(|i| i < offset) {
+            return match c.func.as_ref() {
+                // A new object may hold all its constructor got.
+                _ if self.class_named(&c.func).is_some() => Some(all()),
+                Expr::Attribute(a) if is_super(&a.value) => None,
+                Expr::Attribute(a) => Some(vec![&a.value]),
+                _ => Some(all()),
+            };
+        }
+        if at.is_none() && !kwonly.iter().any(|p| p == param)
+            || args.args.iter().any(Expr::is_starred_expr)
+            || args.keywords.iter().any(|k| k.arg.is_none())
+        {
+            return Some(all());
+        }
+        let by_place = at.and_then(|i| args.args.get(i - offset));
+        let given = by_place.or_else(|| args.find_keyword(param).map(|k| &k.value));
+        Some(given.into_iter().collect())
+    }
+
+    /// What is known of the values the call `c` gives `symbol`, whose first
+    /// `offset` parameters it gives by itself.
+    fn kinds_for(&mut self, c: &ast::ExprCall, symbol: &str, offset: usize) -> Kinds {
+        if self.kinds.is_empty() {
+            return Kinds::new();
+        }
+        let Some((def, _, _)) = self.env.function(symbol) else {
+            return Kinds::new();
+        };
+        let (positional, kwonly, _, _) = signature(def);
+        let mut given: Vec<(String, String)> = Vec::new();
+        let mut values: Vec<(&Expr, &String)> = Vec::new();
+        if let (1, Some(first), Expr::Attribute(a)) = (offset, positional.first(), c.func.as_ref())
+            && self.class_named(&c.func).is_none()
+        {
+            match is_super(&a.value) {
+                true => {
+                    let own = self.first.iter().filter(|n| self.stable.contains(*n));
+                    given.extend(own.map(|own| (own.clone(), first.clone())));
+                }
+                false => values.push((&a.value, first)),
+            }
+        }
+        for (i, e) in c.arguments.args.iter().enumerate() {
+            if e.is_starred_expr() {
+                break;
+            }
+            values.extend(positional.get(i + offset).map(|to| (e, to)));
+        }
+        for k in &c.arguments.keywords {
+            let name = k.arg.as_ref().map(|n| n.id.as_str());
+            let to = positional
+                .iter()
+                .chain(&kwonly)
+                .find(|p| Some(p.as_str()) == name);
+            values.extend(to.map(|to| (&k.value, to)));
+        }
+        for (e, to) in values {
+            let from = self.stable_name(e).or_else(|| match e {
+                Expr::Attribute(a) if a.value.is_name_expr() => {
+                    self.held_root(e).map(|(p, attr)| part(&p, &attr))
+                }
+                _ => None,
+            });
+            given.extend(from.map(|from| (from, to.clone())));
+        }
+        let mut out = Kinds::new();
+        let on_class = self.is_classmethod(symbol);
+        for (from, to) in given {
+            // `cls` is the class: what its instances hold tells nothing.
+            if on_class && positional.first() == Some(&to) {
+                out.extend(self.kinds.get(&from).map(|k| (to.clone(), k.clone())));
+                self.used.extend(parted(&from).map(|_| from.clone()));
+                continue;
+            }
+            let known = match parted(&from) {
+                Some(_) => self
+                    .kinds
+                    .get(&from)
+                    .map(|k| Kinds::from([(to.clone(), k.clone())])),
+                None => Some(kinds_as(&self.kinds, &from, &to)),
+            };
+            for (k, v) in known.into_iter().flatten() {
+                // What it uses of them it does not tell.
+                let own = match parted(&k) {
+                    Some((_, attr)) => part(parted(&from).map_or(from.as_str(), |(p, _)| p), attr),
+                    None => from.clone(),
+                };
+                if parted(&own).is_some() {
+                    self.used.insert(own);
+                }
+                out.insert(k, v);
+            }
+        }
+        out
+    }
+
+    /// What the root name of `a.b[c].d` may refer to, or a [`part`].
+    fn root_refs(&mut self, e: &Expr) -> BTreeSet<String> {
+        self.places(e).into_iter().map(|(place, _)| place).collect()
+    }
+
+    /// What the object `e` gives may be: a parameter, a [`part`] or a
+    /// variable, and whether it is all of that, not something in it.
+    fn places(&mut self, e: &Expr) -> Vec<(String, bool)> {
+        if let Some((p, attr)) = self.held_root(e) {
+            let all = matches!(e, Expr::Attribute(a) if self.stable_name(&a.value).is_some());
+            return vec![(part(&p, &attr), all)];
+        }
+        if let Some(held) = self.held_by_class(e) {
+            let all = matches!(e, Expr::Attribute(a) if self.class_named(&a.value).is_some());
+            return vec![(held, all)];
+        }
         let mut cur = e;
         loop {
             match cur {
                 Expr::Attribute(a) => cur = &a.value,
                 Expr::Subscript(s) => cur = &s.value,
                 Expr::Starred(s) => cur = &s.value,
-                Expr::Name(n) => {
-                    return self.aliases.get(n.id.as_str()).cloned().unwrap_or_default();
-                }
-                _ => return self.refs(cur),
+                _ => break,
             }
+        }
+        let own = match cur {
+            Expr::Name(n) if self.stable.contains(n.id.as_str()) => n.id.to_string(),
+            Expr::Name(n) => format!("{VARIABLE}{}", n.id),
+            _ => String::new(),
+        };
+        let all = std::ptr::eq(cur, e);
+        let refs = self.refs(cur).into_iter();
+        refs.map(|r| (all && r == own, r))
+            .map(|(all, r)| (r, all))
+            .collect()
+    }
+
+    /// `Pool.members`, or something in it: the object an attribute of a
+    /// class of the analyzed code holds.
+    fn held_by_class(&self, e: &Expr) -> Option<String> {
+        let mut cur = e;
+        loop {
+            match cur {
+                Expr::Attribute(a) => match self.class_named(&a.value) {
+                    Some(class) if self.class_named(cur).is_none() => {
+                        return Some(format!("{CLASS_HELD}{class}.{}", a.attr.id));
+                    }
+                    _ => cur = &a.value,
+                },
+                Expr::Subscript(s) => cur = &s.value,
+                Expr::Starred(s) => cur = &s.value,
+                _ => return None,
+            }
+        }
+    }
+
+    /// Stores `refs` into the object `e` gives (`self.items.append(x)`).
+    fn stores_into(&mut self, e: &Expr, refs: &BTreeSet<String>) {
+        if refs.is_empty() {
+            return;
+        }
+        let mut todo: Vec<String> = self.root_refs(e).into_iter().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(place) = todo.pop() {
+            if !seen.insert(place.clone()) {
+                continue;
+            }
+            let kept = self.kept.entry(place.clone()).or_default();
+            kept.inside
+                .extend(refs.iter().filter(|r| **r != place).cloned());
+            todo.extend(kept.direct.iter().cloned());
+        }
+    }
+
+    /// Notes what the function `symbol` stores where, for the call `c`.
+    fn stores_of_callee(&mut self, c: &ast::ExprCall, symbol: &str, offset: usize, kinds: &Kinds) {
+        let Some(d) = self
+            .cache
+            .analyze_detail(self.env, symbol, kinds, self.stack)
+        else {
+            return;
+        };
+        for (place, kept) in &d.kept {
+            // What a new object holds: see `refs` of the call.
+            let (param, attr) = parted(place).map_or((place.as_str(), None), |(p, a)| (p, Some(a)));
+            let new = self.class_named(&c.func).is_some()
+                && (self.env.function(symbol)).is_some_and(|(def, _, _)| {
+                    signature(def).0.first().is_some_and(|p| p == param)
+                });
+            if new {
+                continue;
+            }
+            let direct = self.refs_of_callee(c, symbol, offset, &kept.direct);
+            let mut inside = self.refs_of_callee(c, symbol, offset, &kept.inside);
+            let of = BTreeSet::from([place.clone()]);
+            let exact = attr.is_some()
+                && (self.given_to(c, symbol, offset, param))
+                    .is_none_or(|g| g.iter().all(|e| self.stable_name(e).is_some()));
+            for place in self.refs_of_callee(c, symbol, offset, &of) {
+                let kept = self.kept.entry(place).or_default();
+                match exact {
+                    true => kept.direct.extend(direct.iter().cloned()),
+                    false => inside.extend(direct.iter().cloned()),
+                }
+                kept.inside.extend(inside.iter().cloned());
+            }
+        }
+    }
+
+    /// Whether the method `symbol` gets the class it is called on.
+    fn is_classmethod(&self, symbol: &str) -> bool {
+        symbol.rsplit_once('.').is_some_and(|(owner, name)| {
+            let methods = self.env.enums().record_def(owner).map(|r| &r.methods);
+            methods
+                .and_then(|m| m.get(name))
+                .is_some_and(|k| k == "classmethod")
+        })
+    }
+
+    /// Whether the value of `e` is surely from outside: read or called on a
+    /// value from outside.
+    fn is_outside_value(&mut self, e: &Expr) -> bool {
+        if let Some((p, attr)) = self.held_root(e) {
+            let of = part(&p, &attr);
+            // Something stored into it may be of the analyzed code.
+            let outside =
+                self.kinds.get(&of).is_some_and(|k| k == OUTSIDE) && !self.kept.contains_key(&of);
+            if outside {
+                self.used.insert(of);
+            }
+            return outside;
+        }
+        match e {
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                self.stable.contains(name) && self.kinds.get(name).is_some_and(|k| k == OUTSIDE)
+                    || self.from_outside.contains(name) && !self.others.contains(name)
+            }
+            Expr::Attribute(a) => self.is_outside_value(&a.value),
+            Expr::Subscript(s) => self.is_outside_value(&s.value),
+            Expr::Await(a) => self.is_outside_value(&a.value),
+            Expr::Call(c) => {
+                if let Some((symbol, offset)) = self.target(&c.func) {
+                    let kinds = self.kinds_for(c, &symbol, offset);
+                    let d = (self.cache).analyze_detail(self.env, &symbol, &kinds, self.stack);
+                    return self.class_named(&c.func).is_none()
+                        && d.is_some_and(|d| d.outside_result);
+                }
+                match c.func.as_ref() {
+                    Expr::Attribute(a) => self.is_outside_value(&a.value),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Notes what the function gives back.
+    fn gives_back(&mut self, v: &Expr) {
+        let r = self.refs(v);
+        self.returns.extend(r);
+        match self.is_outside_value(v) {
+            true => self.gives.0 = true,
+            false => self.gives.1 |= !v.is_none_literal_expr(),
         }
     }
 
@@ -734,50 +1412,125 @@ impl<'a, 'c> Analysis<'a, 'c> {
         }
     }
 
-    /// Parameters changed by code that can run after the stop.
+    /// Parameters changed in any way by code that can run after the stop,
+    /// or what an attribute of one holds (a [`part`]).
     fn mark(&mut self, ps: impl IntoIterator<Item = String>) {
-        if self.active {
-            let ps: Vec<String> = ps.into_iter().collect();
-            if !self.given {
-                self.written.extend(ps.iter().cloned());
+        self.change(ps.into_iter().map(|p| (p, false)).collect(), false);
+    }
+
+    /// Changes, by code that can run after the stop, of these places: of
+    /// all in it, or (`true`) only of the object itself. `now`: attributes
+    /// are read by the code that makes the change, not before.
+    fn change(&mut self, places: Vec<(String, bool)>, now: bool) {
+        if !self.active {
+            return;
+        }
+        let mut todo: Vec<(String, bool, bool)> =
+            places.into_iter().map(|(p, all)| (p, all, now)).collect();
+        let mut seen = BTreeSet::new();
+        while let Some(at) = todo.pop() {
+            if !seen.insert(at.clone()) {
+                continue;
             }
-            self.mutated.extend(ps);
+            let (place, itself, now) = at;
+            if let Some((param, attr)) = parted(&place) {
+                if !now {
+                    let key = (param.to_owned(), attr.to_owned());
+                    let by = self.by_alias.entry(key).or_insert(self.by);
+                    *by = (*by).max(self.by);
+                }
+                self.note(param);
+                let held = self.held_changes.entry(param.to_owned()).or_default();
+                held.insert(attr.to_owned());
+                todo.extend(self.held_in(param).map(|r| (r, false, false)));
+            } else if !place.starts_with(VARIABLE) {
+                self.note(&place);
+                self.mutated.insert(place.clone());
+                if !itself {
+                    let parts = self.kept.keys();
+                    let parts = parts.filter(|k| parted(k).is_some_and(|(p, _)| p == place));
+                    let parts: Vec<String> = parts.cloned().collect();
+                    todo.extend(
+                        parts
+                            .iter()
+                            .flat_map(|k| self.held_in(k))
+                            .map(|r| (r, false, false)),
+                    );
+                }
+            }
+            // What the function stored there changes too: `self.last = x;
+            // self.last.n = 1`.
+            if let Some(kept) = self.kept.get(&place) {
+                todo.extend(kept.direct.iter().map(|r| (r.clone(), itself, false)));
+                if !itself {
+                    todo.extend(kept.inside.iter().map(|r| (r.clone(), false, false)));
+                }
+            }
+            if !itself {
+                self.deep.insert(place);
+            }
         }
     }
 
-    /// Reads with `read` what is done with parameters, by outside code only
-    /// when `given`.
-    fn as_given<T>(&mut self, given: bool, read: impl FnOnce(&mut Self) -> T) -> T {
-        let was = std::mem::replace(&mut self.given, given);
+    /// All the function stored in `place`.
+    fn held_in(&self, place: &str) -> impl Iterator<Item = String> + use<> {
+        let kept = self.kept.get(place).cloned().unwrap_or_default();
+        kept.direct.into_iter().chain(kept.inside)
+    }
+
+    /// Notes whose code changes `param`.
+    fn note(&mut self, param: &str) {
+        if self.by >= By::Method {
+            self.touched.insert(param.to_owned());
+        }
+        if self.by == By::Own {
+            self.written.insert(param.to_owned());
+        }
+    }
+
+    /// Reads with `read` what the code `by` does with parameters.
+    fn done_by<T>(&mut self, by: By, read: impl FnOnce(&mut Self) -> T) -> T {
+        let was = std::mem::replace(&mut self.by, by);
         let out = read(self);
-        self.given = was;
+        self.by = was;
         out
     }
 
-    /// Whether a call of `func` surely runs outside code: a name imported
-    /// from a module that is not part of the analyzed code.
-    fn is_outside(&self, func: &Expr) -> bool {
-        let Some(parts) = dotted(func) else {
-            return false;
-        };
+    /// The code that gets the arguments of a call of `func`, which is not
+    /// a function of the analyzed code found by name.
+    fn callee_by(&mut self, func: &Expr) -> By {
+        if let Expr::Attribute(a) = func
+            && self.is_outside_value(&a.value)
+        {
+            return By::Outside;
+        }
+        match self.outside_function(func) {
+            Some(full) if changes_given(&full) => By::Method,
+            Some(_) => By::Outside,
+            None => By::Own,
+        }
+    }
+
+    /// The full name of `func` when a call of it surely runs outside code:
+    /// it is imported from a module that is not part of the analyzed code.
+    fn outside_function(&self, func: &Expr) -> Option<String> {
+        let parts = dotted(func)?;
         if self.aliases.contains_key(parts[0]) || self.locals.contains(parts[0]) {
-            return false;
+            return None;
         }
         let enums = self.env.enums();
-        let Some(full) = enums.resolve(&self.module, &parts) else {
-            return false;
-        };
+        let full = enums.resolve(&self.module, &parts)?;
         let mut place = full.as_str();
         loop {
             if enums.modules.contains(place)
                 || enums.record_def(place).is_some()
                 || self.env.function(place).is_some()
             {
-                return false;
+                return None;
             }
             match place.rsplit_once('.') {
                 Some((owner, _)) => place = owner,
-                None => return place != self.module,
+                None => return (place != self.module).then(|| full.clone()),
             }
         }
     }
@@ -829,35 +1582,37 @@ impl<'a, 'c> Analysis<'a, 'c> {
         if matches!(arg, Expr::Attribute(_) | Expr::Subscript(_))
             && let Some((p, attr)) = self.held_root(arg)
         {
-            self.mark_held(&p, [attr]);
+            self.change(vec![(part(&p, &attr), false)], true);
         } else {
             self.mark(refs);
         }
     }
 
-    /// Record a change to the object a stable parameter's attribute holds.
-    fn mark_held(&mut self, param: &str, attrs: impl IntoIterator<Item = String>) {
-        if self.active {
-            if !self.given {
-                self.written.insert(param.to_owned());
-            }
-            self.held_changes
-                .entry(param.to_owned())
-                .or_default()
-                .extend(attrs);
+    /// The object `e` gives changes itself, or something in it when `deep`.
+    fn changes(&mut self, e: &Expr, deep: bool) {
+        let now = self.held_root(e).is_some();
+        let places = self.places(e).into_iter();
+        let places = places.map(|(p, all)| (p, all && !deep)).collect();
+        self.change(places, now);
+        if self.root_is_constant(e) || self.roots_in_type(e) {
+            self.mark_external();
         }
     }
 
-    /// Changes to what `e` refers to: its parameters, or module state.
-    fn changes(&mut self, e: &Expr) {
-        if let Some((p, attr)) = self.held_root(e) {
-            self.mark_held(&p, [attr]);
-            return;
-        }
-        let r = self.root_refs(e);
-        self.mark(r);
-        if self.root_is_constant(e) {
-            self.mark_external();
+    /// `type(x).a`: an attribute of a class not known by name.
+    fn roots_in_type(&self, e: &Expr) -> bool {
+        let mut cur = e;
+        loop {
+            match cur {
+                Expr::Attribute(a) if a.attr.id.as_str() == "__class__" => return true,
+                Expr::Attribute(a) => cur = &a.value,
+                Expr::Subscript(s) => cur = &s.value,
+                Expr::Starred(s) => cur = &s.value,
+                Expr::Call(c) => {
+                    return matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "type");
+                }
+                _ => return false,
+            }
         }
     }
 
@@ -867,11 +1622,16 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 if self.globals.contains(n.id.as_str()) {
                     self.mark([format!("{GLOBAL_NAME}{}.{}", self.module, n.id)]);
                 }
-                if !refs.is_empty() {
+                // A container the function makes holds them.
+                if self.fresh_name(target).is_some() {
+                    self.stores_into(target, refs);
+                } else if !refs.is_empty() {
+                    let own = format!("{VARIABLE}{}", n.id);
+                    let others = refs.iter().filter(|r| **r != own).cloned();
                     self.aliases
                         .entry(n.id.to_string())
                         .or_default()
-                        .extend(refs.iter().cloned());
+                        .extend(others);
                 }
             }
             Expr::Tuple(t) => t.elts.iter().for_each(|e| self.bind(e, refs)),
@@ -879,20 +1639,19 @@ impl<'a, 'c> Analysis<'a, 'c> {
             Expr::Starred(s) => self.bind(&s.value, refs),
             // `param.attr = value`: only that attribute changes.
             Expr::Attribute(at) if matches!(&*at.value, Expr::Name(n) if self.stable.contains(n.id.as_str())) => {
-                if self.active
-                    && let Expr::Name(n) = &*at.value
-                {
-                    self.written.insert(n.id.to_string());
-                    self.attr_changes
-                        .entry(n.id.to_string())
-                        .or_default()
-                        .insert(at.attr.id.to_string());
+                if let Expr::Name(n) = &*at.value {
+                    let (name, attr) = (n.id.to_string(), at.attr.id.to_string());
+                    self.done_by(By::Own, |s| {
+                        s.mark_attrs(&name, BTreeSet::from([attr.clone()]));
+                    });
+                    self.stores_as(part(&name, &attr), refs);
                 }
             }
             // `Pool.instance = p`: an attribute of a class.
             Expr::Attribute(at) if self.class_named(&at.value).is_some() => {
                 if let Some(class) = self.class_named(&at.value) {
                     self.mark([format!("{CLASS_ATTR}{class}.{}", at.attr.id)]);
+                    self.stores_as(format!("{CLASS_HELD}{class}.{}", at.attr.id), refs);
                 }
             }
             // Storing into something reachable from a parameter changes it.
@@ -902,9 +1661,26 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 {
                     self.stored.entry(p).or_default().insert(attr);
                 }
-                self.changes(target);
+                if let Expr::Attribute(ast::ExprAttribute { value, .. })
+                | Expr::Subscript(ast::ExprSubscript { value, .. }) = target
+                {
+                    self.changes(value, false);
+                    self.stores_into(value, refs);
+                }
             }
             _ => {}
+        }
+    }
+
+    /// `place` may refer to `refs` from now on.
+    fn stores_as(&mut self, place: String, refs: &BTreeSet<String>) {
+        if !refs.is_empty() {
+            let others = refs
+                .iter()
+                .filter(|r| **r != place)
+                .cloned()
+                .collect::<Vec<_>>();
+            self.kept.entry(place).or_default().direct.extend(others);
         }
     }
 
@@ -921,103 +1697,93 @@ impl<'a, 'c> Analysis<'a, 'c> {
     /// Class attributes and module-level names the callee `symbol` may
     /// assign, by name or on the class `on` it is called with as its first
     /// parameter.
-    fn class_writes(&mut self, symbol: &str, on: Option<&str>) {
-        let Some(d) = self.cache.analyze_detail(self.env, symbol, self.stack) else {
+    fn class_writes(&mut self, symbol: &str, kinds: &Kinds, on: Option<&str>) {
+        let Some(d) = self
+            .cache
+            .analyze_detail(self.env, symbol, kinds, self.stack)
+        else {
             return;
         };
-        let mut found: Vec<String> = d
-            .whole
-            .iter()
-            .filter(|w| w.starts_with(CLASS_ATTR) || w.starts_with(GLOBAL_NAME))
-            .cloned()
+        let marked = |w: &&String| {
+            [CLASS_ATTR, CLASS_HELD, GLOBAL_NAME]
+                .iter()
+                .any(|kind| w.starts_with(kind))
+        };
+        let mut found: Vec<(String, By)> = (d.whole.iter().filter(marked))
+            .map(|w| (w.clone(), d.by(w)))
             .collect();
         if let Some(class) = on
             && let Some((def, _, _)) = self.env.function(symbol)
             && let Some(first) = signature(def).0.first()
         {
             for a in d.attrs.get(first).into_iter().flatten() {
-                found.push(format!("{CLASS_ATTR}{class}.{a}"));
+                found.push((format!("{CLASS_ATTR}{class}.{a}"), d.by(first)));
+            }
+            for a in d.held.get(first).into_iter().flatten() {
+                found.push((format!("{CLASS_HELD}{class}.{a}"), d.by(first)));
             }
         }
-        self.mark(found);
-    }
-
-    /// Whether the call `callee` changes its argument at `position` / `keyword`.
-    fn callee_mutates(
-        &mut self,
-        symbol: &str,
-        offset: usize,
-        position: Option<usize>,
-        keyword: Option<&str>,
-    ) -> bool {
-        let Some((def, _, _)) = self.env.function(symbol) else {
-            return true;
-        };
-        let (positional, kwonly, vararg, kwarg) = signature(def);
-        let param = match (position, keyword) {
-            (Some(i), _) => positional.get(i + offset).cloned().or(vararg),
-            (None, Some(k)) => positional
-                .iter()
-                .chain(kwonly.iter())
-                .find(|p| p.as_str() == k)
-                .cloned()
-                .or(kwarg),
-            _ => return true,
-        };
-        let Some(param) = param else { return true };
-        match self.cache.analyze(self.env, symbol, self.stack) {
-            Some(m) => m.contains(&param),
-            None => true,
+        for (w, by) in found {
+            self.done_by(by, |s| s.mark([w]));
         }
     }
 
     /// How the callee changes what it receives at `position`/`keyword`:
     /// `None` not at all, `Some(attrs)` only those attributes of it, and
-    /// `Err` in any other way (or not known), with whether the analyzed code
-    /// does so itself.
+    /// `Err` in any other way (or not known), with whose code does so.
     fn param_change(
         &mut self,
         symbol: &str,
+        kinds: &Kinds,
         offset: usize,
         position: Option<usize>,
         keyword: Option<&str>,
-    ) -> Result<Option<ParamChange>, bool> {
+    ) -> Result<Option<ParamChange>, By> {
         let Some((def, _, _)) = self.env.function(symbol) else {
-            return Err(true);
+            return Err(By::Own);
         };
-        let (positional, kwonly, _, _) = signature(def);
-        let param = match (position, keyword) {
-            (Some(i), _) => positional.get(i + offset).cloned(),
-            (None, Some(k)) => positional
-                .iter()
-                .chain(kwonly.iter())
-                .find(|p| p.as_str() == k)
-                .cloned(),
-            _ => None,
+        let (positional, kwonly, vararg, kwarg) = signature(def);
+        let (param, extra) = match (position, keyword) {
+            (Some(i), _) => (positional.get(i + offset).cloned(), vararg),
+            (None, Some(k)) => (
+                (positional.iter().chain(kwonly.iter()))
+                    .find(|p| p.as_str() == k)
+                    .cloned(),
+                kwarg,
+            ),
+            _ => (None, None),
         };
-        let Some(param) = param else {
-            return if self.callee_mutates(symbol, offset, position, keyword) {
-                Err(true)
-            } else {
-                Ok(None)
-            };
+        // One of `*args` or `**kwargs`: the tuple or dict is another object.
+        let direct = param.is_some();
+        let Some(param) = param.or(extra) else {
+            return Err(By::Own);
         };
-        let Some(d) = self.cache.analyze_detail(self.env, symbol, self.stack) else {
-            return Err(true);
+        let Some(d) = self
+            .cache
+            .analyze_detail(self.env, symbol, kinds, self.stack)
+        else {
+            return Err(By::Own);
         };
-        let written = d.written.contains(&param);
+        let by = d.by(&param);
         if d.whole.contains(&param) {
-            return Err(written);
+            return Err(by);
         }
         let (attrs, held) = (d.attrs.get(&param), d.held.get(&param));
         if attrs.is_none() && held.is_none() {
             return Ok(None);
         }
+        if !direct {
+            return Err(by);
+        }
         Ok(Some(ParamChange {
             attrs: attrs.cloned().unwrap_or_default(),
             held: held.cloned().unwrap_or_default(),
-            written,
+            by,
             stored: d.stored.get(&param).cloned().unwrap_or_default(),
+            deep: (d.deep.iter())
+                .filter_map(|p| parted(p).filter(|(p, _)| *p == param))
+                .map(|(_, attr)| attr.to_owned())
+                .collect(),
         }))
     }
 
@@ -1027,9 +1793,13 @@ impl<'a, 'c> Analysis<'a, 'c> {
             let stored = self.stored.entry(param.to_owned()).or_default();
             stored.extend(change.stored);
         }
-        self.as_given(!change.written, |s| {
+        self.done_by(change.by, |s| {
             s.mark_attrs(param, change.attrs);
-            s.mark_held(param, change.held);
+            let held = change.held.iter();
+            let held = held
+                .map(|a| (part(param, a), !change.deep.contains(a)))
+                .collect();
+            s.change(held, true);
         });
     }
 
@@ -1043,10 +1813,12 @@ impl<'a, 'c> Analysis<'a, 'c> {
 
     /// Record attribute changes of a stable parameter (from the stop on).
     fn mark_attrs(&mut self, param: &str, attrs: BTreeSet<String>) {
+        if !attrs.is_empty() {
+            let stores = self.stores.entry(param.to_owned()).or_default();
+            stores.extend(attrs.iter().cloned());
+        }
         if self.active && !attrs.is_empty() {
-            if !self.given {
-                self.written.insert(param.to_owned());
-            }
+            self.note(param);
             self.attr_changes
                 .entry(param.to_owned())
                 .or_default()
@@ -1055,16 +1827,47 @@ impl<'a, 'c> Analysis<'a, 'c> {
     }
 
     /// Whether a callee of the snapshot may change module state.
-    fn callee_external(&mut self, symbol: &str) -> bool {
-        match self.cache.analyze(self.env, symbol, self.stack) {
-            Some(m) => m.contains(EXTERNAL),
+    fn callee_external(&mut self, symbol: &str, kinds: &Kinds) -> bool {
+        match self
+            .cache
+            .analyze_detail(self.env, symbol, kinds, self.stack)
+        {
+            Some(m) => m.whole.contains(EXTERNAL),
             None => true,
         }
     }
 
     /// The function a call reaches, with how many leading parameters the
     /// call binds implicitly (`self`), when it is code of the snapshot.
-    fn target(&self, func: &Expr) -> Option<(String, usize)> {
+    fn target(&mut self, func: &Expr) -> Option<(String, usize)> {
+        let method = |(sym, kind): (String, &str)| match kind {
+            "" | "decorated" | "classmethod" => Some((sym, 1)),
+            "staticmethod" => Some((sym, 0)),
+            _ => None,
+        };
+        // A method of an object whose class is known, which may be one that
+        // derives from the class the function is in.
+        if let Expr::Attribute(a) = func {
+            let of = self
+                .stable_name(&a.value)
+                .or_else(|| match a.value.as_ref() {
+                    Expr::Attribute(at) if at.value.is_name_expr() => {
+                        self.held_root(&a.value).map(|(p, attr)| part(&p, &attr))
+                    }
+                    _ => None,
+                });
+            if let Some(of) = of
+                && let Some(kind) = self.kinds.get(&of)
+            {
+                if parted(&of).is_some() {
+                    self.used.insert(of.clone());
+                }
+                if kind.starts_with('\u{0}') {
+                    return None;
+                }
+                return method(self.env.enums().find_method(kind, a.attr.id.as_str())?);
+            }
+        }
         // self.method(...)
         if let Expr::Attribute(a) = func
             && let Expr::Name(n) = a.value.as_ref()
@@ -1075,13 +1878,18 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 .get(n.id.as_str())
                 .is_some_and(|r| r.len() == 1)
         {
-            let (sym, kind) = self.env.enums().find_method(owner, a.attr.id.as_str())?;
-            return match kind {
-                "" | "decorated" => Some((sym, 1)),
-                "staticmethod" => Some((sym, 0)),
-                "classmethod" => Some((sym, 1)),
-                _ => None,
+            // It may be an object of a class derived from this one.
+            let enums = self.env.enums();
+            let name = a.attr.id.as_str();
+            let own = |d: &String| {
+                enums
+                    .record_def(d)
+                    .is_some_and(|r| r.methods.contains_key(name))
             };
+            if enums.derived_from(owner).iter().any(own) {
+                return None;
+            }
+            return method(self.env.enums().find_method(owner, a.attr.id.as_str())?);
         }
         // super().method(...): the base class's method, with `self`.
         if let Expr::Attribute(a) = func
@@ -1090,12 +1898,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
             && let Some(owner) = &self.owner
         {
             let base = self.env.enums().record_def(owner)?.bases.first()?.clone();
-            let (sym, kind) = self.env.enums().find_method(&base, a.attr.id.as_str())?;
-            return match kind {
-                "" | "decorated" | "classmethod" => Some((sym, 1)),
-                "staticmethod" => Some((sym, 0)),
-                _ => None,
-            };
+            return method(self.env.enums().find_method(&base, a.attr.id.as_str())?);
         }
         let parts = dotted(func)?;
         if self.aliases.contains_key(parts[0]) {
@@ -1189,62 +1992,146 @@ impl<'a, 'c> Analysis<'a, 'c> {
         }
     }
 
+    /// The variable `e` names, when it holds only new containers.
+    fn fresh_name(&self, e: &Expr) -> Option<String> {
+        match e {
+            Expr::Name(n) if self.fresh.contains(n.id.as_str()) => Some(n.id.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Whether `e` is surely a list, dict or set.
+    fn is_container(&mut self, e: &Expr) -> bool {
+        if self.fresh_name(e).is_some() {
+            return true;
+        }
+        let of = self.stable_name(e).or_else(|| match e {
+            Expr::Attribute(a) => self
+                .stable_name(&a.value)
+                .map(|p| part(&p, a.attr.id.as_str())),
+            _ => None,
+        });
+        let known = of.filter(|of| self.kinds.get(of).is_some_and(|k| k == CONTAINER));
+        self.used
+            .extend(known.iter().filter(|of| parted(of).is_some()).cloned());
+        known.is_some()
+    }
+
     fn call(&mut self, c: &ast::ExprCall) {
         if self.is_readonly_external(&c.func) {
             return;
         }
+        let args: Vec<&Expr> = (c.arguments.args.iter())
+            .chain(c.arguments.keywords.iter().map(|k| &k.value))
+            .collect();
+        // `found.append(x)`: only the container changes, and keeps `x`.
+        if let Expr::Attribute(a) = c.func.as_ref()
+            && self.is_container(&a.value)
+        {
+            let method = a.attr.id.as_str();
+            let fills = FILLING.contains(&method);
+            if fills || EMPTYING.contains(&method) {
+                self.done_by(By::Own, |s| s.changes(&a.value, false));
+            }
+            if fills {
+                for arg in &args {
+                    let refs = self.refs(arg);
+                    self.stores_into(&a.value, &refs);
+                    if self.root_is_constant(arg) {
+                        self.mark_external();
+                    }
+                }
+            }
+            if fills || EMPTYING.contains(&method) {
+                return;
+            }
+        }
+        let target = self.target(&c.func);
+        let kinds = match &target {
+            Some((sym, offset)) => self.kinds_for(c, sym, *offset),
+            None => Kinds::new(),
+        };
         // Calling a local function or lambda that refers to parameters.
         if let Expr::Name(n) = c.func.as_ref()
             && let Some(r) = self.aliases.get(n.id.as_str())
         {
             let r = r.clone();
             // `param(...)`: outside code when the parameter is.
-            let given = self.stable.contains(n.id.as_str());
-            self.as_given(given, |s| s.mark(r));
-        }
-        // super().method(...) may change `self`.
-        if let Expr::Attribute(a) = c.func.as_ref()
-            && matches!(a.value.as_ref(), Expr::Call(sc) if matches!(sc.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super"))
-            && let Some(first) = self.first.clone()
-        {
-            let changes = match self.target(&c.func) {
-                Some((sym, 1)) => self.callee_mutates(&sym, 0, Some(0), None),
-                _ => true,
+            let by = match self.stable.contains(n.id.as_str()) {
+                true if self.is_outside_value(&c.func) => By::Outside,
+                true => By::Method,
+                false => By::Own,
             };
-            if changes {
-                let r = self.aliases.get(&first).cloned().unwrap_or_default();
-                self.mark(r);
+            self.done_by(by, |s| s.mark(r));
+        }
+        if let Some((sym, offset)) = &target {
+            self.stores_of_callee(c, sym, *offset, &kinds);
+            // `self.count()` of a class method sets attributes of the class.
+            if let Expr::Attribute(a) = c.func.as_ref()
+                && *offset == 1
+                && self.is_classmethod(sym)
+                && self.class_named(&a.value).is_none()
+            {
+                self.changes_class_of(&a.value, sym, &kinds);
             }
         }
-        // A method call on something reachable from a parameter.
         if let Expr::Attribute(a) = c.func.as_ref() {
-            let recv = self.root_refs(&a.value);
-            if !recv.is_empty() && !PURE_METHODS.contains(&a.attr.id.as_str()) {
-                match self.target(&c.func) {
-                    Some((sym, 1)) => {
-                        // self.method(): does it change `self`, and how?
-                        match (
-                            self.stable_name(&a.value),
-                            self.param_change(&sym, 0, Some(0), None),
-                        ) {
-                            (_, Ok(None)) => {}
-                            (Some(p), Ok(Some(change))) => self.mark_change(&p, change),
-                            _ => self.changes(&a.value),
+            let change = match &target {
+                Some((sym, 1)) => Some(self.param_change(sym, &kinds, 0, Some(0), None)),
+                _ => None,
+            };
+            if is_super(&a.value) {
+                // super().method(...) may change `self`.
+                let first = self.first.clone();
+                match (first.filter(|f| self.stable.contains(f)), change) {
+                    (_, Some(Ok(None))) => {}
+                    (Some(p), Some(Ok(Some(change)))) => self.mark_change(&p, change),
+                    (_, change) => {
+                        let by = change.and_then(Result::err).unwrap_or(By::Own);
+                        let r = (self.first.as_ref())
+                            .and_then(|f| self.aliases.get(f))
+                            .cloned();
+                        self.done_by(by, |s| s.mark(r.unwrap_or_default()));
+                    }
+                }
+            } else {
+                // A method call on something reachable from a parameter.
+                let recv = self.root_refs(&a.value);
+                if !recv.is_empty() {
+                    match (self.stable_name(&a.value), change) {
+                        (_, Some(Ok(None))) => {}
+                        // self.method(): how does it change `self`?
+                        (Some(p), Some(Ok(Some(change)))) => self.mark_change(&p, change),
+                        (_, Some(change)) => {
+                            let by = match change {
+                                Ok(change) => change.map_or(By::Own, |c| c.by),
+                                Err(by) => by,
+                            };
+                            self.done_by(by, |s| s.changes(&a.value, true));
+                        }
+                        (_, None) if target.is_some() => self.changes(&a.value, true),
+                        (_, None) if PURE_METHODS.contains(&a.attr.id.as_str()) => {}
+                        // `self.items.append(x)`: the object `self.items`
+                        // holds. The method of an object from outside is
+                        // outside code.
+                        (_, None) => {
+                            let by = match self.is_outside_value(&a.value) {
+                                true => By::Outside,
+                                false => By::Method,
+                            };
+                            self.done_by(by, |s| s.changes(&a.value, true));
                         }
                     }
-                    // `self.items.append(x)`: the object `self.items` holds.
-                    // The method of an object from outside is outside code.
-                    None => self.as_given(true, |s| s.changes(&a.value)),
-                    _ => self.changes(&a.value),
                 }
             }
         }
-        let target = self.target(&c.func);
         let pure = self.is_pure_builtin(&c.func) || self.only_keeps(&c.func);
-        let outside = target.is_none() && self.is_outside(&c.func);
+        let by = match &target {
+            Some(_) => By::Own,
+            None => self.callee_by(&c.func),
+        };
         if let Some((sym, _)) = &target {
-            let sym = sym.clone();
-            if self.callee_external(&sym) {
+            if self.callee_external(sym, &kinds) {
                 self.mark_external();
             }
             // `Pool.get()` of a class method: its `cls` is `Pool`.
@@ -1252,16 +2139,16 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 Expr::Attribute(a) => self.class_named(&a.value),
                 _ => None,
             };
-            self.class_writes(&sym, on.as_deref());
+            self.class_writes(sym, &kinds, on.as_deref());
         }
         // `Pool(...)` runs its `__new__` first.
         if let Some(class) = self.class_named(&c.func)
             && let Some((new, _)) = self.env.enums().find_method(&class, "__new__")
         {
-            if self.callee_external(&new) {
+            if self.callee_external(&new, &Kinds::new()) {
                 self.mark_external();
             }
-            self.class_writes(&new, Some(&class));
+            self.class_writes(&new, &Kinds::new(), Some(&class));
         }
         // A method call on a module constant, or a constant passed on.
         if let Expr::Attribute(a) = c.func.as_ref()
@@ -1270,77 +2157,85 @@ impl<'a, 'c> Analysis<'a, 'c> {
         {
             self.mark_external();
         }
-        if !pure
-            && c.arguments
-                .args
-                .iter()
-                .chain(c.arguments.keywords.iter().map(|k| &k.value))
-                .any(|a| self.root_is_constant(a))
-        {
+        if !pure && by != By::Outside && args.iter().any(|a| self.root_is_constant(a)) {
             self.mark_external();
         }
+        if pure {
+            return;
+        }
         for (i, arg) in c.arguments.args.iter().enumerate() {
-            let r = self.refs(arg);
-            if r.is_empty() || pure {
-                continue;
-            }
-            let mut given = outside;
-            let changes = match (&target, arg) {
-                (_, Expr::Starred(_)) => true,
-                (Some((sym, offset)), _) => {
-                    let (sym, offset) = (sym.clone(), *offset);
-                    match (
-                        self.stable_name(arg),
-                        self.param_change(&sym, offset, Some(i), None),
-                    ) {
-                        (_, Ok(None)) => false,
-                        (Some(p), Ok(Some(change))) => {
-                            self.mark_change(&p, change);
-                            false
-                        }
-                        (_, Err(written)) => {
-                            given = !written;
-                            true
-                        }
-                        _ => true,
-                    }
-                }
-                (None, _) => true,
-            };
-            if changes {
-                self.as_given(given, |s| s.changes_arg(arg, r));
-            }
+            self.gives(arg, &target, &kinds, by, Some(i), None);
         }
         for k in c.arguments.keywords.iter() {
-            let r = self.refs(&k.value);
-            if r.is_empty() || pure {
-                continue;
-            }
-            let mut given = outside;
-            let changes = match (&target, &k.arg) {
-                (Some((sym, offset)), Some(name)) => {
-                    let (sym, offset, name) = (sym.clone(), *offset, name.to_string());
-                    match (
-                        self.stable_name(&k.value),
-                        self.param_change(&sym, offset, None, Some(&name)),
-                    ) {
-                        (_, Ok(None)) => false,
-                        (Some(p), Ok(Some(change))) => {
-                            self.mark_change(&p, change);
-                            false
-                        }
-                        (_, Err(written)) => {
-                            given = !written;
-                            true
-                        }
-                        _ => true,
-                    }
+            let name = k.arg.as_ref().map(|n| n.id.to_string());
+            self.gives(&k.value, &target, &kinds, by, None, name.as_deref());
+        }
+    }
+
+    /// What a call does with the argument `arg`; `by` is whose code gets it
+    /// when the function called is not known.
+    fn gives(
+        &mut self,
+        arg: &Expr,
+        target: &Option<(String, usize)>,
+        kinds: &Kinds,
+        by: By,
+        position: Option<usize>,
+        keyword: Option<&str>,
+    ) {
+        let r = self.refs(arg);
+        if r.is_empty() {
+            return;
+        }
+        let by = match target {
+            Some((sym, offset)) if !arg.is_starred_expr() => {
+                let change = self.param_change(sym, kinds, *offset, position, keyword);
+                match (self.stable_name(arg), change) {
+                    (_, Ok(None)) => return,
+                    (Some(p), Ok(Some(change))) => return self.mark_change(&p, change),
+                    (None, Ok(Some(change))) => change.by,
+                    (_, Err(by)) => by,
                 }
-                _ => true,
-            };
-            if changes {
-                self.as_given(given, |s| s.changes_arg(&k.value, r));
             }
+            _ => by,
+        };
+        self.done_by(by, |s| s.changes_arg(arg, r));
+    }
+
+    /// The class method `symbol`, called on the object `e` gives, may set
+    /// attributes of its class.
+    fn changes_class_of(&mut self, e: &Expr, symbol: &str, kinds: &Kinds) {
+        let of = match is_super(e) {
+            true => self.first.clone(),
+            false => self.stable_name(e),
+        };
+        // In a class method, `cls` is the class already.
+        if self.on_class && of.is_some() && of == self.first {
+            return;
+        }
+        let sets = (self
+            .cache
+            .analyze_detail(self.env, symbol, kinds, self.stack))
+        .is_none_or(|d| {
+            (self.env.function(symbol)).is_none_or(|(def, _, _)| {
+                signature(def)
+                    .0
+                    .first()
+                    .is_none_or(|first| d.attrs.contains_key(first))
+            })
+        });
+        if !sets {
+            return;
+        }
+        match of
+            .and_then(|of| self.kinds.get(&of))
+            .filter(|k| !k.starts_with('\u{0}'))
+        {
+            Some(class) => {
+                let class = class.clone();
+                self.class_writes(symbol, kinds, Some(&class));
+            }
+            None => self.mark_external(),
         }
     }
 
@@ -1348,24 +2243,174 @@ impl<'a, 'c> Analysis<'a, 'c> {
     fn nested(&mut self, body: impl FnOnce(&mut NestedRefs<'_>)) {
         let mut v = NestedRefs {
             aliases: &self.aliases,
+            stable: &self.stable,
+            locals: &self.locals,
             found: BTreeSet::new(),
         };
         body(&mut v);
-        self.mark(v.found);
+        let found = v.found;
+        self.mark(found);
     }
+}
+
+/// The name the pattern `p` itself binds.
+fn captured(p: &ast::Pattern) -> Option<String> {
+    let name = match p {
+        ast::Pattern::MatchAs(m) => m.name.as_ref(),
+        ast::Pattern::MatchStar(m) => m.name.as_ref(),
+        ast::Pattern::MatchMapping(m) => m.rest.as_ref(),
+        _ => None,
+    };
+    name.map(|n| n.id.to_string())
+}
+
+/// All names the pattern `p` binds.
+fn captures(p: &ast::Pattern) -> BTreeSet<String> {
+    struct Names(BTreeSet<String>);
+    impl Visitor<'_> for Names {
+        fn visit_pattern(&mut self, p: &ast::Pattern) {
+            self.0.extend(captured(p));
+            walk_pattern(self, p);
+        }
+    }
+    let mut names = Names(BTreeSet::new());
+    names.visit_pattern(p);
+    names.0
+}
+
+/// `super()`.
+fn is_super(e: &Expr) -> bool {
+    matches!(e, Expr::Call(c) if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super"))
+}
+
+/// The variables of `def` that only ever hold containers it makes.
+fn fresh_containers(def: &StmtFunctionDef) -> BTreeSet<String> {
+    #[derive(Default)]
+    struct Bound {
+        made: BTreeSet<String>,
+        other: BTreeSet<String>,
+    }
+    fn makes(e: &Expr) -> bool {
+        match e {
+            Expr::List(_) | Expr::Dict(_) | Expr::Set(_) => true,
+            Expr::ListComp(_) | Expr::DictComp(_) | Expr::SetComp(_) => true,
+            Expr::Call(c) => {
+                dotted(&c.func).is_some_and(|p| p.last().is_some_and(|n| CONTAINERS.contains(n)))
+            }
+            _ => false,
+        }
+    }
+    impl Visitor<'_> for Bound {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            let pair = match s {
+                Stmt::Assign(a) => match a.targets.as_slice() {
+                    [Expr::Name(n)] => Some((n, a.value.as_ref())),
+                    _ => None,
+                },
+                Stmt::AnnAssign(a) => match (a.target.as_ref(), &a.value) {
+                    (Expr::Name(n), Some(v)) => Some((n, v.as_ref())),
+                    // `xs: list` binds nothing.
+                    (Expr::Name(_), None) => return,
+                    _ => None,
+                },
+                // `xs += ys` extends it.
+                Stmt::AugAssign(a) if a.op == ast::Operator::Add && a.target.is_name_expr() => {
+                    return self.visit_expr(&a.value);
+                }
+                Stmt::Global(g) => {
+                    self.other.extend(g.names.iter().map(|n| n.id.to_string()));
+                    None
+                }
+                Stmt::Nonlocal(g) => {
+                    self.other.extend(g.names.iter().map(|n| n.id.to_string()));
+                    None
+                }
+                Stmt::Import(_) | Stmt::ImportFrom(_) => {
+                    let names = match s {
+                        Stmt::Import(i) => &i.names,
+                        Stmt::ImportFrom(i) => &i.names,
+                        _ => return,
+                    };
+                    self.other.extend(
+                        names
+                            .iter()
+                            .map(|a| a.asname.as_ref().unwrap_or(&a.name).id.as_str().to_owned()),
+                    );
+                    None
+                }
+                Stmt::FunctionDef(f) => {
+                    self.other.insert(f.name.id.to_string());
+                    None
+                }
+                Stmt::ClassDef(c) => {
+                    self.other.insert(c.name.id.to_string());
+                    None
+                }
+                _ => None,
+            };
+            match pair {
+                Some((n, v)) if makes(v) => {
+                    self.made.insert(n.id.to_string());
+                    self.visit_expr(v);
+                }
+                _ => walk_stmt(self, s),
+            }
+        }
+
+        fn visit_pattern(&mut self, p: &ast::Pattern) {
+            self.other.extend(captured(p));
+            walk_pattern(self, p);
+        }
+
+        fn visit_except_handler(&mut self, h: &ast::ExceptHandler) {
+            let ast::ExceptHandler::ExceptHandler(e) = h;
+            self.other.extend(e.name.iter().map(|n| n.id.to_string()));
+            walk_except_handler(self, h);
+        }
+
+        fn visit_expr(&mut self, e: &Expr) {
+            if let Expr::Name(n) = e
+                && n.ctx != ExprContext::Load
+            {
+                self.other.insert(n.id.to_string());
+            }
+            walk_expr(self, e);
+        }
+    }
+    let mut bound = Bound::default();
+    bound.visit_body(&def.body);
+    let (positional, kwonly, vararg, kwarg) = signature(def);
+    let params = (positional.into_iter().chain(kwonly).chain(vararg)).chain(kwarg);
+    bound.other.extend(params);
+    &bound.made - &bound.other
 }
 
 struct NestedRefs<'x> {
     aliases: &'x BTreeMap<String, BTreeSet<String>>,
+    /// See [`Analysis::stable`].
+    stable: &'x BTreeSet<String>,
+    locals: &'x BTreeSet<String>,
     found: BTreeSet<String>,
 }
 
 impl Visitor<'_> for NestedRefs<'_> {
     fn visit_expr(&mut self, e: &Expr) {
-        if let Expr::Name(n) = e
-            && let Some(ps) = self.aliases.get(n.id.as_str())
+        // `self.items`: what the attribute holds.
+        if let Expr::Attribute(a) = e
+            && a.ctx == ExprContext::Load
+            && let Expr::Name(n) = a.value.as_ref()
+            && self.stable.contains(n.id.as_str())
         {
-            self.found.extend(ps.iter().cloned());
+            self.found.insert(part(n.id.as_str(), a.attr.id.as_str()));
+            return;
+        }
+        if let Expr::Name(n) = e {
+            let name = n.id.as_str();
+            self.found
+                .extend(self.aliases.get(name).into_iter().flatten().cloned());
+            if self.locals.contains(name) && !self.stable.contains(name) {
+                self.found.insert(format!("{VARIABLE}{name}"));
+            }
         }
         walk_expr(self, e);
     }
@@ -1392,6 +2437,34 @@ impl Visitor<'_> for Analysis<'_, '_> {
 }
 
 impl Analysis<'_, '_> {
+    /// Notes whether the variables `target` binds get a value surely from
+    /// outside (`None`: another one).
+    fn binds_from(&mut self, target: &Expr, value: Option<&Expr>) {
+        let outside = value.is_some_and(|v| self.is_outside_value(v));
+        let mut todo = vec![target];
+        while let Some(t) = todo.pop() {
+            match t {
+                Expr::Name(n) => {
+                    let of = match outside {
+                        true => &mut self.from_outside,
+                        false => &mut self.others,
+                    };
+                    of.insert(n.id.to_string());
+                }
+                Expr::Tuple(t) => todo.extend(&t.elts),
+                Expr::List(t) => todo.extend(&t.elts),
+                // A list of some of the items.
+                Expr::Starred(s) => match s.value.as_ref() {
+                    Expr::Name(n) => {
+                        self.others.insert(n.id.to_string());
+                    }
+                    other => todo.push(other),
+                },
+                _ => {}
+            }
+        }
+    }
+
     fn statement(&mut self, stmt: &Stmt) {
         match stmt {
             // A nested function is a value that refers to parameters: calling
@@ -1399,16 +2472,16 @@ impl Analysis<'_, '_> {
             Stmt::FunctionDef(f) => {
                 let mut v = NestedRefs {
                     aliases: &self.aliases,
+                    stable: &self.stable,
+                    locals: &self.locals,
                     found: BTreeSet::new(),
                 };
                 v.visit_body(&f.body);
                 let found = v.found;
-                if !found.is_empty() {
-                    self.aliases
-                        .entry(f.name.id.to_string())
-                        .or_default()
-                        .extend(found);
-                }
+                self.aliases
+                    .entry(f.name.id.to_string())
+                    .or_default()
+                    .extend(found);
                 return;
             }
             Stmt::ClassDef(c) => {
@@ -1427,44 +2500,77 @@ impl Analysis<'_, '_> {
             Stmt::Assign(a) => {
                 let r = self.refs(&a.value);
                 for t in &a.targets {
+                    self.binds_from(t, Some(&a.value));
                     self.bind(t, &r);
                 }
             }
             Stmt::AnnAssign(a) => {
                 if let Some(v) = &a.value {
                     let r = self.refs(v);
+                    self.binds_from(&a.target, Some(v));
                     self.bind(&a.target, &r);
+                }
+            }
+            Stmt::Return(r) => {
+                if let Some(v) = &r.value {
+                    self.gives_back(v);
                 }
             }
             Stmt::AugAssign(a) => {
                 // `xs += ...` extends a list in place; `o.n += 1` stores.
-                match a.target.as_ref() {
-                    Expr::Attribute(_) => self.bind(&a.target, &BTreeSet::new()),
-                    _ => self.changes(&a.target),
-                }
                 let v = self.refs(&a.value);
+                match a.target.as_ref() {
+                    Expr::Attribute(_) => {
+                        self.bind(&a.target, &BTreeSet::new());
+                        // The list the attribute holds is extended in place.
+                        self.changes(&a.target, false);
+                    }
+                    _ => self.changes(&a.target, false),
+                }
+                self.stores_into(&a.target, &v);
                 if let Expr::Name(_) = a.target.as_ref() {
+                    self.binds_from(&a.target, None);
                     self.bind(&a.target, &v);
                 }
             }
-            Stmt::Delete(d) => {
-                for t in &d.targets {
-                    if !matches!(t, Expr::Name(_)) {
-                        self.changes(t);
-                    }
+            Stmt::Match(m) => {
+                let r = self.refs(&m.subject);
+                for name in m.cases.iter().flat_map(|c| captures(&c.pattern)) {
+                    self.others.insert(name.clone());
+                    self.aliases
+                        .entry(name)
+                        .or_default()
+                        .extend(r.iter().cloned());
                 }
             }
             Stmt::For(f) => {
                 let r = self.refs(&f.iter);
+                self.binds_from(&f.target, Some(&f.iter));
                 self.bind(&f.target, &r);
             }
             Stmt::With(w) => {
                 for item in &w.items {
+                    // `with self.tx():` of a function of the analyzed code
+                    // with one `yield`: `call` reads what it does.
+                    let manager = match &item.context_expr {
+                        Expr::Call(c) => self.target(&c.func).is_some_and(|(sym, _)| {
+                            (self.env.function(&sym))
+                                .is_some_and(|(def, _, _)| super::eval::is_generator(&def.body))
+                        }),
+                        _ => false,
+                    };
                     // __enter__/__exit__ may change the manager.
-                    let r = self.root_refs(&item.context_expr);
-                    self.mark(r.iter().cloned());
+                    if !manager {
+                        let r = self.root_refs(&item.context_expr);
+                        let by = match self.is_outside_value(&item.context_expr) {
+                            true => By::Outside,
+                            false => By::Method,
+                        };
+                        self.done_by(by, |s| s.mark(r));
+                    }
                     if let Some(t) = &item.optional_vars {
                         let all = self.refs(&item.context_expr);
+                        self.binds_from(t, Some(&item.context_expr));
                         self.bind(t, &all);
                     }
                 }
@@ -1481,8 +2587,15 @@ impl Analysis<'_, '_> {
             Expr::Call(c) => self.call(c),
             Expr::Named(n) => {
                 let r = self.refs(&n.value);
+                self.binds_from(&n.target, Some(&n.value));
                 self.bind(&n.target, &r);
             }
+            Expr::Yield(y) => {
+                if let Some(v) = &y.value {
+                    self.gives_back(v);
+                }
+            }
+            Expr::YieldFrom(y) => self.gives_back(&y.value),
             Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
                 let generators: &[ast::Comprehension] = match e {
                     Expr::ListComp(c) => &c.generators,
@@ -1493,13 +2606,15 @@ impl Analysis<'_, '_> {
                 };
                 for g in generators {
                     let r = self.refs(&g.iter);
+                    self.binds_from(&g.target, Some(&g.iter));
                     self.bind(&g.target, &r);
                 }
             }
-            Expr::Attribute(a) if a.ctx == ExprContext::Del => {
-                let r = self.root_refs(e);
-                self.mark(r);
-            }
+            Expr::Attribute(a) if a.ctx == ExprContext::Del => match self.stable_name(&a.value) {
+                Some(p) => self.mark_attrs(&p, BTreeSet::from([a.attr.id.to_string()])),
+                None => self.changes(&a.value, false),
+            },
+            Expr::Subscript(s) if s.ctx == ExprContext::Del => self.changes(&s.value, false),
             _ => {}
         }
         walk_expr(self, e);

@@ -12,6 +12,7 @@
 
 use crate::fast::{HashMap, HashSet};
 use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::rc::{Rc, Weak};
 
@@ -20,6 +21,8 @@ use super::value::{GenEnd, GenState};
 thread_local! {
     /// The last serial given to a tracked container.
     static SERIAL: Cell<u64> = const { Cell::new(0) };
+    /// The number of the last write to one (see [`Tracked::version`]).
+    static WRITES: Cell<u64> = const { Cell::new(0) };
     /// Whether any watch exists (fast path for every access).
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static WATCHES: RefCell<Watches> = RefCell::new(Watches::default());
@@ -28,6 +31,9 @@ thread_local! {
     /// The first read of a poisoned container in this run, if any.
     static HIT: RefCell<Option<Rc<str>>> = const { RefCell::new(None) };
     static HIT_ANY: Cell<bool> = const { Cell::new(false) };
+    /// The attributes read of values from outside, while that is noted
+    /// (see [`note_names`]).
+    static NAMES: RefCell<Option<BTreeSet<String>>> = const { RefCell::new(None) };
 }
 
 /// Why a container's state is unknown when no reason was kept.
@@ -43,9 +49,44 @@ pub struct Tracked<T> {
     /// `value::forget_reads`, which looks for them): set by every change
     /// that does not say otherwise.
     reads: Cell<bool>,
-    /// How often it was written to.
-    version: Cell<u32>,
+    /// The number of the last write to it.
+    version: Cell<u64>,
     cell: RefCell<T>,
+}
+
+/// From here on this run notes the attributes it reads of values from
+/// outside: one that stands for what a function of the analyzed code gives
+/// may be an object of the analyzed code.
+pub fn note_names() {
+    NAMES.with(|n| {
+        n.borrow_mut().get_or_insert_default();
+    });
+}
+
+/// Notes that the attribute `suffix` names (`.a`, `.a(1)`) is read.
+pub fn note_read(suffix: &str) {
+    let Some(rest) = suffix.strip_prefix('.') else {
+        return;
+    };
+    NAMES.with(|n| {
+        if let Some(names) = n.borrow_mut().as_mut() {
+            let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_');
+            let name = &rest[..end.unwrap_or(rest.len())];
+            if !name.is_empty() && !names.contains(name) {
+                names.insert(name.to_owned());
+            }
+        }
+    });
+}
+
+/// The attributes noted so far (see [`note_names`]).
+pub fn names_read() -> BTreeSet<String> {
+    NAMES.with(|n| n.borrow().clone().unwrap_or_default())
+}
+
+/// How many writes to containers and objects there were so far.
+pub fn writes() -> u64 {
+    WRITES.with(Cell::get)
 }
 
 /// A serial number for state that is not in a [`Tracked`] (a closure
@@ -95,9 +136,17 @@ impl<T> Tracked<T> {
         self.serial
     }
 
-    /// Another number after each write.
-    pub fn version(&self) -> u32 {
+    /// The number of the last write to it, counted over all containers
+    /// (0: none yet), so a later write has a larger one.
+    pub fn version(&self) -> u64 {
         self.version.get()
+    }
+
+    /// Notes a write to it.
+    pub fn touch(&self) {
+        let n = writes() + 1;
+        WRITES.with(|w| w.set(n));
+        self.version.set(n);
     }
 
     pub fn may_hold_reads(&self) -> bool {
@@ -123,7 +172,7 @@ impl<T> Tracked<T> {
         }
         write(self.serial, None);
         self.reads.set(true);
-        self.version.set(self.version.get().wrapping_add(1));
+        self.touch();
         self.cell.borrow_mut()
     }
 
@@ -346,6 +395,7 @@ pub fn write(serial: u64, attr: Option<&str>) {
 /// A change to module state (a global rebound): generators being read
 /// may depend on it.
 pub fn global_write() {
+    WRITES.with(|w| w.set(w.get() + 1));
     if !active() {
         return;
     }
@@ -565,4 +615,5 @@ pub fn reset() {
     POISON.with(|p| p.borrow_mut().clear());
     HIT.with(|h| *h.borrow_mut() = None);
     HIT_ANY.with(|a| a.set(false));
+    NAMES.with(|n| *n.borrow_mut() = None);
 }

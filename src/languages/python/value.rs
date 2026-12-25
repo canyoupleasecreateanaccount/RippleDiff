@@ -407,7 +407,7 @@ pub enum Row {
 #[derive(Debug)]
 struct Column {
     of: Value,
-    version: u32,
+    version: u64,
     /// The keys of a dict, the items of a set or `deque` when the iteration
     /// began: it may not get others.
     keys: Vec<Value>,
@@ -426,7 +426,7 @@ impl Column {
         })
     }
 
-    fn version(of: &Value) -> u32 {
+    fn version(of: &Value) -> u64 {
         match of {
             Value::List(l) => l.version(),
             Value::Dict(d) | Value::View(_, d) => d.version(),
@@ -533,7 +533,7 @@ impl GenState {
         let Some(mut live) = self.live.take() else {
             return;
         };
-        let before: Vec<u32> = live.columns.iter().map(|c| c.version).collect();
+        let before: Vec<u64> = live.columns.iter().map(|c| c.version).collect();
         for c in &mut live.columns {
             if let Some(end) = c.refresh(self.pos) {
                 self.items.truncate(self.pos);
@@ -714,6 +714,24 @@ pub fn poison_all(values: &[Value], why: &str) -> bool {
         }
     }
     true
+}
+
+/// Whether `v` or something it holds was written to after there were
+/// `writes` writes (see [`watch::writes`]), or its state is not known.
+pub fn written_since(v: &Value, writes: u64) -> bool {
+    let mut written = false;
+    let r = reached(v, |x| {
+        written |= match x {
+            Value::List(l) => l.poisoned() || l.version() > writes,
+            Value::Dict(d) => d.poisoned() || d.version() > writes,
+            Value::Set(items, _) => items.poisoned() || items.version() > writes,
+            Value::Object(o) => o.attrs.poisoned() || o.has_unknown() || o.attrs.version() > writes,
+            Value::Func(f) => f.attrs.poisoned() || f.attrs.version() > writes,
+            _ => false,
+        };
+        !written
+    });
+    written || r.is_err()
 }
 
 /// Whether some state `v` holds is not known: marked (see [`poison_all`]),
@@ -1287,6 +1305,7 @@ impl Object {
             return;
         }
         watch::write(self.attrs.serial(), Some(name));
+        self.attrs.touch();
         self.unknown.borrow_mut().retain(|(k, _)| k != name);
         let reads = self.attrs.may_hold_reads() || is_grown(self, name, &v);
         let mut attrs = self.attrs.quiet_mut();
@@ -1350,6 +1369,7 @@ impl Object {
     /// Record that attribute `name` now holds a value the run does not know.
     pub fn set_unknown(&self, name: &str, reason: String) {
         watch::write(self.attrs.serial(), Some(name));
+        self.attrs.touch();
         self.attrs.quiet_mut().retain(|(k, _)| k != name);
         let mut unknown = self.unknown.borrow_mut();
         match unknown.iter_mut().find(|(k, _)| k == name) {
@@ -3316,6 +3336,11 @@ const DICT_SELF: &str = "(dict)";
 /// it: other code may well compute the same value.
 pub const IMPORT_DIGEST: &str = "import: ";
 
+/// Starts the name of the function of the analyzed code whose result an
+/// outside value stands for, kept as its first argument: the value is the
+/// same in both versions only when the function is.
+pub const RESULT_OF: &str = "result of: ";
+
 /// Ends the name of what an outside object gives for an item the code
 /// wrote into it.
 const READ_BACK: &str = " (as written)";
@@ -3355,6 +3380,7 @@ pub fn distinct_names(a: &Value, b: &Value, constants: bool) -> bool {
 /// `None` after that happened a few times.
 pub fn grown_label(from: &str, suffix: &str) -> Option<String> {
     const TIMES: usize = 4;
+    watch::note_read(suffix);
     let label = format!("{from}{suffix}");
     if label.len() <= MAX_EXTERNAL_LABEL {
         return Some(label);
@@ -3412,6 +3438,18 @@ pub fn opaque_args(o: &Object) -> Option<Value> {
 pub fn computed_at_import(kept: &Value) -> bool {
     matches!(kept, Value::Tuple(t)
         if matches!(&t[..], [Value::Str(s)] if s.starts_with(IMPORT_DIGEST)))
+}
+
+/// The function of the analyzed code whose result (see [`RESULT_OF`]) the
+/// arguments `kept` belong to.
+pub fn result_of(kept: &Value) -> Option<&str> {
+    match kept {
+        Value::Tuple(t) => match t.first() {
+            Some(Value::Str(s)) => s.strip_prefix(RESULT_OF),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Keeps the arguments of the call that gave the external value `v`.
@@ -3532,6 +3570,7 @@ pub fn note_outside_init(o: &Object, base: &str, args: Vec<Value>) {
         _ => Vec::new(),
     };
     kept.push(Value::tuple(call));
+    o.attrs.touch();
     let mut attrs = o.attrs.quiet_mut();
     attrs.retain(|(k, _)| k != OUTSIDE_INIT);
     attrs.push((OUTSIDE_INIT.to_owned(), Value::tuple(kept)));
@@ -3661,6 +3700,7 @@ pub fn log_item(o: &Object, key: Value, v: Value) {
         None => Vec::new(),
     };
     all.push(Value::tuple(vec![key, v]));
+    o.attrs.touch();
     let mut attrs = o.attrs.quiet_mut();
     match attrs.iter_mut().find(|(k, _)| k == ITEM_LOG) {
         Some(slot) => slot.1 = Value::tuple(all),

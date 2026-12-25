@@ -522,6 +522,10 @@ pub struct RunResult {
     /// The module-level names and class attributes the run read or set, by
     /// full symbol, with their values as it left them.
     pub module_state: Vec<(String, Val)>,
+    /// Calls of functions the same in both versions that stopped after they
+    /// had changed what they were given: a run that keeps it as it is given
+    /// can go on after them (see [`Interp::unchanged`]).
+    pub changed_given: BTreeSet<CallNumber>,
     /// Why those of them are not known that are not.
     pub module_reasons: HashMap<String, String>,
     /// What the variables that closures share hold at the end, by the
@@ -616,6 +620,49 @@ pub struct StoppedCall {
     pub why: String,
 }
 
+/// The names of variables and attributes that a function, and all it calls,
+/// can read.
+#[derive(Debug, Default)]
+pub struct ReadNames {
+    pub names: BTreeSet<String>,
+    /// It may read attributes whose names it computes.
+    pub open: bool,
+}
+
+impl ReadNames {
+    /// Whether it can read the module-level name or class attribute `full`.
+    fn has(&self, full: &str) -> bool {
+        self.open || self.names.contains(full.rsplit('.').next().unwrap_or(full))
+    }
+}
+
+/// What the function named can read, when it is the same in both versions,
+/// with all it calls and reads.
+pub type Unchanged<'s> = std::rc::Rc<dyn Fn(&str) -> Option<std::rc::Rc<ReadNames>> + 's>;
+
+/// A call in a run: the function, and how many calls of it there were.
+pub type CallNumber = (String, u32);
+
+/// A call that runs, as it began.
+struct Begun {
+    number: CallNumber,
+    /// What it was given: the arguments by position, then the names and
+    /// values of the others, from `named` on.
+    given: Vec<Val>,
+    named: usize,
+    /// The variables of the functions around it (`None`: one is not known).
+    around: Option<Vec<Value>>,
+    /// See [`watch::writes`].
+    writes: u64,
+    /// See [`Interp::kept_as_given`].
+    kept: Option<Vec<Value>>,
+    /// The value from outside that stands for what it gives, once asked for
+    /// (see [`Interp::stands_for`]).
+    stands: Option<Option<Value>>,
+    /// How many values that are not known it left somewhere.
+    left: u32,
+}
+
 /// Where a builtin iterator (`map`, `zip`) takes its items from.
 enum ItemSource {
     Gen(std::rc::Rc<std::cell::RefCell<value::GenState>>),
@@ -696,6 +743,23 @@ pub struct Interp<'s> {
     /// its class name (see `text_of`).
     text_parts: BTreeMap<String, Vec<Value>>,
     answer_seed: Option<u64>,
+    /// Whether a function is the same in both versions (see
+    /// [`Interp::unchanged`]).
+    unchanged: Option<Unchanged<'s>>,
+    /// The calls that run right now, the innermost last (while `unchanged`
+    /// is set).
+    begun: Vec<Begun>,
+    /// How often each function was called, while that is kept.
+    calls_of: HashMap<String, u32>,
+    /// The calls whose arguments are kept as they are given.
+    keep_given: std::rc::Rc<BTreeSet<CallNumber>>,
+    /// See [`RunResult::changed_given`].
+    changed_given: BTreeSet<CallNumber>,
+    /// The number of writes as the run started (see [`watch::writes`]).
+    first_write: u64,
+    /// The number of the last write to a module-level name or a class
+    /// attribute.
+    last_rebound: u64,
     limits: Limits,
     steps: u64,
     /// What is left of [`TRACE_ITEMS`].
@@ -1336,6 +1400,67 @@ impl<'s> Interp<'s> {
         r.map(Some)
     }
 
+    /// What reading `name` on `v` gives when `v` came from outside the
+    /// analyzed code, the answers of the run say it is an object of a class
+    /// of the analyzed code (`isinstance(v, Box)`), and that member of the
+    /// class is not proven the same in both versions: a property runs, a
+    /// method is bound to `v`. `None`: read it as any value from outside.
+    fn changed_member(&mut self, v: &Value, name: &str, depth: usize) -> R<Option<Val>> {
+        let (Value::Object(o), Some(unchanged)) = (v, self.unchanged.as_ref()) else {
+            return Ok(None);
+        };
+        if !value::is_external(&o.class) {
+            return Ok(None);
+        }
+        let index = self.snap.enums();
+        let prefix = format!("?isinstance({}, ", value::question_label(o));
+        let of = |(k, v): (&String, &Value)| {
+            let class = k.strip_prefix(&prefix)?.strip_suffix(')')?;
+            let depth = index.record_def(class)?.bases.len();
+            v.truthy().then(|| (depth, class.to_owned()))
+        };
+        let Some((_, class)) = self.stubs.iter().filter_map(of).max() else {
+            return Ok(None);
+        };
+        let Some((symbol, kind)) = index.find_method(&class, name) else {
+            return Ok(None);
+        };
+        if unchanged(&symbol).is_some() || self.snap.function(&symbol).is_none() {
+            return Ok(None);
+        }
+        let bound = match kind {
+            "" | "decorated" => Some(v.clone()),
+            "classmethod" => Some(Value::Class(class.as_str().into())),
+            "staticmethod" => None,
+            "property" | "cached_property" => {
+                if let Some(v) = self.stubs.get(&symbol) {
+                    self.stub_used(name, &symbol, &[], &[]);
+                    return self.given_by_stub(&symbol, v).map(Some);
+                }
+                let args = vec![Some(v.clone())];
+                let kwargs = Vec::new();
+                let r = self.invoke(&symbol, Binding::Call { args, kwargs }, depth + 1);
+                if matches!(r, Ok(None) | Err(Abort::Budget(_)))
+                    && !self.unknown_calls.contains(&symbol)
+                {
+                    self.unknown_calls.push(symbol);
+                }
+                return r.map(Some);
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+            symbol,
+            captured: Vec::new(),
+            bound,
+            raw: false,
+            lambda: None,
+            partial: Vec::new(),
+            partial_kwargs: Vec::new(),
+            attrs: Default::default(),
+        })))))
+    }
+
     /// `func.__module__`, `func.__code__` of an input made up for a
     /// parameter: a value from outside named after it. Unless `sure`,
     /// whether it has the attribute is a question, and `False` says no.
@@ -1780,6 +1905,7 @@ impl<'s> Interp<'s> {
             self.rebound.insert(full.clone(), before);
         }
         watch::global_write();
+        self.last_rebound = watch::writes();
         self.module_state.insert(full, v);
     }
 
@@ -3401,6 +3527,13 @@ impl<'s> Interp<'s> {
             },
             text_parts: BTreeMap::new(),
             answer_seed: None,
+            unchanged: None,
+            begun: Vec::new(),
+            calls_of: HashMap::default(),
+            keep_given: Default::default(),
+            changed_given: BTreeSet::new(),
+            first_write: watch::writes(),
+            last_rebound: 0,
             limits,
             steps: 0,
             trace_left: TRACE_ITEMS,
@@ -3506,6 +3639,22 @@ impl<'s> Interp<'s> {
     /// of every container at every step.
     pub fn statuses_only(mut self) -> Self {
         self.trace_values = false;
+        self
+    }
+
+    /// What a function that `same` says is the same in both versions gives,
+    /// when it cannot be followed to its end, is a value from outside named
+    /// by the function and what it was given.
+    ///
+    /// `keep`: the calls whose arguments are kept as they are when the call
+    /// begins (see [`RunResult::changed_given`]).
+    pub fn unchanged(
+        mut self,
+        same: Unchanged<'s>,
+        keep: std::rc::Rc<BTreeSet<CallNumber>>,
+    ) -> Self {
+        self.unchanged = Some(same);
+        self.keep_given = keep;
         self
     }
 
@@ -3664,7 +3813,12 @@ impl<'s> Interp<'s> {
         // A run that did not finish after calls outside the analyzed code
         // returned external values: values for those calls may settle it,
         // so exploration can try them as stubs.
-        if !matches!(result, Ok(Some(_)) | Err(Abort::Raise { .. })) {
+        let settled = match &result {
+            Ok(Some(v)) => watch::poison_hit().is_none() && value::poisoned_in(v).is_none(),
+            Err(Abort::Raise { .. }) => watch::poison_hit().is_none(),
+            _ => false,
+        };
+        if !settled {
             for c in std::mem::take(&mut self.external_origins) {
                 if !self.unknown_calls.contains(&c) {
                     self.unknown_calls.push(c);
@@ -3733,10 +3887,13 @@ impl<'s> Interp<'s> {
             stopped: self.stopped,
             given_unknown: self.given_unknown,
             unlogged_calls: self.unlogged_calls,
+            changed_given: self.changed_given,
             impossible: self.impossible,
             steps: self.steps + walked / 32,
             built,
-            module_state: self.module_state.into_iter().collect(),
+            module_state: (self.module_state.into_iter())
+                .chain((watch::names_read().into_iter()).map(|n| (format!("{READ_KEY}{n}"), None)))
+                .collect(),
             module_reasons: self.module_reasons,
             around: self.around,
             cells_left: (self.cell_store.into_iter())
@@ -5987,27 +6144,44 @@ impl<'s> Interp<'s> {
     /// other answer follows from them.
     fn fitting_answer(&self, about: &[String], fact: &crate::model::Fact, answer: bool) -> bool {
         let [about] = about else { return answer };
-        let earlier: Vec<&crate::model::QuestionFact> =
-            self.facts.iter().filter(|f| f.about == *about).collect();
-        if earlier.is_empty() {
+        if !self.facts.iter().any(|f| f.about == *about) {
             return answer;
         }
-        let with = |a: bool| {
-            let new = crate::model::QuestionFact {
-                key: String::new(),
-                about: about.clone(),
-                fact: fact.clone(),
-                answer: a,
-            };
-            let mut all = earlier.clone();
-            all.push(&new);
-            crate::model::facts_fit(&all)
-        };
+        let with = |a: bool| self.facts_allow(about, fact, a);
         if with(answer) == Some(false) && with(!answer) == Some(true) {
             !answer
         } else {
             answer
         }
+    }
+
+    /// The answer to a plain question about `about` that follows from the
+    /// ones the run already used (`x > 5` after `x > 9` held).
+    fn implied_answer(&self, about: &[String], fact: &crate::model::Fact) -> Option<bool> {
+        let [of] = about else { return None };
+        let known = self.facts.iter().any(|f| f.about == *of);
+        let sure = |a: bool| self.facts_allow(of, fact, a);
+        match known {
+            false => None,
+            true if sure(true) == Some(false) && sure(false) == Some(true) => Some(false),
+            true if sure(false) == Some(false) && sure(true) == Some(true) => Some(true),
+            true => None,
+        }
+    }
+
+    /// Whether `answer` to a question about `about` fits the answers the
+    /// run already used (see [`crate::model::facts_fit`]).
+    fn facts_allow(&self, about: &str, fact: &crate::model::Fact, answer: bool) -> Option<bool> {
+        let new = crate::model::QuestionFact {
+            key: String::new(),
+            about: about.to_owned(),
+            fact: fact.clone(),
+            answer,
+        };
+        let mut all: Vec<&crate::model::QuestionFact> =
+            self.facts.iter().filter(|f| f.about == *about).collect();
+        all.push(&new);
+        crate::model::facts_fit(&all)
     }
 
     /// `x in (a, b)` with `x` from outside: `x == a`, then `x == b`, as
@@ -6806,6 +6980,62 @@ impl<'s> Interp<'s> {
             return Flow::Value(Value::Bool(matches!(other, Value::None) != negate));
         }
         let question = format!("{a} {word} {b}");
+        // `x < lit`: an order both versions can ask about in their own way.
+        let order = match word {
+            "<" => Some(crate::model::Order::Lt),
+            "<=" => Some(crate::model::Order::Le),
+            ">" => Some(crate::model::Order::Gt),
+            ">=" => Some(crate::model::Order::Ge),
+            _ => None,
+        };
+        let ordered = |v: &Value| {
+            lit_of(v)
+                .filter(|lit| !matches!(lit, crate::model::Lit::None | crate::model::Lit::Enum(_)))
+        };
+        let ordered = order.and_then(|op| match (label(l), label(r)) {
+            (Some(x), None) => Some((x, op, ordered(r)?, r, true)),
+            (None, Some(x)) => Some((x, op.turned(), ordered(l)?, l, false)),
+            _ => None,
+        });
+        if let Some((x, op, lit, other, first)) = ordered {
+            // Equal to a plain value already: Python compares that one.
+            let known = self.known_equal.get(&x).and_then(|known| {
+                Some(match known {
+                    crate::model::Lit::None => Value::None,
+                    crate::model::Lit::Bool(b) => Value::Bool(*b),
+                    crate::model::Lit::Int(i) => Value::Int(*i),
+                    crate::model::Lit::Float(f) => Value::Float(*f),
+                    crate::model::Lit::Str(s) => Value::str(s),
+                    crate::model::Lit::Enum(_) => return None,
+                })
+            });
+            if let Some(known) = known {
+                let plain = match word {
+                    "<" => CmpOp::Lt,
+                    "<=" => CmpOp::LtE,
+                    ">" => CmpOp::Gt,
+                    _ => CmpOp::GtE,
+                };
+                return match first {
+                    true => value::compare(plain, &known, other),
+                    false => value::compare(plain, other, &known),
+                };
+            }
+            let fact = crate::model::Fact::Order(op, lit);
+            let key = format!("?{question}");
+            if let Some(answer) = self.implied_answer(&about, &fact) {
+                self.answered_about(&about, key.clone());
+                self.note_fact(key, &about, fact, answer);
+                return Flow::Value(Value::Bool(answer));
+            }
+            return match self.decide(&about, &question) {
+                Some(answer) => {
+                    self.note_fact(key, &about, fact, answer);
+                    Flow::Value(Value::Bool(answer))
+                }
+                None => Flow::Unknown(unanswered(&question)),
+            };
+        }
         // `x == lit` and `x is None`: what the answer means.
         let plain = match (label(l), label(r)) {
             (Some(x), None) => lit_of(r).map(|v| (x, v)),
@@ -6821,6 +7051,17 @@ impl<'s> Interp<'s> {
                 let key = format!("?{question}");
                 self.answered_about(&about, key.clone());
                 self.note_fact(key, &about, crate::model::Fact::Eq(v.clone()), answer);
+                return Flow::Value(Value::Bool(answer != negate));
+            }
+            // It follows from what its order was found to be.
+            let fact = crate::model::Fact::Eq(v.clone());
+            if let Some(answer) = self.implied_answer(&about, &fact) {
+                let key = format!("?{question}");
+                self.answered_about(&about, key.clone());
+                self.note_fact(key, &about, fact, answer);
+                if answer {
+                    self.known_equal.insert(x.clone(), v.clone());
+                }
                 return Flow::Value(Value::Bool(answer != negate));
             }
         }
@@ -7201,13 +7442,26 @@ impl<'s> Interp<'s> {
         self.body_ran = false;
         self.stop_around.clear();
         let mut given: Vec<Val> = Vec::new();
-        if depth > 0 && self.importing == 0 {
+        let follows = depth > 0 && self.importing == 0;
+        if follows {
+            // Where the arguments given by their names start.
+            let mut named = 0;
             match &binding {
                 Binding::Call { args, kwargs } => {
                     given.extend(args.iter().cloned());
-                    given.extend(kwargs.iter().map(|(_, v)| v.clone()));
+                    named = given.len();
+                    for (k, v) in kwargs {
+                        given.extend([Some(Value::str(k)), v.clone()]);
+                    }
                 }
-                Binding::Named(ps) => given.extend(ps.iter().map(|p| p.1.clone())),
+                Binding::Named(ps) => {
+                    for p in ps {
+                        given.extend([Some(Value::str(&p.0)), p.1.clone()]);
+                    }
+                }
+            }
+            if self.unchanged.is_some() {
+                self.begin_call(symbol, &given, named);
             }
         }
         let r = self.invoke_body(symbol, binding, depth);
@@ -7216,16 +7470,28 @@ impl<'s> Interp<'s> {
         let blocked =
             std::mem::take(&mut self.frame_blocked) || (!ran && depth > 0 && matches!(r, Ok(None)));
         let stop = self.frame_stop.take();
+        let stands = match (follows && self.unchanged.is_some()).then(|| self.begun.pop()) {
+            Some(Some(mut call)) if matches!(r, Ok(None)) => self.stands_for(&mut call),
+            _ => None,
+        };
         if blocked && depth > 0 && self.importing == 0 && matches!(r, Ok(None)) {
-            given.append(&mut self.stop_around);
-            self.note_stopped(symbol, given);
+            match stands.as_ref().and_then(value_args) {
+                Some(kept) => self.note_stopped(symbol, Some(kept)),
+                None => {
+                    given.append(&mut self.stop_around);
+                    let known = given.into_iter().collect::<Option<Vec<_>>>();
+                    self.note_stopped(symbol, known.map(value::as_given));
+                }
+            }
         }
         // Whether a stopped callee could have changed state the caller reads,
         // from where it stopped on (what it did before is known).
         // One run only to make a nested entry stops there on purpose.
         let made_entry = self.captured_def.is_some();
         let (changes_args, changes_module) = if blocked && !made_entry && matches!(r, Ok(None)) {
-            match self.mutation.mutated_after_detail(self.snap, symbol, stop) {
+            let mut kinds = self.kinds_of(&mutable_params, init_self.as_ref());
+            kinds.extend(class_params.iter().cloned());
+            match (self.mutation).mutated_after_detail(self.snap, symbol, stop, kinds) {
                 None => (true, true),
                 Some(changed) => {
                     // Parameters only given new attribute values: when the
@@ -7234,10 +7500,18 @@ impl<'s> Interp<'s> {
                     let mut lazy: Vec<(std::rc::Rc<value::Object>, &BTreeSet<String>)> = Vec::new();
                     // Objects it may have changed in any way.
                     let mut changed_whole: Vec<Value> = Vec::new();
+                    // Attributes of classes whose objects it may change.
+                    let mut on_class: Vec<(String, String)> = Vec::new();
                     for (name, v) in &mutable_params {
                         // An object only this call held (`f(argv[1:])`):
                         // nothing can read its state afterwards.
                         if unreachable_after(v, &mutable_params, &self.stub_calls) {
+                            continue;
+                        }
+                        // One that only outside code gets.
+                        if (name.as_ref()).is_some_and(|n| !changed.touched.contains(n))
+                            && !matches!(v, Value::None)
+                        {
                             continue;
                         }
                         // A value from outside that only outside code gets,
@@ -7286,10 +7560,12 @@ impl<'s> Interp<'s> {
                                     // `self` keeps its other attributes.
                                     let stored = o.attrs.quiet();
                                     for a in held.into_iter().flatten() {
-                                        if let Some((_, x)) = stored.iter().find(|(k, _)| k == a)
-                                            && is_mutable(x)
-                                        {
-                                            changed_whole.push(x.clone());
+                                        match stored.iter().find(|(k, _)| k == a) {
+                                            Some((_, x)) if is_mutable(x) => {
+                                                changed_whole.push(x.clone());
+                                            }
+                                            Some(_) => {}
+                                            None => on_class.push((o.class.clone(), a.clone())),
                                         }
                                     }
                                 }
@@ -7300,8 +7576,9 @@ impl<'s> Interp<'s> {
                     // A stopped `__init__` keeps its object when, from the
                     // stop on, it may only give it new attribute values.
                     let mut kept = false;
+                    let touched = |name: &String| changed.touched.contains(name);
                     if let Some((name, o)) = &init_self
-                        && !changed.whole.contains(name)
+                        && !(changed.whole.contains(name) && touched(name))
                         && o.kind == value::ObjectKind::Plain
                         && self.plain_stores(&o.class)
                         && changed
@@ -7311,7 +7588,7 @@ impl<'s> Interp<'s> {
                             .flatten()
                             .all(|a| self.snap.enums().find_method(&o.class, a).is_none())
                     {
-                        let attrs = changed.attrs.get(name);
+                        let attrs = changed.attrs.get(name).filter(|_| touched(name));
                         if attrs.is_none_or(|attrs| {
                             attrs
                                 .iter()
@@ -7325,13 +7602,27 @@ impl<'s> Interp<'s> {
                             // that it may still change.
                             let stored = o.attrs.quiet();
                             for a in changed.held.get(name).into_iter().flatten() {
-                                if let Some((_, x)) = stored.iter().find(|(k, _)| k == a)
-                                    && is_mutable(x)
-                                {
-                                    changed_whole.push(x.clone());
+                                match stored.iter().find(|(k, _)| k == a) {
+                                    Some((_, x)) if is_mutable(x) => changed_whole.push(x.clone()),
+                                    Some(_) => {}
+                                    None => on_class.push((o.class.clone(), a.clone())),
                                 }
                             }
                         }
+                    }
+                    // Containers and objects attributes of classes hold.
+                    for (p, class) in &class_params {
+                        let held = changed.held.get(p).into_iter().flatten();
+                        on_class.extend(held.map(|a| (class.clone(), a.clone())));
+                    }
+                    let held = (changed.whole.iter())
+                        .filter_map(|w| w.strip_prefix(super::mutation::CLASS_HELD))
+                        .filter_map(|full| full.rsplit_once('.'));
+                    on_class.extend(held.map(|(c, a)| (c.to_owned(), a.to_owned())));
+                    on_class.sort();
+                    on_class.dedup();
+                    for (class, attr) in on_class {
+                        changed_whole.extend(self.held_on_class(&class, &attr, depth));
                     }
                     let changes_module = changed.whole.contains(super::mutation::EXTERNAL);
                     // Class attributes it may still assign.
@@ -7351,7 +7642,8 @@ impl<'s> Interp<'s> {
                             self.reason.clone().unwrap_or_default()
                         );
                         self.module_reasons.insert(full.to_owned(), why);
-                        self.set_global(full.to_owned(), None);
+                        let left = stands.as_ref().and_then(|v| left_by(v, full));
+                        self.set_global(full.to_owned(), left);
                     }
                     for (p, class) in &class_params {
                         for a in changed.attrs.get(p).into_iter().flatten() {
@@ -7364,7 +7656,9 @@ impl<'s> Interp<'s> {
                             "{symbol} stopped before finishing ({}) and may have set it",
                             saved.clone().unwrap_or_default()
                         ));
-                        self.store_class_attr(&class, &attr, None);
+                        let left = stands.as_ref();
+                        let left = left.and_then(|v| left_by(v, &format!("{class}.{attr}")));
+                        self.store_class_attr(&class, &attr, left);
                         self.reason = saved;
                     }
                     // The state of those objects, and of all they reach,
@@ -7389,7 +7683,11 @@ impl<'s> Interp<'s> {
                         );
                         for (o, attrs) in lazy {
                             for a in attrs {
-                                o.set_unknown(a, why.clone());
+                                let name = || format!("{}.{a}", value::placeholder_label(&o.class));
+                                match stands.as_ref().and_then(|v| left_by(v, &name())) {
+                                    Some(left) => o.set(a, left),
+                                    None => o.set_unknown(a, why.clone()),
+                                }
                             }
                         }
                     }
@@ -7402,6 +7700,19 @@ impl<'s> Interp<'s> {
         // An unknown result whose side effects are all known: the caller
         // may go on after a statement call.
         self.contained_unknown = matches!(r, Ok(None)) && !changes_args && !changes_module;
+        if self.contained_unknown
+            // They make an object of the class.
+            && !symbol.ends_with(".__init__")
+            && !symbol.ends_with(".__new__")
+            && let Some(v) = stands
+        {
+            self.contained_unknown = false;
+            self.unknown_calls.truncate(before);
+            self.notes.insert(format!(
+                "{symbol} is not followed to its end; what it gives stands for a value from outside, as the function is the same in both versions"
+            ));
+            return Ok(Some(v));
+        }
         if matches!(r, Ok(None)) && !self.contained_unknown {
             self.uncontained_invokes += 1;
         }
@@ -7432,9 +7743,248 @@ impl<'s> Interp<'s> {
         r
     }
 
+    /// Notes what the variables of the functions around the one that begins
+    /// to run hold.
+    fn note_around(&mut self, symbol: &str, frame: &Frame<'s>) {
+        if frame.cells.is_empty() || self.importing > 0 {
+            return;
+        }
+        let Some(call) = self.begun.last_mut().filter(|c| c.number.0 == symbol) else {
+            return;
+        };
+        let mut cells: Vec<(&String, usize)> = frame.cells.iter().map(|(n, i)| (n, *i)).collect();
+        cells.sort();
+        call.around = (cells.into_iter())
+            .filter(|(_, i)| self.cell_bound.get(*i).copied().unwrap_or(false))
+            .map(|(n, i)| {
+                let v = self.cell_store.get(i)?.clone()?;
+                Some(Value::tuple(vec![Value::str(n), v]))
+            })
+            .collect();
+    }
+
+    /// The list or object the attribute `attr` of `class` holds, when it is
+    /// one a function may change.
+    fn held_on_class(&mut self, class: &str, attr: &str, depth: usize) -> Option<Value> {
+        let known = self.snap.enums().record_def(class)?;
+        if known.opaque.is_some() || self.snap.enums().find_method(class, attr).is_some() {
+            return None;
+        }
+        let (reason, unknown) = (self.reason.clone(), self.unknown_calls.len());
+        let v = self.class_name_read(class, attr, None, depth + 1);
+        self.reason = reason;
+        self.unknown_calls.truncate(unknown);
+        let outside = |v: &Value| matches!(v, Value::Object(o) if value::is_external(&o.class));
+        v.ok()
+            .flatten()
+            .flatten()
+            .filter(|v| is_mutable(v) && !outside(v))
+    }
+
+    /// What a function that stopped got, for [`super::mutation`].
+    fn kinds_of(
+        &self,
+        given: &[(Option<String>, Value)],
+        made: Option<&(String, std::rc::Rc<value::Object>)>,
+    ) -> super::mutation::Kinds {
+        use super::mutation::{CONTAINER, Kinds, OUTSIDE, part};
+        let kind = |v: &Value| match v {
+            Value::List(_) | Value::Dict(_) | Value::Set(_, false) => Some(CONTAINER.to_owned()),
+            Value::Object(o) if value::is_external(&o.class) => Some(OUTSIDE.to_owned()),
+            Value::Object(o) if !value::is_placeholder(&o.class) && !o.unresolved => {
+                let known = self.snap.enums().record_def(&o.class);
+                known
+                    .filter(|d| d.opaque.is_none())
+                    .map(|_| o.class.clone())
+            }
+            _ => None,
+        };
+        let mut out = Kinds::new();
+        let mut add = |name: &str, o: &value::Object, class: String| {
+            if class != OUTSIDE {
+                let attrs = o.attrs.quiet();
+                let held = attrs.iter().filter(|(a, _)| !value::is_hidden(a));
+                out.extend(held.filter_map(|(a, v)| Some((part(name, a), kind(v)?))));
+            }
+            out.insert(name.to_owned(), class);
+        };
+        for (name, v) in given {
+            if let (Some(name), Value::Object(o), Some(class)) = (name, v, kind(v)) {
+                add(name, o, class);
+            }
+        }
+        if let Some((name, o)) = made
+            && let Some(class) = kind(&Value::Object(o.clone()))
+        {
+            add(name, o, class);
+        }
+        for (name, v) in given {
+            if let (Some(name), Some(class)) = (name, kind(v)) {
+                out.entry(name.clone()).or_insert(class);
+            }
+        }
+        out
+    }
+
+    /// Notes that a call of `symbol` begins.
+    fn begin_call(&mut self, symbol: &str, given: &[Val], named: usize) {
+        let n = match self.calls_of.get_mut(symbol) {
+            Some(n) => {
+                *n += 1;
+                *n
+            }
+            None => {
+                self.calls_of.insert(symbol.to_owned(), 1);
+                1
+            }
+        };
+        let number = (symbol.to_owned(), n);
+        let kept = match self.keep_given.contains(&number) {
+            true => self.kept_as_given(symbol, given),
+            false => None,
+        };
+        self.begun.push(Begun {
+            number,
+            given: given.to_vec(),
+            named,
+            around: Some(Vec::new()),
+            writes: watch::writes(),
+            kept,
+            stands: None,
+            left: 0,
+        });
+    }
+
+    /// The value from outside for a value that is not known and that the
+    /// code of a function the same in both versions leaves in `place`: what
+    /// it computes there is the same in both, when it is given the same.
+    fn left_in(&mut self, place: &str) -> Val {
+        if self.importing > 0 {
+            return None;
+        }
+        for i in (0..self.begun.len()).rev() {
+            let mut call = std::mem::replace(&mut self.begun[i], Begun::none());
+            let stands = self.stands_for(&mut call);
+            call.left += u32::from(stands.is_some());
+            let n = call.left;
+            self.begun[i] = call;
+            if let Some(v) = stands {
+                return left_by(&v, &format!("{place}#{n}"));
+            }
+        }
+        None
+    }
+
+    /// The module-level names and class attributes the run changed that
+    /// code reading `names` may read, with their values. `None`: one is not
+    /// known.
+    fn changed_state(&self, names: &ReadNames) -> Option<Vec<Value>> {
+        let written = |v: &Value| value::written_since(v, self.first_write);
+        let set = |full: &String| {
+            self.rebound.contains_key(full)
+                || (full.rsplit_once('.')).is_some_and(|(_, n)| self.class_stores.contains(n))
+        };
+        let mut state: Vec<(String, Val)> = (self.module_state.iter())
+            .filter(|(full, v)| names.has(full) && (set(full) || v.as_ref().is_some_and(written)))
+            .map(|(full, v)| (full.clone(), v.clone()))
+            .collect();
+        let constants = self.constant_objects.borrow();
+        state.extend(
+            (constants.iter())
+                .filter(|(full, v)| names.has(full) && written(v))
+                .map(|(full, v)| (full.clone(), Some(v.clone()))),
+        );
+        state.sort_by(|(a, _), (b, _)| a.cmp(b));
+        (state.into_iter())
+            .map(|(full, v)| Some(Value::tuple(vec![Value::str(&full), v?])))
+            .collect()
+    }
+
+    /// A copy of what a call of `symbol` is `given`, and of the state it can
+    /// read, as they are now.
+    fn kept_as_given(&self, symbol: &str, given: &[Val]) -> Option<Vec<Value>> {
+        const MAX_ITEMS: usize = 5_000;
+        let names = self.unchanged.as_ref()?(symbol)?;
+        let state = self.changed_state(&names)?;
+        (given.iter().cloned())
+            .chain(state.into_iter().map(Some))
+            .map(|v| v?.snapshot(MAX_ITEMS))
+            .collect()
+    }
+
+    /// The value from outside that stands for what a call of a function
+    /// that is the same in both versions gives when it did not run to an
+    /// end. `None`: it may differ, an answer to a question may still settle
+    /// it, or it changed what it was given, which has to be the same in both
+    /// versions before the call (see [`RunResult::changed_given`]).
+    fn stands_for(&mut self, call: &mut Begun) -> Option<Value> {
+        if let Some(v) = &call.stands {
+            return v.clone();
+        }
+        if !self.questions.is_empty() {
+            return None;
+        }
+        let v = self.made_for(call);
+        call.stands = Some(v.clone());
+        v
+    }
+
+    fn made_for(&mut self, call: &Begun) -> Option<Value> {
+        const MAX_ITEMS: usize = 5_000;
+        let symbol = call.number.0.as_str();
+        let names = self.unchanged.as_ref()?(symbol)?;
+        let since = |v: &Value| value::written_since(v, call.writes);
+        let around = call.around.as_ref().filter(|a| !a.iter().any(since))?;
+        let mut kept = vec![Value::str(&format!("{}{symbol}", value::RESULT_OF))];
+        match &call.kept {
+            Some(given) => kept.extend(given.iter().cloned()),
+            None => {
+                let all: Vec<Value> = call.given.iter().cloned().collect::<Option<_>>()?;
+                let state = self.changed_state(&names);
+                let rebound = self.last_rebound > call.writes;
+                if rebound
+                    || all.iter().any(since)
+                    || state.as_ref().is_none_or(|s| s.iter().any(since))
+                {
+                    if !self.keep_given.contains(&call.number) {
+                        self.changed_given.insert(call.number.clone());
+                    }
+                    return None;
+                }
+                let all = all.into_iter().chain(state?);
+                kept.extend(
+                    all.map(|v| v.snapshot(MAX_ITEMS))
+                        .collect::<Option<Vec<_>>>()?,
+                );
+            }
+        }
+        kept.extend(around.iter().cloned());
+        let (args, others) = call.given.split_at(call.named);
+        let kwargs: Vec<(String, Val)> = (others.chunks(2))
+            .filter_map(|p| match p {
+                [Some(Value::Str(k)), v] => Some((k.to_string(), v.clone())),
+                _ => None,
+            })
+            .collect();
+        let n = self.external_calls.entry(symbol.to_owned()).or_insert(0);
+        *n += 1;
+        let n = *n;
+        let suffix = format!("({})#{n}", arguments_text(args, &kwargs));
+        let origin = value::grown_label(symbol, &suffix)?;
+        let asked = value::grown_label(symbol, &format!("()#{n}"))?;
+        let result = value::external_named(&origin, &asked);
+        value::set_opaque_args(&result, kept);
+        watch::note_names();
+        if !self.external_origins.iter().any(|c| c == symbol) {
+            self.external_origins.push(symbol.to_owned());
+        }
+        self.external_seen(&result);
+        Some(result)
+    }
+
     /// Keeps that the run of `symbol`, `given` this, stopped before its end
     /// (see [`RunResult::stopped`]).
-    fn note_stopped(&mut self, symbol: &str, given: Vec<Val>) {
+    fn note_stopped(&mut self, symbol: &str, given: Option<Vec<Value>>) {
         const KEPT: usize = 200;
         if self.stopped.len() > KEPT {
             return;
@@ -7444,10 +7994,9 @@ impl<'s> Interp<'s> {
             KEPT => String::new(),
             _ => symbol.to_owned(),
         };
-        let known = given.iter().all(Option::is_some);
         self.stopped.push(StoppedCall {
             symbol,
-            given: known.then(|| value::as_given(given.into_iter().flatten().collect())),
+            given,
             why: self.reason.clone().unwrap_or_default(),
         });
     }
@@ -8369,6 +8918,7 @@ impl<'s> Interp<'s> {
             self.module_reasons.insert(full.clone(), why);
         }
         watch::global_write();
+        self.last_rebound = watch::writes();
         self.class_stores.insert(name.to_owned());
         self.settled.insert(full.clone());
         self.module_state.insert(full, v);
@@ -9124,6 +9674,7 @@ impl<'s> Interp<'s> {
         if facts.generator {
             return self.run_generator(symbol, frame, def, depth);
         }
+        self.note_around(symbol, &frame);
         let outer_depth = std::mem::replace(&mut self.depth_now, depth);
         let me = def.parameters.iter().next().map(|p| p.name().as_str());
         let ctl = if self.builds(&frame, me) {
@@ -9404,7 +9955,7 @@ impl<'s> Interp<'s> {
         let items = frame.yields.take().unwrap_or_default();
         self.body_ran = true;
         if whole && matches!(ctl, Ok(Ctl::Blocked(_))) && self.importing == 0 {
-            self.note_stopped(symbol, vec![None]);
+            self.note_stopped(symbol, None);
         }
         let end = match ctl {
             Ok(Ctl::Return(_) | Ctl::Normal | Ctl::Break | Ctl::Continue) => value::GenEnd::Done,
@@ -12420,6 +12971,9 @@ impl<'s> Interp<'s> {
                         if let Some(v) = self.path_attribute(o, attr) {
                             return Ok(v);
                         }
+                        if let Some(v) = self.changed_member(&obj, attr, depth)? {
+                            return Ok(v);
+                        }
                         return Ok(match o.grow(attr) {
                             Some(v) => {
                                 self.external_seen(&v);
@@ -13191,6 +13745,18 @@ impl<'s> Interp<'s> {
 
     /// Bind `v` to an assignment target. `Some(ctl)` stops the block.
     fn assign(&mut self, f: &mut Frame<'s>, target: &Expr, v: Val, depth: usize) -> R<Option<Ctl>> {
+        let outlives = |e: &Expr| match e {
+            Expr::Name(n) => {
+                f.globals.contains(n.id.as_str()) || f.cells.contains_key(n.id.as_str())
+            }
+            e => e.is_attribute_expr() || e.is_subscript_expr(),
+        };
+        let v = match v {
+            None if !self.begun.is_empty() && outlives(target) => {
+                self.left_in(&f.module.text[target.range()])
+            }
+            v => v,
+        };
         match target {
             Expr::Name(n) if f.cells.contains_key(n.id.as_str()) => {
                 self.set_cell(f.cells[n.id.as_str()], v);
@@ -13844,6 +14410,11 @@ impl<'s> Interp<'s> {
                 .get(&label)
                 .and_then(crate::model::Lit::truthy)
             {
+                self.answered_about(&about, key.clone());
+                self.note_fact(key, &about, crate::model::Fact::Truthy, answer);
+                return Ok(Some(Value::Bool(answer)));
+            }
+            if let Some(answer) = self.implied_answer(&about, &crate::model::Fact::Truthy) {
                 self.answered_about(&about, key.clone());
                 self.note_fact(key, &about, crate::model::Fact::Truthy, answer);
                 return Ok(Some(Value::Bool(answer)));
@@ -19532,6 +20103,20 @@ impl<'s> Interp<'s> {
         kwargs: &[(String, Val)],
         depth: usize,
     ) -> R<Option<Val>> {
+        let mut filled = Vec::new();
+        let mut args = args;
+        if MUTATING_METHODS.contains(&method)
+            && !self.begun.is_empty()
+            && args.iter().any(Option::is_none)
+        {
+            let place = format!(".{method}()");
+            filled.extend(
+                args.iter()
+                    .cloned()
+                    .map(|a| a.or_else(|| self.left_in(&place))),
+            );
+            args = &filled;
+        }
         if kwargs.is_empty()
             && HELD_DUNDERS.contains(&method)
             && let Some(r) = self.builtin_dunder(obj, method, args, depth)
@@ -20590,6 +21175,9 @@ impl<'s> Interp<'s> {
                     }
                     if !present {
                         return Ok(known.get(2).cloned());
+                    }
+                    if let Some(v) = self.changed_member(obj, name, depth)? {
+                        return Ok(v);
                     }
                     Ok(match o.grow(name) {
                         Some(v) => {
@@ -24975,6 +25563,14 @@ impl<'s> Interp<'s> {
                         {
                             return self.await_value(v, depth);
                         }
+                        if let Some(v) =
+                            self.changed_member(&Value::Object(o.clone()), method, depth)?
+                        {
+                            return match v {
+                                Some(v) => self.call_value(&v, args, kwargs, depth),
+                                None => Ok(None),
+                            };
+                        }
                         Ok(self.external_on(o, &format!(".{method}"), &args, &kwargs))
                     }
                     None if self.snap.enums().computes_attr(&o.class, method)
@@ -29195,6 +29791,47 @@ fn is_derived_reason(reason: &str) -> bool {
 }
 
 /// The arguments of a call in the name of what it gives.
+impl Begun {
+    /// Stands in for one that is looked at.
+    fn none() -> Begun {
+        Begun {
+            number: Default::default(),
+            given: Vec::new(),
+            named: 0,
+            around: None,
+            writes: 0,
+            kept: None,
+            stands: None,
+            left: 0,
+        }
+    }
+}
+
+/// What an outside value was made from (see [`value::set_opaque_args`]).
+fn value_args(v: &Value) -> Option<Vec<Value>> {
+    let Value::Object(o) = v else { return None };
+    match value::opaque_args(o)? {
+        Value::Tuple(t) => Some(t.to_vec()),
+        _ => None,
+    }
+}
+
+/// The value from outside for what `place` holds after a call that did not
+/// run to its end, whose result `v` stands for.
+fn left_by(v: &Value, place: &str) -> Option<Value> {
+    let Value::Object(o) = v else { return None };
+    let origin = format!("({place} after {})", value::placeholder_label(&o.class));
+    let asked = format!("({place} after {})", value::question_label(o));
+    let left = value::external_named(
+        &value::grown_label("", &origin)?,
+        &value::grown_label("", &asked)?,
+    );
+    if let Some(Value::Tuple(kept)) = value::opaque_args(o) {
+        value::set_opaque_args(&left, kept.to_vec());
+    }
+    Some(left)
+}
+
 fn arguments_text(args: &[Val], kwargs: &[(String, Val)]) -> String {
     let show = |v: &Val| match v {
         Some(v) => v.to_string(),
@@ -29349,7 +29986,7 @@ fn is_mutable_arg(v: &Value) -> bool {
 
 fn is_mutable(v: &Value) -> bool {
     match v {
-        Value::List(_) | Value::Dict(_) => true,
+        Value::List(_) | Value::Dict(_) | Value::Set(_, false) => true,
         Value::Object(o) => !o.frozen,
         _ => false,
     }
@@ -29384,6 +30021,10 @@ pub(super) fn is_generator(body: &[Stmt]) -> bool {
 
 /// Captured-variable key prefix for closure cells shared with the enclosing call.
 pub(crate) const CELL_KEY: &str = "\u{0}cell:";
+
+/// The keys under which a run's state names the attributes it read of
+/// values from outside (see [`watch::note_names`]).
+pub(crate) const READ_KEY: &str = "\u{0}cell:?read:";
 
 /// Names declared `nonlocal` in a function body (not in nested functions).
 fn declared_nonlocals(body: &[Stmt]) -> HashSet<String> {

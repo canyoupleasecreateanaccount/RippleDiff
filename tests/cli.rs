@@ -3824,7 +3824,7 @@ fn exploration_stubs_calls_whose_result_is_unknown() {
         .map(|d| d["name"].as_str().unwrap())
         .collect();
     assert!(
-        dims.contains(&"m.Client.get") || dims.contains(&"m.fetch"),
+        dims.contains(&"m.Client.get") || dims.iter().any(|d| d.contains("m.fetch")),
         "{dims:?} {ex:#}"
     );
     let reprs: Vec<String> = ex["dimensions"]
@@ -4888,6 +4888,20 @@ fn batteries_match_cpython() {
         all.into_iter().flat_map(|t| t.join().unwrap()).collect()
     });
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `tests/batteries/unfinished`: functions that call one the evaluator
+/// cannot run to the end. What it still shows as known afterwards has to be
+/// what CPython gives; the number of cases it leaves unknown may not grow.
+#[test]
+fn values_after_unfinished_calls_match_cpython() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/batteries/unfinished/state_after_stops.py");
+    let (unknown, wrong): (Vec<String>, Vec<String>) = battery_file(&file)
+        .into_iter()
+        .partition(|w| w.contains(": \"UNKNOWN\" "));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(unknown.len() <= 407, "{} cases are unknown", unknown.len());
 }
 
 /// The cases of one file of `tests/batteries` whose outcome is not the one
@@ -8816,12 +8830,14 @@ fn defaults_are_computed_once_in_the_module_scope() {
         case["before"]["result"]["repr"], "[1, 2, 16, 2, 1, 'a, b', 2, 2]",
         "{case}"
     );
+    // `count` is the same in both versions: what it gives is a value from
+    // outside, for a default that is not computed.
     let entry = explored(out.path(), "m.boxed");
-    assert!(entry["counts"]["unknown"].as_u64().unwrap() > 0, "{entry}");
+    let c = &entry["counts"];
+    assert_eq!(c["unknown"], 0, "{entry}");
+    assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
     assert!(
-        entry
-            .to_string()
-            .contains("the default of 'cap' is not a literal or a constant"),
+        entry.to_string().contains("<external m.Box.count("),
         "{entry}"
     );
 }
@@ -9381,7 +9397,13 @@ fn methods_of_an_unbuilt_self_name_the_constructor_cause() {
     let entry = explored(out.path(), "m.Limiter.limit");
     let text = entry.to_string();
     assert!(!text.contains("needs an object"), "{entry}");
-    assert!(text.contains("statement ClassDef"), "{entry}");
+    // The constructor is the same in both versions: what it left in the
+    // attribute is a value from outside named after it.
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    assert!(
+        text.contains("(m.Limiter.key after m.Limiter.__init__("),
+        "{entry}"
+    );
 }
 
 /// A method of the analyzed code that the call graph found as the one

@@ -1,0 +1,172 @@
+Names of comprehensions, lambdas and functions that are also names of the module.
+=== base m.py
+import atexit
+
+LIMITS = [1, 2]
+SIZE = 5
+
+
+def limit():
+    return 1
+
+
+label = limit()
+x = limit()
+
+
+def comprehended(rows):
+    limit()
+    return atexit.register(lambda: [x for x in rows] + [label for label in LIMITS])
+
+
+def outer_iterable(rows):
+    def inner():
+        return [x for x in range(x)]
+
+    return atexit.register(inner)
+
+
+def lambda_names(rows):
+    def inner():
+        return sorted(rows, key=lambda label: label) + sorted(rows, key=lambda n: n + label)
+
+    return atexit.register(inner)
+
+
+def own_after(rows):
+    label = [r for r in rows]
+
+    def inner(label):
+        return label, SIZE
+
+    for label in rows:
+        limit()
+    return atexit.register(inner), inner(3)
+
+
+def read_after(rows):
+    label = 0
+
+    def inner():
+        return label, SIZE
+
+    for label in rows:
+        limit()
+    return atexit.register(inner)
+
+
+def only_comprehension(rows):
+    label = limit()
+
+    def inner():
+        return [label for label in rows]
+
+    label = 5
+    return atexit.register(inner)
+
+
+def comprehension_then_read(rows):
+    label = limit()
+
+    def inner():
+        return [label for label in rows] + [label]
+
+    return atexit.register(inner)
+
+
+def walrus(rows):
+    def inner():
+        return [(x := r) for r in rows] + [x]
+
+    limit()
+    return atexit.register(inner)
+=== head m.py
+import atexit
+
+LIMITS = [1, 2]
+SIZE = 5
+
+
+def limit():
+    return 2
+
+
+label = limit()
+x = limit()
+
+
+def comprehended(rows):
+    limit()
+    return atexit.register(lambda: [x for x in rows] + [label for label in LIMITS])
+
+
+def outer_iterable(rows):
+    def inner():
+        return [x for x in range(x)]
+
+    return atexit.register(inner)
+
+
+def lambda_names(rows):
+    def inner():
+        return sorted(rows, key=lambda label: label) + sorted(rows, key=lambda n: n + label)
+
+    return atexit.register(inner)
+
+
+def own_after(rows):
+    label = [r for r in rows]
+
+    def inner(label):
+        return label, SIZE
+
+    for label in rows:
+        limit()
+    return atexit.register(inner), inner(3)
+
+
+def read_after(rows):
+    label = 0
+
+    def inner():
+        return label, SIZE
+
+    for label in rows:
+        limit()
+    return atexit.register(inner)
+
+
+def only_comprehension(rows):
+    label = limit()
+
+    def inner():
+        return [label for label in rows]
+
+    label = 5
+    return atexit.register(inner)
+
+
+def comprehension_then_read(rows):
+    label = limit()
+
+    def inner():
+        return [label for label in rows] + [label]
+
+    return atexit.register(inner)
+
+
+def walrus(rows):
+    def inner():
+        return [(x := r) for r in rows] + [x]
+
+    limit()
+    return atexit.register(inner)
+=== expect
+m.comprehended: same
+m.outer_iterable: outside_changed
+m.lambda_names: outside_changed
+m.own_after: same
+m.read_after: same
+m.only_comprehension: same
+m.comprehension_then_read: outside_changed
+m.walrus: same

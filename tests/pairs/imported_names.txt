@@ -71,7 +71,7 @@ def i(k):
     k = k + 1 - 1
     return {"run": jump}
 === expect
-a.f: unknown
-a.g: unknown
-a.h: unknown
+a.f: outside_changed
+a.g: outside_changed
+a.h: outside_changed
 a.i: outside_changed

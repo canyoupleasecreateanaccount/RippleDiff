@@ -317,6 +317,23 @@ impl<'a> Reads<'a> {
         }
     }
 
+    /// What code inside a lambda or a comprehension reads and binds,
+    /// except its `own` names.
+    fn take(&mut self, inside: Reads<'a>, own: &BTreeSet<&'a str>) {
+        for chain in inside.chains {
+            if own.contains(chain[0]) {
+                self.loose.extend(&chain[1..]);
+            } else {
+                self.chains.insert(chain);
+            }
+        }
+        self.bound
+            .extend(inside.bound.into_iter().filter(|n| !own.contains(n)));
+        self.loose.extend(inside.loose);
+        self.introspects |= inside.introspects;
+        self.dynamic |= inside.dynamic;
+    }
+
     pub(super) fn parameters(&mut self, p: &'a ruff_python_ast::Parameters) {
         for a in p {
             self.bound.insert(a.name().as_str());
@@ -369,6 +386,49 @@ impl<'a> Visitor<'a> for Reads<'a> {
                     self.word(text);
                 }
             }
+            Expr::Lambda(l) => {
+                let mut inside = Reads::default();
+                inside.visit_expr(&l.body);
+                let mut own = BTreeSet::new();
+                for p in l.parameters.iter().flat_map(|p| p.iter()) {
+                    own.insert(p.name().as_str());
+                    if let Some(d) = p.default() {
+                        self.visit_expr(d);
+                    }
+                }
+                self.take(inside, &own);
+            }
+            Expr::ListComp(_) | Expr::SetComp(_) | Expr::Generator(_) | Expr::DictComp(_) => {
+                let (items, generators): (Vec<&Expr>, &[ruff_python_ast::Comprehension]) = match e {
+                    Expr::ListComp(c) => (vec![&c.elt], &c.generators),
+                    Expr::SetComp(c) => (vec![&c.elt], &c.generators),
+                    Expr::Generator(c) => (vec![&c.elt], &c.generators),
+                    Expr::DictComp(c) => (
+                        c.key.iter().chain([&c.value]).map(|e| &**e).collect(),
+                        &c.generators,
+                    ),
+                    _ => return,
+                };
+                let mut targets = Reads::default();
+                let mut inside = Reads::default();
+                for (i, g) in generators.iter().enumerate() {
+                    targets.visit_expr(&g.target);
+                    match i {
+                        // Outside the comprehension's own names.
+                        0 => self.visit_expr(&g.iter),
+                        _ => inside.visit_expr(&g.iter),
+                    }
+                    for c in &g.ifs {
+                        inside.visit_expr(c);
+                    }
+                }
+                for e in items {
+                    inside.visit_expr(e);
+                }
+                let own = std::mem::take(&mut targets.bound);
+                self.take(targets, &own);
+                self.take(inside, &own);
+            }
             _ => walk_expr(self, e),
         }
     }
@@ -413,7 +473,70 @@ impl<'a> Visitor<'a> for Reads<'a> {
     }
 }
 
+/// What the `import` statements among `reads`, code of `module`, bind.
+fn imported(env: &dyn SimEnv, module: &str, reads: &Reads<'_>) -> BTreeMap<String, String> {
+    let package = env
+        .parsed_module(module)
+        .is_some_and(|m| m.path.ends_with("__init__.py"));
+    reads
+        .imports
+        .iter()
+        .flat_map(|s| enums::import_aliases(module, package, s))
+        .collect()
+}
+
+/// The full name `chain` stands for in code of `module`, through modules of
+/// the analyzed code to the name in the last one, and how many of the
+/// attributes read lead there. `None`: a builtin.
+fn stands_for(
+    env: &dyn SimEnv,
+    module: &str,
+    local: &BTreeMap<String, String>,
+    chain: &[&str],
+) -> Option<(String, usize)> {
+    let index = env.enums();
+    let mut full = match local.get(chain[0]) {
+        Some(target) => index.resolve_dotted(target.clone()),
+        None => name_of_module(env, module, chain[0])?,
+    };
+    let mut used = 0;
+    while index.modules.contains(&full)
+        && let Some(next) = chain.get(used + 1)
+    {
+        full = index.resolve_dotted(format!("{full}.{next}"));
+        used += 1;
+    }
+    Some((full, used))
+}
+
 impl<'c> Cx<'c> {
+    /// Whether `name`, a name of a module that stands for `b` before the
+    /// change and for `a` after it, is the same nevertheless: a constant or
+    /// a function that moved.
+    pub(super) fn moved_unchanged(
+        &mut self,
+        name: &str,
+        b: Option<String>,
+        a: Option<String>,
+    ) -> bool {
+        let (Some(b), Some(a)) = (b, a) else {
+            self.cause = Some(Cause::Changed(name.to_owned()));
+            return false;
+        };
+        let (eb, ea) = (self.before.enums(), self.after.enums());
+        if eb.plain_constant(&b)
+            && ea.plain_constant(&a)
+            && !super::changed_at_import(eb, &b)
+            && !super::changed_at_import(ea, &a)
+            && let (Some(x), Some(y)) = (eb.constant(&b), ea.constant(&a))
+            && x.same(&y)
+        {
+            return true;
+        }
+        self.cause = Some(Cause::Changed(name.to_owned()));
+        false
+    }
+
     /// What the names `reads` holds stand for in `module`: the functions to
     /// check go to `todo`; `Err` names one that may differ. `decorator`:
     /// the names of a decorator, where an object from outside the analyzed
@@ -426,35 +549,31 @@ impl<'c> Cx<'c> {
         decorator: bool,
         todo: &mut Vec<String>,
     ) -> Result<(), String> {
-        let package = env
-            .parsed_module(module)
-            .is_some_and(|m| m.path.ends_with("__init__.py"));
-        let local: BTreeMap<String, String> = reads
-            .imports
-            .iter()
-            .flat_map(|s| enums::import_aliases(module, package, s))
-            .collect();
         let index = env.enums();
+        let sides = [self.before, self.after].map(|e| (e, imported(e, module, reads)));
         for chain in &reads.chains {
             let (root, rest) = (chain[0], &chain[1..]);
-            let full = match local.get(root) {
-                Some(target) => index.resolve_dotted(target.clone()),
-                // `global x`: the module's name, bound here or not.
-                None if reads.bound.contains(root) && !reads.globals.contains(root) => continue,
-                None => match name_of_module(env, module, root) {
-                    Some(full) => full,
-                    None => continue,
-                },
-            };
-            let mut full = full;
-            let mut rest = rest.iter();
-            // Through modules of the code to the name in the last one.
-            while index.modules.contains(&full) {
-                let Some(next) = rest.next() else {
-                    break;
-                };
-                full = index.resolve_dotted(format!("{full}.{next}"));
+            // `global x`: the module's name, bound here or not.
+            if reads.bound.contains(root)
+                && !reads.globals.contains(root)
+                && !sides.iter().any(|(_, local)| local.contains_key(root))
+            {
+                continue;
             }
+            let [b, a] = sides
+                .each_ref()
+                .map(|(e, local)| stands_for(*e, module, local, chain));
+            if b != a {
+                let name = format!("{module}.{root}");
+                match self.moved_unchanged(&name, b.map(|x| x.0), a.map(|x| x.0)) {
+                    true => continue,
+                    false => return Err(name),
+                }
+            }
+            let Some((full, used)) = b else {
+                continue;
+            };
+            let mut rest = rest[used..].iter();
             if index.modules.contains(&full) {
                 // The module itself is used (`getattr(handlers, name)`).
                 if !self.module_unchanged(&full) {
@@ -687,9 +806,12 @@ impl<'c> Cx<'c> {
                 }
                 self.dynamic |= reads.dynamic;
                 self.members_read(env, class, module, &reads);
+                self.cause = None;
                 if let Err(full) = self.check_reads(env, module, &reads, false, todo) {
-                    let who = format!("the body of {class}");
-                    self.cause = Some(self.read_cause(&who, &full));
+                    if self.cause.is_none() {
+                        let who = format!("the body of {class}");
+                        self.cause = Some(self.read_cause(&who, &full));
+                    }
                     return false;
                 }
                 bound.extend(match s {
@@ -851,9 +973,12 @@ impl<'c> Cx<'c> {
         let differ = constant(self.before)
             .zip(constant(self.after))
             .is_some_and(|(b, a)| !b.same(&a) && !super::holds_code(&b) && !super::holds_code(&a));
-        match written || differ {
-            true => Cause::Changed(full.to_owned()),
-            false => Cause::Other(format!("{who} reads {full}, which may differ")),
+        if written || differ {
+            return Cause::Changed(full.to_owned());
+        }
+        match super::import_runs::changed(self.before, self.after, full) {
+            Some(code) => Cause::Changed(code),
+            None => Cause::Other(format!("{who} reads {full}, which may differ")),
         }
     }
 

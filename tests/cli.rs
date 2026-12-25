@@ -4479,8 +4479,8 @@ fn explore_keeps_observed_branches_when_returns_are_not_comparable() {
         .find(|entry| entry["entry"] == "m.chooser")
         .unwrap();
     assert_eq!(
-        entry["counts"]["unknown"], 2,
-        "callable return values are not comparable"
+        entry["counts"]["outside_changed"], 2,
+        "the returned functions run different code"
     );
     assert_eq!(
         entry["counts"]["branch_changed"], 2,
@@ -5755,7 +5755,7 @@ fn module_name_and_file_are_known() {
 fn exploration_compares_returned_functions_by_code() {
     // A returned closure is never `==` across versions, but it behaves the
     // same when the code it can run is unchanged and what it captured is
-    // equal; a closure that calls changed code stays unknown.
+    // equal; one that calls changed code is named as different.
     let before = "def helper(x):\n    return x * 2\n\n\ndef label(p):\n    return 'n' if p > 0 else 'z'\n\n\ndef make(p):\n    tag = label(p)\n    return tag, (lambda x: helper(x) + p)\n\n\ndef make2(p):\n    return lambda x: label(x) + str(p)\n";
     let after = before.replace("p > 0", "p >= 0");
     let repo = scenario_repo(before, &after);
@@ -5794,7 +5794,11 @@ fn exploration_compares_returned_functions_by_code() {
     );
     let ex = find("m.make2");
     assert_eq!(ex["counts"]["same"], 0, "{ex:#}");
-    assert!(ex["counts"]["unknown"].as_u64().unwrap() > 0, "{ex:#}");
+    assert_eq!(ex["counts"]["unknown"], 0, "{ex:#}");
+    assert_eq!(
+        ex["cases"][0]["difference"], "returns code that changed: label",
+        "{ex:#}"
+    );
 }
 
 #[test]
@@ -15323,7 +15327,7 @@ def caller(n: int):
 /// Every `tests/pairs/*.txt` file holds a small project in two versions
 /// (`=== base PATH`, `=== head PATH`) and the outcomes its functions show
 /// (`=== expect`, `entry: outcome ...`; `same_code`: not run, because the
-/// code is the same). None of them may stay unknown.
+/// code is the same; `not_explored`: the change does not reach it).
 #[test]
 fn pairs_of_versions_show_the_expected_outcomes() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pairs");
@@ -15373,6 +15377,15 @@ fn pairs_of_versions_show_the_expected_outcomes() {
             .collect();
         let data = explore_files(&files);
         for (entry, outcomes) in expected {
+            if outcomes == ["not_explored"] {
+                let mut all = data["explorations"].as_array().unwrap().iter();
+                assert!(
+                    !all.any(|e| e["entry"] == entry),
+                    "{}: {entry}",
+                    file.display()
+                );
+                continue;
+            }
             let e = exploration(&data, entry);
             let mut shown: Vec<&str> = [
                 "same",

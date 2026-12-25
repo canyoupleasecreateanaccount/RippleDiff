@@ -580,6 +580,23 @@ impl<'e> Runs<'e> {
             by
         });
         let by = by.get(name).cloned().unwrap_or_default();
+        let full = format!("{module}.{name}");
+        let index = self.env.enums();
+        // A constant counts by its value, in whatever module it is written.
+        let target = index
+            .resolve(module, &[name])
+            .unwrap_or_else(|| full.clone());
+        if by.len() <= 1
+            && index.plain_constant(&target)
+            && !super::changed_at_import(index, &target)
+            && let Some(value) = index.constant(&target)
+        {
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            format!("{value:?}").hash(&mut hash);
+            self.digests
+                .insert((format!("{module}:{name}"), hash.finish()));
+            return;
+        }
         let nowhere = by.is_empty();
         for s in by {
             match s {
@@ -590,8 +607,6 @@ impl<'e> Runs<'e> {
                 _ => self.statement(module, s),
             }
         }
-        let full = format!("{module}.{name}");
-        let index = self.env.enums();
         let fixed = self.env.function(&full).is_some() || index.plain_constant(&full);
         let here = index
             .resolve(module, &[name])
@@ -858,7 +873,10 @@ impl<'e> Runs<'e> {
                 self.attr(a);
             }
             self.name(module, chain[0]);
-            if let Some(full) = index.resolve(module, chain) {
+            // `name` took the value of a constant.
+            if let Some(full) = index.resolve(module, chain)
+                && (chain.len() > 1 || !index.plain_constant(&full))
+            {
                 self.full(&full);
             }
         }

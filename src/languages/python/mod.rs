@@ -2391,6 +2391,7 @@ pub fn stage(
     let mut counts = Counts::default();
     let mut modules: BTreeMap<String, ParsedModule> = BTreeMap::new();
     let mut entry_points = Vec::new();
+    let mut unread = BTreeSet::new();
     for rel in files {
         let Some(inside) = rel.strip_prefix(&root_prefix) else {
             continue;
@@ -2400,6 +2401,7 @@ pub fn stage(
         let text = match std::fs::read(dir.join(rel)).map(String::from_utf8) {
             Ok(Ok(t)) => t,
             _ => {
+                unread.insert(name);
                 counts.parse_failures += 1;
                 diagnostics.push(diag(
                     "RD101",
@@ -2412,6 +2414,7 @@ pub fn stage(
             }
         };
         if !nesting::within_limit(&text) {
+            unread.insert(name);
             counts.parse_failures += 1;
             diagnostics.push(diag(
                 "RD103",
@@ -2434,6 +2437,7 @@ pub fn stage(
                 modules.insert(name, ParsedModule::new(rel.clone(), text, parsed));
             }
             Err(e) => {
+                unread.insert(name);
                 counts.parse_failures += 1;
                 diagnostics.push(diag(
                     "RD102",
@@ -2879,6 +2883,7 @@ pub fn stage(
     enums.dispatch = dispatch::Dispatchers::of(&modules, &scopes, &enums);
     enums.rebound = rebinding::Rebound::of(&modules, &scopes);
     enums.logger_methods = loggers::methods(&modules, &enums);
+    enums.unread = unread;
     resolve_self_calls(&mut graph, &modules, &scopes, &callables, &enums);
     dispatched_calls(&mut graph, &callables, &enums.dispatch);
     counts.call_edges = graph.edges.len() as u64;

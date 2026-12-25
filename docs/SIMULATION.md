@@ -1506,6 +1506,18 @@ Then the case is `outside_changed`, and `difference` names that code
 (`uses conf.SETTINGS.url: code that gives conf.SETTINGS its value at import
 changed (conf.load)`). It is UNKNOWN when no such code is found.
 
+The same holds for a result that is or holds a function, a coroutine not
+yet awaited or a module of the repository: `returns code that changed:
+m.step` when its code or the code it calls changed, and `returns code that
+uses other values: the variable label, which m.f.inner reads, differs`
+when it captured or was given another known value. A constant that moved
+to another module and kept its value is the same one, for the code that
+reads it and for what the import computes from it; a name that now comes
+from another module and stands for something else is a change. Names of
+parameters, comprehensions and lambdas are not taken for names of the
+module or of the enclosing function. A name that the `__getattr__` of a
+module gives is the same when that function is.
+
 An object of a class of the analyzed code that is the result, or data in
 it, is compared by its attributes, and a class by its name: a method that
 changed is explored itself. The code of its class counts when other code

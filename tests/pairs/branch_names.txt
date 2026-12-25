@@ -284,10 +284,10 @@ def closure(k):
     return {"run": run, "n": n}
 === expect
 m.handler_same: same
-m.handler_new_import: unknown
-m.handler_new_function: unknown
-m.handler_new_branch: unknown
+m.handler_new_import: outside_changed
+m.handler_new_function: outside_changed
+m.handler_new_branch: outside_changed
 d.closure: same
 e.closure: unknown
 s.closure: same
-h.closure: unknown
+h.closure: outside_changed

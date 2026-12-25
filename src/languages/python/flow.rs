@@ -1886,7 +1886,7 @@ fn global_names(body: &[Stmt]) -> BTreeSet<String> {
 /// nested functions and classes, match captures, `:=`), except those it
 /// declares `global` or `nonlocal`. Names bound only in comprehensions
 /// and lambdas are not counted (their own scopes).
-pub(super) fn local_names(def: &StmtFunctionDef) -> BTreeSet<String> {
+pub(crate) fn local_names(def: &StmtFunctionDef) -> BTreeSet<String> {
     use ruff_python_ast::visitor::walk_stmt;
     struct Bound(BTreeSet<String>);
     impl<'a> Visitor<'a> for Bound {

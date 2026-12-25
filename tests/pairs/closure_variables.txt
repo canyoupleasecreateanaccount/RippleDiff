@@ -255,5 +255,5 @@ m.shared: same
 m.pair: branch_changed unknown
 m.pair_apart: same
 m.in_loop: same
-m.in_loop_other: unknown
+m.in_loop_other: outside_changed
 m.unbound: same_error branch_changed error_changed

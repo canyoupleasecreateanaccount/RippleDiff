@@ -1,0 +1,257 @@
+Names whose value the import computes, or a module gives by its `__getattr__`.
+=== base old.py
+LIMIT = 5
+WORD = "a"
+=== base conf.py
+from old import LIMIT, WORD
+
+
+def build():
+    return Manager(LIMIT)
+
+
+def build_word():
+    return Manager(WORD)
+
+
+class Manager:
+    def __init__(self, size):
+        self.size = size
+
+    def check(self, x):
+        return x + self.size
+
+
+manager = build()
+worded = build_word()
+=== base lazy.py
+_store = None
+
+
+def _make():
+    global _store
+    _store = open("a")
+
+
+def __getattr__(name):
+    if name == "store":
+        if _store is None:
+            _make()
+        return _store
+    raise AttributeError(name)
+=== base other.py
+def __getattr__(name):
+    return 1
+=== base tool.py
+def run(x):
+    return x
+
+
+def unused(x):
+    return 1
+=== base plain.py
+def run(x):
+    return x
+=== base m.py
+import asyncio
+import atexit
+import sys
+
+import conf
+import plain
+import tool
+from lazy import store
+from other import level
+
+
+def step():
+    return 1
+
+
+def check(x):
+    return conf.manager.check(x)
+
+
+def check_word(x):
+    return conf.worded.check(x)
+
+
+def save(x):
+    return store.write(x)
+
+
+def ask(x):
+    return level + x
+
+
+def given_check(x):
+    step()
+    return atexit.register(check, x)
+
+
+def given_word(x):
+    step()
+    return atexit.register(check_word, x)
+
+
+def given_save(x):
+    step()
+    return atexit.register(save, x)
+
+
+def given_ask(x):
+    step()
+    return atexit.register(ask, x)
+
+
+def given_module(x):
+    step()
+    return atexit.register(tool, x)
+
+
+def given_plain(x):
+    step()
+    return atexit.register(plain, x)
+
+
+async def fetch(x):
+    return x
+
+
+def pick(x):
+    return asyncio.gather(fetch(x))
+=== head conf.py
+LIMIT = 5
+WORD = "b"
+
+
+def build():
+    return Manager(LIMIT)
+
+
+def build_word():
+    return Manager(WORD)
+
+
+class Manager:
+    def __init__(self, size):
+        self.size = size
+
+    def check(self, x):
+        return x + self.size
+
+
+manager = build()
+worded = build_word()
+=== head lazy.py
+_store = None
+
+
+def _make():
+    global _store
+    _store = open("a")
+
+
+def __getattr__(name):
+    if name == "store":
+        if _store is None:
+            _make()
+        return _store
+    raise AttributeError(name)
+=== head other.py
+def __getattr__(name):
+    return 2
+=== head tool.py
+def run(x):
+    return x
+
+
+def unused(x):
+    return 2
+=== head plain.py
+def run(x):
+    return x
+=== head m.py
+import asyncio
+import atexit
+import sys
+
+import conf
+import plain
+import tool
+from lazy import store
+from other import level
+
+
+def step():
+    return 2
+
+
+def check(x):
+    return conf.manager.check(x)
+
+
+def check_word(x):
+    return conf.worded.check(x)
+
+
+def save(x):
+    return store.write(x)
+
+
+def ask(x):
+    return level + x
+
+
+def given_check(x):
+    step()
+    return atexit.register(check, x)
+
+
+def given_word(x):
+    step()
+    return atexit.register(check_word, x)
+
+
+def given_save(x):
+    step()
+    return atexit.register(save, x)
+
+
+def given_ask(x):
+    step()
+    return atexit.register(ask, x)
+
+
+def given_module(x):
+    step()
+    return atexit.register(tool, x)
+
+
+def given_plain(x):
+    step()
+    return atexit.register(plain, x)
+
+
+if sys.platform == "win32":
+
+    async def fetch(x, y=1):
+        return x, y
+
+else:
+
+    async def fetch(x):
+        return x
+
+
+def pick(x):
+    return asyncio.gather(fetch(x))
+=== expect
+m.check_word: same_error
+m.given_check: same
+m.given_word: outside_changed
+m.given_save: same
+m.given_ask: outside_changed
+m.given_module: outside_changed
+m.given_plain: unknown
+m.pick: unknown

@@ -87,6 +87,6 @@ m.called: output_changed
 m.called_with: output_changed
 m.unchanged: same
 m.mapped: output_changed
-m.returned: unknown
+m.returned: outside_changed
 m.given: outside_changed
 m.given_unchanged: same

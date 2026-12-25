@@ -307,6 +307,21 @@ pub struct Reached {
     pub of_calls: BTreeMap<String, u32>,
 }
 
+/// Adds what `from` reaches, with the fewest steps.
+fn merge(into: &mut BTreeMap<String, u32>, from: BTreeMap<String, u32>) {
+    for (f, step) in from {
+        into.entry(f)
+            .and_modify(|s| *s = step.min(*s))
+            .or_insert(step);
+    }
+}
+
+/// The class whose objects a constructor makes.
+fn constructed(f: &str) -> Option<String> {
+    let (class, name) = f.rsplit_once('.')?;
+    matches!(name, "__init__" | "__new__" | "__post_init__").then(|| class.to_owned())
+}
+
 impl<'a> Levels<'a> {
     pub fn new(before: &'a PythonSnapshot, after: &'a PythonSnapshot) -> Self {
         Levels {
@@ -333,13 +348,6 @@ impl<'a> Levels<'a> {
     pub fn reached(&self, c: &ChangedSymbol, impact: &Impact) -> Reached {
         let symbol = c.symbol.as_str();
         let mut out = Reached::default();
-        let merge = |into: &mut BTreeMap<String, u32>, from: BTreeMap<String, u32>| {
-            for (f, step) in from {
-                into.entry(f)
-                    .and_modify(|s| *s = step.min(*s))
-                    .or_insert(step);
-            }
-        };
         if c.kind != NodeKind::Function {
             let names = self.changed_values(symbol, c.kind);
             for after in [false, true] {
@@ -350,10 +358,6 @@ impl<'a> Levels<'a> {
             }
             return out;
         }
-        let constructed = |f: &str| {
-            let (class, name) = f.rsplit_once('.')?;
-            matches!(name, "__init__" | "__new__" | "__post_init__").then(|| class.to_owned())
-        };
         // What the definition says is read as an attribute of the function.
         let said = ["__doc__", "__annotations__"].map(|a| format!("{symbol}.{a}"));
         for after in [false, true] {
@@ -373,8 +377,19 @@ impl<'a> Levels<'a> {
             }
         }
         // What the import gets from a call of it, or of what calls it.
-        let calls: Vec<String> = std::iter::once(symbol)
-            .chain(impact.callers.iter().map(|c| c.symbol.as_str()))
+        out.of_calls = self.made_by_calls(
+            std::iter::once(symbol).chain(impact.callers.iter().map(|c| c.symbol.as_str())),
+        );
+        out
+    }
+
+    /// The functions that read what the import gets from calls of
+    /// `functions`, by the number of steps.
+    pub fn made_by_calls<'f>(
+        &self,
+        functions: impl Iterator<Item = &'f str>,
+    ) -> BTreeMap<String, u32> {
+        let calls: Vec<String> = functions
             .flat_map(|f| {
                 [Some(f.to_owned()), constructed(f)]
                     .into_iter()
@@ -382,8 +397,9 @@ impl<'a> Levels<'a> {
                     .map(|n| format!("{n}()"))
             })
             .collect();
+        let mut out = BTreeMap::new();
         for after in [false, true] {
-            merge(&mut out.of_calls, self.index(after).reached(&calls, false));
+            merge(&mut out, self.index(after).reached(&calls, false));
         }
         out
     }

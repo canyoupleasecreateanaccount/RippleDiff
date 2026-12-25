@@ -385,6 +385,11 @@ pub fn computed(label: &str, full: &str, code: &str) -> String {
     format!("uses {label}: code that gives {full} its value at import changed{which}")
 }
 
+/// The result is or holds code of the repository that changed.
+pub fn returned(code: &str) -> String {
+    format!("returns code that changed: {code}")
+}
+
 /// [`given`] in the arguments of `call`.
 pub fn given_to(call: &str, code: &str) -> String {
     format!("gives {} code that changed: {code}", fit(call))

@@ -376,6 +376,9 @@ impl Reach {
     }
 }
 
+/// Values made at import from calls that read other such values.
+const MAX_IMPORT_STEPS: u32 = 4;
+
 /// The functions the changed symbol `c` reaches through values made at
 /// import: those that read one, with their callers.
 fn reached_at_import(
@@ -389,22 +392,46 @@ fn reached_at_import(
         return level::Reached::default();
     }
     let mut found = levels.reached(c, impact);
-    let mut callers: BTreeMap<String, u32> = BTreeMap::new();
-    for snap in snaps {
-        let ids: Vec<&str> = found
-            .readers
-            .keys()
-            .filter_map(|f| Some(snap.callables.get(f)?.id.as_str()))
-            .collect();
-        for (f, distance) in analysis::callers_of(&snap.graph, &ids, max_nodes) {
-            if !simulation::explore::is_test_or_example(&f) {
-                let at = callers.entry(f).or_insert(distance + 1);
-                *at = (distance + 1).min(*at);
+    let callers = |of: &BTreeMap<String, u32>| {
+        let mut callers: BTreeMap<String, u32> = BTreeMap::new();
+        for snap in snaps {
+            let ids: Vec<&str> = of
+                .keys()
+                .filter_map(|f| Some(snap.callables.get(f)?.id.as_str()))
+                .collect();
+            for (f, distance) in analysis::callers_of(&snap.graph, &ids, max_nodes) {
+                if !simulation::explore::is_test_or_example(&f) {
+                    let at = callers.entry(f).or_insert(distance + 1);
+                    *at = (distance + 1).min(*at);
+                }
             }
         }
-    }
-    for (f, steps) in callers {
+        callers
+    };
+    for (f, steps) in callers(&found.readers) {
         found.readers.entry(f).or_insert(steps);
+    }
+    // The import may run any of these for another value
+    // (`manager = build()`, where `build` reads the constant).
+    let mut new = found.readers.clone();
+    let mut made = found.of_calls.clone();
+    for round in 1..=MAX_IMPORT_STEPS {
+        made.extend(levels.made_by_calls(new.keys().map(String::as_str)));
+        made.retain(|f, _| !new.contains_key(f));
+        for (f, steps) in callers(&made) {
+            made.entry(f).or_insert(steps);
+        }
+        new = std::mem::take(&mut made);
+        if round > 1 {
+            new.retain(|f, _| !found.of_calls.contains_key(f));
+        }
+        new.retain(|f, _| !found.readers.contains_key(f));
+        if new.is_empty() {
+            break;
+        }
+        for (f, steps) in &new {
+            found.of_calls.entry(f.clone()).or_insert(steps + round);
+        }
     }
     found
 }

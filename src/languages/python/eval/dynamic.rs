@@ -78,6 +78,16 @@ impl Dynamic {
         }
     }
 
+    /// `for name in globals()` of a comprehension reads the names.
+    fn comprehended(&mut self, generators: &[ast::Comprehension]) {
+        for g in generators {
+            self.read(&g.iter);
+            for e in &g.ifs {
+                self.visit_expr(e);
+            }
+        }
+    }
+
     /// `e`, where what it is used for only reads the names it holds.
     fn read(&mut self, e: &Expr) {
         if !self.is_namespace(e) {
@@ -104,6 +114,12 @@ impl<'a> Visitor<'a> for Dynamic {
                     self.visit_arguments(a);
                 }
                 (&c.body, true)
+            }
+            // `for name in globals():` reads the names.
+            Stmt::For(f) => {
+                self.read(&f.iter);
+                self.visit_body(&f.body);
+                return self.visit_body(&f.orelse);
             }
             _ => return walk_stmt(self, stmt),
         };
@@ -163,9 +179,11 @@ impl<'a> Visitor<'a> for Dynamic {
             Expr::Call(c) => {
                 let args = &c.arguments.args;
                 if is_name(&c.func, &["exec"]) {
-                    // With names of its own, those are what it binds.
+                    // With names of its own, those are what it binds; in a
+                    // function, those of the call.
                     match args.get(1) {
                         Some(e) if !self.is_namespace(e) => {}
+                        None if self.depth > 0 => {}
                         _ => self.any = true,
                     }
                     return;
@@ -192,6 +210,24 @@ impl<'a> Visitor<'a> for Dynamic {
                         Some(_) => self.visit_expr(&k.value),
                     }
                 }
+            }
+            Expr::ListComp(ast::ExprListComp {
+                elt, generators, ..
+            })
+            | Expr::SetComp(ast::ExprSetComp {
+                elt, generators, ..
+            })
+            | Expr::Generator(ast::ExprGenerator {
+                elt, generators, ..
+            }) => {
+                self.visit_expr(elt);
+                self.comprehended(generators);
+            }
+            Expr::DictComp(c) => {
+                for e in c.key.iter().chain([&c.value]) {
+                    self.visit_expr(e);
+                }
+                self.comprehended(&c.generators);
             }
             _ => walk_expr(self, expr),
         }

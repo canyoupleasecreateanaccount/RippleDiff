@@ -1,0 +1,125 @@
+Names a module gets from elsewhere after the change.
+=== base m.py
+import atexit
+
+from a import LIMIT, helper
+from a import OTHER, Box
+
+
+def given():
+    def inner():
+        return LIMIT
+
+    return atexit.register(inner)
+
+
+def given_moved():
+    def inner():
+        return OTHER
+
+    return atexit.register(inner)
+
+
+def given_function():
+    def inner():
+        return helper()
+
+    return atexit.register(inner)
+
+
+def given_class():
+    def inner():
+        return Box()
+
+    return atexit.register(inner)
+
+
+def plain():
+    return LIMIT + OTHER
+=== base a.py
+LIMIT = 1
+OTHER = 7
+
+
+def helper():
+    return 1
+
+
+class Box:
+    size = 1
+=== base b.py
+LIMIT = 2
+
+
+def helper():
+    return 2
+
+
+class Box:
+    size = 2
+=== head m.py
+import atexit
+
+from b import LIMIT, helper
+from b import Box
+
+OTHER = 7
+
+
+def given():
+    def inner():
+        return LIMIT
+
+    return atexit.register(inner)
+
+
+def given_moved():
+    def inner():
+        return OTHER
+
+    return atexit.register(inner)
+
+
+def given_function():
+    def inner():
+        return helper()
+
+    return atexit.register(inner)
+
+
+def given_class():
+    def inner():
+        return Box()
+
+    return atexit.register(inner)
+
+
+def plain():
+    return LIMIT + OTHER
+=== head a.py
+LIMIT = 1
+OTHER = 7
+
+
+def helper():
+    return 1
+
+
+class Box:
+    size = 1
+=== head b.py
+LIMIT = 2
+
+
+def helper():
+    return 2
+
+
+class Box:
+    size = 2
+=== expect
+m.given: outside_changed
+m.given_moved: same_code
+m.given_function: outside_changed
+m.given_class: outside_changed
+m.plain: output_changed

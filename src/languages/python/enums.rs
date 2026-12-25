@@ -461,6 +461,9 @@ pub struct EnumIndex {
     /// by importing module: a name found nowhere else comes from there.
     #[serde(default)]
     pub star_outside: BTreeMap<String, Vec<String>>,
+    /// Dotted names of the modules whose files were skipped (a syntax error).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub unread: std::collections::BTreeSet<String>,
     /// Dotted names of the analyzed modules (modules as values).
     #[serde(default)]
     pub modules: std::collections::BTreeSet<String>,
@@ -5743,6 +5746,7 @@ impl EnumIndex {
             module_digest: self.module_digest.clone(),
             class_digest: self.class_digest.clone(),
             star_outside: self.star_outside.clone(),
+            unread: self.unread.clone(),
             modules: self.modules.clone(),
             changed_at: None,
             by_last_name: Default::default(),

@@ -43,9 +43,15 @@ pub fn same_behavior(
 ) -> Result<bool, Unproven> {
     let mut cx = Cx::new(before, after, states);
     cx.returned = true;
-    cx.same(x, y, 0).ok_or(Unproven {
+    cx.same(x, y, 0).ok_or_else(|| Unproven {
+        outside: cx.outside.or_else(|| match &cx.cause {
+            Some(Cause::Changed(code)) => Some(outside::returned(code)),
+            Some(Cause::Values(what)) => Some(format!(
+                "returns code that uses other values: {what} differs"
+            )),
+            _ => None,
+        }),
         cause: cx.cause.map(|c| c.to_string()),
-        outside: cx.outside,
     })
 }
 
@@ -550,6 +556,11 @@ fn call_changes_outside(function: &str) -> bool {
     })
 }
 
+/// `name_of_module` before and after the change.
+fn names_of_module(cx: &Cx<'_>, module: &str, name: &str) -> [Option<String>; 2] {
+    [cx.before, cx.after].map(|e| name_of_module(e, module, name))
+}
+
 /// The full name `name` has as one of the names of `module`. `None`: the
 /// module has none (a builtin).
 fn name_of_module(env: &dyn SimEnv, module: &str, name: &str) -> Option<String> {
@@ -646,6 +657,8 @@ fn made_from(x: &Value, inner: Option<&Cause>) -> Cause {
 enum Cause {
     /// Code whose text differs: a function, or `the class C`.
     Changed(String),
+    /// What code is given, which surely differs: `the variable x`.
+    Values(String),
     /// A value from outside, and why what it was made from may differ.
     Made(String, Box<Cause>),
     Other(String),
@@ -663,6 +676,7 @@ impl std::fmt::Display for Cause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Cause::Changed(code) => write!(f, "{code} changed"),
+            Cause::Values(what) => write!(f, "{what} has another value"),
             Cause::Made(value, inner) => write!(f, "{value}: {inner}"),
             Cause::Other(text) => f.write_str(text),
         }
@@ -746,6 +760,20 @@ impl Cx<'_> {
                 self.same_import_of_named()
             }
             (Value::Func(f), Value::Func(g)) => self.same_func(f, g, depth).then_some(true),
+            // A module of the code given as a value: its text says whether
+            // it changed, not whether what it runs did.
+            (Value::Module(m), Value::Module(n)) if m == n => {
+                let text = |env: &dyn SimEnv| env.parsed_module(m).map(|p| p.text.clone());
+                match (text(self.before), text(self.after)) {
+                    // Outside the repository.
+                    (None, None) => return Some(true),
+                    (b, a) if b != a => {
+                        self.cause = Some(Cause::Changed(format!("the module {m}")));
+                    }
+                    _ => {}
+                }
+                None
+            }
             // A coroutine object not yet awaited (`asyncio.gather(fetch(a))`):
             // the same unchanged function called with the same arguments.
             (Value::Coro(c), Value::Coro(d)) => {
@@ -765,8 +793,11 @@ impl Cx<'_> {
                         && self.same_func(&call(c), &call(d), depth))
                     .then_some(true);
                 }
-                if c.symbol != d.symbol
-                    || c.awaited.get() != d.awaited.get()
+                if c.symbol != d.symbol {
+                    self.cause = self.other_definition(&c.symbol, &d.symbol);
+                    return None;
+                }
+                if c.awaited.get() != d.awaited.get()
                     || c.args.len() != d.args.len()
                     || c.kwargs.len() != d.kwargs.len()
                     || !self.code_unchanged(&c.symbol)
@@ -783,9 +814,16 @@ impl Cx<'_> {
                     .zip(&d.args)
                     .chain(kwargs.map(|((_, a), (_, b))| (a, b)));
                 for (a, b) in pairs {
-                    match (a, b) {
-                        (Some(a), Some(b)) if self.same(a, b, depth + 1) == Some(true) => {}
-                        _ => return None,
+                    let (Some(a), Some(b)) = (a, b) else {
+                        return None;
+                    };
+                    let same = self.same(a, b, depth + 1);
+                    if same == Some(false) {
+                        self.cause =
+                            Some(Cause::Values(format!("an argument given to {}", c.symbol)));
+                    }
+                    if same != Some(true) {
+                        return None;
                     }
                 }
                 Some(true)
@@ -950,10 +988,15 @@ impl Cx<'_> {
                     self.named = named;
                     if same != Some(true) {
                         let inner = self.cause.take();
-                        if let Some(Cause::Changed(code)) = &inner
-                            && self.outside.is_none()
-                        {
-                            self.outside = Some(outside::given(o, name, code));
+                        if self.outside.is_none() {
+                            self.outside = match &inner {
+                                Some(Cause::Changed(code)) => Some(outside::given(o, name, code)),
+                                Some(Cause::Values(what)) => {
+                                    let to = outside::fit(value::placeholder_label(&o.class));
+                                    Some(format!("uses {to} with other values: {what} differs"))
+                                }
+                                _ => None,
+                            };
                         }
                         self.cause = Some(match value::computed_at_import(v1) {
                             true => Cause::Other(format!(
@@ -1001,7 +1044,12 @@ impl Cx<'_> {
             }
             (Value::Object(o), Value::Object(p)) => {
                 if o.class != p.class {
-                    return None;
+                    let known = |c: &str| {
+                        [self.before, self.after]
+                            .iter()
+                            .any(|e| e.enums().records.contains_key(c))
+                    };
+                    return (self.returned && known(&o.class) && known(&p.class)).then_some(false);
                 }
                 if let Some((attr, _)) = [o, p].iter().find_map(|o| o.unknown_list().pop()) {
                     self.cause = Some(Cause::Other(format!(
@@ -1125,6 +1173,19 @@ impl Cx<'_> {
         same
     }
 
+    /// The versions use other definitions of one function (`def f` in both
+    /// branches of a condition) whose code differs.
+    fn other_definition(&self, b: &str, a: &str) -> Option<Cause> {
+        let name = |s: &str| s.split_once('#').map_or(s, |(name, _)| name).to_owned();
+        let (Some((x, _, bm)), Some((y, _, am))) =
+            (self.before.function(b), self.after.function(a))
+        else {
+            return None;
+        };
+        (b != a && name(b) == name(a) && bm.text[x.range()] != am.text[y.range()])
+            .then(|| Cause::Changed(name(b)))
+    }
+
     /// The variables of enclosing functions that `f` and `g` read, where
     /// the runs left a known value in all of them: their names, and the
     /// values not compared yet. The same number before the change stands
@@ -1135,7 +1196,7 @@ impl Cx<'_> {
         f: &FuncVal,
         g: &FuncVal,
         read: impl Fn(&str) -> bool,
-    ) -> Option<(BTreeSet<String>, Vec<(Value, Value)>)> {
+    ) -> Option<(BTreeSet<String>, Vec<(String, Value, Value)>)> {
         let of = |f: &FuncVal| -> BTreeMap<String, i64> {
             f.captured
                 .iter()
@@ -1151,7 +1212,7 @@ impl Cx<'_> {
         }
         let left = |s: &State, id: i64| s.get(&format!("{CELL_KEY}{id}")).cloned().flatten();
         let mut values = Vec::new();
-        for (i, j) in b.values().zip(a.values()) {
+        for ((name, i), j) in b.iter().zip(a.values()) {
             let known = self.cells.get(i);
             if known.is_some_and(|k| k != j)
                 || known.is_none() && self.cells.values().any(|k| k == j)
@@ -1159,7 +1220,8 @@ impl Cx<'_> {
                 return None;
             }
             if known.is_none() {
-                values.push((left(self.states.0, *i)?, left(self.states.1, *j)?));
+                let (x, y) = (left(self.states.0, *i)?, left(self.states.1, *j)?);
+                values.push((name.clone(), x, y));
             }
         }
         self.cells
@@ -1169,6 +1231,7 @@ impl Cx<'_> {
 
     fn same_closures(&mut self, f: &FuncVal, g: &FuncVal, depth: usize) -> bool {
         if f.symbol != g.symbol || f.raw != g.raw {
+            self.cause = self.other_definition(&f.symbol, &g.symbol);
             return false;
         }
         let code = if f.symbol.starts_with("<builtin>.") {
@@ -1221,8 +1284,9 @@ impl Cx<'_> {
         let reads = function_reads(self.before, f);
         let read = |n: &str| reads.as_ref().is_none_or(|r| r.contains(n));
         let left = self.cells_left(f, g, read);
-        let mut cells_ok = true;
-        let no_cells = |a: &[(String, Option<Value>)], cells_ok: &mut bool| {
+        // A variable another function may have changed since.
+        let mut open: Option<String> = None;
+        let no_cells = |a: &[(String, Option<Value>)], open: &mut Option<String>| {
             a.iter()
                 .filter(|(n, _)| {
                     if let Some((names, _)) = &left {
@@ -1242,7 +1306,7 @@ impl Cx<'_> {
                         })
                     });
                     if !bound_once || !a.iter().any(|(m, _)| m == var) {
-                        *cells_ok = false;
+                        *open = Some(var.to_owned());
                     }
                     false
                 })
@@ -1250,10 +1314,17 @@ impl Cx<'_> {
                 .collect::<Vec<_>>()
         };
         let (fcap, gcap) = (
-            no_cells(&f.captured, &mut cells_ok),
-            no_cells(&g.captured, &mut cells_ok),
+            no_cells(&f.captured, &mut open),
+            no_cells(&g.captured, &mut open),
         );
-        if !cells_ok {
+        let who = match &f.lambda {
+            Some((c, _, _)) => format!("a lambda in {c}"),
+            None => f.symbol.clone(),
+        };
+        if let Some(var) = open {
+            self.cause = Some(Cause::Other(format!(
+                "what the variable {var} holds when {who} reads it is not known"
+            )));
             return false;
         }
         let (fc, gc) = (sorted(&fcap), sorted(&gcap));
@@ -1264,15 +1335,32 @@ impl Cx<'_> {
         if !names(&fc, &gc) || !names(&fk, &gk) {
             return false;
         }
-        let values = fc
+        if let Some((n, _)) = fc.iter().chain(&gc).find(|(_, v)| v.is_none()) {
+            self.cause = Some(Cause::Other(format!(
+                "the variable {n}, which {who} reads, is not known"
+            )));
+            return false;
+        }
+        let captured = fc
             .iter()
             .zip(&gc)
+            .filter_map(|((n, a), (_, b))| Some((n.clone(), a.clone()?, b.clone()?)));
+        let left = left.map(|(_, values)| values).unwrap_or_default();
+        for (n, a, b) in captured.chain(left) {
+            let same = self.same(&a, &b, depth + 1);
+            if same == Some(false) {
+                self.cause = Some(Cause::Values(format!(
+                    "the variable {n}, which {who} reads,"
+                )));
+            }
+            if same != Some(true) {
+                return false;
+            }
+        }
+        let values = fk
+            .iter()
+            .zip(&gk)
             .map(|((_, a), (_, b))| (a.clone(), b.clone()))
-            .chain(
-                fk.iter()
-                    .zip(&gk)
-                    .map(|((_, a), (_, b))| (a.clone(), b.clone())),
-            )
             .chain(if f.partial.len() == g.partial.len() {
                 f.partial
                     .iter()
@@ -1297,18 +1385,17 @@ impl Cx<'_> {
                 }
                 (a, b) => vec![(a.clone(), b.clone())],
             })
-            .chain(
-                left.iter()
-                    .flat_map(|(_, values)| values)
-                    .map(|(a, b)| (Some(a.clone()), Some(b.clone()))),
-            )
             .collect::<Vec<_>>();
         for (a, b) in values {
-            match (a, b) {
-                (Some(a), Some(b)) if self.same(&a, &b, depth + 1) == Some(true) => {}
-                _ => {
-                    return false;
-                }
+            let same = match (a, b) {
+                (Some(a), Some(b)) => self.same(&a, &b, depth + 1),
+                _ => None,
+            };
+            if same == Some(false) {
+                self.cause = Some(Cause::Values(format!("an argument given to {who}")));
+            }
+            if same != Some(true) {
+                return false;
             }
         }
         let (a, b) = (f.attrs.borrow().clone(), g.attrs.borrow().clone());
@@ -1387,15 +1474,7 @@ impl Cx<'_> {
                 if names.1.contains(n) || local.1.contains(n) {
                     continue;
                 }
-                let Some(full) = name_of_module(env, &module, n) else {
-                    continue;
-                };
-                let ok = match self.module_name(&full) {
-                    Name::Function => self.code_unchanged(&full),
-                    Name::Ok => true,
-                    Name::Unsafe => false,
-                };
-                if !ok {
+                if !self.name_unchanged(&module, n) {
                     return false;
                 }
             }
@@ -1468,6 +1547,20 @@ impl Cx<'_> {
                 for d in def.parameters.iter().filter_map(|p| p.default()) {
                     reads.visit_expr(d);
                 }
+                // The variables of the functions around it: what they hold
+                // is compared with the function, or made by the same code.
+                let mut around = BTreeSet::new();
+                let mut inner = s.clone();
+                while let Some(outer) = eval::enclosing_function(env, &inner) {
+                    if let Some((def, _, _)) = env.function(&outer) {
+                        around.extend(crate::languages::python::flow::local_names(def));
+                    }
+                    inner = outer;
+                }
+                let read: Vec<&str> = reads.chains.iter().map(|c| c[0]).collect();
+                reads
+                    .bound
+                    .extend(read.into_iter().filter(|n| around.contains(*n)));
                 let mut decorators = code::Reads::default();
                 for d in &def.decorator_list {
                     decorators.visit_expr(&d.expression);
@@ -1589,6 +1682,23 @@ impl Cx<'_> {
             && module_expr_text(self.before, full) == module_expr_text(self.after, full)
             && !changed_at_import(b, full)
             && !changed_at_import(a, full)
+    }
+
+    /// Whether what `name` stands for in the code of `module` is the same
+    /// in both versions.
+    fn name_unchanged(&mut self, module: &str, name: &str) -> bool {
+        let [b, a] = names_of_module(self, module, name);
+        if b != a {
+            return self.moved_unchanged(&format!("{module}.{name}"), b, a);
+        }
+        let Some(full) = b else {
+            return true;
+        };
+        match self.module_name(&full) {
+            Name::Function => self.code_unchanged(&full),
+            Name::Ok => true,
+            Name::Unsafe => false,
+        }
     }
 
     /// What a module-level name a function reads is, for `code_unchanged`.
@@ -1738,16 +1848,11 @@ impl Cx<'_> {
         {
             let mut names = Names::default();
             names.visit_expr(parsed.expr());
-            let ok = names.0.iter().filter(|n| !names.1.contains(*n)).all(|n| {
-                let Some(name) = name_of_module(self.before, module, n) else {
-                    return true;
-                };
-                match self.module_name(&name) {
-                    Name::Function => self.code_unchanged(&name),
-                    Name::Ok => true,
-                    Name::Unsafe => false,
-                }
-            });
+            let ok = names
+                .0
+                .iter()
+                .filter(|n| !names.1.contains(*n))
+                .all(|n| self.name_unchanged(module, n));
             if !ok {
                 self.classes_failed.insert(key, self.cause.clone());
             }
@@ -1771,7 +1876,12 @@ impl Cx<'_> {
             || b.module_changed.contains(full)
             || a.module_changed.contains(full)
         {
-            return Name::Unsafe;
+            // Neither run used it: what the import gave it.
+            let untouched = !self.states.0.contains_key(full) && !self.states.1.contains_key(full);
+            return match untouched && self.bound_alike(full) {
+                true => Name::Ok,
+                false => Name::Unsafe,
+            };
         }
         if self.bound_alike(full) {
             return Name::Ok;
@@ -1791,13 +1901,47 @@ impl Cx<'_> {
                     })
                 {
                     // A name of the analyzed code the index does not know.
-                    Name::Unsafe
+                    match self.missing(full) || self.given_by_module(full) {
+                        true => Name::Ok,
+                        false => Name::Unsafe,
+                    }
                 } else {
                     Name::Ok
                 }
             }
             _ => Name::Unsafe,
         }
+    }
+
+    /// Whether the module of the name `full` has no such name in either
+    /// version: an import of it fails, or finds what no Python file gives.
+    fn missing(&self, full: &str) -> bool {
+        let Some((module, name)) = full.rsplit_once('.') else {
+            return false;
+        };
+        ["__name__", "__file__", "__package__"].contains(&name)
+            || [self.before, self.after].into_iter().all(|env| {
+                env.parsed_module(module).is_some()
+                    && !env.enums().unread.contains(full)
+                    && eval::bound_as(env, module, name).is_none()
+                    && eval::bound_as(env, module, "__getattr__").is_none()
+            })
+    }
+
+    /// Whether the `__getattr__` of its module gives the name `full` in both
+    /// versions, by unchanged code.
+    fn given_by_module(&mut self, full: &str) -> bool {
+        let Some((module, name)) = full.rsplit_once('.') else {
+            return false;
+        };
+        let by = format!("{module}.__getattr__");
+        [self.before, self.after].into_iter().all(|env| {
+            eval::bound_as(env, module, name).is_none()
+                && !env.enums().unread.contains(full)
+                && env.function(&by).is_some()
+        }) && !self.states.0.contains_key(full)
+            && !self.states.1.contains_key(full)
+            && self.code_unchanged(&by)
     }
 
     /// Whether the same statements bind the name `full` of a module in both
@@ -1842,11 +1986,10 @@ impl Cx<'_> {
         if !self.classes.insert(key.clone()) {
             return !self.classes_failed.contains_key(&key);
         }
-        let same = sides.into_iter().all(|env| {
-            let Some(m) = env.parsed_module(module) else {
-                return false;
-            };
-            let package = m.path.ends_with("__init__.py");
+        let targets = sides.map(|env| {
+            let package = env
+                .parsed_module(module)
+                .is_some_and(|m| m.path.ends_with("__init__.py"));
             let mut names = Names::default();
             let mut targets = Vec::new();
             for stmt in eval::binding_statements(env, module, name) {
@@ -1854,30 +1997,31 @@ impl Cx<'_> {
                 eval::imports_in(stmt, &mut |s| {
                     for (k, target) in enums::import_aliases(module, package, s) {
                         names.1.insert(k);
-                        targets.push(env.enums().resolve_dotted(target));
+                        targets.push(Some(env.enums().resolve_dotted(target)));
                     }
                 });
             }
-            targets.extend(
-                names
-                    .0
-                    .iter()
-                    .filter(|n| !names.1.contains(*n))
-                    .filter_map(|n| name_of_module(env, module, n)),
-            );
-            targets.into_iter().all(|t| {
-                let e = env.enums();
-                if e.modules.contains(&t) {
-                    return self.before.parsed_module(&t).map(|m| &m.text)
-                        == self.after.parsed_module(&t).map(|m| &m.text);
+            let read = names.0.iter().filter(|n| !names.1.contains(*n));
+            targets.extend(read.map(|n| name_of_module(env, module, n)));
+            targets
+        });
+        let [b, a] = &targets;
+        let same = b.len() == a.len()
+            && b.iter().zip(a).all(|(b, a)| {
+                if b != a {
+                    return self.moved_unchanged(full, b.clone(), a.clone());
                 }
-                match self.module_name(&t) {
-                    Name::Function => self.code_unchanged(&t),
+                let Some(t) = b else { return true };
+                if self.before.enums().modules.contains(t) {
+                    return self.before.parsed_module(t).map(|m| &m.text)
+                        == self.after.parsed_module(t).map(|m| &m.text);
+                }
+                match self.module_name(t) {
+                    Name::Function => self.code_unchanged(t),
                     Name::Ok => true,
                     Name::Unsafe => false,
                 }
-            })
-        });
+            });
         if !same {
             self.classes_failed.insert(key, self.cause.clone());
         }
@@ -2080,15 +2224,7 @@ impl Cx<'_> {
             if names.1.contains(&n) {
                 continue;
             }
-            let Some(name) = name_of_module(self.before, module, &n) else {
-                continue;
-            };
-            let ok = match self.module_name(&name) {
-                Name::Function => self.code_unchanged(&name),
-                Name::Ok => true,
-                Name::Unsafe => false,
-            };
-            if !ok {
+            if !self.name_unchanged(module, &n) {
                 return Some(false);
             }
         }
@@ -2509,7 +2645,7 @@ impl<'a> Visitor<'a> for Names {
 }
 
 /// The names a function's body reads (nested functions and lambdas
-/// included), or `None` when its source is not found.
+/// included) that are not its own, or `None` when its source is not found.
 fn function_reads(env: &dyn SimEnv, f: &FuncVal) -> Option<BTreeSet<String>> {
     let mut names = Names::default();
     match &f.lambda {
@@ -2521,6 +2657,8 @@ fn function_reads(env: &dyn SimEnv, f: &FuncVal) -> Option<BTreeSet<String>> {
         None => {
             let (def, _, _) = env.function(&f.symbol)?;
             ReadsAll(&mut names.0).visit_body(&def.body);
+            let own = crate::languages::python::flow::local_names(def);
+            names.0.retain(|n| !own.contains(n));
             for d in &def.decorator_list {
                 names.visit_expr(&d.expression);
             }

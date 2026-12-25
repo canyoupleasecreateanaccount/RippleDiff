@@ -1,0 +1,150 @@
+Functions that read what the import made by calling functions that read a changed name.
+=== base conf.py
+LIMIT = 1
+
+
+def build():
+    return Manager(LIMIT)
+
+
+def around():
+    return build()
+
+
+class Manager:
+    def __init__(self, size):
+        self.size = size
+
+    def check(self, x):
+        return x + self.size
+
+
+manager = build()
+through = around()
+
+
+def of_manager(x):
+    return manager.check(x)
+
+
+second = of_manager(1)
+=== base m.py
+import conf
+
+
+def by_function(x):
+    return conf.manager.check(x)
+
+
+def caller(x):
+    return by_function(x)
+
+
+def by_two(x):
+    return conf.through.check(x)
+
+
+def by_chain(x):
+    return conf.second + x
+
+
+def caller_of_chain(x):
+    return by_chain(x)
+
+
+def limit():
+    return 1
+
+
+label = limit()
+
+
+def tag(x):
+    return x + label
+
+
+def caller_of_tag(x):
+    return tag(x)
+
+
+def unrelated(x):
+    return x + 1
+=== head conf.py
+LIMIT = 2
+
+
+def build():
+    return Manager(LIMIT)
+
+
+def around():
+    return build()
+
+
+class Manager:
+    def __init__(self, size):
+        self.size = size
+
+    def check(self, x):
+        return x + self.size
+
+
+manager = build()
+through = around()
+
+
+def of_manager(x):
+    return manager.check(x)
+
+
+second = of_manager(1)
+=== head m.py
+import conf
+
+
+def by_function(x):
+    return conf.manager.check(x)
+
+
+def caller(x):
+    return by_function(x)
+
+
+def by_two(x):
+    return conf.through.check(x)
+
+
+def by_chain(x):
+    return conf.second + x
+
+
+def caller_of_chain(x):
+    return by_chain(x)
+
+
+def limit():
+    return 2
+
+
+label = limit()
+
+
+def tag(x):
+    return x + label
+
+
+def caller_of_tag(x):
+    return tag(x)
+
+
+def unrelated(x):
+    return x + 1
+=== expect
+m.by_function: output_changed
+m.caller: output_changed
+m.by_two: output_changed
+m.by_chain: output_changed
+m.caller_of_chain: output_changed
+m.tag: output_changed
+m.caller_of_tag: output_changed
+m.unrelated: not_explored

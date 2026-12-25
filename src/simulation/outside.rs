@@ -200,6 +200,17 @@ pub fn given(o: &value::Object, name: &str, code: &str) -> String {
     format!("sets {} to code that changed: {code}", place(o, name))
 }
 
+/// The outside value `label` is, or comes from, the name `full` that the import
+/// binds, by `code` of the repository that changed.
+pub fn computed(label: &str, full: &str, code: &str) -> String {
+    let label = fit(label);
+    let which = match code == full {
+        true => String::new(),
+        false => format!(" ({code})"),
+    };
+    format!("uses {label}: code that gives {full} its value at import changed{which}")
+}
+
 /// [`given`] in the arguments of `call`.
 pub fn given_to(call: &str, code: &str) -> String {
     format!("gives {} code that changed: {code}", fit(call))

@@ -349,7 +349,8 @@ impl<'s> Interp<'s> {
                 && f.lambda.is_none()
                 && (index.open_functions.contains(&f.symbol)
                     || index.loose_attributes.contains(name)
-                    || index.loose_attributes.contains("*")
+                    // A computed name is taken for a special one nowhere.
+                    || index.loose_attributes.contains("*") && !name.starts_with("__")
                     || index
                         .class_changed
                         .contains_key(&format!("{}.{name}", f.symbol)))

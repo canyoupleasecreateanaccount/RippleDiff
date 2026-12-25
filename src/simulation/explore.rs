@@ -3345,6 +3345,7 @@ fn explore_unguarded(
         changed,
         answer_rest: None,
         untyped_as_objects: false,
+        unfinished: false,
         receiver: None,
     };
     SPENT.with(|s| s.set(0));
@@ -3512,6 +3513,7 @@ fn call_returned_functions(
                 changed: None,
                 answer_rest: None,
                 untyped_as_objects: false,
+                unfinished: false,
                 receiver: None,
             };
             let explored = explore_rounds(before, after, &function, &nested)?;
@@ -3620,6 +3622,42 @@ fn explore_rounds(
         {
             (best, found, held) = (next, names, next_held);
             &retyped
+        } else {
+            options
+        }
+    } else {
+        options
+    };
+    // A constructor that fails on everything made up for it (`KeyError` for
+    // a made-up name of a language): the method itself never ran. The same
+    // round with what the constructor could compute, and values from outside
+    // for the rest.
+    let went_on = ExploreOptions {
+        unfinished: true,
+        ..*options
+    };
+    let mut never_ran = None;
+    let options = if best.skipped.is_none()
+        && !options.unfinished
+        && never_built(&best)
+        && !past_deadline()
+        && !past_round_deadline()
+    {
+        let (mut names, mut next_held) = (Vec::new(), Vec::new());
+        let next = explore_round(
+            before,
+            after,
+            entry,
+            &went_on,
+            &extra,
+            &[],
+            &mut names,
+            &mut next_held,
+        )?;
+        if next.skipped.is_none() && !next.cases.is_empty() && !never_built(&next) {
+            never_ran = Some(std::mem::replace(&mut best, next));
+            (found, held) = (names, next_held);
+            &went_on
         } else {
             options
         }
@@ -3854,8 +3892,26 @@ fn explore_rounds(
             left.extend(next.cases);
         }
     }
+    if let Some(mut first) = never_ran {
+        let why = first.cases.iter().find_map(|c| build_failure(&c.before));
+        let note = |then: &str| {
+            format!(
+                "the constructor fails on every value made up for it ({}): {then}",
+                why.as_deref().unwrap_or("an error")
+            )
+        };
+        if best.cases.iter().all(|c| c.unknown) {
+            first.notes.push(note("the function itself was not run"));
+            first.ran.clear();
+            return Ok(first);
+        }
+        best.notes.push(note(
+            "the object is what the rest of the constructor makes, and the attributes it could not compute are values from outside",
+        ));
+    }
     best.ran.clear();
     drop_undefined(&mut best);
+    drop_wrong_kinds(&mut best);
     carry_changed(&mut best, left);
     Ok(best)
 }
@@ -3894,9 +3950,58 @@ fn drop_undefined(best: &mut Exploration) {
     }
 }
 
+/// The rules that leave a case unknown because a value Explore made up is
+/// of a kind the code does not take.
+const WRONG_STUB: &str = "a generated stub value of the wrong kind: an attribute was looked up on a number or None that a stubbed call returned";
+const WRONG_INPUT: &str = "a generated input of the wrong kind: the code reads an attribute of a dict made up for an input, so it expects another object";
+const BOTH_REJECT: &str =
+    "both versions fail on a generated value of the wrong kind, each in its own way";
+
+/// Cases that only say that neither version takes a value Explore made up:
+/// no caller passes it, and no outside call gives it. They stay when no
+/// other case was settled.
+fn drop_wrong_kinds(best: &mut Exploration) {
+    let wrong = |c: &ExploreCase| {
+        c.unknown
+            && c.unknown_reason
+                .as_deref()
+                .is_some_and(|r| [WRONG_STUB, WRONG_INPUT, BOTH_REJECT].contains(&r))
+    };
+    if best.cases.iter().all(|c| c.unknown) {
+        return;
+    }
+    let all = best.cases.len();
+    best.cases.retain(|c| !wrong(c));
+    let gone = all - best.cases.len();
+    if gone > 0 {
+        // Such a case is unknown and nothing else.
+        best.counts.unknown -= gone as u32;
+        best.notes.push(format!(
+            "{gone} case(s) left out: they only show that the code does not take a value made up for an input or an outside call"
+        ));
+    }
+}
+
 /// Whether two cases ran on the same values.
 fn same_case(a: &ExploreCase, b: &ExploreCase) -> bool {
     a.inputs == b.inputs && a.then_call == b.then_call && a.fields == b.fields && a.stubs == b.stubs
+}
+
+/// The error of a constructor that made no input for the run.
+fn build_failure(r: &CaseResult) -> Option<String> {
+    let rest = r.reason.as_deref()?.strip_prefix("input '")?;
+    let (_, why) = rest.split_once("' cannot be built in this version (")?;
+    Some(why.strip_suffix(')').unwrap_or(why).to_owned())
+}
+
+/// Whether neither version could build an input of any case.
+fn never_built(e: &Exploration) -> bool {
+    let failed = |c: &ExploreCase| {
+        [&c.before, &c.after]
+            .iter()
+            .all(|r| build_failure(r).is_some())
+    };
+    !e.cases.is_empty() && e.cases.iter().all(failed)
 }
 
 /// The cases with an input no version could build, whatever the error.
@@ -4723,6 +4828,9 @@ struct ExploreOptions<'a> {
     /// Whether constructor parameters whose type nothing tells get objects
     /// from outside the analyzed code (see `turned_away`).
     untyped_as_objects: bool,
+    /// Whether the constructor of `self` goes on after what fails in it (see
+    /// `never_built`).
+    unfinished: bool,
     /// The class of `self`, when not the method's own (see
     /// `ChangedMembers::subclass_running`).
     receiver: Option<&'a str>,
@@ -4878,6 +4986,7 @@ fn explore_round(
         changed,
         answer_rest,
         untyped_as_objects,
+        unfinished,
         receiver,
     } = options;
     let skipped = |reason: String| Exploration::skipped(entry, reason);
@@ -5265,6 +5374,7 @@ fn explore_round(
                                     crate::languages::python::value::NewVal {
                                         class: class.clone(),
                                         args: Vec::new(),
+                                        unfinished,
                                     },
                                 )),
                             );
@@ -5940,7 +6050,14 @@ fn explore_round(
     // The conditions each version decides for an input with no value given
     // for outside code (see `known_split`), by input.
     type Outcome = (RunStatus, Option<String>, Option<String>);
-    type Decided = (Vec<(String, bool)>, Vec<(String, bool)>, Outcome, Outcome);
+    type Conditions = Vec<(String, bool)>;
+    type Decided = (
+        Conditions,
+        Conditions,
+        Outcome,
+        Outcome,
+        (Conditions, Conditions),
+    );
     let mut decided_alone: HashMap<String, Decided> = HashMap::default();
     // The values, and pairs of values of two dimensions, the cases so far
     // were run with, and how many there are.
@@ -6057,6 +6174,7 @@ fn explore_round(
                     .filter(|(_, d)| k >= leaving_out || !defaults.contains(&dims[*d].0))
                     .map(|(n, d)| (n.clone(), dims[*d].2[idx[*d]].clone()))
                     .collect(),
+                unfinished,
             }));
             inputs.insert(param.clone(), typed(&v));
             spec_inputs.insert(param.clone(), json(&v));
@@ -6204,8 +6322,12 @@ fn explore_round(
         // (a made-up text, a clock reading, a stubbed helper's dict of
         // numbers): run once more without those stubs. An error that stays
         // came from the inputs and is an error of the code for them.
-        let suspects = wrong_kind_suspects(&run, &stub_raw, fixed_stubs);
-        if !suspects.is_empty() && suspects.iter().all(|n| current.stubs.contains_key(n)) {
+        for _ in 0..3 {
+            let mut suspects = wrong_kind_suspects(&run, &stub_raw, fixed_stubs);
+            suspects.retain(|n| current.stubs.contains_key(n));
+            if suspects.is_empty() {
+                break;
+            }
             for name in &suspects {
                 current.stubs.remove(name);
                 stub_values.remove(name);
@@ -6504,6 +6626,13 @@ fn explore_round(
         // Whether each version's outcome follows from the input alone.
         let mut certain = (run.before.assumes_nothing, run.after.assumes_nothing);
         let mut known_split = splits(&run.before.known_conditions, &run.after.known_conditions);
+        // The same for the conditions of the entry alone, without those the
+        // constructors of its inputs decided.
+        let own = |r: &crate::model::SideRun| -> Vec<(String, bool)> {
+            r.known_conditions[r.built_conditions..].to_vec()
+        };
+        let (own_before, own_after) = (own(&run.before), own(&run.after));
+        let mut own_split = splits(&own_before, &own_after);
         // A value given for outside code early on (a clock read first):
         // the conditions come from a run of the same input with none, where
         // a condition that needs one stops the run instead. A version that
@@ -6522,6 +6651,7 @@ fn explore_round(
                 let r = super::run_summary(&alone, before, after)?;
                 SPENT.with(|s| s.set(s.get() + r.before.steps + r.after.steps));
                 let ends = (outcome(&r.before), outcome(&r.after));
+                let own_ends = (own(&r.before), own(&r.after));
                 decided_alone.insert(
                     key.clone(),
                     (
@@ -6529,16 +6659,18 @@ fn explore_round(
                         r.after.known_conditions,
                         ends.0,
                         ends.1,
+                        own_ends,
                     ),
                 );
             }
-            if let Some((b, a, end_b, end_a)) = decided_alone.get(&key) {
+            if let Some((b, a, end_b, end_a, (own_b, own_a))) = decided_alone.get(&key) {
                 let settled = |end: &Outcome, r: &crate::model::SideRun| {
                     matches!(end.0, RunStatus::Value | RunStatus::Error) && *end == outcome(r)
                 };
                 certain.0 |= settled(end_b, &run.before);
                 certain.1 |= settled(end_a, &run.after);
                 known_split = known_split || splits(b, a) || parts(b, a, certain);
+                own_split = own_split || splits(own_b, own_a) || parts(own_b, own_a, certain);
             }
             known_split = known_split
                 || parts(
@@ -6546,7 +6678,9 @@ fn explore_round(
                     &run.after.known_conditions,
                     certain,
                 );
+            own_split = own_split || parts(&own_before, &own_after, certain);
         }
+        let known_split = known_split || own_split;
         // Paths that part at a condition the input alone decides, where
         // the version that raises took no value from outside: the other
         // went another way whatever the unknown value it passed did, so
@@ -6576,8 +6710,11 @@ fn explore_round(
             incomplete || (returned && run.result.comparison == Comparison3::NotComparable);
         // A run that stops at an unknown value has no path to compare: what
         // happens after that point is not known.
+        // One the constructor alone takes is not a branch of the entry,
+        // unless it leaves the outcomes without a comparison.
         let branch_changed = !incomplete
-            && (known_split
+            && (own_split
+                || split_past_assumptions
                 || run.comparisons.iter().any(|c| {
                     (c.kind == NodeKind::Condition && c.comparison == Comparison3::Different)
                         || c.status_changed
@@ -6678,11 +6815,11 @@ fn explore_round(
         let unknown_reason = (unknown && !side_unknown(&run.before) && !side_unknown(&run.after))
             .then(|| {
                 if stub_guess {
-                    "a generated stub value of the wrong kind: an attribute was looked up on a number or None that a stubbed call returned"
+                    WRONG_STUB
                 } else if input_guess {
-                    "a generated input of the wrong kind: the code reads an attribute of a dict made up for an input, so it expects another object"
+                    WRONG_INPUT
                 } else if both_reject {
-                    "both versions fail on a generated value of the wrong kind, each in its own way"
+                    BOTH_REJECT
                 } else if unpaired_stubs {
                     return format!("{DIFFERENT_CALLS} ({})", only_in_one(&used_before, &used_after));
                 } else if unpaired_questions && (replaced || renamed) {
@@ -7178,7 +7315,8 @@ fn wrong_kind_type(reason: &str) -> Option<&str> {
 }
 
 /// Whether `v` is, or holds among its items, a value of the Python type
-/// `ty`. Objects may hold anything.
+/// `ty`. What a value from outside gives is from outside too: only its
+/// made-up attributes count. Other objects may hold anything.
 fn holds_type(v: &Value, ty: &str, depth: usize) -> bool {
     if ty.split('|').any(|t| v.type_name() == t) {
         return true;
@@ -7192,6 +7330,9 @@ fn holds_type(v: &Value, ty: &str, depth: usize) -> bool {
         Value::Tuple(items) => items.iter().any(deeper),
         Value::Set(items, _) => items.borrow().iter().any(deeper),
         Value::Dict(d) => d.borrow().iter().any(|(k, x)| deeper(k) || deeper(x)),
+        Value::Object(o) if crate::languages::python::value::is_placeholder(&o.class) => {
+            o.attrs.borrow().iter().any(|(_, x)| deeper(x))
+        }
         Value::Object(_) | Value::New(_) => true,
         _ => false,
     }
@@ -7231,11 +7372,26 @@ fn function_accepts(env: &dyn SimEnv, entry: &str, name: &str) -> bool {
 /// Whether the class's constructor in `env` takes a keyword `name` (or
 /// any keyword through `**kwargs`). No constructor of the analyzed code:
 /// assumed to take it.
-fn constructor_accepts(env: &dyn SimEnv, class: &str, name: &str) -> bool {
+pub(super) fn constructor_accepts(env: &dyn SimEnv, class: &str, name: &str) -> bool {
     let Some((symbol, _)) = env.enums().find_method(class, "__init__") else {
         return true;
     };
     function_accepts(env, &symbol, name)
+}
+
+/// Whether the class's constructor in `env` cannot be called without the
+/// parameter `name`.
+pub(super) fn constructor_requires(env: &dyn SimEnv, class: &str, name: &str) -> bool {
+    let init = env.enums().find_method(class, "__init__");
+    init.and_then(|(symbol, _)| env.function(&symbol))
+        .is_some_and(|(def, _, _)| {
+            let p = &def.parameters;
+            p.posonlyargs
+                .iter()
+                .chain(p.args.iter())
+                .chain(p.kwonlyargs.iter())
+                .any(|param| param.parameter.name.id.as_str() == name && param.default.is_none())
+        })
 }
 
 /// `self` built by a constructor: parameter, class, argument dimensions.
@@ -7617,6 +7773,7 @@ mod tests {
             made_answers: Vec::new(),
             facts: Vec::new(),
             known_conditions: Vec::new(),
+            built_conditions: 0,
             assumes_nothing: false,
         };
         side.reason = Some(
@@ -7657,6 +7814,7 @@ mod tests {
             made_answers: Vec::new(),
             facts: Vec::new(),
             known_conditions: Vec::new(),
+            built_conditions: 0,
             assumes_nothing: false,
         };
         let raising = side(GenEnd::Raise(

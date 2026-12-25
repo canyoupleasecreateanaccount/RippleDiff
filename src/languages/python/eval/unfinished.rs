@@ -1,0 +1,199 @@
+//! An object whose constructor fails on every value made up for it
+//! (`self.path = DATA[language]` with a made-up language): the constructor
+//! runs past the statements that fail, and the attributes they would have
+//! set are values from outside the analyzed code. What the constructor
+//! could compute is kept.
+
+use std::collections::BTreeSet;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_python_ast::{Expr, Stmt};
+
+use super::value::{self, Object, Value};
+use super::{Abort, Ctl, Frame, Interp, R, SimEnv, Val};
+use crate::languages::python::enums::RecordKind;
+
+/// The object being built.
+pub(super) struct Building {
+    object: Rc<Object>,
+    /// Whether its constructor took the arguments and began to run.
+    began: bool,
+}
+
+/// The attribute of the input `input` that its constructor left without a
+/// value in only one of the versions, given the objects both made.
+pub fn unevenly_built(input: &str, before: &Value, after: &Value) -> Option<String> {
+    let (Value::Object(b), Value::Object(a)) = (before, after) else {
+        return None;
+    };
+    let left_out = |name: &str, v: &Value| {
+        let label = format!("{input}.{name}");
+        matches!(v, Value::Object(o)
+            if value::is_external(&o.class) && value::placeholder_label(&o.class) == label)
+    };
+    let attrs = b.attrs.borrow();
+    let uneven = attrs.iter().find(|(name, v)| {
+        a.get(name)
+            .is_some_and(|w| left_out(name, v) != left_out(name, &w))
+    });
+    uneven.map(|(name, _)| name.to_string())
+}
+
+impl<'s> Interp<'s> {
+    /// The object `class(...)` gives when its constructor goes on after what
+    /// fails in it; `input` names the attributes that stay without a value.
+    /// `None` when such an object is not made this way.
+    pub(super) fn construct_on(
+        &mut self,
+        class: &str,
+        input: &str,
+        args: Vec<Val>,
+        kwargs: Vec<(String, Val)>,
+    ) -> Option<R<Val>> {
+        let def = self.snap.enums().record_def(class)?.clone();
+        let made_here = def.kind == RecordKind::Plain || def.own_init();
+        if def.opaque.is_some()
+            || def.exception_base.is_some()
+            || !made_here
+            || self.not_made(class).is_some()
+        {
+            return None;
+        }
+        // One that always raises makes no object at all.
+        let init = self.snap.enums().find_method(class, "__init__");
+        let init = init.and_then(|(symbol, _)| self.snap.function(&symbol));
+        if init.is_some_and(|(f, _, _)| f.body.iter().any(|s| matches!(s, Stmt::Raise(_)))) {
+            return None;
+        }
+        let obj = self.blank_object(class, &def);
+        let outer = self.building.replace(Building {
+            object: obj.clone(),
+            began: false,
+        });
+        let r = self.initialize(&obj, args, kwargs, false, 0);
+        let began = std::mem::replace(&mut self.building, outer).is_some_and(|b| b.began);
+        match r {
+            Err(e @ Abort::Budget(_)) => return Some(Err(e)),
+            // It does not take these arguments.
+            Err(e) if !began => return Some(Err(e)),
+            _ => {}
+        }
+        self.reason = None;
+        self.first_cause = None;
+        for name in set_by_constructor(self.snap, class).iter() {
+            if obj.get(name).is_none()
+                && let Some(v) = self.external_name(&format!("{input}.{name}"))
+            {
+                obj.set(name, v);
+            }
+        }
+        Some(Ok(Some(Value::Object(obj))))
+    }
+
+    /// Whether `f` is a constructor that builds the object of
+    /// [`Self::construct_on`].
+    pub(super) fn builds(&mut self, f: &Frame<'s>, me: Option<&str>) -> bool {
+        let Some(b) = &mut self.building else {
+            return false;
+        };
+        let of_it = |me: &str| matches!(f.env.get(me), Some(Some(Value::Object(o))) if Rc::ptr_eq(o, &b.object));
+        let builds = f.symbol.ends_with(".__init__") && me.is_some_and(of_it);
+        b.began |= builds;
+        builds
+    }
+
+    /// Runs `body`, going on after a statement that raises or cannot be
+    /// followed.
+    pub(super) fn block_on(&mut self, f: &mut Frame<'s>, body: &'s [Stmt], depth: usize) -> R<Ctl> {
+        for stmt in body {
+            match self.block(f, std::slice::from_ref(stmt), depth) {
+                Ok(Ctl::Normal) => {}
+                Ok(Ctl::Blocked(_)) | Err(Abort::Raise { .. }) => {
+                    f.blocked = None;
+                    self.reason = None;
+                    self.first_cause = None;
+                }
+                other => return other,
+            }
+        }
+        Ok(Ctl::Normal)
+    }
+}
+
+/// The attributes the constructors of `class` and of its bases set on the
+/// object, and the methods they call on it.
+fn set_by_constructor(env: &dyn SimEnv, class: &str) -> Arc<Vec<String>> {
+    let kept = env.lookups().map(|l| &l.set_by_constructor);
+    if let Some(found) = kept.and_then(|k| k.read().ok()?.get(class).cloned()) {
+        return found;
+    }
+    let index = env.enums();
+    let line = index.line_of(class).unwrap_or_default();
+    let mut todo: Vec<String> = line
+        .iter()
+        .filter_map(|c| index.find_method(c, "__init__"))
+        .map(|(symbol, _)| symbol)
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut names: Vec<String> = Vec::new();
+    while let Some(symbol) = todo.pop() {
+        if !seen.insert(symbol.clone()) {
+            continue;
+        }
+        let Some((def, _, _)) = env.function(&symbol) else {
+            continue;
+        };
+        let Some(me) = def.parameters.iter().next().map(|p| p.name().as_str()) else {
+            continue;
+        };
+        let mut on_self = OnSelf {
+            me,
+            set: Vec::new(),
+            called: Vec::new(),
+        };
+        on_self.visit_body(&def.body);
+        names.extend(on_self.set.into_iter().map(str::to_owned));
+        let called = on_self.called.iter();
+        todo.extend(called.filter_map(|m| Some(index.find_method(class, m)?.0)));
+    }
+    names.retain(|n| {
+        // What a property or a slot of the class keeps is set elsewhere.
+        index.find_method(class, n).is_none()
+    });
+    names.sort_unstable();
+    names.dedup();
+    let names = Arc::new(names);
+    if let Some(mut kept) = kept.and_then(|k| k.write().ok()) {
+        kept.insert(class.to_owned(), names.clone());
+    }
+    names
+}
+
+/// What a method does with its object `me`.
+struct OnSelf<'a> {
+    me: &'a str,
+    set: Vec<&'a str>,
+    called: Vec<&'a str>,
+}
+
+impl<'a> Visitor<'a> for OnSelf<'a> {
+    fn visit_expr(&mut self, e: &'a Expr) {
+        let on_me = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == self.me);
+        match e {
+            Expr::Attribute(a) if a.ctx.is_store() && on_me(&a.value) => {
+                self.set.push(a.attr.as_str());
+            }
+            Expr::Call(c) => {
+                if let Expr::Attribute(a) = c.func.as_ref()
+                    && on_me(&a.value)
+                {
+                    self.called.push(a.attr.as_str());
+                }
+            }
+            _ => {}
+        }
+        walk_expr(self, e);
+    }
+}

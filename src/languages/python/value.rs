@@ -1099,6 +1099,8 @@ impl PartialEq for FuncVal {
 pub struct NewVal {
     pub class: String,
     pub args: Vec<(String, Value)>,
+    /// The constructor goes on after what fails in it (`eval::unfinished`).
+    pub unfinished: bool,
 }
 
 /// Most decimal digits of an int the evaluator builds.
@@ -2686,13 +2688,18 @@ fn repr_at(v: &Value, depth: usize) -> String {
             repr_at(&s[2], depth + 1)
         ),
         Value::New(n) => format!(
-            "{}({})",
+            "{}({}){}",
             n.class,
             n.args
                 .iter()
                 .map(|(k, v)| format!("{k}={}", repr_at(v, depth + 1)))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            if n.unfinished {
+                " as far as its constructor gets"
+            } else {
+                ""
+            }
         ),
         other => ScalarRepr(other).to_string(),
     }

@@ -190,7 +190,10 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   does not have) makes the case unknown: the entry never runs there. A
   keyword only the other version's constructor takes (one Explore copied
   from a call site) is left out in both versions instead, so that both
-  build the same object, the other version with its default.
+  build the same object, the other version with its default. An argument
+  only one version takes and that version requires goes to that version
+  alone, with the note `input "self" is built without 'x', which the
+  constructor of m.C does not take in this version`.
 - Inherited methods, fields and abstract methods follow Python's method
   resolution order (C3) over the classes of the analyzed code. Explore
   builds `self` for a method of an abstract class from the nearest
@@ -205,7 +208,8 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `warnings.catch_warnings()` and `contextlib.nullcontext(x)` in `with`.
 - `inspect.signature`/`getfullargspec` of functions, methods and classes
   of the analyzed code: names, kinds and literal or constant defaults;
-  annotations are not evaluated (unknown). `sys.exc_info()` inside an
+  `inspect.signature` also gives the annotations (their text with
+  `from __future__ import annotations`). `sys.exc_info()` inside an
   `except` block of the running function, and `(None, None, None)` at the
   entry. `__name__` is the module's name and `__file__` its path under
   `/checkout`, the same in both versions; `__package__` is its package
@@ -293,7 +297,7 @@ appends to is longer for the next; a method's default that reads a name of
 its class body is not computed);
 call-site unpacking; decorators defined in
 the analyzed code and identity decorators (`functools.wraps`,
-`lru_cache`, ...). An entry's inputs go to its decorators' wrapper as
+`lru_cache`, ..., also applied by a call: `functools.lru_cache()(f)`). An entry's inputs go to its decorators' wrapper as
 a caller passes them, positional parameters by position (`def
 _func(*args, **kwargs)` reads the receiver as `args[0]`), and the
 coroutine a wrapper awaits for the undecorated `async def` runs that
@@ -629,7 +633,16 @@ class gives it. The object of an instance method is built with its
 class's constructor, each constructor parameter varied the same way. When the constructor
 turns most of those values away (`raise TypeError("Expected a Database,
 got 0")`), the parameters nothing tells the type of get objects from
-outside instead, and the round runs again. A parameter that
+outside instead, and the round runs again. When the constructor still
+fails on every value made up for it (`self.rows = load(path)` that needs a
+real file format), the object is what the rest of the constructor makes:
+a statement that raises or cannot be run is passed over, and an attribute
+it would have set is a value from outside (`self.rows`), the same one in
+both versions. A note says so. An attribute left without a value in only
+one of the versions makes the case UNKNOWN. This is not done for a
+constructor that turns its arguments away before its body runs, for one
+that always raises (`raise NotImplementedError` at its top level), nor for
+abstract classes and exceptions. A parameter that
 `__init__` hands on unchanged to `super().__init__` or to another class
 of the analyzed code is typed by how that constructor uses it, and one
 whose default calls something (`options=Options()`) keeps that default
@@ -710,7 +723,9 @@ holds, a value of the type the error names (a made-up text, a clock
 reading, a stubbed helper's dict of numbers), the case runs once more
 without those stubs (their calls are outside values, or the real call of
 a function of the analyzed code): an error that stays came from the
-inputs. A slice bound from outside the analyzed
+inputs. Cases that are UNKNOWN only because both versions turn such a value
+away are left out, with their number in a note, when other cases of the
+function were settled. A slice bound from outside the analyzed
 code (`text[:m.end()]`) makes the result UNKNOWN.
 
 A parameter annotated with a class of the analyzed code whose body
@@ -762,7 +777,10 @@ assumption `the function leaves its argument 'payload' different: before
 does not count, since the old code cannot read it. That includes `self`:
 what `__init__` sets and what a method leaves in the object it runs on.
 When the two versions' constructors built `self` differently, a method
-is judged only on the attributes that were the same before it ran.
+is judged only on the attributes that were the same before it ran. The
+branches those constructors took are not branches of the method either: a
+condition that changed in `__init__` is shown there, not in every method
+of the class.
 Objects compare by what was assigned to them: an attribute only read
 from an object Explore made up for an input (`dep.page`) is no
 difference, and an object that keeps the one it belongs to
@@ -1442,9 +1460,21 @@ case says so, apart from the reason for results that hold functions, and
 names what stands in the way: the function or class that changed
 (`Model.total changed`), a name read that may differ, a value the
 versions wrote differently. Objects, lists and dicts that contain
-themselves are compared once per pair; classes in a result are the same
-when their code is, coroutines and generators when what is left of them
-is.
+themselves are compared once per pair, and coroutines and generators are
+the same when what is left of them is.
+
+What a value was computed from can be code that surely changed: a function
+or class given to the outside call, a module-level constant that code
+reads, a statement of the import that gives an outside value its value.
+Then the case is `outside_changed`, and `difference` names that code
+(`uses conf.SETTINGS.url: code that gives conf.SETTINGS its value at import
+changed (conf.load)`). It is UNKNOWN when no such code is found.
+
+An object of a class of the analyzed code that is the result, or data in
+it, is compared by its attributes, and a class by its name: a method that
+changed is explored itself. The code of its class counts when other code
+gets the object: an argument of an outside call without a stub, a value
+that a returned function or an outside object keeps.
 
 Every Explore case whose outcome relies on this carries `external: true`
 (a call outside the code was made, a question was answered, or the result
@@ -1618,7 +1648,9 @@ A str is a JSON string, a list a JSON array, a dict a JSON object (or
 `{"tuple": [...]}`, an Enum member `{"enum": "pkg.module.Class.MEMBER"}`,
 an instance `{"object": "pkg.models.Order", "fields": {...}}` (attributes
 set directly) or `{"new": "pkg.models.Order", "args": {...}}` (built by
-its constructor), `{"decimal": "1.10"}`, `{"date": "2024-01-31"}`,
+its constructor; with `"unfinished": true` also when a statement of the
+constructor raises or cannot be run: the rest of it runs, and an attribute
+left without a value is one from outside), `{"decimal": "1.10"}`, `{"date": "2024-01-31"}`,
 `{"datetime": "2024-01-31T10:00:00"}`, `{"timedelta": {"days": 1}}`,
 `{"set": [...]}`, `{"frozenset": [...]}`, `{"bytes": "GIF89a\u00ff"}` (one
 character per byte, U+0000..U+00FF),

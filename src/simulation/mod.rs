@@ -155,7 +155,8 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
         }
         serde_json::Value::Object(o)
             if o.get("new").is_some_and(|x| x.is_string())
-                && o.keys().all(|k| k == "new" || k == "args")
+                && o.keys().all(|k| k == "new" || k == "args" || k == "unfinished")
+                && o.get("unfinished").is_none_or(|x| x.is_boolean())
                 && o.get("args").is_none_or(|x| x.is_object()) =>
         {
             let mut args = Vec::new();
@@ -165,6 +166,7 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
             Ok(Value::New(Rc::new(crate::languages::python::value::NewVal {
                 class: o["new"].as_str().unwrap_or_default().to_owned(),
                 args,
+                unfinished: o.get("unfinished").and_then(|x| x.as_bool()) == Some(true),
             })))
         }
         serde_json::Value::Object(o)
@@ -415,6 +417,9 @@ pub fn to_json(v: &Value) -> serde_json::Value {
                         .collect(),
                 ),
             );
+            if n.unfinished {
+                m.insert("unfinished".to_owned(), true.into());
+            }
             serde_json::Value::Object(m)
         }
         Value::Decimal(d) => serde_json::json!({ "decimal": d.to_sci_string() }),
@@ -484,6 +489,7 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
                         .iter()
                         .map(|(k, x)| Ok((k.clone(), resolve(env, x)?)))
                         .collect::<Result<_, String>>()?,
+                    unfinished: n.unfinished,
                 },
             )))
         }
@@ -665,6 +671,9 @@ struct SideOutcome {
     run: SideRun,
     raw: Vec<eval::Cell>,
     entered: BTreeMap<String, bool>,
+    /// The first of `raw` the comparison reads: exploration leaves out what
+    /// the constructors of the inputs did, which is not what the entry does.
+    built_cells: usize,
     result: Option<Result<Val, String>>,
     /// See [`eval::RunResult::external_log`].
     external_log: Option<Vec<Value>>,
@@ -711,11 +720,13 @@ impl SideOutcome {
                 made_answers: Vec::new(),
                 facts: Vec::new(),
                 known_conditions: Vec::new(),
+                built_conditions: 0,
                 assumes_nothing: false,
                 steps: 0,
             },
             raw: Vec::new(),
             entered: BTreeMap::new(),
+            built_cells: 0,
             result: Some(Ok(None)),
             external_log: None,
             unlogged_calls: false,
@@ -800,11 +811,13 @@ fn run_side_unguarded(
                 made_answers: Vec::new(),
                 facts: Vec::new(),
                 known_conditions: Vec::new(),
+                built_conditions: 0,
                 assumes_nothing: false,
                 steps: 0,
             },
             raw: Vec::new(),
             entered: BTreeMap::new(),
+            built_cells: 0,
             result: None,
             external_log: None,
             unlogged_calls: false,
@@ -1088,6 +1101,15 @@ fn run_side_unguarded(
             occurrence: c.occurrence,
         })
         .collect();
+    // A scenario shows how its inputs were built, too.
+    let built_cells = if detail == Detail::Full {
+        for (function, blocked) in std::mem::take(&mut out.built_entered) {
+            *out.entered.entry(function).or_insert(false) |= blocked;
+        }
+        0
+    } else {
+        out.built_cells
+    };
     // Nodes of entered functions that produced no value.
     let (seen, entered): (BTreeSet<&str>, Vec<&String>) = if detail == Detail::Summary {
         Default::default()
@@ -1124,23 +1146,30 @@ fn run_side_unguarded(
     cells.sort_by(|a, b| {
         (&a.function, &a.id, a.occurrence).cmp(&(&b.function, &b.id, b.occurrence))
     });
+    let mut built_conditions = 0;
     let known_conditions: Vec<(String, bool)> = out.cells[..out
         .assumed_at
         .unwrap_or(out.cells.len())
         .min(out.cells.len())]
         .iter()
-        .filter(|c| {
+        .enumerate()
+        .filter(|(_, c)| {
             c.kind == crate::model::NodeKind::Condition
                 && matches!(c.status, eval::CellStatus::Value)
         })
-        .filter_map(|c| match &c.value {
+        .filter_map(|(i, c)| match &c.value {
             Some(crate::languages::python::value::Value::Bool(b)) => Some((
+                i,
                 c.id.split_once(':')
                     .map_or(c.id.as_str(), |(_, rest)| rest)
                     .to_owned(),
                 *b,
             )),
             _ => None,
+        })
+        .map(|(i, node, b)| {
+            built_conditions += usize::from(i < out.built_cells);
+            (node, b)
         })
         .collect();
     let stub_calls = out
@@ -1184,11 +1213,13 @@ fn run_side_unguarded(
             made_answers: out.made_answers.clone(),
             facts: out.facts.clone(),
             known_conditions,
+            built_conditions,
             assumes_nothing: out.assumed_at.is_none(),
             steps: out.steps,
         },
         raw: out.cells,
         entered: out.entered,
+        built_cells,
         result: Some(raw_result),
         external_log: out.external_log,
         unlogged_calls: out.unlogged_calls,
@@ -1653,17 +1684,43 @@ fn run_in_order(
     detail: Detail,
 ) -> Result<ScenarioRun> {
     crate::languages::python::value::begin_case();
-    let b = run_side(
-        spec,
-        before,
-        &spec.inputs_before,
-        &spec.stubs_before,
-        detail,
-    )?;
-    let a = if runs_alone(spec, before, after) {
+    let alone = runs_alone(spec, before, after);
+    let (own_before, own_after) = if alone {
+        Default::default()
+    } else {
+        (
+            own_arguments(spec, &spec.inputs_before, before, after),
+            own_arguments(spec, &spec.inputs_after, after, before),
+        )
+    };
+    let side =
+        |env: &dyn SimEnv, own: Option<OwnArguments>, inputs, stubs| -> Result<SideOutcome> {
+            let Some((inputs, left_out)) = own else {
+                return run_side(spec, env, inputs, stubs, detail);
+            };
+            let mut side = run_side(spec, env, &inputs, stubs, detail)?;
+            side.run.diagnostics.extend(left_out);
+            Ok(side)
+        };
+    let b = side(before, own_before, &spec.inputs_before, &spec.stubs_before)?;
+    let a = if alone {
         b.clone()
     } else {
-        run_side(spec, after, &spec.inputs_after, &spec.stubs_after, detail)?
+        side(after, own_after, &spec.inputs_after, &spec.stubs_after)?
+    };
+    // A constructor that fails at other statements in the two versions
+    // leaves another part of the object to outside values: what the entry
+    // does with such objects says nothing about the change.
+    let uneven = b.built_before.iter().find_map(|(name, before)| {
+        let (_, after) = a.built_before.iter().find(|(n, _)| n == name)?;
+        let attr = eval::unfinished::unevenly_built(name, before.as_ref()?, after.as_ref()?)?;
+        Some(format!(
+            "the constructor of input '{name}' leaves .{attr} without a value in only one of the versions"
+        ))
+    });
+    let (b, a) = match uneven {
+        Some(why) => (SideOutcome::unknown(why.clone()), SideOutcome::unknown(why)),
+        None => (b, a),
     };
     // Comparing the two sides walks their values too: a panic there
     // leaves both sides unknown.
@@ -1687,6 +1744,50 @@ fn run_in_order(
         SideOutcome::unknown(reason),
         detail,
     )
+}
+
+/// The inputs of one version, and what they leave out of the scenario's.
+type OwnArguments = (BTreeMap<String, serde_json::Value>, Vec<String>);
+
+/// The inputs of the version `env` when an object among them is built with
+/// an argument its constructor there does not take, and that of the `other`
+/// version cannot do without: as a parameter of the entry that one version
+/// alone has, it goes to that version.
+fn own_arguments(
+    spec: &ScenarioSpec,
+    given: &BTreeMap<String, serde_json::Value>,
+    env: &dyn SimEnv,
+    other: &dyn SimEnv,
+) -> Option<OwnArguments> {
+    let mut inputs = None;
+    let mut left_out = Vec::new();
+    for (name, v) in &spec.inputs {
+        let v = given.get(name).unwrap_or(v);
+        let (Some(class), Some(args)) = (
+            v.get("new").and_then(|c| c.as_str()),
+            v.get("args").and_then(|a| a.as_object()),
+        ) else {
+            continue;
+        };
+        let foreign: Vec<&String> = args
+            .keys()
+            .filter(|k| {
+                !explore::constructor_accepts(env, class, k)
+                    && explore::constructor_requires(other, class, k)
+            })
+            .collect();
+        for k in foreign {
+            left_out.push(format!(
+                "input {name:?} is built without '{k}', which the constructor of {class} does not take in this version"
+            ));
+            let inputs = inputs.get_or_insert_with(|| given.clone());
+            let own = inputs.entry(name.clone()).or_insert_with(|| v.clone());
+            if let Some(args) = own.get_mut("args").and_then(|a| a.as_object_mut()) {
+                args.remove(k);
+            }
+        }
+    }
+    Some((inputs?, left_out))
 }
 
 /// The nodes of a function in the two versions, paired (one version alone
@@ -1802,9 +1903,9 @@ fn paired(
     for f in functions {
         pairs.push(paired_nodes(f, before.flow(), after.flow()));
     }
-    let by_id = |cells: &'_ [eval::Cell]| -> HashMap<String, Vec<usize>> {
+    let by_id = |side: &SideOutcome| -> HashMap<String, Vec<usize>> {
         let mut m: HashMap<String, Vec<usize>> = HashMap::default();
-        for (i, c) in cells.iter().enumerate() {
+        for (i, c) in side.raw.iter().enumerate().skip(side.built_cells) {
             match m.get_mut(c.id.as_str()) {
                 Some(v) => v.push(i),
                 None => {
@@ -1814,7 +1915,7 @@ fn paired(
         }
         m
     };
-    let (bm, am) = (by_id(&b.raw), by_id(&a.raw));
+    let (bm, am) = (by_id(&b), by_id(&a));
     let mut comparisons = Vec::new();
     for (function, kind, label, bid, aid) in pairs.iter().flat_map(|p| p.iter()) {
         let kind = *kind;

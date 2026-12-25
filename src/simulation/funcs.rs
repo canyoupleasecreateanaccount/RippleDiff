@@ -41,6 +41,7 @@ pub fn same_behavior(
     states: (&State, &State),
 ) -> Result<bool, Unproven> {
     let mut cx = Cx::new(before, after, states);
+    cx.returned = true;
     cx.same(x, y, 0).ok_or(Unproven {
         cause: cx.cause.map(|c| c.to_string()),
         outside: cx.outside,
@@ -568,6 +569,8 @@ impl<'a> Cx<'a> {
             classes_failed: BTreeMap::new(),
             failed: BTreeMap::new(),
             pairs: HashSet::default(),
+            returned: false,
+            named: None,
             cause: None,
             outside: None,
             described: false,
@@ -594,7 +597,14 @@ struct Cx<'a> {
     /// Values found the same (or being compared), by their addresses:
     /// outside values keep what they were made from, so one value is reached
     /// in many ways.
-    pairs: HashSet<(usize, usize)>,
+    pairs: HashSet<(usize, usize, bool)>,
+    /// The values compared are what the function gives back, or data and
+    /// objects in it: of an object, its attributes count. A change of its
+    /// class shows in the methods, which are explored themselves; it counts
+    /// where other code gets the object.
+    returned: bool,
+    /// The name of the outside value whose origin is being compared.
+    named: Option<String>,
     /// The last change that made values not comparable.
     cause: Option<Cause>,
     /// The first outside values found surely made in different ways (see
@@ -649,6 +659,17 @@ impl std::fmt::Display for Cause {
     }
 }
 
+/// Data, objects and classes of the analyzed code: what holds them does not
+/// run their code.
+fn plainly_held(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => !value::is_external(&o.class) && !value::is_synthesized(&o.class),
+        Value::Class(_) | Value::Enum(_) => true,
+        Value::List(_) | Value::Dict(_) | Value::Tuple(_) | Value::Slice(_) => true,
+        _ => false,
+    }
+}
+
 /// The address of a shared value that holds others.
 fn address(v: &Value) -> Option<usize> {
     Some(match v {
@@ -670,14 +691,20 @@ impl Cx<'_> {
         // Objects that hold each other (`self.page = self.get_page()`, a
         // value made from `self`): a pair met again while it is compared is
         // the same unless something else in it differs.
-        let pair = address(x).zip(address(y));
-        if pair.is_some_and(|p| !self.pairs.insert(p)) {
-            return Some(true);
+        let returned = self.returned;
+        self.returned &= plainly_held(x) && plainly_held(y);
+        let pair = address(x)
+            .zip(address(y))
+            .map(|(b, a)| (b, a, self.returned));
+        let same = match pair.is_some_and(|p| !self.pairs.insert(p)) {
+            true => Some(true),
+            false => self.compare(x, y, depth),
+        };
+        self.returned = returned;
+        if same == Some(true) {
+            return same;
         }
-        let same = self.compare(x, y, depth);
-        if let Some(pair) = pair
-            && same != Some(true)
-        {
+        if let Some(pair) = pair {
             self.pairs.remove(&pair);
         }
         if same.is_none() && self.cause.is_none() {
@@ -706,7 +733,7 @@ impl Cx<'_> {
                     && b.starts_with(value::IMPORT_DIGEST)
                     && a.starts_with(value::IMPORT_DIGEST) =>
             {
-                None
+                self.same_import_of_named()
             }
             (Value::Func(f), Value::Func(g)) => self.same_func(f, g, depth).then_some(true),
             // A coroutine object not yet awaited (`asyncio.gather(fetch(a))`):
@@ -806,6 +833,7 @@ impl Cx<'_> {
             {
                 self.enum_unchanged(c).then_some(true)
             }
+            (Value::Class(c), Value::Class(d)) if c == d && self.returned => Some(true),
             // A class: what it defines may have changed.
             (Value::Class(c), Value::Class(d)) if c == d => {
                 (self.before.enums().record_def(c).is_none()
@@ -888,17 +916,10 @@ impl Cx<'_> {
                 for (name, v1) in &a {
                     let (_, v2) = b.iter().find(|(k, _)| k == name)?;
                     let earlier = self.cause.take();
-                    let mut same = self.same(v1, v2, depth + 1);
-                    if same != Some(true)
-                        && value::computed_at_import(v1)
-                        && value::computed_at_import(v2)
-                        && self
-                            .import_name(value::placeholder_label(&o.class))
-                            .is_some_and(|full| self.same_import_runs(full))
-                    {
-                        self.cause = None;
-                        same = Some(true);
-                    }
+                    let label = value::placeholder_label(&o.class).to_owned();
+                    let named = self.named.replace(label);
+                    let same = self.same(v1, v2, depth + 1);
+                    self.named = named;
                     if same != Some(true) {
                         let inner = self.cause.take();
                         if let Some(Cause::Changed(code)) = &inner
@@ -951,22 +972,32 @@ impl Cx<'_> {
                 Some(true)
             }
             (Value::Object(o), Value::Object(p)) => {
-                if o.class != p.class
-                    || o.has_unknown()
-                    || p.has_unknown()
-                    || !self.class_unchanged_on(&o.class, Some((o, p)))
-                {
+                if o.class != p.class {
+                    return None;
+                }
+                if let Some((attr, _)) = [o, p].iter().find_map(|o| o.unknown_list().pop()) {
+                    self.cause = Some(Cause::Other(format!(
+                        "the attribute {attr} of {x} is not known"
+                    )));
+                    return None;
+                }
+                if !self.returned && !self.class_unchanged_on(&o.class, Some((o, p))) {
                     return None;
                 }
                 let (a, b) = (o.attrs.borrow().clone(), p.attrs.borrow().clone());
-                if a.len() != b.len() {
-                    return None;
-                }
-                if a.iter().zip(b.iter()).any(|((n1, _), (n2, _))| n1 != n2) {
+                let names = |a: &[(String, Value)]| -> Vec<String> {
+                    a.iter().map(|(n, _)| n.clone()).collect()
+                };
+                if !self.returned && names(&a) != names(&b) {
                     return None;
                 }
                 let mut out = Some(true);
-                for ((_, v1), (_, v2)) in a.iter().zip(b.iter()) {
+                for (name, v1) in &a {
+                    // What only the new version sets does not count: the
+                    // code that uses the old one cannot read it.
+                    let Some((_, v2)) = b.iter().find(|(n, _)| n == name) else {
+                        return Some(false);
+                    };
                     match self.same(v1, v2, depth + 1) {
                         Some(true) => {}
                         Some(false) => return Some(false),
@@ -1331,7 +1362,7 @@ impl Cx<'_> {
                 }
             }
             if !self.same_import_changes(&s) {
-                self.cause = Some(Cause::Other(altered(&s)));
+                self.cause = Some(self.import_change(&s));
                 return false;
             }
             if !self.same_bindings(&s, &mut todo) {
@@ -1435,8 +1466,7 @@ impl Cx<'_> {
                     .and_then(|()| self.check_reads(env, &module, &decorators, true, &mut todo));
                 if let Err(full) = checked {
                     if self.cause.is_none() {
-                        self.cause =
-                            Some(Cause::Other(format!("{s} reads {full}, which may differ")));
+                        self.cause = Some(self.read_cause(&s, &full));
                     }
                     return false;
                 }
@@ -1814,6 +1844,25 @@ impl Cx<'_> {
         }
     }
 
+    /// The digests of the code that gives the outside value being compared
+    /// its value at import differ: whether that code is still the same.
+    fn same_import_of_named(&mut self) -> Option<bool> {
+        let label = self.named.clone()?;
+        let full = self.import_name(&label)?;
+        if self.same_import_runs(full) {
+            return Some(true);
+        }
+        if let Some(code) = import_runs::changed(self.before, self.after, full)
+            && self.outside.is_none()
+        {
+            self.outside = Some(outside::computed(&label, full, &code));
+        }
+        self.cause = Some(Cause::Other(format!(
+            "{full} is computed by other code at import time"
+        )));
+        None
+    }
+
     /// Whether the import runs the same code for the value of `full`, a
     /// module-level name or a class attribute, in both versions.
     fn same_import_runs(&self, full: &str) -> bool {
@@ -1839,7 +1888,7 @@ impl Cx<'_> {
             self.cause = Some(Cause::Changed(format!("the class {full}")));
             Some(false)
         } else if !self.same_import_changes(full) {
-            self.cause = Some(Cause::Other(altered(full)));
+            self.cause = Some(self.import_change(full));
             Some(false)
         } else {
             self.class_body_unchanged(full, &module)
@@ -1982,12 +2031,29 @@ impl Cx<'_> {
         same
     }
 
+    /// Whether `class` is one of the standard library, not of the analyzed
+    /// code.
+    fn modelled(&self, class: &str) -> bool {
+        let top = class.split('.').next().unwrap_or(class);
+        class.contains('.')
+            && [self.before, self.after].iter().all(|env| {
+                let e = env.enums();
+                !e.classes.contains_key(class)
+                    && !e.modules.iter().any(|m| m.split('.').next() == Some(top))
+            })
+    }
+
     fn class_methods_unchanged(
         &mut self,
         class: &str,
         receivers: Option<(&value::Object, &value::Object)>,
     ) -> bool {
         let b = self.before.enums();
+        // An object of the standard library the evaluator models: what it
+        // holds is compared.
+        if self.modelled(class) {
+            return true;
+        }
         let Some(rb) = b.record_def(class) else {
             self.cause = Some(Cause::Other(format!(
                 "the class {class} is not one the run follows"
@@ -1998,11 +2064,11 @@ impl Cx<'_> {
             self.cause = Some(Cause::Changed(format!("the class {class}")));
             return false;
         }
-        if !std::iter::once(class)
+        let differs = std::iter::once(class)
             .chain(rb.bases.iter().map(String::as_str))
-            .all(|c| self.same_import_changes(c))
-        {
-            self.cause = Some(Cause::Other(altered(class)));
+            .find(|c| !self.same_import_changes(c));
+        if let Some(c) = differs {
+            self.cause = Some(self.import_change(c));
             return false;
         }
         let mut called = Vec::new();

@@ -86,6 +86,47 @@ const HOLDING: &[&str] = &[
     "update",
 ];
 
+/// Code that can run for the value of `full` in both versions and is not
+/// the same in them; `None` when none is found.
+pub(super) fn changed(before: &dyn SimEnv, after: &dyn SimEnv, full: &str) -> Option<String> {
+    let known = after.lookups().map(|l| &l.import_changes);
+    if let Some(found) = known.and_then(|k| k.read().ok()?.get(full).cloned()) {
+        return found;
+    }
+    let mut by_label: BTreeMap<String, [Vec<u64>; 2]> = BTreeMap::new();
+    for (side, env) in [before, after].into_iter().enumerate() {
+        for (label, digest) in Runs::new(env).of(full).into_iter().flatten() {
+            by_label.entry(label).or_default()[side].push(digest);
+        }
+    }
+    // What defines the value itself comes first, then functions and classes.
+    let (own, _) = full.rsplit_once('.').unwrap_or((full, ""));
+    let rank = |label: &str| match label.split_once(':') {
+        Some((module, name)) => (
+            format!("{module}.{name}") != full,
+            module != own,
+            name.is_empty(),
+        ),
+        None => (true, true, true),
+    };
+    let found = by_label
+        .iter()
+        .filter(|(_, [b, a])| !b.is_empty() && !a.is_empty() && b != a)
+        .map(|(label, _)| label)
+        .min_by_key(|label| rank(label))
+        .and_then(|label| {
+            let (module, name) = label.split_once(':')?;
+            Some(match name.strip_prefix("def ").unwrap_or(name) {
+                "" => format!("a statement of {module}"),
+                name => format!("{module}.{name}"),
+            })
+        });
+    if let Some(mut k) = known.and_then(|k| k.write().ok()) {
+        k.insert(full.to_owned(), found.clone());
+    }
+    found
+}
+
 /// The digest of the code that can run for the value of `full`; `None` when
 /// that code is not known. The same digest in two versions means the same
 /// value.
@@ -94,7 +135,11 @@ pub(super) fn digest(env: &dyn SimEnv, full: &str) -> Option<u64> {
     if let Some(d) = known.and_then(|k| k.read().ok()?.get(full).copied()) {
         return d;
     }
-    let found = Runs::new(env).of(full);
+    let found = Runs::new(env).of(full).map(|digests| {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        digests.hash(&mut hash);
+        hash.finish()
+    });
     if let Some(mut k) = known.and_then(|k| k.write().ok()) {
         k.insert(full.to_owned(), found);
     }
@@ -215,7 +260,9 @@ impl<'e> Runs<'e> {
         Some((module, super::find_class(&parsed.ast.body, rest)?))
     }
 
-    fn of(mut self, full: &str) -> Option<u64> {
+    /// The pieces of code that can run for the value of `full`: the module
+    /// and what each defines, with a digest.
+    fn of(mut self, full: &str) -> Option<BTreeSet<(String, u64)>> {
         let (module, parsed, rest) = self.split(full)?;
         match rest.split_once('.') {
             None => self.name(module, rest),
@@ -252,12 +299,7 @@ impl<'e> Runs<'e> {
                 self.follow(module, piece);
             }
         }
-        if self.lost {
-            return None;
-        }
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        self.digests.hash(&mut hash);
-        Some(hash.finish())
+        (!self.lost).then_some(self.digests)
     }
 
     fn next(&mut self) -> Option<(&'e str, Piece<'e>)> {
@@ -720,7 +762,7 @@ impl<'e> Runs<'e> {
             Piece::Stmt(s) => {
                 ComparableStmt::from(s).hash(&mut hash);
                 reads.visit_stmt(s);
-                String::new()
+                stated_name(s)
             }
             Piece::Def(f) => {
                 let whole = Stmt::FunctionDef(f.clone());
@@ -966,6 +1008,34 @@ fn plain_decorator(d: &ruff_python_ast::Decorator) -> bool {
     })
 }
 
+/// What a statement is known by: a name it binds, or that of what it
+/// calls (`parser.add_argument`).
+fn stated_name(s: &Stmt) -> String {
+    if let Some(name) = enums::bound_at_import(s).into_iter().min() {
+        return name;
+    }
+    let mut parts = Vec::new();
+    let mut at = match s {
+        Stmt::Expr(e) => e.value.as_call_expr().map(|c| c.func.as_ref()),
+        _ => None,
+    };
+    while let Some(e) = at {
+        at = match e {
+            Expr::Attribute(a) => {
+                parts.push(a.attr.as_str());
+                Some(a.value.as_ref())
+            }
+            Expr::Name(n) => {
+                parts.push(n.id.as_str());
+                None
+            }
+            _ => return String::new(),
+        };
+    }
+    parts.reverse();
+    parts.join(".")
+}
+
 /// The names a statement of a class body binds.
 fn binds(s: &Stmt) -> BTreeSet<String> {
     enums::bound_at_import(s).into_iter().collect()
@@ -1053,6 +1123,14 @@ struct Locals<'a> {
 }
 
 impl<'a> Visitor<'a> for Locals<'a> {
+    fn visit_except_handler(&mut self, h: &'a ruff_python_ast::ExceptHandler) {
+        self.bound.extend(super::code::handler_name(h));
+        ruff_python_ast::visitor::walk_except_handler(self, h);
+    }
+    fn visit_pattern(&mut self, p: &'a ruff_python_ast::Pattern) {
+        self.bound.extend(super::code::pattern_name(p));
+        ruff_python_ast::visitor::walk_pattern(self, p);
+    }
     fn visit_stmt(&mut self, s: &'a Stmt) {
         match s {
             Stmt::FunctionDef(f) => {

@@ -1,0 +1,37 @@
+Values Explore makes up that the code does not take: such cases are left out when others were settled.
+=== base m.py
+import requests
+
+
+def tidy(text):
+    n = 1
+    return requests.get("u").strip() + text.lower()
+
+
+def width(box):
+    n = 1
+    return box.size.get("w", 0) + 1
+
+
+def both(row):
+    return row["a"].name
+=== head m.py
+import requests
+
+
+def tidy(text):
+    n = 2
+    return requests.get("u").strip() + text.upper()
+
+
+def width(box):
+    n = 2
+    return box.size.get("w", 0) + 2
+
+
+def both(row):
+    return row["a"].label
+=== expect
+m.tidy: same outside_changed
+m.width: same_error output_changed
+m.both: same_error

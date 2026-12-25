@@ -604,6 +604,10 @@ pub struct SideRun {
     /// alone.
     #[serde(skip)]
     pub known_conditions: Vec<(String, bool)>,
+    /// How many of them the constructors of the inputs decided, before the
+    /// run of the entry.
+    #[serde(skip)]
+    pub built_conditions: usize,
     /// The run took no value given for something outside the analyzed
     /// code: its outcome follows from the inputs and the code alone.
     #[serde(skip)]

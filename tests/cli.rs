@@ -6706,6 +6706,71 @@ fn descriptors_are_read_through_their_protocol() {
     );
 }
 
+const FAILING_CONSTRUCTOR: &str = r#"
+class Report:
+    def __init__(self, rows):
+        self.count = len(rows)
+        self.kind = "daily"
+
+    def label(self):
+        return self.kind + "!"
+
+    def total(self):
+        return self.count
+"#;
+
+/// `"unfinished": true` gives what the rest of a constructor makes when one
+/// of its statements raises; without it the entry never runs.
+#[test]
+fn an_input_can_be_what_a_failing_constructor_makes() {
+    let after = FAILING_CONSTRUCTOR.replace("\"!\"", "\"?\"");
+    assert_ne!(after, FAILING_CONSTRUCTOR);
+    let repo = scenario_repo(FAILING_CONSTRUCTOR, &after);
+    let out = tempfile::tempdir().unwrap();
+    let schema: Value = serde_json::from_str(
+        &std::fs::read_to_string(root().join("docs/schema/scenario.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let schema = jsonschema::validator_for(&schema).unwrap();
+    let files: Vec<PathBuf> = [("label", false), ("label", true), ("total", true)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (method, unfinished))| {
+            let object =
+                serde_json::json!({"new": "m.Report", "args": {"rows": 2}, "unfinished": unfinished});
+            let spec = serde_json::json!({
+                "scenario_version": "0.1",
+                "id": format!("s{i}"),
+                "entry": format!("m.Report.{method}"),
+                "inputs": {"self": object},
+            });
+            assert!(schema.is_valid(&spec), "{spec}");
+            write_scenario(out.path(), &format!("s{i}.json"), &spec)
+        })
+        .collect();
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
+    let run = |i: usize| &r["scenario_runs"][i];
+    let repr = |i: usize, side: &str| run(i)[side]["result"]["repr"].as_str().map(str::to_owned);
+
+    assert_eq!(repr(0, "after"), None, "{}", run(0));
+    let why = run(0)["after"]["reason"].as_str().unwrap();
+    assert!(
+        why.contains("cannot be built") && why.contains("object of type 'int' has no len()"),
+        "{why}"
+    );
+    // The statement after the one that raised ran.
+    assert_eq!(repr(1, "before").as_deref(), Some("'daily!'"), "{}", run(1));
+    assert_eq!(repr(1, "after").as_deref(), Some("'daily?'"), "{}", run(1));
+    // The attribute that got no value is one from outside, not an error.
+    assert_eq!(
+        repr(2, "after").as_deref(),
+        Some("<external self.count>"),
+        "{}",
+        run(2)
+    );
+    assert_eq!(run(2)["result"]["comparison"], "SAME", "{}", run(2));
+}
+
 const OWN_HASH: &str = r#"
 from extlib import Base
 
@@ -13659,16 +13724,14 @@ fn a_dict_made_up_for_an_object_input_is_no_finding() {
     let split = entry("m.split");
     assert_eq!(split["counts"]["error_changed"], 0, "{split}");
     assert_eq!(split["counts"]["output_changed"], 0, "{split}");
+    // Such cases say nothing about a caller: left out next to settled ones.
     assert!(
-        split["cases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c["unknown_reason"]
-                .as_str()
-                .is_some_and(|r| r.contains("dict made up for an input"))),
+        split["notes"]
+            .to_string()
+            .contains("case(s) left out: they only show that the code does not take a value"),
         "{split}"
     );
+    assert!(split["counts"]["same"].as_u64().unwrap() > 0, "{split}");
     // A dict read only as a dict still shows the change.
     let scale = entry("m.scale");
     assert!(

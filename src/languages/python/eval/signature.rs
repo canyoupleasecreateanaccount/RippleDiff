@@ -1,7 +1,9 @@
 //! `inspect.signature` and `inspect.getfullargspec` of functions and
 //! classes of the analyzed code: parameter names, kinds and defaults come
-//! from the source; annotations are not evaluated (unknown).
+//! from the source; annotations that are plain names are evaluated, the
+//! others are values from outside, named by their text.
 
+use super::names::no_annotations;
 use super::*;
 use crate::languages::python::value::{EnumKind, EnumMember, Object, ObjectKind};
 use crate::languages::python::watch::Tracked;
@@ -41,6 +43,35 @@ pub(super) fn constant(full: &str) -> Option<Value> {
         "inspect._empty" | "inspect.Parameter.empty" | "inspect.Signature.empty"
     )
     .then(empty)
+}
+
+const NOT_EVALUATED: &str = "annotations are not evaluated";
+
+/// In the name of an annotation that is a value from outside.
+const ANNOTATIONS: &str = ".__annotations__['";
+
+/// Whether one of `l` and `r` is an annotation and the other surely
+/// something else: `inspect.Parameter.empty`, which says that there is none,
+/// or a class while the annotation is `X[...]` or `X | Y`.
+pub(super) fn annotation_and_other(l: &Value, r: &Value) -> bool {
+    let note = |v: &Value| {
+        matches!(v, Value::Object(o) if value::is_external(&o.class)
+            && value::placeholder_label(&o.class).contains(ANNOTATIONS)
+            && value::placeholder_label(&o.class).ends_with("']"))
+    };
+    let none = |v: &Value| matches!(v, Value::Class(c) if &**c == "inspect._empty");
+    // `Optional[int]` is no class, but `Union[int]` is `int`.
+    let made = |v: &Value| {
+        let Value::Object(o) = v else { return false };
+        let Some(Value::Tuple(kept)) = value::opaque_args(o) else {
+            return false;
+        };
+        matches!(&kept[..], [Value::Str(text)] if text.strip_prefix(value::IMPORT_DIGEST)
+            .is_some_and(|t| t.contains(['[', '|']) && (t.contains(',') || !t.contains("Union["))
+                && !t.starts_with(['"', '\'']) && !t.contains("[None]")))
+    };
+    let class = |v: &Value| matches!(v, Value::Class(_));
+    note(l) && (none(r) || made(l) && class(r)) || note(r) && (none(l) || made(r) && class(l))
 }
 
 fn empty() -> Value {
@@ -273,6 +304,12 @@ impl Interp<'_> {
         if name == "inspect.getfullargspec" {
             return self.full_arg_spec(v, params, depth);
         }
+        let of = self.signature_of(v);
+        let notes = match &of {
+            Some(f) => self.annotation_values(f, depth),
+            None => Vec::new(),
+        };
+        let note = |name: &str| notes.iter().find(|(n, _)| n == name).map(|(_, v)| v);
         let mut items = Vec::new();
         for (pname, k, default, annotated) in params {
             let obj = value::plain_object("inspect.Parameter");
@@ -289,10 +326,10 @@ impl Interp<'_> {
                     "the default is not a literal or a constant".into(),
                 ),
             }
-            if annotated.is_some() {
-                o.set_unknown("annotation", "annotations are not evaluated".into());
-            } else {
-                o.set("annotation", empty());
+            match (annotated, note(&pname)) {
+                (None, _) => o.set("annotation", empty()),
+                (_, Some(Some(v))) => o.set("annotation", v.clone()),
+                _ => o.set_unknown("annotation", NOT_EVALUATED.into()),
             }
             o.set("empty", empty());
             for (i, kname) in KINDS.iter().enumerate() {
@@ -304,9 +341,71 @@ impl Interp<'_> {
         if let Value::Object(o) = &sig {
             o.set("parameters", Value::dict(items));
             o.set("empty", empty());
-            o.set_unknown("return_annotation", "annotations are not evaluated".into());
+            match (&of, note("return")) {
+                (_, Some(Some(v))) => o.set("return_annotation", v.clone()),
+                (Some(_), None) => o.set("return_annotation", empty()),
+                _ => o.set_unknown("return_annotation", NOT_EVALUATED.into()),
+            }
         }
         Some(sig)
+    }
+
+    /// The function whose definition the signature of `v` is read from.
+    fn signature_of(&self, v: &Value) -> Option<String> {
+        match v {
+            Value::Func(f) => self.snap.function(&f.symbol).map(|_| f.symbol.clone()),
+            Value::Class(c) => {
+                let (init, _) = self.snap.enums().find_method(c, "__init__")?;
+                self.snap.function(&init).map(|_| init)
+            }
+            _ => None,
+        }
+    }
+
+    /// The annotations of the function `symbol` by the names of its
+    /// parameters and `return`, as `f.__annotations__` lists them. A name is
+    /// what the module has under it; another annotation is a value from
+    /// outside, the same while its text is.
+    fn annotation_values(&mut self, symbol: &str, depth: usize) -> Vec<(String, Val)> {
+        let Some((def, _, _)) = self.snap.function(symbol) else {
+            return Vec::new();
+        };
+        let module = self.snap.module_of(symbol).unwrap_or_default().to_owned();
+        let Some(parsed) = self.snap.parsed_module(&module) else {
+            return Vec::new();
+        };
+        let p = &def.parameters;
+        let given = p.posonlyargs.iter().chain(&p.args).chain(&p.kwonlyargs);
+        let rest = p.vararg.iter().chain(&p.kwarg).map(|p| p.as_ref());
+        let of_params = given.map(|p| &p.parameter).chain(rest);
+        let notes = of_params
+            .filter_map(|p| Some((p.name.id.as_str(), p.annotation.as_deref()?)))
+            .chain(def.returns.as_deref().map(|r| ("return", r)));
+        let as_text = no_annotations(parsed);
+        let mut out = Vec::new();
+        for (name, e) in notes {
+            let text = &parsed.text[e.range()];
+            let plain = matches!(e, Expr::Name(_) | Expr::Attribute(_)) && dotted(e).is_some();
+            let v = match e {
+                _ if as_text && plain => Some(Value::str(&dotted(e).unwrap_or_default().join("."))),
+                Expr::StringLiteral(s) if !as_text => Some(Value::str(s.value.to_str())),
+                Expr::NoneLiteral(_) if !as_text => Some(Value::None),
+                _ if plain && !as_text => {
+                    let reason = self.reason.clone();
+                    let mut frame = self.module_frame(&module, parsed);
+                    let v = self.eval(&mut frame, e, depth).ok().flatten();
+                    self.reason = reason;
+                    v.filter(|v| matches!(v, Value::Class(_) | Value::None))
+                }
+                _ => None,
+            };
+            let v = match v {
+                Some(v) => Some(v),
+                None => self.environment_name(&format!("{symbol}{ANNOTATIONS}{name}']"), text),
+            };
+            out.push((name.to_owned(), v));
+        }
+        out
     }
 
     fn full_arg_spec(&mut self, v: &Value, mut params: Vec<Param>, depth: usize) -> Val {

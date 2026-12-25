@@ -188,6 +188,28 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
+            "new"
+          ],
+          "properties": {
+            "new": {
+              "type": "string"
+            },
+            "args": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/value"
+              }
+            },
+            "unfinished": {
+              "type": "boolean",
+              "description": "Where a statement of the constructor raises or cannot be run, go on after it; an attribute that gets no value is a value from outside the analyzed code."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
             "decimal"
           ],
           "properties": {
@@ -220,6 +242,50 @@
               "type": "string",
               "description": "One character per byte, U+0000..U+00FF (Latin-1).",
               "pattern": "^[\\u0000-\\u00ff]*$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "set"
+          ],
+          "properties": {
+            "set": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/value"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "frozenset"
+          ],
+          "properties": {
+            "frozenset": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/value"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "int"
+          ],
+          "properties": {
+            "int": {
+              "type": "string",
+              "description": "An integer of any size.",
+              "pattern": "^-?\\d+$"
             }
           }
         },
@@ -283,7 +349,7 @@
           }
         }
       ],
-      "description": "JSON integers bind as Python int, numbers with a decimal point or exponent as float, strings as str, arrays as list, objects as dict with str keys; {\"tuple\": [...]} is a tuple, {\"dict\": [[key, value], ...]} a dict with any keys and {\"enum\": symbol} an Enum member. {\"object\": class, \"fields\": {...}} is an instance whose attributes are set directly (no __init__ runs). {\"decimal\": \"1.10\"}, {\"date\": \"YYYY-MM-DD\"}, {\"datetime\": \"YYYY-MM-DDTHH:MM:SS\"} and {\"timedelta\": {\"days\": ..., \"seconds\": ...}} are decimal.Decimal and datetime values."
+      "description": "JSON integers bind as Python int, numbers with a decimal point or exponent as float, strings as str, arrays as list, objects as dict with str keys; {\"tuple\": [...]} is a tuple, {\"dict\": [[key, value], ...]} a dict with any keys and {\"enum\": symbol} an Enum member. {\"object\": class, \"fields\": {...}} is an instance whose attributes are set directly (no __init__ runs); {\"new\": class, \"args\": {...}} is one its constructor builds. {\"decimal\": \"1.10\"}, {\"date\": \"YYYY-MM-DD\"}, {\"datetime\": \"YYYY-MM-DDTHH:MM:SS\"} and {\"timedelta\": {\"days\": ..., \"seconds\": ...}} are decimal.Decimal and datetime values."
     }
   }
 }

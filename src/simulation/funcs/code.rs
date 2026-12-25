@@ -224,6 +224,24 @@ pub(crate) fn reads_descriptions(snap: &PythonSnapshot) -> bool {
     })
 }
 
+/// The name `except E as e` binds.
+pub(super) fn handler_name(h: &ruff_python_ast::ExceptHandler) -> Option<&str> {
+    let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
+    h.name.as_ref().map(|n| n.as_str())
+}
+
+/// The name a pattern of a `case` binds itself (`x`, `*rest`, `**rest`).
+pub(super) fn pattern_name(p: &ruff_python_ast::Pattern) -> Option<&str> {
+    use ruff_python_ast::Pattern;
+    let name = match p {
+        Pattern::MatchAs(p) => p.name.as_ref(),
+        Pattern::MatchStar(p) => p.name.as_ref(),
+        Pattern::MatchMapping(p) => p.rest.as_ref(),
+        _ => None,
+    };
+    name.map(|n| n.as_str())
+}
+
 /// What code reads by name.
 #[derive(Default)]
 pub(super) struct Reads<'a> {
@@ -306,6 +324,16 @@ impl<'a> Reads<'a> {
 }
 
 impl<'a> Visitor<'a> for Reads<'a> {
+    fn visit_except_handler(&mut self, h: &'a ruff_python_ast::ExceptHandler) {
+        self.bound.extend(handler_name(h));
+        ruff_python_ast::visitor::walk_except_handler(self, h);
+    }
+
+    fn visit_pattern(&mut self, p: &'a ruff_python_ast::Pattern) {
+        self.bound.extend(pattern_name(p));
+        ruff_python_ast::visitor::walk_pattern(self, p);
+    }
+
     fn visit_expr(&mut self, e: &'a Expr) {
         match e {
             Expr::Attribute(_) => {
@@ -565,9 +593,8 @@ impl<'c> Cx<'c> {
                 visit_at(&parsed.ast.body, range, &mut reads);
                 if let Err(full) = self.check_reads(env, module, &reads, true, todo) {
                     if self.cause.is_none() {
-                        self.cause = Some(Cause::Other(format!(
-                            "what the import makes of {symbol} reads {full}, which may differ"
-                        )));
+                        let who = format!("what the import makes of {symbol}");
+                        self.cause = Some(self.read_cause(&who, &full));
                     }
                     return false;
                 }
@@ -660,9 +687,8 @@ impl<'c> Cx<'c> {
                 self.dynamic |= reads.dynamic;
                 self.members_read(env, class, module, &reads);
                 if let Err(full) = self.check_reads(env, module, &reads, false, todo) {
-                    self.cause = Some(Cause::Other(format!(
-                        "the body of {class} reads {full}, which may differ"
-                    )));
+                    let who = format!("the body of {class}");
+                    self.cause = Some(self.read_cause(&who, &full));
                     return false;
                 }
                 bound.extend(match s {
@@ -775,6 +801,59 @@ impl<'c> Cx<'c> {
             }
         }
         true
+    }
+
+    /// What leaves it open whether the import sets the same attributes of
+    /// `class` (see [`Self::same_import_changes`]).
+    pub(super) fn import_change(&self, class: &str) -> Cause {
+        let from = format!("{class}.");
+        let of = |e: &'_ enums::EnumIndex| -> BTreeMap<String, String> {
+            e.class_changed
+                .range(from.clone()..)
+                .take_while(|(k, _)| k.starts_with(&from))
+                .filter(|(k, _)| !k.ends_with(".__doc__"))
+                .map(|(k, c)| (k.clone(), c.digest.clone()))
+                .collect()
+        };
+        let (b, a) = (of(self.before.enums()), of(self.after.enums()));
+        let one_sided = b
+            .keys()
+            .find(|k| !a.contains_key(*k))
+            .or_else(|| a.keys().find(|k| !b.contains_key(*k)));
+        if let Some(name) = one_sided {
+            return Cause::Changed(format!("the import-time code that sets {name}"));
+        }
+        let code = b
+            .iter()
+            .filter(|(k, digest)| a.get(*k) != Some(*digest))
+            .find_map(|(k, _)| super::import_runs::changed(self.before, self.after, k));
+        match code {
+            Some(code) => Cause::Changed(code),
+            None => Cause::Other(super::altered(class)),
+        }
+    }
+
+    /// What leaves it open whether code (`who`) that reads the name `full`
+    /// of a module is the same.
+    pub(super) fn read_cause(&self, who: &str, full: &str) -> Cause {
+        let value = |env: &dyn SimEnv| {
+            let text = super::module_expr_text(env, full)?;
+            crate::languages::python::nesting::parse_expression(&text)
+        };
+        let written = value(self.before)
+            .zip(value(self.after))
+            .is_some_and(|(b, a)| {
+                use ruff_python_ast::comparable::ComparableExpr;
+                ComparableExpr::from(b.expr()) != ComparableExpr::from(a.expr())
+            });
+        let constant = |env: &dyn SimEnv| env.enums().constant(full);
+        let differ = constant(self.before)
+            .zip(constant(self.after))
+            .is_some_and(|(b, a)| !b.same(&a) && !super::holds_code(&b) && !super::holds_code(&a));
+        match written || differ {
+            true => Cause::Changed(full.to_owned()),
+            false => Cause::Other(format!("{who} reads {full}, which may differ")),
+        }
     }
 
     /// Whether the classes of the analyzed code that the parameters of

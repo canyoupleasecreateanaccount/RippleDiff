@@ -47,6 +47,7 @@ mod re_calls;
 mod rebinding;
 mod signature;
 mod stdlib;
+pub mod unfinished;
 pub use re_calls::RE_CALLS;
 pub use stdlib::{COLLECTION_CALLS, PURE_STDLIB_CALLS};
 
@@ -102,8 +103,13 @@ pub struct SharedLookups {
     /// Whether objects of a class have their own value of an attribute the
     /// class gives one too, by class and attribute (see `class_constant`).
     own_values: RwLock<HashMap<String, bool>>,
+    /// The attributes the constructors of a class set, by class (see
+    /// `unfinished`).
+    set_by_constructor: RwLock<HashMap<String, std::sync::Arc<Vec<String>>>>,
     /// See `simulation::funcs::import_runs::digest`.
     pub import_runs: RwLock<HashMap<String, Option<u64>>>,
+    /// See `simulation::funcs::import_runs::changed`.
+    pub import_changes: RwLock<HashMap<String, Option<String>>>,
 }
 
 /// The constant the class named `label` gives its objects for `name`.
@@ -468,6 +474,10 @@ pub struct RunResult {
     pub assumed_at: Option<usize>,
     /// Function symbol -> blocked in at least one invocation.
     pub entered: BTreeMap<String, bool>,
+    /// The same for the functions the constructors of `{"new": ...}` inputs
+    /// entered before the run, and the number of cells they recorded.
+    pub built_entered: BTreeMap<String, bool>,
+    pub built_cells: usize,
     pub notes: std::collections::BTreeSet<String>,
     /// Functions whose call produced an unknown result: a stub for one of
     /// them lets the run go on.
@@ -809,6 +819,8 @@ pub struct Interp<'s> {
     importing: u32,
     /// How many `try` bodies are open in the run and in each import it does.
     guards: Vec<u32>,
+    /// The object whose constructor goes on after what fails in it.
+    building: Option<unfinished::Building>,
     /// Names being looked up through the modules they are imported from
     /// (`find_name`).
     finding: Vec<String>,
@@ -3225,6 +3237,7 @@ impl<'s> Interp<'s> {
             import_bound: HashMap::default(),
             importing: 0,
             guards: vec![0],
+            building: None,
             finding: Vec::new(),
             unconditional: Default::default(),
             read_slots: HashMap::default(),
@@ -3280,10 +3293,13 @@ impl<'s> Interp<'s> {
                 // `C.__init__` gets the object as the call `C(...)` makes
                 // it, not one that a constructor filled before.
                 let blank = ready.is_empty() && self.snap.enums().starts_blank(&n.class, entry);
-                let made = if blank {
-                    self.object_new(&n.class, Vec::new(), Vec::new())
-                } else {
-                    self.construct(&n.class, positional, kwargs, 0)
+                let on = (n.unfinished && !blank)
+                    .then(|| self.construct_on(&n.class, &name, positional.clone(), kwargs.clone()))
+                    .flatten();
+                let made = match on {
+                    Some(made) => made,
+                    None if blank => self.object_new(&n.class, Vec::new(), Vec::new()),
+                    None => self.construct(&n.class, positional, kwargs, 0),
                 };
                 match made {
                     Ok(obj) => {
@@ -3312,6 +3328,8 @@ impl<'s> Interp<'s> {
                 ready.push((name, v, prov, reason));
             }
         }
+        let built_cells = self.cells.len();
+        let built_entered = std::mem::take(&mut self.entered);
         let result = match failed {
             Some(r) => r,
             None => match self.enclosing_scope(entry) {
@@ -3460,6 +3478,8 @@ impl<'s> Interp<'s> {
             stub_calls: self.stub_calls,
             assumed_at: self.assumed_at,
             entered: self.entered,
+            built_entered,
+            built_cells,
             notes: self.notes,
             unknown_calls: self.unknown_calls,
             questions: self.answered,
@@ -3699,7 +3719,9 @@ impl<'s> Interp<'s> {
     ) -> Val {
         let shown = format!("{}{suffix}", value::placeholder_label(&o.class));
         // `anyio.to_thread.run_sync(func, *args)` through the module.
-        if let Some(r) = thread_call(&shown, args, kwargs) {
+        if let Some(r) =
+            thread_call(&shown, args, kwargs).or_else(|| cached_function(&shown, args, kwargs))
+        {
             return Some(r);
         }
         let name = format!("{}{suffix}", value::question_label(o));
@@ -6296,7 +6318,7 @@ impl<'s> Interp<'s> {
             return Flow::Value(Value::Bool(op == ast::CmpOp::Eq));
         }
         // Two classes from outside with different names.
-        if value::distinct_names(l, r, false) {
+        if value::distinct_names(l, r, false) || signature::annotation_and_other(l, r) {
             match op {
                 ast::CmpOp::Is | ast::CmpOp::Eq => return Flow::Value(Value::Bool(false)),
                 ast::CmpOp::IsNot | ast::CmpOp::NotEq => return Flow::Value(Value::Bool(true)),
@@ -8510,7 +8532,12 @@ impl<'s> Interp<'s> {
             return self.run_generator(symbol, frame, def, depth);
         }
         let outer_depth = std::mem::replace(&mut self.depth_now, depth);
-        let ctl = self.block(&mut frame, &def.body, depth);
+        let me = def.parameters.iter().next().map(|p| p.name().as_str());
+        let ctl = if self.builds(&frame, me) {
+            self.block_on(&mut frame, &def.body, depth)
+        } else {
+            self.block(&mut frame, &def.body, depth)
+        };
         self.depth_now = outer_depth;
         let out = match ctl {
             Err(e) => Err(e),
@@ -17679,14 +17706,22 @@ impl<'s> Interp<'s> {
             {
                 return Ok(Some(Some(Value::Bool(true))));
             }
+            if let Value::Class(c) = &v {
+                let is: Vec<_> = outside.iter().map(|n| self.class_is(c, n)).collect();
+                if is.contains(&Some(Some(true))) {
+                    return Ok(Some(Some(Value::Bool(true))));
+                }
+                let mut is = is.into_iter();
+                outside.retain(|_| is.next() != Some(Some(Some(false))));
+            }
             // The types of functions, generators and the like.
             if outside.iter().any(|c| types_member(c, &v) == Some(true)) {
                 return Ok(Some(Some(Value::Bool(true))));
             }
             outside.retain(|c| types_member(c, &v).is_none());
-            if !names.is_empty() {
+            if !names.is_empty() || outside.is_empty() {
                 match self.is_instance(v.clone(), names, Vec::new())? {
-                    Some(Some(Value::Bool(false))) => {}
+                    Some(Some(Value::Bool(false))) if !outside.is_empty() => {}
                     r => return Ok(r),
                 }
             }
@@ -17804,6 +17839,19 @@ impl<'s> Interp<'s> {
             v => v.type_name().to_owned(),
         };
         for n in &names {
+            if let Value::Class(c) = &v
+                && let Some(is) = self.class_is(c, n)
+            {
+                match is {
+                    Some(true) => return Ok(Some(Some(Value::Bool(true)))),
+                    Some(false) => continue,
+                    None => {
+                        return Ok(Some(self.unknown(format!(
+                            "isinstance() of the class {c} against {n} is not known"
+                        ))));
+                    }
+                }
+            }
             if !self.snap.enums().registered.is_empty() && self.registered_as(&of, n, 0) {
                 any = true;
                 break;
@@ -17912,6 +17960,48 @@ impl<'s> Interp<'s> {
             }
         }
         Ok(Some(Some(Value::Bool(any))))
+    }
+
+    /// Whether the class `c` is an instance of `n`, which its metaclass
+    /// tells; `None` when `n` is no metaclass, `Some(None)` when that is not
+    /// known.
+    fn class_is(&self, c: &str, n: &str) -> Option<Option<bool>> {
+        let enums = self.snap.enums();
+        let c = c.strip_prefix(value::EXCEPTION_PREFIX).unwrap_or(c);
+        if matches!(n, "type" | "object") {
+            // `typing.List` and the like are no classes.
+            return Some((!c.starts_with("typing.")).then_some(true));
+        }
+        let of_abc = n == "abc.ABCMeta";
+        let of_enum = matches!(n, "enum.EnumMeta" | "enum.EnumType");
+        if !of_abc && !of_enum && enums.record_def(n).is_none() && !enums.classes.contains_key(n) {
+            return None;
+        }
+        if enums.classes.contains_key(c) {
+            return Some(Some(of_enum));
+        }
+        let Some(rec) = enums.record_def(c) else {
+            return Some((is_builtin_class(c) || of_enum).then_some(false));
+        };
+        if let Some(meta) = rec.metaclass.as_deref() {
+            // A metaclass is built on one of these, which know nothing of `n`.
+            let ends = ["type", "abc.ABCMeta", "enum.EnumMeta", "enum.EnumType"];
+            let known = || {
+                let of = self.outside_base(meta);
+                of.is_none_or(|b| b != n && ends.contains(&b.as_str()))
+                    .then_some(false)
+            };
+            return Some(self.is_subclass(meta, n).or_else(known));
+        }
+        if self.outside_base(c).is_some() {
+            return Some(None);
+        }
+        if of_abc {
+            let line = std::iter::once(c).chain(rec.bases.iter().map(String::as_str));
+            let abc = line.filter_map(|b| enums.record_def(b)).any(|r| r.abc);
+            return Some(Some(abc));
+        }
+        Some(Some(false))
     }
 
     /// The text of a numpy-style index (`:, 0`, `..., None`): `None` when a
@@ -22980,6 +23070,11 @@ impl<'s> Interp<'s> {
             {
                 return self.dispatcher(maker, func.clone(), depth);
             }
+            Some(maker @ ("functools.lru_cache" | "functools.cache"))
+                if let Some(cached) = cached_function(maker, &args, &kwargs) =>
+            {
+                return Ok(Some(cached));
+            }
             Some("functools.partial") => {
                 let mut it = args.into_iter();
                 let func = it.next().flatten();
@@ -25479,8 +25574,40 @@ pub fn stdlib_construct(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
     }
 }
 
-/// Standard-library calls that read the containers they are given and do
-/// not change them (`subprocess.run(cmd)`, `random.choice(items)`).
+/// `functools.cache(f)` and `functools.lru_cache(...)(f)`: calls give what
+/// calls of `f` give, as with the decorator.
+fn cached_function(callee: &str, args: &[Val], kwargs: &[(String, Val)]) -> Option<Value> {
+    // `lru_cache()` gives a decorator, `lru_cache(f)` and `cache(f)` the
+    // cached function.
+    let decorator = || {
+        let (made, n) = callee.rsplit_once(")#")?;
+        (made.starts_with("functools.lru_cache(") && n.bytes().all(|b| b.is_ascii_digit()))
+            .then_some(())
+    };
+    let ([Some(Value::Func(f))], []) = (args, kwargs) else {
+        return None;
+    };
+    if !matches!(callee, "functools.lru_cache" | "functools.cache") {
+        decorator()?;
+    }
+    if f.symbol.starts_with("<builtin>.") {
+        return None;
+    }
+    let cached = value::FuncVal {
+        symbol: f.symbol.clone(),
+        captured: f.captured.clone(),
+        bound: f.bound.clone(),
+        raw: f.raw,
+        lambda: f.lambda.clone(),
+        partial: f.partial.clone(),
+        partial_kwargs: f.partial_kwargs.clone(),
+        attrs: Default::default(),
+    };
+    // `cache_clear`, `cache_info`, and what `f` has.
+    cached.set_attr(value::FUNC_ATTRS_UNKNOWN, Value::None);
+    Some(Value::Func(std::rc::Rc::new(cached)))
+}
+
 /// `asyncio.to_thread(func, *args, **kwargs)`, `anyio.to_thread.run_sync(
 /// func, *args)` and `run_in_threadpool(func, *args, **kwargs)`: an
 /// awaitable that calls `func` when awaited. `None` for other calls, for a

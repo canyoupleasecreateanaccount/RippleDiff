@@ -1522,7 +1522,9 @@ impl Runner<'_, '_> {
                             self.no_function(&p.path) || self.function_at(&p.path).is_some()
                         }
                 };
-                if places.is_empty() || !places.iter().all(told) {
+                // By convention `self` and `cls` are no functions.
+                let an_object = matches!(&t.of.path[..], [me] if me == "self" || me == "cls");
+                if places.is_empty() && !an_object || !places.iter().all(told) {
                     loose.insert(attr.clone());
                 }
             }

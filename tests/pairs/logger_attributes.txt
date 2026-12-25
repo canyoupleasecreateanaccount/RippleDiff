@@ -112,7 +112,7 @@ class Has:
 === expect
 k.trace: output_changed
 k.Log.success: output_changed
-k.a: same output_changed
+k.a: output_changed
 k.b: output_changed
 k.c: output_changed
 k.d: output_changed

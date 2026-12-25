@@ -181,6 +181,7 @@ const TEXTS: &[(&str, &[&str])] = &[
         &[
             "'*' object has no attribute '*'",
             "type object '*' has no attribute '*'",
+            "module '*' has no attribute '*'",
             "'*' object has no attribute '*' and no __dict__ for setting new attributes",
         ],
     ),

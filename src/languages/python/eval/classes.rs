@@ -493,6 +493,10 @@ impl<'s> Interp<'s> {
                 return Ok(Some(why));
             }
         }
+        if let Some(why) = self.metaclass_hooks(class, depth)? {
+            return Ok(Some(why));
+        }
+        let mut value = me.clone();
         if rec.runs_decorators {
             let Some(def) = def else {
                 return Ok(Some("its decorators are not followed".into()));
@@ -511,12 +515,20 @@ impl<'s> Interp<'s> {
                     continue;
                 }
                 let name = name.unwrap_or_default();
-                let made = self.decorate_in_frame(&mut frame, &d.expression, me.clone(), depth)?;
+                let made =
+                    self.decorate_in_frame(&mut frame, &d.expression, value.clone(), depth)?;
                 match made {
-                    Some(Value::Class(c)) if &*c == class => {}
-                    Some(_) => {
-                        return Ok(Some(format!("class decorator @{name} gives another value")));
+                    // What a decorator from outside gives is taken to be the
+                    // class, as it is for functions.
+                    Some(Value::Object(o))
+                        if value::is_external(&o.class)
+                            && self.outside_head(&mut frame, head, &name, depth)? =>
+                    {
+                        self.notes.insert(format!(
+                            "class decorator @{name} is outside the analyzed code: {class} is taken as written, without what the decorator adds"
+                        ));
                     }
+                    Some(v) => value = v,
                     None => {
                         let why = self
                             .reason
@@ -526,6 +538,9 @@ impl<'s> Interp<'s> {
                     }
                 }
             }
+        }
+        if !matches!(&value, Value::Class(c) if &**c == class) {
+            self.class_values.insert(class.to_owned(), value);
         }
         let Some(updates) = snap.enums().class_updates.get(class) else {
             return Ok(None);
@@ -543,6 +558,34 @@ impl<'s> Interp<'s> {
             return Ok(Some(format!("changing it at import time: {why}")));
         }
         Ok(None)
+    }
+
+    /// Whether the decorator `head`, which resolves to `name`, is no code of
+    /// the analyzed modules: a method `App.command` has from outside them.
+    fn outside_head(
+        &mut self,
+        f: &mut Frame<'s>,
+        head: &Expr,
+        name: &str,
+        depth: usize,
+    ) -> R<bool> {
+        let index = self.snap.enums();
+        if self.snap.function(name).is_some() || index.record_def(name).is_some() {
+            return Ok(false);
+        }
+        let given = self.eval(f, head, depth)?;
+        Ok(matches!(given, Some(Value::Object(o)) if value::is_external(&o.class)))
+    }
+
+    /// What the name of the class `full` holds when its decorators gave
+    /// something else.
+    pub(super) fn decorated_class(&mut self, full: &str) -> Option<Value> {
+        let rec = self.snap.enums().record_def(full)?;
+        if !rec.runs_decorators || rec.kept_by_decorators {
+            return None;
+        }
+        self.ready_class(full);
+        self.class_values.get(full).cloned()
     }
 
     /// `Base.__init_subclass__` for the new class `me` written `def`: why it
@@ -576,6 +619,82 @@ impl<'s> Interp<'s> {
                     .unwrap_or_else(|| "it did not finish".into())
             ))),
         }
+    }
+
+    /// What the metaclass of the new class `class` does in its `__new__` and
+    /// `__init__`: why one of them did not finish.
+    pub(super) fn metaclass_hooks(&mut self, class: &str, depth: usize) -> R<Option<String>> {
+        let hooks = self.snap.enums().metaclass_hooks(class);
+        if hooks.is_empty() {
+            return Ok(None);
+        }
+        let me = Value::Class(class.into());
+        let rec = self.snap.enums().record_def(class);
+        let meta = rec.and_then(|r| r.metaclass.clone()).unwrap_or_default();
+        let name = Value::str(class.rsplit('.').next().unwrap_or(class));
+        // The bases when they are known, and not what the body holds: the
+        // code asks for neither in most cases.
+        let bases = self.direct_bases(class).map(|b| {
+            Value::tuple(
+                b.iter()
+                    .filter(|b| *b != "object")
+                    .map(|b| Value::Class(b.as_str().into()))
+                    .collect(),
+            )
+        });
+        for symbol in hooks {
+            let makes = symbol.ends_with(".__new__");
+            let first = match makes {
+                true => Value::Class(meta.as_str().into()),
+                false => me.clone(),
+            };
+            self.making.push((class.to_owned(), bases.clone()));
+            let args = vec![Some(first), Some(name.clone()), bases.clone(), None];
+            let done = self.invoke(
+                &symbol,
+                Binding::Call {
+                    args,
+                    kwargs: Vec::new(),
+                },
+                depth + 1,
+            );
+            self.making.pop();
+            match done? {
+                Some(Value::Class(c)) if makes && &*c == class => {}
+                Some(_) if makes => {
+                    return Ok(Some(format!("{symbol} gives another class")));
+                }
+                Some(_) => {}
+                None => {
+                    let why = self.reason.clone();
+                    return Ok(Some(format!(
+                        "{symbol}: {}",
+                        why.unwrap_or_else(|| "it did not finish".into())
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// `type.__new__(mcs, name, bases, names)` while a metaclass makes a
+    /// class: that class, when it is given what the class statement says.
+    pub(super) fn made_by_type(&mut self, args: &[Val], kwargs: &[(String, Val)]) -> Option<Val> {
+        let (class, bases) = self.making.last()?.clone();
+        let own = class.rsplit('.').next().unwrap_or(&class).to_owned();
+        let same = matches!(args.get(1), Some(Some(v)) if super::as_str(v) == Some(&own))
+            && match (args.get(2), &bases) {
+                (Some(Some(Value::Tuple(given))), Some(Value::Tuple(said))) => {
+                    Rc::ptr_eq(given, said)
+                }
+                (Some(None), None) => true,
+                _ => false,
+            };
+        Some(if same && args.len() == 4 && kwargs.is_empty() {
+            Some(Value::Class(class.into()))
+        } else {
+            self.unknown("a metaclass that gives a class another name or other base classes")
+        })
     }
 
     /// Why instances of `class` are not modeled: a decorator of the class or
@@ -980,6 +1099,40 @@ impl<'s> Interp<'s> {
             self.class_parts.insert(full, v.clone());
         }
         Ok(made)
+    }
+
+    /// The attributes of `v` that the name `n` from outside the analyzed
+    /// code may stand for, when they are known and few: those that begin and
+    /// end as its text does.
+    pub(super) fn named_by(&self, v: &Value, n: &Value) -> Option<Vec<String>> {
+        const MOST: usize = 12;
+        let class = match v {
+            Value::Class(c) => c,
+            Value::Object(o) if !value::is_placeholder(&o.class) => o.class.as_str(),
+            _ => return None,
+        };
+        if self.class_has(class, "__getattr__") {
+            return None;
+        }
+        let parts = match n {
+            Value::Object(o) => self.text_parts.get(&o.class),
+            _ => None,
+        };
+        let end = |p: Option<&Value>| match p {
+            Some(Value::Str(s)) => s.to_string(),
+            _ => String::new(),
+        };
+        let first = end(parts.and_then(|p| p.first()));
+        let last = end(parts.and_then(|p| p.last()));
+        let names: Vec<String> = (self.names_of(v)?.into_iter())
+            .filter(|name| {
+                name.len() >= first.len() + last.len()
+                    && name.starts_with(&first)
+                    && name.ends_with(&last)
+                    && (!name.starts_with("__") || first.starts_with("__"))
+            })
+            .collect();
+        (names.len() <= MOST).then_some(names)
     }
 
     /// `dir(v)` of a class of the analyzed code or an object of one: sorted

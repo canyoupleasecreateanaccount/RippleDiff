@@ -1,0 +1,326 @@
+What functions that stop before finishing may have written.
+=== base m.py
+import asyncio
+import httpx
+from dataclasses import dataclass
+
+
+def limit():
+    return 1
+
+
+STATE = []
+COUNT = 0
+OTHER = 5
+
+
+@dataclass
+class Rec:
+    a: object
+    b: object = None
+
+
+class Plain:
+    def __init__(self, a):
+        self.a = a
+        a.marked = 7
+
+
+def stop():
+    return eval("1")
+
+
+def outside_given(x):
+    if stop():
+        httpx.post(x)
+        x.send(1)
+
+
+def outside_written(x):
+    if stop():
+        x.kind = 5
+
+
+def outside_written_deep(x):
+    if stop():
+        Plain(x)
+
+
+def outside_item(x):
+    if stop():
+        x.items["a"] = 5
+
+
+def sets_global():
+    global COUNT
+    if stop():
+        COUNT = 7
+
+
+def sets_global_deep():
+    if stop():
+        sets_global()
+
+
+def adds_state():
+    if stop():
+        STATE.append(1)
+
+
+def keeps(xs):
+    if stop():
+        return Rec(xs)
+
+
+def keeps_and_adds(xs):
+    if stop():
+        r = Rec(xs)
+        r.a.append(1)
+
+
+async def later(xs):
+    if stop():
+        await asyncio.sleep(0)
+        return len(xs)
+
+
+async def later_adds(xs):
+    if stop():
+        await asyncio.sleep(0)
+        xs.append(1)
+
+
+def t1():
+    o = httpx.get("a")
+    outside_given(o)
+    return o.kind, limit()
+
+
+def t2():
+    o = httpx.get("a")
+    outside_written(o)
+    return o.kind, limit()
+
+
+def t3():
+    o = httpx.get("a")
+    outside_written_deep(o)
+    return o.marked, limit()
+
+
+def t4():
+    o = httpx.get("a")
+    outside_item(o)
+    return o.items["a"], limit()
+
+
+def t5():
+    sets_global()
+    return OTHER, limit()
+
+
+def t6():
+    sets_global()
+    return COUNT, limit()
+
+
+def t7():
+    sets_global_deep()
+    return COUNT, limit()
+
+
+def t8():
+    adds_state()
+    return STATE, limit()
+
+
+def t9():
+    xs = [1]
+    keeps(xs)
+    return xs, limit()
+
+
+def t10():
+    xs = [1]
+    keeps_and_adds(xs)
+    return xs, limit()
+
+
+async def t11():
+    xs = [1]
+    await later(xs)
+    return xs, limit()
+
+
+async def t12():
+    xs = [1]
+    await later_adds(xs)
+    return xs, limit()
+=== head m.py
+import asyncio
+import httpx
+from dataclasses import dataclass
+
+
+def limit():
+    return 2
+
+
+STATE = []
+COUNT = 0
+OTHER = 5
+
+
+@dataclass
+class Rec:
+    a: object
+    b: object = None
+
+
+class Plain:
+    def __init__(self, a):
+        self.a = a
+        a.marked = 7
+
+
+def stop():
+    return eval("1")
+
+
+def outside_given(x):
+    if stop():
+        httpx.post(x)
+        x.send(1)
+
+
+def outside_written(x):
+    if stop():
+        x.kind = 5
+
+
+def outside_written_deep(x):
+    if stop():
+        Plain(x)
+
+
+def outside_item(x):
+    if stop():
+        x.items["a"] = 5
+
+
+def sets_global():
+    global COUNT
+    if stop():
+        COUNT = 7
+
+
+def sets_global_deep():
+    if stop():
+        sets_global()
+
+
+def adds_state():
+    if stop():
+        STATE.append(1)
+
+
+def keeps(xs):
+    if stop():
+        return Rec(xs)
+
+
+def keeps_and_adds(xs):
+    if stop():
+        r = Rec(xs)
+        r.a.append(1)
+
+
+async def later(xs):
+    if stop():
+        await asyncio.sleep(0)
+        return len(xs)
+
+
+async def later_adds(xs):
+    if stop():
+        await asyncio.sleep(0)
+        xs.append(1)
+
+
+def t1():
+    o = httpx.get("a")
+    outside_given(o)
+    return o.kind, limit()
+
+
+def t2():
+    o = httpx.get("a")
+    outside_written(o)
+    return o.kind, limit()
+
+
+def t3():
+    o = httpx.get("a")
+    outside_written_deep(o)
+    return o.marked, limit()
+
+
+def t4():
+    o = httpx.get("a")
+    outside_item(o)
+    return o.items["a"], limit()
+
+
+def t5():
+    sets_global()
+    return OTHER, limit()
+
+
+def t6():
+    sets_global()
+    return COUNT, limit()
+
+
+def t7():
+    sets_global_deep()
+    return COUNT, limit()
+
+
+def t8():
+    adds_state()
+    return STATE, limit()
+
+
+def t9():
+    xs = [1]
+    keeps(xs)
+    return xs, limit()
+
+
+def t10():
+    xs = [1]
+    keeps_and_adds(xs)
+    return xs, limit()
+
+
+async def t11():
+    xs = [1]
+    await later(xs)
+    return xs, limit()
+
+
+async def t12():
+    xs = [1]
+    await later_adds(xs)
+    return xs, limit()
+=== expect
+m.t1: output_changed
+m.t2: output_changed unknown
+m.t3: output_changed unknown
+m.t4: output_changed unknown
+m.t5: output_changed
+m.t6: output_changed unknown
+m.t7: output_changed unknown
+m.t8: output_changed unknown
+m.t9: output_changed
+m.t10: output_changed unknown

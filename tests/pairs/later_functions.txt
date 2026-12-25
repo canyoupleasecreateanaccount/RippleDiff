@@ -1,0 +1,297 @@
+Closures and lambdas that read names their function binds later.
+=== base m.py
+import tk
+
+
+def limit():
+    return 1
+
+
+def gui():
+    root = tk.Tk()
+
+    def mk(text, cmd):
+        b = tk.Button(root, text=text, command=cmd)
+        return b
+
+    btn = mk("Sign", lambda: click())
+    plain = mk("x", later)
+
+    def opened(x: int):
+        limit()
+        btn.text = x
+        return btn
+
+    def reads(x: int):
+        return btn.mode, x + limit()
+
+    def click():
+        return btn.mode
+
+    def second():
+        return click, limit()
+
+    root.bind(opened, click, reads, second)
+    return root
+
+
+def later():
+    return 1
+
+
+def gui2():
+    root = tk.Tk()
+
+    def mk(text, cmd):
+        b = tk.Button(root, text=text, command=cmd)
+        return b
+
+    btn = mk("Sign", lambda: click())
+
+    def opened(x: int):
+        return btn, mk
+
+    def click():
+        limit()
+        return btn.mode
+
+    root.bind(opened, click)
+    return root
+
+
+def gui3():
+    root = tk.Tk()
+    btn = tk.Button(root, command=lambda: click())
+
+    def opened(x: int):
+        limit()
+        return btn
+
+    def click():
+        return other(btn.mode)
+
+    def other(x):
+        return x + state
+
+    state = 5
+    root.bind(opened, click)
+    return root
+
+
+def gui4():
+    root = tk.Tk()
+    btn = tk.Button(root, command=lambda: click())
+
+    def opened(x: int):
+        limit()
+        return btn
+
+    def click():
+        return other(btn.mode)
+
+    def other(x):
+        return click, x
+
+    root.bind(opened, click)
+    return root
+
+
+def gui5():
+    import tkinter as ttk
+    from helpers import warn
+    root = tk.Tk()
+    btn = tk.Button(root, command=lambda: click())
+
+    def opened(x: int):
+        limit()
+        return btn
+
+    def click():
+        return ttk.END, warn(btn.mode)
+
+    root.bind(opened, click)
+    return root
+
+
+def gui6():
+    root = tk.Tk()
+    btn = tk.Button(root, command=lambda: click())
+
+    def opened(x: int):
+        limit()
+        return btn
+
+    def click():
+        return limit()
+
+    root.bind(opened, click)
+    return root
+
+
+def gui7():
+    root = tk.Tk()
+    btn = tk.Button(root, command=lambda: click())
+
+    def opened(x: int):
+        return btn, limit
+
+    def click():
+        return e
+
+    try:
+        root.bind(opened, click)
+    except ValueError as e:
+        return root
+=== head m.py
+import tk
+
+
+def limit():
+    return 2
+
+
+def gui():
+    root = tk.Tk()
+
+    def mk(text, cmd):
+        b = tk.Button(root, text=text, command=cmd)
+        return b
+
+    btn = mk("Sign", lambda: click())
+    plain = mk("x", later)
+
+    def opened(x: int):
+        limit()
+        btn.text = x
+        return btn
+
+    def reads(x: int):
+        return btn.mode, x + limit()
+
+    def click():
+        return btn.mode
+
+    def second():
+        return click, limit()
+
+    root.bind(opened, click, reads, second)
+    return root
+
+
+def later():
+    return 1
+
+
+def gui2():
+    root = tk.Tk()
+
+    def mk(text, cmd):
+        b = tk.Button(root, text=text, command=cmd)
+        return b
+
+    btn = mk("Sign", lambda: click())
+
+    def opened(x: int):
+        return btn, mk
+
+    def click():
+        limit()
+        return btn.mode
+
+    root.bind(opened, click)
+    return root
+
+
+def gui3():
+    root = tk.Tk()
+    btn = tk.Button(root, command=lambda: click())
+
+    def opened(x: int):
+        limit()
+        return btn
+
+    def click():
+        return other(btn.mode)
+
+    def other(x):
+        return x + state
+
+    state = 5
+    root.bind(opened, click)
+    return root
+
+
+def gui4():
+    root = tk.Tk()
+    btn = tk.Button(root, command=lambda: click())
+
+    def opened(x: int):
+        limit()
+        return btn
+
+    def click():
+        return other(btn.mode)
+
+    def other(x):
+        return click, x
+
+    root.bind(opened, click)
+    return root
+
+
+def gui5():
+    import tkinter as ttk
+    from helpers import warn
+    root = tk.Tk()
+    btn = tk.Button(root, command=lambda: click())
+
+    def opened(x: int):
+        limit()
+        return btn
+
+    def click():
+        return ttk.END, warn(btn.mode)
+
+    root.bind(opened, click)
+    return root
+
+
+def gui6():
+    root = tk.Tk()
+    btn = tk.Button(root, command=lambda: click())
+
+    def opened(x: int):
+        limit()
+        return btn
+
+    def click():
+        return limit()
+
+    root.bind(opened, click)
+    return root
+
+
+def gui7():
+    root = tk.Tk()
+    btn = tk.Button(root, command=lambda: click())
+
+    def opened(x: int):
+        return btn, limit
+
+    def click():
+        return e
+
+    try:
+        root.bind(opened, click)
+    except ValueError as e:
+        return root
+=== expect
+m.gui.opened: same
+m.gui.reads: output_changed
+m.gui.second: output_changed
+m.gui2: outside_changed
+m.gui3.opened: unknown
+m.gui4.opened: same
+m.gui5.opened: same
+m.gui6.opened: outside_changed
+m.gui6: outside_changed

@@ -36,6 +36,14 @@ pub struct MutationDetail {
     /// in them may change (`self.items.append(x)`, `self.d[k] = v`,
     /// `helper(self.cache)`).
     pub held: BTreeMap<String, BTreeSet<String>>,
+    /// Those of all these that code of the analyzed repository may change
+    /// itself. The others are only given to outside code, or have methods
+    /// called that are outside when the object is: a value from outside is
+    /// taken not to change by that.
+    pub written: BTreeSet<String>,
+    /// The attributes among `held` something is stored into by a statement
+    /// (`self.items[k] = v`), which changes an object from outside too.
+    pub stored: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl MutationDetail {
@@ -50,7 +58,14 @@ impl MutationDetail {
 /// How a callee changes one of its parameters when it does not change it
 /// in any way: the attributes it sets, and the attributes whose objects
 /// it changes.
-type ParamChange = (BTreeSet<String>, BTreeSet<String>);
+struct ParamChange {
+    attrs: BTreeSet<String>,
+    held: BTreeSet<String>,
+    /// See [`MutationDetail::written`].
+    written: bool,
+    /// See [`MutationDetail::stored`].
+    stored: BTreeSet<String>,
+}
 
 /// Marks a change to state outside the function's parameters that the
 /// evaluator reads as known (module constants).
@@ -59,6 +74,10 @@ pub const EXTERNAL: &str = "\u{0}module";
 /// Marks an assignment to an attribute of a class of the analyzed code
 /// (`Pool.instance = p`), followed by `Class.name`.
 pub const CLASS_ATTR: &str = "\u{0}class:";
+
+/// Marks an assignment to a module-level name (`global x; x = 1`), followed
+/// by `module.name`.
+pub const GLOBAL_NAME: &str = "\u{0}global:";
 
 /// Builtins that never change their arguments.
 const PURE_BUILTINS: &[&str] = &[
@@ -503,6 +522,14 @@ struct Analysis<'a, 'c> {
     /// Parameter -> attributes given new values with `param.attr = value`.
     attr_changes: BTreeMap<String, BTreeSet<String>>,
     held_changes: BTreeMap<String, BTreeSet<String>>,
+    /// See [`MutationDetail::stored`].
+    stored: BTreeMap<String, BTreeSet<String>>,
+    /// See [`MutationDetail::written`].
+    written: BTreeSet<String>,
+    /// Reading what outside code does with the parameters.
+    given: bool,
+    /// Names declared `global`.
+    globals: BTreeSet<String>,
     /// Parameters never rebound in the body.
     stable: BTreeSet<String>,
     all: bool,
@@ -600,6 +627,10 @@ impl<'a, 'c> Analysis<'a, 'c> {
             mutated: BTreeSet::new(),
             attr_changes: BTreeMap::new(),
             held_changes: BTreeMap::new(),
+            stored: BTreeMap::new(),
+            written: BTreeSet::new(),
+            given: false,
+            globals: BTreeSet::new(),
             stable,
             all: false,
             stack,
@@ -628,6 +659,8 @@ impl<'a, 'c> Analysis<'a, 'c> {
             whole: a.mutated,
             attrs,
             held,
+            written: a.written,
+            stored: a.stored,
         })
     }
 
@@ -676,6 +709,9 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 Expr::Starred(s) => cur = &s.value,
                 Expr::Name(n) => {
                     let name = n.id.as_str();
+                    if self.globals.contains(name) {
+                        return true;
+                    }
                     return !self.locals.contains(name)
                         && self
                             .env
@@ -701,8 +737,63 @@ impl<'a, 'c> Analysis<'a, 'c> {
     /// Parameters changed by code that can run after the stop.
     fn mark(&mut self, ps: impl IntoIterator<Item = String>) {
         if self.active {
+            let ps: Vec<String> = ps.into_iter().collect();
+            if !self.given {
+                self.written.extend(ps.iter().cloned());
+            }
             self.mutated.extend(ps);
         }
+    }
+
+    /// Reads with `read` what is done with parameters, by outside code only
+    /// when `given`.
+    fn as_given<T>(&mut self, given: bool, read: impl FnOnce(&mut Self) -> T) -> T {
+        let was = std::mem::replace(&mut self.given, given);
+        let out = read(self);
+        self.given = was;
+        out
+    }
+
+    /// Whether a call of `func` surely runs outside code: a name imported
+    /// from a module that is not part of the analyzed code.
+    fn is_outside(&self, func: &Expr) -> bool {
+        let Some(parts) = dotted(func) else {
+            return false;
+        };
+        if self.aliases.contains_key(parts[0]) || self.locals.contains(parts[0]) {
+            return false;
+        }
+        let enums = self.env.enums();
+        let Some(full) = enums.resolve(&self.module, &parts) else {
+            return false;
+        };
+        let mut place = full.as_str();
+        loop {
+            if enums.modules.contains(place)
+                || enums.record_def(place).is_some()
+                || self.env.function(place).is_some()
+            {
+                return false;
+            }
+            match place.rsplit_once('.') {
+                Some((owner, _)) => place = owner,
+                None => return place != self.module,
+            }
+        }
+    }
+
+    /// Whether `func` is a class of the analyzed code whose constructor is
+    /// the generated one of a dataclass, which only keeps its arguments.
+    fn only_keeps(&self, func: &Expr) -> bool {
+        let enums = self.env.enums();
+        self.class_named(func).is_some_and(|class| {
+            enums
+                .record_def(&class)
+                .is_some_and(|d| d.kind != super::enums::RecordKind::Plain && d.opaque.is_none())
+                && ["__init__", "__new__", "__post_init__"]
+                    .iter()
+                    .all(|m| enums.find_method(&class, m).is_none())
+        })
     }
 
     fn mark_external(&mut self) {
@@ -747,6 +838,9 @@ impl<'a, 'c> Analysis<'a, 'c> {
     /// Record a change to the object a stable parameter's attribute holds.
     fn mark_held(&mut self, param: &str, attrs: impl IntoIterator<Item = String>) {
         if self.active {
+            if !self.given {
+                self.written.insert(param.to_owned());
+            }
             self.held_changes
                 .entry(param.to_owned())
                 .or_default()
@@ -770,6 +864,9 @@ impl<'a, 'c> Analysis<'a, 'c> {
     fn bind(&mut self, target: &Expr, refs: &BTreeSet<String>) {
         match target {
             Expr::Name(n) => {
+                if self.globals.contains(n.id.as_str()) {
+                    self.mark([format!("{GLOBAL_NAME}{}.{}", self.module, n.id)]);
+                }
                 if !refs.is_empty() {
                     self.aliases
                         .entry(n.id.to_string())
@@ -785,6 +882,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 if self.active
                     && let Expr::Name(n) = &*at.value
                 {
+                    self.written.insert(n.id.to_string());
                     self.attr_changes
                         .entry(n.id.to_string())
                         .or_default()
@@ -798,7 +896,14 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 }
             }
             // Storing into something reachable from a parameter changes it.
-            Expr::Attribute(_) | Expr::Subscript(_) => self.changes(target),
+            Expr::Attribute(_) | Expr::Subscript(_) => {
+                if self.active
+                    && let Some((p, attr)) = self.held_root(target)
+                {
+                    self.stored.entry(p).or_default().insert(attr);
+                }
+                self.changes(target);
+            }
             _ => {}
         }
     }
@@ -813,8 +918,9 @@ impl<'a, 'c> Analysis<'a, 'c> {
         self.env.enums().record_def(&full).is_some().then_some(full)
     }
 
-    /// Class attributes the callee `symbol` may assign, by name or on the
-    /// class `on` it is called with as its first parameter.
+    /// Class attributes and module-level names the callee `symbol` may
+    /// assign, by name or on the class `on` it is called with as its first
+    /// parameter.
     fn class_writes(&mut self, symbol: &str, on: Option<&str>) {
         let Some(d) = self.cache.analyze_detail(self.env, symbol, self.stack) else {
             return;
@@ -822,7 +928,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
         let mut found: Vec<String> = d
             .whole
             .iter()
-            .filter(|w| w.starts_with(CLASS_ATTR))
+            .filter(|w| w.starts_with(CLASS_ATTR) || w.starts_with(GLOBAL_NAME))
             .cloned()
             .collect();
         if let Some(class) = on
@@ -867,16 +973,17 @@ impl<'a, 'c> Analysis<'a, 'c> {
 
     /// How the callee changes what it receives at `position`/`keyword`:
     /// `None` not at all, `Some(attrs)` only those attributes of it, and
-    /// `Err(())` in any other way (or not known).
+    /// `Err` in any other way (or not known), with whether the analyzed code
+    /// does so itself.
     fn param_change(
         &mut self,
         symbol: &str,
         offset: usize,
         position: Option<usize>,
         keyword: Option<&str>,
-    ) -> Result<Option<ParamChange>, ()> {
+    ) -> Result<Option<ParamChange>, bool> {
         let Some((def, _, _)) = self.env.function(symbol) else {
-            return Err(());
+            return Err(true);
         };
         let (positional, kwonly, _, _) = signature(def);
         let param = match (position, keyword) {
@@ -890,31 +997,40 @@ impl<'a, 'c> Analysis<'a, 'c> {
         };
         let Some(param) = param else {
             return if self.callee_mutates(symbol, offset, position, keyword) {
-                Err(())
+                Err(true)
             } else {
                 Ok(None)
             };
         };
         let Some(d) = self.cache.analyze_detail(self.env, symbol, self.stack) else {
-            return Err(());
+            return Err(true);
         };
+        let written = d.written.contains(&param);
         if d.whole.contains(&param) {
-            return Err(());
+            return Err(written);
         }
         let (attrs, held) = (d.attrs.get(&param), d.held.get(&param));
         if attrs.is_none() && held.is_none() {
             return Ok(None);
         }
-        Ok(Some((
-            attrs.cloned().unwrap_or_default(),
-            held.cloned().unwrap_or_default(),
-        )))
+        Ok(Some(ParamChange {
+            attrs: attrs.cloned().unwrap_or_default(),
+            held: held.cloned().unwrap_or_default(),
+            written,
+            stored: d.stored.get(&param).cloned().unwrap_or_default(),
+        }))
     }
 
     /// Record how a callee changes a stable parameter of this function.
-    fn mark_change(&mut self, param: &str, (attrs, held): ParamChange) {
-        self.mark_attrs(param, attrs);
-        self.mark_held(param, held);
+    fn mark_change(&mut self, param: &str, change: ParamChange) {
+        if self.active && !change.stored.is_empty() {
+            let stored = self.stored.entry(param.to_owned()).or_default();
+            stored.extend(change.stored);
+        }
+        self.as_given(!change.written, |s| {
+            s.mark_attrs(param, change.attrs);
+            s.mark_held(param, change.held);
+        });
     }
 
     /// The stable parameter an expression names directly (`state`).
@@ -928,6 +1044,9 @@ impl<'a, 'c> Analysis<'a, 'c> {
     /// Record attribute changes of a stable parameter (from the stop on).
     fn mark_attrs(&mut self, param: &str, attrs: BTreeSet<String>) {
         if self.active && !attrs.is_empty() {
+            if !self.given {
+                self.written.insert(param.to_owned());
+            }
             self.attr_changes
                 .entry(param.to_owned())
                 .or_default()
@@ -1079,7 +1198,9 @@ impl<'a, 'c> Analysis<'a, 'c> {
             && let Some(r) = self.aliases.get(n.id.as_str())
         {
             let r = r.clone();
-            self.mark(r);
+            // `param(...)`: outside code when the parameter is.
+            let given = self.stable.contains(n.id.as_str());
+            self.as_given(given, |s| s.mark(r));
         }
         // super().method(...) may change `self`.
         if let Expr::Attribute(a) = c.func.as_ref()
@@ -1112,12 +1233,15 @@ impl<'a, 'c> Analysis<'a, 'c> {
                         }
                     }
                     // `self.items.append(x)`: the object `self.items` holds.
+                    // The method of an object from outside is outside code.
+                    None => self.as_given(true, |s| s.changes(&a.value)),
                     _ => self.changes(&a.value),
                 }
             }
         }
         let target = self.target(&c.func);
-        let pure = self.is_pure_builtin(&c.func);
+        let pure = self.is_pure_builtin(&c.func) || self.only_keeps(&c.func);
+        let outside = target.is_none() && self.is_outside(&c.func);
         if let Some((sym, _)) = &target {
             let sym = sym.clone();
             if self.callee_external(&sym) {
@@ -1160,6 +1284,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
             if r.is_empty() || pure {
                 continue;
             }
+            let mut given = outside;
             let changes = match (&target, arg) {
                 (_, Expr::Starred(_)) => true,
                 (Some((sym, offset)), _) => {
@@ -1173,13 +1298,17 @@ impl<'a, 'c> Analysis<'a, 'c> {
                             self.mark_change(&p, change);
                             false
                         }
+                        (_, Err(written)) => {
+                            given = !written;
+                            true
+                        }
                         _ => true,
                     }
                 }
                 (None, _) => true,
             };
             if changes {
-                self.changes_arg(arg, r);
+                self.as_given(given, |s| s.changes_arg(arg, r));
             }
         }
         for k in c.arguments.keywords.iter() {
@@ -1187,6 +1316,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
             if r.is_empty() || pure {
                 continue;
             }
+            let mut given = outside;
             let changes = match (&target, &k.arg) {
                 (Some((sym, offset)), Some(name)) => {
                     let (sym, offset, name) = (sym.clone(), *offset, name.to_string());
@@ -1199,13 +1329,17 @@ impl<'a, 'c> Analysis<'a, 'c> {
                             self.mark_change(&p, change);
                             false
                         }
+                        (_, Err(written)) => {
+                            given = !written;
+                            true
+                        }
                         _ => true,
                     }
                 }
                 _ => true,
             };
             if changes {
-                self.changes_arg(&k.value, r);
+                self.as_given(given, |s| s.changes_arg(&k.value, r));
             }
         }
     }
@@ -1281,7 +1415,12 @@ impl Analysis<'_, '_> {
                 self.nested(|v| v.visit_body(&c.body));
                 return;
             }
-            Stmt::Global(_) | Stmt::Nonlocal(_) => {
+            Stmt::Global(g) => {
+                self.globals
+                    .extend(g.names.iter().map(|n| n.id.to_string()));
+                return;
+            }
+            Stmt::Nonlocal(_) => {
                 self.all = true;
                 return;
             }
@@ -1360,9 +1499,6 @@ impl Analysis<'_, '_> {
             Expr::Attribute(a) if a.ctx == ExprContext::Del => {
                 let r = self.root_refs(e);
                 self.mark(r);
-            }
-            Expr::Await(_) => {
-                self.all |= self.active;
             }
             _ => {}
         }

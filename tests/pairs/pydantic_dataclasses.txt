@@ -1,0 +1,217 @@
+Dataclasses of pydantic and of the standard library with a `__post_init__`; attributes read by a computed name.
+=== base m.py
+from dataclasses import field
+from typing import Optional
+
+from pydantic import ConfigDict
+from pydantic.dataclasses import dataclass
+
+
+def limit():
+    return 1
+
+
+@dataclass(config=ConfigDict(extra="forbid"))
+class Worker:
+    src: str
+    count: int = 0
+    name: Optional[str] = None
+    data: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.total = self.count + limit()
+
+    def run(self):
+        return self.src * self.total
+
+
+def build(src: str, n: int):
+    return Worker(src, count=n).run()
+
+
+def wrong(src: str):
+    return Worker(src, count="5").total
+=== base k.py
+from dataclasses import field
+from typing import Optional
+
+
+from dataclasses import dataclass
+
+
+def limit():
+    return 1
+
+
+@dataclass
+class Worker:
+    src: str
+    count: int = 0
+    name: Optional[str] = None
+    data: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.total = self.count + limit()
+
+    def run(self):
+        return self.src * self.total
+
+
+def build(src: str, n: int):
+    return Worker(src, count=n).run()
+
+
+def wrong(src: str):
+    return Worker(src, count="5").total
+=== base p.py
+import requests
+
+
+def limit():
+    return 1
+
+
+class Handler:
+    template_en = "en"
+    template_zh = "zh"
+
+    def __init__(self, language):
+        self.language = language
+        if not hasattr(self, f"template_{self.language}"):
+            raise ValueError(f"language {self.language} not supported yet.")
+        self.template = getattr(self, f"template_{self.language}")
+
+    def on_start(self, n):
+        return n + limit()
+
+    def on_stop(self, n):
+        return n - limit()
+
+    def dispatch(self, event, n):
+        return getattr(self, "on_" + event)(n)
+
+    def dispatch2(self, n):
+        event = requests.get("x").json()["event"]
+        handler = getattr(self, f"on_{event}", None)
+        if handler is None:
+            return "none"
+        return handler(n)
+
+
+def build(n):
+    h = Handler(requests.get("lang").text)
+    return h.template * (n + limit())
+=== head m.py
+from dataclasses import field
+from typing import Optional
+
+from pydantic import ConfigDict
+from pydantic.dataclasses import dataclass
+
+
+def limit():
+    return 2
+
+
+@dataclass(config=ConfigDict(extra="forbid"))
+class Worker:
+    src: str
+    count: int = 0
+    name: Optional[str] = None
+    data: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.total = self.count + limit()
+
+    def run(self):
+        return self.src * self.total
+
+
+def build(src: str, n: int):
+    return Worker(src, count=n).run()
+
+
+def wrong(src: str):
+    return Worker(src, count="5").total
+=== head k.py
+from dataclasses import field
+from typing import Optional
+
+
+from dataclasses import dataclass
+
+
+def limit():
+    return 2
+
+
+@dataclass
+class Worker:
+    src: str
+    count: int = 0
+    name: Optional[str] = None
+    data: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.total = self.count + limit()
+
+    def run(self):
+        return self.src * self.total
+
+
+def build(src: str, n: int):
+    return Worker(src, count=n).run()
+
+
+def wrong(src: str):
+    return Worker(src, count="5").total
+=== head p.py
+import requests
+
+
+def limit():
+    return 2
+
+
+class Handler:
+    template_en = "en"
+    template_zh = "zh"
+
+    def __init__(self, language):
+        self.language = language
+        if not hasattr(self, f"template_{self.language}"):
+            raise ValueError(f"language {self.language} not supported yet.")
+        self.template = getattr(self, f"template_{self.language}")
+
+    def on_start(self, n):
+        return n + limit()
+
+    def on_stop(self, n):
+        return n - limit()
+
+    def dispatch(self, event, n):
+        return getattr(self, "on_" + event)(n)
+
+    def dispatch2(self, n):
+        event = requests.get("x").json()["event"]
+        handler = getattr(self, f"on_{event}", None)
+        if handler is None:
+            return "none"
+        return handler(n)
+
+
+def build(n):
+    h = Handler(requests.get("lang").text)
+    return h.template * (n + limit())
+=== expect
+m.Worker.run: same output_changed
+m.build: same output_changed
+m.wrong: unknown
+k.Worker.run: same output_changed
+k.build: same output_changed
+k.wrong: same_error
+p.Handler.on_start: output_changed
+p.Handler.on_stop: output_changed
+p.Handler.dispatch: same_error
+p.Handler.dispatch2: same output_changed
+p.build: same_error output_changed

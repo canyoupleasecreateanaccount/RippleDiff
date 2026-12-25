@@ -135,6 +135,19 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
+            "class"
+          ],
+          "properties": {
+            "class": {
+              "type": "string",
+              "description": "A class itself, by its full name (pkg.module.Class, builtins.ValueError)."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
             "tuple"
           ],
           "properties": {

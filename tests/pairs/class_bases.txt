@@ -238,7 +238,7 @@ app.desc: same
 app.dto: same
 app.file: same
 app.neg: same
-app.rewrite_module: same_error
+app.rewrite_module: same
 app.setf: same
 app.start: same
 app.up: same

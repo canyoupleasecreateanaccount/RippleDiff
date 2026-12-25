@@ -187,7 +187,15 @@ impl Replay {
     }
 
     /// Discover callees before their callers. A visited set keeps cycles bounded.
-    pub(crate) fn order(&self, entries: &[String]) -> Vec<String> {
+    /// The entries from `late` on come after all others, whoever calls them.
+    pub(crate) fn order(&self, entries: &[String], late: usize) -> Vec<String> {
+        let (first, late) = entries.split_at(late.min(entries.len()));
+        let mut order = self.order_of(first, late);
+        order.extend(self.order_of(late, first));
+        order
+    }
+
+    fn order_of(&self, entries: &[String], others: &[String]) -> Vec<String> {
         fn visit(
             name: &str,
             dependencies: &BTreeMap<&str, BTreeSet<&str>>,
@@ -203,7 +211,8 @@ impl Replay {
             order.push(name.to_owned());
         }
         let mut dependencies: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for call in &self.calls {
+        let others: BTreeSet<&String> = others.iter().collect();
+        for call in self.calls.iter().filter(|c| !others.contains(&c.callee)) {
             dependencies
                 .entry(&call.caller)
                 .or_default()

@@ -23,6 +23,8 @@ pub mod flow;
 mod implicit;
 mod kinds;
 #[cfg(feature = "cli")]
+pub mod layout;
+#[cfg(feature = "cli")]
 mod lazy;
 pub mod level;
 pub mod library;
@@ -55,10 +57,12 @@ use anyhow::{Result, anyhow};
 use pycg_analysis::results::{Construct, RolePart};
 #[cfg(feature = "cli")]
 use pycg_analysis::{Cap, Order, Request, analyse};
+use ruff_python_ast::visitor::transformer::{Transformer, walk_stmt};
 use ruff_python_ast::{AnyNodeRef, ModModule, Stmt};
 use ruff_python_parser::Parsed;
 use ruff_source_file::{LineIndex, OneIndexed};
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use serde::{Deserialize, Serialize};
 
 use self::implicit::{IMPLICIT, Implicit, Part};
 use crate::analysis::value::{
@@ -154,15 +158,84 @@ pub struct ParsedModule {
     /// Whether those imports are all that the module's own `__getattr__`
     /// gives to the analyzed code.
     pub(crate) getattr_known: bool,
+    /// Imports read by another module name than the text has.
+    pub(crate) rewritten: Vec<Rewrite>,
+}
+
+/// An import that names a module of the analyzed code by the path of its
+/// file (`from src.app.core import f`), while the analysis names the module
+/// as most of the code imports it (`app.core`, see `layout`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Rewrite {
+    /// Where the statement starts, or the name in `import a.b as c`.
+    pub at: u32,
+    /// The module meant; empty where the names imported are modules
+    /// themselves (`from src import app`).
+    pub module: String,
+}
+
+/// Puts the modules meant into the import statements.
+struct Rewriter<'r>(&'r [Rewrite]);
+
+impl Rewriter<'_> {
+    fn at(&self, start: TextSize) -> Option<&str> {
+        let i = self.0.binary_search_by_key(&start.to_u32(), |r| r.at);
+        Some(self.0[i.ok()?].module.as_str())
+    }
+}
+
+impl Transformer for Rewriter<'_> {
+    fn visit_stmt(&self, stmt: &mut Stmt) {
+        match stmt {
+            Stmt::Import(i) => {
+                for a in &mut i.names {
+                    if let Some(module) = self.at(a.range.start()) {
+                        a.name.id = module.into();
+                    }
+                }
+            }
+            Stmt::ImportFrom(f) => match self.at(f.range.start()) {
+                Some("") => {
+                    *stmt = Stmt::Import(ruff_python_ast::StmtImport {
+                        node_index: f.node_index.clone(),
+                        range: f.range,
+                        names: std::mem::take(&mut f.names),
+                        is_lazy: f.is_lazy,
+                    });
+                }
+                Some(module) => {
+                    let range = f.module.as_ref().map_or(f.range, |m| m.range);
+                    f.module = Some(ruff_python_ast::Identifier::new(module, range));
+                    f.level = 0;
+                }
+                None => {}
+            },
+            _ => walk_stmt(self, stmt),
+        }
+    }
+}
+
+fn rewrite(ast: &mut ModModule, rewritten: &[Rewrite]) {
+    if !rewritten.is_empty() {
+        Rewriter(rewritten).visit_body(&mut ast.body);
+    }
 }
 
 impl ParsedModule {
+    /// Reads the imports `rewritten` names (in the order of the text) as
+    /// imports of the modules meant.
+    pub(crate) fn rewrite(&mut self, rewritten: Vec<Rewrite>) {
+        rewrite(&mut self.ast, &rewritten);
+        self.rewritten = rewritten;
+    }
+
     pub(crate) fn new(path: String, text: String, parsed: Parsed<ModModule>) -> ParsedModule {
         ParsedModule {
             path,
             index: LineIndex::from_source_text(&text),
             own_end: TextSize::of(&*text),
             getattr_known: false,
+            rewritten: Vec::new(),
             text,
             ast: parsed.into_syntax(),
         }
@@ -2357,7 +2430,23 @@ pub fn analyze(
     cap: u32,
     cache_dir: Option<&Path>,
 ) -> Result<PythonSnapshot> {
-    Ok(stage(dir, files, source_root, side, cap, cache_dir)?.finish())
+    let moves = layout::Moves::default();
+    Ok(stage(dir, files, source_root, &moves, side, cap, cache_dir)?.finish())
+}
+
+/// Puts the file `path` of a snapshot at `staged` too, where the call graph
+/// analysis looks for it.
+#[cfg(feature = "cli")]
+fn place(path: &Path, staged: &Path) -> std::io::Result<()> {
+    if let Some(parent) = staged.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::hard_link(path, staged) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            std::fs::copy(path, staged).map(|_| ())
+        }
+        other => other,
+    }
 }
 
 /// A snapshot parsed and with its call graph, before its value flow is
@@ -2382,11 +2471,13 @@ pub fn stage(
     dir: &Path,
     files: &[String],
     source_root: &str,
+    moves: &layout::Moves,
     side: Side,
     cap: u32,
     cache_dir: Option<&Path>,
 ) -> Result<Staged> {
     let root_prefix = root_prefix(source_root);
+    let cwd = dir.join(source_root);
     let mut diagnostics = Vec::new();
     let mut counts = Counts::default();
     let mut modules: BTreeMap<String, ParsedModule> = BTreeMap::new();
@@ -2397,7 +2488,8 @@ pub fn stage(
             continue;
         };
         counts.python_files += 1;
-        let name = module_name(inside);
+        let at = moves.staged(inside);
+        let mut name = module_name(&at);
         let text = match std::fs::read(dir.join(rel)).map(String::from_utf8) {
             Ok(Ok(t)) => t,
             _ => {
@@ -2433,7 +2525,15 @@ pub fn stage(
         }
         match ruff_python_parser::parse_module(&text) {
             Ok(parsed) => {
-                entry_points.push(OsString::from(inside));
+                let mut at = at.as_ref();
+                if at != inside
+                    && (modules.contains_key(&name)
+                        || place(&dir.join(rel), &cwd.join(at)).is_err())
+                {
+                    at = inside;
+                    name = module_name(inside);
+                }
+                entry_points.push(OsString::from(at));
                 modules.insert(name, ParsedModule::new(rel.clone(), text, parsed));
             }
             Err(e) => {
@@ -2472,11 +2572,21 @@ pub fn stage(
         let Ok(parsed) = ruff_python_parser::parse_module(&text) else {
             continue;
         };
-        if std::fs::write(dir.join(&m.path), &text).is_ok() {
+        let staged = m.path.strip_prefix(&root_prefix).map(|p| moves.staged(p));
+        let written = std::fs::write(dir.join(&m.path), &text).is_ok()
+            && staged.is_none_or(|at| std::fs::write(cwd.join(&*at), &text).is_ok());
+        if written {
             let own_end = m.own_end;
             *m = ParsedModule::new(m.path.clone(), text, parsed);
             m.own_end = own_end;
             m.getattr_known = given.all;
+        }
+    }
+
+    for m in modules.values_mut() {
+        if let Some(inside) = m.path.strip_prefix(&root_prefix) {
+            let rewritten = moves.rewrites(inside, &m.ast);
+            m.rewrite(rewritten);
         }
     }
 
@@ -2537,7 +2647,6 @@ pub fn stage(
 
     // Run PyCG on the parsed files, or read the call graph it gave for the
     // same files before (`--cache-dir`).
-    let cwd = dir.join(source_root);
     let mut graph = SnapshotGraph::default();
     let cache_key = cache_dir.map(|_| cache::key(&modules, source_root, cap));
     let cached = cache_dir
@@ -2608,7 +2717,8 @@ pub fn stage(
                     None,
                 ));
             }
-            let results = analysed.results;
+            let mut results = analysed.results;
+            moves.merge(&mut results);
             let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
             for (symbol, c) in &callables {
                 nodes.insert(

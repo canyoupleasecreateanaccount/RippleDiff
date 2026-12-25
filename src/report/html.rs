@@ -364,6 +364,7 @@ pub(super) mod tests {
                 name: "m".to_owned(),
                 path: "m.py".to_owned(),
                 text: format!("def f(x):\n    return \"{text}\" + str(x)\n"),
+                rewritten: Vec::new(),
             }],
             scopes: Vec::new(),
             call_targets: Default::default(),

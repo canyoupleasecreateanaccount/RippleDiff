@@ -1,0 +1,283 @@
+Globals that start as `None` and that functions set to objects, plain values and outside values.
+=== base m.py
+import httpx
+
+
+def limit():
+    return 1
+
+
+class Store:
+    def __init__(self, project, extra=None):
+        self.project = project
+        self.extra = extra
+
+
+_media = None
+_plain = None
+_list = None
+
+
+def make(p, e):
+    return Store(p, e)
+
+
+def set_object():
+    global _media
+    _media = Store("a", limit())
+
+
+def set_through():
+    global _media
+    _media = make("a", limit())
+
+
+def set_plain():
+    global _plain
+    _plain = limit()
+
+
+def set_list():
+    global _list
+    _list = [1, limit()]
+
+
+def set_two():
+    global _media, _plain
+    _plain = 5
+    _media = Store("b", limit())
+
+
+def set_outside():
+    global _media
+    s = httpx.get("x")
+    if s.kind == "gcs":
+        _media = Store(s.project, limit())
+
+
+def set_outside_try():
+    global _media
+    s = httpx.get("x")
+    if s.kind != "gcs":
+        raise ValueError("no")
+    _media = Store(s.project, limit())
+=== base k.py
+import pytorch_lightning as pl
+from torch.utils.data import DataLoader
+
+
+def limit():
+    return 1
+
+
+def collate(batch):
+    if len(batch) > 1:
+        return [collate(b) for b in batch]
+    raise TypeError(str(batch))
+
+
+class Data(pl.LightningDataModule):
+    def __init__(self, batch_size, train=None, test=None):
+        super().__init__()
+        self.batch_size = batch_size
+        self.configs = dict()
+        if train is not None:
+            self.configs["train"] = train
+            self.train_dataloader = self._train_dataloader
+        if test is not None:
+            self.configs["test"] = test
+            self.test_dataloader = self._test_dataloader
+        self.wrap = 3
+
+    def _train_dataloader(self):
+        return DataLoader(self.datasets["train"], batch_size=self.batch_size, collate_fn=collate)
+
+    def _test_dataloader(self):
+        return DataLoader(self.datasets["test"], batch_size=self.batch_size, collate_fn=collate)
+
+
+def one(self):
+    return DataLoader(3, collate_fn=collate)
+
+
+def two():
+    return Data(1, 2, 3)._test_dataloader(), limit()
+
+
+def three():
+    return Data(1, 2)._train_dataloader(), limit()
+
+
+def four():
+    return Data(1)._train_dataloader(), limit()
+
+
+def five():
+    limit()
+    return Data(1, 2, 3)._test_dataloader()
+
+
+def six():
+    limit()
+    d = Data(1, 2, 3)
+    d.datasets = {"train": 5, "test": 6}
+    return d._test_dataloader()
+
+
+def seven():
+    limit()
+    return Data(1, 2, 3)
+
+
+def eight():
+    limit()
+    return Data(1, 2, 3).test_dataloader
+=== head m.py
+import httpx
+
+
+def limit():
+    return 2
+
+
+class Store:
+    def __init__(self, project, extra=None):
+        self.project = project
+        self.extra = extra
+
+
+_media = None
+_plain = None
+_list = None
+
+
+def make(p, e):
+    return Store(p, e)
+
+
+def set_object():
+    global _media
+    _media = Store("a", limit())
+
+
+def set_through():
+    global _media
+    _media = make("a", limit())
+
+
+def set_plain():
+    global _plain
+    _plain = limit()
+
+
+def set_list():
+    global _list
+    _list = [1, limit()]
+
+
+def set_two():
+    global _media, _plain
+    _plain = 5
+    _media = Store("b", limit())
+
+
+def set_outside():
+    global _media
+    s = httpx.get("x")
+    if s.kind == "gcs":
+        _media = Store(s.project, limit())
+
+
+def set_outside_try():
+    global _media
+    s = httpx.get("x")
+    if s.kind != "gcs":
+        raise ValueError("no")
+    _media = Store(s.project, limit())
+=== head k.py
+import pytorch_lightning as pl
+from torch.utils.data import DataLoader
+
+
+def limit():
+    return 2
+
+
+def collate(batch):
+    if len(batch) > 1:
+        return [collate(b) for b in batch]
+    raise TypeError(str(batch))
+
+
+class Data(pl.LightningDataModule):
+    def __init__(self, batch_size, train=None, test=None):
+        super().__init__()
+        self.batch_size = batch_size
+        self.configs = dict()
+        if train is not None:
+            self.configs["train"] = train
+            self.train_dataloader = self._train_dataloader
+        if test is not None:
+            self.configs["test"] = test
+            self.test_dataloader = self._test_dataloader
+        self.wrap = 3
+
+    def _train_dataloader(self):
+        return DataLoader(self.datasets["train"], batch_size=self.batch_size, collate_fn=collate)
+
+    def _test_dataloader(self):
+        return DataLoader(self.datasets["test"], batch_size=self.batch_size, collate_fn=collate)
+
+
+def one(self):
+    return DataLoader(3, collate_fn=collate)
+
+
+def two():
+    return Data(1, 2, 3)._test_dataloader(), limit()
+
+
+def three():
+    return Data(1, 2)._train_dataloader(), limit()
+
+
+def four():
+    return Data(1)._train_dataloader(), limit()
+
+
+def five():
+    limit()
+    return Data(1, 2, 3)._test_dataloader()
+
+
+def six():
+    limit()
+    d = Data(1, 2, 3)
+    d.datasets = {"train": 5, "test": 6}
+    return d._test_dataloader()
+
+
+def seven():
+    limit()
+    return Data(1, 2, 3)
+
+
+def eight():
+    limit()
+    return Data(1, 2, 3).test_dataloader
+=== expect
+m.make: same_code
+m.set_object: output_changed
+m.set_through: output_changed
+m.set_plain: output_changed
+m.set_list: output_changed
+m.set_two: output_changed
+m.set_outside: same output_changed
+m.set_outside_try: same_error output_changed
+k.two: output_changed
+k.three: output_changed
+k.four: output_changed
+k.five: same
+k.six: same
+k.seven: same
+k.eight: same

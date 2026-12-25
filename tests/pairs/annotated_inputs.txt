@@ -1,0 +1,334 @@
+Inputs made from annotations: dataclasses with `__post_init__`, `type[X]`, generic types, results of analyzed functions.
+=== base m.py
+from dataclasses import dataclass
+import httpx
+
+
+@dataclass
+class Item:
+    a: int
+
+    def __post_init__(self):
+        self.b = self.a * 2
+
+
+class Conf:
+    def __init__(self, n: int):
+        self.n = n
+
+
+def limit():
+    return 1
+
+
+def load(k: str) -> Item:
+    return httpx.get(k).item()
+
+
+def conf(k: str) -> Conf:
+    eval(k)
+    return Conf(3)
+
+
+def a(k: str):
+    return load(k).b + limit()
+
+
+def b(k: str):
+    return conf(k).n + limit()
+=== base k.py
+from dataclasses import dataclass, field
+from queue import Queue
+from typing import Any, Iterator
+import httpx
+
+
+class Settings:
+    limit = 1
+
+    @classmethod
+    def data(cls, x):
+        return cls.limit + x
+
+
+class Child(Settings):
+    limit = 5
+
+
+def limit():
+    return 1
+
+
+def a(kind: type[Settings], x: int):
+    return kind.data(x) + limit()
+
+
+def b(kind: type[ValueError], x: str):
+    try:
+        raise kind(x)
+    except Exception as e:
+        return str(e) + str(limit())
+
+
+def c(app: Any, n: int):
+    return app.stats() + limit()
+
+
+def d(q: Queue[int], it: Iterator[int]):
+    q.put(limit())
+    return [x + limit() for x in it]
+
+
+class Store:
+    def __init__(self, client: httpx.Client, other: "Settings", app: Any, kind: type[Settings] = Settings):
+        self.client = client
+        self.other = other
+        self.app = app
+        self.kind = kind
+
+    def get(self, k: str):
+        self.app.go()
+        return self.client.get(k), limit(), self.kind.limit
+
+
+@dataclass
+class Item:
+    a: int
+    tool: httpx.Client | None = None
+
+    def __post_init__(self):
+        self.b = self.a + limit()
+
+
+@dataclass
+class Box:
+    items: list[Item]
+    clients: list[httpx.Client] = field(default_factory=list)
+
+    def total(self):
+        return sum(i.b for i in self.items), len(self.clients)
+
+
+def e(items: list[Item], box: Box):
+    return [i.b for i in items], box.total()
+
+
+def f(tools: list[httpx.Client] | None, u: httpx.Client | httpx.AsyncClient):
+    return [t.name for t in tools or []], u.x, limit()
+=== base p.py
+class Item:
+    def __init__(self, a: int):
+        self.b = a + limit()
+
+
+class Box:
+    def __init__(self, items: list[Item]):
+        self.items = items
+
+    def total(self):
+        return sum(i.b for i in self.items)
+
+
+class Tag:
+    def __init__(self, a: int, child: "Item | None" = None):
+        self.b = a
+        self.item = Item(a)
+
+
+def limit():
+    return 1
+
+
+def e(items: list[Item], box: Box):
+    return [i.b for i in items], box.total()
+
+
+def g(x: Item):
+    return x.b
+
+
+def p(x):
+    return x.b
+
+
+def q(x: Tag | None):
+    return x.item.b if x else 0
+
+
+def h():
+    return e([Item(3)], Box([Item(4)])), p(Item(1))
+=== head m.py
+from dataclasses import dataclass
+import httpx
+
+
+@dataclass
+class Item:
+    a: int
+
+    def __post_init__(self):
+        self.b = self.a * 2
+
+
+class Conf:
+    def __init__(self, n: int):
+        self.n = n
+
+
+def limit():
+    return 2
+
+
+def load(k: str) -> Item:
+    return httpx.get(k).item()
+
+
+def conf(k: str) -> Conf:
+    eval(k)
+    return Conf(3)
+
+
+def a(k: str):
+    return load(k).b + limit()
+
+
+def b(k: str):
+    return conf(k).n + limit()
+=== head k.py
+from dataclasses import dataclass, field
+from queue import Queue
+from typing import Any, Iterator
+import httpx
+
+
+class Settings:
+    limit = 1
+
+    @classmethod
+    def data(cls, x):
+        return cls.limit + x
+
+
+class Child(Settings):
+    limit = 5
+
+
+def limit():
+    return 2
+
+
+def a(kind: type[Settings], x: int):
+    return kind.data(x) + limit()
+
+
+def b(kind: type[ValueError], x: str):
+    try:
+        raise kind(x)
+    except Exception as e:
+        return str(e) + str(limit())
+
+
+def c(app: Any, n: int):
+    return app.stats() + limit()
+
+
+def d(q: Queue[int], it: Iterator[int]):
+    q.put(limit())
+    return [x + limit() for x in it]
+
+
+class Store:
+    def __init__(self, client: httpx.Client, other: "Settings", app: Any, kind: type[Settings] = Settings):
+        self.client = client
+        self.other = other
+        self.app = app
+        self.kind = kind
+
+    def get(self, k: str):
+        self.app.go()
+        return self.client.get(k), limit(), self.kind.limit
+
+
+@dataclass
+class Item:
+    a: int
+    tool: httpx.Client | None = None
+
+    def __post_init__(self):
+        self.b = self.a + limit()
+
+
+@dataclass
+class Box:
+    items: list[Item]
+    clients: list[httpx.Client] = field(default_factory=list)
+
+    def total(self):
+        return sum(i.b for i in self.items), len(self.clients)
+
+
+def e(items: list[Item], box: Box):
+    return [i.b for i in items], box.total()
+
+
+def f(tools: list[httpx.Client] | None, u: httpx.Client | httpx.AsyncClient):
+    return [t.name for t in tools or []], u.x, limit()
+=== head p.py
+class Item:
+    def __init__(self, a: int):
+        self.b = a + limit()
+
+
+class Box:
+    def __init__(self, items: list[Item]):
+        self.items = items
+
+    def total(self):
+        return sum(i.b for i in self.items)
+
+
+class Tag:
+    def __init__(self, a: int, child: "Item | None" = None):
+        self.b = a
+        self.item = Item(a)
+
+
+def limit():
+    return 2
+
+
+def e(items: list[Item], box: Box):
+    return [i.b for i in items], box.total()
+
+
+def g(x: Item):
+    return x.b
+
+
+def p(x):
+    return x.b
+
+
+def q(x: Tag | None):
+    return x.item.b if x else 0
+
+
+def h():
+    return e([Item(3)], Box([Item(4)])), p(Item(1))
+=== expect
+m.a: output_changed
+m.b: output_changed unknown
+k.a: output_changed
+k.b: output_changed
+k.c: output_changed
+k.d: outside_changed output_changed
+k.Store.get: output_changed
+k.Box.total: same output_changed
+k.e: same output_changed
+k.f: output_changed
+p.Box.total: same output_changed
+p.e: same output_changed
+p.g: output_changed
+p.p: same_code
+p.q: same output_changed
+p.h: output_changed

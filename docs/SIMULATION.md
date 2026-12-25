@@ -680,7 +680,23 @@ Annotations give the kinds of values: `Annotated[T, ...]` is `T`, the
 others floats), a module-level alias (`String = Union[str, bytes]`,
 `Alias: TypeAlias = "float | str"`) is what it names, and so is one bound
 only for type checkers (`if TYPE_CHECKING: Word = Annotated[str, ...]`,
-with a class of that name at run time).
+with a class of that name at run time). `type[Shape]` gives the class
+`Shape` and the classes that derive from it, `Any` an object from outside
+next to the usual values, and a class from outside (also as the parameter
+of a constructor) an object of it.
+
+Objects are built as a program builds them. A dataclass runs its
+`__post_init__`, and an argument of a constructor may be an object built the
+same way. When the change reaches the constructor of a class, inputs of that
+class are built by it in each version, never by setting attributes, so what
+the constructor does differently is seen.
+
+A method that a class with a changed constructor returns (`return
+self._load`) is explored with the object it belongs to.
+
+The functions of the report come first: the changed ones, their callers,
+what they call, the readers of changed values. Functions that a changed
+value reaches only through an object or a container come after all others.
 
 Values the repository itself passes come first: literal arguments of calls
 to the explored function anywhere in the after snapshot (tests and scripts
@@ -1166,7 +1182,17 @@ parser.parse_args()`). Its digest covers the top-level statements that
 bind it (a function that assigns it through `global` is one) and,
 following the names they read, the top-level statements of the analyzed
 modules those names lead to, up to 400; a name whose binding code reaches
-more stays UNKNOWN. A name the module binds nowhere, with an `import *`
+more stays UNKNOWN. A name that only functions set (`global tracer`;
+`tracer = _quiet`) is no error either, as one of them may have run.
+
+A call of such a name (`tracer(event)`, `Backend(url)`) runs what the name
+holds when that is known. When it depends on which function ran before,
+the case asks which of the functions and classes assigned to the name it is
+(`m.tracer is m._quiet`), for up to four of them. When the entry runs the
+function that sets it, the new value is used. A module that took the name
+at import (`from tools import tracer`) keeps the value of that time, also
+after a function of `tools` sets it again; `tools.tracer` shows the new one.
+A name the module binds nowhere, with an `import *`
 of one module outside the analyzed code (`from colorama import *`, then
 `Fore.RED`), is that module's name (`<external colorama.Fore>`), or its
 constant for a standard-library module.
@@ -1400,15 +1426,18 @@ method that the analyzed classes do not define is inherited from the
 base: it is an external value (`<external m.Panel object.endpoint>`), the
 same one on every read, and it is the same in both versions only when
 the object's class is unchanged and its data is equal (the base may call
-back into methods the class overrides). An operation the analyzed
-classes do not define (`len(panel)`, `panel + 1`) may come from the base
-too: it is UNKNOWN, not a `TypeError`. An
+back into methods the class overrides). A loop over such an object goes
+through the `__iter__` it inherits, so its items are values from outside.
+Another operation the analyzed classes do not define (`len(panel)`,
+`panel + 1`) may come from the base too: it is UNKNOWN, not a `TypeError`.
+An
 attribute read on the class itself (`Model._meta`) is an external value
 that depends on the class. For the same reason `getattr()` with a default
 of a name the analyzed classes do not define,
 `callable()`, `==` with another object, hashing (a dict key, a set item)
-and `isinstance()` against a class outside the analyzed code other than
-the base itself are UNKNOWN, and the truth of
+and `isinstance()` against another class outside the analyzed code are
+UNKNOWN. `isinstance(panel, list)` and the other builtin classes ask about
+the base (`?issubclass(widgets.Panel, list)`), and the truth of
 such an object (`if panel:`) is a question unless the analyzed classes
 define `__bool__` or `__len__`. Assigning an attribute of such an object
 is assumed to store the value: a `__setattr__` or a descriptor of the
@@ -1485,7 +1514,14 @@ Two results that hold external values are the same when their known parts
 are equal and their external parts came from the same calls with the same
 arguments; they differ when a known part differs; when only the external
 parts differ they are not comparable (`outside_changed` or UNKNOWN, see
-above), since the two values cannot be told apart or alike. An external value computed from code or
+above), since the two values cannot be told apart or alike.
+
+An outside value compared with an object that a class or a module holds
+(`mode is Mode.FAST`, `x == _MISSING` when the class of `_MISSING` has no
+`__eq__`) asks whether it is that object. Once it is one of them, it is
+none of the others.
+
+An external value computed from code or
 objects of the analyzed code, or from what the code wrote into an outside
 object, is the same only when those are (as above), as they were at the
 time of the call: an object changed after `json.dumps(obj, default=str)`
@@ -1588,6 +1624,12 @@ mutable object, so that object's state is unknown`), and a caller that
 does not read it (`fill(d); return n + 1`) gets its value. A callee that
 may also change module state still stops the run there.
 
+When the callee is a changed one, or calls one, its result in the two
+versions may differ. A caller that does not use the result, or gives it to
+outside code only (`log.info("total %s", total(order))`), is then not
+called the same: the case stays UNKNOWN with the callee's reason, unless
+another part of the result surely differs.
+
 A callee that stops early is checked first: a conservative analysis of
 its code (and of the code it calls) says which parameters it may change
 in place (attribute or item assignment, in-place operators, methods not
@@ -1628,6 +1670,13 @@ raises `UnboundLocalError` (also the name of an `except ... as e` after
 its handler), and a name that neither the function, its module nor the
 builtins define raises `NameError`, in modules that bind no names
 dynamically (`import *`, `globals()`, `exec`).
+
+What a run leaves behind (its arguments, attributes, module-level names) is
+compared part by part. A part whose value is not known makes the case
+UNKNOWN (`the function leaves 'self.cache' with a value that is not known
+(...)`), unless another part surely differs. A value from outside that a
+stopped function only gives to outside code is taken not to change by that,
+as is a parameter annotated `str`, `int`, `float`, `bool` or `bytes`.
 
 ## Limits
 
@@ -1694,6 +1743,8 @@ calls it, loops over it or indexes it, the result stays an external value.
 A str is a JSON string, a list a JSON array, a dict a JSON object (or
 `{"dict": [[key, value], ...]}` for non-str keys), a tuple
 `{"tuple": [...]}`, an Enum member `{"enum": "pkg.module.Class.MEMBER"}`,
+a class itself `{"class": "pkg.models.Order"}` (also one from outside,
+`{"class": "decimal.Decimal"}`),
 an instance `{"object": "pkg.models.Order", "fields": {...}}` (attributes
 set directly) or `{"new": "pkg.models.Order", "args": {...}}` (built by
 its constructor; with `"unfinished": true` also when a statement of the

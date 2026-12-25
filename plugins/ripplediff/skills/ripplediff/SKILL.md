@@ -26,7 +26,7 @@ Without pipx, install into a virtual environment and call it by path: `python3 -
 
 The default `--comparison merge-base` compares the head with the point where it left the base, as a pull request does. RippleDiff never fetches: if a ref is missing, fetch it first (`git fetch origin main`); in a shallow clone, deepen it until the merge-base exists (`git fetch --deepen=200`).
 
-**Source root.** If the package lives under a folder that is not itself a package (typically `src/`: `src/<package>/__init__.py`), pass `--source-root src`. Check with `ls` before the first run. If the symbols in the output start with `src.` (`src.shop.pricing.total`), the flag is missing: run again with it. Without it the package's own imports look like code outside the repository, callers are lost and more cases end UNKNOWN or rely on made-up stub values.
+**Source root.** If the package lives under a folder that is not itself a package (typically `src/`: `src/<package>/__init__.py`), pass `--source-root src`. Check with `ls` before the first run. Without the flag RippleDiff renames the packages below such a folder when the repository's imports show their names (the output has a diagnostic `RD107`). If the symbols in the output still start with `src.` (`src.shop.pricing.total`), or a diagnostic `RD106` names the package, run again with the flag. Without it the package's own imports look like code outside the repository, callers are lost and more cases end UNKNOWN or rely on made-up stub values.
 
 ## 3. Run
 

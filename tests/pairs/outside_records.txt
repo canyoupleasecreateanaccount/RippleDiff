@@ -1,0 +1,248 @@
+Records from outside copied with other fields; special attributes and texts of outside values.
+=== base m.py
+import dataclasses
+import httpx
+
+
+def limit():
+    return 1
+
+
+def one(x: int):
+    d = httpx.get("u").draft
+    e = dataclasses.replace(d, size=x + limit())
+    return e.size, e.name
+
+
+def two(d: httpx.Draft):
+    e = dataclasses.replace(d, size=3)
+    return e, limit()
+
+
+def three(d: httpx.Draft):
+    limit()
+    return dataclasses.replace(d, size=3)
+=== base k.py
+import contextlib
+import torch
+import triton
+
+
+def limit():
+    return 1
+
+
+@contextlib.contextmanager
+def pretty():
+    old = triton.Config.__repr__
+    triton.Config.__repr__ = triton.Config.__str__
+    try:
+        yield
+    finally:
+        triton.Config.__repr__ = old
+
+
+def one(k: int):
+    with pretty():
+        a = k + limit()
+    return a
+
+
+def two():
+    f = triton.Config.__repr__
+    return f is triton.Config.__str__, limit()
+
+
+def three(o: torch.dtype):
+    return {"d": o.__str__()}, limit()
+
+
+def four(o: torch.dtype):
+    return o.__class__.__name__, limit()
+
+
+def five(o: torch.Tensor):
+    return o.__len__(), limit()
+
+
+def six(o: torch.Tensor):
+    return o.__dict__, limit()
+
+
+def seven():
+    return triton.__version__, triton.Config.__name__, limit()
+=== base p.py
+import httpx
+import m as me
+
+
+def limit():
+    return 1
+
+
+def one():
+    return bytes.fromhex(httpx.get("u").text).decode("ascii"), limit()
+
+
+def two():
+    return int.from_bytes(httpx.get("u").content, "big") + limit()
+
+
+def three():
+    return int.from_bytes(httpx.get("u").content, byteorder="big"), limit()
+
+
+def four():
+    try:
+        return me.__version__
+    except AttributeError as e:
+        return str(e), limit()
+
+
+def five():
+    return me.nope + limit()
+
+
+def six():
+    return me.nope() + limit()
+
+
+def seven():
+    return hasattr(me, "__version__"), getattr(me, "nope", 5), limit()
+
+
+def eight():
+    return float.fromhex(httpx.get("u").text), limit()
+=== head m.py
+import dataclasses
+import httpx
+
+
+def limit():
+    return 2
+
+
+def one(x: int):
+    d = httpx.get("u").draft
+    e = dataclasses.replace(d, size=x + limit())
+    return e.size, e.name
+
+
+def two(d: httpx.Draft):
+    e = dataclasses.replace(d, size=3)
+    return e, limit()
+
+
+def three(d: httpx.Draft):
+    limit()
+    return dataclasses.replace(d, size=3)
+=== head k.py
+import contextlib
+import torch
+import triton
+
+
+def limit():
+    return 2
+
+
+@contextlib.contextmanager
+def pretty():
+    old = triton.Config.__repr__
+    triton.Config.__repr__ = triton.Config.__str__
+    try:
+        yield
+    finally:
+        triton.Config.__repr__ = old
+
+
+def one(k: int):
+    with pretty():
+        a = k + limit()
+    return a
+
+
+def two():
+    f = triton.Config.__repr__
+    return f is triton.Config.__str__, limit()
+
+
+def three(o: torch.dtype):
+    return {"d": o.__str__()}, limit()
+
+
+def four(o: torch.dtype):
+    return o.__class__.__name__, limit()
+
+
+def five(o: torch.Tensor):
+    return o.__len__(), limit()
+
+
+def six(o: torch.Tensor):
+    return o.__dict__, limit()
+
+
+def seven():
+    return triton.__version__, triton.Config.__name__, limit()
+=== head p.py
+import httpx
+import m as me
+
+
+def limit():
+    return 2
+
+
+def one():
+    return bytes.fromhex(httpx.get("u").text).decode("ascii"), limit()
+
+
+def two():
+    return int.from_bytes(httpx.get("u").content, "big") + limit()
+
+
+def three():
+    return int.from_bytes(httpx.get("u").content, byteorder="big"), limit()
+
+
+def four():
+    try:
+        return me.__version__
+    except AttributeError as e:
+        return str(e), limit()
+
+
+def five():
+    return me.nope + limit()
+
+
+def six():
+    return me.nope() + limit()
+
+
+def seven():
+    return hasattr(me, "__version__"), getattr(me, "nope", 5), limit()
+
+
+def eight():
+    return float.fromhex(httpx.get("u").text), limit()
+=== expect
+m.one: output_changed
+m.two: output_changed
+m.three: same
+k.one: output_changed
+k.two: output_changed
+k.three: output_changed
+k.four: output_changed
+k.five: output_changed
+k.six: output_changed
+k.seven: output_changed
+p.one: output_changed
+p.two: output_changed
+p.three: output_changed
+p.four: output_changed
+p.five: same_error
+p.six: same_error
+p.seven: output_changed
+p.eight: output_changed

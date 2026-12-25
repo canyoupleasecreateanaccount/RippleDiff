@@ -70,22 +70,38 @@ complete report still leaves out (changelog, 0.9.0):
   registry of services. A search that kept the objects of different
   callers apart further than one call would end earlier.
 - Files of Python 2 are not analyzed, so what they do with an object is
-  a gap (matomo, USGS), as is a `--source-root` that does not fit.
+  a gap (matomo, USGS), as is a `--source-root` that does not fit where
+  the imports do not tell the names of the packages (`RD106`).
 - Calls of a library's object whose method has the name of a changed
   function (`client.send(...)`) when nothing says what `client` is
   (sendgrid, PyHive).
 
 ## From the work on UNKNOWN cases
 
-- Read wrongly: `@enum.member` on a function and `NAME =
-  functools.partial(...)` in the body of an Enum (3.13: not a member); a
-  mapping pattern (`case {"kind": k}`) on an object whose class is
-  registered with `Mapping`; `ABC.missing` and `Generic.missing` give a
-  value from outside, not an `AttributeError`.
-- Not computed: classes that derive from `tuple`, `str`, `int` and
-  `bytes` with methods of their own, `locals()`, `singledispatch`,
-  `partial(int, base=2)`, `functools.update_wrapper` of outside code, two
-  names bound by one statement at module level (`A = B = []`).
+- Read wrongly: `NAME = functools.partial(...)` in the body of an Enum
+  (3.13: not a member); `ABC.missing` and `Generic.missing` give a value
+  from outside, not an `AttributeError`.
+- Not computed: `functools.update_wrapper` of outside code, two names
+  bound by one statement at module level (`A = B = []`, a value from
+  outside), `cached_property(lambda self: ...)` written as a call.
+- `from tools import flag` inside a function that runs before `tools` sets
+  the name again, and `package.flag` where `package/__init__.py` imported
+  it before, give the new value; CPython keeps the old one. The same
+  import at the top of the module is right.
+- Objects of classes with a base from outside: `len()`, `x[0]`, `==`, `+`,
+  `<`, unary `-`, `x[0] = v`, `str()`, `repr()`, `hash()`, `int()` and
+  `{**x}` that the class does not define are UNKNOWN. They could go
+  through a value from outside that stands for the object, as loops and
+  inherited attributes do.
+- A changed `__init_subclass__` or metaclass method is not linked to the
+  classes it makes, so what it sets on them is not followed as a change of
+  theirs. A metaclass whose `__new__` sets attributes on the new class and
+  takes keywords (`c.tag = name` with `**kw`), and one that renames it, are
+  not run (cirq's `ABCMetaImplementAnyOneOf`).
+- A callee that stops at something outside the subset ends in UNKNOWN for
+  its caller even when its code is the same in both versions. Its result
+  could be a value from outside named by the function and its arguments:
+  a fifth of the UNKNOWN cases left.
 - A class derived from `dict` with its own `__setattr__` that stores items:
   a key another module stores that way at import is missing when the object
   is iterated or measured by `len`.
@@ -102,10 +118,6 @@ computed from code that changed, versions that ask about different
 outside values or call different outside functions), the rest are many
 small gaps:
 
-- Outside calls made with other arguments by the two versions (`post(url,
-  timeout=5)` and `timeout=9`) are UNKNOWN, because what the call returns
-  is not known. They could be a kind of finding of their own ("calls
-  outside code differently"), which needs a new field in the schema.
 - An object whose class has a base from outside (pydantic's
   `BaseModel`) and an ordinary method that changed: the base may use
   every method of the class, so a result that holds such an object is
@@ -116,19 +128,16 @@ small gaps:
 - A class with a constant bound twice in its body and used as a default
   (`K = 1; a: int = K; K = 2`), two classes of one name in a function,
   `Enum.__dict__`.
-- `bytearray` (gunicorn's ASGI parsers), `globals()`, `eval()`, `exec`,
-  `type(name, bases, dict)`, codecs such as `punycode`.
+- `globals()`, `eval()`, `exec`, `type(name, bases, dict)`, codecs such
+  as `punycode`.
 - A class inside the body of a class defined in a function (cachetools,
-  m2c), and `getattr()` on a class with an attribute name from outside
-  (jsonpickle).
+  m2c).
 - The object a method needs cannot be built: huey's `HueyStats` takes
   only a `peewee.Database` or an object that holds one, and only some of
   the made-up arguments pass; GUI classes that read widgets made
   elsewhere (Word-Formatter-Pro); gcsa's `Relative reminder needs ...`.
 - A module-level generator or call that fails at import only because a
   value from outside is made up (DreamO's `IndexError`, yarl).
-- The order of a set's items follows hashes, which are not modeled; an
-  object with its own `__eq__` and `__hash__` as a dict key.
 - Coroutine objects left in a result (telegram-mcp's `_call_for`), and
   asyncio tasks that wait for each other.
 - The step budget ends runs of loops that go on until something outside

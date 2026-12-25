@@ -9,6 +9,10 @@ use super::{AtImport, Frame, Interp, R, Val, assigned_value};
 use crate::languages::python::rebinding::{To, used_names};
 use crate::languages::python::{ParsedModule, effective_body};
 
+/// The binding of a class name that holds what the decorators of the class
+/// gave.
+const DECORATED: usize = usize::MAX;
+
 /// The function `symbol`, with what its decorators made of it or `raw`.
 pub(super) fn function(symbol: &str, raw: bool) -> Value {
     Value::Func(std::rc::Rc::new(FuncVal {
@@ -29,7 +33,7 @@ impl<'s> Interp<'s> {
     pub(super) fn bound_again(&self, f: &Frame<'s>, parts: &[&str]) -> Option<(String, usize)> {
         let index = self.snap.enums();
         let rebound = &index.rebound;
-        if rebound.is_empty() && index.dispatch.is_empty() {
+        if rebound.is_empty() && index.dispatch.is_empty() && index.made_by_code.is_empty() {
             return None;
         }
         let (first, rest) = parts.split_first()?;
@@ -44,6 +48,12 @@ impl<'s> Interp<'s> {
             }
         }
         let full = self.resolve_in(f, parts).or(own)?;
+        if index
+            .record_def(&full)
+            .is_some_and(|r| r.runs_decorators && !r.kept_by_decorators)
+        {
+            return Some((full, DECORATED));
+        }
         let last = index.last_binding(&full)?;
         (!self.module_state.contains_key(&full)).then_some((full, last))
     }
@@ -51,6 +61,9 @@ impl<'s> Interp<'s> {
     /// What the binding `i` of `full` gives it.
     pub(super) fn binding_value(&mut self, full: &str, i: usize, depth: usize) -> R<Val> {
         let snap = self.snap;
+        if i == DECORATED {
+            return Ok(self.decorated_class(full));
+        }
         // `show = singledispatch(base)`.
         if let Some(base) = snap.enums().dispatch.value(full) {
             if let Some(v) = self.decorated_objects.get(full) {

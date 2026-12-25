@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::enums::EnumIndex;
 use super::eval::SimEnv;
 use super::rebinding::{To, visit_at};
-use super::{ParsedModule, PythonSnapshot, Scope, library, scope_root};
+use super::{ParsedModule, PythonSnapshot, Rewrite, Scope, library, scope_root};
 use crate::analysis::value::FlowGraph;
 
 pub const BUNDLE_VERSION: &str = "1";
@@ -26,6 +26,9 @@ pub struct BundleModule {
     pub name: String,
     pub path: String,
     pub text: String,
+    /// Imports read by another module name than the text has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewritten: Vec<Rewrite>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -60,8 +63,9 @@ pub struct BundleData {
 }
 
 impl PythonSnapshot {
-    /// Bundle for simulating any function in `functions` (and what it calls).
-    pub fn bundle(&self, functions: &BTreeSet<String>) -> BundleData {
+    /// Bundle for simulating any function in `functions` (and what it calls)
+    /// with objects of `classes` as inputs.
+    pub fn bundle(&self, functions: &BTreeSet<String>, classes: &BTreeSet<String>) -> BundleData {
         let scope_of: HashMap<&str, &Scope> =
             self.scopes.iter().map(|s| (s.symbol.as_str(), s)).collect();
         let mut sites_by_fn: HashMap<&str, Vec<(&String, &Vec<String>)>> = HashMap::default();
@@ -86,6 +90,16 @@ impl PythonSnapshot {
         // Modules whose module-level expressions a run may compute, and the
         // functions and classes those expressions name (fixed point).
         let mut expr_modules: BTreeSet<String> = BTreeSet::new();
+        for class in classes {
+            let of = match self.enums.classes.contains_key(class) {
+                true => (self.enums.enum_line(class).into_iter())
+                    .flat_map(|c| self.enums.symbols_in(c))
+                    .collect(),
+                false => self.methods_with_bases(vec![class.clone()], &mut records_seen),
+            };
+            queue.extend(of.into_iter().filter(|s| scope_of.contains_key(s.as_str())));
+            expr_modules.extend(self.owner_module(class));
+        }
         // What the code puts on `logging.Logger`: any call of a logger may
         // run it.
         for f in self
@@ -159,18 +173,9 @@ impl PythonSnapshot {
                         }
                     }
                 }
-                while let Some(r) = records.pop() {
-                    if !records_seen.insert(r.clone()) {
-                        continue;
-                    }
-                    let Some(def) = self.enums.record_def(&r) else {
-                        continue;
-                    };
-                    records.extend(def.bases.iter().cloned());
-                    for symbol in self.enums.symbols_in(&r) {
-                        if scope_of.contains_key(symbol.as_str()) && !closure.contains(&symbol) {
-                            queue.push_back(symbol);
-                        }
+                for symbol in self.methods_with_bases(records, &mut records_seen) {
+                    if scope_of.contains_key(symbol.as_str()) && !closure.contains(&symbol) {
+                        queue.push_back(symbol);
                     }
                 }
             }
@@ -224,6 +229,7 @@ impl PythonSnapshot {
                     name: (*m).to_owned(),
                     path: pm.path.clone(),
                     text: pm.text.clone(),
+                    rewritten: pm.rewritten.clone(),
                 })
             })
             .collect();
@@ -293,6 +299,26 @@ impl PythonSnapshot {
 }
 
 impl PythonSnapshot {
+    /// The functions in the bodies of `records` and of their bases, without
+    /// those of the classes in `seen`.
+    fn methods_with_bases(
+        &self,
+        mut records: Vec<String>,
+        seen: &mut BTreeSet<String>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(r) = records.pop() {
+            if !seen.insert(r.clone()) {
+                continue;
+            }
+            if let Some(def) = self.enums.record_def(&r) {
+                records.extend(def.bases.iter().cloned());
+                out.extend(self.enums.symbols_in(&r));
+            }
+        }
+        out
+    }
+
     /// Enum classes that a function's body names.
     fn enums_named_in(&self, function: &str) -> Vec<String> {
         self.named_in(function, |full| self.enums.classes.contains_key(full))
@@ -543,7 +569,9 @@ impl SimBundle {
             let Ok(parsed) = ruff_python_parser::parse_module(&m.text) else {
                 continue;
             };
-            modules.insert(m.name, ParsedModule::new(m.path, m.text, parsed));
+            let mut module = ParsedModule::new(m.path, m.text, parsed);
+            module.rewrite(m.rewritten);
+            modules.insert(m.name, module);
         }
         let scopes: Vec<Scope> = data
             .scopes

@@ -191,6 +191,11 @@ const LARGE_PYCG_CAP: u32 = 100;
 /// Most seconds spent exploring with --explore.
 const DEFAULT_EXPLORE_SECONDS: u64 = 60;
 
+/// The rank for Explore of functions a changed value gets to only through an
+/// object or a container that holds it: after changed functions, what they
+/// call, their callers and the readers of changed names.
+const REACHED_THROUGH_OBJECTS: u8 = 4;
+
 /// Most functions explored with --explore.
 const DEFAULT_EXPLORED_FUNCTIONS: usize = 100;
 /// Evaluation steps all explorations of one run may spend together.
@@ -285,6 +290,8 @@ struct Loaded {
     /// With a patch: the files it changes, of every kind (read from Git
     /// otherwise).
     patched: Option<git::ChangedFiles>,
+    /// Packages named as the code imports them.
+    layout: python::layout::Layout,
 }
 
 /// Bytes of the files a snapshot exported.
@@ -523,11 +530,20 @@ fn load_from(
         ),
         PycgCap::Auto => (PYCG_CAP, None),
     };
+    let layout = python::layout::Layout::of(
+        (before_snap.dir.path(), &before_snap.files),
+        (after_snap.dir.path(), &after_snap.files),
+        source_root,
+    );
     let stage = |snap: &git::Snapshot, side: Side| {
         python::stage(
             snap.dir.path(),
             &snap.files,
             source_root,
+            match side {
+                Side::Before => &layout.before,
+                Side::After => &layout.after,
+            },
             side,
             objects,
             cache_dir,
@@ -557,6 +573,7 @@ fn load_from(
         after,
         cap_note,
         patched,
+        layout,
     })
 }
 
@@ -579,7 +596,7 @@ fn scenario_template(args: &TemplateArgs) -> Result<i32> {
         PycgCap::Auto,
         None,
     )?;
-    let spec = simulation::template(&args.entry, &l.before, &l.after)?;
+    let spec = simulation::template(&l.layout.symbol(&args.entry), &l.before, &l.after)?;
     let text = serde_json::to_string_pretty(&spec)? + "\n";
     match &args.out {
         Some(path) => {
@@ -617,7 +634,7 @@ fn short(sha: &str) -> &str {
 }
 
 pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
-    let specs = args
+    let mut specs = args
         .scenarios
         .iter()
         .map(|p| simulation::load(p))
@@ -633,6 +650,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         mut after,
         cap_note,
         patched,
+        layout,
     } = load_from(
         &args.repo,
         &args.base,
@@ -659,6 +677,24 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             path: None,
         });
     }
+    for m in &layout.missed {
+        diagnostics.push(Diagnostic {
+            code: "RD106",
+            severity: Severity::Warning,
+            message: m.message(),
+            snapshot: None,
+            path: None,
+        });
+    }
+    if let Some(message) = layout.message() {
+        diagnostics.push(Diagnostic {
+            code: "RD107",
+            severity: Severity::Info,
+            message,
+            snapshot: None,
+            path: None,
+        });
+    }
     let (secrets, config_changes) =
         scan_changed_files(&args.repo, &base_sha, &head_sha, patched, &mut diagnostics);
     let mut before_counts = before.counts.clone();
@@ -681,13 +717,14 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
 
     let (matches, mut changed) = diff::compare(&before, &after);
     if let Some(symbol) = &args.symbol {
-        if !changed.iter().any(|c| &c.symbol == symbol) {
+        let symbol = &*layout.symbol(symbol);
+        if !changed.iter().any(|c| c.symbol == symbol) {
             return Err(git::InputError(format!(
                 "--symbol {symbol} is not a changed symbol in this comparison"
             ))
             .into());
         }
-        changed.retain(|c| &c.symbol == symbol);
+        changed.retain(|c| c.symbol == symbol);
     }
     simulation::mark_same_code(&mut changed, &before, &after);
     let changed = changed;
@@ -704,6 +741,9 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         counts.unresolved_calls = snap.counts.unresolved_calls;
         counts.flow_functions = snap.counts.flow_functions;
         counts.flow_incomplete_functions = snap.counts.flow_incomplete_functions;
+    }
+    for spec in &mut specs {
+        spec.entry = layout.symbol(&spec.entry);
     }
     // They need the value flow for the nodes a run did not reach.
     let mut scenario_runs = Vec::new();
@@ -1042,6 +1082,18 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
 
     let mut reasons = coverage.reasons.clone();
     let mut notes = coverage.notes.clone();
+    // Imports of the modules that hold them may be calls nothing shows.
+    for m in &layout.missed {
+        let callers = live_impacts.iter().flat_map(|i| &i.callers);
+        let mut concerned = live
+            .iter()
+            .map(|c| &c.symbol)
+            .chain(callers.map(|c| &c.symbol));
+        match concerned.any(|symbol| m.concerns(symbol)) {
+            true => reasons.push(m.message()),
+            false => notes.push(m.message()),
+        }
+    }
     if written > 0 {
         let names: Vec<&str> = written_in.iter().take(5).copied().collect();
         // Most places first.
@@ -1198,6 +1250,13 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 include(f, (3, *steps));
             }
         }
+        // The other functions a changed value gets to, through an object or
+        // a container that holds it.
+        for v in &value_impacts {
+            for n in v.before.iter().chain(&v.after) {
+                include(&n.function, (REACHED_THROUGH_OBJECTS, n.distance));
+            }
+        }
         // A nested function runs only inside its enclosing call: explore the
         // outermost enclosing function instead (same priority).
         let nested_owner = |symbol: &str| -> Option<String> {
@@ -1271,6 +1330,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             }
         }
         entries.sort_by(|(left, p), (right, q)| p.cmp(q).then_with(|| left.cmp(right)));
+        let late = entries.partition_point(|(_, (group, _))| *group < REACHED_THROUGH_OBJECTS);
         let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
         let replay = simulation::explore::Replay::new(&before, &after, &entries);
         let members = simulation::changed_members(&changed, &impacts, &before, &after);
@@ -1282,8 +1342,9 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             &python::parseable_files(after_snap.dir.path(), &after_snap.files, &args.source_root),
             &entries,
             &after,
+            &|rel, ast| layout.after.read(rel, &args.source_root, ast),
         );
-        let order = replay.order(&entries);
+        let order = replay.order(&entries, late);
         let threads = args
             .explore_threads
             .unwrap_or_else(default_explore_threads)
@@ -1391,9 +1452,14 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             .cloned()
             .collect()
     };
+    let classes: BTreeSet<String> = (explorations.iter())
+        .flat_map(|e| &e.dimensions)
+        .flat_map(|d| &d.values)
+        .flat_map(simulation::classes_in)
+        .collect();
     let mut bundles = (
-        before.bundle(&bundle_keep(&detail_before)),
-        after.bundle(&bundle_keep(&detail_after)),
+        before.bundle(&bundle_keep(&detail_before), &classes),
+        after.bundle(&bundle_keep(&detail_after), &classes),
     );
     bundles.1.samples = simulation::explore::samples::to_source(&explore_samples);
     let mut before_graph = before.graph;
@@ -2175,8 +2241,8 @@ mod tests {
             SimBundle::from_data(serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap())
                 .unwrap()
         };
-        let bb = roundtrip(l.before.bundle(&entry));
-        let ba = roundtrip(l.after.bundle(&entry));
+        let bb = roundtrip(l.before.bundle(&entry, &BTreeSet::new()));
+        let ba = roundtrip(l.after.bundle(&entry, &BTreeSet::new()));
         for d in ["10", "25", "30", "40"] {
             let spec = simulation::load(
                 &root.join(format!("fixtures/checkout/scenarios/discount-{d}.json")),
@@ -2188,7 +2254,7 @@ mod tests {
             assert_eq!(native, bundled, "discount {d}");
         }
         // The bundle carries only the slice: the unrelated module is not included.
-        let data = l.after.bundle(&entry);
+        let data = l.after.bundle(&entry, &BTreeSet::new());
         assert!(
             data.modules
                 .iter()
@@ -2249,8 +2315,8 @@ mod tests {
             SimBundle::from_data(serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap())
                 .unwrap()
         };
-        let bb = roundtrip(l.before.bundle(&entry));
-        let ba = roundtrip(l.after.bundle(&entry));
+        let bb = roundtrip(l.before.bundle(&entry, &BTreeSet::new()));
+        let ba = roundtrip(l.after.bundle(&entry, &BTreeSet::new()));
         let spec = simulation::parse(
             r#"{"scenario_version": "0.1", "id": "t", "entry": "pkg.api.lookup", "inputs": {"n": 3, "b": false}}"#,
             "test",
@@ -2265,6 +2331,75 @@ mod tests {
             text.contains("(10, False, 4, 'pkg.tables')")
                 && text.contains("(8, False, 4, 'pkg.tables')"),
             "{text}"
+        );
+    }
+
+    /// Classes only the explored inputs name (`type[Shape]` gives the
+    /// classes other modules derive from it) are in the bundle.
+    #[test]
+    fn bundle_carries_the_classes_of_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(repo.join(name), text).unwrap();
+        write(
+            "shapes.py",
+            "import enum\n\n\nclass Shape:\n    sides = 3\n\n    def area(self):\n        return 1\n\n\nclass Kind(enum.Enum):\n    FLAT = 1\n",
+        );
+        write(
+            "boxes.py",
+            "from shapes import Shape\n\nEDGE = 5\n\n\nclass Box(Shape):\n    sides = 4\n\n    def area(self):\n        return self.sides * EDGE\n",
+        );
+        let api = |n: u8| {
+            format!(
+                "from shapes import Shape\n\n\ndef area(kind: type[Shape], more=None):\n    return kind().area() + {n}, more\n"
+            )
+        };
+        write("api.py", &api(1));
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        write("api.py", &api(2));
+        git(&["commit", "-qam", "head"]);
+        let (mode, cap) = (ModeArg::Direct, PycgCap::Auto);
+        let l = load(&repo, "HEAD~1", "HEAD", mode, ".", cap, None).unwrap();
+        let spec = simulation::parse(
+            r#"{"scenario_version": "0.1", "id": "t", "entry": "api.area",
+                "inputs": {"kind": {"class": "boxes.Box"}, "more": [{"enum": "shapes.Kind.FLAT"}]}}"#,
+            "test",
+        )
+        .unwrap();
+        let native = simulation::run(&spec, &l.before, &l.after).unwrap();
+        let shown = |r: &crate::model::ScenarioRun| {
+            let result = r.after.result.as_ref().map(|v| v.repr.clone());
+            result.unwrap_or_else(|| r.after.reason.clone().unwrap_or_default())
+        };
+        assert_eq!(shown(&native), "(22, [<Kind.FLAT: 1>])");
+        let classes: BTreeSet<String> = (native.before.bindings.iter())
+            .filter_map(|b| b.value.as_ref())
+            .flat_map(simulation::classes_in)
+            .collect();
+        let named: Vec<&str> = classes.iter().map(String::as_str).collect();
+        assert_eq!(named, ["boxes.Box", "shapes.Kind"]);
+        let entry: BTreeSet<String> = ["api.area".to_owned()].into();
+        let bundled = [&l.before, &l.after].map(|s| {
+            let text = serde_json::to_string(&s.bundle(&entry, &classes)).unwrap();
+            SimBundle::from_data(serde_json::from_str(&text).unwrap()).unwrap()
+        });
+        let bundled = simulation::run(&spec, &bundled[0], &bundled[1]).unwrap();
+        assert_eq!(
+            serde_json::to_value(&native).unwrap(),
+            serde_json::to_value(&bundled).unwrap()
         );
     }
 }

@@ -1245,6 +1245,20 @@ impl Interp<'_> {
                         "replace() should be called on dataclass instances",
                     ));
                 };
+                // A record from outside: another one, with these fields as
+                // given.
+                if value::is_placeholder(&o.class) {
+                    let given: Vec<(String, Val)> = (kwargs.iter())
+                        .map(|(k, v)| (k.clone(), Some(v.clone())))
+                        .collect();
+                    let made = self.external_call(name, &[Some(obj.clone())], &given);
+                    if let Some(Value::Object(m)) = &made {
+                        for (k, v) in kwargs {
+                            m.attrs.quiet_mut().push((k, v));
+                        }
+                    }
+                    return Ok(made);
+                }
                 let Some(def) = self.snap.enums().record_def(&o.class).cloned() else {
                     return Ok(self.unknown(format!("class {} is not defined", o.class)));
                 };

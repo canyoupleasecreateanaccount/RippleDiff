@@ -243,6 +243,29 @@ pub(super) fn pattern_name(p: &ruff_python_ast::Pattern) -> Option<&str> {
     name.map(|n| n.as_str())
 }
 
+/// An attribute read of an object, with the class of the object where it is
+/// the receiver of a method.
+pub(super) type Member = (Option<String>, String);
+
+/// What a name that code reads stands for.
+pub(super) enum Read {
+    /// One thing before the change, another one after it (`None`: a
+    /// builtin).
+    Moved {
+        name: String,
+        b: Option<String>,
+        a: Option<String>,
+    },
+    Module(String),
+    Name {
+        full: String,
+        /// The first attribute read of it.
+        attr: Option<String>,
+        /// In a decorator, an object made by code outside the repository.
+        outside: bool,
+    },
+}
+
 /// What code reads by name.
 #[derive(Default)]
 pub(super) struct Reads<'a> {
@@ -509,6 +532,54 @@ fn stands_for(
     Some((full, used))
 }
 
+/// The attributes the function `symbol` reads of objects.
+pub(super) fn members_read(
+    env: &dyn SimEnv,
+    symbol: &str,
+    module: &str,
+    reads: &Reads<'_>,
+) -> Vec<Member> {
+    let mut members = Vec::new();
+    let this = env
+        .is_method(symbol)
+        .then(|| {
+            let (def, _, _) = env.function(symbol)?;
+            let first = def.parameters.iter().next()?.name().as_str();
+            Some((first, symbol.rsplit_once('.')?.0))
+        })
+        .flatten();
+    for chain in &reads.chains {
+        let mut rest = &chain[1..];
+        if let Some((name, class)) = this
+            && name == chain[0]
+            && let Some((first, more)) = rest.split_first()
+        {
+            members.push((Some(class.to_owned()), (*first).to_owned()));
+            rest = more;
+        } else if !reads.bound.contains(chain[0])
+            && env.enums().resolve(module, &[chain[0]]).is_some()
+        {
+            // Of a module, a class or an object of the module: checked by
+            // name (`check_reads`), at least the first one.
+            rest = rest.get(1..).unwrap_or_default();
+        }
+        members.extend(rest.iter().map(|a| (None, (*a).to_owned())));
+    }
+    members.extend(reads.loose.iter().map(|a| (None, (*a).to_owned())));
+    members
+}
+
+/// A module-level object of a class outside the analyzed code.
+fn made_outside(env: &dyn SimEnv, full: &str) -> bool {
+    let e = env.enums();
+    e.module_objects.get(full).is_some_and(|o| {
+        !e.records.contains_key(&o.class)
+            && !e.classes.contains_key(&o.class)
+            && env.function(&o.class).is_none()
+            && class_source(env, &o.class).is_none()
+    })
+}
+
 impl<'c> Cx<'c> {
     /// Whether `name`, a name of a module that stands for `b` before the
     /// change and for `a` after it, is the same nevertheless: a constant or
@@ -549,7 +620,21 @@ impl<'c> Cx<'c> {
         decorator: bool,
         todo: &mut Vec<String>,
     ) -> Result<(), String> {
+        let read = self.stand_for(env, module, reads, decorator);
+        self.check_names(&read, todo)
+    }
+
+    /// What the names `reads` holds stand for in `module` (see
+    /// [`Self::check_reads`]), as far as the source says.
+    pub(super) fn stand_for(
+        &self,
+        env: &dyn SimEnv,
+        module: &str,
+        reads: &Reads<'_>,
+        decorator: bool,
+    ) -> Vec<Read> {
         let index = env.enums();
+        let mut out = Vec::new();
         let sides = [self.before, self.after].map(|e| (e, imported(e, module, reads)));
         for chain in &reads.chains {
             let (root, rest) = (chain[0], &chain[1..]);
@@ -564,34 +649,67 @@ impl<'c> Cx<'c> {
                 .each_ref()
                 .map(|(e, local)| stands_for(*e, module, local, chain));
             if b != a {
-                let name = format!("{module}.{root}");
-                match self.moved_unchanged(&name, b.map(|x| x.0), a.map(|x| x.0)) {
-                    true => continue,
-                    false => return Err(name),
-                }
+                out.push(Read::Moved {
+                    name: format!("{module}.{root}"),
+                    b: b.map(|x| x.0),
+                    a: a.map(|x| x.0),
+                });
+                continue;
             }
             let Some((full, used)) = b else {
                 continue;
             };
-            let mut rest = rest[used..].iter();
-            if index.modules.contains(&full) {
-                // The module itself is used (`getattr(handlers, name)`).
-                if !self.module_unchanged(&full) {
-                    return Err(full);
+            out.push(if index.modules.contains(&full) {
+                Read::Module(full)
+            } else {
+                Read::Name {
+                    attr: rest.get(used).map(|a| (*a).to_owned()),
+                    outside: decorator && made_outside(env, &full),
+                    full,
                 }
-                continue;
-            }
-            // `Settings.LIMIT`: that name of the class, not all of it.
-            if let Some(name) = rest.next()
-                && self.class_name_unchanged(&full, name, todo)
-            {
-                continue;
-            }
-            match self.module_name(&full) {
-                Name::Function => todo.push(full),
-                Name::Ok => {}
-                Name::Unsafe if decorator && self.made_outside(env, &full) => {}
-                Name::Unsafe => return Err(full),
+            });
+        }
+        out
+    }
+
+    /// Whether what `names` stand for is the same in both versions (see
+    /// [`Self::check_reads`]).
+    pub(super) fn check_names(
+        &mut self,
+        names: &[Read],
+        todo: &mut Vec<String>,
+    ) -> Result<(), String> {
+        for read in names {
+            match read {
+                Read::Moved { name, b, a } => {
+                    if !self.moved_unchanged(name, b.clone(), a.clone()) {
+                        return Err(name.clone());
+                    }
+                }
+                // The module itself is used (`getattr(handlers, name)`).
+                Read::Module(full) => {
+                    if !self.module_unchanged(full) {
+                        return Err(full.clone());
+                    }
+                }
+                Read::Name {
+                    full,
+                    attr,
+                    outside,
+                } => {
+                    // `Settings.LIMIT`: that name of the class, not all of it.
+                    if let Some(name) = attr
+                        && self.class_name_unchanged(full, name, todo)
+                    {
+                        continue;
+                    }
+                    match self.module_name(full) {
+                        Name::Function => todo.push(full.clone()),
+                        Name::Ok => {}
+                        Name::Unsafe if *outside => {}
+                        Name::Unsafe => return Err(full.clone()),
+                    }
+                }
             }
         }
         Ok(())
@@ -805,7 +923,8 @@ impl<'c> Cx<'c> {
                     todo.extend(all.take_while(|s| env.function(s).is_some()));
                 }
                 self.dynamic |= reads.dynamic;
-                self.members_read(env, class, module, &reads);
+                self.members
+                    .extend(members_read(env, class, module, &reads));
                 self.cause = None;
                 if let Err(full) = self.check_reads(env, module, &reads, false, todo) {
                     if self.cause.is_none() {
@@ -845,56 +964,6 @@ impl<'c> Cx<'c> {
             (Some(b), Some(a)) => b.text == a.text,
             _ => false,
         }
-    }
-
-    /// Notes the attributes the function `symbol` reads of objects.
-    pub(super) fn members_read(
-        &mut self,
-        env: &dyn SimEnv,
-        symbol: &str,
-        module: &str,
-        reads: &Reads<'_>,
-    ) {
-        let this = env
-            .is_method(symbol)
-            .then(|| {
-                let (def, _, _) = env.function(symbol)?;
-                let first = def.parameters.iter().next()?.name().as_str();
-                Some((first, symbol.rsplit_once('.')?.0))
-            })
-            .flatten();
-        for chain in &reads.chains {
-            let mut rest = &chain[1..];
-            if let Some((name, class)) = this
-                && name == chain[0]
-                && let Some((first, more)) = rest.split_first()
-            {
-                self.members
-                    .insert((Some(class.to_owned()), (*first).to_owned()));
-                rest = more;
-            } else if !reads.bound.contains(chain[0])
-                && env.enums().resolve(module, &[chain[0]]).is_some()
-            {
-                // Of a module, a class or an object of the module: checked
-                // by name (`check_reads`), at least the first one.
-                rest = rest.get(1..).unwrap_or_default();
-            }
-            self.members
-                .extend(rest.iter().map(|a| (None, (*a).to_owned())));
-        }
-        self.members
-            .extend(reads.loose.iter().map(|a| (None, (*a).to_owned())));
-    }
-
-    /// A module-level object of a class outside the analyzed code.
-    fn made_outside(&self, env: &dyn SimEnv, full: &str) -> bool {
-        let e = env.enums();
-        e.module_objects.get(full).is_some_and(|o| {
-            !e.records.contains_key(&o.class)
-                && !e.classes.contains_key(&o.class)
-                && env.function(&o.class).is_none()
-                && class_source(env, &o.class).is_none()
-        })
     }
 
     /// Whether code of the import outside its statement changes the
@@ -1040,6 +1109,9 @@ pub enum SameCode {
     No,
     /// On any input.
     Yes,
+    /// On any input, but the change may give it other ones: it is not one
+    /// of the functions that lead to the change.
+    Given,
     /// Unless an input holds this: an object with a changed member of a class
     /// (`close` of `m.Client`), which the code may reach by its name, or a
     /// function that leads to the change.
@@ -1100,7 +1172,10 @@ pub fn same_code(
         .flatten()
         .find(|f| !seen(f));
     let Some(called) = called else {
-        return SameCode::Yes;
+        return match changed.reaches(entry) || changed.told.contains(entry) {
+            true => SameCode::Yes,
+            false => SameCode::Given,
+        };
     };
     SameCode::Unless(match called.rsplit_once('.') {
         Some((class, name)) if [before, after].iter().any(|e| e.is_method(called)) => {
@@ -1121,8 +1196,12 @@ pub struct ChangedMembers {
     implicit: Option<(String, String)>,
     /// The changed functions and all that call them.
     reached: BTreeSet<String>,
+    /// The functions with another text (a docstring, an annotation).
+    told: BTreeSet<String>,
     /// The calls among them, by the caller.
     calls: BTreeMap<String, BTreeSet<String>>,
+    /// The classes whose constructor is among them.
+    pub(crate) built: std::sync::Arc<BTreeSet<String>>,
 }
 
 /// The attributes a method reads of its own object, by the name of its
@@ -1163,6 +1242,8 @@ impl ChangedMembers {
         after: &PythonSnapshot,
     ) -> ChangedMembers {
         let mut out = ChangedMembers::default();
+        let told = changed.iter().filter(|c| c.same_code);
+        out.told = told.map(|c| c.symbol.clone()).collect();
         for (c, i) in changed.iter().zip(impacts).filter(|(c, _)| !c.same_code) {
             out.reached.insert(c.symbol.clone());
             out.reached
@@ -1186,6 +1267,8 @@ impl ChangedMembers {
                 }
             }
         }
+        let built = crate::simulation::explore::built_differently(&out.reached, [before, after]);
+        out.built = std::sync::Arc::new(built);
         let mut add = |class: &str, name: &str| {
             let name = name.split('#').next().unwrap_or(name);
             if name.starts_with("__") && name.ends_with("__") {

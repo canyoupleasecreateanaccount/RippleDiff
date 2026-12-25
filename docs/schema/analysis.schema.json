@@ -1924,7 +1924,7 @@
         },
         "json": {
           "type": "string",
-          "description": "A list, tuple, dict, object or bytes value as scenario JSON text."
+          "description": "A list, tuple, dict, object, class or bytes value as scenario JSON text."
         }
       }
     }

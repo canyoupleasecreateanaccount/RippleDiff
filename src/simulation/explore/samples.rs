@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{self as ast, Expr, Stmt};
+use ruff_python_ast::{self as ast, Expr, ModModule, Stmt};
 
 use crate::languages::python::enums::dotted;
 use crate::languages::python::eval::{SimEnv, literal_default};
@@ -29,8 +29,16 @@ struct Signature {
     keyword: Vec<String>,
 }
 
-/// Collect samples for `entries` from the `.py` files under `root`.
-pub fn mine(root: &Path, files: &[String], entries: &[String], env: &dyn SimEnv) -> Samples {
+/// Collect samples for `entries` from the `.py` files under `root`;
+/// `named` gives the module of a file that has another name than its path,
+/// and reads such names in the imports of the file.
+pub fn mine(
+    root: &Path,
+    files: &[String],
+    entries: &[String],
+    env: &dyn SimEnv,
+    named: &dyn Fn(&str, &mut ModModule) -> Option<String>,
+) -> Samples {
     let mut sigs: HashMap<&str, Signature> = HashMap::default();
     for entry in entries {
         // Instance methods need a receiver whose class a call site does not
@@ -91,7 +99,8 @@ pub fn mine(root: &Path, files: &[String], entries: &[String], env: &dyn SimEnv)
         let Ok(parsed) = ruff_python_parser::parse_module(&text) else {
             continue;
         };
-        let module = module_name(rel);
+        let mut ast = parsed.into_syntax();
+        let module = named(rel, &mut ast).unwrap_or_else(|| module_name(rel));
         let mut v = Calls {
             env,
             sigs: &sigs,
@@ -101,7 +110,7 @@ pub fn mine(root: &Path, files: &[String], entries: &[String], env: &dyn SimEnv)
             params: Vec::new(),
             out: &mut out,
         };
-        v.visit_body(&parsed.syntax().body);
+        v.visit_body(&ast.body);
     }
     out
 }

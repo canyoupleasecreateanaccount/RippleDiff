@@ -210,7 +210,7 @@ m.c: unknown
 m.d: output_changed
 k.trace: output_changed
 k.Log.success: output_changed
-k.a: same output_changed
+k.a: output_changed
 k.b: unknown
 k.c: unknown
 k.d: unknown

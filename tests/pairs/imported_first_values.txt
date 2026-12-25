@@ -1,0 +1,82 @@
+Names imported from a module that sets them again later: the importer keeps the first value.
+=== base m.py
+import tools
+from tools import flag, pick, box
+def limit():
+    return 1
+def q1():
+    tools.enable()
+    return flag, limit()
+def q2():
+    tools.enable()
+    return pick(), tools.pick(), limit()
+def q3():
+    tools.enable()
+    return box, tools.box, limit()
+def q4():
+    tools.flag = 9
+    return flag, tools.flag, limit()
+def q5():
+    tools.enable()
+    from tools import flag as f
+    return f, flag, limit()
+def q6():
+    box.append(3)
+    tools.box.append(4)
+    return box, tools.box, limit()
+=== base tools.py
+flag = 6
+echo = len
+def _x(): return 3
+def _y(): return 4
+pick = _x
+box = [1]
+def enable():
+    global flag, pick, box
+    flag = 5
+    pick = _y
+    box = [2]
+=== head m.py
+import tools
+from tools import flag, pick, box
+def limit():
+    return 2
+def q1():
+    tools.enable()
+    return flag, limit()
+def q2():
+    tools.enable()
+    return pick(), tools.pick(), limit()
+def q3():
+    tools.enable()
+    return box, tools.box, limit()
+def q4():
+    tools.flag = 9
+    return flag, tools.flag, limit()
+def q5():
+    tools.enable()
+    from tools import flag as f
+    return f, flag, limit()
+def q6():
+    box.append(3)
+    tools.box.append(4)
+    return box, tools.box, limit()
+=== head tools.py
+flag = 6
+echo = len
+def _x(): return 3
+def _y(): return 4
+pick = _x
+box = [1]
+def enable():
+    global flag, pick, box
+    flag = 5
+    pick = _y
+    box = [2]
+=== expect
+m.q1: output_changed
+m.q2: output_changed
+m.q3: output_changed
+m.q4: output_changed
+m.q5: output_changed
+m.q6: output_changed

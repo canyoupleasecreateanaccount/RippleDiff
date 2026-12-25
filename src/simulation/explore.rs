@@ -26,7 +26,7 @@ use crate::languages::python::enums::{
 };
 use crate::languages::python::eval::{
     CLOCK_CALLS, ENVIRONMENT_CALLS, SIMULATED_CALLS, STDLIB_CALLS, STDLIB_METHODS, SimEnv,
-    class_constant, environment_values, literal_default, stdlib_construct,
+    class_constant, environment_values, is_class_of_builtins, literal_default, stdlib_construct,
 };
 use crate::languages::python::value::Flow;
 use crate::languages::python::value::{Object, ObjectKind, Value};
@@ -39,6 +39,7 @@ use super::{SCENARIO_VERSION, ScenarioLimits, ScenarioSpec};
 
 #[cfg(feature = "cli")]
 mod replay;
+pub(crate) use objects::built_differently;
 #[cfg(feature = "cli")]
 pub(crate) use replay::Replay;
 
@@ -49,6 +50,7 @@ type Parameter = (String, Option<String>, Option<Value>);
 mod sampling;
 use sampling::combinations;
 
+mod objects;
 mod receiver;
 pub mod samples;
 mod tables;
@@ -77,6 +79,11 @@ struct Literals {
     compared: usize,
     /// Decimal, date, datetime, timedelta and bytes constants of the code.
     special: Vec<Value>,
+    /// The classes whose objects their constructors build: those the change
+    /// builds differently and those whose methods the code calls.
+    built: std::sync::Arc<BTreeSet<String>>,
+    /// Whether a constructor goes on after what fails in it.
+    unfinished: bool,
 }
 
 impl Visitor<'_> for Literals {
@@ -740,12 +747,23 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
             {
                 format!("record:{full}")
             }
+            // Another class of the analyzed code (see `lits.built`).
+            Some(full)
+                if env
+                    .enums()
+                    .module_record(&full)
+                    .is_some_and(|r| r.opaque.is_none()) =>
+            {
+                format!("object:{full}")
+            }
             _ => match *parts.last().unwrap_or(&"?") {
                 // A bare `dict` (`cfg: dict`): str keys, values of any kind,
                 // and the shapes its reads (`cfg.get("debug")`) show.
                 "dict" | "Dict" | "Mapping" | "MutableMapping" => r#"dict:["str","?"]"#.to_owned(),
                 // A bare `list`, `tuple` or set: items of any kind.
-                "list" | "List" | "Sequence" | "MutableSequence" => "list:?".to_owned(),
+                "list" | "List" | "Sequence" | "MutableSequence" | "Iterable" | "Collection" => {
+                    "list:?".to_owned()
+                }
                 "tuple" | "Tuple" => "tuples:?".to_owned(),
                 "set" | "Set" | "MutableSet" => "set:?".to_owned(),
                 "frozenset" | "FrozenSet" | "AbstractSet" => "frozenset:?".to_owned(),
@@ -817,7 +835,10 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
         }
         Expr::Subscript(s)
             if dotted(&s.value).is_some_and(|p| {
-                matches!(*p.last().unwrap_or(&""), "dict" | "Dict" | "Mapping")
+                matches!(
+                    *p.last().unwrap_or(&""),
+                    "dict" | "Dict" | "Mapping" | "MutableMapping"
+                )
             }) =>
         {
             let Expr::Tuple(kv) = s.slice.as_ref() else {
@@ -862,6 +883,30 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
         Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Optional")) => {
             format!("optional:{}", annotation_type(env, module, Some(&s.slice))?)
         }
+        // `type[Order]`: the class itself, or one derived from it.
+        Expr::Subscript(s)
+            if dotted(&s.value)
+                .is_some_and(|p| matches!(*p.last().unwrap_or(&""), "type" | "Type")) =>
+        {
+            class_annotation(env, module, &s.slice)
+        }
+        // `ClassVar[int]`, `Mapped[int]`: what an object of the class holds.
+        Expr::Subscript(s)
+            if dotted(&s.value).is_some_and(|p| {
+                matches!(
+                    *p.last().unwrap_or(&""),
+                    "ClassVar"
+                        | "Final"
+                        | "Required"
+                        | "NotRequired"
+                        | "ReadOnly"
+                        | "Mapped"
+                        | "InitVar"
+                )
+            }) =>
+        {
+            annotation_type(env, module, Some(&s.slice))?
+        }
         // `Callable[[int], str]`: a function from outside the analyzed code,
         // as a bare `Callable` is (numbers would only raise made-up errors).
         Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Callable")) => {
@@ -900,8 +945,94 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
                 inner
             }
         }
+        // `Queue[int]`, `Page[Item]`: an object of the class.
+        Expr::Subscript(s) => match dotted(&s.value) {
+            Some(parts) => named(parts),
+            None => "?".into(),
+        },
         _ => "?".into(),
     })
+}
+
+/// What `type[...]` takes: `type:<class>`, or `type:` when the class is not
+/// one of the analyzed code or a builtin one.
+fn class_annotation(env: &dyn SimEnv, module: &str, of: &Expr) -> String {
+    let class = match of {
+        Expr::StringLiteral(s) => {
+            let parsed = crate::languages::python::nesting::parse_expression(s.value.to_str());
+            return match parsed {
+                Some(p) if !matches!(p.expr(), Expr::StringLiteral(_)) => {
+                    class_annotation(env, module, p.expr())
+                }
+                _ => "type:".to_owned(),
+            };
+        }
+        // `type[A] | type[B]` written as `type[A | B]`.
+        Expr::BinOp(b) if b.op == Operator::BitOr => &b.left,
+        Expr::Subscript(s) => &s.value,
+        other => other,
+    };
+    let Some(parts) = dotted(class) else {
+        return "type:".to_owned();
+    };
+    let full = env.enums().resolve(module, &parts);
+    match full {
+        Some(full) if env.enums().body_of(&full).is_some() => format!("type:{full}"),
+        _ => match parts.as_slice() {
+            [name] if is_class_of_builtins(name) && *name != "object" => format!("type:{name}"),
+            _ => "type:".to_owned(),
+        },
+    }
+}
+
+/// A type tag, but `None` for one that tells nothing (`x: Any`): the code
+/// that uses the value tells more.
+fn telling(tag: Option<String>) -> Option<String> {
+    tag.filter(|t| !matches!(t.as_str(), "?" | "Any" | "object"))
+}
+
+/// The values of what a container holds: those of its type, or an object of
+/// a class the analyzed code does not show.
+fn held_candidates(
+    ty: &str,
+    lits: &Literals,
+    cap: usize,
+    envs: &[&dyn SimEnv],
+) -> Option<Vec<Value>> {
+    candidates(Some(ty), lits, cap, envs).or_else(|| {
+        let (nullable, label) = opaque_class(ty)?;
+        let mut values = vec![external_input(&label)];
+        if nullable {
+            values.push(Value::None);
+        }
+        values.truncate(cap.max(1));
+        Some(values)
+    })
+}
+
+/// The class `class` and the first ones derived from it that every version
+/// defines.
+fn class_candidates(class: &str, cap: usize, envs: &[&dyn SimEnv]) -> Vec<Value> {
+    let everywhere = |c: &str| envs.iter().all(|e| e.enums().body_of(c).is_some());
+    if is_class_of_builtins(class) {
+        let mut names = vec![class];
+        if class == "Exception" || class == "BaseException" {
+            names.push("ValueError");
+        }
+        return names.iter().map(|c| Value::Class((*c).into())).collect();
+    }
+    if !everywhere(class) {
+        return Vec::new();
+    }
+    let below = envs.iter().flat_map(|e| e.enums().derived_from(class));
+    let mut out = vec![Value::Class(class.into())];
+    for c in below.filter(|c| everywhere(c)) {
+        if out.len() >= cap.min(3) {
+            break;
+        }
+        push(&mut out, Value::Class(c.as_str().into()));
+    }
+    out
 }
 
 /// Literals a parameter is compared with where it is used, in order:
@@ -1092,10 +1223,23 @@ fn candidates(
         values.truncate(cap);
         return Some(values);
     }
+    if let Some(class) = ty.and_then(|t| t.strip_prefix("object:")) {
+        return (lits.built.contains(class))
+            .then(|| objects::built_objects(class, lits, cap, envs))
+            .flatten();
+    }
+    if let Some(class) = ty.and_then(|t| t.strip_prefix("type:")) {
+        let mut classes = class_candidates(class, cap, envs);
+        if classes.is_empty() {
+            let label = class.rsplit('.').next().filter(|l| !l.is_empty());
+            classes.push(external_input(label.unwrap_or("type")));
+        }
+        return Some(classes);
+    }
     // Containers: a few small ones built from the element candidates.
     for (prefix, tuple) in [("list:", false), ("tuples:", true)] {
         if let Some(inner) = ty.and_then(|t| t.strip_prefix(prefix)) {
-            let e = candidates(Some(inner), lits, 3, envs)?;
+            let e = held_candidates(inner, lits, 3, envs)?;
             let make = |items: Vec<Value>| {
                 if tuple {
                     Value::tuple(items)
@@ -1145,7 +1289,7 @@ fn candidates(
         let tags: Vec<String> = serde_json::from_str(json).ok()?;
         let per: Vec<Vec<Value>> = tags
             .iter()
-            .map(|t| candidates(Some(t), lits, cap, envs))
+            .map(|t| held_candidates(t, lits, cap, envs))
             .collect::<Option<_>>()?;
         if per.iter().any(Vec::is_empty) {
             return None;
@@ -1168,7 +1312,7 @@ fn candidates(
             return None;
         };
         let ks = candidates(Some(kt), lits, 3, envs)?;
-        let vs = candidates(Some(vt), lits, 3, envs)?;
+        let vs = held_candidates(vt, lits, 3, envs)?;
         out.push(Value::dict(Vec::new()));
         if let (Some(k), Some(v)) = (ks.first(), vs.first()) {
             out.push(Value::dict(vec![(k.clone(), v.clone())]));
@@ -1512,7 +1656,7 @@ fn record_fields(
     // build the same object, as a constructor parameter only one version
     // takes does.
     def.fields.retain(|f| {
-        !matches!(f.default, FieldDefault::Literal(_))
+        matches!(f.default, FieldDefault::Required)
             || envs.iter().all(|e| {
                 e.enums()
                     .module_record(class)
@@ -1528,7 +1672,10 @@ fn record_fields(
                 let parsed = crate::languages::python::nesting::parse_expression(a)?;
                 annotation_type(env, &def.module, Some(parsed.expr()))
             });
-            let mut values = candidates(tag.as_deref(), lits, 4, envs)?;
+            let mut values = match tag.as_deref() {
+                Some(tag) => held_candidates(tag, lits, 4, envs)?,
+                None => candidates(None, lits, 4, envs)?,
+            };
             if let FieldDefault::Literal(l) = &f.default {
                 let d = Value::from_json_lit(l);
                 values.retain(|v| !v.same(&d));
@@ -1542,7 +1689,50 @@ fn record_fields(
     Some((def, per?))
 }
 
-fn make_record(class: &str, def: &RecordDef, values: Vec<Value>) -> Value {
+/// Whether an object of the dataclass is made by calling it: its class has
+/// a `__post_init__`, which may set more than the fields, or fields only
+/// one version has get their default.
+fn made_by_call(class: &str, def: &RecordDef, envs: &[&dyn SimEnv]) -> bool {
+    let hook = match def.attrs {
+        true => "__attrs_post_init__",
+        false => "__post_init__",
+    };
+    let takes = |e: &&dyn SimEnv| {
+        e.enums()
+            .module_record(class)
+            .is_none_or(|d| (def.fields.iter()).all(|f| d.fields.iter().any(|g| g.name == f.name)))
+    };
+    let computed = |e: &&dyn SimEnv| {
+        e.enums().module_record(class).is_some_and(|d| {
+            let known = |name: &str| def.fields.iter().any(|f| f.name == name);
+            (d.fields.iter())
+                .any(|f| !known(&f.name) && !matches!(f.default, FieldDefault::Literal(_)))
+        })
+    };
+    def.kind == RecordKind::Dataclass
+        && (envs
+            .iter()
+            .any(|e| e.enums().find_method(class, hook).is_some())
+            || envs.iter().any(computed))
+        && envs.iter().all(takes)
+}
+
+/// An object of a dataclass or NamedTuple with these field values, or the
+/// call that makes it.
+fn make_record(class: &str, def: &RecordDef, values: Vec<Value>, call: bool) -> Value {
+    if call {
+        // `attrs` names a parameter without the underscores of its field.
+        let name = |f: &crate::languages::python::enums::FieldDef| match def.attrs {
+            true => f.name.trim_start_matches('_').to_owned(),
+            false => f.name.clone(),
+        };
+        let taken = def.fields.iter().zip(values).filter(|(f, _)| !f.no_init);
+        return Value::New(std::rc::Rc::new(crate::languages::python::value::NewVal {
+            class: class.to_owned(),
+            args: taken.map(|(f, v)| (name(f), v)).collect(),
+            unfinished: false,
+        }));
+    }
     Value::Object(std::rc::Rc::new(Object {
         class: class.to_owned(),
         kind: match def.kind {
@@ -1581,7 +1771,8 @@ fn record_candidates(
 ) -> Option<Vec<Value>> {
     let (def, per) = record_fields(class, lits, envs)?;
     let base: Vec<Value> = per.iter().map(|c| c[0].clone()).collect();
-    let mut out = vec![make_record(class, &def, base.clone())];
+    let call = made_by_call(class, &def, envs);
+    let mut out = vec![make_record(class, &def, base.clone(), call)];
     for (i, c) in per.iter().enumerate() {
         for v in c.iter().skip(1) {
             if out.len() >= cap {
@@ -1589,7 +1780,7 @@ fn record_candidates(
             }
             let mut values = base.clone();
             values[i] = v.clone();
-            out.push(make_record(class, &def, values));
+            out.push(make_record(class, &def, values, call));
         }
     }
     Some(out)
@@ -1662,6 +1853,23 @@ fn attribute_reads(def: &StmtFunctionDef, param: &str) -> Option<Vec<String>> {
     r.visit_body(&def.body);
     (!r.attrs.is_empty() && !r.reassigned).then_some(r.attrs)
 }
+
+/// Special attributes of functions, classes and objects of classes that no
+/// value of a builtin type has.
+const OBJECT_DUNDERS: &[&str] = &[
+    "__code__",
+    "__defaults__",
+    "__dict__",
+    "__func__",
+    "__globals__",
+    "__kwdefaults__",
+    "__module__",
+    "__mro__",
+    "__name__",
+    "__qualname__",
+    "__signature__",
+    "__wrapped__",
+];
 
 /// Method and attribute names of the builtin types exploration generates
 /// (str, bytes, list, tuple, dict, set, numbers, dates): reading one of
@@ -1863,6 +2071,13 @@ fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
                 Expr::Call(c) if is_param(c.func.as_ref()) => self.out.called = true,
                 Expr::Await(a) if is_param(a.value.as_ref()) => self.out.called = true,
                 Expr::Call(c) if calls_argument(c, &is_param) => self.out.called = true,
+                // No builtin value has a `__dict__`.
+                Expr::Call(c)
+                    if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "vars")
+                        && matches!(&*c.arguments.args, [a] if is_param(a)) =>
+                {
+                    self.out.called = true;
+                }
                 Expr::Call(c) => {
                     if let Some(a) = self.attr_of_param(c.func.as_ref())
                         && !self.out.deep.iter().any(|x| x == a)
@@ -1877,7 +2092,7 @@ fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
                         self.out.deep.push(a.to_owned());
                     }
                     if let Some(a) = self.attr_of_param(expr)
-                        && !a.starts_with("__")
+                        && (!a.starts_with("__") || OBJECT_DUNDERS.contains(&a))
                         && !BUILTIN_ATTRS.contains(&a)
                         && !self.out.foreign.iter().any(|x| x == a)
                     {
@@ -2197,6 +2412,13 @@ fn opaque_class(ty: &str) -> Option<(bool, String)> {
         Some(c) => (true, c),
         None => (false, ty),
     };
+    // `Session | AsyncClient`: one of the first class.
+    if let Some(json) = class.strip_prefix("union:") {
+        let tags: Vec<String> = serde_json::from_str(json).ok()?;
+        let (inner, label) = tags.iter().find_map(|t| opaque_class(t))?;
+        return Some((nullable || inner || tags.iter().any(|t| t == "None"), label));
+    }
+    let class = class.strip_prefix("object:").unwrap_or(class);
     let plain = !class.is_empty()
         && !class.contains([':', '[', ']', '"', ',', ' '])
         && class.split('.').all(|p| {
@@ -3410,13 +3632,26 @@ fn reads_machine(name: &str) -> bool {
     CLOCK_CALLS.contains(&name) || ENVIRONMENT_CALLS.iter().any(|(n, _)| *n == name)
 }
 
+/// The names that held up a run (in the order it came to them), and whether
+/// a next round is to give values for them right away. What a function of
+/// the analyzed code gives may only be unknown for the question before it
+/// (`tail(text)` after `",".join(os.listdir())`): it runs once that is
+/// answered, and a made-up result would hide what the change does in it.
+fn to_answer(names: &[String]) -> impl Iterator<Item = (&String, bool)> {
+    let first = names.iter().position(|n| n.starts_with('?'));
+    let asked = first.unwrap_or(names.len());
+    (names.iter().enumerate())
+        .map(move |(i, n)| (n, i < asked || n.starts_with('?') || reads_machine(n)))
+}
+
 /// Whether a round can give a value for what held up a case of an earlier
 /// one.
 fn can_give(before: &dyn SimEnv, after: &dyn SimEnv, entry: &str, name: &str) -> bool {
     name != entry
         // `__init__` and other dunders shape objects: a stub would leave
-        // them half-built.
-        && !name.rsplit('.').next().is_some_and(|n| n.starts_with("__"))
+        // them half-built. A question about one (`?'x' in k.__dict__`) does not.
+        && (name.starts_with('?')
+            || !name.rsplit('.').next().is_some_and(|n| n.starts_with("__")))
         // A question about an external value, or a function the change left
         // alone. A call outside the analyzed code gets no made-up value: it
         // stays external, apart from the clock and the machine, read where
@@ -3718,19 +3953,24 @@ fn explore_rounds(
         }
         let round_began = round_clock();
         let dims: BTreeSet<String> = best.dimensions.iter().map(|d| d.name.clone()).collect();
+        let only_questions = failed == 0 && rounds + trials < QUESTION_ROUNDS;
         let pick = |candidates: &mut Vec<(String, usize)>, tried: &BTreeSet<String>| {
-            // The names that hold up the most cases first.
+            // The names that hold up the most cases first; those that only
+            // follow from others (no case, see `to_answer`) once there are
+            // no others, or answers to them did not lead further.
             candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
-            candidates
+            let mut open = candidates
                 .iter()
-                .map(|(s, _)| s)
-                .filter(|s| {
-                    !tried.contains(*s)
+                .filter(|(s, _)| {
+                    !tried.contains(s)
                         && !dims.contains(s.as_str())
                         && can_give(before, after, entry, s)
                 })
+                .peekable();
+            let first = only_questions && open.peek().is_some_and(|(_, cases)| *cases > 0);
+            open.take_while(|(_, cases)| *cases > 0 || !first)
                 .take(MAX_UNKNOWN_STUBS)
-                .cloned()
+                .map(|(s, _)| s.clone())
                 .collect::<Vec<String>>()
         };
         let mut new = pick(&mut candidates, &tried);
@@ -3899,23 +4139,17 @@ fn explore_rounds(
         }
     }
     // The questions still open: the cases they hold up answer them
-    // themselves, each its own way, and run on to the end.
+    // themselves, each its own way, and run on to the end. When the time of
+    // the function is up, only its first cases do (`MIN_ANSWERED_CASES`).
     let options = &ExploreOptions {
         trial: false,
         ..*options
     };
-    let asks = |c: &ExploreCase| {
-        [&c.before, &c.after]
-            .iter()
-            .any(|r| r.status == RunStatus::Unknown)
-    };
     if best.skipped.is_none()
         && best.counts.unknown > 0
         && best.open_questions
-        && best.cases.iter().any(asks)
         && SPENT.with(|s| s.get()) <= MAX_EXPLORE_STEPS * 3 / 4
         && !past_deadline()
-        && !past_round_deadline()
     {
         let last = ExploreOptions {
             answer_rest: Some(&best),
@@ -4344,9 +4578,36 @@ fn past_round_deadline() -> bool {
     }
 }
 
-/// Whether a run stopped at a question no stub answers.
-fn question_open(r: &crate::model::SideRun) -> bool {
-    r.status == RunStatus::Unknown && r.unknown_calls.iter().any(|n| n.starts_with('?'))
+/// Whether the results of both versions cannot be compared, and what they
+/// did differently is not known either.
+fn incomparable(run: &super::ScenarioRun) -> bool {
+    run.result.comparison == Comparison3::NotComparable && run.result.outside_change.is_none()
+}
+
+/// Whether a run stopped at a question no stub answers, or gave or left a
+/// value that is not known behind one.
+fn question_open(run: &super::ScenarioRun) -> bool {
+    [&run.before, &run.after].iter().any(|r| {
+        (r.status == RunStatus::Unknown || incomparable(run))
+            && (r.unknown_calls.iter()).any(|n| n.starts_with('?') || reads_machine(n))
+    })
+}
+
+/// A value for the clock or the machine (see [`reads_machine`]) in a run
+/// that came to it only once its questions were answered.
+fn machine_value(name: &str) -> Option<Value> {
+    let values = match ENVIRONMENT_CALLS.iter().find(|(n, _)| *n == name) {
+        Some((name, ty)) => environment_values(name, ty),
+        None => {
+            let ty = if name == "datetime.date.today" {
+                "date"
+            } else {
+                "datetime"
+            };
+            candidates(Some(ty), &Literals::default(), 1, &[])?
+        }
+    };
+    values.into_iter().next()
 }
 
 /// When a question holds up a case of the last round, the runs answer it and
@@ -4362,18 +4623,36 @@ fn answer_questions(
     (before, after): (&dyn SimEnv, &dyn SimEnv),
     case: u64,
 ) -> Result<()> {
-    if !question_open(&run.before) && !question_open(&run.after) {
+    if !question_open(run) {
         return Ok(());
     }
     let ended = |r: &crate::model::SideRun| matches!(r.status, RunStatus::Value | RunStatus::Error);
     let mut answers: BTreeMap<String, bool> = BTreeMap::new();
+    let mut machine: BTreeMap<String, Value> = BTreeMap::new();
     for turn in 0..ANSWER_TURNS {
         let mut asked = current.clone();
         let seed = Value::Int((case + turn * 1_000) as i64);
         asked.stubs.insert(super::ANSWER_REST.into(), json(&seed));
-        let r = super::run_summary(&asked, before, after)?;
-        SPENT.with(|s| s.set(s.get() + r.before.steps + r.after.steps));
-        let done = ended(&r.before) && ended(&r.after);
+        let mut r;
+        loop {
+            r = super::run_summary(&asked, before, after)?;
+            SPENT.with(|s| s.set(s.get() + r.before.steps + r.after.steps));
+            // The clock, read where no round saw it.
+            let reads: Vec<(String, Value)> = [&r.before, &r.after]
+                .iter()
+                .flat_map(|r| &r.unknown_calls)
+                .filter(|n| reads_machine(n) && !asked.stubs.contains_key(*n))
+                .filter_map(|n| Some((n.clone(), machine_value(n)?)))
+                .collect();
+            if reads.is_empty() {
+                break;
+            }
+            for (name, v) in reads {
+                asked.stubs.insert(name.clone(), json(&v));
+                machine.insert(name, v);
+            }
+        }
+        let done = ended(&r.before) && ended(&r.after) && !incomparable(&r);
         if done || turn == 0 {
             answers = r
                 .before
@@ -4386,11 +4665,11 @@ fn answer_questions(
             break;
         }
     }
-    if answers.is_empty() {
+    if answers.is_empty() && machine.is_empty() {
         return Ok(());
     }
-    for (key, answer) in answers {
-        let v = Value::Bool(answer);
+    let answers = answers.into_iter().map(|(k, a)| (k, Value::Bool(a)));
+    for (key, v) in answers.chain(machine) {
         current.stubs.insert(key.clone(), json(&v));
         stub_values.insert(key.clone(), typed(&v));
         stub_raw.insert(key, v);
@@ -4408,6 +4687,9 @@ const ANSWER_TURNS: u64 = 2;
 const MIN_ANSWERED_CASES: usize = 16;
 /// Rounds of stubbing calls whose result was unknown.
 const MAX_STUB_ROUNDS: usize = 6;
+/// The first rounds, which leave the functions of the analyzed code to run
+/// once the questions before them are answered (see `to_answer`).
+const QUESTION_ROUNDS: usize = 4;
 /// Rounds that ended with their first cases, on top of those.
 const MAX_TRIAL_ROUNDS: usize = 8;
 /// The cases after which a round ends when none of them is settled.
@@ -4484,6 +4766,14 @@ fn classes_in(v: &Value, out: &mut BTreeSet<String>) {
                 classes_in(k, out);
                 classes_in(v, out);
             }
+        }
+        Value::Set(items, _) => items.borrow().iter().for_each(|v| classes_in(v, out)),
+        Value::New(n) => {
+            out.insert(n.class.clone());
+            n.args.iter().for_each(|(_, v)| classes_in(v, out));
+        }
+        Value::Class(c) => {
+            out.insert(c.to_string());
         }
         _ => {}
     }
@@ -5074,6 +5364,10 @@ fn explore_round(
     let mut skip_first = false;
     if before.is_method(entry) || after.is_method(entry) {
         match method_kind(after, entry).or_else(|| method_kind(before, entry)) {
+            // One that was returned (`return self._load`) has its object.
+            Some(MethodKind::Instance(_) | MethodKind::Member(_)) if !made_by.is_empty() => {
+                skip_first = true;
+            }
             Some(MethodKind::Instance(class)) => {
                 self_class = Some(match receiver {
                     Some(heir) => heir.to_owned(),
@@ -5153,17 +5447,20 @@ fn explore_round(
                     let default = pd.default.as_deref().and_then(literal_default);
                     params.push((
                         name.clone(),
-                        annotation_type(env, &module, pd.parameter.annotation.as_deref()).or_else(
-                            || {
-                                // Used as an object of a class not shown
-                                // here: no builtin type fits.
-                                if object_use(def, &name).is_object() {
-                                    None
-                                } else {
-                                    infer_from_usage(def, &name)
-                                }
-                            },
-                        ),
+                        telling(annotation_type(
+                            env,
+                            &module,
+                            pd.parameter.annotation.as_deref(),
+                        ))
+                        .or_else(|| {
+                            // Used as an object of a class not shown
+                            // here: no builtin type fits.
+                            if object_use(def, &name).is_object() {
+                                None
+                            } else {
+                                infer_from_usage(def, &name)
+                            }
+                        }),
                         default,
                     ));
                 }
@@ -5187,6 +5484,8 @@ fn explore_round(
         strs: Vec::new(),
         compared: 0,
         special: Vec::new(),
+        built: changed.map_or_else(Default::default, |c| c.built.clone()),
+        unfinished,
     };
     let mut clocks: BTreeSet<String> = BTreeSet::new();
     let mut functions: BTreeSet<String> = BTreeSet::new();
@@ -5370,8 +5669,11 @@ fn explore_round(
                         {
                             continue;
                         }
-                        let declared =
-                            annotation_type(env, &module, pd.parameter.annotation.as_deref());
+                        let declared = telling(annotation_type(
+                            env,
+                            &module,
+                            pd.parameter.annotation.as_deref(),
+                        ));
                         // An object of a class not shown here (a logger, a
                         // client): numbers would only raise made-up errors.
                         let object = declared.is_none()
@@ -5408,17 +5710,26 @@ fn explore_round(
                             Some(vec![external_input(&pname)])
                         } else {
                             candidates(ty.as_deref(), &lits, 4, &[after, before]).or_else(|| {
-                                // A function from outside the analyzed code
-                                // (`on_save: Callable[[str], None]`), as for
-                                // the entry's own parameters: calling it gives
-                                // an outside value.
-                                match ty.as_deref() {
-                                    Some("Callable") => Some(vec![external_input(&pname)]),
-                                    Some("optional:Callable") => {
-                                        Some(vec![external_input(&pname), Value::None])
-                                    }
-                                    _ => None,
+                                // A function or an object from outside the
+                                // analyzed code (`on_save: Callable[[str],
+                                // None]`, `session: AsyncClient`), as for the
+                                // entry's own parameters. One with a default
+                                // keeps that.
+                                if ty.as_deref().is_none_or(|t| !t.ends_with("Callable"))
+                                    && pd.default.is_some()
+                                {
+                                    return None;
                                 }
+                                let (nullable, label) = opaque_class(ty.as_deref()?)?;
+                                let label = match label.as_str() {
+                                    "Callable" => &pname,
+                                    _ => &label,
+                                };
+                                let mut values = vec![external_input(label)];
+                                if nullable {
+                                    values.push(Value::None);
+                                }
+                                Some(values)
                             })
                         };
                         let Some(mut values) = generated else {
@@ -5518,16 +5829,30 @@ fn explore_round(
             groups.push((name.clone(), class.to_owned(), def, idx));
             continue;
         }
-        // A parameter used through its attributes (`config.verbose`) and
-        // without a modeled type gets objects with exactly those attributes.
-        let modeled =
-            ty.is_some() && candidates(ty.as_deref(), &lits, 1, &[after, before]).is_some();
         // Reads in the entry, then in callees it passes the parameter to.
         let mut users: Vec<(&StmtFunctionDef, String)> =
             entry_defs.iter().map(|d| (*d, name.clone())).collect();
         for env in [after, before] {
             users.extend(forwarded_to(env, entry, name));
         }
+        // One whose methods are called needs what they read.
+        if let Some(class) = ty.as_deref().and_then(|t| {
+            let t = t.strip_prefix("optional:").unwrap_or(t);
+            t.strip_prefix("object:")
+        }) && !lits.built.contains(class)
+            && users.iter().any(|(d, p)| {
+                attribute_reads(d, p).into_iter().flatten().any(|a| {
+                    let method = |e: &&dyn SimEnv| e.enums().find_method(class, &a).is_some();
+                    [after, before].iter().any(method)
+                })
+            })
+        {
+            std::sync::Arc::make_mut(&mut lits.built).insert(class.to_owned());
+        }
+        // A parameter used through its attributes (`config.verbose`) and
+        // without a modeled type gets objects with exactly those attributes.
+        let modeled =
+            ty.is_some() && candidates(ty.as_deref(), &lits, 1, &[after, before]).is_some();
         // Called, or read through attributes no builtin type has: an
         // object of a class not shown here, whatever else it is used for.
         let object = ty.is_none() && users.iter().any(|(d, p)| object_use(d, p).is_object());
@@ -5789,6 +6114,9 @@ fn explore_round(
         let reason = match super::funcs::same_code(before, after, entry, &classes, changed) {
             super::funcs::SameCode::No => None,
             super::funcs::SameCode::Yes => Some(SAME_CODE.to_owned()),
+            super::funcs::SameCode::Given => Some(format!(
+                "{SAME_CODE}: the change gets to it only in the values it is given"
+            )),
             super::funcs::SameCode::Unless(what) => {
                 Some(format!("{SAME_CODE}, unless it is given {what}"))
             }
@@ -5945,7 +6273,7 @@ fn explore_round(
                     .or_else(|| stdlib_return(s).map(str::to_owned));
                 if let Some(more) = ret
                     .as_deref()
-                    .and_then(|r| candidates(Some(r), &lits, MAX_VALUES_PER_STUB, &[after, before]))
+                    .and_then(|r| held_candidates(r, &lits, MAX_VALUES_PER_STUB, &[after, before]))
                 {
                     for v in more {
                         push(&mut values, v);
@@ -6034,8 +6362,12 @@ fn explore_round(
                 let values = match kinds_of(&s).filter(|_| ret.is_none()) {
                     Some(kinds) => values_of_kinds(&kinds, &lits, &[after, before]),
                     None => {
-                        candidates(ret.as_deref(), &lits, MAX_VALUES_PER_STUB, &[after, before])
-                            .unwrap_or_else(|| vec![Value::Float(0.0), Value::Float(1.0)])
+                        let envs = [after, before];
+                        match ret.as_deref() {
+                            Some(r) => held_candidates(r, &lits, MAX_VALUES_PER_STUB, &envs),
+                            None => candidates(None, &lits, MAX_VALUES_PER_STUB, &envs),
+                        }
+                        .unwrap_or_else(|| vec![Value::Float(0.0), Value::Float(1.0)])
                     }
                 };
                 shaped(&s, values)
@@ -6266,7 +6598,8 @@ fn explore_round(
                 .iter()
                 .map(|&d| dims[d].2[idx[d]].clone())
                 .collect();
-            let v = make_record(class, def, values);
+            let call = made_by_call(class, def, &[after, before]);
+            let v = make_record(class, def, values, call);
             inputs.insert(param.clone(), typed(&v));
             spec_inputs.insert(param.clone(), json(&v));
         }
@@ -6366,7 +6699,7 @@ fn explore_round(
             run = super::run_summary(&current, before, after)?;
             SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
         }
-        let mut open = question_open(&run.before) || question_open(&run.after);
+        let mut open = question_open(&run);
         if answer_rest.is_some() {
             answer_questions(
                 &mut run,
@@ -6407,7 +6740,7 @@ fn explore_round(
             SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
         }
         // Without those stubs the runs may ask something new.
-        open |= question_open(&run.before) || question_open(&run.after);
+        open |= question_open(&run);
         open_questions |= open;
         if answer_rest.is_some() {
             answer_questions(
@@ -6421,25 +6754,26 @@ fn explore_round(
         }
         // Counted once per case: the names that hold up the most cases
         // are tried first.
-        let names: BTreeSet<&String> = run
-            .before
-            .unknown_calls
-            .iter()
-            .chain(&run.after.unknown_calls)
-            .collect();
+        let mut names: BTreeMap<&String, bool> = BTreeMap::new();
+        for r in [&run.before, &run.after] {
+            for (name, now) in to_answer(&r.unknown_calls) {
+                *names.entry(name).or_default() |= now;
+            }
+        }
         if !names.is_empty() {
             held.push((
                 dims.iter()
                     .zip(&idx)
                     .map(|((name, kind, _), &i)| ((*kind, name.clone()), i))
                     .collect(),
-                names.iter().map(|n| (*n).clone()).collect(),
+                names.keys().map(|n| (*n).clone()).collect(),
             ));
         }
-        for s in names {
+        for (s, now) in names {
+            let more = usize::from(now);
             match found.iter_mut().find(|(n, _)| n == s) {
-                Some((_, count)) => *count += 1,
-                None => found.push((s.clone(), 1)),
+                Some((_, count)) => *count += more,
+                None => found.push((s.clone(), more)),
             }
         }
         let returned =
@@ -6519,7 +6853,7 @@ fn explore_round(
         // Answers no value can give in both versions (`x == 'dev'` in one,
         // `x == 'prod'` in the other, both true): no input is like that,
         // so the combination is no case.
-        if contradicting {
+        if contradicting || run.before.impossible || run.after.impossible {
             continue;
         }
         // A run answers a question about an outside value the other way
@@ -7863,6 +8197,7 @@ mod tests {
             known_conditions: Vec::new(),
             built_conditions: 0,
             assumes_nothing: false,
+            impossible: false,
         };
         side.reason = Some(
             "input 'self' cannot be built in this version (TypeError: __init__() got an unexpected keyword argument 'font_config')"
@@ -7904,6 +8239,7 @@ mod tests {
             known_conditions: Vec::new(),
             built_conditions: 0,
             assumes_nothing: false,
+            impossible: false,
         };
         let raising = side(GenEnd::Raise(
             "TypeError".into(),
@@ -8037,6 +8373,8 @@ mod tests {
             strs: vec!["on".into(), "off".into()],
             compared: 2,
             special: Vec::new(),
+            built: Default::default(),
+            unfinished: false,
         };
         let check = |tag: &str, ty: &str| {
             let values = candidates(Some(tag), &lits, 6, &[]).unwrap_or_else(|| panic!("{tag}"));
@@ -8087,6 +8425,8 @@ mod tests {
             strs: vec!["admin".into()],
             compared: 1,
             special: Vec::new(),
+            built: Default::default(),
+            unfinished: false,
         };
         let ints = candidates(Some("int"), &lits, 10, &[]).unwrap();
         for v in [9, 10, 11, 500, 501] {

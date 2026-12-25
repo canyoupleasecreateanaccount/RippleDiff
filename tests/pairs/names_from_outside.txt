@@ -79,7 +79,7 @@ class Tri:
 def dup(t: tool.T, n: int):
     return Tri.copy(t.tri, n)
 === expect
-m.Cached.__get__: same same_error output_changed unknown
+m.Cached.__get__: same same_error output_changed
 m.Tri.copy: output_changed
 m.ask: output_changed
 m.dup: same_error

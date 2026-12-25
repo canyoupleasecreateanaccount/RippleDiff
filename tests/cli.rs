@@ -4386,7 +4386,7 @@ def limited(amount: Literal[1]) -> int:
 }
 
 #[test]
-fn explore_declines_receiver_fields_with_unproven_or_shared_sources() {
+fn receiver_fields_with_unproven_or_shared_sources_come_from_the_constructor() {
     let repo = Repo::new();
     let before = r#"
 from external import Backend
@@ -4427,15 +4427,25 @@ class Unproven:
         String::from_utf8_lossy(&process.stderr)
     );
     let data = report(output.path());
-    for symbol in ["meter.Coupled.charge", "meter.Unproven.charge"] {
-        let entry = data["explorations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["entry"] == symbol)
-            .expect("entry is recorded");
-        assert!(entry["skipped"].is_string(), "{entry}");
-        assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    let entry = |symbol: &str| {
+        let found = (data["explorations"].as_array().unwrap().iter())
+            .find(|entry| entry["entry"] == symbol);
+        found.expect("entry is recorded").clone()
+    };
+    // Both attributes get one value: only the constructor may set them, so
+    // the changed `return` is never reached.
+    let coupled = entry("meter.Coupled.charge");
+    assert!(coupled["counts"]["same"].as_u64().unwrap() > 0, "{coupled}");
+    assert_eq!(coupled["counts"]["output_changed"], 0, "{coupled}");
+    for case in coupled["cases"].as_array().unwrap() {
+        let made = case["inputs"]["self"]["json"].as_str().unwrap();
+        assert!(made.starts_with(r#"{"new":"meter.Coupled""#), "{case}");
+    }
+    // What `backend.read()` gives is asked for, never made up.
+    let unproven = entry("meter.Unproven.charge");
+    for case in unproven["cases"].as_array().into_iter().flatten() {
+        let made = case["inputs"]["self"]["json"].as_str().unwrap();
+        assert!(!made.contains("\"a\""), "{case}");
     }
 }
 
@@ -6849,7 +6859,7 @@ fn keys_with_their_own_hash_do_not_vanish() {
         ),
         (
             "outside_instance",
-            "isinstance() of an object whose class has a base class outside",
+            "a stub named '?issubclass(extlib.Base, str)' with true or false answers it",
         ),
         ("outside_index", "list indices must be integers"),
     ];
@@ -10384,11 +10394,11 @@ fn methods_passed_outside_call_outside_through_their_object() {
 }
 
 /// An unchanged helper of the analyzed code that stops on an outside
-/// value it was given (`int(seg)` of a version string read from a reply)
+/// value it was given (`eval(seg)` of a version string read from a reply)
 /// is a place a stub fills, even when it may have changed what it got.
 #[test]
 fn helpers_stopped_by_outside_values_are_stubbed() {
-    let before = "import json\nimport urllib.request\n\n\ndef _parse(v: str) -> tuple:\n    parts = []\n    for seg in v.strip().split('.'):\n        try:\n            parts.append(int(seg))\n        except ValueError:\n            parts.append(0)\n    return tuple(parts)\n\n\ndef latest():\n    with urllib.request.urlopen('https://example.org/x.json') as r:\n        return json.loads(r.read())['version']\n\n\ndef check(quiet: bool):\n    new = latest()\n    ok = _parse('0.1.0') >= _parse(new)\n    if not quiet:\n        print(f'up to date: {ok}')\n    return ok\n";
+    let before = "import json\nimport urllib.request\n\n\ndef _parse(v: str) -> tuple:\n    parts = []\n    for seg in v.strip().split('.'):\n        try:\n            parts.append(eval(seg))\n        except ValueError:\n            parts.append(0)\n    return tuple(parts)\n\n\ndef latest():\n    with urllib.request.urlopen('https://example.org/x.json') as r:\n        return json.loads(r.read())['version']\n\n\ndef check(quiet: bool):\n    new = latest()\n    ok = _parse('0.1.0') >= _parse(new)\n    if not quiet:\n        print(f'up to date: {ok}')\n    return ok\n";
     let after = before.replace("print(f'up to date: {ok}')", "print('up to date:', ok)");
     let out = explore_ok(before, &after);
     let entry = explored(out.path(), "m.check");
@@ -10865,8 +10875,8 @@ fn answers_about_one_outside_value_fit_together() {
 #[test]
 fn stubs_of_analyzed_functions_have_the_kinds_they_return() {
     // `_page_count` returns `int(...)` only: never a float or None. It
-    // stops in the loop over the lines of the output.
-    let before = "import re\nfrom subprocess import PIPE, Popen\n\n\ndef _page_count(path):\n    proc = Popen(['pdfinfo', path], stdout=PIPE)\n    out, err = proc.communicate()\n    for line in out.decode().splitlines():\n        if re.match(r'Pages: (\\d+)', line):\n            return int(line.split()[1])\n    return int(err)\n\n\ndef pages(path, first, last):\n    count = _page_count(path)\n    threads = min(4, count - first + 1)\n    return list(range(threads))\n";
+    // stops in the loop over the lines of the output, at `eval`.
+    let before = "from subprocess import PIPE, Popen\n\n\ndef _page_count(path):\n    proc = Popen(['pdfinfo', path], stdout=PIPE)\n    out, err = proc.communicate()\n    for line in out.decode().splitlines():\n        if eval(line):\n            return int(line.split()[1])\n    return int(err)\n\n\ndef pages(path, first, last):\n    count = _page_count(path)\n    threads = min(4, count - first + 1)\n    return list(range(threads))\n";
     let after = before.replace(
         "    count = _page_count(path)",
         "    if first > last:\n        return []\n    count = _page_count(path)",
@@ -15322,6 +15332,206 @@ def caller(n: int):
         .iter()
         .any(|c| c["same_code"] == true);
     assert!(!marked, "{}", data["changed_symbols"]);
+}
+
+/// Packages below other directories (`core/src/app/core`,
+/// `web/src/app/web`) have the names the code imports them by, so the
+/// calls between them are followed; the old names still work on the command
+/// line and in scenarios.
+#[test]
+fn packages_below_other_directories_have_the_names_the_code_imports() {
+    let repo = Repo::new();
+    let rate = "def rate(n: int) -> int:\n    return n + 1\n\n\ndef apply(f, n: int) -> int:\n    return f(n)\n";
+    repo.write("core/src/app/core/__init__.py", "");
+    repo.write("core/src/app/core/rates.py", rate);
+    repo.write("web/src/app/web/__init__.py", "");
+    repo.write(
+        "web/src/app/web/pages.py",
+        "from app.core.rates import apply, rate\nfrom app.core import rates\n\n\ndef page(n: int) -> int:\n    return rate(n) * 2\n\n\ndef other(n: int) -> int:\n    return rates.rate(n)\n\n\ndef given(n: int) -> int:\n    return apply(rate, n)\n",
+    );
+    repo.write(
+        "web/tests/test_pages.py",
+        "from app.web.pages import page\n\n\ndef test_page():\n    assert page(1) == 4\n",
+    );
+    repo.commit("before");
+    repo.write(
+        "core/src/app/core/rates.py",
+        &rate.replace("n + 1", "n + 2"),
+    );
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let common = ["--base", "HEAD~1", "--comparison", "direct", "--no-html"];
+    let run = |extra: &[&str]| {
+        let args: Vec<&str> = common.iter().chain(extra).copied().collect();
+        let o = analyze(&repo, out.path(), &args);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        report(out.path())
+    };
+    let r = run(&["--explore"]);
+    assert_eq!(
+        changed(&r),
+        [("app.core.rates.rate".to_owned(), "MODIFIED".to_owned())]
+    );
+    let direct = callers(&r, "app.core.rates.rate", "DIRECT");
+    for caller in ["app.web.pages.page", "app.web.pages.other"] {
+        assert!(direct.contains(&caller.to_owned()), "{direct:?}");
+    }
+    for entry in ["page", "other", "given"] {
+        let e = exploration(&r, &format!("app.web.pages.{entry}"));
+        assert!(e["counts"]["output_changed"].as_u64().unwrap() > 0, "{e:#}");
+    }
+    // The files keep their paths, and the report says what was renamed.
+    let nodes = &r["snapshots"]["after"]["nodes"];
+    let node = nodes.as_array().unwrap().iter();
+    let mut paths = node
+        .filter(|n| n["symbol"] == "app.web.pages.page")
+        .map(|n| n["source"]["path"].as_str().unwrap_or_default());
+    assert!(paths.any(|p| p == "web/src/app/web/pages.py"), "{nodes}");
+    let told = |r: &Value, code: &str| -> Vec<String> {
+        let all = r["diagnostics"].as_array().unwrap().iter();
+        all.filter(|d| d["code"] == code)
+            .map(|d| d["message"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let named = told(&r, "RD107");
+    assert!(
+        named.len() == 1 && named[0].contains("core/src/app") && named[0].contains("`app"),
+        "{named:?}"
+    );
+    assert_eq!(told(&r, "RD106"), Vec::<String>::new());
+
+    // The names by path are understood.
+    let r = run(&["--symbol", "core.src.app.core.rates.rate"]);
+    assert_eq!(changed(&r).len(), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("s.json");
+    let spec = serde_json::json!({
+        "scenario_version": "0.1", "id": "s", "entry": "web.src.app.web.pages.page",
+        "inputs": {"n": 1}, "stubs": {},
+    });
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let mut args = vec!["scenario-template", "--repo", repo.path().to_str().unwrap()];
+    args.extend(["--base", "HEAD~1", "--entry", "web.src.app.web.pages.page"]);
+    let o = Command::new(BIN).args(&args).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let template: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(template["entry"], "app.web.pages.page", "{template:#}");
+    let r = run(&["--scenario", file.to_str().unwrap()]);
+    let s = &r["scenario_runs"][0];
+    assert_eq!(s["entry"], "app.web.pages.page", "{s:#}");
+    assert_eq!(s["before"]["result"]["repr"], "4", "{s:#}");
+    assert_eq!(s["after"]["result"]["repr"], "6", "{s:#}");
+}
+
+/// Two copies of a package below different directories: which one the code
+/// means is not known, so nothing is renamed and the report says that
+/// calls are missing.
+#[test]
+fn copies_of_a_package_are_named_as_missed() {
+    let repo = Repo::new();
+    let code = "def rate(n: int) -> int:\n    return n + 1\n";
+    for dir in ["one", "two"] {
+        repo.write(&format!("{dir}/lib/shop/__init__.py"), "");
+        repo.write(&format!("{dir}/lib/shop/rates.py"), code);
+    }
+    repo.write(
+        "tools/run.py",
+        "from shop.rates import rate\n\n\ndef main(n: int) -> int:\n    return rate(n)\n",
+    );
+    repo.commit("before");
+    repo.write("one/lib/shop/rates.py", &code.replace("+ 1", "+ 2"));
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let o = analyze(
+        &repo,
+        out.path(),
+        &["--base", "HEAD~1", "--comparison", "direct", "--no-html"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r = report(out.path());
+    let all = r["diagnostics"].as_array().unwrap();
+    let missed: Vec<&Value> = all.iter().filter(|d| d["code"] == "RD106").collect();
+    assert_eq!(missed.len(), 1, "{all:?}");
+    let text = missed[0]["message"].as_str().unwrap();
+    assert!(
+        text.contains("`shop`") && text.contains("one/lib") && text.contains("two/lib"),
+        "{text}"
+    );
+    assert!(!all.iter().any(|d| d["code"] == "RD107"), "{all:?}");
+}
+
+/// A class as an input: `{"class": "pkg.module.Class"}`.
+#[test]
+fn a_scenario_takes_a_class_as_a_value() {
+    let before = "class Shape:\n    sides = 3\n\n\nclass Box(Shape):\n    sides = 4\n\n\ndef sides(kind: type[Shape], n: int) -> int:\n    return kind.sides * n\n\n\ndef guarded(kinds, text):\n    try:\n        return int(text)\n    except kinds:\n        return 'bad'\n";
+    let after = before.replace("kind.sides * n", "kind.sides + n");
+    let out = explore_ok(before, &after);
+    let entry = explored(out.path(), "m.sides");
+    let kinds: Vec<&str> = (entry["dimensions"].as_array().unwrap().iter())
+        .filter(|d| d["name"] == "kind")
+        .flat_map(|d| d["values"].as_array().unwrap())
+        .map(|v| v["json"].as_str().unwrap_or_default())
+        .collect();
+    assert!(
+        kinds.contains(&r#"{"class":"m.Shape"}"#) && kinds.contains(&r#"{"class":"m.Box"}"#),
+        "{kinds:?}"
+    );
+    let result = |entry: &str, inputs: Value| {
+        let repo = scenario_repo(before, &after);
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("s.json");
+        let spec = serde_json::json!({
+            "scenario_version": "0.1", "id": "s", "entry": entry, "inputs": inputs, "stubs": {},
+        });
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let args = ["--base", "HEAD~1", "--comparison", "direct", "--no-html"];
+        let args: Vec<&str> = (args.iter().copied())
+            .chain(["--scenario", file.to_str().unwrap()])
+            .collect();
+        let o = analyze(&repo, &out.path().join("r"), &args);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        report(&out.path().join("r"))["scenario_runs"][0]["after"]["result"]["repr"].clone()
+    };
+    let shape = serde_json::json!({"kind": {"class": "m.Box"}, "n": 2});
+    assert_eq!(result("m.sides", shape), "6");
+    let bad = serde_json::json!({"kinds": {"class": "builtins.ValueError"}, "text": "x"});
+    assert_eq!(result("m.guarded", bad), "'bad'");
+}
+
+/// `from tools import flag` keeps what `flag` was at import when a function
+/// of `tools` sets it later; `tools.flag` and an import after that see the
+/// new value.
+#[test]
+fn imported_names_keep_their_first_value() {
+    let repo = Repo::new();
+    repo.write(
+        "tools.py",
+        "import os\n\n\ndef quiet():\n    return 'quiet'\n\n\ndef loud():\n    return 'loud'\n\n\nsay = None\nflag = 0\nbox = [1]\n\n\ndef enable():\n    global say, flag, box\n    say, flag = loud, 5\n    box = [2]\n\n\ndef disable():\n    global say, flag\n    say = quiet\n    flag += 1\n\n\nif os.environ.get('LOUD'):\n    enable()\nelse:\n    disable()\n",
+    );
+    let main = "import tools\nfrom tools import box, flag, say\n\n\ndef first():\n    tools.enable()\n    from tools import flag as late\n    return say(), flag, box, tools.say(), tools.flag, tools.box, late, 1\n\n\ndef changed():\n    box.append(3)\n    return tools.box, tools.say(), say(), 1\n";
+    repo.write("m.py", main);
+    repo.commit("before");
+    repo.write("m.py", &main.replace(", 1\n", ", 2\n"));
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let args = [
+        "--base",
+        "HEAD~1",
+        "--comparison",
+        "direct",
+        "--no-html",
+        "--explore",
+    ];
+    let o = analyze(&repo, out.path(), &args);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r = report(out.path());
+    for (entry, result) in [
+        ("m.first", "('quiet', 1, [1], 'loud', 5, [2], 5, 2)"),
+        ("m.changed", "([1, 3], 'quiet', 'quiet', 2)"),
+    ] {
+        let e = exploration(&r, entry);
+        assert_eq!(e["cases"][0]["after"]["result"]["repr"], result, "{e:#}");
+    }
 }
 
 /// Every `tests/pairs/*.txt` file holds a small project in two versions

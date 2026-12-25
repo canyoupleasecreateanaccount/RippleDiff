@@ -457,8 +457,8 @@ pub struct TypedValue {
     /// The member symbol of an `enum` value, e.g. `shop.models.Color.RED`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
-    /// A `list`, `tuple`, `dict` or object as scenario JSON text (text keeps
-    /// `1.0` apart from `1`, which a parsed JSON number would not).
+    /// A `list`, `tuple`, `dict`, object or class as scenario JSON text (text
+    /// keeps `1.0` apart from `1`, which a parsed JSON number would not).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub json: Option<String>,
 }
@@ -499,6 +499,7 @@ impl TypedValue {
                 | Value::Date(_)
                 | Value::DateTime(_)
                 | Value::Bytes(_)
+                | Value::Class(_)
                 | Value::TimeDelta(_) => crate::simulation::representable(v)
                     .then(|| crate::simulation::to_json(v).to_string()),
                 _ => None,
@@ -612,6 +613,10 @@ pub struct SideRun {
     /// code: its outcome follows from the inputs and the code alone.
     #[serde(skip)]
     pub assumes_nothing: bool,
+    /// With the answers of this run a module of the analyzed code cannot be
+    /// imported: there is no such run.
+    #[serde(skip)]
+    pub impossible: bool,
 }
 
 /// A plain value that a question compares a value from outside with.

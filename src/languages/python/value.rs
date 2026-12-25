@@ -3089,6 +3089,69 @@ pub fn first_unknown_attr(v: &Value) -> Option<String> {
     walk(v, 0, &mut Vec::new())
 }
 
+/// Why some of what `v`, held by `root`, holds is not known: the state of a
+/// container or an attribute of an object. What `root` itself holds beside
+/// `v` does not count when `v` leads back to it.
+pub fn unknown_beside(v: &Value, root: &Object) -> Option<String> {
+    fn any<'a>(
+        mut items: impl Iterator<Item = &'a Value>,
+        depth: usize,
+        seen: &mut Vec<usize>,
+    ) -> Option<String> {
+        items.find_map(|x| walk(x, depth + 1, seen))
+    }
+    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> Option<String> {
+        if depth > MAX_DEPTH {
+            return Some("it is nested too deeply".into());
+        }
+        let (place, poisoned) = match v {
+            Value::Object(o) => (address(o), o.attrs.poisoned().then(|| o.attrs.serial())),
+            Value::List(l) => (address(l), l.poisoned().then(|| l.serial())),
+            Value::Dict(d) => (address(d), d.poisoned().then(|| d.serial())),
+            Value::View(_, d) => (address(d), d.poisoned().then(|| d.serial())),
+            Value::Set(items, _) => (address(items), items.poisoned().then(|| items.serial())),
+            Value::Tuple(items) => (address(items), None),
+            Value::Gen(g) => (address(g), None),
+            Value::Func(f) => {
+                return f
+                    .attrs
+                    .poisoned()
+                    .then(|| watch::poisoned_reason(f.attrs.serial()));
+            }
+            _ => return None,
+        };
+        if let Some(serial) = poisoned {
+            return Some(watch::poisoned_reason(serial));
+        }
+        if seen.contains(&place) {
+            return None;
+        }
+        seen.push(place);
+        if seen.len() > 2_000 {
+            return Some("it is too large".into());
+        }
+        match v {
+            Value::Object(o) => match o.first_unknown() {
+                Some(why) => Some(why),
+                None => any(o.attrs.quiet().iter().map(|(_, x)| x), depth, seen),
+            },
+            Value::List(l) => any(l.quiet().iter(), depth, seen),
+            Value::Dict(d) | Value::View(_, d) => {
+                any(d.quiet().iter().flat_map(|(k, x)| [k, x]), depth, seen)
+            }
+            Value::Tuple(items) => any(items.iter(), depth, seen),
+            Value::Set(items, _) => any(items.quiet().iter(), depth, seen),
+            Value::Gen(g) => any(g.borrow().items.iter(), depth, seen),
+            _ => None,
+        }
+    }
+    walk(
+        v,
+        0,
+        &mut vec![std::ptr::from_ref(root).cast::<u8>() as usize],
+    )
+}
+
 /// Class prefix of objects exploration builds for parameters from the
 /// attributes a function reads (duck-typed inputs).
 pub const SYNTHESIZED_PREFIX: &str = "<input>.";
@@ -3667,6 +3730,22 @@ pub fn keep_with_args(c: &Object, more: Value) {
     attrs.push((OPAQUE_ARGS.to_owned(), kept));
 }
 
+/// Makes `d`, the dictionary of the attributes of the outside object `o`,
+/// one that depends on what the code set in `o` so far.
+pub fn keep_args_of(d: &Object, o: &Object) {
+    let mut kept: Vec<Value> = o.get(OPAQUE_ARGS).into_iter().collect();
+    for (k, v) in assigned_attrs(o) {
+        if k != QUESTION_NAME && k != OPAQUE_ARGS && k != "__dict__" {
+            kept.extend([Value::str(&k), v]);
+        }
+    }
+    let mut attrs = d.attrs.quiet_mut();
+    attrs.retain(|(k, _)| k != OPAQUE_ARGS);
+    if !kept.is_empty() {
+        attrs.push((OPAQUE_ARGS.to_owned(), Value::tuple(kept)));
+    }
+}
+
 /// Forgets the values an outside object gave for reads before an item was
 /// written into it: a read afterwards may give another one. What was
 /// assigned or written into them stays.
@@ -4172,7 +4251,28 @@ pub fn exception_attr(o: &Object, base: &str, name: &str) -> Option<Value> {
         (_, "filename" | "filename2") if super::eval::is_os_error(base) => {
             Some(o.get(name).unwrap_or(Value::None))
         }
+        ("json.decoder.JSONDecodeError", "msg" | "lineno" | "colno" | "pos") => {
+            let [Value::Str(text)] = args.as_ref() else {
+                return None;
+            };
+            json_error_part(text, name)
+        }
         _ => None,
+    }
+}
+
+/// What a `JSONDecodeError` keeps of its text, `msg: line 1 column 2 (char
+/// 1)`.
+fn json_error_part(text: &str, name: &str) -> Option<Value> {
+    let (msg, at) = text.rsplit_once(": line ")?;
+    let (line, rest) = at.split_once(" column ")?;
+    let (column, rest) = rest.split_once(" (char ")?;
+    let number = |s: &str| s.parse().ok().map(Value::Int);
+    match name {
+        "msg" => Some(Value::str(msg)),
+        "lineno" => number(line),
+        "colno" => number(column),
+        _ => number(rest.strip_suffix(')')?),
     }
 }
 

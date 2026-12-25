@@ -5,6 +5,11 @@ use super::*;
 use crate::languages::python::value::Object;
 use std::rc::Rc;
 
+/// Whether `class` is one of the buffers.
+pub fn is_buffer(class: &str) -> bool {
+    matches!(class, "io.StringIO" | "io.BytesIO")
+}
+
 pub(super) const BUF: &str = "\u{0}buf";
 pub(super) const POS: &str = "\u{0}pos";
 

@@ -1,0 +1,142 @@
+Results made of an outside value and a constant that changed.
+=== base m.py
+import numpy as np
+
+
+def limit():
+    return 1
+
+
+def a(url):
+    return np.load(url) + limit()
+
+
+def b(url):
+    return "a" + str(np.load(url)) + "b" * limit()
+
+
+def c(url):
+    return f"x{np.load(url)}y{limit()}"
+
+
+def d(url):
+    return {"v": np.load(url) * limit(), "k": [str(np.load(url) - limit())]}
+
+
+def e(url):
+    x = np.load(url)
+    return limit() - x, limit() * x + 5
+
+
+def f(url):
+    return "%s-%d" % (np.load(url), limit())
+
+
+def g(url):
+    return np.load(url)[limit()], np.load(url, limit())
+
+
+def h(url):
+    return len(np.load(url)) + limit()
+
+
+def i(url):
+    return f"{np.load(url)}" * limit()
+
+
+def j(url):
+    return np.load(url) % limit()
+
+
+def k(url):
+    return -(np.load(url) + limit())
+
+
+def m(url):
+    return round(np.load(url) * limit(), 2)
+
+
+def n(url):
+    return np.load(url) + (1, 2)[limit() - 1:] , limit() < 0
+
+
+def o(url):
+    return {np.load(url) + limit(): 1}
+=== head m.py
+import numpy as np
+
+
+def limit():
+    return 2
+
+
+def a(url):
+    return np.load(url) + limit()
+
+
+def b(url):
+    return "a" + str(np.load(url)) + "b" * limit()
+
+
+def c(url):
+    return f"x{np.load(url)}y{limit()}"
+
+
+def d(url):
+    return {"v": np.load(url) * limit(), "k": [str(np.load(url) - limit())]}
+
+
+def e(url):
+    x = np.load(url)
+    return limit() - x, limit() * x + 5
+
+
+def f(url):
+    return "%s-%d" % (np.load(url), limit())
+
+
+def g(url):
+    return np.load(url)[limit()], np.load(url, limit())
+
+
+def h(url):
+    return len(np.load(url)) + limit()
+
+
+def i(url):
+    return f"{np.load(url)}" * limit()
+
+
+def j(url):
+    return np.load(url) % limit()
+
+
+def k(url):
+    return -(np.load(url) + limit())
+
+
+def m(url):
+    return round(np.load(url) * limit(), 2)
+
+
+def n(url):
+    return np.load(url) + (1, 2)[limit() - 1:] , limit() < 0
+
+
+def o(url):
+    return {np.load(url) + limit(): 1}
+=== expect
+m.a: output_changed
+m.b: output_changed
+m.c: output_changed
+m.d: output_changed
+m.e: output_changed
+m.f: output_changed
+m.g: outside_changed
+m.h: output_changed
+m.i: output_changed
+m.j: outside_changed
+m.k: output_changed
+m.m: outside_changed
+m.n: outside_changed
+m.o: outside_changed

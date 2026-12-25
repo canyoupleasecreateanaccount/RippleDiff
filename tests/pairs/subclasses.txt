@@ -1,0 +1,121 @@
+Classes of several modules that `C.__subclasses__()` gives.
+=== base shapes/__init__.py
+from shapes.base import Shape
+from shapes import square, circle
+
+
+def names(n):
+    return [c.__name__ for c in Shape.__subclasses__()]
+
+
+def areas(n):
+    return {c.kind: c().area(n) for c in Shape.__subclasses__()}
+=== base shapes/base.py
+class Shape:
+    kind = "shape"
+
+    def area(self, n):
+        return 0
+=== base shapes/circle.py
+from .base import Shape
+
+
+class Circle(Shape):
+    kind = "circle"
+
+    def area(self, n):
+        return n * 3
+=== base shapes/square.py
+from .base import Shape
+from .circle import Circle
+
+
+class Square(Shape):
+    kind = "square"
+
+    def area(self, n):
+        return n * n
+
+
+class Unit(Square):
+    pass
+=== base use.py
+import shapes
+from shapes.base import Shape
+
+
+def first(n):
+    return Shape.__subclasses__()[0].__name__
+
+
+def total(n):
+    return sum(c().area(n) for c in Shape.__subclasses__())
+
+
+def kinds(n):
+    return sorted(c.kind for c in Shape.__subclasses__())
+=== head shapes/__init__.py
+from shapes.base import Shape
+from shapes import square, circle
+
+
+def names(n):
+    # by name
+    return [c.__name__ + "" for c in Shape.__subclasses__()]
+
+
+def areas(n):
+    return {c.kind: c().area(n) for c in Shape.__subclasses__()}
+=== head shapes/base.py
+class Shape:
+    kind = "shape"
+
+    def area(self, n):
+        return 0
+=== head shapes/circle.py
+from .base import Shape
+
+
+class Circle(Shape):
+    """A circle."""
+
+    kind = "circle"
+
+    def area(self, n):
+        return n * 4
+=== head shapes/square.py
+from .base import Shape
+from .circle import Circle
+
+
+class Square(Shape):
+    kind = "square"
+
+    def area(self, n):
+        return n * n
+
+
+class Unit(Square):
+    pass
+=== head use.py
+import shapes
+from shapes.base import Shape
+
+
+def first(n):
+    return Shape.__subclasses__()[0].__name__ + ""
+
+
+def total(n):
+    return sum(c().area(n) for c in Shape.__subclasses__())
+
+
+def kinds(n):
+    return sorted([c.kind for c in Shape.__subclasses__()])
+=== expect
+shapes.names: same
+shapes.areas: same output_changed
+use.first: same
+use.total: same output_changed
+use.kinds: same
+shapes.circle.Circle.area: same output_changed

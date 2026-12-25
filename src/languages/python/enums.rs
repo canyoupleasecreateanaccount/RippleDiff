@@ -324,6 +324,10 @@ pub struct EnumIndex {
     /// Whether it registers one that is not known by name.
     #[serde(default)]
     pub abc_registered: bool,
+    /// The functions the code puts on `logging.Logger`, by the name of the
+    /// method (see `loggers`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub logger_methods: BTreeMap<String, super::loggers::LoggerMethod>,
     /// The functions `functools.singledispatch` makes of several.
     #[serde(default)]
     pub dispatch: super::dispatch::Dispatchers,
@@ -345,6 +349,10 @@ pub struct EnumIndex {
     pub annotation_aliases: BTreeMap<String, String>,
     #[serde(default)]
     aliases: BTreeMap<String, BTreeMap<String, String>>,
+    /// Names a module-level `try` imports from outside the analyzed code,
+    /// with another binding in its handler.
+    #[serde(skip)]
+    tried: HashMap<String, BTreeMap<String, String>>,
     /// Names of a submodule whose package binds the submodule's own name to
     /// something else (`from .logger import logger` in `pkg/__init__.py`):
     /// `pkg.logger.logger` is the name in the module, not an attribute of
@@ -2916,6 +2924,35 @@ pub(super) fn absolute(
     }
 }
 
+/// The names a module-level `try` imports that nothing outside it binds
+/// (`aliases`), with their origins outside the analyzed code.
+fn names_tried(
+    m: &ParsedModule,
+    aliases: &BTreeMap<String, String>,
+    modules: &std::collections::BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let outside = |full: &str| {
+        let root = full.split('.').next().unwrap_or(full);
+        !super::stdlib_names::STDLIB_MODULES.contains(&root)
+            && !modules
+                .iter()
+                .any(|m| m.split('.').next().unwrap_or(m) == root)
+    };
+    let mut out = BTreeMap::new();
+    for stmt in &m.ast.body {
+        let Stmt::Try(t) = stmt else { continue };
+        for (name, _) in t.body.iter().flat_map(|s| import_aliases("", false, s)) {
+            if !aliases.contains_key(&name)
+                && let Some(full) = super::eval::imported_in_try(&m.ast.body, &name)
+                && outside(&full)
+            {
+                out.insert(name, full);
+            }
+        }
+    }
+    out
+}
+
 fn module_aliases(name: &str, m: &ParsedModule) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for stmt in super::effective_body(&m.ast.body) {
@@ -3134,6 +3171,12 @@ impl EnumIndex {
             .iter()
             .map(|(name, m)| (name, module_aliases(name, m)))
             .collect();
+        for (name, m) in modules {
+            let names = names_tried(m, &all_aliases[name], &index.modules);
+            if !names.is_empty() {
+                index.tried.insert(name.clone(), names);
+            }
+        }
         let (mut changed, mut contributors, touched) =
             changed_everywhere(modules, &all_aliases, &index.modules);
         for (name, m) in modules {
@@ -4796,6 +4839,17 @@ impl EnumIndex {
                     def.of_type = true;
                     def.opaque = Some("base class type".into());
                 }
+                // `try: from yaml import CSafeLoader as Loader`, another
+                // import in the handler: the first, as where code reads it.
+                None if let Some(full) = self
+                    .tried
+                    .get(module)
+                    .and_then(|names| names.get(parts[0]))
+                    .filter(|_| around.is_none_or(|l| !l.names.contains(parts[0]))) =>
+                {
+                    let full = [&[full.as_str()], &parts[1..]].concat().join(".");
+                    def.bases.push(full);
+                }
                 None if parts.len() == 1
                     && let Some(own) = super::library::base(parts[0]) =>
                 {
@@ -5659,6 +5713,8 @@ impl EnumIndex {
             hides_text: self.hides_text,
             registered: self.registered.clone(),
             abc_registered: self.abc_registered,
+            logger_methods: self.logger_methods.clone(),
+            tried: HashMap::default(),
             dispatch: self.dispatch.clone(),
             rebound: self.rebound.clone(),
             flag_dicts: BTreeMap::new(),

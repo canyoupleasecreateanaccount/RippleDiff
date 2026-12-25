@@ -1,0 +1,115 @@
+Long texts made of outside values and constants that changed.
+=== base m.py
+import random
+
+
+def limit():
+    return 1
+
+
+class FX:
+    def __init__(self, seed):
+        self.rnd = random.Random(seed)
+
+    def one(self):
+        r = self.rnd
+        return f'<ellipse cx="{r.uniform(1, 2):.1f}" cy="{r.uniform(3, 4)}" fill="#a8d8f{limit()}" opacity="0.{limit()}8"/>'
+
+    def many(self, n):
+        out = []
+        for i in range(n):
+            x, y = self.rnd.uniform(25, 330), self.rnd.uniform(120, 260)
+            out.append(
+                f'<rect x="{x:.0f}" y="{y:.0f}" width="2" height="2" fill="#ffe2b8" opacity="0">'
+                f'<animate attributeName="opacity" values="{"0;" * limit()}" dur="{x:.1f}s" begin="-{y:.1f}s" repeatCount="indefinite"/>'
+            )
+        return "".join(out)
+
+    def same(self, n):
+        out = []
+        for i in range(20):
+            x = self.rnd.uniform(25, 330)
+            out.append(f'<rect x="{x:.0f}" width="{limit() * 0}" height="2" fill="#ffe2b8" opacity="0">' * 1)
+        return "".join(out)
+
+    def moved(self, n):
+        x, y = self.rnd.uniform(25, 330), self.rnd.uniform(25, 330)
+        return f"{x}, {y}, a long text to make the name of the value longer than what is shown" if limit() == 1 else f"{y}, {x}, a long text to make the name of the value longer than what is shown"
+
+    def drawn(self, n):
+        r = self.rnd
+        if limit() == 1:
+            return f'<g fill="#a8d8ff" x="{r.uniform(1, 2)}"/>' + "".join(f'<b y="{r.uniform(0, 1)}"/>' for i in range(3))
+        return f'<g fill="#b69eff" x="{r.uniform(1, 2)}"/>' + "".join(f'<b y="{r.uniform(0, 1)}"/>' for i in range(5))
+
+    def quoted(self, n):
+        r = self.rnd
+        if limit() == 1:
+            return f"it's {r.uniform(1, 2)} 'a' and more text to make this one longer than what a name shows, {n}"
+        return f"it's {r.uniform(1, 2)} 'a' and more text to make this one longer than what a name shows, {n}" + ""
+
+    def goes_on(self, n):
+        r = self.rnd
+        a = r.uniform(1, 2)
+        return f"{a} text {a} to make this one longer than what a name shows, so that it is cut there {a}" if limit() == 1 else f"{a} text{a} to make this one longer than what a name shows, so that it is cut there  {a}"
+=== head m.py
+import random
+
+
+def limit():
+    return 2
+
+
+class FX:
+    def __init__(self, seed):
+        self.rnd = random.Random(seed)
+
+    def one(self):
+        r = self.rnd
+        return f'<ellipse cx="{r.uniform(1, 2):.1f}" cy="{r.uniform(3, 4)}" fill="#a8d8f{limit()}" opacity="0.{limit()}8"/>'
+
+    def many(self, n):
+        out = []
+        for i in range(n):
+            x, y = self.rnd.uniform(25, 330), self.rnd.uniform(120, 260)
+            out.append(
+                f'<rect x="{x:.0f}" y="{y:.0f}" width="2" height="2" fill="#ffe2b8" opacity="0">'
+                f'<animate attributeName="opacity" values="{"0;" * limit()}" dur="{x:.1f}s" begin="-{y:.1f}s" repeatCount="indefinite"/>'
+            )
+        return "".join(out)
+
+    def same(self, n):
+        out = []
+        for i in range(20):
+            x = self.rnd.uniform(25, 330)
+            out.append(f'<rect x="{x:.0f}" width="{limit() * 0}" height="2" fill="#ffe2b8" opacity="0">' * 1)
+        return "".join(out)
+
+    def moved(self, n):
+        x, y = self.rnd.uniform(25, 330), self.rnd.uniform(25, 330)
+        return f"{x}, {y}, a long text to make the name of the value longer than what is shown" if limit() == 1 else f"{y}, {x}, a long text to make the name of the value longer than what is shown"
+
+    def drawn(self, n):
+        r = self.rnd
+        if limit() == 1:
+            return f'<g fill="#a8d8ff" x="{r.uniform(1, 2)}"/>' + "".join(f'<b y="{r.uniform(0, 1)}"/>' for i in range(3))
+        return f'<g fill="#b69eff" x="{r.uniform(1, 2)}"/>' + "".join(f'<b y="{r.uniform(0, 1)}"/>' for i in range(5))
+
+    def quoted(self, n):
+        r = self.rnd
+        if limit() == 1:
+            return f"it's {r.uniform(1, 2)} 'a' and more text to make this one longer than what a name shows, {n}"
+        return f"it's {r.uniform(1, 2)} 'a' and more text to make this one longer than what a name shows, {n}" + ""
+
+    def goes_on(self, n):
+        r = self.rnd
+        a = r.uniform(1, 2)
+        return f"{a} text {a} to make this one longer than what a name shows, so that it is cut there {a}" if limit() == 1 else f"{a} text{a} to make this one longer than what a name shows, so that it is cut there  {a}"
+=== expect
+m.FX.one: output_changed
+m.FX.many: same same_error output_changed
+m.FX.same: same
+m.FX.moved: outside_changed
+m.FX.drawn: output_changed branch_changed
+m.FX.quoted: branch_changed
+m.FX.goes_on: output_changed

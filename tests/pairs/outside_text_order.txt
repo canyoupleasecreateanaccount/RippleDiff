@@ -1,0 +1,101 @@
+What a text of outside values was made from is what the object held then.
+=== base m.py
+import json
+import requests
+
+
+class Req(requests.BaseModel):
+    a: int = 1
+
+
+class Own:
+    def __init__(self, a):
+        self.a = a
+
+
+def dumped(u):
+    r = Req(a=u)
+    t = json.dumps(r, default=str)
+    r.a = 5
+    return t
+
+
+def posted(u):
+    r = Own(u)
+    t = requests.post(r)
+    r.a = 5
+    return t
+
+
+def posted_dict(u):
+    r = {"a": u}
+    t = requests.post(r)
+    r["a"] = 5
+    return t
+
+
+def listed(u):
+    r = [requests.get(u).text]
+    t = str(r)
+    r.append(5)
+    return t
+
+
+def dumped_list(u):
+    r = [Req(a=u)]
+    t = json.dumps(r, default=str)
+    r.append(5)
+    return t
+=== head m.py
+import json
+import requests
+
+
+class Req(requests.BaseModel):
+    a: int = 1
+
+
+class Own:
+    def __init__(self, a):
+        self.a = a
+
+
+def dumped(u):
+    r = Req(a=u)
+    r.a = 5
+    t = json.dumps(r, default=str)
+    return t
+
+
+def posted(u):
+    r = Own(u)
+    r.a = 5
+    t = requests.post(r)
+    return t
+
+
+def posted_dict(u):
+    r = {"a": u}
+    r["a"] = 5
+    t = requests.post(r)
+    return t
+
+
+def listed(u):
+    r = [requests.get(u).text]
+    r.append(5)
+    t = str(r)
+    return t
+
+
+def dumped_list(u):
+    r = [Req(a=u)]
+    r.append(5)
+    t = json.dumps(r, default=str)
+    return t
+=== expect
+m.dumped: unknown
+m.posted: same outside_changed
+m.posted_dict: same outside_changed
+m.listed: outside_changed
+m.dumped_list: outside_changed

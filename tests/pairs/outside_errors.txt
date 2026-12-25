@@ -1,0 +1,466 @@
+Exceptions, JSON texts and paths made with outside values.
+=== base m.py
+import json
+import pathlib
+import requests
+
+
+def limit():
+    return 1
+
+
+class Mine(Exception):
+    pass
+
+
+def ext(u):
+    return requests.get(u).text
+
+
+def r1(u):
+    limit()
+    try:
+        raise FileNotFoundError(f"no {ext(u)}")
+    except FileNotFoundError as e:
+        return str(e), limit()
+
+
+def r2(u):
+    try:
+        raise RuntimeError(f"no {ext(u)}")
+    except Exception as e:
+        return f"error: {e}", limit()
+
+
+def r3(u):
+    try:
+        raise Mine(ext(u))
+    except Exception as e:
+        return f"error: {e}", limit()
+
+
+def r4(u):
+    try:
+        requests.post(u)
+        raise ValueError(f"bad {u}: {ext(u)}")
+    except (OSError, ValueError) as e:
+        return repr(e), e.args, limit()
+
+
+def bind(u):
+    d = pathlib.Path(__file__).parent / "frontend"
+    if not d.exists():
+        d = pathlib.Path(ext(u))
+    if not d.exists():
+        raise FileNotFoundError(f"Frontend directory not found: {d}")
+    return d
+
+
+def r5(u):
+    try:
+        return bind(u)
+    except (OSError, FileNotFoundError) as exc:
+        return f"[red]{exc}[/red]", limit()
+
+
+def r6(c):
+    c = json.loads(c)
+    try:
+        return requests.get(c), limit()
+    except Exception as ex:
+        raise RuntimeError(f"invalid llm config: {c}, for details: {ex}")
+
+
+def r7(c):
+    try:
+        return r6(c)
+    except Exception as e:
+        return str(e), limit()
+
+
+def r9(u):
+    x = requests.get(u).status
+    return x | 1, 5 | x, x & 3, ~x, limit()
+
+
+class Req(requests.BaseModel):
+    a: int = 1
+
+
+def j1(u):
+    v = {"a": Req(a=u)}
+    return json.dumps(v, indent=2, default=str), limit()
+
+
+def j2(u):
+    v = Req(a=u)
+    return json.dumps(v, default=str), str(v), limit()
+
+
+def j3(u):
+    return json.dumps({"a": ext(u)}, default=str), limit()
+
+
+def pick(o):
+    if isinstance(o, set):
+        return sorted(o)
+    return str(o)
+
+
+def j4(u):
+    return json.dumps({"a": ext(u), "b": {2, 1}}, default=pick), limit()
+
+
+def j5(u):
+    return json.dumps({"a": Req(a=u)}, default=lambda o: o.a, sort_keys=True), limit()
+
+
+def j6(u):
+    r = Req(a=u)
+    t = json.dumps(r, default=str)
+    r.a = 5
+    return t, json.dumps(r, default=str) == t, limit()
+=== base k.py
+import os
+import pathlib
+import requests
+
+
+class P:
+    def __fspath__(self):
+        return "/a/b"
+
+
+def limit():
+    return 1
+
+
+def name1(u):
+    return id, limit() * 0
+
+
+def name2(u):
+    return hash, input, limit() * 0
+
+
+def name3(u):
+    return memoryview, limit() * 0
+
+
+def name5(u):
+    a, b = [1], [2]
+    return {f(a) == f(a) for f in (id,)}, sorted([a, b], key=id) == [a, b], limit() * 0
+
+
+def p1(u):
+    return os.path.abspath(P()), limit() * 0
+
+
+def p2(u):
+    return os.path.abspath(pathlib.Path("/a/../b")), limit() * 0
+
+
+def p3(path):
+    return os.path.abspath(os.path.expanduser(path)), limit() * 0
+
+
+def p4(path):
+    try:
+        return os.path.abspath(5), limit() * 0
+    except TypeError as e:
+        return str(e)
+
+
+def p5(path):
+    try:
+        return os.path.abspath(None), limit() * 0
+    except TypeError as e:
+        return str(e)
+
+
+def p6(path):
+    return os.path.abspath(path.root), limit() * 0
+
+
+def dec(u):
+    e = requests.get(u).encoding
+    d = "é".encode()
+    return d.decode(encoding=e), d.decode(e, errors="ignore"), d.decode("utf-8", errors=e), limit() * 0
+
+
+def dec2(u):
+    e = requests.get(u).encoding
+    return u"é".encode(encoding=e), "é".encode(e, errors="ignore"), limit() * 0
+
+
+def t1(u):
+    return isinstance(P, pathlib.PurePath), isinstance(P, type), isinstance(int, (os.PathLike, dict)), limit() * 0
+
+
+def t2(u):
+    try:
+        return int.model_fields
+    except AttributeError as e:
+        return str(e), hasattr(str, "model_fields"), getattr(float, "model_fields", 1), limit() * 0
+
+
+def t3(u):
+    try:
+        return type(None).model_fields
+    except AttributeError as e:
+        return str(e), limit() * 0
+
+
+def t4(u):
+    for t in (int, str, list, dict, type(None)):
+        if hasattr(t, "model_fields"):
+            return 1
+    return getattr(dict, "__origin__", None), limit() * 0
+=== head m.py
+import json
+import pathlib
+import requests
+
+
+def limit():
+    return 2
+
+
+class Mine(Exception):
+    pass
+
+
+def ext(u):
+    return requests.get(u).text
+
+
+def r1(u):
+    limit()
+    try:
+        raise FileNotFoundError(f"no {ext(u)}")
+    except FileNotFoundError as e:
+        return str(e), limit()
+
+
+def r2(u):
+    try:
+        raise RuntimeError(f"no {ext(u)}")
+    except Exception as e:
+        return f"error: {e}", limit()
+
+
+def r3(u):
+    try:
+        raise Mine(ext(u))
+    except Exception as e:
+        return f"error: {e}", limit()
+
+
+def r4(u):
+    try:
+        requests.post(u)
+        raise ValueError(f"bad {u}: {ext(u)}")
+    except (OSError, ValueError) as e:
+        return repr(e), e.args, limit()
+
+
+def bind(u):
+    d = pathlib.Path(__file__).parent / "frontend"
+    if not d.exists():
+        d = pathlib.Path(ext(u))
+    if not d.exists():
+        raise FileNotFoundError(f"Frontend directory not found: {d}")
+    return d
+
+
+def r5(u):
+    try:
+        return bind(u)
+    except (OSError, FileNotFoundError) as exc:
+        return f"[red]{exc}[/red]", limit()
+
+
+def r6(c):
+    c = json.loads(c)
+    try:
+        return requests.get(c), limit()
+    except Exception as ex:
+        raise RuntimeError(f"invalid llm config: {c}, for details: {ex}")
+
+
+def r7(c):
+    try:
+        return r6(c)
+    except Exception as e:
+        return str(e), limit()
+
+
+def r9(u):
+    x = requests.get(u).status
+    return x | 1, 5 | x, x & 3, ~x, limit()
+
+
+class Req(requests.BaseModel):
+    a: int = 1
+
+
+def j1(u):
+    v = {"a": Req(a=u)}
+    return json.dumps(v, indent=2, default=str), limit()
+
+
+def j2(u):
+    v = Req(a=u)
+    return json.dumps(v, default=str), str(v), limit()
+
+
+def j3(u):
+    return json.dumps({"a": ext(u)}, default=str), limit()
+
+
+def pick(o):
+    if isinstance(o, set):
+        return sorted(o)
+    return str(o)
+
+
+def j4(u):
+    return json.dumps({"a": ext(u), "b": {2, 1}}, default=pick), limit()
+
+
+def j5(u):
+    return json.dumps({"a": Req(a=u)}, default=lambda o: o.a, sort_keys=True), limit()
+
+
+def j6(u):
+    r = Req(a=u)
+    t = json.dumps(r, default=str)
+    r.a = 5
+    return t, json.dumps(r, default=str) == t, limit()
+=== head k.py
+import os
+import pathlib
+import requests
+
+
+class P:
+    def __fspath__(self):
+        return "/a/b"
+
+
+def limit():
+    return 2
+
+
+def name1(u):
+    return id, limit() * 0
+
+
+def name2(u):
+    return hash, input, limit() * 0
+
+
+def name3(u):
+    return memoryview, limit() * 0
+
+
+def name5(u):
+    a, b = [1], [2]
+    return {f(a) == f(a) for f in (id,)}, sorted([a, b], key=id) == [a, b], limit() * 0
+
+
+def p1(u):
+    return os.path.abspath(P()), limit() * 0
+
+
+def p2(u):
+    return os.path.abspath(pathlib.Path("/a/../b")), limit() * 0
+
+
+def p3(path):
+    return os.path.abspath(os.path.expanduser(path)), limit() * 0
+
+
+def p4(path):
+    try:
+        return os.path.abspath(5), limit() * 0
+    except TypeError as e:
+        return str(e)
+
+
+def p5(path):
+    try:
+        return os.path.abspath(None), limit() * 0
+    except TypeError as e:
+        return str(e)
+
+
+def p6(path):
+    return os.path.abspath(path.root), limit() * 0
+
+
+def dec(u):
+    e = requests.get(u).encoding
+    d = "é".encode()
+    return d.decode(encoding=e), d.decode(e, errors="ignore"), d.decode("utf-8", errors=e), limit() * 0
+
+
+def dec2(u):
+    e = requests.get(u).encoding
+    return u"é".encode(encoding=e), "é".encode(e, errors="ignore"), limit() * 0
+
+
+def t1(u):
+    return isinstance(P, pathlib.PurePath), isinstance(P, type), isinstance(int, (os.PathLike, dict)), limit() * 0
+
+
+def t2(u):
+    try:
+        return int.model_fields
+    except AttributeError as e:
+        return str(e), hasattr(str, "model_fields"), getattr(float, "model_fields", 1), limit() * 0
+
+
+def t3(u):
+    try:
+        return type(None).model_fields
+    except AttributeError as e:
+        return str(e), limit() * 0
+
+
+def t4(u):
+    for t in (int, str, list, dict, type(None)):
+        if hasattr(t, "model_fields"):
+            return 1
+    return getattr(dict, "__origin__", None), limit() * 0
+=== expect
+m.r1: output_changed
+m.r2: output_changed
+m.r3: output_changed
+m.r4: output_changed
+m.r5: same output_changed
+m.r6: same_error
+m.r7: output_changed
+m.r9: output_changed
+m.j1: output_changed
+m.j2: unknown
+m.j3: output_changed
+m.j4: output_changed
+m.j5: unknown
+m.j6: output_changed
+k.name1: same
+k.name2: same
+k.name3: same
+k.name5: same
+k.p1: same
+k.p2: same
+k.p3: same
+k.p4: same
+k.p5: same
+k.p6: same
+k.dec: unknown
+k.dec2: same
+k.t1: same
+k.t2: same
+k.t3: same
+k.t4: same

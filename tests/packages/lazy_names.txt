@@ -755,3 +755,50 @@ from pkg import anything
 
 def spawn():
     return anything
+
+=== declared-for-type-checkers: use.spawn use2.spawn
+--- pkg/__init__.py
+from typing import TYPE_CHECKING
+
+from .tools import LazyModule
+
+if TYPE_CHECKING:
+    from .other import unused
+    from .reader import predict
+else:
+    import sys
+
+    sys.modules[__name__] = LazyModule(__name__, globals()["__file__"])
+
+
+def __getattr__(name):
+    return sys.modules[__name__].find(name)
+--- pkg/tools.py
+class LazyModule:
+    def __init__(self, name, file):
+        self.name = name
+        self.file = file
+
+    def find(self, name):
+        return self.load(name, self.file)
+
+    def load(self, name, file):
+        raise AttributeError(name)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+--- pkg/other.py
+def unused(n):
+    return n
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.predict(1)

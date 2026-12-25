@@ -794,6 +794,10 @@ pub struct ScenarioRun {
     /// Else the first one only it called, as shown to a reader.
     #[serde(skip)]
     pub lone_call: Option<String>,
+    /// The questions the comparison of the results took answers to: is what
+    /// one version got from outside the plain value the other gives.
+    #[serde(skip)]
+    pub settled_by: Vec<String>,
 }
 
 /// Changed symbols whose impact scopes overlap, reviewed together.
@@ -975,6 +979,10 @@ pub struct Exploration {
     /// case.
     #[serde(skip)]
     pub open_questions: bool,
+    /// The first cases all stopped on values a next round can give, so the
+    /// others were not run.
+    #[serde(skip)]
+    pub cut_short: bool,
     /// How each of `cases` came about, while the rounds of the entry run:
     /// the round that answers the open questions takes the other cases
     /// over as they are.
@@ -1001,6 +1009,7 @@ impl Exploration {
             same_code: false,
             new_code: false,
             open_questions: false,
+            cut_short: false,
             ran: Vec::new(),
             notes: Vec::new(),
             dimensions: Vec::new(),

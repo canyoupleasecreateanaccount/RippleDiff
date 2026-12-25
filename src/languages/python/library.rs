@@ -55,6 +55,34 @@ const CONCRETE: &str = "_collections_user";
 /// The module of functions the simulation calls itself.
 const FUNCTIONS: &str = "_functions";
 
+/// The module of the functions of `heapq` and `bisect`.
+const ALGORITHMS: &str = "_algorithms";
+
+/// The function of the library that stands for one of the standard library
+/// the analyzed code calls.
+pub fn algorithm(callee: &str) -> Option<String> {
+    const HEAPQ: &[&str] = &[
+        "heappush",
+        "heappop",
+        "heapreplace",
+        "heappushpop",
+        "heapify",
+        "nsmallest",
+        "nlargest",
+        "merge",
+    ];
+    const BISECT: &[&str] = &["bisect_left", "bisect_right", "insort_left", "insort_right"];
+    let (module, name) = callee.split_once('.')?;
+    let name = match (module, name) {
+        ("bisect", "bisect") => "bisect_right",
+        ("bisect", "insort") => "insort_right",
+        ("bisect", name) if BISECT.contains(&name) => name,
+        ("heapq", name) if HEAPQ.contains(&name) => name,
+        _ => return None,
+    };
+    Some(format!("{ALGORITHMS}.{name}"))
+}
+
 /// The module of the builtin containers as base classes, and its classes
 /// with the names code knows them by.
 const BUILTINS: &str = "_builtins";
@@ -154,6 +182,11 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
         ),
         (FUNCTIONS, FUNCTIONS, include_str!("library/_functions.py")),
         (BUILTINS, BUILTINS, include_str!("library/_builtins.py")),
+        (
+            ALGORITHMS,
+            ALGORITHMS,
+            include_str!("library/_algorithms.py"),
+        ),
     ] {
         let parsed = ruff_python_parser::parse_module(text).expect("the library is valid Python");
         let module = ParsedModule::new(format!("<{name}>"), text.to_owned(), parsed);
@@ -210,6 +243,7 @@ fn holds(symbol: &str) -> bool {
         "collections.User",
         "_functions.",
         "_builtins.",
+        "_algorithms.",
     ]
     .iter()
     .any(|start| symbol.starts_with(start))
@@ -225,7 +259,7 @@ pub fn record(symbol: &str) -> Option<&'static RecordDef> {
 
 /// The index of the names in a module of the library.
 pub fn names_of(module: &str) -> Option<&'static EnumIndex> {
-    matches!(module, ABSTRACT | CONCRETE | FUNCTIONS | BUILTINS).then(|| &LIBRARY.enums)
+    is_module(module).then(|| &LIBRARY.enums)
 }
 
 pub fn function(
@@ -245,7 +279,7 @@ pub fn function(
 }
 
 pub fn is_method(symbol: &str) -> bool {
-    let of_module = ["_functions.", "_builtins."]
+    let of_module = ["_functions.", "_builtins.", "_algorithms."]
         .iter()
         .any(|m| symbol.starts_with(m))
         && symbol.matches('.').count() == 1;
@@ -259,7 +293,14 @@ pub fn module_of(symbol: &str) -> Option<&'static str> {
 }
 
 pub fn module(name: &str) -> Option<&'static ParsedModule> {
-    matches!(name, ABSTRACT | CONCRETE | FUNCTIONS | BUILTINS).then(|| LIBRARY.modules.get(name))?
+    is_module(name).then(|| LIBRARY.modules.get(name))?
+}
+
+fn is_module(name: &str) -> bool {
+    matches!(
+        name,
+        ABSTRACT | CONCRETE | FUNCTIONS | BUILTINS | ALGORITHMS
+    )
 }
 
 #[cfg(test)]
@@ -296,5 +337,9 @@ mod tests {
         assert_eq!(base("typing.Set").as_deref(), Some("_builtins.set_"));
         assert_eq!(base("collections.abc.Buffer"), None);
         assert!(function(ITER_UNTIL).is_some() && !is_method(ITER_UNTIL));
+        for f in ["heapq.heappush", "heapq.merge", "bisect.insort"] {
+            assert!(algorithm(f).is_some_and(|f| function(&f).is_some() && !is_method(&f)));
+        }
+        assert_eq!(algorithm("heapq.nothing"), None);
     }
 }

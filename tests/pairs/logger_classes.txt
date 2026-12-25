@@ -1,0 +1,217 @@
+Two modules that give loggers a method of one name: which one runs is not known.
+=== base m.py
+import logging
+
+
+def limit():
+    return 1
+
+
+class Log(logging.Logger):
+    LEVEL = 25
+
+    def debug(self, msg, *args):
+        super(Log, self).debug("[D] " + msg, *args)
+
+    def info(self, msg, *args):
+        super().info("[I] " + msg, *args)
+
+    def success(self, msg, *args):
+        if self.isEnabledFor(Log.LEVEL):
+            self._log(Log.LEVEL, "[+] " + msg, args)
+
+
+logging.setLoggerClass(Log)
+logger: Log = logging.getLogger("main")
+logger.setLevel(logging.INFO)
+
+
+def a(n):
+    logger.debug("x")
+    return n + limit()
+
+
+def b(n):
+    logger.info("x %s", n)
+    return n + limit()
+
+
+def c(n):
+    logger.success("x")
+    return n + limit()
+
+
+def d(n):
+    own = Log("a")
+    own.debug("x")
+    own.info("y")
+    return n + limit()
+=== base k.py
+import logging
+
+TRACE = 5
+
+
+def trace(self, msg, *args, **kwargs):
+    if self.isEnabledFor(TRACE):
+        self._log(TRACE, msg, args, **kwargs)
+    self.seen = limit()
+
+
+def limit():
+    return 1
+
+
+logging.addLevelName(TRACE, "TRACE")
+logging.Logger.trace = trace
+
+
+class Log(logging.Logger):
+    def success(self, msg):
+        self.last = limit()
+        return self.last
+
+
+logging.setLoggerClass(Log)
+logger = logging.getLogger("a")
+typed: Log = logging.getLogger("b")
+
+
+def a(n):
+    logger.trace("x")
+    return n
+
+
+def b(n):
+    return typed.success("x")
+
+
+def c(n):
+    return logger.success("x")
+
+
+def d(n):
+    log = logging.getLogger("c")
+    return log.success("x")
+
+
+class Has:
+    def __init__(self):
+        self.log = logging.getLogger("k")
+
+    def e(self):
+        return self.log.success("x")
+=== head m.py
+import logging
+
+
+def limit():
+    return 2
+
+
+class Log(logging.Logger):
+    LEVEL = 25
+
+    def debug(self, msg, *args):
+        super(Log, self).debug("[D] " + msg, *args)
+
+    def info(self, msg, *args):
+        super().info("[I] " + msg, *args)
+
+    def success(self, msg, *args):
+        if self.isEnabledFor(Log.LEVEL):
+            self._log(Log.LEVEL, "[+] " + msg, args)
+
+
+logging.setLoggerClass(Log)
+logger: Log = logging.getLogger("main")
+logger.setLevel(logging.INFO)
+
+
+def a(n):
+    logger.debug("x")
+    return n + limit()
+
+
+def b(n):
+    logger.info("x %s", n)
+    return n + limit()
+
+
+def c(n):
+    logger.success("x")
+    return n + limit()
+
+
+def d(n):
+    own = Log("a")
+    own.debug("x")
+    own.info("y")
+    return n + limit()
+=== head k.py
+import logging
+
+TRACE = 5
+
+
+def trace(self, msg, *args, **kwargs):
+    if self.isEnabledFor(TRACE):
+        self._log(TRACE, msg, args, **kwargs)
+    self.seen = limit()
+
+
+def limit():
+    return 2
+
+
+logging.addLevelName(TRACE, "TRACE")
+logging.Logger.trace = trace
+
+
+class Log(logging.Logger):
+    def success(self, msg):
+        self.last = limit()
+        return self.last
+
+
+logging.setLoggerClass(Log)
+logger = logging.getLogger("a")
+typed: Log = logging.getLogger("b")
+
+
+def a(n):
+    logger.trace("x")
+    return n
+
+
+def b(n):
+    return typed.success("x")
+
+
+def c(n):
+    return logger.success("x")
+
+
+def d(n):
+    log = logging.getLogger("c")
+    return log.success("x")
+
+
+class Has:
+    def __init__(self):
+        self.log = logging.getLogger("k")
+
+    def e(self):
+        return self.log.success("x")
+=== expect
+m.a: output_changed
+m.b: output_changed
+m.c: unknown
+m.d: output_changed
+k.trace: output_changed
+k.Log.success: output_changed
+k.a: same output_changed
+k.b: unknown
+k.c: unknown
+k.d: unknown
+k.Has.e: unknown

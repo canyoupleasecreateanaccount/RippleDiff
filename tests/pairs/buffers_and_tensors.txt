@@ -154,7 +154,7 @@ def setu(xs, n: int):
     return set.union({1}, np.load("w"), {n + 0})
 === expect
 m.buf: output_changed
-m.cmp_class: output_changed
+m.cmp_class: same output_changed
 m.fmt: output_changed
 m.read_back: same
 m.setu: same

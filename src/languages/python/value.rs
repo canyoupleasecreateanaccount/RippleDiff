@@ -1387,6 +1387,16 @@ impl Object {
         !self.unknown.borrow().is_empty() || !watch::pending_all(self.attrs.serial()).is_empty()
     }
 
+    /// An unknown attribute and why it is unknown, as text.
+    fn first_unknown(&self) -> Option<String> {
+        if !self.has_unknown() {
+            return None;
+        }
+        self.unknown_list()
+            .first()
+            .map(|(name, why)| format!(".{name} of {}: {why}", self.class))
+    }
+
     /// The unknown attributes with their reasons.
     pub fn unknown_list(&self) -> Vec<(String, String)> {
         let mut out = self.unknown.borrow().clone();
@@ -1591,29 +1601,30 @@ thread_local! {
 thread_local! {
     /// Texts cut out of the names of outside values, by what stands for
     /// them there (`...8f148bea`): a report shows them again.
-    static LONG_TEXTS: RefCell<crate::fast::HashMap<String, String>> = RefCell::default();
+    static LONG_TEXTS: RefCell<(crate::fast::HashMap<String, String>, usize)> = RefCell::default();
 }
 
 /// Forget the texts of the case before.
 pub fn begin_case() {
-    LONG_TEXTS.with(|t| t.borrow_mut().clear());
+    LONG_TEXTS.with(|t| *t.borrow_mut() = Default::default());
 }
 
 /// Keep what `short` stands for in the names of outside values.
 pub fn keep_long_text(short: &str, text: &str) {
-    /// Texts kept in a case, and how long each may be.
-    const MOST: (usize, usize) = (4096, 2000);
+    /// How long one text may be, and all of a case.
+    const MOST: (usize, usize) = (100_000, 8_000_000);
     LONG_TEXTS.with(|t| {
-        let mut t = t.borrow_mut();
-        if t.len() < MOST.0 && text.len() <= MOST.1 && !t.contains_key(short) {
-            t.insert(short.to_owned(), text.to_owned());
+        let (all, size) = &mut *t.borrow_mut();
+        if text.len() <= MOST.0 && *size + text.len() <= MOST.1 && !all.contains_key(short) {
+            *size += text.len();
+            all.insert(short.to_owned(), text.to_owned());
         }
     });
 }
 
 /// The text kept for `short` in this case.
 pub fn long_text(short: &str) -> Option<String> {
-    LONG_TEXTS.with(|t| t.borrow().get(short).cloned())
+    LONG_TEXTS.with(|t| t.borrow().0.get(short).cloned())
 }
 
 /// Count the walks of a new run. Also clears what a run that panicked
@@ -3029,46 +3040,50 @@ pub fn bitop(op: &str, a: &Value, b: &Value) -> Flow {
 
 /// Whether a value holds an object with an attribute the run does not know.
 pub fn holds_unknown_attr(v: &Value) -> bool {
-    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> bool {
+    first_unknown_attr(v).is_some()
+}
+
+/// Why the first unknown attribute of the objects `v` holds is unknown.
+pub fn first_unknown_attr(v: &Value) -> Option<String> {
+    fn any<'a>(
+        items: impl IntoIterator<Item = &'a Value>,
+        depth: usize,
+        seen: &mut Vec<usize>,
+    ) -> Option<String> {
+        items.into_iter().find_map(|x| walk(x, depth + 1, seen))
+    }
+    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> Option<String> {
         if depth > MAX_DEPTH {
             too_deep();
-            return true;
+            return Some("the value is nested too deeply".into());
         }
         if !visit(1) {
-            return true;
+            return Some("the value is too large".into());
         }
-        let mut first = |p: usize| {
-            if seen.contains(&p) {
-                false
-            } else {
-                seen.push(p);
-                true
-            }
+        let place = match v {
+            Value::Object(o) => Some(Rc::as_ptr(o) as *const u8 as usize),
+            Value::List(l) => Some(Rc::as_ptr(l) as *const u8 as usize),
+            Value::Dict(d) => Some(Rc::as_ptr(d) as *const u8 as usize),
+            _ => None,
         };
+        if let Some(p) = place {
+            if seen.contains(&p) {
+                return None;
+            }
+            seen.push(p);
+        }
         match v {
-            Value::Object(o) => {
-                first(Rc::as_ptr(o) as *const u8 as usize)
-                    && (o.has_unknown()
-                        || o.attrs
-                            .borrow()
-                            .iter()
-                            .any(|(_, x)| walk(x, depth + 1, seen)))
-            }
-            Value::List(l) => {
-                first(Rc::as_ptr(l) as *const u8 as usize)
-                    && l.borrow().iter().any(|x| walk(x, depth + 1, seen))
-            }
-            Value::Dict(d) => {
-                first(Rc::as_ptr(d) as *const u8 as usize)
-                    && d.borrow()
-                        .iter()
-                        .any(|(k, x)| walk(k, depth + 1, seen) || walk(x, depth + 1, seen))
-            }
-            Value::Tuple(items) => items.iter().any(|x| walk(x, depth + 1, seen)),
+            Value::Object(o) => match o.first_unknown() {
+                Some(why) => Some(why),
+                None => any(o.attrs.borrow().iter().map(|(_, x)| x), depth, seen),
+            },
+            Value::List(l) => any(l.borrow().iter(), depth, seen),
+            Value::Dict(d) => any(d.borrow().iter().flat_map(|(k, x)| [k, x]), depth, seen),
+            Value::Tuple(items) => any(items.iter(), depth, seen),
             Value::View(_, d) => walk(&Value::Dict(d.clone()), depth + 1, seen),
-            Value::Set(items, _) => items.borrow().iter().any(|x| walk(x, depth + 1, seen)),
-            Value::Gen(g) => g.borrow().items.iter().any(|x| walk(x, depth + 1, seen)),
-            _ => false,
+            Value::Set(items, _) => any(items.borrow().iter(), depth, seen),
+            Value::Gen(g) => any(g.borrow().items.iter(), depth, seen),
+            _ => None,
         }
     }
     walk(v, 0, &mut Vec::new())
@@ -3128,12 +3143,29 @@ pub fn is_external(class: &str) -> bool {
 /// An external value that is the text of other external values (see
 /// `Interp::external_text`): a str whose content is not known.
 pub fn is_external_text(v: &Value) -> bool {
+    let Value::Object(o) = v else { return false };
+    if !is_external(&o.class) {
+        return false;
+    }
+    let label = placeholder_label(&o.class);
+    // The name of a class (`type(x).__name__`), which Python keeps a str.
+    // The same attribute of an instance may be anything.
+    let of_type = |rest: &str| {
+        rest.starts_with("type(") && rest.ends_with(')') || rest.ends_with(".__class__")
+    };
+    if ["__name__", "__qualname__", "__module__"].iter().any(|n| {
+        label
+            .strip_suffix(n)
+            .and_then(|l| l.strip_suffix('.'))
+            .is_some_and(of_type)
+    }) {
+        return true;
+    }
     // Made by the run, so without the `#n` of a call outside the code.
-    matches!(v, Value::Object(o) if is_external(&o.class)
-        && placeholder_label(&o.class).ends_with(')')
+    label.ends_with(')')
         && ["str(", "repr(", "join(", "format("]
             .iter()
-            .any(|p| placeholder_label(&o.class).starts_with(p)))
+            .any(|p| label.starts_with(p))
 }
 
 /// An object whose class is not known: a synthesized input or an external
@@ -3162,6 +3194,10 @@ pub fn placeholder_label(class: &str) -> &str {
 /// How an argument the run does not know is written in the origin of an
 /// external call's result.
 pub const UNKNOWN_ARGUMENT: &str = "<unknown>";
+
+/// Follows the class of an object in the origin of its attributes when the
+/// class may have refused the values it was made of.
+pub const IF_MADE: &str = " (if it is made)";
 
 /// Longest origin of an external value; a longer chain is unknown.
 pub const MAX_EXTERNAL_LABEL: usize = 200;
@@ -3322,6 +3358,38 @@ pub fn set_opaque_args(v: &Value, args: Vec<Value>) {
             .quiet_mut()
             .push((OPAQUE_ARGS.to_owned(), Value::Tuple(args.into())));
     }
+}
+
+/// The arguments `args` of a call outside the analyzed code, as they are
+/// kept with its result: the arguments themselves, and what the objects of
+/// the analyzed code among them hold now. The code may change them after
+/// the call, and the text of the call does not show their attributes.
+pub fn as_given(args: Vec<Value>) -> Vec<Value> {
+    const MAX_ITEMS: usize = 5_000;
+    fn holds_object(v: &Value, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let below = |x: &Value| holds_object(x, depth + 1);
+        match v {
+            Value::Object(o) => !is_placeholder(&o.class),
+            Value::List(l) => l.quiet().iter().any(below),
+            Value::Tuple(items) => items.iter().any(below),
+            Value::Dict(d) => d.quiet().iter().any(|(k, x)| below(k) || below(x)),
+            Value::Set(items, _) => items.quiet().iter().any(below),
+            _ => false,
+        }
+    }
+    let now: Vec<Value> = args
+        .iter()
+        .filter(|v| holds_object(v, 0))
+        .filter_map(|v| v.snapshot(MAX_ITEMS))
+        .collect();
+    let mut kept = args;
+    if !now.is_empty() {
+        kept.push(Value::Tuple(now.into()));
+    }
+    kept
 }
 
 /// Whether the text of `v` in the origin of an external value says

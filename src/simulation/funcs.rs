@@ -19,7 +19,7 @@ mod code;
 mod import_runs;
 
 use crate::languages::python::enums;
-use crate::languages::python::eval::{self, SimEnv, bound_as};
+use crate::languages::python::eval::{self, CELL_KEY, SimEnv, bound_as};
 use crate::languages::python::value::{self, FuncVal, Value};
 use crate::model::NodeKind;
 pub(crate) use code::{
@@ -27,7 +27,8 @@ pub(crate) use code::{
 };
 
 /// What a run left in the module-level names and class attributes it read
-/// or set, by full symbol (`None`: not known).
+/// or set, by full symbol (`None`: not known), and in the variables its
+/// closures share ([`CELL_KEY`] and their number).
 pub type State = HashMap<String, Option<Value>>;
 
 /// Whether `x` (a before result) and `y` (an after result) behave the same:
@@ -577,6 +578,7 @@ impl<'a> Cx<'a> {
             introspects: false,
             dynamic: false,
             members: BTreeSet::new(),
+            cells: BTreeMap::new(),
         }
     }
 }
@@ -619,6 +621,14 @@ struct Cx<'a> {
     /// Attributes the code reads of objects, with the class of the object
     /// where it is the receiver of a method.
     members: BTreeSet<(Option<String>, String)>,
+    /// Variables shared by closures (their numbers before and after) found
+    /// the same, or being compared: a function may hold itself.
+    cells: BTreeMap<i64, i64>,
+}
+
+/// Whether `v` is a value from outside the analyzed code.
+fn from_outside(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if value::is_external(&o.class))
 }
 
 /// Why the outside value `x` may differ: what its arguments hold that does,
@@ -854,7 +864,7 @@ impl Cx<'_> {
                 }
                 let mut out = Some(true);
                 for ((k1, v1), (k2, v2)) in d.iter().zip(e.iter()) {
-                    if holds_code(k1) || holds_code(k2) {
+                    if holds_code(k1) || holds_code(k2) || from_outside(k1) && from_outside(k2) {
                         if self.same(k1, k2, depth + 1) != Some(true) {
                             return None;
                         }
@@ -868,6 +878,21 @@ impl Cx<'_> {
                     }
                 }
                 out
+            }
+            // One item of a set another value from outside.
+            (Value::Set(s, _), Value::Set(t, _)) => {
+                let (s, t) = (s.borrow().clone(), t.borrow().clone());
+                let lacks = |of: &[Value], v: &Value| !of.iter().any(|x| x.same(v));
+                let only: Vec<&Value> = s.iter().filter(|v| lacks(&t, v)).collect();
+                let added: Vec<&Value> = t.iter().filter(|v| lacks(&s, v)).collect();
+                if let ([b], [a]) = (only.as_slice(), added.as_slice())
+                    && from_outside(b)
+                    && from_outside(a)
+                    && self.same(b, a, depth + 1) != Some(true)
+                {
+                    return None;
+                }
+                plain(x, y)
             }
             // External values: the same origin (which names the plain
             // arguments), and kept arguments that behave the same. Other
@@ -889,6 +914,9 @@ impl Cx<'_> {
                         let a = value::placeholder_label(&p.class);
                         if self.outside.is_none() && outside::differ(b, a) {
                             self.outside = Some(outside::difference(b, a));
+                        }
+                        if !o.has_unknown() && !p.has_unknown() && outside::surely_other(b, a) {
+                            return Some(false);
                         }
                     }
                     return None;
@@ -1088,6 +1116,58 @@ impl Cx<'_> {
 
     /// The two functions run the same code on equal captured values.
     fn same_func(&mut self, f: &FuncVal, g: &FuncVal, depth: usize) -> bool {
+        let cells = self.cells.clone();
+        let same = self.same_closures(f, g, depth);
+        if !same {
+            // What was only taken as the same on the way.
+            self.cells = cells;
+        }
+        same
+    }
+
+    /// The variables of enclosing functions that `f` and `g` read, where
+    /// the runs left a known value in all of them: their names, and the
+    /// values not compared yet. The same number before the change stands
+    /// for the same one after it, or the closures share them differently.
+    #[allow(clippy::type_complexity)]
+    fn cells_left(
+        &mut self,
+        f: &FuncVal,
+        g: &FuncVal,
+        read: impl Fn(&str) -> bool,
+    ) -> Option<(BTreeSet<String>, Vec<(Value, Value)>)> {
+        let of = |f: &FuncVal| -> BTreeMap<String, i64> {
+            f.captured
+                .iter()
+                .filter_map(|(n, v)| match (n.strip_prefix(CELL_KEY), v) {
+                    (Some(var), Some(Value::Int(id))) if read(var) => Some((var.to_owned(), *id)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (b, a) = (of(f), of(g));
+        if !b.keys().eq(a.keys()) {
+            return None;
+        }
+        let left = |s: &State, id: i64| s.get(&format!("{CELL_KEY}{id}")).cloned().flatten();
+        let mut values = Vec::new();
+        for (i, j) in b.values().zip(a.values()) {
+            let known = self.cells.get(i);
+            if known.is_some_and(|k| k != j)
+                || known.is_none() && self.cells.values().any(|k| k == j)
+            {
+                return None;
+            }
+            if known.is_none() {
+                values.push((left(self.states.0, *i)?, left(self.states.1, *j)?));
+            }
+        }
+        self.cells
+            .extend(b.values().copied().zip(a.values().copied()));
+        Some((b.into_keys().collect(), values))
+    }
+
+    fn same_closures(&mut self, f: &FuncVal, g: &FuncVal, depth: usize) -> bool {
         if f.symbol != g.symbol || f.raw != g.raw {
             return false;
         }
@@ -1140,10 +1220,14 @@ impl Cx<'_> {
         // Only the names the function reads matter: a closure captures more.
         let reads = function_reads(self.before, f);
         let read = |n: &str| reads.as_ref().is_none_or(|r| r.contains(n));
+        let left = self.cells_left(f, g, read);
         let mut cells_ok = true;
         let no_cells = |a: &[(String, Option<Value>)], cells_ok: &mut bool| {
             a.iter()
                 .filter(|(n, _)| {
+                    if let Some((names, _)) = &left {
+                        return !n.starts_with(CELL_KEY) && read(n) && !names.contains(n);
+                    }
                     let Some(var) = n.strip_prefix(CELL_KEY) else {
                         return read(n);
                     };
@@ -1213,6 +1297,11 @@ impl Cx<'_> {
                 }
                 (a, b) => vec![(a.clone(), b.clone())],
             })
+            .chain(
+                left.iter()
+                    .flat_map(|(_, values)| values)
+                    .map(|(a, b)| (Some(a.clone()), Some(b.clone()))),
+            )
             .collect::<Vec<_>>();
         for (a, b) in values {
             match (a, b) {
@@ -1434,7 +1523,20 @@ impl Cx<'_> {
                         by_receiver = true;
                         continue;
                     }
-                    for t in env.call_targets(id).into_iter().flatten() {
+                    let targets = env.call_targets(id).into_iter().flatten();
+                    // `log.success(...)`: a method the code puts on loggers.
+                    let of_logger = n
+                        .label
+                        .rsplit_once('.')
+                        .and_then(|(_, m)| env.enums().logger_methods.get(m));
+                    if of_logger.is_some_and(|m| m.unnamed) {
+                        self.cause = Some(Cause::Other(format!(
+                            "which function {}() runs is not known",
+                            n.label
+                        )));
+                        return false;
+                    }
+                    for t in targets.chain(of_logger.iter().flat_map(|m| &m.functions)) {
                         if env.function(t).is_some() {
                             todo.push(t.clone());
                         } else if let Some(class) = t.strip_suffix(".__init__")
@@ -2527,9 +2629,6 @@ fn builtin_alias<'e>(env: &'e dyn SimEnv, full: &str) -> Option<&'e str> {
     }
     of.filter(|_| found == 1)
 }
-
-/// The captured-variable key prefix of a closure cell (see the evaluator).
-const CELL_KEY: &str = "\u{0}cell:";
 
 /// How many times `stmts` bind `var` (a binding in a loop counts twice),
 /// and whether they declare it `nonlocal`.

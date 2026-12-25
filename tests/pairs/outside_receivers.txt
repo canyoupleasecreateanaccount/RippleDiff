@@ -93,5 +93,5 @@ def sig(f):
     return None
 === expect
 pkg.m.Inc.low: same_code
-pkg.m.R.first: same
-pkg.m.sig: same
+pkg.m.R.first: same outside_changed
+pkg.m.sig: same output_changed

@@ -1,0 +1,101 @@
+One version returns a value from outside the code, the other a plain one.
+=== base m.py
+import requests
+
+
+def read(u):
+    return requests.get(u).text
+
+
+def in_list(u):
+    return [1, requests.get(u).text]
+
+
+def or_none(u):
+    return requests.get(u).text
+
+
+def or_empty(u):
+    return requests.get(u).json()
+
+
+def known(u):
+    x = requests.get(u).text
+    if x == "a":
+        return x
+    return 5
+
+
+def text(u):
+    return f"a {requests.get(u).text}"
+
+
+def field(u):
+    return {"a": requests.get(u).text, "b": 1}
+
+
+def two(u):
+    r = requests.get(u)
+    return r.a, r.b
+
+
+def longer(u):
+    return requests.get(u).text
+=== head m.py
+import requests
+
+
+def read(u):
+    requests.get(u).text
+    return None
+
+
+def in_list(u):
+    requests.get(u).text
+    return [1, "a"]
+
+
+def or_none(u):
+    return requests.get(u).text or None
+
+
+def or_empty(u):
+    return requests.get(u).json() or []
+
+
+def known(u):
+    x = requests.get(u).text
+    if x == "a":
+        return "a"
+    return 5
+
+
+def text(u):
+    requests.get(u).text
+    return None
+
+
+def field(u):
+    requests.get(u).text
+    return {"a": None, "b": 2}
+
+
+def two(u):
+    r = requests.get(u)
+    r.a, r.b
+    return None, 0
+
+
+def longer(u):
+    requests.get(u).text
+    return [1, 2]
+=== expect
+m.read: same output_changed
+m.in_list: same output_changed
+m.or_none: same output_changed
+m.or_empty: same output_changed
+m.known: same
+m.text: output_changed
+m.field: output_changed
+m.two: same output_changed
+m.longer: same output_changed

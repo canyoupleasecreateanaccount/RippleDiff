@@ -32,6 +32,6 @@ def width(box):
 def both(row):
     return row["a"].label
 === expect
-m.tidy: same outside_changed
+m.tidy: same output_changed
 m.width: same_error output_changed
 m.both: same_error

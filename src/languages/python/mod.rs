@@ -26,6 +26,7 @@ mod kinds;
 mod lazy;
 pub mod level;
 pub mod library;
+mod loggers;
 pub mod mutation;
 pub mod names;
 mod on_classes;
@@ -2446,7 +2447,16 @@ pub fn stage(
     }
 
     // The call graph reads the files itself.
-    for (name, given) in lazy::exports(&modules) {
+    let mut added = lazy::exports(&modules);
+    for (name, lines) in loggers::lines(&modules) {
+        let known = modules.get(&name).is_some_and(|m| m.getattr_known);
+        let to = added.entry(name).or_insert_with(|| lazy::Exports {
+            lines: String::new(),
+            all: known,
+        });
+        to.lines.push_str(&lines);
+    }
+    for (name, given) in added {
         let Some(m) = modules.get_mut(&name) else {
             continue;
         };
@@ -2868,6 +2878,7 @@ pub fn stage(
     let mut enums = enums::EnumIndex::build(&modules);
     enums.dispatch = dispatch::Dispatchers::of(&modules, &scopes, &enums);
     enums.rebound = rebinding::Rebound::of(&modules, &scopes);
+    enums.logger_methods = loggers::methods(&modules, &enums);
     resolve_self_calls(&mut graph, &modules, &scopes, &callables, &enums);
     dispatched_calls(&mut graph, &callables, &enums.dispatch);
     counts.call_edges = graph.edges.len() as u64;

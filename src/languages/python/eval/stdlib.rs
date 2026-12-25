@@ -19,6 +19,7 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "os.path.split",
     "os.path.splitext",
     "os.path.normpath",
+    "os.path.normcase",
     "os.path.expanduser",
     "posixpath.expanduser",
     "os.path.isabs",
@@ -183,6 +184,12 @@ impl Interp<'_> {
                 .any(value::holds_unknown_attr)
         {
             return Ok(self.unknown(format!("{name}() of an object with an unknown attribute")));
+        }
+        let Some(args) = self.path_arguments(name, args)? else {
+            return Ok(None);
+        };
+        if matches!(name, "os.path.abspath" | "posixpath.abspath") && kwargs.is_empty() {
+            return self.absolute_path(name, &args, name);
         }
         // These take a `bytearray` as they take `bytes`.
         let args: Vec<Value> = if [
@@ -1123,14 +1130,19 @@ impl Interp<'_> {
                     out.clear();
                     done = self.json_object(json_encode(&w, &opts, 0, &mut out));
                 }
+                // An object of a class with a base from outside is written
+                // the way that base says.
+                let by_outside = match &done {
+                    Err(JsonErr::Unknown(_)) => value::holds_outside(v),
+                    Err(JsonErr::Object(Value::Object(o))) => self.outside_base(&o.class).is_some(),
+                    _ => false,
+                };
                 match done {
                     Ok(()) => Ok(Some(Value::str(&out))),
                     Err(JsonErr::Raise(exc, msg)) => Err(Abort::Raise { exc, msg }),
                     // Text of a value that holds one from outside: not
                     // known, but the same for the same value.
-                    Err(JsonErr::Unknown(_))
-                        if value::holds_outside(v) && kw("default").is_none() =>
-                    {
+                    Err(JsonErr::Unknown(_) | JsonErr::Object(_)) if by_outside => {
                         let mut pieces = vec![v.clone()];
                         pieces.extend(
                             kwargs
@@ -2111,6 +2123,16 @@ fn deque_maxlen(v: &Value) -> Option<Option<usize>> {
 }
 
 impl Interp<'_> {
+    /// The key and the value `dict()` takes from a pair that is a value
+    /// from outside the analyzed code.
+    pub(super) fn pair_outside(&mut self, item: &Value) -> Option<[Value; 2]> {
+        let Value::Object(o) = item else { return None };
+        if !value::is_external(&o.class) {
+            return None;
+        }
+        Some([self.external_item(o, "0")?, self.external_item(o, "1")?])
+    }
+
     /// Pairs of a mapping or an iterable of pairs (`dict(x)` rules).
     fn pairs_of(&mut self, v: &Value, what: &str) -> R<Option<Vec<(Value, Value)>>> {
         if let Value::Dict(d) = v {
@@ -2141,6 +2163,7 @@ impl Interp<'_> {
                         other.len()
                     )));
                 }
+                None if let Some([k, x]) = self.pair_outside(&item) => out.push((k, x)),
                 None => {
                     return Err(type_error(format!(
                         "cannot convert dictionary update sequence element #{i} to a sequence"
@@ -3061,13 +3084,12 @@ pub(super) fn posix_path(func: &str, args: &[Value]) -> R<Value> {
     let check = |v: &Value| -> R<std::rc::Rc<str>> {
         match v {
             Value::Str(s) => Ok(s.clone()),
+            other if func == "normpath" => Err(type_error(format!(
+                "_path_normpath: path should be string, bytes or os.PathLike, not {}",
+                other.type_name()
+            ))),
             other => Err(type_error(format!(
-                "{}() argument must be str, bytes, or os.PathLike object, not '{}'",
-                if func == "fspath" {
-                    "expected str, bytes or os.PathLike object, not"
-                } else {
-                    func
-                },
+                "expected str, bytes or os.PathLike object, not {}",
                 other.type_name()
             ))),
         }
@@ -3099,14 +3121,19 @@ pub(super) fn posix_path(func: &str, args: &[Value]) -> R<Value> {
             };
             let mut path = check(first)?.to_string();
             for b in rest {
-                let b = check(b)?;
+                let Value::Str(b) = b else {
+                    return Err(type_error(format!(
+                        "join() argument must be str, bytes, or os.PathLike object, not '{}'",
+                        b.type_name()
+                    )));
+                };
                 if b.starts_with('/') {
                     path = b.to_string();
                 } else if path.is_empty() || path.ends_with('/') {
-                    path.push_str(&b);
+                    path.push_str(b);
                 } else {
                     path.push('/');
-                    path.push_str(&b);
+                    path.push_str(b);
                 }
             }
             Value::str(&path)
@@ -3118,6 +3145,8 @@ pub(super) fn posix_path(func: &str, args: &[Value]) -> R<Value> {
         "basename" => Value::str(&split(&one()?).1),
         "dirname" => Value::str(&split(&one()?).0),
         "isabs" => Value::Bool(one()?.starts_with('/')),
+        // Of a system like the one the paths are for: as they are.
+        "normcase" => Value::Str(one()?),
         "fspath" => match args {
             [Value::Str(s)] => Value::Str(s.clone()),
             [other] => {

@@ -62,14 +62,19 @@ pub fn repr(b: &[u8]) -> String {
 #[derive(Clone, Copy, PartialEq)]
 enum Codec {
     Utf8,
+    /// UTF-8 with a mark before the text.
+    Utf8Sig,
     Ascii,
     Latin1,
 }
 
+/// The mark of [`Codec::Utf8Sig`].
+const MARK: &[u8] = b"\xef\xbb\xbf";
+
 impl Codec {
     fn name(self) -> &'static str {
         match self {
-            Codec::Utf8 => "utf-8",
+            Codec::Utf8 | Codec::Utf8Sig => "utf-8",
             Codec::Ascii => "ascii",
             Codec::Latin1 => "latin-1",
         }
@@ -77,7 +82,7 @@ impl Codec {
 
     fn limit(self) -> u32 {
         match self {
-            Codec::Utf8 => 0x11_0000,
+            Codec::Utf8 | Codec::Utf8Sig => 0x11_0000,
             Codec::Ascii => 0x80,
             Codec::Latin1 => 0x100,
         }
@@ -100,6 +105,7 @@ fn codec(v: Option<&Value>) -> Result<Codec, Flow> {
     };
     match name.as_str() {
         "utf-8" | "utf8" | "u8" | "utf" | "cp65001" => Ok(Codec::Utf8),
+        "utf-8-sig" => Ok(Codec::Utf8Sig),
         "ascii" | "us-ascii" | "646" => Ok(Codec::Ascii),
         "latin-1" | "latin1" | "latin" | "l1" | "iso-8859-1" | "iso8859-1" | "8859" | "cp819"
         | "iso-ir-100" => Ok(Codec::Latin1),
@@ -161,8 +167,10 @@ pub fn encode(s: &str, args: &[Value], kwargs: &[(String, Value)]) -> Flow {
         (Ok(c), Ok(e)) => (c, e),
         (Err(e), _) | (_, Err(e)) => return e,
     };
-    if codec == Codec::Utf8 {
-        return ok(s.as_bytes());
+    match codec {
+        Codec::Utf8 => return ok(s.as_bytes()),
+        Codec::Utf8Sig => return ok(&[MARK, s.as_bytes()].concat()),
+        Codec::Ascii | Codec::Latin1 => {}
     }
     let chars: Vec<char> = s.chars().collect();
     let limit = codec.limit();
@@ -304,6 +312,10 @@ pub fn decode(b: &[u8], args: &[Value], kwargs: &[(String, Value)]) -> Flow {
             "the error handler '{errors}' is outside the subset"
         ));
     }
+    let (codec, b) = match codec {
+        Codec::Utf8Sig => (Codec::Utf8, b.strip_prefix(MARK).unwrap_or(b)),
+        codec => (codec, b),
+    };
     let bad = |out: &mut String, bytes: &[u8]| match errors.as_str() {
         "replace" => out.push('\u{fffd}'),
         "backslashreplace" => {
@@ -327,7 +339,7 @@ pub fn decode(b: &[u8], args: &[Value], kwargs: &[(String, Value)]) -> Flow {
                 }
             }
         }
-        Codec::Utf8 => {
+        Codec::Utf8 | Codec::Utf8Sig => {
             if errors == "strict" {
                 return match std::str::from_utf8(b) {
                     Ok(s) => Flow::Value(Value::str(s)),

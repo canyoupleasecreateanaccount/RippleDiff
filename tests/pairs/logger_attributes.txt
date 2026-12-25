@@ -1,0 +1,119 @@
+Functions set on `logging.Logger`, and a class given to `setLoggerClass`.
+=== base k.py
+import logging
+
+TRACE = 5
+
+
+def trace(self, msg, *args, **kwargs):
+    if self.isEnabledFor(TRACE):
+        self._log(TRACE, msg, args, **kwargs)
+    self.seen = limit()
+
+
+def limit():
+    return 1
+
+
+logging.addLevelName(TRACE, "TRACE")
+logging.Logger.trace = trace
+
+
+class Log(logging.Logger):
+    def success(self, msg):
+        self.last = limit()
+        return self.last
+
+
+logging.setLoggerClass(Log)
+logger = logging.getLogger("a")
+typed: Log = logging.getLogger("b")
+
+
+def a(n):
+    logger.trace("x")
+    return n
+
+
+def b(n):
+    return typed.success("x")
+
+
+def c(n):
+    return logger.success("x")
+
+
+def d(n):
+    log = logging.getLogger("c")
+    return log.success("x")
+
+
+class Has:
+    def __init__(self):
+        self.log = logging.getLogger("k")
+
+    def e(self):
+        return self.log.success("x")
+=== head k.py
+import logging
+
+TRACE = 5
+
+
+def trace(self, msg, *args, **kwargs):
+    if self.isEnabledFor(TRACE):
+        self._log(TRACE, msg, args, **kwargs)
+    self.seen = limit()
+
+
+def limit():
+    return 2
+
+
+logging.addLevelName(TRACE, "TRACE")
+logging.Logger.trace = trace
+
+
+class Log(logging.Logger):
+    def success(self, msg):
+        self.last = limit()
+        return self.last
+
+
+logging.setLoggerClass(Log)
+logger = logging.getLogger("a")
+typed: Log = logging.getLogger("b")
+
+
+def a(n):
+    logger.trace("x")
+    return n
+
+
+def b(n):
+    return typed.success("x")
+
+
+def c(n):
+    return logger.success("x")
+
+
+def d(n):
+    log = logging.getLogger("c")
+    return log.success("x")
+
+
+class Has:
+    def __init__(self):
+        self.log = logging.getLogger("k")
+
+    def e(self):
+        return self.log.success("x")
+=== expect
+k.trace: output_changed
+k.Log.success: output_changed
+k.a: same output_changed
+k.b: output_changed
+k.c: output_changed
+k.d: output_changed
+k.Has.e: output_changed

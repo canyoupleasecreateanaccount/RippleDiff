@@ -1,0 +1,259 @@
+Closures are compared by what their variables hold when the run ends.
+=== base m.py
+def rebound(x):
+    k = 1
+
+    def add(y):
+        return y + k
+
+    k = k + x
+    return add
+
+
+def rebound_other(x):
+    k = 1
+
+    def add(y):
+        return y + k
+
+    k = k + x
+    return add
+
+
+def recursive(x):
+    def go(n):
+        return 1 if n < 2 else n * go(n - 1)
+
+    return go
+
+
+def two_ways(x):
+    def even(n):
+        return True if n == 0 else odd(n - 1)
+
+    def odd(n):
+        return False if n == 0 else even(n - 1)
+
+    return even
+
+
+def counter(x):
+    n = x
+
+    def up():
+        nonlocal n
+        n += 1
+        return n
+
+    up()
+    return up
+
+
+def counter_other(x):
+    n = x
+
+    def up():
+        nonlocal n
+        n += 1
+        return n
+
+    up()
+    return up
+
+
+def shared(x):
+    n = 0
+
+    def up():
+        nonlocal n
+        n += 1
+
+    def get():
+        return n
+
+    return up, get
+
+
+def made(x):
+    n = 0
+
+    def up():
+        nonlocal n
+        n += 1
+
+    def get():
+        return n
+
+    return up, get
+
+
+def pair(x):
+    return made(x)
+
+
+def pair_apart(x):
+    a = made(x)
+    b = made(x)
+    return a[0], a[1]
+
+
+def in_loop(x):
+    out = []
+    for i in range(3):
+        out.append(lambda: i + x)
+    return out
+
+
+def in_loop_other(x):
+    out = []
+    for i in range(3):
+        out.append(lambda: i + x)
+    return out
+
+
+def unbound(x):
+    def f():
+        return late
+
+    if x == 1:
+        late = 2
+    return f
+=== head m.py
+def rebound(x):
+    k = 1
+
+    def add(y):
+        return y + k
+
+    k = x + k
+    return add
+
+
+def rebound_other(x):
+    k = 1
+
+    def add(y):
+        return y + k
+
+    k = k + x + 1
+    return add
+
+
+def recursive(x):
+    x = 5
+
+    def go(n):
+        return 1 if n < 2 else n * go(n - 1)
+
+    return go
+
+
+def two_ways(x):
+    x = 5
+
+    def even(n):
+        return True if n == 0 else odd(n - 1)
+
+    def odd(n):
+        return False if n == 0 else even(n - 1)
+
+    return even
+
+
+def counter(x):
+    n = x + 0
+
+    def up():
+        nonlocal n
+        n += 1
+        return n
+
+    up()
+    return up
+
+
+def counter_other(x):
+    n = x
+
+    def up():
+        nonlocal n
+        n += 1
+        return n
+
+    up()
+    up()
+    return up
+
+
+def shared(x):
+    n = 0 + 0
+
+    def up():
+        nonlocal n
+        n += 1
+
+    def get():
+        return n
+
+    return up, get
+
+
+def made(x):
+    n = 0
+
+    def up():
+        nonlocal n
+        n += 1
+
+    def get():
+        return n
+
+    return up, get
+
+
+def pair(x):
+    a = made(x)
+    b = made(x)
+    return a[0], b[1]
+
+
+def pair_apart(x):
+    a = made(x)
+    b = made(x)
+    return b[0], b[1]
+
+
+def in_loop(x):
+    out = []
+    for i in (0, 1, 2):
+        out.append(lambda: i + x)
+    return out
+
+
+def in_loop_other(x):
+    out = []
+    for i in (0, 2, 1):
+        out.append(lambda: i + x)
+    return out
+
+
+def unbound(x):
+    def f():
+        return late
+
+    if x == 2:
+        late = 2
+    return f
+=== expect
+m.rebound: same
+m.rebound_other: output_changed
+m.recursive: same
+m.two_ways: same
+m.counter: same
+m.counter_other: output_changed branch_changed
+m.shared: same
+m.pair: branch_changed unknown
+m.pair_apart: same
+m.in_loop: same
+m.in_loop_other: unknown
+m.unbound: same_error branch_changed error_changed

@@ -1897,16 +1897,6 @@ fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
     v.out
 }
 
-/// Whether `def` uses the result of a call to `callee` (matched by its last
-/// name) as an object: an attribute or a call on the result, on the
-/// variable it is assigned to, or a `with` block over it. A made-up number
-/// or string in its place would only raise an error the real code never
-/// raises.
-fn result_used_as_object(def: &StmtFunctionDef, callee: &str) -> bool {
-    let (object, collection) = result_use(def, callee);
-    object || collection
-}
-
 /// Whether `e` is a call of a function named `last` (by its name or as an
 /// attribute), awaited or not.
 fn is_call_to(e: &Expr, last: &str) -> bool {
@@ -3344,6 +3334,7 @@ fn explore_unguarded(
         made_by: &[],
         changed,
         answer_rest: None,
+        trial: false,
         untyped_as_objects: false,
         unfinished: false,
         receiver: None,
@@ -3411,6 +3402,26 @@ fn name_outside_changes(e: &mut Exploration) {
         e.counts.outside_changed += 1;
         e.counts.external += 1;
     }
+}
+
+/// Whether `name` is a call that reads the clock or the machine: it gets
+/// made-up values like any other boundary.
+fn reads_machine(name: &str) -> bool {
+    CLOCK_CALLS.contains(&name) || ENVIRONMENT_CALLS.iter().any(|(n, _)| *n == name)
+}
+
+/// Whether a round can give a value for what held up a case of an earlier
+/// one.
+fn can_give(before: &dyn SimEnv, after: &dyn SimEnv, entry: &str, name: &str) -> bool {
+    name != entry
+        // `__init__` and other dunders shape objects: a stub would leave
+        // them half-built.
+        && !name.rsplit('.').next().is_some_and(|n| n.starts_with("__"))
+        // A question about an external value, or a function the change left
+        // alone. A call outside the analyzed code gets no made-up value: it
+        // stays external, apart from the clock and the machine, read where
+        // the first round did not see it (a constructor).
+        && (name.starts_with('?') || reads_machine(name) || unchanged(before, after, name))
 }
 
 /// Starts the note of [`note_hidden`].
@@ -3512,6 +3523,7 @@ fn call_returned_functions(
                 made_by: &makers,
                 changed: None,
                 answer_rest: None,
+                trial: false,
                 untyped_as_objects: false,
                 unfinished: false,
                 receiver: None,
@@ -3581,6 +3593,12 @@ fn explore_rounds(
     // ran on: a round that answers the name runs them again first.
     let mut held: Vec<Held> = Vec::new();
     let began = round_clock();
+    // While no case is settled, a round is a trial: it ends with its first
+    // cases when all of them stop on values a next round can give.
+    let options = &ExploreOptions {
+        trial: true,
+        ..*options
+    };
     let mut best = explore_round(
         before,
         after,
@@ -3682,7 +3700,8 @@ fn explore_rounds(
     let mut behind: Option<LeftBehind> = None;
     // The longest round so far, when rounds have a time limit.
     let mut longest = since(began);
-    for _ in 0..MAX_STUB_ROUNDS {
+    let (mut rounds, mut trials) = (0, 0);
+    while rounds < MAX_STUB_ROUNDS && trials < MAX_TRIAL_ROUNDS {
         let spent = SPENT.with(|s| s.get());
         if best.skipped.is_some()
             || best.counts.unknown == 0
@@ -3706,16 +3725,9 @@ fn explore_rounds(
                 .iter()
                 .map(|(s, _)| s)
                 .filter(|s| {
-                    s.as_str() != entry
-                        // `__init__` and other dunders shape objects: a stub
-                        // would leave them half-built.
-                        && !s.rsplit('.').next().is_some_and(|n| n.starts_with("__"))
-                        && !tried.contains(*s)
+                    !tried.contains(*s)
                         && !dims.contains(s.as_str())
-                        // A question about an external value, or a function
-                        // the change left alone. A call outside the analyzed
-                        // code gets no made-up value: it stays external.
-                        && (s.starts_with('?') || unchanged(before, after, s))
+                        && can_give(before, after, entry, s)
                 })
                 .take(MAX_UNKNOWN_STUBS)
                 .cloned()
@@ -3734,10 +3746,38 @@ fn explore_rounds(
             held = held_there;
             new = pick(&mut candidates, &tried);
         }
+        // Nothing to try for the first cases: the others may do better.
+        if new.is_empty() && best.cut_short {
+            let whole = ExploreOptions {
+                trial: false,
+                ..*options
+            };
+            let mut next_held = Vec::new();
+            let next = explore_round(
+                before,
+                after,
+                entry,
+                &whole,
+                &extra,
+                &held,
+                &mut found,
+                &mut next_held,
+            )?;
+            rounds += 1;
+            longest = longest.max(since(round_began));
+            best_ran = (extra.clone(), std::mem::replace(&mut held, next_held));
+            best = next;
+            candidates = std::mem::take(&mut found);
+            continue;
+        }
         if new.is_empty() {
             break;
         }
-        let questions = new.iter().all(|s| s.starts_with('?'));
+        let options = &ExploreOptions {
+            trial: best.cases.iter().all(|c| c.unknown),
+            ..*options
+        };
+        let questions = new.iter().all(|s| s.starts_with('?') || reads_machine(s));
         tried.extend(new.iter().cloned());
         let mut trial = extra.clone();
         trial.extend(new);
@@ -3837,6 +3877,11 @@ fn explore_rounds(
             behind = Some((trial, std::mem::take(&mut found), next_held));
             failed += 1;
         }
+        if best.cut_short {
+            trials += 1;
+        } else {
+            rounds += 1;
+        }
         longest = longest.max(since(round_began));
     }
     if let Some((t, t_ran)) = top {
@@ -3855,6 +3900,10 @@ fn explore_rounds(
     }
     // The questions still open: the cases they hold up answer them
     // themselves, each its own way, and run on to the end.
+    let options = &ExploreOptions {
+        trial: false,
+        ..*options
+    };
     let asks = |c: &ExploreCase| {
         [&c.before, &c.after]
             .iter()
@@ -3890,6 +3939,26 @@ fn explore_rounds(
             left.extend(std::mem::replace(&mut best, next).cases);
         } else {
             left.extend(next.cases);
+        }
+    }
+    // The rounds ended with a trial (their number is limited).
+    if best.cut_short {
+        if past_deadline() || past_round_deadline() {
+            best.notes.push(format!(
+                "only the first {} cases were run: all of them stopped on values that are not known, and the time for this function was up",
+                best.cases.len()
+            ));
+        } else {
+            best = explore_round(
+                before,
+                after,
+                entry,
+                options,
+                &best_ran.0,
+                &best_ran.1,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )?;
         }
     }
     if let Some(mut first) = never_ran {
@@ -4339,6 +4408,10 @@ const ANSWER_TURNS: u64 = 2;
 const MIN_ANSWERED_CASES: usize = 16;
 /// Rounds of stubbing calls whose result was unknown.
 const MAX_STUB_ROUNDS: usize = 6;
+/// Rounds that ended with their first cases, on top of those.
+const MAX_TRIAL_ROUNDS: usize = 8;
+/// The cases after which a round ends when none of them is settled.
+const TRIAL_CASES: usize = 8;
 /// Returned functions explored per level (see `call_returned_functions`).
 const MAX_RETURNED_FUNCTIONS: usize = 3;
 /// Fewest cases for a returned function, however few cases made it.
@@ -4825,6 +4898,9 @@ struct ExploreOptions<'a> {
     /// Have the cases of this round that a question holds up answer it (and
     /// those after it) themselves, and keep the others: the last round.
     answer_rest: Option<&'a Exploration>,
+    /// End the round after [`TRIAL_CASES`] cases when all of them stop on
+    /// values a next round can give.
+    trial: bool,
     /// Whether constructor parameters whose type nothing tells get objects
     /// from outside the analyzed code (see `turned_away`).
     untyped_as_objects: bool,
@@ -4987,6 +5063,7 @@ fn explore_round(
         answer_rest,
         untyped_as_objects,
         unfinished,
+        trial,
         receiver,
     } = options;
     let skipped = |reason: String| Exploration::skipped(entry, reason);
@@ -5712,9 +5789,9 @@ fn explore_round(
         let reason = match super::funcs::same_code(before, after, entry, &classes, changed) {
             super::funcs::SameCode::No => None,
             super::funcs::SameCode::Yes => Some(SAME_CODE.to_owned()),
-            super::funcs::SameCode::Unless(member) => Some(format!(
-                "{SAME_CODE}, unless it is given an object with the changed {member}"
-            )),
+            super::funcs::SameCode::Unless(what) => {
+                Some(format!("{SAME_CODE}, unless it is given {what}"))
+            }
         };
         if let Some(reason) = reason {
             let mut same = skipped(reason);
@@ -5730,19 +5807,15 @@ fn explore_round(
     stubs.retain(|s| {
         (before.function(s).is_none() && after.function(s).is_none()) || unchanged(before, after, s)
     });
-    // A call outside the analyzed code whose result is used as an object
-    // gets no made-up value: the run carries it as an external value.
-    stubs.retain(|s| {
-        fixed_stubs.contains_key(s)
-            || before.function(s).is_some()
-            || after.function(s).is_some()
-            || ![before, after].iter().any(|e| {
-                fns.iter().any(|f| {
-                    e.function(f)
-                        .is_some_and(|(d, _, _)| result_used_as_object(d, s))
-                })
-            })
-    });
+    // A call outside the analyzed code gets a made-up value only when the
+    // type it returns is known: the run carries another result as a value
+    // from outside, which stands for any value, and asks about it where the
+    // code depends on what it is.
+    let analyzed = |s: &str| {
+        crate::languages::python::library::module_of(s).is_none()
+            && (before.function(s).is_some() || after.function(s).is_some())
+    };
+    stubs.retain(|s| fixed_stubs.contains_key(s) || analyzed(s) || stdlib_return(s).is_some());
     // The kinds of value a function of the analyzed code returns, in
     // either version (they are the same function: stubs are only for
     // unchanged ones).
@@ -5831,11 +5904,8 @@ fn explore_round(
     let mut real_call: HashSet<usize> = HashSet::default();
     // The clock and the machine, read by code the closure does not show
     // (the constructor of `self`).
-    let read = |s: &&String| {
-        CLOCK_CALLS.contains(&s.as_str()) || ENVIRONMENT_CALLS.iter().any(|(n, _)| n == s)
-    };
-    clocks.extend(unknown_stubs.iter().filter(read).cloned());
-    for s in unknown_stubs.iter().filter(|s| !read(s)) {
+    clocks.extend(unknown_stubs.iter().filter(|s| reads_machine(s)).cloned());
+    for s in unknown_stubs.iter().filter(|s| !reads_machine(s)) {
         // A question about a value from outside the analyzed code: both
         // answers.
         if s.starts_with('?') && !fixed_stubs.contains_key(s) {
@@ -6081,7 +6151,7 @@ fn explore_round(
             if names.len() == 1 { "it" } else { "them" }
         ));
     }
-    let mut open_questions = false;
+    let (mut open_questions, mut cut_short) = (false, false);
     let mut ran: Vec<RanCase> = Vec::new();
     // The cases this round answered itself, and those it had no time for.
     let (mut answered, mut left_out) = (0, 0);
@@ -6115,7 +6185,7 @@ fn explore_round(
                 continue;
             }
             if answered >= MIN_ANSWERED_CASES && past_round_deadline() {
-                left_out += u32::from(known.is_some());
+                left_out += u32::from(known.is_some() || last.cut_short);
                 continue;
             }
             answered += 1;
@@ -6467,6 +6537,7 @@ fn explore_round(
             .iter()
             .chain(&run.after.questions)
             .map(|(k, _)| k)
+            .chain(&run.settled_by)
             .collect();
         let question_keys: Vec<String> = stub_values
             .keys()
@@ -6940,6 +7011,17 @@ fn explore_round(
             }
         }
         let more = k + 1 < max_cases.max(1) && ((k + 1) as u64) < total;
+        if trial
+            && more
+            && cases.len() == TRIAL_CASES
+            && counts.unknown as usize == TRIAL_CASES
+            && found
+                .iter()
+                .any(|(s, _)| !unknown_stubs.contains(s) && can_give(before, after, entry, s))
+        {
+            cut_short = true;
+            break;
+        }
         if more
             && tried.len() >= pairs
             && let Some(reason) = same_unknown_reason(&cases)
@@ -6967,6 +7049,7 @@ fn explore_round(
         same_code: false,
         new_code: false,
         open_questions,
+        cut_short,
         ran,
         notes,
         dimensions: dims
@@ -7148,6 +7231,11 @@ fn confidence(
         (
             Confidence::High,
             "what the function returns or leaves in its arguments, module-level names or class attributes changed for these inputs, with made-up results of calls outside the repository but no question about those results",
+        )
+    } else if case.external && case.output_changed && case.stubs.is_empty() {
+        (
+            Confidence::Medium,
+            "the changed result is made from values of code outside the repository, which the run does not have",
         )
     } else if case.external {
         (

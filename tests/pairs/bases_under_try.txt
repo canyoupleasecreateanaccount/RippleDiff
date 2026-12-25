@@ -1,0 +1,94 @@
+Classes and names imported under `try` as bases.
+=== base m.py
+import yaml
+
+
+def limit():
+    return 1
+
+
+try:
+    from yaml import CSafeLoader as DefaultLoader
+except ImportError:
+    from yaml import SafeLoader as DefaultLoader
+
+
+try:
+    from yaml import CLoader as C1
+except ImportError:
+    C1 = yaml.SafeLoader
+
+
+class M(DefaultLoader):
+    pass
+
+
+class M1(C1):
+    pass
+
+
+def k(u):
+    M.add_implicit_resolver("t", None, list("-+0123"))
+    return limit() * 0
+
+
+def k1(u):
+    M1.add_implicit_resolver("t", None, list("-+0123"))
+    return limit() * 0
+
+
+def k2(u):
+    return DefaultLoader.foo(1), C1.foo(1), limit() * 0
+
+
+def k3(u):
+    return M("a").get_data(), M1("a").x, limit() * 0
+=== head m.py
+import yaml
+
+
+def limit():
+    return 2
+
+
+try:
+    from yaml import CSafeLoader as DefaultLoader
+except ImportError:
+    from yaml import SafeLoader as DefaultLoader
+
+
+try:
+    from yaml import CLoader as C1
+except ImportError:
+    C1 = yaml.SafeLoader
+
+
+class M(DefaultLoader):
+    pass
+
+
+class M1(C1):
+    pass
+
+
+def k(u):
+    M.add_implicit_resolver("t", None, list("-+0123"))
+    return limit() * 0
+
+
+def k1(u):
+    M1.add_implicit_resolver("t", None, list("-+0123"))
+    return limit() * 0
+
+
+def k2(u):
+    return DefaultLoader.foo(1), C1.foo(1), limit() * 0
+
+
+def k3(u):
+    return M("a").get_data(), M1("a").x, limit() * 0
+=== expect
+m.k: same
+m.k1: same
+m.k2: same
+m.k3: same

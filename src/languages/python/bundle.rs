@@ -86,6 +86,18 @@ impl PythonSnapshot {
         // Modules whose module-level expressions a run may compute, and the
         // functions and classes those expressions name (fixed point).
         let mut expr_modules: BTreeSet<String> = BTreeSet::new();
+        // What the code puts on `logging.Logger`: any call of a logger may
+        // run it.
+        for f in self
+            .enums
+            .logger_methods
+            .values()
+            .flat_map(|m| &m.functions)
+        {
+            if scope_of.contains_key(f.as_str()) {
+                queue.push_back(f.clone());
+            }
+        }
         loop {
             while let Some(f) = queue.pop_front() {
                 if !closure.insert(f.clone()) {

@@ -1,0 +1,535 @@
+Outside values unpacked, looped over and written into.
+=== base m.py
+import collections
+import itertools
+
+import requests
+
+
+def limit():
+    return 1
+
+
+def rows(url):
+    return requests.get(url).json()
+
+
+def a(url):
+    s = {1}
+    s.update(rows(url))
+    return s, limit()
+
+
+def b(url):
+    return {1} | set(rows(url)), {1}.union(rows(url)), limit()
+
+
+def c(url):
+    return collections.Counter(rows(url)), limit()
+
+
+def d(url):
+    d = collections.deque(rows(url), maxlen=3)
+    d.extend(rows(url))
+    return d, limit()
+
+
+def e(url):
+    return dict.fromkeys(rows(url), 0), limit()
+
+
+def f(url):
+    return list(itertools.chain([1], rows(url))), limit()
+
+
+def g(url):
+    return list(itertools.islice(rows(url), 2)), limit()
+
+
+def h(url):
+    return min(rows(url)), max(rows(url), key=len), sum(rows(url)), limit()
+
+
+def i(url):
+    a, b = rows(url)
+    return a, b, limit()
+
+
+def j(url):
+    a, *b = rows(url)
+    return a, b, limit()
+
+
+def k(url):
+    return {1, 2}.issubset(rows(url)), {1}.isdisjoint(rows(url)), limit()
+
+
+def m(url):
+    d = collections.defaultdict(list)
+    for x in rows(url):
+        d[x["k"]].append(x)
+    return d, limit()
+
+
+def n(url):
+    out = {}
+    for x in rows(url):
+        out.setdefault(x["k"], []).append(x["v"])
+    return out, limit()
+
+
+def o(url):
+    return collections.OrderedDict(sorted(rows(url).items())), limit()
+
+
+def p(url):
+    s = set()
+    for x in rows(url):
+        if x in s:
+            continue
+        s.add(x)
+    return s, limit()
+
+
+def q(url):
+    r = rows(url)
+    return {x["id"]: x for x in r}, [x for x in r if x in ("a", "b")], limit()
+
+
+def r(url):
+    for k, v in itertools.groupby(rows(url), key=lambda x: x["k"]):
+        print(k, list(v))
+    return limit()
+
+
+def s(url):
+    return any(x > 1 for x in rows(url)), all(rows(url)), limit()
+
+
+def t(url):
+    x = rows(url)
+    return x[0], x[-1], x[1:3], x["a"]["b"], limit()
+
+
+def u(url):
+    x = rows(url)
+    x["a"] = 1
+    x["b"]["c"] = limit()
+    return x
+
+
+def v(url):
+    x = rows(url)
+    x.append(limit())
+    return x
+
+
+def w(url):
+    x = rows(url)
+    x += [limit()]
+    return x
+
+
+def y(url):
+    return frozenset(rows(url)), tuple(rows(url)), sorted(rows(url), key=str), limit()
+
+
+def z(url):
+    return " ".join(rows(url)), "a" in rows(url), len(rows(url)), limit()
+=== base k.py
+import collections
+import requests
+
+
+def limit():
+    return 1
+
+
+def rows(url):
+    return requests.get(url).json()
+
+
+def u1(url):
+    x = rows(url)
+    x["a"] = limit()
+    return x
+
+
+def u2(url):
+    x = rows(url)
+    x["a"] = limit()
+    return x["a"]
+
+
+def u3(url):
+    x = rows(url)
+    x["a"] = limit()
+    return x["b"]
+
+
+def u4(url):
+    x = rows(url)
+    x["b"]["c"] = limit()
+    return x
+
+
+def u5(url):
+    x = rows(url)
+    x["a"] = 1
+    x["b"]["c"] = limit()
+    return x
+
+
+def u6(url):
+    x = rows(url)
+    x["a"] = 1
+    y = x["b"]
+    y["d"] = 1
+    return y["c"], limit()
+
+
+def u7(url):
+    x = rows(url)
+    x.a = limit()
+    x.b.c = 5
+    return x.a, x.b.c, x.d
+
+
+def u8(url):
+    x = rows(url)
+    x["a"] += limit()
+    return x
+
+
+def u9(url):
+    x = rows(url)
+    del x["a"]
+    return x, limit()
+
+
+def v1(url):
+    x = rows(url)
+    for r in x:
+        r["n"] = limit()
+    return x
+
+
+def v2(url):
+    x = rows(url)
+    for r in x["items"]:
+        r["n"] = limit()
+        r["m"] = r["n"] + 1
+    return x["items"]
+
+
+def v3(url):
+    x = rows(url)
+    x["b"].append(limit())
+    return x["b"], x
+
+
+def v4(url):
+    x = rows(url)
+    x.setdefault("k", []).append(limit())
+    return x
+
+
+def v5(url):
+    x = rows(url)
+    if x.get("ok"):
+        x["n"] = limit()
+    x.pop("z", None)
+    return x
+
+
+def v6(url):
+    x = rows(url)
+    x.update({"a": limit()})
+    return x
+=== head m.py
+import collections
+import itertools
+
+import requests
+
+
+def limit():
+    return 2
+
+
+def rows(url):
+    return requests.get(url).json()
+
+
+def a(url):
+    s = {1}
+    s.update(rows(url))
+    return s, limit()
+
+
+def b(url):
+    return {1} | set(rows(url)), {1}.union(rows(url)), limit()
+
+
+def c(url):
+    return collections.Counter(rows(url)), limit()
+
+
+def d(url):
+    d = collections.deque(rows(url), maxlen=3)
+    d.extend(rows(url))
+    return d, limit()
+
+
+def e(url):
+    return dict.fromkeys(rows(url), 0), limit()
+
+
+def f(url):
+    return list(itertools.chain([1], rows(url))), limit()
+
+
+def g(url):
+    return list(itertools.islice(rows(url), 2)), limit()
+
+
+def h(url):
+    return min(rows(url)), max(rows(url), key=len), sum(rows(url)), limit()
+
+
+def i(url):
+    a, b = rows(url)
+    return a, b, limit()
+
+
+def j(url):
+    a, *b = rows(url)
+    return a, b, limit()
+
+
+def k(url):
+    return {1, 2}.issubset(rows(url)), {1}.isdisjoint(rows(url)), limit()
+
+
+def m(url):
+    d = collections.defaultdict(list)
+    for x in rows(url):
+        d[x["k"]].append(x)
+    return d, limit()
+
+
+def n(url):
+    out = {}
+    for x in rows(url):
+        out.setdefault(x["k"], []).append(x["v"])
+    return out, limit()
+
+
+def o(url):
+    return collections.OrderedDict(sorted(rows(url).items())), limit()
+
+
+def p(url):
+    s = set()
+    for x in rows(url):
+        if x in s:
+            continue
+        s.add(x)
+    return s, limit()
+
+
+def q(url):
+    r = rows(url)
+    return {x["id"]: x for x in r}, [x for x in r if x in ("a", "b")], limit()
+
+
+def r(url):
+    for k, v in itertools.groupby(rows(url), key=lambda x: x["k"]):
+        print(k, list(v))
+    return limit()
+
+
+def s(url):
+    return any(x > 1 for x in rows(url)), all(rows(url)), limit()
+
+
+def t(url):
+    x = rows(url)
+    return x[0], x[-1], x[1:3], x["a"]["b"], limit()
+
+
+def u(url):
+    x = rows(url)
+    x["a"] = 1
+    x["b"]["c"] = limit()
+    return x
+
+
+def v(url):
+    x = rows(url)
+    x.append(limit())
+    return x
+
+
+def w(url):
+    x = rows(url)
+    x += [limit()]
+    return x
+
+
+def y(url):
+    return frozenset(rows(url)), tuple(rows(url)), sorted(rows(url), key=str), limit()
+
+
+def z(url):
+    return " ".join(rows(url)), "a" in rows(url), len(rows(url)), limit()
+=== head k.py
+import collections
+import requests
+
+
+def limit():
+    return 2
+
+
+def rows(url):
+    return requests.get(url).json()
+
+
+def u1(url):
+    x = rows(url)
+    x["a"] = limit()
+    return x
+
+
+def u2(url):
+    x = rows(url)
+    x["a"] = limit()
+    return x["a"]
+
+
+def u3(url):
+    x = rows(url)
+    x["a"] = limit()
+    return x["b"]
+
+
+def u4(url):
+    x = rows(url)
+    x["b"]["c"] = limit()
+    return x
+
+
+def u5(url):
+    x = rows(url)
+    x["a"] = 1
+    x["b"]["c"] = limit()
+    return x
+
+
+def u6(url):
+    x = rows(url)
+    x["a"] = 1
+    y = x["b"]
+    y["d"] = 1
+    return y["c"], limit()
+
+
+def u7(url):
+    x = rows(url)
+    x.a = limit()
+    x.b.c = 5
+    return x.a, x.b.c, x.d
+
+
+def u8(url):
+    x = rows(url)
+    x["a"] += limit()
+    return x
+
+
+def u9(url):
+    x = rows(url)
+    del x["a"]
+    return x, limit()
+
+
+def v1(url):
+    x = rows(url)
+    for r in x:
+        r["n"] = limit()
+    return x
+
+
+def v2(url):
+    x = rows(url)
+    for r in x["items"]:
+        r["n"] = limit()
+        r["m"] = r["n"] + 1
+    return x["items"]
+
+
+def v3(url):
+    x = rows(url)
+    x["b"].append(limit())
+    return x["b"], x
+
+
+def v4(url):
+    x = rows(url)
+    x.setdefault("k", []).append(limit())
+    return x
+
+
+def v5(url):
+    x = rows(url)
+    if x.get("ok"):
+        x["n"] = limit()
+    x.pop("z", None)
+    return x
+
+
+def v6(url):
+    x = rows(url)
+    x.update({"a": limit()})
+    return x
+=== expect
+m.a: output_changed
+m.b: output_changed
+m.c: output_changed
+m.d: output_changed
+m.e: output_changed
+m.f: output_changed
+m.g: output_changed
+m.h: same_error output_changed
+m.i: output_changed
+m.j: same_error output_changed
+m.k: output_changed
+m.m: output_changed
+m.n: output_changed
+m.o: output_changed
+m.p: output_changed
+m.q: output_changed
+m.r: output_changed
+m.s: output_changed
+m.t: output_changed
+m.u: outside_changed
+m.v: outside_changed
+m.w: outside_changed
+m.y: output_changed
+m.z: output_changed
+k.u1: outside_changed
+k.u2: outside_changed
+k.u3: outside_changed
+k.u4: outside_changed
+k.u5: outside_changed
+k.u6: output_changed
+k.u7: output_changed
+k.u8: outside_changed
+k.u9: output_changed
+k.v1: same outside_changed
+k.v2: same outside_changed
+k.v3: outside_changed
+k.v4: outside_changed
+k.v5: same outside_changed
+k.v6: outside_changed

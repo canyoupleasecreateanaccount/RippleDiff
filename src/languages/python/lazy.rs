@@ -124,6 +124,9 @@ struct Reader<'m> {
     /// imports, the functions and classes).
     bound: BTreeMap<&'m str, Bound<'m>>,
     imports: BTreeMap<String, String>,
+    /// What imports under `if TYPE_CHECKING:` say the names are. They do
+    /// not run.
+    declared: BTreeMap<String, String>,
     known: BTreeMap<&'m str, Value>,
     modules: &'m BTreeMap<String, ParsedModule>,
     steps: u32,
@@ -182,7 +185,14 @@ pub(super) fn exports(modules: &BTreeMap<String, ParsedModule>) -> BTreeMap<Stri
                     End::Return(v) => r.line(n, &v),
                     End::Raise => continue,
                     _ => None,
-                };
+                }
+                .or_else(|| {
+                    // Not followed: it is what the module tells type
+                    // checkers, for a name other modules ask for.
+                    let of = r.declared.get(n).filter(|_| asked.contains_key(n))?;
+                    let (module, name) = of.rsplit_once('.')?;
+                    r.line(n, &Value::Member(module.into(), name.into()))
+                });
                 match (line, asked.get(n)) {
                     (Some(line), _) => lines.push_str(&line),
                     (None, None) => {}
@@ -345,6 +355,36 @@ fn imported_names(modules: &BTreeMap<String, ParsedModule>) -> BTreeMap<String, 
     out
 }
 
+/// The statements of a module that run when it is imported, in blocks too,
+/// and the imports in `if TYPE_CHECKING:`, which do not.
+fn run_and_declared(body: &[Stmt]) -> (Vec<&Stmt>, Vec<&Stmt>) {
+    use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+    #[derive(Default)]
+    struct All<'a>(Vec<&'a Stmt>, Vec<&'a Stmt>);
+    impl<'a> StatementVisitor<'a> for All<'a> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            self.0.push(stmt);
+            match stmt {
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                Stmt::If(s)
+                    if enums::dotted(&s.test)
+                        .is_some_and(|p| p.last() == Some(&"TYPE_CHECKING")) =>
+                {
+                    let import = |s: &&Stmt| matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_));
+                    self.1.extend(s.body.iter().filter(import));
+                    for clause in &s.elif_else_clauses {
+                        self.visit_body(&clause.body);
+                    }
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+    }
+    let mut all = All::default();
+    all.visit_body(body);
+    (all.0, all.1)
+}
+
 impl<'m> Reader<'m> {
     fn new(
         name: &'m str,
@@ -354,7 +394,12 @@ impl<'m> Reader<'m> {
         let package = enums::is_package(m);
         let mut bound = BTreeMap::new();
         let mut imports = BTreeMap::new();
-        for s in enums::statements_of(&m.ast.body) {
+        let (run, typing) = run_and_declared(&m.ast.body);
+        let declared = typing
+            .into_iter()
+            .flat_map(|s| enums::import_aliases(name, package, s))
+            .collect();
+        for s in run {
             match s {
                 Stmt::Assign(a) => {
                     for t in &a.targets {
@@ -404,6 +449,7 @@ impl<'m> Reader<'m> {
             ast: &m.ast,
             bound,
             imports,
+            declared,
             known: BTreeMap::new(),
             modules,
             steps: 0,

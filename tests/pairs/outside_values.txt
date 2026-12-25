@@ -359,8 +359,8 @@ m.gives_hosts: outside_changed
 m.gives_kept: same
 m.returns_step: same
 m.returns_steps: same
-m.gives_step: same
-m.gives_step_twice: same
+m.gives_step: outside_changed
+m.gives_step_twice: outside_changed
 m.gives_kept_class: same
 m.logs: same
 m.slow: output_changed

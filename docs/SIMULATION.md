@@ -202,7 +202,11 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   (`self.step()`, `self.size`) gets an object of that subclass, unless
   most of them cannot be built: on an object of the base class the change
   never shows.
-- No effect on values: loggers and their methods, `logging` module
+- Methods the code gives to all loggers (`logging.Logger.trace = trace`,
+  a class given to `logging.setLoggerClass`) run when a logger is asked
+  for them; when several modules set one name to different functions, which
+  one runs is not known.
+- No effect on values: other methods of loggers, `logging` module
   functions, `warnings.warn`/`simplefilter`/`filterwarnings`,
   `threading.Lock`/`RLock` (`with`, `acquire`, `release`),
   `warnings.catch_warnings()` and `contextlib.nullcontext(x)` in `with`.
@@ -665,7 +669,10 @@ name and value are.
 The body of a class runs as a function's does when it holds more than
 methods and assignments (`if`, `for`, `with`, imports, `f = deco(f)`).
 `C.__dict__`, `vars(C)`, `dir(C)`, `C.__mro__` and `C.__subclasses__()`
-give what the class has; `issubclass`, `isinstance` and `except` go by its
+give what the class has. The classes several modules derive from one
+come in the order in which the module that asks would import theirs; that
+the program imported them all is taken for granted, and a note says so.
+`issubclass`, `isinstance` and `except` go by its
 line of bases, the classes registered with an ABC and `__subclasshook__`.
 
 Annotations give the kinds of values: `Annotated[T, ...]` is `T`, the
@@ -809,6 +816,11 @@ cannot build from any value). The other combinations would almost surely
 end the same way; the exploration's notes say where it stopped. Cases
 held up by a returned function do not stop a round, since those
 functions are called after the rounds.
+
+A stub round is a trial first: when its first 8 cases all stop on
+questions or calls that a next round can answer, the round ends there and
+the next one answers them too. Up to 8 trials do not count towards the
+number of stub rounds.
 
 A parameter annotated with a class Explore cannot build (a class from
 outside the analyzed code such as `Request` or `FastAPI`, or `Optional`
@@ -1015,9 +1027,11 @@ says where the value came from, never a made-up result. It is shown as
 `<external requests.get('https://example.org')#1>`: the call, its
 arguments (a digest when they are long) and how many times that name was
 called in the run so far. A method of a standard-library class
-(`Path.home()`, `Path.cwd()`) is such a call too. A standard-library call
-given a list, dict or object of the analyzed code needs a stub, since the
-library often changes what it is given (`heapq.heappush`), except calls
+(`Path.home()`, `Path.cwd()`) is such a call too. The functions of `heapq` and
+`bisect` are computed, by Python code that comes with RippleDiff. Another
+standard-library call given a list, dict or object of the analyzed code
+needs a stub, since the
+library often changes what it is given (`struct.pack_into`), except calls
 known to only read it or keep a reference to it (`subprocess.run(cmd)`,
 `random.choice(items)`, `json.dump(data, f)`, `pickle`, `os.replace`
 and the other file-system calls of `os` and `shutil`, `os.path`,
@@ -1293,7 +1307,12 @@ not `()`. With nothing else to go on, a result the code measures or loops
 over gets lists (`[]`, `[<f()[0]>]`) and one it reads attributes of an
 object that stands for an outside value.
 
-A standard-library call Explore stubs gets values of the type it returns,
+Explore makes up no value for a call of code outside the repository
+(`requests.get(url).json()`): what it gives is a value from outside, which
+stands for any value, and the code's questions about it are answered both
+ways. A made-up number there gave mostly the same error in both versions.
+Only some standard-library calls are stubbed. Such a call
+gets values of the type it returns,
 as typeshed gives it (`Path.read_text` text, `Path.is_file` a bool,
 `shutil.which` text or `None`, `glob.glob` a list of text, `tempfile.mkstemp`
 an `(int, str)` pair; about 100 functions of `pathlib`, `shutil`,
@@ -1429,8 +1448,21 @@ command line, and arguments whose value is not known: then only the
 function called counts. `difference` names the first such call
 (`uses requests.post('u', timeout=2) only after the change`).
 
-When the names of the two values say that the versions made them in
-different ways (another call, other arguments, `client.get(url)` and
+Two values made of the same outside value and different constants differ
+whatever the outside code gives: `x + 1` and `x + 2`, `x * 1.1` and `x *
+1.2` (but for a zero), `f"{x} s"` and `f"{x} sec"`. The case is a changed
+output, of medium confidence. This also holds inside lists, tuples, sets
+and dicts, for their keys too. It does not hold for the attributes of an
+object that may not have been made (a pydantic model given a value out of
+the bounds of its field).
+
+When one version gives a value from outside and the other a plain one
+(`return resp.text` and `return None`), whether they are the same is a
+question about the outside value (`?requests.get()#1.text is None`), and
+Explore answers it both ways.
+
+When the names of the two values say in another way that the versions
+made them differently (another call, other arguments, `client.get(url)` and
 `client.get(url, timeout=5)`), the case is `outside_changed`: how the
 versions use code outside the repository changed, and what that does to
 the result only that code can tell. `difference` shows where the two
@@ -1455,13 +1487,17 @@ arguments; they differ when a known part differs; when only the external
 parts differ they are not comparable (`outside_changed` or UNKNOWN, see
 above), since the two values cannot be told apart or alike. An external value computed from code or
 objects of the analyzed code, or from what the code wrote into an outside
-object, is the same only when those are (as above); the reason of such a
+object, is the same only when those are (as above), as they were at the
+time of the call: an object changed after `json.dumps(obj, default=str)`
+is not what the text was made of. The reason of such a
 case says so, apart from the reason for results that hold functions, and
 names what stands in the way: the function or class that changed
 (`Model.total changed`), a name read that may differ, a value the
 versions wrote differently. Objects, lists and dicts that contain
 themselves are compared once per pair, and coroutines and generators are
-the same when what is left of them is.
+the same when what is left of them is. A returned function of the
+analyzed code is compared with what the variables of its enclosing
+function hold when the run ends.
 
 What a value was computed from can be code that surely changed: a function
 or class given to the outside call, a module-level constant that code

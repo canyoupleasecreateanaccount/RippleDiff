@@ -609,6 +609,7 @@ impl<'s> Interp<'s> {
         self.set_on_class(class, name)
             .is_some_and(|v| !matches!(v, Some(Value::None)))
             || self.snap.enums().find_method(class, name).is_some()
+            || super::iobuf::is_buffer(class) && matches!(name, "__iter__" | "__next__")
     }
 
     /// What the run set as `name` on `class` or on a base `class` has it

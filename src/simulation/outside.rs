@@ -86,6 +86,180 @@ pub fn differ(b: &str, a: &str) -> bool {
     b != a && (!(unknown(b) || unknown(a)) || bare(b) != bare(a))
 }
 
+/// Whether two outside values with these names differ whatever the code
+/// outside gave: `x + 1` and `x + 2`, `x * 1.1` and `x * 1.2` (but for a
+/// zero), the same text with another known part. Not of an object that may
+/// not have been made.
+pub fn surely_other(b: &str, a: &str) -> bool {
+    let unknown = |n: &str| n.contains(value::UNKNOWN_ARGUMENT) || n.contains(value::IF_MADE);
+    !unknown(b) && !unknown(a) && other(b, a, 0)
+}
+
+/// A number or a text as it is written in a name.
+#[derive(PartialEq)]
+enum Literal<'t> {
+    Number(f64),
+    Text(&'t str),
+}
+
+fn literal(s: &str) -> Option<Literal<'_>> {
+    let first = s.chars().next()?;
+    if matches!(first, '\'' | '"') {
+        let inner = s.get(1..)?.strip_suffix(first)?;
+        let mut escaped = false;
+        let ends = inner.chars().any(|c| {
+            let end = c == first && !escaped;
+            escaped = c == '\\' && !escaped;
+            end
+        });
+        return (!ends && !escaped).then_some(Literal::Text(inner));
+    }
+    let digits = |c: char| c.is_ascii_digit() || matches!(c, '.' | 'e' | '+' | '-');
+    (s.contains(|c: char| c.is_ascii_digit()) && s.chars().all(digits))
+        .then(|| s.parse().ok().map(Literal::Number))
+        .flatten()
+}
+
+fn other(b: &str, a: &str, depth: usize) -> bool {
+    if b == a || depth > DEEPEST {
+        return false;
+    }
+    let (b, a) = (whole(b), whole(a));
+    let value = |s: &'_ str| -> String {
+        match s
+            .strip_prefix("<external ")
+            .and_then(|s| s.strip_suffix('>'))
+        {
+            Some(inner) => inner.to_owned(),
+            None => s.to_owned(),
+        }
+    };
+    let (b, a) = (value(&b), value(&a));
+    if let (Some(x), Some(y)) = (literal(&b), literal(&a)) {
+        return x != y;
+    }
+    let within = |s: &str, open: &str| -> Option<String> {
+        Some(whole(s.strip_prefix(open)?.strip_suffix(')')?))
+    };
+    if let (Some(x), Some(y)) = (within(&b, "-("), within(&a, "-(")) {
+        return other(&x, &y, depth + 1);
+    }
+    if let (Some(x), Some(y)) = (within(&b, "("), within(&a, "(")) {
+        let space = |r: &str| r.starts_with(' ').then_some(1);
+        let (x, y) = (split(&x, space), split(&y, space));
+        let ([l, op, r], [m, too, s]) = (x.as_slice(), y.as_slice()) else {
+            return false;
+        };
+        let nothing = |v: &str| literal(v) == Some(Literal::Number(0.0));
+        return op == too
+            && match *op {
+                "+" | "-" => true,
+                "*" | "/" => !nothing(l) && !nothing(r) && !nothing(m) && !nothing(s),
+                _ => false,
+            }
+            && match (l == m, r == s) {
+                (true, false) => other(r, s, depth + 1),
+                (false, true) => other(l, m, depth + 1),
+                _ => false,
+            };
+    }
+    let (Some(x), Some(y)) = (within(&b, "str("), within(&a, "str(")) else {
+        return false;
+    };
+    let (x, y) = (Pieces::of(&x), Pieces::of(&y));
+    // The first place where they part, from either end: unlike there.
+    if x.part_unlike(&y, false) || x.part_unlike(&y, true) {
+        return true;
+    }
+    if x.values == y.values {
+        // The known texts around the same values: of another length in all,
+        // or only one of them another one. An escape is more than one
+        // character here: its length says nothing.
+        let size = |p: &Pieces| p.known.iter().map(|t| t.chars().count()).sum::<usize>();
+        let plain = |p: &Pieces| !p.known.iter().any(|t| t.contains('\\'));
+        let changed = x.known.iter().zip(&y.known).filter(|(k, l)| k != l);
+        return plain(&x) && plain(&y) && size(&x) != size(&y) || changed.count() == 1;
+    }
+    x.known == y.known
+        && one_differs(
+            &x.values.iter().map(String::as_str).collect::<Vec<_>>(),
+            &y.values.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .is_some_and(|(v, w)| other(v, w, depth + 1))
+}
+
+/// A text of known texts and values between them, and of such texts.
+struct Pieces {
+    /// One more than values.
+    known: Vec<String>,
+    values: Vec<String>,
+}
+
+impl Pieces {
+    /// Of the arguments of a `str(...)`.
+    fn of(arguments: &str) -> Pieces {
+        let mut pieces = Pieces {
+            known: vec![String::new()],
+            values: Vec::new(),
+        };
+        pieces.add(arguments, 0);
+        pieces
+    }
+
+    /// Whether the texts are surely unlike at the first place where they
+    /// part, read from the start or from the end: the same text before it,
+    /// and there two texts of which neither goes on as the other.
+    fn part_unlike(&self, other: &Pieces, from_end: bool) -> bool {
+        fn at(list: &[String], i: usize, from_end: bool) -> Option<&String> {
+            match from_end {
+                true => list.iter().rev().nth(i),
+                false => list.get(i),
+            }
+        }
+        for i in 0..self.known.len().min(other.known.len()) {
+            let known = [&self.known, &other.known].map(|p| at(p, i, from_end));
+            let [Some(k), Some(l)] = known else {
+                return false;
+            };
+            if k != l {
+                return match from_end {
+                    true => !k.ends_with(l.as_str()) && !l.ends_with(k.as_str()),
+                    false => !k.starts_with(l.as_str()) && !l.starts_with(k.as_str()),
+                };
+            }
+            if at(&self.values, i, from_end) != at(&other.values, i, from_end) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Adds the arguments of a `str(...)`.
+    fn add(&mut self, arguments: &str, depth: usize) {
+        for piece in split(arguments, |r| r.starts_with(", ").then_some(2)) {
+            if let Some(Literal::Text(t)) = literal(piece) {
+                // A quote is escaped or not by what else the text has.
+                let t = t.replace("\\'", "'");
+                self.known.last_mut().expect("never empty").push_str(&t);
+                continue;
+            }
+            let inner = whole(piece);
+            let inner = inner
+                .strip_prefix("<external str(")
+                .and_then(|s| s.strip_suffix(")>"))
+                .filter(|_| depth < DEEPEST)
+                .map(whole);
+            match inner {
+                Some(inner) => self.add(&inner, depth + 1),
+                None => {
+                    self.values.push(piece.to_owned());
+                    self.known.push(String::new());
+                }
+            }
+        }
+    }
+}
+
 /// What a call did, for [`calls_differ`]: its name with the arguments, or
 /// without them where one is not known in either version. Which call of
 /// several gave a value (`#2`) says nothing here: a version that reads
@@ -646,6 +820,79 @@ mod tests {
             "uses f(c, x.a.b.d)"
         );
         assert_eq!(within("data.x", "a"), "data.x");
+    }
+
+    #[test]
+    fn values_with_another_known_part_surely_differ() {
+        let (x, y) = ("<external f(1)#1>", "<external g(1)#1>");
+        for (b, a) in [
+            (format!("({x} + 1)"), format!("({x} + 2)")),
+            (format!("(2 - {x})"), format!("(3 - {x})")),
+            (format!("({x} * 1.1)"), format!("({x} * 1.2)")),
+            (format!("({x} + 'a')"), format!("({x} + 'b')")),
+            (
+                format!("-(<external ({x} + 1)>)"),
+                format!("-(<external ({x} + 2)>)"),
+            ),
+            (
+                format!("str('a ', {x}, 'b')"),
+                format!("str('a ', {x}, 'c')"),
+            ),
+            (format!("str('a ', {x})"), format!("str('a ', {x}, '\\n')")),
+            (
+                format!("str(<external ({x} + 1)>, 'b')"),
+                format!("str(<external ({x} + 2)>, 'b')"),
+            ),
+            // Two places, of the same length.
+            (
+                format!("str('a1', {x}, 'b1')"),
+                format!("str('a2', {x}, 'b2')"),
+            ),
+            // The same up to there, whatever follows, from either end.
+            (
+                format!("str('a1', {x}, 'b')"),
+                format!("str('a2', {y}, 'b', {x})"),
+            ),
+            (
+                format!("str({x}, 'b1', {y})"),
+                format!("str('a', {y}, 'b2', {y})"),
+            ),
+            // Texts made of texts.
+            (
+                format!("str(<external str('a1', {x})>, <external str('b', {y})>)"),
+                format!("str(<external str('a2', {x})>, <external str('bc', {y})>)"),
+            ),
+        ] {
+            assert!(surely_other(&b, &a), "{b} {a}");
+        }
+        for (b, a) in [
+            (format!("({x} + 1)"), format!("({x} + 1.0)")),
+            (format!("({x} * 0)"), format!("({x} * 1)")),
+            (format!("({x} % 2)"), format!("({x} % 3)")),
+            (format!("({x} + 1)"), format!("({x} - 1)")),
+            (format!("({x} + (1,))"), format!("({x} + (2,))")),
+            // 'ab' + 'c' + '' and 'a' + 'c' + 'b' for some values of `x`.
+            (format!("str('ab', {x})"), format!("str('a', {x}, 'b')")),
+            (format!("str({x}, {y})"), format!("str({y}, {x})")),
+            (format!("str({x}, 'a', {y})"), format!("str({y}, 'b', {x})")),
+            // The same start, its quote escaped or not.
+            (
+                format!("str('it\\'s \"', {x})"),
+                format!("str(\"it's \", {y})"),
+            ),
+            (
+                format!("(<external m.A object{}.x> + 1)", value::IF_MADE),
+                format!("(<external m.A object{}.x> + 2)", value::IF_MADE),
+            ),
+            ("f(1)#1".to_owned(), "f(2)#1".to_owned()),
+            (format!("f({x}, 1)#2"), format!("f({x}, 2)#2")),
+            (
+                format!("(<external f({})#1> + 1)", value::UNKNOWN_ARGUMENT),
+                format!("(<external f({})#1> + 2)", value::UNKNOWN_ARGUMENT),
+            ),
+        ] {
+            assert!(!surely_other(&b, &a), "{b} {a}");
+        }
     }
 
     #[test]

@@ -229,6 +229,10 @@ impl<'s> Interp<'s> {
             "__qualname__" => self.qualname_of(obj),
             "__doc__" => self.doc_of(obj),
             "__self__" if f.bound.is_some() => f.bound.clone(),
+            "__call__" => Some(super::builtin_func_of(
+                "function.__call__",
+                Some(obj.clone()),
+            )),
             _ if builtin || !kept => None,
             "__func__" if f.bound.is_some() => Some(unbound(f)),
             "__module__" => self.snap.module_of(&f.symbol).map(Value::str),

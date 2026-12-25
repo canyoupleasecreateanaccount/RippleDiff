@@ -17,6 +17,7 @@ pub mod explore;
 mod funcs;
 mod guard;
 mod outside;
+mod settled;
 
 pub(crate) use funcs::ChangedMembers;
 
@@ -1037,8 +1038,15 @@ fn run_side_unguarded(
         .chain(built)
         .map(|(n, v)| (n, known(&v).then_some(v)))
         .collect();
+    let cells = std::mem::take(&mut out.cells_left);
     let module_state: funcs::State = std::mem::take(&mut out.module_state)
         .into_iter()
+        .chain(
+            cells
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| (format!("{}{i}", eval::CELL_KEY), v)),
+        )
         .map(|(n, v)| (n, v.filter(|v| known(v))))
         .collect();
     crate::languages::python::value::begin_run();
@@ -1864,7 +1872,7 @@ fn left_in_modules(
     let names: BTreeSet<&String> = states.0.keys().chain(states.1.keys()).collect();
     names
         .into_iter()
-        .filter(|n| !n.contains('@'))
+        .filter(|n| !n.contains('@') && !n.starts_with(eval::CELL_KEY))
         .find_map(|name| {
             let start = |env| eval::value_at_import(env, name, IMPORT_LIMITS);
             let (vb, va) = match (states.0.get(name), states.1.get(name)) {
@@ -2004,13 +2012,40 @@ fn paired(
     if alone && matches!(b.result, Some(Ok(Some(_)))) {
         rc = Comparison3::Same;
     }
+    // Whether two results are the same, with the answers of the case about
+    // values from outside that stand against plain ones.
+    let (mut answered, mut open) = (Vec::new(), Vec::new());
+    let mut same = |x: &Value, y: &Value| -> Result<bool, funcs::Unproven> {
+        let compared = |x: &Value, y: &Value| funcs::same_behavior(x, y, before, after, states);
+        match settled::settle(x, y, &spec.stubs) {
+            None => compared(x, y),
+            Some(settled::Settled::Different(by)) => {
+                answered = by;
+                Ok(false)
+            }
+            Some(settled::Settled::Rest {
+                before: x,
+                after: y,
+                used: by,
+                open: left,
+            }) => {
+                let r = compared(&x, &y);
+                answered = by;
+                if !left.is_empty() && matches!(r, Ok(true)) {
+                    open = left;
+                    return Err(funcs::Unproven::default());
+                }
+                r
+            }
+        }
+    };
     // Results holding functions: the same when the code they run is
     // unchanged and what they captured is equal.
     if rc == Comparison3::NotComparable
         && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
         && (holds_function(x) || holds_function(y))
     {
-        match funcs::same_behavior(x, y, before, after, states) {
+        match same(x, y) {
             Ok(true) => rc = Comparison3::Same,
             Ok(false) => rc = Comparison3::Different,
             Err(why) => (cause, outside_change) = (why.cause, why.outside),
@@ -2020,9 +2055,14 @@ fn paired(
     // surely come from other calls, that is what the change does.
     else if rc == Comparison3::NotComparable
         && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
-        && let Err(why) = funcs::same_behavior(x, y, before, after, states)
     {
-        outside_change = why.outside;
+        match same(x, y) {
+            Ok(false) => rc = Comparison3::Different,
+            // Only where answers of the case say so.
+            Ok(true) if !answered.is_empty() => rc = Comparison3::Same,
+            Ok(true) => {}
+            Err(why) => outside_change = why.outside,
+        }
     }
     // A result that holds a value from outside the analyzed code depends
     // on what the run did outside before: the two versions' values are
@@ -2278,8 +2318,9 @@ fn paired(
         scenario_id: spec.id.clone(),
         entry: spec.entry.clone(),
         input_digest,
-        before: b.run,
-        after: a.run,
+        before: asking(b.run, &open),
+        after: asking(a.run, &open),
+        settled_by: answered,
         result: ResultComparison {
             comparison: rc,
             status_changed: rs,
@@ -2293,6 +2334,14 @@ fn paired(
         shared_calls,
         lone_call,
     })
+}
+
+/// The run of one version with the questions the comparison of the results
+/// leaves open.
+fn asking(run: SideRun, open: &[String]) -> SideRun {
+    let mut run = run;
+    run.unknown_calls.extend(open.iter().cloned());
+    run
 }
 
 /// A function whose body only raises, passes or is `...` (after an

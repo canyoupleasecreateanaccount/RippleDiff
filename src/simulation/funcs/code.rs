@@ -15,13 +15,14 @@ use ruff_python_ast::{Expr, Stmt, StmtClassDef, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange};
 
 use super::{Cause, Cx, Name, State, class_source, name_of_module};
+use crate::fast::HashMap;
 use crate::languages::python::PythonSnapshot;
 use crate::languages::python::enums;
 use crate::languages::python::eval::{SimEnv, enclosing_function};
 use crate::languages::python::flow::target_names;
 use crate::languages::python::rebinding::{To, visit_at};
 use crate::languages::python::value::Value;
-use crate::model::{ChangedSymbol, Impact, NodeKind};
+use crate::model::{ChangedSymbol, EdgeKind, Impact, NodeKind};
 
 /// How the source of a function or a class of the two versions compares.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -914,8 +915,9 @@ pub enum SameCode {
     No,
     /// On any input.
     Yes,
-    /// Unless an input holds an object with this changed member of a class
-    /// (`close` of `m.Client`), which the code may reach by its name.
+    /// Unless an input holds this: an object with a changed member of a class
+    /// (`close` of `m.Client`), which the code may reach by its name, or a
+    /// function that leads to the change.
     Unless(String),
 }
 
@@ -951,13 +953,36 @@ pub fn same_code(
     {
         return SameCode::No;
     }
+    let object = |member: String| format!("an object with the changed {member}");
     if let Some((name, class)) = &changed.implicit {
-        return SameCode::Unless(format!("`{name}` of {class}"));
+        return SameCode::Unless(object(format!("`{name}` of {class}")));
     }
-    cx.members
+    let member = cx
+        .members
         .iter()
-        .find_map(|(class, name)| changed.owner(before, after, class.as_deref(), name))
-        .map_or(SameCode::Yes, SameCode::Unless)
+        .find_map(|(class, name)| changed.owner(before, after, class.as_deref(), name));
+    if let Some(member) = member {
+        return SameCode::Unless(object(member));
+    }
+    // A call of a value (`o.run()`, `hook()`): where the analyzed code gets
+    // such values leads to the change.
+    let seen = |f: &String| cx.checked.contains(f) || entries.contains(f);
+    let called = cx
+        .checked
+        .iter()
+        .chain(&entries)
+        .filter_map(|f| changed.calls.get(f))
+        .flatten()
+        .find(|f| !seen(f));
+    let Some(called) = called else {
+        return SameCode::Yes;
+    };
+    SameCode::Unless(match called.rsplit_once('.') {
+        Some((class, name)) if [before, after].iter().any(|e| e.is_method(called)) => {
+            format!("an object of {class}, whose `{name}` leads to the change")
+        }
+        _ => format!("{called}, which leads to the change"),
+    })
 }
 
 /// The members of classes the change adds, removes or changes: an object
@@ -971,6 +996,8 @@ pub struct ChangedMembers {
     implicit: Option<(String, String)>,
     /// The changed functions and all that call them.
     reached: BTreeSet<String>,
+    /// The calls among them, by the caller.
+    calls: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The attributes a method reads of its own object, by the name of its
@@ -1015,6 +1042,24 @@ impl ChangedMembers {
             out.reached.insert(c.symbol.clone());
             out.reached
                 .extend(i.callers.iter().map(|c| c.symbol.clone()));
+        }
+        for env in [before, after] {
+            let symbols: HashMap<&str, &str> = env
+                .graph
+                .nodes
+                .iter()
+                .map(|n| (n.id.as_str(), n.symbol.as_str()))
+                .collect();
+            for e in env.graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
+                if let (Some(from), Some(to)) =
+                    (symbols.get(e.from.as_str()), symbols.get(e.to.as_str()))
+                    && out.reached.contains(*from)
+                    && out.reached.contains(*to)
+                {
+                    let from = out.calls.entry((*from).to_owned()).or_default();
+                    from.insert((*to).to_owned());
+                }
+            }
         }
         let mut add = |class: &str, name: &str| {
             let name = name.split('#').next().unwrap_or(name);

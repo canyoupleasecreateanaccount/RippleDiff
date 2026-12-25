@@ -147,7 +147,7 @@ def both(k):
 === expect
 m.create_app: outside_changed
 m.create_method: outside_changed
-m.create_object: same
+m.create_object: outside_changed
 m.create_class: outside_changed
 m.write_handler: outside_changed
 m.write_item: outside_changed

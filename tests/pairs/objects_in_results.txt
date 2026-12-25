@@ -233,7 +233,7 @@ def again(k: int):
         return e is first, k, 1
 === expect
 app.Other.title: output_changed
-app.Page.run: same
+app.Page.run: outside_changed
 app.again: output_changed
 app.caller: same output_changed
 app.coro_result: same

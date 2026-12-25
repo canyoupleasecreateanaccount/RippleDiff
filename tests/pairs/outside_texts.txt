@@ -1,0 +1,539 @@
+Outside values given to pure functions of the standard library.
+=== base m.py
+import csv
+import io
+import os
+import re
+from datetime import datetime
+
+import requests
+
+
+def limit():
+    return 1
+
+
+def fetch(url):
+    return requests.get(url).text
+
+
+def a(url):
+    b = io.StringIO(fetch(url))
+    return b.read(), limit()
+
+
+def b(url):
+    b = io.BytesIO(requests.get(url).content)
+    return b.getvalue(), limit()
+
+
+def c(url):
+    return os.getenv(fetch(url), "x"), limit()
+
+
+def d(url):
+    return os.path.abspath(fetch(url)), limit()
+
+
+def e(year):
+    return datetime(2020, 1, 2, 3, 4).timestamp() > 5, limit()
+
+
+def f(url):
+    return re.escape(fetch(url)), os.path.expanduser(fetch(url)), limit()
+
+
+def g(url):
+    out = []
+    for line in io.StringIO(fetch(url)):
+        out.append(line)
+    return out, limit()
+
+
+def h(url):
+    rows = list(csv.reader(io.StringIO(fetch(url))))
+    return rows, limit()
+
+
+def i(ts):
+    return datetime.fromtimestamp(ts).year, limit()
+
+
+def j(url):
+    b = io.StringIO(fetch(url))
+    return b.readline(), b.readlines(), limit()
+
+
+def k(url):
+    d = {}
+    d.update(requests.get(url).json())
+    return d, d.get("a"), limit()
+
+
+def m(url):
+    d = {"b": 1}
+    d.update(requests.get(url).json())
+    return len(d), "b" in d, limit()
+
+
+def n(url):
+    s = {1}
+    s.update(requests.get(url).json())
+    return s, limit()
+
+
+def o(url):
+    s = [1]
+    s.extend(requests.get(url).json())
+    return s, limit()
+=== base k.py
+import heapq
+import bisect
+import json
+import os
+import requests
+import yaml
+
+
+def limit():
+    return 1
+
+
+class Item:
+    def __init__(self, n):
+        self.n = n
+
+
+class Loader(yaml.SafeLoader):
+    pass
+
+
+Loader.add_implicit_resolver("x", None, None)
+
+
+def a(u):
+    t = requests.get(u).text
+    return bytes(t, "utf-8"), limit() * 0
+
+
+def a2(u):
+    t = requests.get(u).content
+    return bytes(t), limit() * 0
+
+
+def a3(u):
+    t = requests.get(u).content
+    return str(t, "utf-8"), bytearray(t), limit() * 0
+
+
+def b(u):
+    return "é".encode("utf-8-sig"), b"\xef\xbb\xbfab".decode("utf-8-sig"), limit() * 0
+
+
+def b2(u):
+    r = requests.get(u)
+    return "é".encode(r.encoding), b"ab".decode(r.encoding), limit() * 0
+
+
+def c(u):
+    h = []
+    for x in [5, 2, 8, 1]:
+        heapq.heappush(h, x)
+    return heapq.heappop(h), h, limit() * 0
+
+
+def c2(u):
+    a = [1, 3, 5]
+    bisect.insort(a, 4)
+    return bisect.bisect_left(a, 3), a, heapq.nlargest(2, a), limit() * 0
+
+
+def d(u):
+    x = requests.get(u)
+    seen = {id(x): 1}
+    return id(x) in seen, limit() * 0
+
+
+def d2(u):
+    return id(u), limit() * 0
+
+
+def d3(u):
+    x = requests.get(u)
+    y = requests.get(u)
+    return id(x) == id(y), limit() * 0
+
+
+def e(u):
+    Loader.add_constructor("x", None)
+    return yaml.load(u, Loader), limit() * 0
+
+
+def f(u):
+    try:
+        return json.dumps(Item(limit()))
+    except TypeError as e:
+        return str(e)
+
+
+def f2(u):
+    return json.dumps({"a": Item(1), "b": requests.get(u)}, default=str), limit() * 0
+
+
+def g(u):
+    p = os.environ.get("X")
+    return os.path.abspath(os.path.join(p or "a", "b")), limit() * 0
+
+
+def g2(u):
+    return os.path.abspath(requests.get(u).url), limit() * 0
+
+
+def g3(u):
+    return os.path.abspath(os.path.expanduser(requests.get(u).url)), limit() * 0
+
+
+def g4(u):
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), limit() * 0
+
+
+def h(u):
+    r = requests.get(u)
+    o = Item(r)
+    o.k = r.json()["a"]
+    return repr(vars(o)), str({"a": r}), "%r" % (o.k,), limit() * 0
+
+
+try:
+    from yaml import CSafeLoader as DefaultLoader
+except ImportError:
+    from yaml import SafeLoader as DefaultLoader
+
+
+def get_loader():
+    class Conf(DefaultLoader):
+        def construct_mapping(self, node, deep=False):
+            return super().construct_mapping(node, deep=deep)
+
+    cls = Conf
+    cls.add_implicit_resolver("t", None, list("-+0123"))
+    cls.yaml_implicit_resolvers = {
+        key: [(tag, regexp) for tag, regexp in resolvers if tag != "x"]
+        for key, resolvers in cls.yaml_implicit_resolvers.items()
+    }
+    return cls
+
+
+def k(u):
+    return yaml.load(u, Loader=get_loader()), limit() * 0
+
+
+def k2(u):
+    class Conf(yaml.SafeLoader):
+        pass
+    Conf.add_implicit_resolver("t", None, None)
+    return yaml.load(u, Loader=Conf), limit() * 0
+
+
+def k3(u):
+    t = requests.get(u).content
+    return str(t, encoding="utf-8"), str(b"ab", encoding="ascii"), limit() * 0
+
+
+def l(u):
+    h = [requests.get(u).a, 1]
+    heapq.heapify(h)
+    return h, limit() * 0, [u].index(u)
+
+
+def l2(u):
+    a = (1, 4, 6)
+    return bisect.bisect(a, u if isinstance(u, int) else 2), list(heapq.merge([1, 3], [2, 5], reverse=False)), limit() * 0
+=== head m.py
+import csv
+import io
+import os
+import re
+from datetime import datetime
+
+import requests
+
+
+def limit():
+    return 2
+
+
+def fetch(url):
+    return requests.get(url).text
+
+
+def a(url):
+    b = io.StringIO(fetch(url))
+    return b.read(), limit()
+
+
+def b(url):
+    b = io.BytesIO(requests.get(url).content)
+    return b.getvalue(), limit()
+
+
+def c(url):
+    return os.getenv(fetch(url), "x"), limit()
+
+
+def d(url):
+    return os.path.abspath(fetch(url)), limit()
+
+
+def e(year):
+    return datetime(2020, 1, 2, 3, 4).timestamp() > 5, limit()
+
+
+def f(url):
+    return re.escape(fetch(url)), os.path.expanduser(fetch(url)), limit()
+
+
+def g(url):
+    out = []
+    for line in io.StringIO(fetch(url)):
+        out.append(line)
+    return out, limit()
+
+
+def h(url):
+    rows = list(csv.reader(io.StringIO(fetch(url))))
+    return rows, limit()
+
+
+def i(ts):
+    return datetime.fromtimestamp(ts).year, limit()
+
+
+def j(url):
+    b = io.StringIO(fetch(url))
+    return b.readline(), b.readlines(), limit()
+
+
+def k(url):
+    d = {}
+    d.update(requests.get(url).json())
+    return d, d.get("a"), limit()
+
+
+def m(url):
+    d = {"b": 1}
+    d.update(requests.get(url).json())
+    return len(d), "b" in d, limit()
+
+
+def n(url):
+    s = {1}
+    s.update(requests.get(url).json())
+    return s, limit()
+
+
+def o(url):
+    s = [1]
+    s.extend(requests.get(url).json())
+    return s, limit()
+=== head k.py
+import heapq
+import bisect
+import json
+import os
+import requests
+import yaml
+
+
+def limit():
+    return 2
+
+
+class Item:
+    def __init__(self, n):
+        self.n = n
+
+
+class Loader(yaml.SafeLoader):
+    pass
+
+
+Loader.add_implicit_resolver("x", None, None)
+
+
+def a(u):
+    t = requests.get(u).text
+    return bytes(t, "utf-8"), limit() * 0
+
+
+def a2(u):
+    t = requests.get(u).content
+    return bytes(t), limit() * 0
+
+
+def a3(u):
+    t = requests.get(u).content
+    return str(t, "utf-8"), bytearray(t), limit() * 0
+
+
+def b(u):
+    return "é".encode("utf-8-sig"), b"\xef\xbb\xbfab".decode("utf-8-sig"), limit() * 0
+
+
+def b2(u):
+    r = requests.get(u)
+    return "é".encode(r.encoding), b"ab".decode(r.encoding), limit() * 0
+
+
+def c(u):
+    h = []
+    for x in [5, 2, 8, 1]:
+        heapq.heappush(h, x)
+    return heapq.heappop(h), h, limit() * 0
+
+
+def c2(u):
+    a = [1, 3, 5]
+    bisect.insort(a, 4)
+    return bisect.bisect_left(a, 3), a, heapq.nlargest(2, a), limit() * 0
+
+
+def d(u):
+    x = requests.get(u)
+    seen = {id(x): 1}
+    return id(x) in seen, limit() * 0
+
+
+def d2(u):
+    return id(u), limit() * 0
+
+
+def d3(u):
+    x = requests.get(u)
+    y = requests.get(u)
+    return id(x) == id(y), limit() * 0
+
+
+def e(u):
+    Loader.add_constructor("x", None)
+    return yaml.load(u, Loader), limit() * 0
+
+
+def f(u):
+    try:
+        return json.dumps(Item(limit()))
+    except TypeError as e:
+        return str(e)
+
+
+def f2(u):
+    return json.dumps({"a": Item(1), "b": requests.get(u)}, default=str), limit() * 0
+
+
+def g(u):
+    p = os.environ.get("X")
+    return os.path.abspath(os.path.join(p or "a", "b")), limit() * 0
+
+
+def g2(u):
+    return os.path.abspath(requests.get(u).url), limit() * 0
+
+
+def g3(u):
+    return os.path.abspath(os.path.expanduser(requests.get(u).url)), limit() * 0
+
+
+def g4(u):
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), limit() * 0
+
+
+def h(u):
+    r = requests.get(u)
+    o = Item(r)
+    o.k = r.json()["a"]
+    return repr(vars(o)), str({"a": r}), "%r" % (o.k,), limit() * 0
+
+
+try:
+    from yaml import CSafeLoader as DefaultLoader
+except ImportError:
+    from yaml import SafeLoader as DefaultLoader
+
+
+def get_loader():
+    class Conf(DefaultLoader):
+        def construct_mapping(self, node, deep=False):
+            return super().construct_mapping(node, deep=deep)
+
+    cls = Conf
+    cls.add_implicit_resolver("t", None, list("-+0123"))
+    cls.yaml_implicit_resolvers = {
+        key: [(tag, regexp) for tag, regexp in resolvers if tag != "x"]
+        for key, resolvers in cls.yaml_implicit_resolvers.items()
+    }
+    return cls
+
+
+def k(u):
+    return yaml.load(u, Loader=get_loader()), limit() * 0
+
+
+def k2(u):
+    class Conf(yaml.SafeLoader):
+        pass
+    Conf.add_implicit_resolver("t", None, None)
+    return yaml.load(u, Loader=Conf), limit() * 0
+
+
+def k3(u):
+    t = requests.get(u).content
+    return str(t, encoding="utf-8"), str(b"ab", encoding="ascii"), limit() * 0
+
+
+def l(u):
+    h = [requests.get(u).a, 1]
+    heapq.heapify(h)
+    return h, limit() * 0, [u].index(u)
+
+
+def l2(u):
+    a = (1, 4, 6)
+    return bisect.bisect(a, u if isinstance(u, int) else 2), list(heapq.merge([1, 3], [2, 5], reverse=False)), limit() * 0
+=== expect
+m.a: output_changed
+m.b: output_changed
+m.c: output_changed
+m.d: output_changed
+m.e: output_changed
+m.f: output_changed
+m.g: output_changed
+m.h: output_changed
+m.i: output_changed
+m.j: unknown
+m.k: output_changed
+m.m: output_changed
+m.n: output_changed
+m.o: output_changed
+k.a: same
+k.a2: same
+k.a3: same
+k.b: same
+k.b2: same
+k.c: same
+k.c2: same
+k.d: same
+k.d2: same
+k.d3: same
+k.e: same
+k.f: same
+k.f2: unknown
+k.g: same
+k.g2: same
+k.g3: same
+k.g4: same
+k.h: same
+k.k: same
+k.k2: same
+k.k3: same
+k.l: same
+k.l2: same

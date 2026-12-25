@@ -1205,7 +1205,8 @@ fn a06_missing_stub_keeps_independent_values() {
     );
     // The call's result is a value from outside the analyzed code: it has
     // an identity, and adding to it gives another one, named by how it was
-    // made. The versions add different numbers: not comparable.
+    // made. The versions add different numbers: whatever the call gives,
+    // the results differ.
     assert_eq!(
         cell(run, "after", "h:expr:m.f@body[1].value"),
         val("<external requests.get(2)#1>")
@@ -1214,7 +1215,7 @@ fn a06_missing_stub_keeps_independent_values() {
         run["after"]["result"]["repr"],
         "<external (6 + <external requests.get(2)#1>)>"
     );
-    assert_eq!(run["result"]["comparison"], "NOT_COMPARABLE");
+    assert_eq!(run["result"]["comparison"], "DIFFERENT");
     // With a stub, the result is computed and the stub is an assumption.
     let s2 = write_scenario(
         out.path(),
@@ -4578,7 +4579,8 @@ fn explore_does_not_stub_over_a_new_project_function() {
         cases.iter().any(|case| {
             case["after"]["result"]["text"] == "local"
                 && case["before"]["result"]["symbol"] == "<external>.inspect.cleandoc('hello')#1"
-                && case["unknown"] == true
+                && case["stubs"]["?inspect.cleandoc()#1 == 'local'"]["repr"] == "False"
+                && case["output_changed"] == true
         }),
         "{entry}"
     );
@@ -6260,7 +6262,7 @@ fn exploration_keeps_new_parameters_at_their_default() {
     assert_eq!(ex["counts"]["error_changed"], 0, "{ex:#}");
 }
 
-const OUTSIDE_MODULE: &str = r#"import bisect
+const OUTSIDE_MODULE: &str = r#"import os
 import peewee
 import requests
 
@@ -6295,7 +6297,7 @@ def total(url):
 
 def push(x):
     out = []
-    bisect.insort_right(out, x)
+    os.readv(x, out)
     return out
 
 
@@ -7329,8 +7331,8 @@ fn text_of_external_values_keeps_its_identity() {
     assert!(repr(1, "after").starts_with("[3, "), "{}", run(1)["after"]);
     assert_eq!(run(1)["result"]["comparison"], "DIFFERENT");
 
-    // Other text around the same value: not known to be the same.
-    assert_eq!(run(2)["result"]["comparison"], "NOT_COMPARABLE");
+    // Other text around the same value: another text, whatever it is.
+    assert_eq!(run(2)["result"]["comparison"], "DIFFERENT");
 
     // An exception with such a message is still raised.
     assert_eq!(run(3)["before"]["status"], "ERROR", "{}", run(3)["before"]);
@@ -7691,7 +7693,7 @@ fn external_values_keep_calls_outside_the_code_apart() {
         run(7)["after"]["reason"]
             .as_str()
             .unwrap()
-            .contains("boundary call to bisect.insort_right has no stub"),
+            .contains("boundary call to os.readv has no stub"),
         "{}",
         run(7)["after"]
     );
@@ -8917,8 +8919,8 @@ fn pydantic_model_fields_kept_by_validation_are_set() {
         let origin = k["inputs"]["origin"]["repr"].as_str().unwrap();
         let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
         let valid = origin != "''" && (1..=48).contains(&n);
-        assert_eq!(k["output_changed"] == true, valid, "{k}");
         if valid {
+            assert_eq!(k["output_changed"], true, "{k}");
             let repr = k["before"]["result"]["repr"].as_str().unwrap();
             let want = format!("[{}, 'all', 'train', 'x', {}]", n * 2, origin.len() - 2);
             assert_eq!(repr, want, "{k}");
@@ -8926,14 +8928,20 @@ fn pydantic_model_fields_kept_by_validation_are_set() {
             // What the model would hold is not known, only that the
             // versions compute different things from it.
             assert!(k["unknown"] == true || k["outside_changed"] == true, "{k}");
+            assert_eq!(k["output_changed"], false, "{k}");
         }
     }
     assert!(cases.iter().any(|k| k["output_changed"] == true), "{entry}");
-    for name in ["m.missing", "m.checked"] {
-        let entry = explored(out.path(), name);
-        assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
-        assert_eq!(entry["counts"]["same"], 0, "{entry}");
-    }
+    // The call raises: no result of the versions is said to differ.
+    let entry = explored(out.path(), "m.missing");
+    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
+    assert_eq!(entry["counts"]["same"], 0, "{entry}");
+    // What the validator leaves in the field is not known: `* 2` and `* 3`
+    // of it differ whatever it is.
+    let entry = explored(out.path(), "m.checked");
+    assert_eq!(entry["counts"]["same"], 0, "{entry}");
+    let cases = entry["cases"].as_array().unwrap();
+    assert!(cases.iter().all(|k| k["confidence"] == "medium"), "{entry}");
 }
 
 /// Outside text (`str(v)`, a slice of it) given to a `str` field with no
@@ -8955,7 +8963,7 @@ fn pydantic_str_fields_keep_outside_text() {
     assert!(
         entry
             .to_string()
-            .contains("(<external m.Trip object.nights>, 4)"),
+            .contains("(<external m.Trip object (if it is made).nights>, 4)"),
         "{entry}"
     );
 }
@@ -9077,11 +9085,11 @@ fn methods_of_declared_attributes_of_made_up_inputs_run() {
 }
 
 /// The text of an `AttributeError` for a method a builtin type lacks is
-/// CPython's (a JSON body that is a number, then `data.get(...)`), also when
-/// the code catches it and keeps `str(e)`.
+/// CPython's (a number, then `data.get(...)`), also when the code catches it and
+/// keeps `str(e)`.
 #[test]
 fn caught_attribute_errors_of_builtin_types_have_their_text() {
-    let before = "import requests\n\n\ndef fetch(url: str, n: int):\n    result = {\"error\": None}\n    try:\n        data = requests.get(url).json()\n        result[\"v\"] = data.get(\"v\")\n    except Exception as e:\n        result[\"error\"] = str(e)\n    return result, n * 2\n";
+    let before = "def fetch(data: dict | int, n: int):\n    result = {\"error\": None}\n    try:\n        result[\"v\"] = data.get(\"v\")\n    except Exception as e:\n        result[\"error\"] = str(e)\n    return result, n * 2\n";
     let after = before.replace("n * 2", "n * 3");
     let out = explore_ok(before, &after);
     let entry = explored(out.path(), "m.fetch");
@@ -9240,14 +9248,17 @@ fn ids_of_objects_are_identity_keys() {
             .is_some_and(|r| r.ends_with(", None, True)"))),
         "{entry}"
     );
+    // Whether the two are one object is a question.
     let entry = explored(out.path(), "m.raw");
-    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
-    assert!(
-        entry
-            .to_string()
-            .contains("id() of this value is not known"),
-        "{entry}"
-    );
+    assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
+    let of = |answer: &str| {
+        let cases = entry["cases"].as_array().unwrap();
+        cases.iter().any(|k| {
+            k["stubs"]["?id()#1 == id()#2"]["repr"] == answer
+                && k["before"]["result"]["repr"] == format!("({answer}, 4)")
+        })
+    };
+    assert!(of("True") && of("False"), "{entry}");
 }
 
 /// `isinstance(v, Awaitable)`: known for a coroutine object and builtin
@@ -10573,11 +10584,15 @@ fn operators_on_outside_values_make_named_outside_values() {
     assert_eq!(c["unknown"], 0, "{entry}");
     assert!(c["same"].as_u64().unwrap() > 0, "{entry}");
     assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
-    // `* 2` and `* 3` of the same outside value: different values from
-    // outside, which cannot be compared.
+    // `* 2` and `* 3` of the same outside value: other results (but for a
+    // zero), which rely on what the code outside gives.
     let entry = explored(out.path(), "m.size");
-    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
-    assert_eq!(entry["counts"]["same"], 0, "{entry}");
+    let c = &entry["counts"];
+    assert_eq!(c["same"], 0, "{entry}");
+    assert_eq!(c["output_changed"], entry["combinations"], "{entry}");
+    for case in entry["cases"].as_array().unwrap() {
+        assert_eq!(case["confidence"], "medium", "{case}");
+    }
 }
 
 /// `sep.join()`, `os.path` functions and `re` matching of text from

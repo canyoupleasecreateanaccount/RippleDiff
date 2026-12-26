@@ -1,5 +1,6 @@
 What module-level names stand for: one module imported twice, names deleted
-after use, modules that are not in the repository, `import *` in circles.
+after use, modules that are not in the repository, `import *` in circles, a
+package below a directory of its own name.
 `pkg.reader.predict` changes (NNN); `=== NAME: ...` gives the functions whose
 return value must be reached; `--- PATH` starts a file.
 
@@ -175,3 +176,31 @@ def fill(rows):
 
 def last():
     return CACHE['k']
+
+=== directory-named-like-its-package: main.run shop.pages.show shop.rates.twice
+--- main.py
+import shop.pages
+
+
+def run():
+    return shop.pages.show(3)
+--- shop/setup.py
+from setuptools import setup
+
+setup(name='shop')
+--- shop/lib/shop/pages.py
+from shop.rates import twice
+
+
+def show(n):
+    return f"{twice(n)}!"
+--- rates/lib/shop/rates.py
+from pkg.reader import predict
+
+
+def twice(n):
+    return predict(n) * 2
+--- pkg/__init__.py
+--- pkg/reader.py
+def predict(n):
+    return n + NNN

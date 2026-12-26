@@ -467,9 +467,16 @@ impl<'a> Side<'a> {
         })
     }
 
+    /// Whether `name` is a module or package at the source root. A mere
+    /// directory there (`app/setup.py`, `app/src/app`) leaves the name to
+    /// packages of other directories.
+    fn holds(&self, name: &str) -> bool {
+        self.stems.contains(name) || self.packages.contains(name)
+    }
+
     /// What `import` finds when `dir` is where its module starts.
     fn finds(&self, dir: &str, import: &Import) -> Found {
-        let path = format!("{dir}/{}", import.module.replace('.', "/"));
+        let path = joined(dir, &import.module.replace('.', "/"));
         let has = |p: &str| self.stems.contains(p) || self.dirs.contains(p);
         if self.stems.contains(path.as_str()) || self.packages.contains(path.as_str()) {
             let some = import.names.is_empty()
@@ -650,7 +657,10 @@ fn imports(text: &str, mut each: impl FnMut(usize, &str, Vec<String>)) {
 
 /// The name of a directory and one in it.
 fn joined(dir: &str, name: &str) -> String {
-    format!("{dir}/{name}")
+    match dir {
+        "" => name.to_owned(),
+        _ => format!("{dir}/{name}"),
+    }
 }
 
 /// The part of two paths that is the same, in directories.
@@ -716,7 +726,7 @@ impl Layout {
                 }
             }
         }
-        below.retain(|name, _| !sides.iter().all(|s| s.tops.contains(name.as_str())));
+        below.retain(|name, _| !sides.iter().all(|s| s.holds(name)));
         if below.is_empty() {
             return Layout::default();
         }
@@ -738,7 +748,9 @@ impl Layout {
                 let Some((top, dirs)) = below.get_key_value(top) else {
                     continue;
                 };
-                if side.tops.contains(top.as_str()) {
+                let taken = side.holds(top)
+                    || side.tops.contains(top.as_str()) && side.finds("", import) != Found::No;
+                if taken {
                     continue;
                 }
                 let found: Vec<(&String, Found)> =
@@ -820,6 +832,27 @@ impl Layout {
                 }
                 twice
             };
+            // A directory of that name at the source root that has one of
+            // their files too.
+            let at_root = |side: &Side<'_>| {
+                side.tops.contains(name)
+                    && !side.holds(name)
+                    && kept.iter().any(|(dir, _)| {
+                        let place = joined(dir, name);
+                        side.files_of(&place)
+                            .any(|f| side.files.contains(&joined(name, f).as_str()))
+                    })
+            };
+            if sides.iter().any(at_root) {
+                out.missed.push(Missed {
+                    name: name.to_owned(),
+                    dirs: kept.into_iter().map(|(d, _)| d).collect(),
+                    leaves: false,
+                    count: total,
+                    first: s.first.unwrap_or_default(),
+                });
+                continue;
+            }
             let mut stays: [BTreeSet<String>; 2] = Default::default();
             if kept.len() > 1 {
                 let joins = sides.iter().enumerate().all(|(i, side)| {
@@ -875,7 +908,7 @@ impl Layout {
             }
             let moves = [&mut out.before, &mut out.after];
             for ((side, moves), stays) in sides.iter().zip(moves).zip(stays) {
-                if side.tops.contains(name) {
+                if side.holds(name) {
                     continue;
                 }
                 for place in &places {
@@ -955,6 +988,43 @@ mod tests {
         assert_eq!(l.after.read("setup.py", ".", &mut empty()), None);
         assert!(l.missed.is_empty());
         assert!(l.message().unwrap().contains("src/app is `app`"));
+    }
+
+    #[test]
+    fn a_plain_directory_at_the_root_leaves_its_name() {
+        // `app/` holds no package, only what builds it.
+        let l = layout(&[
+            ("app/setup.py", "from setuptools import setup\n"),
+            ("app/src/app/meta/__init__.py", "NAME = 'app'\n"),
+            ("core/src/app/core/__init__.py", "def f(): pass\n"),
+            (
+                "web/src/app/web/__init__.py",
+                "import app.meta\nfrom app.core import f\n",
+            ),
+        ]);
+        assert_eq!(l.symbol("core.src.app.core.f"), "app.core.f");
+        assert_eq!(
+            staged(&l, "app/src/app/meta/__init__.py"),
+            "app/meta/__init__.py"
+        );
+        assert_eq!(staged(&l, "app/setup.py"), "app/setup.py");
+        // What stands there is found there.
+        let l = layout(&[
+            ("app/core.py", "def f(): pass\n"),
+            ("old/app/core.py", "def f(): pass\n"),
+            ("run.py", "from app.core import f\n"),
+        ]);
+        assert_eq!(l.symbol("old.app.core.f"), "old.app.core.f");
+        assert!(l.missed.is_empty());
+        // One file of both.
+        let l = layout(&[
+            ("app/setup.py", ""),
+            ("lib/app/setup.py", ""),
+            ("lib/app/core.py", "def f(): pass\n"),
+            ("run.py", "from app.core import f\n"),
+        ]);
+        assert_eq!(l.symbol("lib.app.core.f"), "lib.app.core.f");
+        assert_eq!(l.missed.len(), 1);
     }
 
     #[test]

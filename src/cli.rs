@@ -732,9 +732,14 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         changed.iter().filter_map(|c| side(c).clone()).collect()
     };
     let (of_before, of_after) = (ids(|c| &c.before_id), ids(|c| &c.after_id));
+    let find_callers = |snap: &mut python::PythonSnapshot, of: &[String]| {
+        let open = completeness::OpenCalls::default();
+        let fits = &completeness::fits;
+        snap.find_callers(of, fits, &|s, caller, u, to| open.counts(s, caller, u, to));
+    };
     at_once(
-        || before.find_callers(&of_before, &completeness::fits),
-        || after.find_callers(&of_after, &completeness::fits),
+        || find_callers(&mut before, &of_before),
+        || find_callers(&mut after, &of_after),
     )?;
     for (counts, snap) in [(&mut before_counts, &before), (&mut after_counts, &after)] {
         counts.call_edges = snap.counts.call_edges;

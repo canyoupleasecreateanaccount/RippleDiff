@@ -73,6 +73,12 @@ const MAX_NAMED_STATES: usize = 1_200;
 /// Most states of the search for what an unresolved call calls.
 const MAX_ASKED_STATES: usize = 16_000;
 const MAX_HANDED_STATES: usize = 800;
+/// How many times as many states these searches may visit when what they
+/// usually may was not enough for all answers, and how many more all of them
+/// may visit together: most of a code base's searches need far less, and in
+/// a big one more states would be of no use to those that need most.
+const PATIENCE: usize = 10;
+pub(super) const SPARE_STATES: usize = 250_000;
 const MAX_INSIDE: usize = 200;
 /// Most (place, path) states one question may visit; how many it may when
 /// it is first asked: those that need more wait for the others, which are
@@ -1303,6 +1309,9 @@ pub(super) struct Aliases<'m> {
     lost: bool,
     /// It goes on past objects that came from other code.
     skip_unknown: bool,
+    /// How many states more than they usually may the searches for callers
+    /// and callees may visit, all together (see `Aliases::patient`).
+    spare: usize,
     /// The question is about an attribute set in an object of a family (0:
     /// not known), with the hooks that get the value.
     set: Option<(Hooked, u32)>,
@@ -1595,6 +1604,7 @@ impl<'m> Aliases<'m> {
         enums: &'m enums::EnumIndex,
         graph: &'m SnapshotGraph,
         prefix: &'static str,
+        spare: usize,
     ) -> Self {
         let mut a = Aliases {
             modules,
@@ -1721,6 +1731,7 @@ impl<'m> Aliases<'m> {
             given_to: HashMap::default(),
             getters: HashMap::default(),
             skip_unknown: false,
+            spare,
             set: None,
             partials: HashMap::default(),
             given_by: Default::default(),
@@ -2956,21 +2967,30 @@ impl<'m> Aliases<'m> {
     fn any_of(&mut self, module: &str, name: &str) -> Ref {
         let key = (module.to_owned(), name.to_owned());
         let own = format!("{module}.{name}");
-        let (Some(found), Some(targets)) =
-            (self.bindings.bindings.get(&key), self.several.get(&own))
-        else {
+        let Some(found) = self.bindings.bindings.get(&key) else {
             return Ref::Unknown;
         };
-        let imports = found
-            .iter()
-            .filter(|b| matches!(b, super::Binding::Import(_)))
-            .count();
-        let modules = found
-            .iter()
-            .any(|b| matches!(b, super::Binding::Import(t) if self.modules.contains_key(t)));
-        if modules {
-            return Ref::Unknown;
+        let imported = found.iter().filter_map(|b| match b {
+            super::Binding::Import(t) => Some(t),
+            super::Binding::Def(_) => None,
+        });
+        let mut modules = imported.clone().filter(|t| self.modules.contains_key(*t));
+        if let Some(module) = modules.next() {
+            // `except ImportError: fast = None`, `import tomllib` instead of
+            // the copy of it: the other objects have none of its names.
+            let other = |b: &super::Binding| match b {
+                super::Binding::Import(t) => t != module && !self.outside(t),
+                super::Binding::Def(made) => *made != super::Made::Literal,
+            };
+            return match modules.next().is_none() && !found.iter().any(other) {
+                true => Ref::Module(module.clone()),
+                false => Ref::Unknown,
+            };
         }
+        let imports = imported.count();
+        let Some(targets) = self.several.get(&own) else {
+            return Ref::Unknown;
+        };
         let defined = self.families.contains_key(&own) || self.unit_of.contains_key(&own);
         if !defined && imports > 0 && targets.iter().all(|t| self.outside(t)) {
             return Ref::Name(targets[0].clone());
@@ -3008,7 +3028,9 @@ impl<'m> Aliases<'m> {
                             }
                             _ => Ref::Unknown,
                         },
-                        None => Ref::Unknown,
+                        // Not there: a module made when the code is built
+                        // (`from pkg import schema_pb2`).
+                        None => Ref::Name(target.to_owned()),
                     }
                 }
                 _ => Ref::Unknown,
@@ -3098,6 +3120,7 @@ impl<'m> Aliases<'m> {
         match symbol.rsplit_once('.') {
             None => true,
             Some((_, last)) => {
+                let last = last.trim_start_matches('_');
                 last.chars().next().is_some_and(char::is_lowercase) && !self.stored.contains(attr)
             }
         }
@@ -6399,7 +6422,7 @@ impl<'m> Aliases<'m> {
                     (f, None) => self.methods_named(*f, &[m.as_str()]),
                 };
                 let most = match m.ends_with('*') {
-                    true => super::MAX_CALL_TARGETS,
+                    true => super::MAX_KNOWN_TARGETS,
                     false => MAX_BY_NAME,
                 };
                 if us.len() > most || us.is_empty() && m.ends_with('*') {
@@ -6507,7 +6530,7 @@ impl<'m> Aliases<'m> {
         self.bind_adders();
         self.given = false;
         self.any_class = false;
-        self.until = MAX_STEPS.min(self.steps + MAX_CALLEE_STEPS);
+        self.until = MAX_STEPS.min(self.steps + self.patient(MAX_CALLEE_STEPS));
         let (mut functions, mut classes, mut known) =
             self.callees_from(&asked.held, asked.method, MAX_ASKED_STATES);
         if let Some(m) = asked.method
@@ -6614,7 +6637,7 @@ impl<'m> Aliases<'m> {
         let Some(&unit) = self.unit_of.get(symbol) else {
             return Vec::new();
         };
-        self.until = MAX_STEPS.min(self.steps + MAX_CALLEE_STEPS);
+        self.until = MAX_STEPS.min(self.steps + self.patient(MAX_CALLEE_STEPS));
         let start = self.holders(unit, 0);
         let (found, _) = self.calls_from(start);
         let found = found.into_iter().filter(|i| self.fits(*i, unit, 0));
@@ -8664,6 +8687,11 @@ impl<'m> Aliases<'m> {
         }
     }
 
+    /// How many states a search that usually may visit `most` may visit now.
+    fn patient(&self, most: usize) -> usize {
+        most + (most * (PATIENCE - 1)).min(self.spare)
+    }
+
     /// Starts the count of steps of a question.
     fn allow(&mut self) {
         self.until = MAX_STEPS.min(self.steps + MAX_QUESTION_STEPS);
@@ -8684,6 +8712,11 @@ impl<'m> Aliases<'m> {
             given: self.given_log.len(),
             ..Progress::default()
         };
+        let usual = most;
+        let most = match sought {
+            Sought::Code if self.inside > 0 => self.patient(usual),
+            _ => usual,
+        };
         let about = (sought, self.inside > 0, origins);
         let going = Going {
             most,
@@ -8692,6 +8725,7 @@ impl<'m> Aliases<'m> {
         };
         let done = self.search(start, going, visit, &mut now);
         let (states, own) = (now.count(), now.trail.states.len());
+        self.spare = self.spare.saturating_sub(own.saturating_sub(usual));
         // States known to have as many ahead end the next search.
         let many = most / 6 * 5;
         match done {

@@ -3099,6 +3099,12 @@ const METHOD_CALLER: &str = "methodcaller";
 #[cfg(feature = "cli")]
 type CallName = (Option<String>, bool);
 
+/// The unresolved call can be one of the function.
+pub type Fits<'f> = dyn Fn(&PythonSnapshot, &UnresolvedCall, &str) -> bool + 'f;
+/// The unresolved call in the function counts in the report if nothing else
+/// is known about it than that it may be one of these.
+pub type Matters<'f> = dyn Fn(&PythonSnapshot, &str, &UnresolvedCall, &[&str]) -> bool + 'f;
+
 /// The calls of a module by where they are, with their names.
 #[cfg(feature = "cli")]
 fn calls_in(module: &ruff_python_ast::ModModule) -> BTreeMap<(u32, u32), CallName> {
@@ -3134,6 +3140,9 @@ const LEFT_OUT: &str = "PyCG left the call out";
 /// Most targets one call site may have in the call graph; a site PyCG
 /// resolves to more is reported as unresolved.
 const MAX_CALL_TARGETS: usize = 32;
+/// The same where the search finds that these are all (`parse_...` methods
+/// called by the name of a token).
+const MAX_KNOWN_TARGETS: usize = 100;
 
 /// The causes PyCG gives for a call it followed but could not narrow down
 /// (the value holds too many objects, a computed attribute name, or more
@@ -3221,6 +3230,8 @@ struct Parts<'a> {
     enums: &'a enums::EnumIndex,
     graph: &'a SnapshotGraph,
     prefix: &'static str,
+    /// See `alias::Aliases::spare`.
+    spare: usize,
 }
 
 impl<'a> Parts<'a> {
@@ -3236,6 +3247,7 @@ impl<'a> Parts<'a> {
                 self.enums,
                 self.graph,
                 self.prefix,
+                self.spare,
             )
         })
     }
@@ -3275,6 +3287,9 @@ struct Writes {
     /// The functions the code of modules and classes calls when it is
     /// imported.
     at_import: crate::fast::HashSet<String>,
+    /// Only answers to all of them are of use; one had none.
+    all: bool,
+    gave_up: bool,
 }
 
 /// Long searches without an answer in a row, after which no more are made:
@@ -3303,6 +3318,9 @@ impl Writes {
         parts: Parts<'a>,
         aliases: &mut Option<alias::Aliases<'a>>,
     ) -> Option<&Result<LinkList, ()>> {
+        if self.gave_up {
+            return None;
+        }
         let added = !flow.escapes.contains(node);
         let n = flow.nodes.get(node)?;
         // A call may add a value to an object (`add = rows.append`).
@@ -3319,10 +3337,13 @@ impl Writes {
         let known = self.known.entry((node.to_owned(), added));
         let found = known.or_insert_with(|| {
             let found = parts.aliases(aliases).follow(flow, node, added, false);
-            if matches!(found, Err(alias::Stop::Later)) {
+            let later = matches!(found, Err(alias::Stop::Later));
+            if later {
                 self.later.push((node.to_owned(), added));
             }
-            Self::answer(found, added)
+            let found = Self::answer(found, added);
+            self.gave_up = self.all && !later && found.is_err();
+            found
         });
         Some(found)
     }
@@ -3346,7 +3367,7 @@ impl Writes {
     ) -> bool {
         let mut further = false;
         for (node, added) in std::mem::take(&mut self.later) {
-            if self.failed >= MAX_FAILED {
+            if self.failed >= MAX_FAILED || self.gave_up {
                 break;
             }
             let found = parts.aliases(aliases).follow(flow, &node, added, true);
@@ -3355,6 +3376,7 @@ impl Writes {
                 Ok(_) => 0,
                 Err(()) => self.failed + 1,
             };
+            self.gave_up = self.all && found.is_err();
             further |= found.as_ref().is_ok_and(|links| !links.is_empty());
             self.known.insert((node, added), found);
         }
@@ -3462,15 +3484,42 @@ fn called_at_import(graph: &SnapshotGraph) -> crate::fast::HashSet<String> {
         .collect()
 }
 
+/// What a search for callers found (see `PythonSnapshot::traced_callers`).
+struct Traced {
+    added: Vec<Edge>,
+    /// See `PythonSnapshot::traced_calls`.
+    calls: HashMap<String, bool>,
+    /// The unresolved calls of objects from outside.
+    from_outside: Vec<usize>,
+    /// A call may have more targets than those found.
+    open: bool,
+}
+
+/// Where values go (see `PythonSnapshot::follow_values`).
+struct Followed {
+    links: Vec<(String, LinkList)>,
+    lost: Vec<String>,
+    /// How many of the writes they reach can't be followed.
+    stuck: usize,
+    /// The graph with the calls found, if there are any.
+    graph: Option<SnapshotGraph>,
+    calls_missing: BTreeSet<String>,
+}
+
+/// Most writes not followed for a search with more states: with more of
+/// them, all are hardly ever followed then.
+const MAX_STUCK: usize = 200;
+
 /// The writes the values of `seeds` reach that can be followed, with their
-/// links; and those of `FlowGraph::added_escapes` that can't.
+/// links; those of `FlowGraph::added_escapes` that can't; and how many can't
+/// in all.
 fn followed_writes<'a>(
     flow: &FlowGraph,
     seeds: &[String],
     max_nodes: usize,
     (parts, aliases): (Parts<'a>, &mut Option<alias::Aliases<'a>>),
     writes: &mut Writes,
-) -> (Vec<(String, LinkList)>, Vec<String>) {
+) -> (Vec<(String, LinkList)>, Vec<String>, usize) {
     use crate::fast::HashSet;
     let adders = aliases.as_ref().is_some_and(|a| a.takes_adders());
     let given = !writes.at_import.is_empty();
@@ -3514,9 +3563,14 @@ fn followed_writes<'a>(
         .filter(|n| adds(n) && !flow.escapes.contains(*n))
         .cloned()
         .collect();
+    let in_scope = |n: &&String| {
+        let node = flow.nodes.get(*n);
+        node.is_none_or(|n| !is_test_or_example(&n.function))
+    };
+    let open = stuck.iter().filter(in_scope).count();
     stuck.retain(|n| !plain.reached.contains_key(n));
     if stuck.is_empty() {
-        return (followed.into_iter().collect(), lost);
+        return (followed.into_iter().collect(), lost, open);
     }
     // Following a write to one that can't be followed spreads the value over
     // other functions and the report stays partial: only a short way is
@@ -3569,7 +3623,7 @@ fn followed_writes<'a>(
         }
     }
     followed.retain(|n, _| taken.contains(n) || passed.contains(n));
-    (followed.into_iter().collect(), lost)
+    (followed.into_iter().collect(), lost, open)
 }
 
 impl PythonSnapshot {
@@ -3578,17 +3632,26 @@ impl PythonSnapshot {
     /// analyzed code got it. Those found become POSSIBLE calls of the graph.
     /// So do calls on an argument of a function nothing in the analyzed code
     /// calls, when few classes have a method by the name and the call `fits`
-    /// it (the symbol of a function). Then builds the value flow.
-    pub fn find_callers(
-        &mut self,
-        changed: &[String],
-        fits: &dyn Fn(&PythonSnapshot, &UnresolvedCall, &str) -> bool,
-    ) {
-        let mut aliases = None;
-        let (added, traced, from_outside) =
-            self.traced_callers(changed, None, fits, (self.parts(), &mut aliases));
-        drop(aliases);
-        self.traced_calls = traced;
+    /// it (the symbol of a function). When one is left that `matters`, the
+    /// search is made again with more states, and taken if none is left then.
+    /// Then builds the value flow.
+    pub fn find_callers(&mut self, changed: &[String], fits: &Fits<'_>, matters: &Matters<'_>) {
+        let checks = (fits, matters);
+        let mut traced = self.traced_callers(changed, None, checks, (self.parts(0), &mut None));
+        if traced.open {
+            let parts = self.parts(alias::SPARE_STATES);
+            let patient = self.traced_callers(changed, None, checks, (parts, &mut None));
+            if !patient.open {
+                traced = patient;
+            }
+        }
+        let Traced {
+            added,
+            calls,
+            from_outside,
+            ..
+        } = traced;
+        self.traced_calls = calls;
         for i in from_outside {
             self.graph.unresolved_calls[i].cause = "outside value".into();
         }
@@ -3614,13 +3677,14 @@ impl PythonSnapshot {
         self.counts.flow_incomplete_functions = self.flow.incomplete.len() as u64;
     }
 
-    fn parts(&self) -> Parts<'_> {
+    fn parts(&self, spare: usize) -> Parts<'_> {
         Parts {
             modules: &self.modules,
             scopes: &self.scopes,
             enums: &self.enums,
             graph: &self.graph,
             prefix: self.prefix,
+            spare,
         }
     }
 
@@ -3631,22 +3695,49 @@ impl PythonSnapshot {
     /// the call graph has no target for; and into the functions such calls
     /// they are given to may call. The calls found become POSSIBLE calls of
     /// the graph; the writes it can follow are escapes no more.
-    pub fn follow_values(
+    pub fn follow_values(&mut self, seeds: &[String], max_nodes: usize, fits: &Fits<'_>) {
+        let Some(mut followed) = self.follow(seeds, max_nodes, fits, false) else {
+            return;
+        };
+        if (1..=MAX_STUCK).contains(&followed.stuck) {
+            let found_calls = followed.graph.is_some();
+            let first = found_calls.then(|| {
+                let flow = std::mem::take(&mut self.flow);
+                let first = (flow, std::mem::take(&mut self.call_shapes));
+                self.link();
+                first
+            });
+            if let Some(all) = self.follow(seeds, max_nodes, fits, true) {
+                followed = all;
+            } else if let Some(first) = first {
+                (self.flow, self.call_shapes) = first;
+            }
+        }
+        self.take_followed(followed);
+    }
+
+    /// Looks for where the values of `seeds` go (see `follow_values`); for
+    /// `all` in searches with more states, None if they are not enough. The
+    /// flow is of the graph with the calls found then.
+    fn follow(
         &mut self,
         seeds: &[String],
         max_nodes: usize,
-        fits: &dyn Fn(&PythonSnapshot, &UnresolvedCall, &str) -> bool,
-    ) {
+        fits: &Fits<'_>,
+        all: bool,
+    ) -> Option<Followed> {
         let parts = Parts {
             modules: &self.modules,
             scopes: &self.scopes,
             enums: &self.enums,
             graph: &self.graph,
             prefix: self.prefix,
+            spare: if all { alias::SPARE_STATES } else { 0 },
         };
         let mut aliases: Option<alias::Aliases> = None;
         let mut writes = Writes {
             at_import: called_at_import(&self.graph),
+            all,
             ..Writes::default()
         };
         let mut asked = crate::fast::HashSet::default();
@@ -3658,6 +3749,9 @@ impl PythonSnapshot {
             let known = handed.found.len();
             let state = (&mut writes, &mut asked, &mut handed);
             let more = self.calls_along(seeds, max_nodes, fits, search, state);
+            if writes.gave_up {
+                return None;
+            }
             if more.is_empty() && handed.found.len() == known {
                 break;
             }
@@ -3679,15 +3773,35 @@ impl PythonSnapshot {
             );
             graph = Some(with_calls);
         }
-        let (links, lost) = followed_writes(
+        let (links, lost, stuck) = followed_writes(
             &self.flow,
             seeds,
             max_nodes,
             (parts, &mut aliases),
             &mut writes,
         );
+        if all && stuck > 0 {
+            return None;
+        }
+        Some(Followed {
+            links,
+            lost,
+            stuck,
+            graph,
+            calls_missing: aliases.map(|a| a.callers_lost).unwrap_or_default(),
+        })
+    }
+
+    fn take_followed(&mut self, followed: Followed) {
+        let Followed {
+            links,
+            lost,
+            graph,
+            calls_missing,
+            ..
+        } = followed;
         if !links.is_empty() {
-            self.flow.calls_missing = aliases.map(|a| a.callers_lost).unwrap_or_default();
+            self.flow.calls_missing = calls_missing;
         }
         if let Some(graph) = graph {
             self.graph = graph;
@@ -3723,7 +3837,7 @@ impl PythonSnapshot {
         &self,
         seeds: &[String],
         max_nodes: usize,
-        fits: &dyn Fn(&PythonSnapshot, &UnresolvedCall, &str) -> bool,
+        fits: &Fits<'_>,
         (parts, aliases): (Parts<'a>, &mut Option<alias::Aliases<'a>>),
         (writes, asked, handed): (
             &mut Writes,
@@ -3743,6 +3857,9 @@ impl PythonSnapshot {
                     break walked;
                 }
             };
+            if writes.gave_up {
+                return found;
+            }
             let mut out: Vec<String> = Vec::new();
             let mut into: HashSet<String> = HashSet::default();
             // Arguments of calls that may be functions.
@@ -3787,7 +3904,9 @@ impl PythonSnapshot {
                 break;
             }
             walker.add(&links);
-            let (added, _, _) = self.traced_callers(&out, Some(&into), fits, (parts, aliases));
+            let checks: (_, &Matters<'_>) = (fits, &|_, _, _, _| false);
+            let Traced { added, .. } =
+                self.traced_callers(&out, Some(&into), checks, (parts, aliases));
             if added.is_empty() && links.is_empty() {
                 break;
             }
@@ -3836,9 +3955,9 @@ impl PythonSnapshot {
         &self,
         changed: &[String],
         into: Option<&crate::fast::HashSet<String>>,
-        fits: &dyn Fn(&PythonSnapshot, &UnresolvedCall, &str) -> bool,
+        (fits, matters): (&Fits<'_>, &Matters<'_>),
         (parts, aliases): (Parts<'a>, &mut Option<alias::Aliases<'a>>),
-    ) -> (Vec<Edge>, HashMap<String, bool>, Vec<usize>) {
+    ) -> Traced {
         use crate::fast::HashSet;
         use std::collections::BTreeSet;
         let symbol_of: HashMap<&str, &str> = self
@@ -3867,12 +3986,15 @@ impl PythonSnapshot {
         // callee came from (`select(...).where(...).where(...)`).
         let mut tried: HashSet<(&str, &str)> = HashSet::default();
         let mut added: Vec<Edge> = Vec::new();
+        let mut open = false;
+        // Only all of them are of use.
+        let all = into.is_none() && parts.spare > 0;
         let mut traced: HashMap<String, bool> = HashMap::default();
         let mut owners: HashMap<&str, usize> = HashMap::default();
         let wrapped = wrapped_functions(parts.modules);
         type At<'s> = (&'s str, [u64; 4]);
         let mut sites: Option<HashMap<At<'_>, (&str, &Callsite)>> = None;
-        while !queue.is_empty() {
+        while !queue.is_empty() && !(open && all) {
             while let Some(id) = queue.pop() {
                 if !known.insert(id.clone()) {
                     continue;
@@ -4004,6 +4126,13 @@ impl PythonSnapshot {
                 }
                 if hit || found.known {
                     traced.insert(u.callsite.id.clone(), hit || !found.symbols.is_empty());
+                } else if !open && into.is_none() {
+                    let of = |id: &String| symbol_of[id.as_str()];
+                    let targets: Vec<&str> = targets.iter().map(of).collect();
+                    open = matters(self, caller, u, &targets);
+                }
+                if open && all {
+                    break;
                 }
             }
         }
@@ -4044,6 +4173,9 @@ impl PythonSnapshot {
         // Those looked at, with whether what they call is outside.
         let mut asked: HashMap<&str, bool> = HashMap::default();
         for (i, from, callsite) in without.chain(of_objects) {
+            if open && all {
+                break;
+            }
             let (Some(caller), Some(source)) = (symbol_of.get(from.as_str()), &callsite.source)
             else {
                 continue;
@@ -4063,6 +4195,7 @@ impl PythonSnapshot {
             let a = parts.aliases(aliases);
             let found = a.callees(caller, source);
             let Some(found) = found.filter(|f| f.known || into.is_some()) else {
+                open = true;
                 continue;
             };
             let registered = found.symbols.iter();
@@ -4078,7 +4211,7 @@ impl PythonSnapshot {
             if targets.is_empty() {
                 asked.insert(&callsite.id, true);
                 from_outside.extend(i);
-            } else if targets.len() <= MAX_CALL_TARGETS {
+            } else if targets.len() <= MAX_KNOWN_TARGETS {
                 added.extend(targets.into_iter().map(|to| Edge {
                     id: format!("{}->{to}", callsite.id),
                     kind: EdgeKind::Calls,
@@ -4118,7 +4251,12 @@ impl PythonSnapshot {
         }
         around.retain(|e| !have.contains(&e.id));
         added.extend(around);
-        (added, traced, from_outside)
+        Traced {
+            added,
+            calls: traced,
+            from_outside,
+            open,
+        }
     }
 
     /// The `def` of a function symbol, its AST root (for paths) and module.
@@ -7386,9 +7524,18 @@ impl GlobalUses {
 enum Binding {
     /// `import ...` / `from ... import ...`: the absolute dotted name.
     Import(String),
-    /// Anything else, with whether it is a dict, list or set made there
-    /// or a literal (no other code holds the object).
-    Def { fresh: bool },
+    /// Anything else.
+    Def(Made),
+}
+
+/// What a module-level name is bound to where it is not imported.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Made {
+    /// A plain value: `None`, a number, a text.
+    Literal,
+    /// A dict, list or set made there: no other code holds the object.
+    Fresh,
+    Other,
 }
 
 /// What a name read in a module refers to.
@@ -7440,37 +7587,46 @@ impl ModuleBindings {
                 } else if !self.out.bindings.contains_key(&key) {
                     self.out.script.insert(key.clone());
                 }
-                self.out.bindings.entry(key).or_default().push(binding);
-            }
-            fn def(&mut self, name: &str, fresh: bool) {
-                if self.depth == 0 {
-                    self.add(name.to_owned(), Binding::Def { fresh });
+                let found = self.out.bindings.entry(key).or_default();
+                // `import pkg.a` and `import pkg.b` bind `pkg` to one module.
+                let again = |b: &Binding| matches!((b, &binding), (Binding::Import(a), Binding::Import(b)) if a == b);
+                if !found.iter().any(again) {
+                    found.push(binding);
                 }
             }
-            fn target(&mut self, e: &Expr, fresh: bool) {
+            fn def(&mut self, name: &str, made: Made) {
+                if self.depth == 0 {
+                    self.add(name.to_owned(), Binding::Def(made));
+                }
+            }
+            fn target(&mut self, e: &Expr, made: Made) {
                 match e {
-                    Expr::Name(n) => self.def(n.id.as_str(), fresh),
-                    Expr::Tuple(t) => t.elts.iter().for_each(|e| self.target(e, false)),
-                    Expr::List(l) => l.elts.iter().for_each(|e| self.target(e, false)),
-                    Expr::Starred(s) => self.target(&s.value, false),
+                    Expr::Name(n) => self.def(n.id.as_str(), made),
+                    Expr::Tuple(t) => t.elts.iter().for_each(|e| self.target(e, Made::Other)),
+                    Expr::List(l) => l.elts.iter().for_each(|e| self.target(e, Made::Other)),
+                    Expr::Starred(s) => self.target(&s.value, Made::Other),
                     _ => {}
                 }
             }
         }
-        fn fresh(e: &Expr) -> bool {
-            flow::fresh_kind(e) == Some(flow::Fresh::Builtin) || flow::is_literal(e)
+        fn made(e: &Expr) -> Made {
+            match e {
+                e if flow::is_literal(e) => Made::Literal,
+                e if flow::fresh_kind(e) == Some(flow::Fresh::Builtin) => Made::Fresh,
+                _ => Made::Other,
+            }
         }
         impl<'b> StatementVisitor<'b> for Scan<'_> {
             fn visit_stmt(&mut self, stmt: &'b Stmt) {
                 match stmt {
                     Stmt::FunctionDef(f) => {
-                        self.def(f.name.id.as_str(), false);
+                        self.def(f.name.id.as_str(), Made::Other);
                         self.depth += 1;
                         self.visit_body(&f.body);
                         self.depth -= 1;
                     }
                     Stmt::ClassDef(c) => {
-                        self.def(c.name.id.as_str(), false);
+                        self.def(c.name.id.as_str(), Made::Other);
                         self.depth += 1;
                         self.visit_body(&c.body);
                         self.depth -= 1;
@@ -7511,17 +7667,20 @@ impl ModuleBindings {
                     }
                     Stmt::Assign(a) => {
                         // `a = b = {}`: two names of one object.
-                        let f = a.targets.len() == 1 && fresh(&a.value);
+                        let made = match made(&a.value) {
+                            Made::Fresh if a.targets.len() > 1 => Made::Other,
+                            made => made,
+                        };
                         for t in &a.targets {
-                            self.target(t, f);
+                            self.target(t, made);
                         }
                     }
                     Stmt::AnnAssign(a) => {
                         if let Some(v) = &a.value {
-                            self.target(&a.target, fresh(v));
+                            self.target(&a.target, made(v));
                         }
                     }
-                    Stmt::AugAssign(a) => self.target(&a.target, false),
+                    Stmt::AugAssign(a) => self.target(&a.target, Made::Other),
                     Stmt::If(i) if script_block(stmt) => {
                         let around = std::mem::replace(&mut self.script, true);
                         self.visit_body(&i.body);
@@ -7530,15 +7689,15 @@ impl ModuleBindings {
                             self.visit_body(&c.body);
                         }
                     }
-                    Stmt::Delete(d) => d.targets.iter().for_each(|t| self.target(t, false)),
+                    // `del name`: nothing reads what the name stood for later.
                     Stmt::For(f) => {
-                        self.target(&f.target, false);
+                        self.target(&f.target, Made::Other);
                         walk_stmt(self, stmt);
                     }
                     Stmt::With(w) => {
                         for i in &w.items {
                             if let Some(v) = &i.optional_vars {
-                                self.target(v, false);
+                                self.target(v, Made::Other);
                             }
                         }
                         walk_stmt(self, stmt);
@@ -7547,7 +7706,7 @@ impl ModuleBindings {
                         for h in &t.handlers {
                             let ruff_python_ast::ExceptHandler::ExceptHandler(h) = h;
                             if let Some(n) = &h.name {
-                                self.def(n.id.as_str(), false);
+                                self.def(n.id.as_str(), Made::Other);
                             }
                         }
                         walk_stmt(self, stmt);
@@ -7577,15 +7736,20 @@ impl ModuleBindings {
     }
 
     /// What a name a module does not bind itself refers to when it has
-    /// `from m import *`.
-    fn starred(
-        &self,
-        module: &str,
+    /// `from m import *`. `seen`: the modules looked at for it, which may
+    /// import each other's names.
+    fn starred<'a>(
+        &'a self,
+        module: &'a str,
         name: &str,
         modules: &BTreeMap<String, ParsedModule>,
         depth: usize,
+        seen: &mut Vec<&'a str>,
     ) -> NameTarget {
+        seen.push(module);
         let mut elsewhere: Vec<&String> = Vec::new();
+        // What a module has under the name whose `__all__` is computed.
+        let mut maybe: Option<NameTarget> = None;
         for from in self.star.get(module).into_iter().flatten().rev() {
             if !modules.contains_key(from) {
                 if from.is_empty() {
@@ -7594,16 +7758,17 @@ impl ModuleBindings {
                 elsewhere.push(from);
                 continue;
             }
-            let public = match self.all.get(from) {
+            let all = self.all.get(from);
+            let public = match all {
                 Some(Some(all)) => all.iter().any(|n| n == name),
-                Some(None) => return NameTarget::Unknown,
+                Some(None) => true,
                 None => !name.starts_with('_'),
             };
-            if !public || depth >= 8 {
-                if depth >= 8 {
-                    return NameTarget::Unknown;
-                }
+            if !public || seen.contains(&from.as_str()) {
                 continue;
+            }
+            if depth >= 8 {
+                return NameTarget::Unknown;
             }
             let found = if self.bindings.contains_key(&(from.clone(), name.to_owned())) {
                 self.resolve(from, name, modules, depth + 1)
@@ -7611,7 +7776,7 @@ impl ModuleBindings {
                 // A submodule the package imports somewhere.
                 NameTarget::Unknown
             } else if self.star.contains_key(from) {
-                match self.starred(from, name, modules, depth + 1) {
+                match self.starred(from, name, modules, depth, seen) {
                     // Not one of its names.
                     NameTarget::Other => continue,
                     found => found,
@@ -7620,14 +7785,15 @@ impl ModuleBindings {
                 continue;
             };
             // A module outside the analyzed code imported later may have
-            // the name too, unless it is the same one by the path it is
-            // installed under (`try: from commons import *`, `except
-            // ImportError: from app.commons import *`).
-            let last = |m: &String| m.rsplit('.').next().map(str::to_owned);
-            return match elsewhere.iter().any(|e| last(e) == last(from)) {
-                false if !elsewhere.is_empty() => NameTarget::Unknown,
-                _ => found,
-            };
+            // the name too. What it holds then is from outside.
+            match (&maybe, all) {
+                (None, Some(None)) => maybe = Some(found),
+                (Some(m), _) if *m != found => return NameTarget::Unknown,
+                _ => return found,
+            }
+        }
+        if let Some(found) = maybe {
+            return found;
         }
         match elsewhere.first() {
             Some(from) if !eval::PY_BUILTIN_NAMES.contains(&name) => {
@@ -7651,7 +7817,7 @@ impl ModuleBindings {
                 let mut found: Option<String> = None;
                 for b in bs {
                     let t = match b {
-                        Binding::Def { .. } => format!("{module}.{name}"),
+                        Binding::Def(_) => format!("{module}.{name}"),
                         Binding::Import(target) => match self.follow(target, modules, depth) {
                             NameTarget::Symbol(s) => s,
                             other if bs.len() == 1 => return other,
@@ -7665,7 +7831,11 @@ impl ModuleBindings {
                 }
                 found.map_or(NameTarget::Unknown, NameTarget::Symbol)
             }
-            None if self.star.contains_key(module) => self.starred(module, name, modules, depth),
+            None if self.star.contains_key(module) => {
+                // The key of the map lives as long as the names in it.
+                let (module, _) = self.star.get_key_value(module).expect("just found");
+                self.starred(module, name, modules, depth, &mut Vec::new())
+            }
             None if eval::PY_BUILTIN_NAMES.contains(&name) => NameTarget::Other,
             None => NameTarget::Symbol(format!("{module}.{name}")),
         }
@@ -8756,7 +8926,7 @@ fn name_sites(
                 .and_then(|bs| {
                     bs.iter().find_map(|b| match b {
                         Binding::Import(t) => Some(t.clone()),
-                        Binding::Def { .. } => None,
+                        Binding::Def(_) => None,
                     })
                 });
             // Imported inside a function: any module.
@@ -9224,7 +9394,10 @@ fn global_links(
         modules.contains_key(module)
             && rebinds.get(t).is_none_or(|f| *f)
             && (defs.is_some() || rebinds.contains_key(t))
-            && defs.is_none_or(|bs| bs.iter().all(|b| matches!(b, Binding::Def { fresh: true })))
+            && defs.is_none_or(|bs| {
+                let own = |b: &Binding| matches!(b, Binding::Def(Made::Fresh | Made::Literal));
+                bs.iter().all(own)
+            })
     };
     // Writes into an object in a name's object (`CACHE[k][j] = v`) need
     // every object on the way to be one no other code holds, through any

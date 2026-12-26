@@ -11325,49 +11325,45 @@ fn type_errors_on_stub_values_are_not_changes() {
 
 /// Found on datalad: PyCG gave 858 possible targets for every call through a
 /// decorator factory, which made a million CALLS edges and a 2.3 GB report.
-/// A call with more than 32 possible targets is listed as unresolved.
+/// A call with more than 32 possible targets is listed as unresolved, unless
+/// the search for what it calls finds all of them and they are at most 100.
 #[test]
 fn calls_with_too_many_possible_targets_are_unresolved() {
-    let mut src = String::new();
-    for i in 0..40 {
-        src.push_str(&format!("def f{i}():\n    return {i}\n\n\n"));
-    }
-    let names: Vec<String> = (0..40).map(|i| format!("f{i}")).collect();
-    let body = |n: i32| {
-        format!(
-            "def run_all():\n    total = {n}\n    for fn in [{}]:\n        total += fn()\n    return total\n",
-            names.join(", ")
-        )
+    let run = |count: usize| {
+        let mut src = String::new();
+        for i in 0..count {
+            src.push_str(&format!("def f{i}():\n    return {i}\n\n\n"));
+        }
+        let names: Vec<String> = (0..count).map(|i| format!("f{i}")).collect();
+        let body = |n: i32| {
+            format!(
+                "def run_all():\n    total = {n}\n    for fn in [{}]:\n        total += fn()\n    return total\n",
+                names.join(", ")
+            )
+        };
+        let repo = scenario_repo(&format!("{src}{}", body(0)), &format!("{src}{}", body(1)));
+        let out = tempfile::tempdir().unwrap();
+        let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+        let said = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{said}");
+        let data = report(out.path());
+        let after = &data["snapshots"]["after"];
+        let edges = after["edges"].as_array().unwrap().iter();
+        let calls = edges
+            .filter(|e| e["kind"] == "CALLS" && e["from"] == "h:fn:m.run_all")
+            .count();
+        let unresolved = after["unresolved_calls"].as_array().unwrap().iter();
+        let causes: Vec<String> = unresolved
+            .filter_map(|u| u["cause"].as_str().map(str::to_owned))
+            .collect();
+        (calls, causes)
     };
-    let repo = scenario_repo(&format!("{src}{}", body(0)), &format!("{src}{}", body(1)));
-    let out = tempfile::tempdir().unwrap();
-    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let data = report(out.path());
-    let after = &data["snapshots"]["after"];
-    let calls_from_run_all = after["edges"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["kind"] == "CALLS" && e["from"] == "a:fn:m.run_all")
-        .count();
-    assert_eq!(calls_from_run_all, 0, "{after}");
-    let causes: Vec<&str> = after["unresolved_calls"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|u| u["cause"].as_str())
-        .collect();
-    assert!(
-        causes
-            .iter()
-            .any(|c| c.contains("PyCG gave 40 possible targets")),
-        "{causes:?}"
-    );
+    let (calls, causes) = run(120);
+    assert_eq!(calls, 0);
+    let gave = "PyCG gave 120 possible targets";
+    assert!(causes.iter().any(|c| c.contains(gave)), "{causes:?}");
+    let (calls, causes) = run(40);
+    assert_eq!((calls, causes.len()), (40, 0), "{causes:?}");
 }
 
 /// `--pycg-cap`: PyCG's object cap is a positive number or `auto`; a low
@@ -11817,6 +11813,96 @@ fn gaps_in_tests_and_examples_do_not_make_a_change_partial() {
     )]);
     assert_eq!(c["static_status"], "partial", "{c}");
     assert!(c["reasons"].to_string().contains("(`predict`)"), "{c}");
+}
+
+/// More classes than the call graph follows, whose objects come through many
+/// functions: the first search for what `row.load(n)` calls ends before it
+/// has all of them, the one with more states has them.
+#[test]
+fn a_call_left_open_is_looked_at_with_more_states() {
+    use std::fmt::Write as _;
+    let code = |k: i32| {
+        let mut m = format!(
+            "def predict(n):\n    return n + {k}\n\n\nclass Rate:\n    def load(self, n):\n        return predict(n)\n\n\ndef use(n):\n    return Rate().load(n)\n\n\ndef run(rows, n):\n    row = rows[n]\n    return row.load(n)\n"
+        );
+        for i in 0..40 {
+            let class =
+                format!("\n\nclass Other{i}:\n    def load(self, n):\n        return {i}\n");
+            m += &class;
+        }
+        for i in 0..100 {
+            for j in 0..40 {
+                let next = match j {
+                    0 => "run".to_owned(),
+                    j => format!("give{i}_{}", j - 1),
+                };
+                let given = format!(
+                    "\n\ndef give{i}_{j}(rows, n):\n    held = [rows]\n    return {next}(held[0], n)\n"
+                );
+                m += &given;
+            }
+            let class = i % 40;
+            write!(
+                m,
+                "\n\ndef start{i}(n):\n    return give{i}_39([Other{class}()], n)\n"
+            )
+            .unwrap();
+        }
+        m
+    };
+    let repo = Repo::new();
+    for k in [1, 2] {
+        repo.write("m.py", &code(k));
+        repo.commit("load");
+    }
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    let said = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{said}");
+    let report = report(out.path());
+    let c = &report["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let callers = report["impacts"][0]["callers"].as_array().unwrap();
+    let callers: Vec<&str> = callers
+        .iter()
+        .filter_map(|c| c["symbol"].as_str())
+        .collect();
+    assert_eq!(callers, ["m.Rate.load", "m.use"]);
+}
+
+/// More methods than the call graph follows, called by a name of which only
+/// the start is known: these are all the call may call.
+#[test]
+fn a_call_of_one_of_many_methods_by_the_start_of_its_name() {
+    let code = |k: i32| {
+        let mut m = format!(
+            "class Parser:\n    def parse(self, word):\n        f = getattr(self, f'parse_{{word}}')\n        return f() + {k}\n"
+        );
+        for i in 0..40 {
+            m += &format!("\n    def parse_{i}(self):\n        return {i}\n");
+        }
+        m + "\n    def other(self):\n        return 0\n"
+    };
+    let repo = Repo::new();
+    for k in [1, 2] {
+        repo.write("m.py", &code(k));
+        repo.commit("parse");
+    }
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    let said = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{said}");
+    let report = report(out.path());
+    let c = &report["completeness"];
+    assert_eq!(c["static_status"], "complete", "{c}");
+    let edges = report["snapshots"]["after"]["edges"].as_array().unwrap();
+    let called: std::collections::BTreeSet<&str> = edges
+        .iter()
+        .filter(|e| e["kind"] == "CALLS" && e["from"] == "h:fn:m.Parser.parse")
+        .filter_map(|e| e["to"].as_str()?.strip_prefix("h:fn:m.Parser."))
+        .collect();
+    assert_eq!(called.len(), 40, "{called:?}");
+    assert!(!called.contains("other"));
 }
 
 /// An unresolved call may be a call of what has its name in that version:

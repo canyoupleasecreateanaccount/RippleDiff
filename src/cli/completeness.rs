@@ -493,6 +493,73 @@ pub(super) fn fits(snap: &PythonSnapshot, u: &UnresolvedCall, candidate: &str) -
     may_call(snap, &call, receiver.as_ref(), None, candidate)
 }
 
+/// Which unresolved calls may be calls of functions of the analyzed code by
+/// the name they use: generic names (`get`, `run`) match many calls on values
+/// a framework fills.
+#[derive(Default)]
+pub(super) struct OpenCalls {
+    stored: std::cell::OnceCell<Option<HashSet<String>>>,
+    families: std::cell::RefCell<HashMap<String, Option<HashSet<String>>>>,
+}
+
+impl OpenCalls {
+    /// The call, one in `caller`, counts in the report if nothing else is
+    /// known about it.
+    pub(super) fn counts(
+        &self,
+        snap: &PythonSnapshot,
+        caller: &str,
+        u: &UnresolvedCall,
+        targets: &[&str],
+    ) -> bool {
+        !outside(&u.cause) && {
+            let modules = snap.modules_by_path();
+            let mut targets = targets.iter().copied();
+            self.may_call(snap, (Some(caller), u), &modules, &mut targets)
+        }
+    }
+
+    fn may_call(
+        &self,
+        snap: &PythonSnapshot,
+        (caller, u): (Option<&str>, &UnresolvedCall),
+        modules: &HashMap<&str, &ParsedModule>,
+        targets: &mut dyn Iterator<Item = &str>,
+    ) -> bool {
+        let Some(call) = shape(modules, u) else {
+            return true;
+        };
+        let receiver = caller.and_then(|caller| receiver_class(snap, caller, &call));
+        // A call through the first parameter of a method, or through a
+        // parameter annotated with a class of the analyzed code.
+        let class = caller
+            .filter(|c| snap.is_method(c))
+            .and_then(|caller| {
+                let (def, _, _) = snap.function(caller)?;
+                let p = &def.parameters;
+                let first = p.posonlyargs.iter().chain(&p.args).next()?;
+                let first = first.parameter.name.id.as_str();
+                (!is_static(def) && call.receiver.as_deref() == Some(first))
+                    .then(|| caller.rsplit_once('.').map(|(c, _)| c.to_owned()))
+                    .flatten()
+            })
+            .or_else(|| match &receiver {
+                Some(Receiver::Analyzed(c)) => Some(c.clone()),
+                _ => None,
+            });
+        let classes = class.and_then(|c| {
+            let mut families = self.families.borrow_mut();
+            let known = families.entry(c);
+            known.or_insert_with_key(|c| self_classes(snap, c)).clone()
+        });
+        let stored = self.stored.get_or_init(|| stored_attributes(snap));
+        let self_reach = classes.as_ref().zip(stored.as_ref());
+        targets
+            .filter(|c| !is_test_or_example(c))
+            .any(|c| may_call(snap, &call, receiver.as_ref(), self_reach, c))
+    }
+}
+
 /// Up to five names in backticks.
 pub(super) fn listed(names: &BTreeSet<String>) -> String {
     let mut text: Vec<String> = names.iter().take(5).map(|n| format!("`{n}`")).collect();
@@ -582,8 +649,7 @@ impl Coverage {
         let mut resolved: HashSet<&str> = HashSet::default();
         for ((snap, _), candidates) in [before, after].into_iter().zip(&candidates) {
             let modules = snap.modules_by_path();
-            let stored = std::cell::OnceCell::new();
-            let mut families: HashMap<String, Option<HashSet<String>>> = HashMap::default();
+            let open = OpenCalls::default();
             let symbol_of: HashMap<&str, &str> = snap
                 .callables
                 .iter()
@@ -615,53 +681,16 @@ impl Coverage {
                 let name = name
                     .filter(|_| !out_of_scope && traced.is_none())
                     .filter(|n| {
-                        // Generic names (`get`, `run`) match many calls on
-                        // values a framework fills: keep those that fit.
-                        let Some(call) = shape(&modules, u) else {
+                        let Some(all) = candidates.get(n.as_str()) else {
                             return true;
                         };
-                        let receiver =
-                            caller.and_then(|caller| receiver_class(snap, caller, &call));
-                        // A call through the first parameter of a method, or
-                        // through a parameter annotated with a class of the
-                        // analyzed code.
-                        let class = caller
-                            .filter(|c| snap.is_method(c))
-                            .and_then(|caller| {
-                                let (def, _, _) = snap.function(caller)?;
-                                let first = def
-                                    .parameters
-                                    .posonlyargs
-                                    .iter()
-                                    .chain(&def.parameters.args)
-                                    .next()?;
-                                (!is_static(def)
-                                    && call.receiver.as_deref()
-                                        == Some(first.parameter.name.id.as_str()))
-                                .then(|| caller.rsplit_once('.').map(|(c, _)| c.to_owned()))
-                                .flatten()
-                            })
-                            .or_else(|| match &receiver {
-                                Some(Receiver::Analyzed(c)) => Some(c.clone()),
-                                _ => None,
-                            });
-                        let classes = class.and_then(|c| {
-                            families
-                                .entry(c.clone())
-                                .or_insert_with(|| self_classes(snap, &c))
-                                .clone()
+                        // In a snapshot without the function nothing calls
+                        // it.
+                        let mut here = all.iter().map(String::as_str).filter(|c| {
+                            let bare = c.split('#').next().unwrap_or(c);
+                            snap.callables.contains_key(bare)
                         });
-                        let stored = stored.get_or_init(|| stored_attributes(snap));
-                        let self_reach = classes.as_ref().zip(stored.as_ref());
-                        candidates.get(n.as_str()).is_none_or(|all| {
-                            all.iter().filter(|c| !is_test_or_example(c)).any(|c| {
-                                // In a snapshot without the function nothing
-                                // calls it.
-                                snap.callables
-                                    .contains_key(c.split('#').next().unwrap_or(c))
-                                    && may_call(snap, &call, receiver.as_ref(), self_reach, c)
-                            })
-                        })
+                        open.may_call(snap, (caller, u), &modules, &mut here)
                     });
                 if let Some(n) = name {
                     named_as.insert(n.clone());

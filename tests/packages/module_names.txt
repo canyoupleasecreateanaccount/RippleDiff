@@ -1,0 +1,177 @@
+What module-level names stand for: one module imported twice, names deleted
+after use, modules that are not in the repository, `import *` in circles.
+`pkg.reader.predict` changes (NNN); `=== NAME: ...` gives the functions whose
+return value must be reached; `--- PATH` starts a file.
+
+=== imported-twice: use.last other.last
+--- pkg/__init__.py
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+--- pkg/store.py
+CACHE = {}
+ROWS = []
+--- use.py
+import pkg.reader
+import pkg.store
+
+
+def fill(rows):
+    rows.append(pkg.store.CACHE)
+    rows[0]['k'] = pkg.reader.predict(1)
+
+
+def last():
+    return pkg.store.CACHE['k']
+--- other.py
+from pkg.store import CACHE
+
+
+def last():
+    return CACHE['k']
+
+=== deleted-after-use: use.last
+--- pkg/__init__.py
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+--- pkg/store.py
+class Box:
+    pass
+
+
+BOX = Box()
+--- use.py
+from pkg import reader, store
+
+BOX = store.BOX
+rate = reader.predict
+
+del store
+
+
+def fill(boxes):
+    boxes.append(BOX)
+    boxes[0].rate = rate(1)
+
+
+def last():
+    return BOX.rate
+
+=== generated-module: use.show
+--- pkg/__init__.py
+from pkg.store import *
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+--- pkg/store.py
+CACHE = {}
+--- use.py
+from pkg import reader, schema_pb2
+
+
+def fill(rows):
+    rows.append(schema_pb2.ROWS)
+    rows[0]['k'] = reader.predict(1)
+
+
+def show():
+    return schema_pb2.ROWS['k']
+
+=== star-circle: one.last two.last
+--- pkg/__init__.py
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+--- pkg/store.py
+ROWS = [{}]
+--- one.py
+from two import *
+
+
+def last():
+    return ROWS[0]['k']
+--- two.py
+from one import *
+from three import *
+
+
+def last():
+    return str(ROWS[0]['k'])
+--- three.py
+from two import *
+from pkg.store import *
+from pkg.reader import *
+
+
+def fill():
+    rows = sorted(ROWS)
+    rows[0]['k'] = predict(1)
+
+=== optional-module: use.last
+--- pkg/__init__.py
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+--- pkg/store.py
+CACHE = {}
+--- use.py
+from pkg.reader import predict
+
+try:
+    from pkg import store
+except ImportError:
+    store = None
+
+
+def fill(rows):
+    if store is None:
+        return
+    rows.append(store.CACHE)
+    rows[0]['k'] = predict(1)
+
+
+def last():
+    return store.CACHE['k']
+
+=== computed-all: use.last
+--- pkg/__init__.py
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+--- pkg/store.py
+CACHE = {}
+__all__ = [n for n in dir() if n.isupper()]
+--- use.py
+from pkg.reader import predict
+from pkg.store import *
+
+
+def fill(rows):
+    rows.append(CACHE)
+    rows[0]['k'] = predict(1)
+
+
+def last():
+    return CACHE['k']
+
+=== outside-star-later: use.last
+--- pkg/__init__.py
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+--- pkg/store.py
+CACHE = {}
+--- use.py
+from pkg.reader import predict
+from pkg.store import *
+from numpy import *
+
+
+def fill(rows):
+    rows.append(CACHE)
+    rows[0]['k'] = predict(1)
+
+
+def last():
+    return CACHE['k']

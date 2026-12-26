@@ -9,6 +9,10 @@ it matters; nothing here is promised. Pilots that found an item are in
 What keeps the reports of the hard pilot commits partial, and what a
 complete report still leaves out (changelog, 0.9.0):
 
+- A function in `pkg/__init__.py` with the name of a module of the package
+  (`def retry` next to `pkg/retry.py`, as in tenacity) is one symbol with it:
+  the changed function counts as a module, and the calls of the module's body
+  as its own.
 - A function of a module's own code that writes a changed value into its
   argument (`F = lambda d, v: d.update(v=v)` at module level, given to
   other code) is not followed, and the report does not say so.

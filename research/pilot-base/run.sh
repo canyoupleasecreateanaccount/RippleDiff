@@ -44,7 +44,7 @@ out=$P/clones/$id.out
 cache=()
 [ -n "${RD_CACHE:-}" ] && cache=(--cache-dir "$(realpath -m "$RD_CACHE")")
 t1=$(date +%s%N)
-nice timeout -k 5 "${RD_TIMEOUT:-150}" "$RD" analyze --repo "$dir" --base "$sha^" --head "$sha" --comparison direct \
+nice timeout -k 5 "${RD_TIMEOUT:-600}" "$RD" analyze --repo "$dir" --base "$sha^" --head "$sha" --comparison direct \
   --source-root "$root" --explore --explore-threads "${RD_THREADS:-1}" --no-html --out "$out" ${cache[@]+"${cache[@]}"} >"$out.log" 2>&1
 rc=$?
 t2=$(date +%s%N)

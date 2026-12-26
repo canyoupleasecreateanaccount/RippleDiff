@@ -34,8 +34,9 @@ python3 research/pilot-base/compare.py old=/tmp/pilot-old/res new=/tmp/pilot-new
 ```
 
 `run.sh` fetches each commit with its parent (depth 2) into a new directory
-and analyzes it there with a 150-second limit (`RD_TIMEOUT`) and one Explore
-thread (`RD_THREADS`), since four commits run at once. The analyzed code is
+and analyzes it there with a 600-second limit (`RD_TIMEOUT`; it was 150
+seconds before the final rerun for 0.9.0) and one Explore thread
+(`RD_THREADS`), since four commits run at once. The analyzed code is
 never run or installed; Python here only reads the reports, with `-I`. A
 commit already summarized is skipped, so an interrupted run can be started
 again.

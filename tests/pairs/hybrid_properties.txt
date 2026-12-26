@@ -1,0 +1,98 @@
+A hybrid property with an `expression` stays a property.
+=== base m.py
+import functools
+
+from sqlalchemy import func
+from sqlalchemy.ext.hybrid import hybrid_property
+
+
+class User:
+    def __init__(self, first, last):
+        self.first = first
+        self.last = last
+
+    @hybrid_property
+    def full(self):
+        return self.first + " " + self.last
+
+    @full.expression
+    def full(cls):
+        return func.concat(cls.first, " ", cls.last)
+
+    @hybrid_property
+    def short(self):
+        return self.first[:1]
+
+    @short.setter
+    def short(self, v):
+        self.first = v
+
+
+def one(u: User):
+    return u.full.upper()
+
+
+def two(q):
+    return q.filter(User.full == "x")
+
+
+def three():
+    u = User("a", "b")
+    u.short = "zed"
+    return u.short, u.full
+
+
+def four():
+    return User.short
+
+=== head m.py
+import functools
+
+from sqlalchemy import func
+from sqlalchemy.ext.hybrid import hybrid_property
+
+
+class User:
+    def __init__(self, first, last):
+        self.first = first
+        self.last = last
+
+    @hybrid_property
+    def full(self):
+        return self.first + "-" + self.last
+
+    @full.expression
+    def full(cls):
+        return func.concat(cls.first, " ", cls.last)
+
+    @hybrid_property
+    def short(self):
+        return self.first[:2]
+
+    @short.setter
+    def short(self, v):
+        self.first = v
+
+
+def one(u: User):
+    return u.full.upper()
+
+
+def two(q):
+    return q.filter(User.full == "x")
+
+
+def three():
+    u = User("a", "b")
+    u.short = "zed"
+    return u.short, u.full
+
+
+def four():
+    return User.short
+
+=== expect
+m.User.full: output_changed
+m.User.short: same output_changed
+m.one: output_changed
+m.three: output_changed

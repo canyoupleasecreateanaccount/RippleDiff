@@ -89,7 +89,7 @@ complete report still leaves out (changelog, 0.9.0):
   from outside, not an `AttributeError`.
 - Not computed: `functools.update_wrapper` of outside code, two names
   bound by one statement at module level (`A = B = []`, a value from
-  outside), `cached_property(lambda self: ...)` written as a call.
+  outside).
 - `from tools import flag` inside a function that runs before `tools` sets
   the name again, and `package.flag` where `package/__init__.py` imported
   it before, give the new value; CPython keeps the old one. The same
@@ -101,9 +101,24 @@ complete report still leaves out (changelog, 0.9.0):
   inherited attributes do.
 - A changed `__init_subclass__` or metaclass method is not linked to the
   classes it makes, so what it sets on them is not followed as a change of
-  theirs. A metaclass whose `__new__` sets attributes on the new class and
-  takes keywords (`c.tag = name` with `**kw`), and one that renames it, are
-  not run (cirq's `ABCMetaImplementAnyOneOf`).
+  theirs. Not run: a metaclass that takes class keywords as `**kw`, one that
+  renames the class, one made from `type(X)` of a class from outside. Its
+  special methods `__iter__`, `__len__`, `__contains__`, `__getitem__`,
+  `__str__` and `__repr__` are not used for the class (`len(Registry)`).
+- Classes made by running their metaclass are made again in each run; what
+  they hold could be kept between runs (marshmallow, jinja: up to a third of
+  Explore's time).
+- An abstract method marked by a decorator of the repository that calls
+  `abstractmethod(f)` is not counted by the search for classes that can be
+  built (none in 331 pilot commits).
+- `Box.area(box)` with a property `area` runs the getter; CPython raises
+  `TypeError: 'property' object is not callable`.
+- `User.full == "x"` on a `hybrid_property` read from the class is not
+  linked to the getter or to its `expression`.
+- 17% to 24% of the explored functions fail the same way on every input tried
+  (an attribute no made-up value has, a constructor that turns its arguments
+  away). The error could choose the next inputs, and the report could say
+  so.
 - A callee that stops at something outside the subset ends in UNKNOWN for
   its caller even when its code is the same in both versions. Its result
   could be a value from outside named by the function and its arguments:
@@ -111,8 +126,8 @@ complete report still leaves out (changelog, 0.9.0):
 - A class derived from `dict` with its own `__setattr__` that stores items:
   a key another module stores that way at import is missing when the object
   is iterated or measured by `len`.
-- `copy.copy()` of an object whose class overrides the methods that store
-  its items (`append`, `__setitem__`); the same item popped and added again
+- `copy.copy()` of an object of a container class with its own
+  `__getstate__`; the same item popped and added again
   while an `OrderedDict` is iterated, which CPython notices.
 - A loop over a value from outside has at most one item, also when code of
   the repository then unpacks or indexes what it made of the items

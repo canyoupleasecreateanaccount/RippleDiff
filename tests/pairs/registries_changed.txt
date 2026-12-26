@@ -1,0 +1,207 @@
+Functions that read a table the import fills, when a decorator, a base class or a
+call adds an entry in one version only: they are found and show the difference.
+=== base m.py
+REG = {}
+CMDS = {}
+PLUG = {}
+TABLE = {}
+META = {}
+DONE = []
+
+
+def register(name):
+    def deco(f):
+        REG[name] = f
+        return f
+
+    return deco
+
+
+def command(cls):
+    CMDS[cls.__name__] = cls
+    return cls
+
+
+def add(name, value):
+    TABLE[name] = value
+
+
+class Base:
+    def __init_subclass__(cls):
+        PLUG[cls.__name__] = cls
+
+
+class Meta(type):
+    def __init__(cls, name, bases, body):
+        super().__init__(name, bases, body)
+        META[name] = cls
+
+
+class Root(metaclass=Meta):
+    pass
+
+
+@register("a")
+def fa():
+    return 1
+
+
+@command
+class CA:
+    pass
+
+
+class PA(Base):
+    pass
+
+
+class MA(Root):
+    pass
+
+
+add("t", 1)
+DONE.append("x")
+
+
+def names_reg():
+    return sorted(REG)
+
+
+def names_cmds():
+    return sorted(CMDS)
+
+
+def names_plug():
+    return sorted(PLUG)
+
+
+def names_table():
+    return sorted(TABLE)
+
+
+def names_meta():
+    return sorted(META)
+
+
+def names_done():
+    return sorted(DONE)
+
+=== head m.py
+REG = {}
+CMDS = {}
+PLUG = {}
+TABLE = {}
+META = {}
+DONE = []
+
+
+def register(name):
+    def deco(f):
+        REG[name] = f
+        return f
+
+    return deco
+
+
+def command(cls):
+    CMDS[cls.__name__] = cls
+    return cls
+
+
+def add(name, value):
+    TABLE[name] = value
+
+
+class Base:
+    def __init_subclass__(cls):
+        PLUG[cls.__name__] = cls
+
+
+class Meta(type):
+    def __init__(cls, name, bases, body):
+        super().__init__(name, bases, body)
+        META[name] = cls
+
+
+class Root(metaclass=Meta):
+    pass
+
+
+@register("a")
+def fa():
+    return 1
+
+
+@command
+class CA:
+    pass
+
+
+class PA(Base):
+    pass
+
+
+class MA(Root):
+    pass
+
+
+@register("b")
+def fb():
+    return 1
+
+
+@command
+class CB:
+    pass
+
+
+class PB(Base):
+    pass
+
+
+class MB(Root):
+    pass
+
+
+add("t", 1)
+add("u", 1)
+DONE.append("y")
+DONE.append("x")
+
+
+def names_reg():
+    return sorted(REG)
+
+
+def names_cmds():
+    return sorted(CMDS)
+
+
+def names_plug():
+    return sorted(PLUG)
+
+
+def names_table():
+    return sorted(TABLE)
+
+
+def names_meta():
+    return sorted(META)
+
+
+def names_done():
+    return sorted(DONE)
+
+=== expect
+m.Base.__init_subclass__: same
+m.add: same
+m.command: same
+m.fa: same
+m.fb: same
+m.names_cmds: output_changed
+m.names_done: output_changed
+m.names_meta: output_changed
+m.names_plug: output_changed
+m.names_reg: output_changed
+m.names_table: output_changed
+m.register: same

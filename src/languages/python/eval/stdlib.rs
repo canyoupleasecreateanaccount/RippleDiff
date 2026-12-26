@@ -34,6 +34,8 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "urllib.parse.quote_plus",
     "urllib.parse.unquote",
     "urllib.parse.unquote_plus",
+    "inspect.getmro",
+    "inspect.isabstract",
     "inspect.isclass",
     "inspect.signature",
     "inspect.getfullargspec",
@@ -88,7 +90,7 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
 /// Combinatoric results larger than this are unknown.
 const MAX_COMBINATIONS: usize = 10_000;
 
-fn type_error(msg: impl Into<String>) -> Abort {
+pub(super) fn type_error(msg: impl Into<String>) -> Abort {
     Abort::Raise {
         exc: "TypeError".into(),
         msg: msg.into(),
@@ -230,7 +232,7 @@ impl Interp<'_> {
             "urllib.parse.urlsplit" | "urllib.parse.urlparse" => &["scheme", "allow_fragments"],
             "urllib.parse.quote" | "urllib.parse.quote_plus" => &["safe", "encoding", "errors"],
             "urllib.parse.unquote" | "urllib.parse.unquote_plus" => &["encoding", "errors"],
-            "copy.deepcopy" => &[],
+            "copy.deepcopy" => &["memo"],
             // `eval_str` makes text annotations into values; the values of
             // annotations are not known in either case.
             "inspect.signature" => &["eval_str"],
@@ -291,6 +293,8 @@ impl Interp<'_> {
                     }
                     Ok(Some(Value::str(&out)))
                 }
+                // The same text for the same value.
+                [v] if self.is_outside(v) => Ok(self.external_text("re.escape", vec![v.clone()])),
                 _ => {
                     Ok(self
                         .unknown("re.escape() of a non-str value is outside the simulation subset"))
@@ -300,7 +304,11 @@ impl Interp<'_> {
         if matches!(name, "inspect.signature" | "inspect.getfullargspec") {
             return Ok(self.signature_call(name, &args, &kwargs, depth));
         }
-        if let Some(pred) = name.strip_prefix("inspect.") {
+        if let Some(pred) = name
+            .strip_prefix("inspect.is")
+            .and(name.strip_prefix("inspect."))
+            .filter(|pred| *pred != "isabstract")
+        {
             let [v] = args.as_slice() else {
                 return Ok(self.unknown(format!(
                     "{name}() with these arguments is outside the simulation subset"
@@ -377,6 +385,45 @@ impl Interp<'_> {
             return Ok(Some(Value::Bool(r)));
         }
         match name {
+            "inspect.isabstract" => {
+                let ([v], true) = (args.as_slice(), kwargs.is_empty()) else {
+                    return Ok(self.unknown(
+                        "inspect.isabstract() with these arguments is outside the simulation subset",
+                    ));
+                };
+                let Value::Class(class) = v else {
+                    return Ok(match self.is_outside(v) {
+                        true => self.external_call(name, &[Some(v.clone())], &[]),
+                        false => Some(Value::Bool(false)),
+                    });
+                };
+                if let Some(why) = self.ready_class(class) {
+                    return Ok(self.unknown(why));
+                }
+                let left = self.abstract_names(class);
+                let known = left.filter(|_| self.class_line(class).is_some());
+                Ok(match known {
+                    Some(names) => Some(Value::Bool(!names.is_empty())),
+                    None => self.unknown(format!("inspect.isabstract({class}) is not known")),
+                })
+            }
+            "inspect.getmro" => {
+                let ([class], true) = (args.as_slice(), kwargs.is_empty()) else {
+                    return Ok(self.unknown(
+                        "inspect.getmro() with these arguments is outside the simulation subset",
+                    ));
+                };
+                match self.get_attribute(class, "__mro__", depth)? {
+                    Some(line) => Ok(line),
+                    None => Err(Abort::Raise {
+                        exc: "AttributeError".into(),
+                        msg: format!(
+                            "'{}' object has no attribute '__mro__'",
+                            func_attrs::looked_in(class)
+                        ),
+                    }),
+                }
+            }
             "functools.update_wrapper" => {
                 let ([wrapper, wrapped], true) = (args.as_slice(), kwargs.is_empty()) else {
                     return Ok(self.unknown(
@@ -1052,10 +1099,19 @@ impl Interp<'_> {
                 gen_of(out, GenEnd::Done)
             }
             "copy.copy" | "copy.deepcopy" => {
-                let [v] = args.as_slice() else {
-                    return Err(type_error(format!("{}() takes 1 argument", &name[5..])));
-                };
-                self.copy_value(v, name == "copy.deepcopy")
+                let deep = name == "copy.deepcopy";
+                let by_name = kwargs.iter().find(|(k, _)| k == "memo").map(|(_, v)| v);
+                match (args.as_slice(), by_name) {
+                    ([v], None) | ([v], Some(Value::None)) => self.copy_value(v, deep, None),
+                    ([v, Value::None], None) if deep => self.copy_value(v, deep, None),
+                    ([v, Value::Dict(memo)], None) | ([v], Some(Value::Dict(memo))) if deep => {
+                        self.copy_value(v, deep, Some(memo))
+                    }
+                    ([_, _], None) | ([_], Some(_)) if deep => {
+                        Ok(self.unknown("copy.deepcopy() with this memo is outside the subset"))
+                    }
+                    _ => Err(type_error(format!("{}() takes 1 argument", &name[5..]))),
+                }
             }
             "json.dumps" => {
                 let [v] = args.as_slice() else {
@@ -1529,42 +1585,8 @@ impl Interp<'_> {
                 }
                 Ok(Some(Value::dict(out)))
             }
-            other => self.copy_value(other, true),
+            other => self.copy_value(other, true, None),
         }
-    }
-
-    /// `copy.copy` / `copy.deepcopy` of values without copy hooks.
-    fn copy_value(&mut self, v: &Value, deep: bool) -> R<Val> {
-        if let Value::Object(o) = v {
-            let hooks = [
-                "__copy__",
-                "__deepcopy__",
-                "__reduce__",
-                "__reduce_ex__",
-                "__getstate__",
-                "__setstate__",
-            ];
-            if hooks.iter().any(|h| self.has_method(v, h)) || o.unresolved {
-                return Ok(self.unknown(format!(
-                    "copying {} (custom copy hooks) is outside the simulation subset",
-                    o.class
-                )));
-            }
-        }
-        if matches!(v, Value::Gen(_) | Value::Coro(_)) {
-            return Err(type_error(format!(
-                "cannot pickle '{}' object",
-                v.type_name()
-            )));
-        }
-        if let Some(r) = self.copy_held(v, deep) {
-            return r;
-        }
-        Ok(Some(if deep {
-            v.deep_copy()
-        } else {
-            self.shallow_copy(v)
-        }))
     }
 
     /// A new container or object with the same items or attributes.

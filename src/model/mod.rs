@@ -617,6 +617,20 @@ pub struct SideRun {
     /// imported: there is no such run.
     #[serde(skip)]
     pub impossible: bool,
+    /// Plain values the run looked up in a container or compared with
+    /// another one (only the first few).
+    #[serde(skip)]
+    pub lookups: Vec<Lookup>,
+}
+
+/// A plain value looked up in a container (`HANDLERS[kind]`, `kind in
+/// KINDS`), or compared with another one.
+#[derive(Debug, Clone)]
+pub struct Lookup {
+    pub key: crate::languages::python::value::Value,
+    pub found: bool,
+    /// The plain values that are there.
+    pub keys: Vec<crate::languages::python::value::Value>,
 }
 
 /// A plain value that a question compares a value from outside with.

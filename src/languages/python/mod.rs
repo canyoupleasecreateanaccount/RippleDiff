@@ -16,6 +16,8 @@ pub mod bytes;
 mod cache;
 pub mod dates;
 pub mod decimal;
+#[cfg(feature = "cli")]
+mod descriptors;
 pub mod dispatch;
 pub mod enums;
 pub mod eval;
@@ -2584,6 +2586,17 @@ pub fn stage(
         }
     }
 
+    // Only in the files the call graph reads (see `descriptors`).
+    let read_as = descriptors::as_property(&modules);
+    for (name, text) in &read_as {
+        let path = &modules[name].path;
+        let staged = path.strip_prefix(&root_prefix).map(|p| moves.staged(p));
+        let _ = std::fs::write(dir.join(path), text);
+        if let Some(at) = staged {
+            let _ = std::fs::write(cwd.join(&*at), text);
+        }
+    }
+
     for m in modules.values_mut() {
         if let Some(inside) = m.path.strip_prefix(&root_prefix) {
             let rewritten = moves.rewrites(inside, &m.ast);
@@ -2649,7 +2662,7 @@ pub fn stage(
     // Run PyCG on the parsed files, or read the call graph it gave for the
     // same files before (`--cache-dir`).
     let mut graph = SnapshotGraph::default();
-    let cache_key = cache_dir.map(|_| cache::key(&modules, source_root, cap));
+    let cache_key = cache_dir.map(|_| cache::key(&modules, &read_as, source_root, cap));
     let cached = cache_dir
         .zip(cache_key.as_deref())
         .and_then(|(d, k)| cache::load(d, k, side));
@@ -3059,6 +3072,7 @@ impl Staged {
             lookups: Default::default(),
             traced_calls: HashMap::default(),
         }
+        .with_followed_metaclasses()
     }
 }
 
@@ -3627,6 +3641,18 @@ fn followed_writes<'a>(
 }
 
 impl PythonSnapshot {
+    /// Turns the classes away whose metaclass a run cannot follow.
+    #[cfg(feature = "cli")]
+    fn with_followed_metaclasses(mut self) -> PythonSnapshot {
+        for (class, abstracts) in eval::metaclasses_tried(&self) {
+            match abstracts {
+                Some(names) => self.enums.leaves_abstract(&class, names),
+                None => self.enums.turn_away(&class),
+            }
+        }
+        self
+    }
+
     /// Looks for callers of the changed functions among the calls the call
     /// graph has no target for: what the called object may be, by where the
     /// analyzed code got it. Those found become POSSIBLE calls of the graph.
@@ -4552,6 +4578,7 @@ fn resolve_self_calls(
         records.get(c).is_some_and(|r| {
             r.class_decorators.is_empty()
                 && !r.methods.contains_key("__getattribute__")
+                && !r.remade
                 && (r.mro || !r.multiple_bases)
                 && !r.opaque.as_deref().is_some_and(|o| {
                     o.starts_with("base class")
@@ -7045,6 +7072,7 @@ fn self_attributes(
             closed &= !dynamic
                 && r.kind == enums::RecordKind::Plain
                 && r.opaque.is_none()
+                && !r.remade
                 && r.class_decorators.is_empty()
                 && r.exception_base.is_none()
                 && r.bases.iter().all(|b| records.contains_key(b))

@@ -1,0 +1,206 @@
+Property decorators from outside the standard library give the value, not the function.
+=== base m.py
+import abc
+
+from django.utils.functional import cached_property as dj
+from pydantic import computed_field
+from pyramid.decorator import reify
+from sqlalchemy.ext.hybrid import hybrid_property
+from werkzeug.utils import cached_property as wz
+
+
+class Box:
+    def __init__(self):
+        self.runs = 0
+
+    @dj
+    def a(self):
+        self.runs += 1
+        return 2
+
+    @wz
+    def b(self):
+        self.runs += 1
+        return 2
+
+    @reify
+    def c(self):
+        self.runs += 1
+        return 2
+
+    @computed_field
+    def d(self):
+        self.runs += 1
+        return 2
+
+    @computed_field(alias="x")
+    def e(self):
+        self.runs += 1
+        return 2
+
+    @hybrid_property
+    def f(self):
+        self.runs += 1
+        return 2
+
+
+class Shape(abc.ABC):
+    @abc.abstractproperty
+    def g(self):
+        return 2
+
+
+class Round(Shape):
+    @property
+    def g(self):
+        return super().g + 1
+
+
+def ta():
+    b = Box()
+    return b.a, b.a, b.runs
+
+
+def tb():
+    b = Box()
+    return b.b, b.b, b.runs
+
+
+def tc():
+    b = Box()
+    return b.c, b.c, b.runs
+
+
+def td():
+    b = Box()
+    return b.d, b.d, b.runs
+
+
+def te():
+    b = Box()
+    return b.e, b.e, b.runs
+
+
+def tf():
+    b = Box()
+    return b.f, b.f, b.runs
+
+
+def tg():
+    return Round().g
+
+
+def th():
+    return Shape().g
+
+=== head m.py
+import abc
+
+from django.utils.functional import cached_property as dj
+from pydantic import computed_field
+from pyramid.decorator import reify
+from sqlalchemy.ext.hybrid import hybrid_property
+from werkzeug.utils import cached_property as wz
+
+
+class Box:
+    def __init__(self):
+        self.runs = 0
+
+    @dj
+    def a(self):
+        self.runs += 1
+        return 4
+
+    @wz
+    def b(self):
+        self.runs += 1
+        return 4
+
+    @reify
+    def c(self):
+        self.runs += 1
+        return 4
+
+    @computed_field
+    def d(self):
+        self.runs += 1
+        return 4
+
+    @computed_field(alias="x")
+    def e(self):
+        self.runs += 1
+        return 4
+
+    @hybrid_property
+    def f(self):
+        self.runs += 1
+        return 4
+
+
+class Shape(abc.ABC):
+    @abc.abstractproperty
+    def g(self):
+        return 4
+
+
+class Round(Shape):
+    @property
+    def g(self):
+        return super().g + 1
+
+
+def ta():
+    b = Box()
+    return b.a, b.a, b.runs
+
+
+def tb():
+    b = Box()
+    return b.b, b.b, b.runs
+
+
+def tc():
+    b = Box()
+    return b.c, b.c, b.runs
+
+
+def td():
+    b = Box()
+    return b.d, b.d, b.runs
+
+
+def te():
+    b = Box()
+    return b.e, b.e, b.runs
+
+
+def tf():
+    b = Box()
+    return b.f, b.f, b.runs
+
+
+def tg():
+    return Round().g
+
+
+def th():
+    return Shape().g
+
+=== expect
+m.Box.a: output_changed
+m.Box.b: output_changed
+m.Box.c: output_changed
+m.Box.d: output_changed
+m.Box.e: output_changed
+m.Box.f: output_changed
+m.Round.g: output_changed
+m.Shape.g: output_changed
+m.ta: output_changed
+m.tb: output_changed
+m.tc: output_changed
+m.td: output_changed
+m.te: output_changed
+m.tf: output_changed
+m.tg: output_changed
+m.th: same_error

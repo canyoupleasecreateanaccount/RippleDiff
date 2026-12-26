@@ -1,0 +1,108 @@
+The keys of containers a parameter is looked up in are tried as inputs.
+=== base m.py
+import enum
+
+
+class Kind(enum.Enum):
+    A = "a"
+    B = "b"
+
+
+KINDS = {}
+for k in Kind:
+    KINDS[k.value + "_key"] = k
+
+LIMITS = [n * 3 for n in range(4, 7)]
+
+
+def one(kind):
+    return KINDS[kind.strip().lower()]
+
+
+def two(kind):
+    if kind not in KINDS:
+        raise ValueError(kind)
+    return KINDS[kind].value + "1"
+
+
+def three(n):
+    if n not in LIMITS:
+        raise ValueError("no such limit")
+    return n + 1
+
+
+class Store:
+    def __init__(self, name):
+        self.name = name
+
+    def kind(self):
+        return KINDS[self.name], 1
+
+
+def four(a, b):
+    k = KINDS[a]
+    return {x: k for x in LIMITS}[b], 1
+
+
+def five(seen, x):
+    if x in seen:
+        return 1
+    return 0
+
+=== head m.py
+import enum
+
+
+class Kind(enum.Enum):
+    A = "a"
+    B = "b"
+
+
+KINDS = {}
+for k in Kind:
+    KINDS[k.value + "_key"] = k
+
+LIMITS = [n * 3 for n in range(4, 7)]
+
+
+def one(kind):
+    return KINDS[kind.strip().lower()], 1
+
+
+def two(kind):
+    if kind not in KINDS:
+        raise ValueError(kind)
+    return KINDS[kind].value + "2"
+
+
+def three(n):
+    if n not in LIMITS:
+        raise ValueError("no such limit")
+    return n + 2
+
+
+class Store:
+    def __init__(self, name):
+        self.name = name
+
+    def kind(self):
+        return KINDS[self.name], 2
+
+
+def four(a, b):
+    k = KINDS[a]
+    return {x: k for x in LIMITS}[b], 2
+
+
+def five(seen, x):
+    if x in seen:
+        return 1
+    return 2
+
+=== expect
+m.Store.kind: same_error output_changed
+m.five: same output_changed
+m.four: same_error output_changed
+m.one: same_error output_changed
+m.three: same_error output_changed
+m.two: same_error output_changed

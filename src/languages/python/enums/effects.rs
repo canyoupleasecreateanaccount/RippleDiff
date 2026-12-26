@@ -5,6 +5,7 @@
 //! another module. A run does not import modules, so it must not read such
 //! a registry as it is written (empty).
 
+mod fresh;
 pub(super) mod objects;
 
 use crate::fast::{HashMap, HashSet};
@@ -81,6 +82,9 @@ pub(super) struct Effects {
     /// The names of attributes stored on something the walk cannot tell,
     /// which may be a function; `*`: a computed name.
     pub loose: BTreeSet<String>,
+    /// The names with an underscore the code gives attributes of something
+    /// other than its own object: how it marks functions (`f._rule = text`).
+    pub marks: BTreeSet<String>,
     /// What calling the methods of the module-level objects changes on them.
     pub objects: BTreeMap<String, Rc<objects::Kept>>,
 }
@@ -1523,7 +1527,13 @@ impl Runner<'_, '_> {
                 };
                 // By convention `self` and `cls` are no functions.
                 let an_object = matches!(&t.of.path[..], [me] if me == "self" || me == "cls");
-                if places.is_empty() && !an_object || !places.iter().all(told) {
+                let other = || match &t.of.path[..] {
+                    [name] => !t.of.part && self.program.no_own_function(run.code, name),
+                    // A module, by its name.
+                    [sys, modules] => t.of.part && sys == "sys" && modules == "modules",
+                    _ => false,
+                };
+                if (places.is_empty() && !an_object || !places.iter().all(told)) && !other() {
                     loose.insert(attr.clone());
                 }
             }
@@ -1939,6 +1949,15 @@ pub(super) fn effects<'a>(
         modules: names,
     };
     let mut out = Effects::default();
+    for t in program.codes.iter().flat_map(|c| &c.touches) {
+        if let How::Stored(attr) = &t.how
+            && attr.starts_with('_')
+            && !attr.starts_with("__")
+            && !matches!(&t.of.path[..], [me] if me == "self" || me == "cls")
+        {
+            out.marks.insert(attr.clone());
+        }
+    }
     for (i, name) in modules.keys().enumerate() {
         if !not_imported_by_product(name) {
             runner.import(i, &mut out);

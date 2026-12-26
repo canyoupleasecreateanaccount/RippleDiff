@@ -11,6 +11,7 @@ use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
+use super::func_attrs::marks_abstract;
 use super::value::{self, FuncVal, Value};
 use super::{Abort, Binding, Ctl, Frame, Interp, R, Val, dotted, is_known_exception};
 use crate::languages::python::ParsedModule;
@@ -280,7 +281,12 @@ impl<'s> Interp<'s> {
                 ),
                 Stmt::ClassDef(d) => {
                     let class = format!("{module_name}.{}", d.name);
-                    if self.ready_class(&class).is_some() {
+                    // The statement is here for what it changes, which a
+                    // metaclass that is not followed may do.
+                    let turned_away = snap.enums().record_def(&class).is_some_and(|r| {
+                        r.opaque.as_deref() == Some(super::super::enums::METACLASS)
+                    });
+                    if turned_away || self.ready_class(&class).is_some() {
                         return Ok(false);
                     }
                     if snap
@@ -624,16 +630,34 @@ impl<'s> Interp<'s> {
     /// What the metaclass of the new class `class` does in its `__new__` and
     /// `__init__`: why one of them did not finish.
     pub(super) fn metaclass_hooks(&mut self, class: &str, depth: usize) -> R<Option<String>> {
-        let hooks = self.snap.enums().metaclass_hooks(class);
+        let snap = self.snap;
+        let hooks = snap.enums().metaclass_hooks(class);
         if hooks.is_empty() {
             return Ok(None);
         }
         let me = Value::Class(class.into());
-        let rec = self.snap.enums().record_def(class);
+        let rec = snap.enums().record_def(class);
         let meta = rec.and_then(|r| r.metaclass.clone()).unwrap_or_default();
         let name = Value::str(class.rsplit('.').next().unwrap_or(class));
-        // The bases when they are known, and not what the body holds: the
-        // code asks for neither in most cases.
+        let reads_names = |symbol: &String| {
+            let f = snap.function(symbol);
+            f.is_some_and(|(def, _, _)| !super::super::enums::keeps_names(def))
+        };
+        let names = match hooks.iter().any(reads_names) {
+            true => match self.names_of_body(class, depth)? {
+                Some(names) => Some(names),
+                // Only an `__init__` can do without them.
+                None if !rec.is_some_and(|r| r.remade) => None,
+                None => {
+                    let why = self.reason.clone();
+                    return Ok(Some(why.unwrap_or_else(|| {
+                        format!("the names of the body of {class} are not known")
+                    })));
+                }
+            },
+            false => None,
+        };
+        // The bases when they are known: the code asks for them rarely.
         let bases = self.direct_bases(class).map(|b| {
             Value::tuple(
                 b.iter()
@@ -642,14 +666,35 @@ impl<'s> Interp<'s> {
                     .collect(),
             )
         });
+        // What the hook reads of a base is what the hook made of it.
+        for base in rec.map(|r| &r.bases[..]).unwrap_or_default() {
+            if snap.enums().record_def(base).is_some_and(|r| r.remade)
+                && let Some(why) = self.ready_class(base)
+            {
+                return Ok(Some(why));
+            }
+        }
         for symbol in hooks {
             let makes = symbol.ends_with(".__new__");
             let first = match makes {
                 true => Value::Class(meta.as_str().into()),
                 false => me.clone(),
             };
-            self.making.push((class.to_owned(), bases.clone()));
-            let args = vec![Some(first), Some(name.clone()), bases.clone(), None];
+            self.making.push(Making {
+                class: class.to_owned(),
+                bases: bases.clone(),
+                names: names.as_ref().map(items_of).unwrap_or_default(),
+            });
+            let args = vec![
+                Some(first),
+                Some(name.clone()),
+                bases.clone(),
+                names.clone(),
+            ];
+            let before = self.first_cause.take();
+            // The import runs without an order of sets, which a hook may loop
+            // over: the run has one, and is repeated with others.
+            let paused = value::pause_set_order(false);
             let done = self.invoke(
                 &symbol,
                 Binding::Call {
@@ -658,7 +703,9 @@ impl<'s> Interp<'s> {
                 },
                 depth + 1,
             );
+            value::pause_set_order(paused);
             self.making.pop();
+            let cause = std::mem::replace(&mut self.first_cause, before);
             match done? {
                 Some(Value::Class(c)) if makes && &*c == class => {}
                 Some(_) if makes => {
@@ -666,7 +713,7 @@ impl<'s> Interp<'s> {
                 }
                 Some(_) => {}
                 None => {
-                    let why = self.reason.clone();
+                    let why = cause.or_else(|| self.reason.clone());
                     return Ok(Some(format!(
                         "{symbol}: {}",
                         why.unwrap_or_else(|| "it did not finish".into())
@@ -677,28 +724,155 @@ impl<'s> Interp<'s> {
         Ok(None)
     }
 
+    /// Whether the outside value `o` was made without anything of the
+    /// analyzed code, so that it is no object of its classes.
+    pub(super) fn of_outside_only(&self, o: &value::Object) -> bool {
+        fn plain(v: &Value, depth: usize) -> bool {
+            depth < 8
+                && match v {
+                    Value::None
+                    | Value::Bool(_)
+                    | Value::Int(_)
+                    | Value::BigInt(_)
+                    | Value::Float(_)
+                    | Value::Str(_)
+                    | Value::Bytes(_) => true,
+                    Value::Tuple(t) => t.iter().all(|v| plain(v, depth + 1)),
+                    Value::List(l) => l.borrow().iter().all(|v| plain(v, depth + 1)),
+                    Value::Dict(d) => {
+                        let mut items = d.borrow().iter().cloned().collect::<Vec<_>>();
+                        items
+                            .drain(..)
+                            .all(|(k, v)| plain(&k, depth + 1) && plain(&v, depth + 1))
+                    }
+                    _ => false,
+                }
+        }
+        let label = value::placeholder_label(&o.class);
+        let root = label
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or_default();
+        value::is_external(&o.class)
+            && !root.is_empty()
+            && !self.snap.enums().has_module(root)
+            && value::opaque_args(o).is_none_or(|kept| plain(&kept, 0))
+    }
+
+    /// The names of the body of `class` as its metaclass gets them; `None`
+    /// when not all are known.
+    fn names_of_body(&mut self, class: &str, depth: usize) -> R<Val> {
+        let Some(body) = self.body_names(class) else {
+            return Ok(self.unknown(format!("the names of the body of {class} are not known")));
+        };
+        let mut items = Vec::new();
+        for name in body.for_metaclass() {
+            let made = self.name_of_body(class, &name, depth)?;
+            let v = match name.as_str() {
+                "__annotations__" | "__classcell__" | "__type_params__" | "__orig_bases__"
+                    if made.is_none() =>
+                {
+                    self.external_name(&format!("{class}.__dict__['{name}']"))
+                }
+                _ => made,
+            };
+            let Some(v) = v else {
+                return Ok(self.unknown(format!(
+                    "what the body of {class} binds to '{name}' is not known"
+                )));
+            };
+            items.push((Value::str(&name), v));
+        }
+        Ok(Some(Value::dict(items)))
+    }
+
     /// `type.__new__(mcs, name, bases, names)` while a metaclass makes a
-    /// class: that class, when it is given what the class statement says.
+    /// class: that class, with what the metaclass changed in the names of
+    /// its body.
     pub(super) fn made_by_type(&mut self, args: &[Val], kwargs: &[(String, Val)]) -> Option<Val> {
-        let (class, bases) = self.making.last()?.clone();
+        let making = self.making.last()?.clone();
+        let class = making.class;
         let own = class.rsplit('.').next().unwrap_or(&class).to_owned();
         let same = matches!(args.get(1), Some(Some(v)) if super::as_str(v) == Some(&own))
-            && match (args.get(2), &bases) {
-                (Some(Some(Value::Tuple(given))), Some(Value::Tuple(said))) => {
-                    Rc::ptr_eq(given, said)
-                }
+            && match (args.get(2), &making.bases) {
+                (Some(Some(Value::Tuple(given))), Some(Value::Tuple(said))) => Rc::ptr_eq(
+                    given, said,
+                ) || given.len()
+                    == said.len()
+                    && given.iter().zip(said.iter()).all(
+                        |(x, y)| matches!((x, y), (Value::Class(x), Value::Class(y)) if x == y),
+                    ),
                 (Some(None), None) => true,
                 _ => false,
             };
-        Some(if same && args.len() == 4 && kwargs.is_empty() {
-            Some(Value::Class(class.into()))
-        } else {
-            self.unknown("a metaclass that gives a class another name or other base classes")
-        })
+        if !same || args.len() != 4 || !kwargs.is_empty() {
+            return Some(
+                self.unknown("a metaclass that gives a class another name or other base classes"),
+            );
+        }
+        let names = match &args[3] {
+            Some(v @ Value::Dict(d)) if !d.poisoned() => items_of(v),
+            // One that does nothing with them is not given them.
+            None if making.names.is_empty() => return Some(Some(Value::Class(class.into()))),
+            _ => {
+                return Some(self.unknown("a metaclass whose names for the class are not known"));
+            }
+        };
+        let mut order = Vec::new();
+        for (k, _) in &names {
+            let Some(k) = super::as_str(k) else {
+                return Some(self.unknown("a metaclass that gives a class a name that is no str"));
+            };
+            order.push(k.to_owned());
+        }
+        let left_out = |(k, _): &&(Value, Value)| {
+            super::as_str(k).is_some_and(|k| !order.iter().any(|o| o == k))
+        };
+        let snap = self.snap;
+        for (k, _) in making.names.iter().filter(left_out) {
+            let k = own_name(&class, super::as_str(k).unwrap_or_default()).to_owned();
+            let a_method = snap
+                .enums()
+                .record_def(&class)
+                .is_none_or(|r| r.methods.contains_key(&k));
+            if a_method || k.starts_with("__") && k.ends_with("__") {
+                return Some(self.unknown(format!("a metaclass that leaves out the name '{k}'")));
+            }
+            let full = format!("{class}.{k}");
+            // The value its body made was kept for the metaclass.
+            self.module_state.remove(&full);
+            self.class_gone.insert(full);
+            self.class_stores.insert(k);
+        }
+        for (k, v) in names {
+            let was = making.names.iter().find(|(n, _)| *n == k).map(|(_, v)| v);
+            if was.is_some_and(|was| unchanged(was, &v)) {
+                continue;
+            }
+            let k = super::as_str(&k).unwrap_or_default().to_owned();
+            // Something of the body the run knows only by its name.
+            let open = format!("{class}.__dict__[");
+            if value::holds_text_of(&v, &open) {
+                return Some(self.unknown(format!(
+                    "a metaclass that sets '{k}' to a part of the class body that is not known"
+                )));
+            }
+            // How a class is laid out and what it is called.
+            if matches!(k.as_str(), "__slots__" | "__qualname__" | "__module__") {
+                if was.is_some_and(|was| *was == v) {
+                    continue;
+                }
+                return Some(self.unknown(format!("a metaclass that sets {k} of a class")));
+            }
+            self.store_class_attr(&class, own_name(&class, &k), Some(v));
+        }
+        self.class_names.insert(class.clone(), order);
+        Some(Some(Value::Class(class.into())))
     }
 
     /// Why instances of `class` are not modeled: a decorator of the class or
-    /// of a base could not be followed, and may have given another class.
+    /// of a base could not be followed, and may have given another class, or
+    /// its metaclass could not.
     pub(super) fn not_made(&mut self, class: &str) -> Option<String> {
         let why = self.ready_class(class)?;
         let index = self.snap.enums();
@@ -708,7 +882,7 @@ impl<'s> Interp<'s> {
             .any(|c| {
                 index
                     .record_def(c)
-                    .is_some_and(|r| r.runs_decorators && !r.kept_by_decorators)
+                    .is_some_and(|r| r.remade || r.runs_decorators && !r.kept_by_decorators)
                     && self.classes_ready.get(c).is_some_and(Option::is_some)
             })
             .then_some(why)
@@ -817,24 +991,9 @@ impl<'s> Interp<'s> {
         Some((found?, body))
     }
 
-    /// The names in `C.__dict__`, in the order CPython 3.13 puts them there;
-    /// `None` when not all are known.
-    fn class_dict_names(&self, class: &str) -> Option<Vec<String>> {
-        if let Some(names) = super::super::builtin_attrs::class_dict_names(class) {
-            return Some(names.split(' ').map(str::to_owned).collect());
-        }
-        let index = self.snap.enums();
-        let rec = index.record_def(class)?;
-        let direct = rec.direct.as_ref()?;
-        if rec.kind != super::super::enums::RecordKind::Plain
-            || !(rec.class_decorators.is_empty() || rec.runs_decorators)
-            || rec.opaque.is_some()
-            || rec.metaclass.is_some()
-            || direct.iter().any(|b| b == "typing.Protocol")
-        {
-            return None;
-        }
-        let line = self.class_line(class)?;
+    /// What the body of `class` binds, in its order; `None` when that is not
+    /// known.
+    fn body_names(&self, class: &str) -> Option<BodyNames> {
         let (def, body) = self.class_body(class)?;
         let mut names: Vec<String> = Vec::new();
         let mut annotated = false;
@@ -869,8 +1028,7 @@ impl<'s> Interp<'s> {
             };
             names.extend(more);
         }
-        const OWN: [&str; 6] = [
-            "__slots__",
+        const OWN: [&str; 5] = [
             "__module__",
             "__qualname__",
             "__doc__",
@@ -880,20 +1038,70 @@ impl<'s> Interp<'s> {
         if names.iter().any(|n| OWN.contains(&n.as_str())) {
             return None;
         }
-        // A name mangled for the class (`__cache`).
-        let short = class.rsplit('.').next().unwrap_or(class);
         for n in &mut names {
-            if n.starts_with("__") && !n.ends_with("__") {
-                *n = format!("_{}{n}", short.trim_start_matches('_'));
-            }
+            *n = mangled(class, n);
+        }
+        let doc = matches!(body.first(), Some(Stmt::Expr(e)) if e.value.is_string_literal_expr());
+        Some(BodyNames {
+            names,
+            annotated,
+            doc,
+            of_generic: def.bases().iter().any(Expr::is_subscript_expr)
+                || def.type_params.is_some(),
+            type_params: def.type_params.is_some(),
+            cell: names_its_class(&def.body),
+        })
+    }
+
+    /// The names in `C.__dict__`, in the order CPython 3.13 puts them there;
+    /// `None` when not all are known.
+    fn class_dict_names(&self, class: &str) -> Option<Vec<String>> {
+        if let Some(names) = super::super::builtin_attrs::class_dict_names(class) {
+            return Some(names.split(' ').map(str::to_owned).collect());
+        }
+        let index = self.snap.enums();
+        let rec = index.record_def(class)?;
+        let direct = rec.direct.as_ref()?;
+        if rec.kind != super::super::enums::RecordKind::Plain
+            || !(rec.class_decorators.is_empty() || rec.runs_decorators)
+            || rec.opaque.is_some()
+            || direct.iter().any(|b| b == "typing.Protocol")
+        {
+            return None;
+        }
+        let line = self.class_line(class)?;
+        let body = self.body_names(class)?;
+        let mut names = body.names.clone();
+        if names.iter().any(|n| n == "__slots__") {
+            return None;
+        }
+        // What the metaclass put there, too.
+        if let Some(made) = self.class_names.get(class) {
+            names = made
+                .iter()
+                .filter(|n| *n != "__qualname__" && *n != "__classcell__")
+                .cloned()
+                .collect();
         }
         let stored = format!("{class}.");
-        let set_later = self.module_state.keys().any(|k| {
-            k.strip_prefix(&stored)
-                .is_some_and(|n| !n.contains('.') && !names.iter().any(|x| x == n))
-        });
-        if set_later {
-            return None;
+        let mut later: Vec<&str> = (self.module_state.keys())
+            .filter_map(|k| k.strip_prefix(&stored))
+            .filter(|n| !n.contains('.') && !names.iter().any(|x| x == n))
+            .collect();
+        if !later.is_empty() {
+            // They follow the others in the order they were stored, which
+            // is known for those the metaclass stores, and one after them.
+            let log = self.names_stored.get(class)?;
+            let order: Vec<&(String, bool)> = log
+                .iter()
+                .filter(|(n, _)| later.contains(&n.as_str()))
+                .collect();
+            let by_others = order.iter().filter(|(_, makes)| !makes).count();
+            let last_only = by_others == 0 || by_others == 1 && order.last().is_some_and(|l| !l.1);
+            if order.len() != later.len() || !last_only {
+                return None;
+            }
+            later = order.iter().map(|(n, _)| n.as_str()).collect();
         }
         let mut all: Vec<String> = Vec::new();
         let mut add = |n: &str| {
@@ -903,16 +1111,15 @@ impl<'s> Interp<'s> {
         };
         add("__module__");
         add("__firstlineno__");
-        if annotated {
+        if body.annotated {
             add("__annotations__");
         }
-        let doc = matches!(body.first(), Some(Stmt::Expr(e)) if e.value.is_string_literal_expr());
-        if doc {
+        if body.doc {
             add("__doc__");
         }
         names.iter().for_each(|n| add(n));
         add("__static_attributes__");
-        if def.bases().iter().any(Expr::is_subscript_expr) {
+        if body.of_generic {
             add("__orig_bases__");
         }
         // Classes derived from one with these have them from it.
@@ -934,6 +1141,7 @@ impl<'s> Interp<'s> {
             add("__abstractmethods__");
             add("_abc_impl");
         }
+        later.into_iter().for_each(add);
         Some(all)
     }
 
@@ -954,6 +1162,155 @@ impl<'s> Interp<'s> {
         Some(all)
     }
 
+    /// What `C.__dict__` has as `name`; `None` when that is not known.
+    fn name_of_body(&mut self, class: &str, name: &str, depth: usize) -> R<Val> {
+        let of = Value::Class(class.into());
+        let index = self.snap.enums();
+        if let Some(stored) = self.stored_in(class, name, None) {
+            return Ok(stored);
+        }
+        let Some(rec) = index.record_def(class) else {
+            return Ok(None);
+        };
+        match name {
+            "__module__" | "__qualname__" => return Ok(self.class_name_attr(class, name)),
+            "__doc__" => {
+                let doc = self.doc_of_class(class).flatten();
+                return Ok(Some(doc.unwrap_or(Value::None)));
+            }
+            "__annotations__" => return self.class_annotations(class, depth),
+            "__classcell__" => {
+                let full = format!("{class}.{name}");
+                if let Some(part) = self.class_parts.get(&full) {
+                    return Ok(Some(part.clone()));
+                }
+                let cell =
+                    self.construct(super::super::library::CELL, vec![], vec![], depth + 1)?;
+                if let Some(v) = &cell {
+                    self.class_parts.insert(full, v.clone());
+                }
+                return Ok(cell);
+            }
+            _ => {}
+        }
+        // `__cache` of a class `Row` is `_Row__cache` in its names.
+        let name = own_name(class, name);
+        let kind = rec.methods.get(name).map(String::as_str);
+        if let Some("property" | "cached_property" | "staticmethod" | "classmethod") = kind {
+            return self.class_part(class, name, depth);
+        }
+        if let Some(v) = self.added_to_dict(class, name, depth)? {
+            return Ok(Some(v));
+        }
+        Ok(match kind {
+            _ if !index.class_binds(class, name) => None,
+            Some("decorated") => {
+                let symbol = match rec.repeated.get(name) {
+                    Some(last) => format!("{class}.{last}"),
+                    None => format!("{class}.{name}"),
+                };
+                self.decorated(&symbol, depth)?.ok()
+            }
+            // As the body has it, without what reading it from the class
+            // makes of a descriptor.
+            None if let Some(v) = self.class_expr_value(class, name, None, depth)? => v,
+            None | Some("") => self.get_attribute(&of, name, depth)?.flatten(),
+            _ => None,
+        })
+    }
+
+    /// `Class.__annotations__`: of the names annotated in its body, `None`
+    /// when they are not known.
+    fn class_annotations(&mut self, class: &str, depth: usize) -> R<Val> {
+        let full = format!("{class}.__annotations__");
+        if let Some(part) = self.class_parts.get(&full) {
+            return Ok(Some(part.clone()));
+        }
+        let Some((_, body)) = self.class_body(class) else {
+            return Ok(None);
+        };
+        let mut notes: Vec<(&'s str, &'s Expr)> = Vec::new();
+        for s in body {
+            match s {
+                Stmt::AnnAssign(a) => {
+                    if let Expr::Name(n) = &*a.target {
+                        notes.retain(|(name, _)| *name != n.id.as_str());
+                        notes.push((n.id.as_str(), &a.annotation));
+                    }
+                }
+                // One that may not run.
+                Stmt::If(_) | Stmt::Try(_) | Stmt::With(_) | Stmt::For(_) | Stmt::While(_) => {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+        let module = match self.snap.enums().record_def(class) {
+            Some(rec) => rec.module.clone(),
+            None => return Ok(None),
+        };
+        let mut items = Vec::new();
+        for (name, v) in self.notes_as_values(class, &module, notes, depth) {
+            let Some(v) = v else { return Ok(None) };
+            items.push((Value::str(&mangled(class, &name)), v));
+        }
+        let made = Value::dict(items);
+        self.class_parts.insert(full, made.clone());
+        Ok(Some(made))
+    }
+
+    /// Whether nothing `class` derives from is written as `Base[T]`, for
+    /// which Python keeps the bases as they are written.
+    pub(super) fn lacks_orig_bases(&self, class: &str) -> bool {
+        let known = |c: &String| match self.snap.enums().record_def(c) {
+            Some(_) => self.body_names(c).is_some_and(|b| !b.of_generic),
+            None => true,
+        };
+        self.class_line(class)
+            .is_some_and(|line| line.iter().all(known))
+    }
+
+    /// What Python itself gives the class `class` of the analyzed code as
+    /// `name`, when nothing of its body or its bases does.
+    pub(super) fn given_to_class(
+        &mut self,
+        class: &str,
+        name: &str,
+        depth: usize,
+    ) -> R<Option<Val>> {
+        let index = self.snap.enums();
+        if index.record_def(class).is_none() || self.class_line(class).is_none() {
+            return Ok(None);
+        }
+        Ok(match name {
+            "__doc__" => Some(self.doc_of_class(class).unwrap_or(Some(Value::None))),
+            "__firstlineno__" | "__static_attributes__" => {
+                self.added_to_dict(class, name, depth)?.map(Some)
+            }
+            "__annotations__" => self.class_annotations(class, depth)?.map(Some),
+            // `Base[T]` is a value of `typing`.
+            "__orig_bases__" => {
+                let line = self.class_line(class).unwrap_or_default();
+                let own = |c: &&String| self.body_names(c).is_some_and(|b| b.of_generic);
+                let Some(of) = line.iter().find(own) else {
+                    return Ok(None);
+                };
+                let count = self.class_body(of).map_or(0, |(def, _)| def.bases().len());
+                let written = (0..count)
+                    .map(|i| self.external_name(&format!("{of}.__orig_bases__[{i}]")))
+                    .collect::<Option<Vec<_>>>();
+                Some(written.map(Value::tuple))
+            }
+            "__type_params__" => {
+                let plain = self
+                    .class_body(class)
+                    .is_some_and(|(def, _)| def.type_params.is_none());
+                plain.then(|| Some(Value::tuple(Vec::new())))
+            }
+            _ => None,
+        })
+    }
+
     /// `Class.__dict__`: what the class body binds, with what Python adds.
     pub(super) fn class_dict(&mut self, class: &str, depth: usize) -> R<Val> {
         let made = self.ready_class(class);
@@ -966,35 +1323,13 @@ impl<'s> Interp<'s> {
                 "attribute .__dict__ of class {class} is outside the simulation subset"
             )));
         };
-        let of = Value::Class(class.into());
-        let index = self.snap.enums();
         let mut items = Vec::new();
         for name in names {
             // A `property` or `staticmethod` object, or a value that is not
             // known: the run knows only that it is there.
-            let stored = self.stored_in(class, &name, None);
-            let held = match index.record_def(class) {
-                _ if let Some(stored) = stored => stored,
-                Some(r)
-                    if r.methods.get(&name).is_some_and(|k| {
-                        matches!(k.as_str(), "property" | "staticmethod" | "classmethod")
-                    }) =>
-                {
-                    self.class_part(class, &name, depth)?
-                }
-                Some(_) if name == "__module__" => self.class_name_attr(class, &name),
-                Some(_) if name == "__doc__" => {
-                    Some(self.doc_of_class(class).flatten().unwrap_or(Value::None))
-                }
-                Some(_) if let Some(v) = self.added_to_dict(class, &name, depth)? => Some(v),
-                Some(r)
-                    if r.methods.get(&name).is_none_or(String::is_empty)
-                        && index.class_binds(class, &name)
-                        && name != "__annotations__" =>
-                {
-                    self.get_attribute(&of, &name, depth)?.flatten()
-                }
-                _ => None,
+            let held = match class {
+                "object" => self.of_object(&name, depth)?,
+                _ => self.name_of_body(class, &name, depth)?,
             };
             let v = match held {
                 Some(v) => Some(v),
@@ -1004,6 +1339,36 @@ impl<'s> Interp<'s> {
             items.push((Value::str(&name), v));
         }
         Ok(Some(Value::dict(items)))
+    }
+
+    /// `object.__dict__[name]`.
+    fn of_object(&mut self, name: &str, depth: usize) -> R<Val> {
+        const DOC: &str = "The base class of the class hierarchy.\n\nWhen called, it accepts no \
+            arguments and returns a new featureless\ninstance that has no instance attributes and \
+            cannot be given any.\n";
+        if let Some(v) = self.object_slot("object", name) {
+            return Ok(Some(v));
+        }
+        match name {
+            "__doc__" => Ok(Some(Value::str(DOC))),
+            "__class__" | "__init_subclass__" | "__subclasshook__" => {
+                let full = format!("object.{name}");
+                if let Some(part) = self.class_parts.get(&full) {
+                    return Ok(Some(part.clone()));
+                }
+                let args = vec![Some(Value::str(name)), Some(Value::str("object"))];
+                let class = match name {
+                    "__class__" => super::super::library::GETSET,
+                    _ => super::super::library::CLASS_SLOT,
+                };
+                let made = self.construct(class, args, vec![], depth + 1)?;
+                if let Some(v) = &made {
+                    self.class_parts.insert(full, v.clone());
+                }
+                Ok(made)
+            }
+            _ => Ok(None),
+        }
     }
 
     /// What Python itself puts into the `__dict__` of `class` as `name`.
@@ -1023,7 +1388,9 @@ impl<'s> Interp<'s> {
                 Value::tuple(found.names.iter().map(|n| Value::str(n)).collect())
             }),
             "__abstractmethods__" => {
-                let left = index.abstract_left(class);
+                let Some(left) = self.abstract_names(class) else {
+                    return Ok(None);
+                };
                 Some(Value::Set(
                     Rc::new(super::super::watch::Tracked::new(
                         left.iter().map(|n| Value::str(n)).collect(),
@@ -1055,9 +1422,64 @@ impl<'s> Interp<'s> {
         })
     }
 
+    /// The names in `Class.__abstractmethods__`, sorted; `None` when they
+    /// are not known. A class can give itself others than its body has.
+    pub(super) fn abstract_names(&self, class: &str) -> Option<Vec<String>> {
+        const NAMES: &str = "__abstractmethods__";
+        let index = self.snap.enums();
+        if !self.class_stores.contains(NAMES) {
+            return Some(index.abstract_in_bodies(class));
+        }
+        let stored = |c: &str, name: &str| self.module_state.get(&format!("{c}.{name}"));
+        if let Some(set) = stored(class, NAMES) {
+            let mut names: Vec<String> = match set {
+                Some(Value::Set(s, _)) => (s.borrow().iter())
+                    .map(|n| super::as_str(n).map(str::to_owned))
+                    .collect::<Option<_>>()?,
+                _ => return None,
+            };
+            names.sort();
+            return Some(names);
+        }
+        let Some(rec) = index.record_def(class) else {
+            return Some(Vec::new());
+        };
+        if !rec.bases.iter().any(|b| stored(b, NAMES).is_some()) {
+            return Some(index.abstract_in_bodies(class));
+        }
+        // As `ABCMeta` finds them: the marked ones of the body, and those
+        // of the bases that still are what the class has under the name.
+        if !index.by_abc_meta(class) {
+            return Some(Vec::new());
+        }
+        let mut left: BTreeSet<String> = rec.abstract_inherited.clone();
+        for base in rec.direct.as_ref()? {
+            left.extend(self.abstract_names(base)?);
+        }
+        let line = self.class_line(class)?;
+        let marked = |name: &String| {
+            for c in &line {
+                match stored(c, name) {
+                    Some(Some(Value::Func(f))) => return self.is_abstract(f),
+                    Some(_) => return false,
+                    None => {}
+                }
+                if let Some(rec) = index.record_def(c)
+                    && rec.body_names.contains(name)
+                {
+                    return rec.abstract_methods.contains(name);
+                }
+            }
+            true
+        };
+        left.retain(marked);
+        left.extend(rec.abstract_methods.iter().cloned());
+        Some(left.into_iter().collect())
+    }
+
     /// The object the body of `class` binds to `name` with `@property`,
     /// `@staticmethod` or `@classmethod`.
-    fn class_part(&mut self, class: &str, name: &str, depth: usize) -> R<Val> {
+    pub(super) fn class_part(&mut self, class: &str, name: &str, depth: usize) -> R<Val> {
         let full = format!("{class}.{name}");
         if let Some(part) = self.class_parts.get(&full) {
             return Ok(Some(part.clone()));
@@ -1082,26 +1504,34 @@ impl<'s> Interp<'s> {
             Some(last) => format!("{class}.{last}"),
             None => full.clone(),
         };
-        // More decorators, or a deleter, make another object.
-        let decorators: Vec<_> = self
+        if rec.outside_properties.contains(name) {
+            let args = [function(symbol), Some(Value::Class(class.into()))];
+            return Ok(self.external_call(&full, &args, &[]));
+        }
+        // More decorators, or a deleter, make another object. The mark of
+        // `@abstractmethod` next to the function is one of the function.
+        let decorators: usize = self
             .class_body(class)
             .into_iter()
             .flat_map(|(_, body)| body)
             .filter_map(|s| match s {
-                Stmt::FunctionDef(d) if d.name.id.as_str() == name => Some(&d.decorator_list),
+                Stmt::FunctionDef(d) if d.name.id.as_str() == name => Some(&d.decorator_list[..]),
                 _ => None,
             })
-            .flatten()
-            .filter_map(|d| dotted(&d.expression).map(|p| p.join(".")))
-            .collect();
+            .map(|list| match list {
+                [first @ .., last] if !first.is_empty() && marks_abstract(last) => first.len(),
+                _ => list.len(),
+            })
+            .sum();
         let setter = rec.property_setters.get(name).cloned();
-        if decorators.len() != 1 + usize::from(setter.is_some()) {
+        if decorators != 1 + usize::from(setter.is_some()) {
             return Ok(None);
         }
         let mut args = vec![function(symbol)];
         let kind = match rec.methods.get(name).map(String::as_str) {
             Some("staticmethod") => super::super::library::STATICMETHOD,
             Some("classmethod") => super::super::library::CLASSMETHOD,
+            Some("cached_property") => super::super::library::CACHED_PROPERTY,
             _ => {
                 args.extend(setter.map(function));
                 super::super::library::PROPERTY
@@ -1109,6 +1539,11 @@ impl<'s> Interp<'s> {
         };
         let made = self.construct(kind, args, Vec::new(), depth + 1)?;
         if let Some(v) = &made {
+            if let Value::Object(o) = v
+                && kind == super::super::library::CACHED_PROPERTY
+            {
+                o.set("attrname", Value::str(name));
+            }
             self.class_parts.insert(full, v.clone());
         }
         Ok(made)
@@ -1117,7 +1552,7 @@ impl<'s> Interp<'s> {
     /// The attributes of `v` that the name `n` from outside the analyzed
     /// code may stand for, when they are known and few: those that begin and
     /// end as its text does.
-    pub(super) fn named_by(&self, v: &Value, n: &Value) -> Option<Vec<String>> {
+    pub(super) fn named_by(&mut self, v: &Value, n: &Value) -> Option<Vec<String>> {
         const MOST: usize = 12;
         let class = match v {
             Value::Class(c) => c,
@@ -1150,7 +1585,7 @@ impl<'s> Interp<'s> {
 
     /// `dir(v)` of a class of the analyzed code or an object of one: sorted
     /// names. `None` when a base class or an attribute is not known.
-    pub(super) fn names_of(&self, v: &Value) -> Option<Vec<String>> {
+    pub(super) fn names_of(&mut self, v: &Value) -> Option<Vec<String>> {
         let (class, own) = match v {
             Value::Class(c) => (c.to_string(), Vec::new()),
             Value::Object(o)
@@ -1170,12 +1605,128 @@ impl<'s> Interp<'s> {
             }
             _ => return None,
         };
+        for c in self.class_line(&class)? {
+            if self.ready_class(&c).is_some() {
+                return None;
+            }
+        }
         let mut names = self.dict_names_along(&class)?;
         names.extend(own);
         names.extend(self.class_dict_names("object")?);
-        // A class finds this one through its metaclass, and leaves it out.
-        names.remove("__abstractmethods__");
         Some(names.into_iter().collect())
+    }
+}
+
+/// A class a metaclass is making: its bases, and the names of its body as
+/// the metaclass got them.
+#[derive(Clone, Default)]
+pub(super) struct Making {
+    pub(super) class: String,
+    bases: Val,
+    names: Vec<(Value, Value)>,
+}
+
+/// What a class body binds (see [`Interp::body_names`]).
+struct BodyNames {
+    names: Vec<String>,
+    annotated: bool,
+    doc: bool,
+    of_generic: bool,
+    type_params: bool,
+    cell: bool,
+}
+
+impl BodyNames {
+    /// The names a metaclass gets, in the order of CPython 3.13.
+    fn for_metaclass(&self) -> Vec<String> {
+        let mut all: Vec<String> = Vec::new();
+        let mut add = |there: bool, n: &str| {
+            if there && !all.iter().any(|x| x == n) {
+                all.push(n.to_owned());
+            }
+        };
+        add(true, "__module__");
+        add(true, "__qualname__");
+        add(true, "__firstlineno__");
+        add(self.type_params, "__type_params__");
+        add(self.annotated, "__annotations__");
+        add(self.doc, "__doc__");
+        self.names.iter().for_each(|n| add(true, n));
+        add(true, "__static_attributes__");
+        add(self.cell, "__classcell__");
+        add(self.of_generic, "__orig_bases__");
+        all
+    }
+}
+
+/// Whether a method of the class body needs the cell Python keeps the class
+/// in: it uses `super` or `__class__`.
+fn names_its_class(body: &[Stmt]) -> bool {
+    struct Uses(bool, u32);
+    impl<'a> Visitor<'a> for Uses {
+        fn visit_stmt(&mut self, s: &'a Stmt) {
+            match s {
+                Stmt::ClassDef(_) => {}
+                Stmt::FunctionDef(_) => {
+                    self.1 += 1;
+                    visitor::walk_stmt(self, s);
+                    self.1 -= 1;
+                }
+                _ => visitor::walk_stmt(self, s),
+            }
+        }
+        fn visit_expr(&mut self, e: &'a Expr) {
+            self.0 |= self.1 > 0
+                && matches!(e, Expr::Name(n) if matches!(n.id.as_str(), "super" | "__class__"));
+            visitor::walk_expr(self, e);
+        }
+    }
+    let mut uses = Uses(false, 0);
+    uses.visit_body(body);
+    uses.0
+}
+
+/// The name `name` has outside the class `class` when its body binds it:
+/// `__cache` of a class `Row` is `_Row__cache`.
+fn mangled(class: &str, name: &str) -> String {
+    let short = class.rsplit('.').next().unwrap_or(class);
+    match name.starts_with("__") && !name.ends_with("__") {
+        true => format!("_{}{name}", short.trim_start_matches('_')),
+        false => name.to_owned(),
+    }
+}
+
+/// The name the body of `class` has for `name` (see [`mangled`]).
+fn own_name<'a>(class: &str, name: &'a str) -> &'a str {
+    let short = class.rsplit('.').next().unwrap_or(class);
+    name.strip_prefix('_')
+        .and_then(|n| n.strip_prefix(short.trim_start_matches('_')))
+        .filter(|n| n.starts_with("__") && !n.ends_with("__"))
+        .unwrap_or(name)
+}
+
+fn items_of(v: &Value) -> Vec<(Value, Value)> {
+    match v {
+        Value::Dict(d) => d.quiet().clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a metaclass left a name of the class body as it was.
+fn unchanged(was: &Value, now: &Value) -> bool {
+    match (was, now) {
+        (Value::Object(x), Value::Object(y)) => Rc::ptr_eq(x, y),
+        (Value::Func(x), Value::Func(y)) => Rc::ptr_eq(x, y),
+        (Value::List(x), Value::List(y)) => Rc::ptr_eq(x, y),
+        (Value::Dict(x), Value::Dict(y)) => Rc::ptr_eq(x, y),
+        (Value::Set(x, _), Value::Set(y, _)) => Rc::ptr_eq(x, y),
+        (Value::Class(x), Value::Class(y)) => x == y,
+        (Value::None, Value::None) => true,
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Tuple(x), Value::Tuple(y)) => Rc::ptr_eq(x, y),
+        _ => false,
     }
 }
 

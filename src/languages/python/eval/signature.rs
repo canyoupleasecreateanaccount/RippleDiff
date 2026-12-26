@@ -371,16 +371,29 @@ impl Interp<'_> {
             return Vec::new();
         };
         let module = self.snap.module_of(symbol).unwrap_or_default().to_owned();
-        let Some(parsed) = self.snap.parsed_module(&module) else {
-            return Vec::new();
-        };
         let p = &def.parameters;
         let given = p.posonlyargs.iter().chain(&p.args).chain(&p.kwonlyargs);
         let rest = p.vararg.iter().chain(&p.kwarg).map(|p| p.as_ref());
         let of_params = given.map(|p| &p.parameter).chain(rest);
         let notes = of_params
             .filter_map(|p| Some((p.name.id.as_str(), p.annotation.as_deref()?)))
-            .chain(def.returns.as_deref().map(|r| ("return", r)));
+            .chain(def.returns.as_deref().map(|r| ("return", r)))
+            .collect();
+        self.notes_as_values(symbol, &module, notes, depth)
+    }
+
+    /// What the annotations `notes` of the function or class `owner` are,
+    /// by name.
+    pub(super) fn notes_as_values(
+        &mut self,
+        owner: &str,
+        module: &str,
+        notes: Vec<(&str, &Expr)>,
+        depth: usize,
+    ) -> Vec<(String, Val)> {
+        let Some(parsed) = self.snap.parsed_module(module) else {
+            return Vec::new();
+        };
         let as_text = no_annotations(parsed);
         let mut out = Vec::new();
         for (name, e) in notes {
@@ -392,7 +405,7 @@ impl Interp<'_> {
                 Expr::NoneLiteral(_) if !as_text => Some(Value::None),
                 _ if plain && !as_text => {
                     let reason = self.reason.clone();
-                    let mut frame = self.module_frame(&module, parsed);
+                    let mut frame = self.module_frame(module, parsed);
                     let v = self.eval(&mut frame, e, depth).ok().flatten();
                     self.reason = reason;
                     v.filter(|v| matches!(v, Value::Class(_) | Value::None))
@@ -401,7 +414,7 @@ impl Interp<'_> {
             };
             let v = match v {
                 Some(v) => Some(v),
-                None => self.environment_name(&format!("{symbol}{ANNOTATIONS}{name}']"), text),
+                None => self.environment_name(&format!("{owner}{ANNOTATIONS}{name}']"), text),
             };
             out.push((name.to_owned(), v));
         }

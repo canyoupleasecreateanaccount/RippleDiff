@@ -115,6 +115,7 @@ impl<'s> Interp<'s> {
             let key = format!("{owner}.{name}");
             if snap.enums().bound_by_statements(owner, name).as_deref() != Some(owner)
                 || self.module_state.contains_key(&key)
+                || self.class_gone.contains(&key)
             {
                 continue;
             }

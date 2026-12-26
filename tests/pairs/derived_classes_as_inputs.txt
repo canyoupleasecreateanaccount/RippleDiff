@@ -1,0 +1,172 @@
+A base class without the attribute that is read: objects of the derived classes.
+=== base m.py
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class Node:
+    pass
+
+
+@dataclass
+class Name(Node):
+    ident: str
+    type: str = "name"
+
+
+@dataclass
+class Const(Node):
+    value: int
+    type: str = "const"
+
+
+class Shape:
+    def area(self):
+        raise NotImplementedError
+
+
+class Square(Shape):
+    def __init__(self, side):
+        self.side = side
+
+    def area(self):
+        return self.side * self.side
+
+
+class Circle(Shape):
+    def __init__(self, r):
+        self.r = r
+
+    def area(self):
+        return 3 * self.r
+
+
+class Out:
+    def show(self, node: Node):
+        return "<" + node.type + ">"
+
+
+def direct(node: Node):
+    return node.type, 1
+
+
+def handed(renderer, node):
+    return Out().show(node), 1
+
+
+def side(s: Shape):
+    return s.side, 1
+
+
+def maybe(node: Node | None = None):
+    if node is None:
+        return 0
+    return node.type, 1
+
+
+def anything(app: Any, n: int):
+    return load(app, n), 1
+
+
+def load(app: Any, n: int):
+    return app.load(n)
+
+
+def both(node: Node):
+    if isinstance(node, Name):
+        return node.ident, 1
+    if isinstance(node, Const):
+        return node.value, 1
+    return None
+
+=== head m.py
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class Node:
+    pass
+
+
+@dataclass
+class Name(Node):
+    ident: str
+    type: str = "name"
+
+
+@dataclass
+class Const(Node):
+    value: int
+    type: str = "const"
+
+
+class Shape:
+    def area(self):
+        raise NotImplementedError
+
+
+class Square(Shape):
+    def __init__(self, side):
+        self.side = side
+
+    def area(self):
+        return self.side * self.side
+
+
+class Circle(Shape):
+    def __init__(self, r):
+        self.r = r
+
+    def area(self):
+        return 3 * self.r
+
+
+class Out:
+    def show(self, node: Node):
+        return "<" + node.type + ">"
+
+
+def direct(node: Node):
+    return node.type, 2
+
+
+def handed(renderer, node):
+    return Out().show(node), 2
+
+
+def side(s: Shape):
+    return s.side, 2
+
+
+def maybe(node: Node | None = None):
+    if node is None:
+        return 0
+    return node.type, 2
+
+
+def anything(app: Any, n: int):
+    return load(app, n), 2
+
+
+def load(app: Any, n: int):
+    return app.load(n)
+
+
+def both(node: Node):
+    if isinstance(node, Name):
+        return node.ident, 2
+    if isinstance(node, Const):
+        return node.value, 2
+    return None
+
+=== expect
+m.Square.__init__: same_code
+m.Square.area: same_code
+m.anything: output_changed
+m.both: output_changed
+m.direct: output_changed
+m.handed: output_changed
+m.maybe: same output_changed
+m.side: output_changed

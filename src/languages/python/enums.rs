@@ -418,6 +418,10 @@ pub struct EnumIndex {
     /// gets elsewhere, which may be a function; `*`: a computed name.
     #[serde(default)]
     pub loose_attributes: std::collections::BTreeSet<String>,
+    /// The names with an underscore the code marks functions with
+    /// (`f._rule = text`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub marks: std::collections::BTreeSet<String>,
     /// Top-level statements of a module that change its names and classes
     /// through the functions they run (`@register("csv")`), when nothing
     /// outside the module does: a run repeats them, in order.
@@ -478,6 +482,11 @@ pub struct EnumIndex {
     /// `None` in a report's slice, which does not hold their modules.
     #[serde(skip)]
     changed_at: Option<BTreeMap<String, Option<Vec<ImportPlace>>>>,
+    /// The names the functions a statement runs change when it is imported
+    /// (`@register("csv")` over a function: `REGISTRY`), by the module of
+    /// the statement.
+    #[serde(skip)]
+    changed_by: BTreeMap<String, Vec<([u32; 2], String)>>,
     /// `records` by the last part of their names, made when first asked for.
     #[serde(skip)]
     by_last_name: std::sync::OnceLock<BTreeMap<String, Vec<String>>>,
@@ -646,12 +655,25 @@ pub struct RecordDef {
     /// class as they are to another `__new__` (see `keeps_names`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub names_used: bool,
+    /// Its metaclass does (see `names_used`): the class is what the
+    /// `__new__` of the metaclass makes of the class body.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remade: bool,
+    /// The abstract methods such a class leaves, when its metaclass was
+    /// tried out: it may set `__abstractmethods__` itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstract_made: Option<Vec<String>>,
     /// The metaclass of the analyzed code this class has, own or inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metaclass: Option<String>,
     /// Methods decorated with `@abstractmethod` in this class body.
     #[serde(default)]
     pub abstract_methods: std::collections::BTreeSet<String>,
+    /// Attributes a decorator from outside the analyzed code makes of
+    /// methods in a way of its own (`@hybrid_property`): the object runs
+    /// the method, what the class gives is not known.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub outside_properties: std::collections::BTreeSet<String>,
     /// Every name the class body binds (defs, assignments, annotations
     /// with a value), which overrides an abstract method of a base.
     #[serde(default)]
@@ -859,7 +881,7 @@ fn abc_abstract_methods(name: &str) -> Option<&'static [&'static str]> {
 /// Whether the `__new__` of a metaclass (`def __new__(mcs, name, bases, ns)`)
 /// hands these on as they are to another `__new__`, and does nothing else
 /// with the names of the class body: the class is what its statement says.
-fn keeps_names(f: &ast::StmtFunctionDef) -> bool {
+pub fn keeps_names(f: &ast::StmtFunctionDef) -> bool {
     use ruff_python_ast::visitor::{self, Visitor};
     struct Uses<'a> {
         given: [&'a str; 3],
@@ -874,17 +896,17 @@ fn keeps_names(f: &ast::StmtFunctionDef) -> bool {
                     self.other |=
                         used == names || !n.ctx.is_load() && [name, bases].contains(&used);
                 }
-                Expr::Call(c) if matches!(c.func.as_ref(), Expr::Attribute(a) if a.attr.id.as_str() == "__new__") =>
+                Expr::Call(c) if matches!(c.func.as_ref(), Expr::Attribute(a) if matches!(a.attr.id.as_str(), "__new__" | "__init__")) =>
                 {
                     let own = |e: &Expr, name| matches!(e, Expr::Name(n) if n.id.as_str() == name);
-                    let handed = match &c.arguments.args[..] {
-                        [_, rest @ ..] if rest.len() == 3 => {
-                            rest.iter().zip(self.given).all(|(e, name)| own(e, name))
-                        }
-                        _ => false,
-                    };
+                    let args = &c.arguments.args[..];
+                    // `super().__init__(name, bases, names)` is given no class.
+                    let first = args.len().saturating_sub(3).min(1);
+                    let (class, rest) = args.split_at(first);
+                    let handed = rest.len() == 3
+                        && rest.iter().zip(self.given).all(|(e, name)| own(e, name));
                     self.other |= !handed;
-                    (c.arguments.args.iter().take(1))
+                    (class.iter())
                         .chain(c.arguments.keywords.iter().map(|k| &k.value))
                         .for_each(|e| self.visit_expr(e));
                 }
@@ -917,7 +939,7 @@ const OBJECT_HOOKS: &[&str] = &["__new__", "__setattr__", "__delattr__"];
 /// A class keyword (`class Hero(SQLModel, table=True)`) goes to the
 /// `__init_subclass__` or the metaclass of a base.
 const CLASS_KEYWORDS: &str = "class keyword arguments";
-const METACLASS: &str = "a metaclass or class keyword arguments";
+pub const METACLASS: &str = "a metaclass or class keyword arguments";
 
 /// Dunders the evaluator calls instead of its own rules.
 pub const CUSTOM_DUNDERS: &[&str] = &[
@@ -3405,6 +3427,18 @@ impl EnumIndex {
                 .map(|full| (full.clone(), known_places(full)))
                 .collect(),
         );
+        let run = effects.names.iter().chain(&effects.class_attrs);
+        let run = run.flat_map(|(full, c)| c.places.iter().map(move |at| (full, at)));
+        let of_objects = touched.iter().flat_map(|(full, places)| {
+            let places = places.iter().flatten();
+            places.map(move |at| (full, at))
+        });
+        let given = effects.given_out.iter();
+        let given = given.flat_map(|(full, places)| places.iter().map(move |at| (full, at)));
+        for (full, (module, at)) in run.chain(of_objects).chain(given) {
+            let of_module = index.changed_by.entry(module.clone()).or_default();
+            of_module.push((*at, full.clone()));
+        }
         let mut replays: BTreeMap<String, std::collections::BTreeSet<[u32; 2]>> = BTreeMap::new();
         // The names only their own module changes, with the statements.
         let mut own: BTreeMap<String, std::collections::BTreeSet<[u32; 2]>> = BTreeMap::new();
@@ -3438,6 +3472,7 @@ impl EnumIndex {
         let functions = effects.functions;
         index.open_functions = effects.open_functions;
         index.loose_attributes = effects.loose;
+        index.marks = effects.marks;
         for (full, change) in effects.class_attrs {
             let module = (1..full.split('.').count())
                 .rev()
@@ -4078,7 +4113,11 @@ impl EnumIndex {
                     todo.extend(direct.get(&b).into_iter().flatten().cloned());
                 }
             }
+            let remade = seen
+                .iter()
+                .any(|m| index.records.get(m).is_some_and(|r| r.names_used));
             let rec = index.records.get_mut(s).expect("record");
+            rec.remade = remade;
             rec.abc |= seen.contains("abc.ABCMeta");
             if rec.opaque.as_deref() == Some(METACLASS) {
                 rec.opaque = None;
@@ -4149,6 +4188,9 @@ impl EnumIndex {
                     }
                 }
             }
+            let by_remade = (chain.iter())
+                .find(|b| own_metaclass.contains_key(*b))
+                .is_some_and(|b| index.records[b].remade);
             let rec = index.records.get_mut(s).expect("record");
             let own = match rec.given.is_empty() {
                 true => std::mem::take(&mut rec.fields),
@@ -4164,6 +4206,7 @@ impl EnumIndex {
             rec.fields = fields;
             if rec.metaclass.is_none() {
                 rec.metaclass = chain.iter().find_map(|b| own_metaclass.get(b).cloned());
+                rec.remade = rec.metaclass.is_some() && by_remade;
             }
             let end = |c: &String| LINE_ENDS.contains(&c.as_str());
             if let Some(line) = c3_mro(s, &written, 0)
@@ -4719,8 +4762,11 @@ impl EnumIndex {
             abc: false,
             of_type: false,
             names_used: false,
+            remade: false,
+            abstract_made: None,
             metaclass: None,
             abstract_methods: Default::default(),
+            outside_properties: Default::default(),
             body_names: Default::default(),
             nested: Default::default(),
             abstract_inherited: Default::default(),
@@ -4828,8 +4874,11 @@ impl EnumIndex {
             abc: false,
             of_type: false,
             names_used: false,
+            remade: false,
+            abstract_made: None,
             metaclass: None,
             abstract_methods: Default::default(),
+            outside_properties: Default::default(),
             body_names: Default::default(),
             nested: Default::default(),
             abstract_inherited: Default::default(),
@@ -5214,20 +5263,28 @@ impl EnumIndex {
                     // like gives the kind (`@classmethod @retry def f`).
                     let mut given = false;
                     for d in &f.decorator_list {
+                        let head = match &d.expression {
+                            Expr::Call(c) => c.func.as_ref(),
+                            other => other,
+                        };
+                        let full = dotted(head).and_then(|p| self.resolve(module, &p));
                         // `@abstractmethod` keeps the kind the others give.
-                        if dotted(&d.expression)
-                            .and_then(|p| self.resolve(module, &p))
-                            .is_some_and(|r| r == "abc.abstractmethod")
-                        {
+                        if matches!(
+                            full.as_deref(),
+                            Some("abc.abstractmethod" | "abc.abstractproperty")
+                        ) {
                             def.abstract_methods.insert(name.clone());
+                        }
+                        if full.as_deref() == Some("abc.abstractmethod") {
                             continue;
                         }
-                        if dotted(&d.expression)
-                            .and_then(|p| self.resolve(module, &p))
-                            .is_some_and(|r| r == "functools.cached_property")
-                        {
+                        let property = full.as_deref().and_then(|f| self.outside_property(f));
+                        if let Some((of, known)) = property {
+                            if !known {
+                                def.outside_properties.insert(name.clone());
+                            }
                             if !given {
-                                kind = "cached_property".into();
+                                kind = of.into();
                                 given = true;
                             }
                             continue;
@@ -5237,6 +5294,12 @@ impl EnumIndex {
                             Some(["staticmethod"]) => "staticmethod",
                             Some(["classmethod"]) => "classmethod",
                             Some([.., "setter" | "deleter"]) => "setter",
+                            // `@full.expression` after `@hybrid_property def full`.
+                            Some([own, _])
+                                if *own == name && def.outside_properties.contains(*own) =>
+                            {
+                                "setter"
+                            }
                             _ => "decorated",
                         };
                         if !given {
@@ -5603,7 +5666,7 @@ impl EnumIndex {
                         n.as_str(),
                         "__call__" | "__init__" | "__doc__" | "__slots__"
                     )
-                    || n == "__new__" && !r.names_used
+                    || n == "__new__"
             };
             if !known || !r.methods.keys().all(plain) || !r.body_names.iter().all(plain) {
                 return false;
@@ -5672,6 +5735,15 @@ impl EnumIndex {
     /// Abstract methods an abstract class leaves without an implementation,
     /// sorted (instantiating it raises `TypeError`); empty for other classes.
     pub fn abstract_left(&self, class: &str) -> Vec<String> {
+        match self.record_def(class).map(|r| &r.abstract_made) {
+            Some(Some(made)) => made.clone(),
+            _ => self.abstract_in_bodies(class),
+        }
+    }
+
+    /// The abstract methods the bodies of `class` and its bases leave
+    /// without an implementation, sorted.
+    pub fn abstract_in_bodies(&self, class: &str) -> Vec<String> {
         let Some(rec) = self.record_def(class) else {
             return Vec::new();
         };
@@ -5880,6 +5952,36 @@ impl EnumIndex {
             .collect()
     }
 
+    /// The classes a metaclass makes of the names of their bodies (see
+    /// [`RecordDef::remade`]), in the order they are made.
+    pub fn remade(&self) -> Vec<String> {
+        let mut all: Vec<(&String, u32, &String)> = self
+            .records
+            .iter()
+            .filter(|(_, r)| r.remade && r.opaque.is_none())
+            .map(|(c, r)| (&r.module, r.at, c))
+            .collect();
+        all.sort();
+        all.into_iter().map(|(_, _, c)| c.clone()).collect()
+    }
+
+    /// The abstract methods that the metaclass of `class` leaves.
+    pub fn leaves_abstract(&mut self, class: &str, names: Vec<String>) {
+        if let Some(r) = self.records.get_mut(class) {
+            r.abstract_made = Some(names);
+        }
+    }
+
+    /// Turns the class `class` away: what its metaclass makes of it is not
+    /// known.
+    pub fn turn_away(&mut self, class: &str) {
+        if let Some(r) = self.records.get_mut(class) {
+            r.opaque = Some(METACLASS.into());
+            r.metaclass = None;
+        }
+        self.made_by_code.remove(class);
+    }
+
     /// The classes derived from `base`, which has an `__init_subclass__` or
     /// a metaclass that does something to each of its classes, that its
     /// module defines before `class`.
@@ -6020,6 +6122,7 @@ impl EnumIndex {
             class_changed_names: self.class_changed_names.clone(),
             open_functions: self.open_functions.clone(),
             loose_attributes: self.loose_attributes.clone(),
+            marks: self.marks.clone(),
             module_replays: self.module_replays.clone(),
             module_replayed: self.module_replayed.clone(),
             module_stored: self.module_stored.clone(),
@@ -6031,6 +6134,7 @@ impl EnumIndex {
             unread: self.unread.clone(),
             modules: self.modules.clone(),
             changed_at: None,
+            changed_by: BTreeMap::new(),
             by_last_name: Default::default(),
         }
     }
@@ -6043,6 +6147,17 @@ impl EnumIndex {
             Some(Some(Some(places))) => ChangedAt::Places(places),
             _ => ChangedAt::Unknown,
         }
+    }
+
+    /// The names that importing the statement at `at` of `module` changes
+    /// through the functions it runs, and with `inside` those that the
+    /// statements in it change.
+    pub fn changed_by(&self, module: &str, at: [u32; 2], inside: bool) -> Vec<&String> {
+        let of_module = self.changed_by.get(module).into_iter().flatten();
+        of_module
+            .filter(|(r, _)| *r == at || inside && r[0] >= at[0] && r[1] <= at[1])
+            .map(|(_, full)| full)
+            .collect()
     }
 
     /// The attributes of `class` that code outside its statement changes
@@ -6451,6 +6566,40 @@ impl EnumIndex {
             .filter(|m| self.modules.contains(*m))
             .map(str::to_owned)
             .collect()
+    }
+
+    /// What a decorator from outside the analyzed code that makes an
+    /// attribute of a method does: compute it at each read, or keep it on
+    /// the object after the first; and whether the class gives the object
+    /// the decorator made, as for `functools.cached_property`.
+    fn outside_property(&self, full: &str) -> Option<(&'static str, bool)> {
+        match full {
+            "functools.cached_property"
+            | "django.utils.functional.cached_property"
+            | "werkzeug.utils.cached_property"
+            | "cached_property.cached_property"
+            | "cached_property.threaded_cached_property"
+            | "pyramid.decorator.reify"
+            | "propcache.cached_property"
+            | "propcache.api.cached_property"
+            | "kombu.utils.objects.cached_property"
+            | "celery.utils.objects.cached_property" => return Some(("cached_property", true)),
+            "abc.abstractproperty" | "pydantic.computed_field" => return Some(("property", true)),
+            _ => {}
+        }
+        let root = full.split('.').next().unwrap_or(full);
+        let last = full.rsplit('.').next().unwrap_or(full).to_ascii_lowercase();
+        let own = self
+            .modules
+            .iter()
+            .any(|m| m.split('.').next() == Some(root));
+        if own || full == last || !last.ends_with("property") || last.contains("class") {
+            return None;
+        }
+        let kept = ["cached", "lazy", "memoized"]
+            .iter()
+            .any(|w| last.contains(w));
+        Some((if kept { "cached_property" } else { "property" }, false))
     }
 
     /// The dotted target a name chain refers to, following re-exports.

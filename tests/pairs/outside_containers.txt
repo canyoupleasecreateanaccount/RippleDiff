@@ -111,4 +111,4 @@ pkg.m.srt2: same
 pkg.m.srt3: same
 pkg.m.srt: same
 pkg.m.star: same output_changed
-pkg.m.sup: same same_error
+pkg.m.sup: same same_error output_changed

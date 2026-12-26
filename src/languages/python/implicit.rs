@@ -255,3 +255,18 @@ pub(super) fn parts_in<'e>(
     found.visit_body(body);
     found.parts
 }
+
+/// Whether a decorator makes an attribute of a method, by the end of its
+/// name: `functools.cached_property`, `hybrid_property`, `reify`.
+pub(super) fn makes_attribute(name: &str) -> bool {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    last.to_ascii_lowercase().ends_with("property")
+        || matches!(
+            last,
+            "reify"
+                | "cache_readonly"
+                | "computed_field"
+                | "lazy_attribute"
+                | "DynamicClassAttribute"
+        )
+}

@@ -119,6 +119,68 @@ pub(super) fn built_objects(
     Some(out)
 }
 
+/// Whether objects of `class` have the attribute `name`, as far as the code
+/// shows: defined in the class or a base, a field, set by a method, or the
+/// class makes missing ones up.
+pub(super) fn has_attribute(env: &dyn SimEnv, class: &str, name: &str) -> bool {
+    let en = env.enums();
+    let Some(line) = en.line_of(class) else {
+        return true;
+    };
+    let line: Vec<&str> = line.into_iter().collect();
+    let bodies = || line.iter().filter_map(|c| en.body_of(c));
+    if ["__getattr__", "__getattribute__", name]
+        .iter()
+        .any(|n| en.find_method(class, n).is_some())
+        || en.class_binds(class, name)
+        || bodies().any(|r| r.opaque.is_some() || r.fields.iter().any(|f| f.name == name))
+    {
+        return true;
+    }
+    bodies()
+        .flat_map(|r| r.methods.keys())
+        .filter_map(|m| en.find_method(class, m))
+        .filter_map(|(symbol, _)| env.function(&symbol))
+        .filter_map(|(d, _, _)| receiver::field_accesses(d, ast::ExprContext::Store))
+        .any(|set| set.contains_key(name))
+}
+
+/// The classes to give a function that takes objects of `class` and reads
+/// `reads` from them, when `class` itself lacks some of those: the classes
+/// derived from it that have them (`node.type` of an empty base class),
+/// those with most of them first. Empty when `class` has all of them, or no
+/// class has.
+pub(super) fn derived_with(class: &str, reads: &[String], envs: &[&dyn SimEnv]) -> Vec<String> {
+    const MOST: usize = 4;
+    let lacks = |c: &str| -> Vec<&String> {
+        let had = |a: &&String| !envs.iter().any(|e| has_attribute(*e, c, a));
+        reads.iter().filter(had).collect()
+    };
+    let missing = lacks(class);
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for env in envs {
+        for c in env.enums().derived_from(class) {
+            let made = |e: &&dyn SimEnv| {
+                let en = e.enums();
+                en.module_record(&c).is_some_and(|r| r.opaque.is_none())
+                    && en.abstract_left(&c).is_empty()
+            };
+            if found.iter().any(|(_, f)| *f == c) || !envs.iter().all(made) {
+                continue;
+            }
+            let left = lacks(&c).len();
+            if left < missing.len() {
+                found.push((left, c));
+            }
+        }
+    }
+    found.sort_by_key(|(left, _)| *left);
+    found.into_iter().take(MOST).map(|(_, c)| c).collect()
+}
+
 /// The parameters the constructor of `class` cannot be called without.
 fn required_parameters(env: &dyn SimEnv, class: &str) -> Vec<String> {
     let init = env.enums().find_method(class, "__init__");

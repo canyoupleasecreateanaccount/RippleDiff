@@ -86,8 +86,14 @@ pub(super) struct Cached {
 }
 
 /// Digest of what the call graph depends on (two FNV-1a 64-bit hashes
-/// with different offsets: 128 bits).
-pub(super) fn key(modules: &BTreeMap<String, ParsedModule>, source_root: &str, cap: u32) -> String {
+/// with different offsets: 128 bits). `read_as` holds the modules PyCG
+/// reads with another text (see `descriptors`).
+pub(super) fn key(
+    modules: &BTreeMap<String, ParsedModule>,
+    read_as: &BTreeMap<String, String>,
+    source_root: &str,
+    cap: u32,
+) -> String {
     let mut a: u64 = 0xcbf2_9ce4_8422_2325;
     let mut b: u64 = 0x6c62_272e_07bb_0142;
     let mut feed = |bytes: &[u8]| {
@@ -104,7 +110,7 @@ pub(super) fn key(modules: &BTreeMap<String, ParsedModule>, source_root: &str, c
     for (name, m) in modules {
         feed(name.as_bytes());
         feed(m.path.as_bytes());
-        feed(m.text.as_bytes());
+        feed(read_as.get(name).unwrap_or(&m.text).as_bytes());
     }
     format!("{a:016x}{b:016x}")
 }

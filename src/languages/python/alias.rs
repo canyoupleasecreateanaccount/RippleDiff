@@ -33,6 +33,7 @@ use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::flow::CALLS_BACK;
+use super::implicit::makes_attribute;
 use super::implicit::{self, Gives, IMPLICIT, Implicit};
 use super::kinds::{Kind, Sought};
 use super::names::{self, Like};
@@ -458,9 +459,6 @@ struct Asked<'m> {
 /// An argument that may be a function, by its slot, and whether the call
 /// calls what it gets there.
 type GivenTo<'m> = (String, Asked<'m>, bool);
-
-/// Decorators that make an attribute of what a method gives.
-const PROPERTIES: [&str; 2] = ["property", "cached_property"];
 
 /// What a call the call graph has no target for may call.
 #[derive(Default)]
@@ -1557,14 +1555,18 @@ fn is_setter(def: &StmtFunctionDef) -> bool {
     })
 }
 
+/// Whether reading the method as an attribute runs it.
 fn is_property(def: &StmtFunctionDef) -> bool {
-    def.decorator_list.iter().any(|d| match &d.expression {
-        Expr::Name(n) => matches!(n.id.as_str(), "property" | "cached_property"),
-        Expr::Attribute(a) => matches!(a.attr.as_str(), "cached_property" | "getter"),
-        Expr::Call(c) => {
-            matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "cached_property")
+    def.decorator_list.iter().any(|d| {
+        let head = match &d.expression {
+            Expr::Call(c) => c.func.as_ref(),
+            other => other,
+        };
+        match head {
+            Expr::Name(n) => makes_attribute(&n.id),
+            Expr::Attribute(a) => a.attr.as_str() == "getter" || makes_attribute(&a.attr),
+            _ => false,
         }
-        _ => false,
     })
 }
 
@@ -1990,6 +1992,7 @@ impl<'m> Aliases<'m> {
             }
             if r.methods.contains_key("__new__")
                 || !r.class_decorators.is_empty()
+                || r.remade
                 || r.opaque.as_deref().is_some_and(|o| o.contains("metaclass"))
             {
                 self.kept.insert(f);
@@ -6493,8 +6496,7 @@ impl<'m> Aliases<'m> {
             };
             // The method by the name, or what is called whatever it is.
             let named = u.family != 0 && method == Some(def.name.id.as_str());
-            let property = PROPERTIES.iter().any(|p| has_decorator(def, p));
-            if !property && (named || called && found.known) {
+            if !is_property(def) && (named || called && found.known) {
                 let bound = u.family != 0 && !has_decorator(def, "staticmethod");
                 // `shape.area` of `Shape.area = compute_area`.
                 let on_class = u.family == 0
@@ -6694,7 +6696,9 @@ impl<'m> Aliases<'m> {
                             given
                         }
                         "copy" | "__iter__" => Self::same_items(&held),
-                        "popitem" | "items" | "values" => Self::under(&self.load(&held, ANY), ANY),
+                        "popitem" | "values" => Self::under(&self.load(&held, ANY), ANY),
+                        // Pairs, each with the value in it.
+                        "items" => Self::under(&Self::under(&self.load(&held, ANY), ANY), ANY),
                         _ => self.load(&held, ANY),
                     };
                     self.hold(&given, call.result, &HERE, false);

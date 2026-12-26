@@ -65,6 +65,12 @@ class UserDict(MutableMapping):
             self.data |= other
         return self
 
+    def __copy__(self):
+        made = self.__class__.__new__(self.__class__)
+        made.__dict__.update(self.__dict__)
+        made.__dict__["data"] = self.__dict__["data"].copy()
+        return made
+
     def copy(self):
         if self.__class__ is collections.UserDict:
             return collections.UserDict(self.data.copy())
@@ -175,6 +181,12 @@ class UserList(MutableSequence):
 
     def clear(self):
         self.data.clear()
+
+    def __copy__(self):
+        made = self.__class__.__new__(self.__class__)
+        made.__dict__.update(self.__dict__)
+        made.__dict__["data"] = self.__dict__["data"].copy()
+        return made
 
     def copy(self):
         return self.__class__(self)

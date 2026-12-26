@@ -1,0 +1,187 @@
+Classes whose metaclass uses the names of the class body: a change in the
+metaclass, in a body or in a table it fills reaches the functions that use
+the classes.
+=== base m.py
+class Column:
+    def __init__(self, width=1):
+        self.width = width
+
+
+class Table(type):
+    def __new__(mcs, name, bases, body):
+        columns = {k: v for k, v in body.items() if isinstance(v, Column)}
+        for key in columns:
+            del body[key]
+        made = super().__new__(mcs, name, bases, body)
+        made.columns = {**getattr(made, "columns", {}), **columns}
+        made.title = name.lower()
+        return made
+
+
+class Row(metaclass=Table):
+    key = Column(4)
+
+    def widths(self):
+        return [c.width for c in self.columns.values()]
+
+
+class Order(Row):
+    total = Column(8)
+    note = Column(20)
+    limit = 3
+
+
+class Other(Row):
+    size = Column(2)
+
+
+def order_widths():
+    return Order().widths()
+
+
+def other_widths():
+    return Other().widths()
+
+
+def order_title():
+    return Order.title
+
+
+def order_limit(n):
+    return min(n, Order.limit)
+
+
+def has_total():
+    return hasattr(Order, "total"), "total" in Order.columns
+
+
+class Handlers(type):
+    known = {}
+
+    def __init__(cls, name, bases, body):
+        super().__init__(name, bases, body)
+        for kind in body.get("kinds", ()):
+            Handlers.known[kind] = cls
+
+
+class Handler(metaclass=Handlers):
+    def run(self, x):
+        return x
+
+
+class Twice(Handler):
+    kinds = ("twice", "double")
+
+    def run(self, x):
+        return x * 2
+
+
+class Minus(Handler):
+    kinds = ("minus",)
+
+    def run(self, x):
+        return -x
+
+
+def handle(kind, x):
+    return Handlers.known[kind]().run(x)
+
+
+def kinds():
+    return sorted(Handlers.known)
+=== head m.py
+class Column:
+    def __init__(self, width=1):
+        self.width = width
+
+
+class Table(type):
+    def __new__(mcs, name, bases, body):
+        columns = {k: v for k, v in body.items() if isinstance(v, Column)}
+        for key in columns:
+            del body[key]
+        made = super().__new__(mcs, name, bases, body)
+        made.columns = {**getattr(made, "columns", {}), **columns}
+        made.title = name.upper()
+        return made
+
+
+class Row(metaclass=Table):
+    key = Column(4)
+
+    def widths(self):
+        return [c.width for c in self.columns.values()]
+
+
+class Order(Row):
+    total = Column(10)
+    note = Column(20)
+    limit = 5
+
+
+class Other(Row):
+    size = Column(2)
+
+
+def order_widths():
+    return Order().widths()
+
+
+def other_widths():
+    return Other().widths()
+
+
+def order_title():
+    return Order.title
+
+
+def order_limit(n):
+    return min(n, Order.limit)
+
+
+def has_total():
+    return hasattr(Order, "total"), "total" in Order.columns
+
+
+class Handlers(type):
+    known = {}
+
+    def __init__(cls, name, bases, body):
+        super().__init__(name, bases, body)
+        for kind in body.get("kinds", ()):
+            Handlers.known[kind] = cls
+
+
+class Handler(metaclass=Handlers):
+    def run(self, x):
+        return x
+
+
+class Twice(Handler):
+    kinds = ("twice",)
+
+    def run(self, x):
+        return x * 2
+
+
+class Minus(Handler):
+    kinds = ("minus",)
+
+    def run(self, x):
+        return 0 - x - 1
+
+
+def handle(kind, x):
+    return Handlers.known[kind]().run(x)
+
+
+def kinds():
+    return sorted(Handlers.known)
+=== expect
+m.order_widths: output_changed
+m.other_widths: same_code
+m.order_title: output_changed
+m.order_limit: same output_changed
+m.has_total: same
+m.handle: same same_error output_changed branch_changed error_changed
+m.kinds: output_changed

@@ -131,9 +131,18 @@ pub const PROPERTY: &str = "_functions.property";
 pub const STATICMETHOD: &str = "_functions.staticmethod";
 pub const CLASSMETHOD: &str = "_functions.classmethod";
 
+/// The class of `functools.cached_property(f)` as a value.
+pub const CACHED_PROPERTY: &str = "_functions.cached_property";
+
 /// Those of what Python adds to the `__dict__` of a class.
 pub const GETSET: &str = "_functions.getset_descriptor";
 pub const ABC_DATA: &str = "_functions._abc_data";
+
+/// `object.__dict__["__init_subclass__"]`.
+pub const CLASS_SLOT: &str = "_functions.classmethod_descriptor";
+
+/// What a metaclass gets under `__classcell__`.
+pub const CELL: &str = "_functions.cell";
 
 /// Whether a class of the library stands for a builtin container.
 pub fn is_container(class: &str) -> bool {
@@ -146,8 +155,11 @@ pub fn builtin_of(class: &str) -> Option<&'static str> {
         PROPERTY => Some("property"),
         STATICMETHOD => Some("staticmethod"),
         CLASSMETHOD => Some("classmethod"),
+        CACHED_PROPERTY => Some("cached_property"),
         GETSET => Some("getset_descriptor"),
         ABC_DATA => Some("_abc_data"),
+        CLASS_SLOT => Some("classmethod_descriptor"),
+        CELL => Some("cell"),
         SINGLEDISPATCH | DISPATCHED => Some("function"),
         SINGLEDISPATCHMETHOD => Some("singledispatchmethod"),
         class => CONTAINERS
@@ -330,7 +342,7 @@ mod tests {
         }
         assert_eq!(
             LIBRARY.enums.records.len(),
-            ABSTRACT_CLASSES.len() + CLASSES.len() + CONTAINERS.len() + 9
+            ABSTRACT_CLASSES.len() + CLASSES.len() + CONTAINERS.len() + 12
         );
         for (class, name) in CONTAINERS {
             let r = record(class).unwrap_or_else(|| panic!("{class}"));

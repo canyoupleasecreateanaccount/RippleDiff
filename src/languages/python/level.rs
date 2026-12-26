@@ -348,6 +348,14 @@ impl<'a> Levels<'a> {
     pub fn reached(&self, c: &ChangedSymbol, impact: &Impact) -> Reached {
         let symbol = c.symbol.as_str();
         let mut out = Reached::default();
+        let entries = self.changed_entries(symbol, c.kind);
+        for after in [false, true] {
+            merge(
+                &mut out.readers,
+                self.index(after)
+                    .reached(&entries[usize::from(after)], true),
+            );
+        }
         if c.kind != NodeKind::Function {
             let names = self.changed_values(symbol, c.kind);
             for after in [false, true] {
@@ -402,6 +410,75 @@ impl<'a> Levels<'a> {
             merge(&mut out, self.index(after).reached(&calls, false));
         }
         out
+    }
+
+    /// The names whose value changes because the import runs a statement of
+    /// `symbol` in one version only, or another one in its place: the
+    /// registry of a decorator of an added function or class, of the
+    /// `__init_subclass__` or the metaclass of its base, or of a call
+    /// (`register("csv", read_csv)`).
+    fn changed_entries(&self, symbol: &str, kind: NodeKind) -> [Vec<String>; 2] {
+        let snaps = [self.before, self.after];
+        let place = |r: ruff_text_size::TextRange| [r.start().to_u32(), r.end().to_u32()];
+        // The statements of each version, with their texts, and whether
+        // those inside them count.
+        let mut at: [Vec<([u32; 2], String, bool)>; 2] = Default::default();
+        for (side, snap) in snaps.iter().enumerate() {
+            match kind {
+                NodeKind::Function => {
+                    if let Some((def, _, module)) = snap.function(symbol)
+                        && !def.decorator_list.is_empty()
+                    {
+                        let on = def.decorator_list.iter();
+                        let on = on.map(|d| squash(&module.text[d.range()])).collect();
+                        at[side].push((place(def.range()), on, true));
+                    }
+                }
+                NodeKind::Class => {
+                    let body = body_of(snap, symbol, kind);
+                    if let Some((class, _)) = snap.class(symbol)
+                        && let Some(body) = body
+                    {
+                        let text = format!("{} {:?}", body.header, body.names);
+                        at[side].push((place(class.range()), text, false));
+                    }
+                }
+                _ => {
+                    let Some(module) = snap.modules.get(symbol) else {
+                        continue;
+                    };
+                    let run = super::effective_body(&module.ast.body);
+                    let run = run
+                        .into_iter()
+                        .filter(|s| !matches!(s, Stmt::FunctionDef(_) | Stmt::ClassDef(_)));
+                    at[side].extend(run.map(|s| {
+                        let text = squash(&module.text[s.range()]);
+                        (place(s.range()), text, true)
+                    }));
+                }
+            }
+        }
+        let texts = [0, 1].map(|side| {
+            let all = at[side].iter().map(|(_, text, _)| text.as_str());
+            all.collect::<BTreeSet<&str>>()
+        });
+        [0, 1].map(|side| {
+            let snap = snaps[side];
+            let module = match kind {
+                NodeKind::Module => symbol,
+                _ => super::eval::SimEnv::module_of(snap, symbol).unwrap_or(symbol),
+            };
+            let changed = at[side]
+                .iter()
+                .filter(|(_, text, _)| !texts[1 - side].contains(text.as_str()));
+            let names: BTreeSet<&String> = changed
+                .flat_map(|(at, _, inside)| {
+                    let alone = kind == NodeKind::Class && texts[1 - side].is_empty();
+                    snap.enums.changed_by(module, *at, *inside || alone)
+                })
+                .collect();
+            names.into_iter().cloned().collect()
+        })
     }
 
     /// The names the changed module or class body `symbol` gives another

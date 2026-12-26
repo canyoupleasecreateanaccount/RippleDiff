@@ -58,6 +58,7 @@ const TEXTS: &[(&str, &[&str])] = &[
         "OverflowError",
         &[
             "cannot convert float infinity to integer",
+            "cannot convert Infinity to integer",
             "cannot convert Infinity to integer ratio",
             "int too big to convert",
             "can't convert negative int to unsigned",
@@ -108,7 +109,9 @@ const TEXTS: &[(&str, &[&str])] = &[
             "length argument must be non-negative",
             "byteorder must be either 'little' or 'big'",
             "invalid hexadecimal floating-point string",
+            "cannot convert NaN to integer",
             "cannot convert NaN to integer ratio",
+            "cannot convert signaling NaN to float",
             "* is not a valid *",
             "lo must be non-negative",
         ],
@@ -116,7 +119,17 @@ const TEXTS: &[(&str, &[&str])] = &[
     (
         "TypeError",
         &[
+            "Can't instantiate abstract class * without an implementation for abstract method*",
             "not expecting type '<class '*",
+            "conversion from * to Decimal is not supported",
+            "valid values for rounding are:\n  [ROUND_CEILING, *",
+            "cannot pickle 'module' object",
+            "cannot pickle 'generator' object",
+            "cannot pickle 'coroutine' object",
+            "cannot pickle 'dict_keys' object",
+            "cannot pickle 'dict_values' object",
+            "cannot pickle 'dict_items' object",
+            "__getnewargs__ should return a tuple, not '*'",
             "string argument expected, got '*",
             "a bytes-like object is required, not '*",
             "can only concatenate * (not \"*\") to *",
@@ -191,6 +204,7 @@ const TEXTS: &[(&str, &[&str])] = &[
         &[
             "'*' object has no attribute '*'",
             "type object '*' has no attribute '*'",
+            "__abstractmethods__",
             "module '*' has no attribute '*'",
             "'*' object has no attribute '*' and no __dict__ for setting new attributes",
         ],

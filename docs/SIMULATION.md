@@ -127,8 +127,12 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `next()`, `islice`, `zip`, `takewhile`, `compress` and a `for` loop
   that breaks take items one at a time; reading one to the end (`list()`,
   `sum()`) is unknown.
-- `copy.copy` and `copy.deepcopy` (unknown for classes with copy hooks
-  such as `__copy__` or `__reduce__`).
+- `copy.copy` and `copy.deepcopy`, with the hooks a class has (`__copy__`,
+  `__deepcopy__`, `__getstate__`, `__setstate__`, `__reduce__`,
+  `__reduce_ex__`, `__getnewargs__`), one copy of an object met twice, and
+  the errors for what has no copy (`cannot pickle 'generator' object`).
+  UNKNOWN stay `__getnewargs_ex__`, a `__reduce__` that gives items of a
+  list or a dict, and `__slots__` together with `__setstate__`.
 - `json.dumps` (`indent`, `separators`, `sort_keys` for str or number
   keys, sorted before conversion as in CPython,
   `ensure_ascii`, `allow_nan`, `default=f` called for what the encoder
@@ -180,10 +184,14 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   for the rest of the run) and `os.getenv(key, default)` reads it.
   `string` constants (`ascii_letters`, `digits`, `punctuation`, ...).
 - `inspect.isclass`, `isfunction`, `ismethod`, `isroutine`,
-  `iscoroutinefunction`, `isgeneratorfunction`, `isasyncgenfunction`;
+  `iscoroutinefunction`, `isgeneratorfunction`, `isasyncgenfunction`,
+  `isabstract` and `getmro`;
   `functools.wraps`/`update_wrapper` copy `__name__`, `__qualname__` and
   attributes and set `__wrapped__`; `hasattr`/`getattr` on
-  builtin values answer from CPython 3.13's attributes of the type.
+  builtin values answer from CPython 3.13's attributes of the type, and an
+  attribute the type does not have raises CPython's `AttributeError`. That
+  goes for `defaultdict`, `bytes`, dates, `Decimal`, exceptions and
+  functions too.
 - Classes derived from `abc.ABC`, with `metaclass=ABCMeta` or from a
   `collections.abc` class raise CPython's `TypeError` when instantiated
   while abstract methods are left. An Explore input that cannot be built
@@ -443,7 +451,18 @@ UNKNOWN, since the base may have it.
 A metaclass of the analyzed code runs too: its `__call__` in place of the
 usual making of an object (singletons that keep `cls._instances`), its
 methods and attributes read from the class (`Kid.reset()`), `super()` in
-them. `super()` and `super(Class, cls)` may be kept in a variable or
+them. A class whose metaclass looks at the names of the class body, adds
+some or takes some away (`__new__(mcs, name, bases, namespace)`,
+`__init__`) is made by running it: with the dict CPython 3.13 gives it, for
+each class once per run, and with what it stores elsewhere (a registry of
+handlers, `cls._fields`). Before the first case Explore tries this for each such class; one whose
+metaclass cannot be run to its end (it is made with `type(...)` of outside
+classes, it takes class keywords as `**kwargs`) stays outside the subset,
+and a registry it would fill is UNKNOWN. While a class is made, a value
+from outside that was made without anything of the analyzed code is taken
+for no object of its classes (`isinstance(ns["schema"], Field)` with
+`schema = lib.load()` is False). `__abstractmethods__` is the set CPython
+would compute, also when a metaclass sets it. `super()` and `super(Class, cls)` may be kept in a variable or
 passed on; `Class.__dict__`, `vars(Class)` and `dir(Class)` list what the
 class body binds, and `Class.__doc__` is its docstring. Of two functions
 or methods with one name in the same body the last `def` that ran is the
@@ -462,10 +481,12 @@ is then called is not known, and the run is UNKNOWN).
 `obj.__dict__[name]`, `obj.__dict__.get(name)` and `name in
 obj.__dict__` read the object's own attribute past the descriptors, and
 `obj.__dict__[name] = value` and `obj.__dict__.update(...)` store it.
-Where the code only reads it (`dict(self.__dict__)`, `{**vars(o)}`, a
-loop, `json.dumps(o.__dict__)`), `obj.__dict__` or `vars(obj)` is a dict
-of the object's attributes; kept in a variable that is changed later it
-is UNKNOWN. `functools.update_wrapper(self, func)` gives such an object the
+`obj.__dict__` and `vars(obj)` are the live dict of the object's
+attributes, also when kept in a variable or given to a function: a change
+of one shows in the other, and `self.__dict__ = state` replaces it. A
+`property` or `cached_property` read from its class (`Box.area`) is that
+object, with `fget`, `func`, `__doc__` and the rest; `property(...)` and
+`functools.cached_property(...)` may be called by name. `functools.update_wrapper(self, func)` gives such an object the
 function's `__name__`, `__qualname__`, `__doc__` and `__wrapped__`. `__delete__` is
 not modeled.
 
@@ -665,7 +686,8 @@ fails on every value made up for it (`self.rows = load(path)` that needs a
 real file format), the object is what the rest of the constructor makes:
 a statement that raises or cannot be run is passed over, and an attribute
 it would have set is a value from outside (`self.rows`), the same one in
-both versions. A note says so. An attribute left without a value in only
+both versions. A note says so. The same is done when it fails only once
+the questions it asks about outside values are answered. An attribute left without a value in only
 one of the versions makes the case UNKNOWN. This is not done for a
 constructor that turns its arguments away before its body runs, for one
 that always raises (`raise NotImplementedError` at its top level), nor for
@@ -688,6 +710,13 @@ members are plain, and else their body runs: `auto()`, `_missing_`,
 aliases. A method an Enum class defines is that method, also on a member
 of a `str` Enum. Members of two versions are the same when their class,
 name and value are.
+
+A decorator from outside that makes an attribute of a method
+(`functools.cached_property`, Django's and werkzeug's, `hybrid_property`,
+`reify`, `computed_field`, `cache_readonly`, any name that ends in
+`property`) does so here: reading the attribute runs the method, its
+callers are found, and a stored value is kept where the original keeps it.
+Any other name with that ending is taken to work the same way.
 
 The body of a class runs as a function's does when it holds more than
 methods and assignments (`if`, `for`, `with`, imports, `f = deco(f)`).
@@ -737,7 +766,26 @@ frozenset) gets sets with no item, one and two, and a bare `list`,
 `tuple` or `set` containers with items of any kind. The report carries
 the mined values, so exploring in the browser gives the same cases.
 
-`Decimal` follows the default context (28 digits, `ROUND_HALF_EVEN`).
+A bound that moved (`size > 3` to `size > 4`), a text a change adds to a
+dispatch or a constant it compares with is tried for every input of its
+kind: parameters, attributes of `self` and of other objects, constructor
+arguments, also in the callers of the changed function.
+
+A text is tried for a parameter the code joins with a text (`a + " " +
+b`), gives to `getattr`, `os.getenv` or `import_module`; a number for one
+of `min(n, LIMIT)`. When the runs show that a parameter, or text made of
+it, was looked up in a container without success, the round runs again
+with keys that container has. A parameter without an annotation that is
+handed on to a function of the analyzed code gets the type declared there,
+also through several calls. Where the declared class is a base class
+without the attributes the code reads (`node.op` of a `Node`), objects of
+the derived classes that have them are tried. A text the code gives to
+`json.loads` is a JSON text with the keys the code reads from it, `{}`,
+`[]`, or a text from outside.
+
+`Decimal` follows the default context (28 digits, `ROUND_HALF_EVEN`), with
+`NaN` and `Infinity`, the methods of the type, and all format specs but
+those with `#`.
 Dates are naive. The clock (`date.today()`, `datetime.now()`) is never
 read: it is a stub. So are calls that query the machine: Explore tries
 values for `os.path.exists`/`isfile`/`isdir`/`islink`/`lexists`,
@@ -1803,7 +1851,7 @@ first line of the message.
 ## Outside the subset
 
 `asyncio` beyond `sleep`, `gather`, `wait_for`, `shield`, `run` and its locks and events, `__enter__()` and `__aenter__()` of an `@contextmanager` or `@asynccontextmanager` object called by name, pydantic validation beyond the values a field keeps, generators that change containers the code reading them looks at in between,
-metaclasses that make or change the class (`__new__`, `__prepare__`), classes with `__getattribute__`, classes with a builtin type as base,
+metaclasses with `__prepare__` or class keywords given as `**kwargs`, classes with `__getattribute__`, classes with `int`, `float`, `str`, `bytes` or `tuple` as base,
 aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration
 stubs calls into project code whose result is unknown, including an

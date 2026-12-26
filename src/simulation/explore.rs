@@ -48,8 +48,11 @@ type Dimension = (String, &'static str, Vec<Value>);
 type Parameter = (String, Option<String>, Option<Value>);
 
 mod sampling;
+mod sided;
 use sampling::combinations;
 
+mod json_texts;
+mod lookups;
 mod objects;
 mod receiver;
 pub mod samples;
@@ -84,6 +87,8 @@ struct Literals {
     built: std::sync::Arc<BTreeSet<String>>,
     /// Whether a constructor goes on after what fails in it.
     unfinished: bool,
+    /// Numbers and texts only one version has (see `sided`).
+    sided: Vec<Value>,
 }
 
 impl Visitor<'_> for Literals {
@@ -1425,6 +1430,7 @@ fn candidates(
                         neg: false,
                         coef: 1u32.into(),
                         exp: d.exp,
+                        special: None,
                     };
                     push(&mut out, v.clone());
                     for n in [d.sub(&unit), d.add(&unit)].into_iter().flatten() {
@@ -1620,6 +1626,9 @@ fn candidates(
         Some(_) => return None,
     }
     out.truncate(cap);
+    if cap > 1 {
+        sided::put(&mut out, ty, &lits.sided);
+    }
     Some(out)
 }
 
@@ -2074,6 +2083,13 @@ fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
                 Expr::Call(c) if is_param(c.func.as_ref()) => self.out.called = true,
                 Expr::Await(a) if is_param(a.value.as_ref()) => self.out.called = true,
                 Expr::Call(c) if calls_argument(c, &is_param) => self.out.called = true,
+                // `json.loads(text)`: no made-up text holds what the code
+                // reads from it, one from outside does.
+                Expr::Call(c) if json_texts::parses(c, &is_param) => self.out.called = true,
+                Expr::Call(c) if json_texts::parses(c, &|e| self.attr_of_param(e).is_some()) => {
+                    let a = (c.arguments.args.first()).and_then(|e| self.attr_of_param(e));
+                    self.out.deep.extend(a.map(str::to_owned));
+                }
                 // No builtin value has a `__dict__`.
                 Expr::Call(c)
                     if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "vars")
@@ -2292,6 +2308,7 @@ fn used_as_collection(def: &StmtFunctionDef, is_it: &dyn Fn(&Expr) -> bool) -> b
                 Expr::Generator(c) => comp(&c.generators),
                 Expr::Call(c) => {
                     matches!(c.func.as_ref(), Expr::Name(n) if READERS.contains(&n.id.as_str()))
+                        && !compares_arguments(c)
                         && c.arguments.args.iter().any(|a| (self.is_it)(a))
                 }
                 Expr::Compare(c) => c.ops.iter().zip(c.operands[1..].iter()).any(|(op, right)| {
@@ -2531,17 +2548,44 @@ fn protocol_values(entry: &str, position: usize, name: &str) -> Option<Vec<Value
 }
 
 /// Parameters of resolved callees that receive `param` unchanged from
-/// `entry` (`helper(config)`, `helper(cfg=config)`): their definitions and
-/// parameter names.
+/// `entry` (`helper(config)`, `helper(cfg=config)`), and of those they
+/// hand it on to: their functions and parameter names, nearest first.
 fn forwarded_to<'e>(
     env: &'e dyn SimEnv,
     entry: &str,
     param: &str,
-) -> Vec<(&'e StmtFunctionDef, String)> {
-    passed_to(env, entry, param)
-        .into_iter()
-        .map(|(_, def, name)| (def, name))
-        .collect()
+) -> Vec<(String, &'e StmtFunctionDef, String)> {
+    const MOST: usize = 12;
+    let mut out = passed_to(env, entry, param);
+    let mut at = 0;
+    while at < out.len() && out.len() < MOST {
+        let (symbol, _, name) = &out[at];
+        let next = passed_to(env, symbol, name);
+        for (symbol, def, name) in next {
+            if symbol != entry && !out.iter().any(|(s, _, n)| *s == symbol && *n == name) {
+                out.push((symbol, def, name));
+            }
+        }
+        at += 1;
+    }
+    out
+}
+
+/// The type a function `param` is handed on to declares for it.
+fn declared_by_callee(
+    env: &dyn SimEnv,
+    users: &[(String, &StmtFunctionDef, String)],
+) -> Option<String> {
+    users.iter().find_map(|(symbol, def, name)| {
+        let mut all = def.parameters.iter_non_variadic_params();
+        let p = all.find(|p| p.parameter.name.id.as_str() == name)?;
+        let module = env.module_of(symbol).unwrap_or_default();
+        telling(annotation_type(
+            env,
+            module,
+            p.parameter.annotation.as_deref(),
+        ))
+    })
 }
 
 /// The functions of the analyzed code `function` passes the expression
@@ -2575,7 +2619,15 @@ fn passed_to<'e>(
             continue;
         }
         if let Some((def, _, _)) = env.function(&target.function) {
-            out.push((target.function.clone(), def, target.label.clone()));
+            // `*args` holds it among others.
+            let all = &def.parameters;
+            let gathers = [&all.vararg, &all.kwarg];
+            let one = |p: &&Option<Box<ast::Parameter>>| {
+                (p.as_ref()).is_none_or(|p| p.name.id.as_str() != target.label)
+            };
+            if gathers.iter().all(one) {
+                out.push((target.function.clone(), def, target.label.clone()));
+            }
         }
     }
     out
@@ -3079,6 +3131,65 @@ fn dict_shapes(
     unique
 }
 
+/// `min(a, b)` and `max(a, b)`, which compare their arguments; with one
+/// argument they iterate it.
+fn compares_arguments(c: &ast::ExprCall) -> bool {
+    matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "min" | "max"))
+        && c.arguments.args.len() > 1
+}
+
+/// The parts of `a + b + c`.
+fn addends<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::BinOp(b) if b.op == Operator::Add => {
+            addends(&b.left, out);
+            addends(&b.right, out);
+        }
+        _ => out.push(e),
+    }
+}
+
+/// Whether the code shows that the value is a text (`f"{x}"`, `str(x)`,
+/// `", ".join(xs)`, `"%s" % x`).
+fn is_text(e: &Expr) -> bool {
+    match e {
+        Expr::StringLiteral(_) | Expr::FString(_) => true,
+        Expr::Call(c) => match c.func.as_ref() {
+            Expr::Name(n) => matches!(n.id.as_str(), "str" | "repr" | "chr" | "hex" | "bin"),
+            Expr::Attribute(a) => matches!(a.attr.as_str(), "join" | "format") && is_text(&a.value),
+            _ => false,
+        },
+        Expr::BinOp(b) => match b.op {
+            Operator::Add => is_text(&b.left) || is_text(&b.right),
+            Operator::Mod => matches!(b.left.as_ref(), Expr::StringLiteral(_)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether the code shows that the value is a number (`2`, `len(xs)`,
+/// `int(x)`, `n - 1`).
+fn is_number(e: &Expr) -> bool {
+    match e {
+        Expr::NumberLiteral(_) => true,
+        Expr::UnaryOp(u) => {
+            matches!(u.op, ast::UnaryOp::USub | ast::UnaryOp::UAdd) && is_number(&u.operand)
+        }
+        Expr::Call(c) => {
+            matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "len" | "int" | "float" | "round" | "abs" | "ord"))
+        }
+        Expr::BinOp(b) => match b.op {
+            Operator::Sub | Operator::Pow | Operator::FloorDiv => {
+                is_number(&b.left) || is_number(&b.right)
+            }
+            Operator::Add | Operator::Mult => is_number(&b.left) && is_number(&b.right),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// The `for` clauses of a comprehension.
 fn comprehensions(e: &Expr) -> &[ast::Comprehension] {
     match e {
@@ -3190,9 +3301,19 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                     }
                     // `len(p)`, `sorted(p)`, `list(p)`, `sum(p)`: a container.
                     if matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "len" | "sorted" | "list" | "tuple" | "sum" | "min" | "max" | "enumerate" | "reversed" | "set" | "any" | "all"))
+                        && !compares_arguments(c)
                         && c.arguments.args.first().is_some_and(&is_param)
                     {
                         self.list += 1;
+                    }
+                    // `min(p, 10)`, `max(low, p)`: compared, a number unless
+                    // the other one is a text.
+                    if compares_arguments(c) && c.arguments.args.iter().any(&is_param) {
+                        if (c.arguments.args.iter()).any(|a| matches!(a, Expr::StringLiteral(_))) {
+                            self.str_ += 1;
+                        } else {
+                            self.num += 1;
+                        }
                     }
                     // `zip(p, q)`, `map(f, p)`, `filter(f, p)`: iterated.
                     if matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "zip" | "map" | "filter" | "iter"))
@@ -3208,6 +3329,23 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                     {
                         self.list += 2;
                     }
+                    // `getattr(x, p)`, `os.getenv(p)`, `import_module(p)`,
+                    // `ord(p)`: a text.
+                    let given = |at: usize| c.arguments.args.get(at).is_some_and(&is_param);
+                    let text = match c.func.as_ref() {
+                        Expr::Name(n) => match n.id.as_str() {
+                            "getattr" | "hasattr" | "setattr" | "delattr" => given(1),
+                            "ord" | "__import__" | "import_module" => given(0),
+                            _ => false,
+                        },
+                        Expr::Attribute(a) => match (a.value.as_ref(), a.attr.as_str()) {
+                            (Expr::Name(m), "getenv") => m.id == "os" && given(0),
+                            (Expr::Name(m), "import_module") => m.id == "importlib" && given(0),
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    self.str_ += 2 * u32::from(text);
                     // `f(**p)`: a mapping.
                     if c.arguments
                         .keywords
@@ -3314,10 +3452,19 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                 }
                 Expr::Compare(c) => {
                     let operands: Vec<&Expr> = c.operands.iter().collect();
-                    if operands.iter().any(|e| is_param(e))
-                        && operands.iter().any(|e| matches!(e, Expr::StringLiteral(_)))
-                    {
+                    if operands.iter().any(|e| is_param(e)) && operands.iter().any(|e| is_text(e)) {
                         self.str_ += 1;
+                    }
+                    // `p in ("a", "b")`: one of the items.
+                    if let [ast::CmpOp::In | ast::CmpOp::NotIn] = c.ops.as_ref()
+                        && is_param(operands[0])
+                        && let Expr::Tuple(ast::ExprTuple { elts, .. })
+                        | Expr::List(ast::ExprList { elts, .. })
+                        | Expr::Set(ast::ExprSet { elts, .. }) = operands[1]
+                        && !elts.is_empty()
+                    {
+                        self.str_ += u32::from(elts.iter().all(is_text));
+                        self.num += u32::from(elts.iter().all(is_number));
                     }
                     if operands.iter().any(|e| is_param(e))
                         && operands.iter().any(|e| matches!(e, Expr::BytesLiteral(_)))
@@ -3336,7 +3483,7 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                             )
                         )
                         && operands.iter().any(|e| is_param(e))
-                        && operands.iter().any(|e| matches!(e, Expr::NumberLiteral(_)))
+                        && operands.iter().any(|e| is_number(e))
                     {
                         self.num += 1;
                     }
@@ -3360,11 +3507,10 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                             | Operator::Sub
                             | Operator::Div
                             | Operator::FloorDiv
+                            | Operator::Mod
                             | Operator::Add
-                    ) && ((is_param(&b.left)
-                        && matches!(b.right.as_ref(), Expr::NumberLiteral(_)))
-                        || (is_param(&b.right)
-                            && matches!(b.left.as_ref(), Expr::NumberLiteral(_)))) =>
+                    ) && ((is_param(&b.left) && is_number(&b.right))
+                        || (is_param(&b.right) && is_number(&b.left))) =>
                 {
                     self.num += 2;
                 }
@@ -3374,21 +3520,17 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                 {
                     self.num += 1;
                 }
-                // `p + "..."`, `"..." + p`: a str.
-                Expr::BinOp(b)
-                    if b.op == Operator::Add
-                        && ((is_param(&b.left)
-                            && matches!(
-                                b.right.as_ref(),
-                                Expr::StringLiteral(_) | Expr::FString(_)
-                            ))
-                            || (is_param(&b.right)
-                                && matches!(
-                                    b.left.as_ref(),
-                                    Expr::StringLiteral(_) | Expr::FString(_)
-                                ))) =>
-                {
-                    self.str_ += 1;
+                // `p + "..."`, `a + "-" + p`: a str.
+                Expr::BinOp(b) if b.op == Operator::Add => {
+                    let mut parts = Vec::new();
+                    addends(expr, &mut parts);
+                    if parts.iter().any(|e| is_param(e)) {
+                        self.str_ += u32::from(parts.iter().any(|e| is_text(e)));
+                    }
+                    for e in parts {
+                        self.visit_expr(e);
+                    }
+                    return;
                 }
                 _ => {}
             }
@@ -3433,6 +3575,13 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                 self.visit_body(&t.orelse);
                 self.visit_body(&t.finalbody);
                 return;
+            }
+            // `p += 1`, `p += "."`.
+            if let Stmt::AugAssign(a) = stmt
+                && matches!(a.target.as_ref(), Expr::Name(n) if n.id.as_str() == self.param)
+            {
+                self.num += 2 * u32::from(is_number(&a.value));
+                self.str_ += u32::from(a.op == Operator::Add && is_text(&a.value));
             }
             // `a, b = p`: unpacked.
             if let Stmt::Assign(a) = stmt
@@ -3637,6 +3786,7 @@ fn explore_unguarded(
         untyped_as_objects: false,
         unfinished: false,
         receiver: None,
+        keys: None,
     };
     SPENT.with(|s| s.set(0));
     // A method of a base class that only a subclass gives changed code to.
@@ -3839,6 +3989,7 @@ fn call_returned_functions(
                 untyped_as_objects: false,
                 unfinished: false,
                 receiver: None,
+                keys: None,
             };
             let explored = explore_rounds(before, after, &function, &nested)?;
             if explored.skipped.is_some() || explored.cases.is_empty() {
@@ -3921,6 +4072,8 @@ fn explore_rounds(
         &mut found,
         &mut held,
     )?;
+    // Keys of containers the inputs were looked up in without success.
+    let mut missed = lookups::last();
     // The cases of the rounds replaced or left behind, for `carry_changed`.
     let mut left: Vec<ExploreCase> = Vec::new();
     // Code that turns away most of the values made up for it (a constructor
@@ -3955,6 +4108,7 @@ fn explore_rounds(
         {
             left.extend(best.cases.iter().cloned());
             made_up = Some(std::mem::replace(&mut best, next));
+            missed = lookups::last();
             (found, held) = (names, next_held);
             &retyped
         } else {
@@ -3991,10 +4145,67 @@ fn explore_rounds(
         )?;
         if next.skipped.is_none() && !next.cases.is_empty() && !never_built(&next) {
             never_ran = Some(std::mem::replace(&mut best, next));
+            missed = lookups::last();
             (found, held) = (names, next_held);
             &went_on
         } else {
             options
+        }
+    } else {
+        options
+    };
+    // Inputs that were in none of the containers the code looks them up in
+    // (`KeyError` for each made-up name of a handler): the same round with
+    // the keys that are there, once more for those looked up after that.
+    let mut keys = [missed, BTreeMap::new()];
+    let (first_keys, more_keys) = keys.split_at_mut(1);
+    let known = ExploreOptions {
+        keys: Some(&first_keys[0]),
+        ..*options
+    };
+    let mut try_keys = |options: &ExploreOptions<'_>| -> Result<bool> {
+        if best.skipped.is_some()
+            || options.keys.is_none_or(BTreeMap::is_empty)
+            || past_deadline()
+            || past_round_deadline()
+        {
+            return Ok(false);
+        }
+        let (mut names, mut next_held) = (Vec::new(), Vec::new());
+        let next = explore_round(
+            before,
+            after,
+            entry,
+            options,
+            &extra,
+            &[],
+            &mut names,
+            &mut next_held,
+        )?;
+        if next.skipped.is_some() || next.cases.is_empty() {
+            return Ok(false);
+        }
+        left.extend(std::mem::replace(&mut best, next).cases);
+        (found, held) = (names, next_held);
+        Ok(true)
+    };
+    let more;
+    let options = if try_keys(&known)? {
+        more_keys[0] = lookups::last();
+        let again = !more_keys[0].is_empty();
+        for (name, keys) in &first_keys[0] {
+            more_keys[0]
+                .entry(name.clone())
+                .or_insert_with(|| keys.clone());
+        }
+        more = ExploreOptions {
+            keys: Some(&more_keys[0]),
+            ..*options
+        };
+        if again && try_keys(&more)? {
+            &more
+        } else {
+            &known
         }
     } else {
         options
@@ -4278,22 +4489,38 @@ fn explore_rounds(
             )?;
         }
     }
+    // The same with a constructor that fails only once its questions are
+    // answered: all over with what it could compute.
+    if never_ran.is_none()
+        && best.skipped.is_none()
+        && !options.unfinished
+        && never_built(&best)
+        && !past_deadline()
+        && !past_round_deadline()
+    {
+        let spent = SPENT.with(|s| s.replace(0));
+        let went_on = ExploreOptions {
+            unfinished: true,
+            keys: None,
+            ..*options
+        };
+        let mut next = explore_rounds(before, after, entry, &went_on)?;
+        SPENT.with(|s| s.set(s.get() + spent));
+        if next.skipped.is_none() && !nothing_settled(&next) && !never_built(&next) {
+            let why = best.cases.iter().find_map(|c| build_failure(&c.before));
+            next.notes.push(never_built_note(why.as_deref(), WENT_ON));
+            return Ok(next);
+        }
+    }
     if let Some(mut first) = never_ran {
         let why = first.cases.iter().find_map(|c| build_failure(&c.before));
-        let note = |then: &str| {
-            format!(
-                "the constructor fails on every value made up for it ({}): {then}",
-                why.as_deref().unwrap_or("an error")
-            )
-        };
+        let note = |then: &str| never_built_note(why.as_deref(), then);
         if nothing_settled(&best) {
             first.notes.push(note("the function itself was not run"));
             first.ran.clear();
             return Ok(first);
         }
-        best.notes.push(note(
-            "the object is what the rest of the constructor makes, and the attributes it could not compute are values from outside",
-        ));
+        best.notes.push(note(WENT_ON));
     }
     // Nothing is settled with objects either: that the code does not take
     // the other values is at least what both versions do.
@@ -4434,6 +4661,17 @@ fn build_failure(r: &CaseResult) -> Option<String> {
     let rest = r.reason.as_deref()?.strip_prefix("input '")?;
     let (_, why) = rest.split_once("' cannot be built in this version (")?;
     Some(why.strip_suffix(')').unwrap_or(why).to_owned())
+}
+
+/// What the object is when its constructor went on after errors.
+const WENT_ON: &str = "the object is what the rest of the constructor makes, and the attributes it could not compute are values from outside";
+
+/// The note on a constructor that fails on all values, for the reason `why`.
+fn never_built_note(why: Option<&str>, then: &str) -> String {
+    format!(
+        "the constructor fails on every value made up for it ({}): {then}",
+        why.unwrap_or("an error")
+    )
 }
 
 /// Whether neither version could build an input of any case.
@@ -5364,6 +5602,8 @@ struct ExploreOptions<'a> {
     /// The class of `self`, when not the method's own (see
     /// `ChangedMembers::subclass_running`).
     receiver: Option<&'a str>,
+    /// Keys to try first for some inputs (see `lookups`).
+    keys: Option<&'a BTreeMap<String, Vec<Value>>>,
 }
 
 fn accepts_new_input(annotation: Option<&str>, value: &Value) -> bool {
@@ -5519,6 +5759,7 @@ fn explore_round(
         unfinished,
         trial,
         receiver,
+        keys,
     } = options;
     let skipped = |reason: String| Exploration::skipped(entry, reason);
     // A method gets `self` from its class's constructor.
@@ -5650,6 +5891,7 @@ fn explore_round(
         special: Vec::new(),
         built: changed.map_or_else(Default::default, |c| c.built.clone()),
         unfinished,
+        sided: Vec::new(),
     };
     let mut clocks: BTreeSet<String> = BTreeSet::new();
     let mut functions: BTreeSet<String> = BTreeSet::new();
@@ -5665,7 +5907,7 @@ fn explore_round(
                 lits.visit_body(&def.body);
                 let mut own = Literals::default();
                 own.visit_body(&def.body);
-                compared[side].extend(own.strs.drain(..own.compared));
+                compared[side].extend(own.strs.iter().take(own.compared).cloned());
                 if let Some(Stmt::Expr(e)) = def.body.first()
                     && let Expr::StringLiteral(doc) = e.value.as_ref()
                 {
@@ -5749,6 +5991,7 @@ fn explore_round(
         .take(MAX_VALUES_PER_STUB - 2)
         .map(|s| Value::str(s))
         .collect();
+    lits.sided = sided::values([before, after], entry, options.changed);
     if parses_urls {
         lits.add_urls(&documented_urls);
     }
@@ -5959,6 +6202,11 @@ fn explore_round(
     // Parameter, label, attribute dimensions, and for `=None` parameters
     // the dimension choosing between None and the object.
     let mut synthesized: Vec<Synthesized> = Vec::new();
+    let own_class = |t: &str| -> Option<String> {
+        let t = t.strip_prefix("optional:").unwrap_or(t);
+        let class = t.strip_prefix("object:");
+        class.or(t.strip_prefix("record:")).map(str::to_owned)
+    };
     for (name, ty, default) in &params {
         let place = entry_defs.first().and_then(|d| {
             let p = &d.parameters;
@@ -5981,6 +6229,70 @@ fn explore_round(
             dims.push((name.clone(), "input", values));
             continue;
         }
+        // Reads in the entry, then in callees it passes the parameter to.
+        let mut users: Vec<(&StmtFunctionDef, String)> =
+            entry_defs.iter().map(|d| (*d, name.clone())).collect();
+        let mut declared = None;
+        for env in [after, before] {
+            let given = forwarded_to(env, entry, name);
+            if ty.is_none() && declared.is_none() {
+                declared = declared_by_callee(env, &given)
+                    .filter(|t| candidates(Some(t.as_str()), &lits, 1, &[after, before]).is_some());
+            }
+            users.extend(given.into_iter().map(|(_, def, name)| (def, name)));
+        }
+        // What the code does with it tells more than `text: str`.
+        if declared.as_deref().is_some_and(|t| own_class(t).is_none())
+            && users.iter().any(|(d, p)| object_use(d, p).is_object())
+        {
+            declared = None;
+        }
+        // A class whose objects lack what is read from them: the classes
+        // derived from it that have it.
+        if let Some(tag) = ty.as_deref().or(declared.as_deref())
+            && let Some(class) = own_class(tag)
+            && candidates(Some(tag), &lits, 1, &[after, before]).is_some()
+        {
+            let mut reads: Vec<String> = Vec::new();
+            for a in (users.iter()).flat_map(|(d, p)| attribute_reads(d, p).unwrap_or_default()) {
+                if !reads.contains(&a) {
+                    reads.push(a);
+                }
+            }
+            let derived = objects::derived_with(&class, &reads, &[after, before]);
+            let mut per: Vec<Vec<Value>> = Vec::new();
+            for c in &derived {
+                let plain = after
+                    .enums()
+                    .module_record(c)
+                    .is_some_and(|r| r.kind == RecordKind::Plain);
+                if plain {
+                    std::sync::Arc::make_mut(&mut lits.built).insert(c.clone());
+                }
+                let tag = format!("{}:{c}", if plain { "object" } else { "record" });
+                let some = candidates(Some(&tag), &lits, MAX_VALUES_PER_INPUT, &[after, before]);
+                per.extend(some.filter(|v| !v.is_empty()));
+            }
+            let mut values = Vec::new();
+            for i in 0..MAX_VALUES_PER_INPUT {
+                for v in per.iter().filter_map(|v| v.get(i)) {
+                    push(&mut values, v.clone());
+                }
+            }
+            if !values.is_empty() {
+                values.truncate(MAX_VALUES_PER_INPUT);
+                let none = |t: &String| t.starts_with("optional:");
+                if matches!(default, Some(Value::None)) || ty.as_ref().is_some_and(none) {
+                    values.insert(1, Value::None);
+                }
+                dims.push((name.clone(), "input", values));
+                continue;
+            }
+            let lacks = |a: &String| !objects::has_attribute(after, &class, a);
+            if ty.is_none() && reads.iter().any(lacks) {
+                declared = None;
+            }
+        }
         if default.is_none()
             && let Some(class) = ty.as_deref().and_then(|t| t.strip_prefix("record:"))
             && let Some((def, per)) = record_fields(class, &lits, &[after, before])
@@ -5993,12 +6305,7 @@ fn explore_round(
             groups.push((name.clone(), class.to_owned(), def, idx));
             continue;
         }
-        // Reads in the entry, then in callees it passes the parameter to.
-        let mut users: Vec<(&StmtFunctionDef, String)> =
-            entry_defs.iter().map(|d| (*d, name.clone())).collect();
-        for env in [after, before] {
-            users.extend(forwarded_to(env, entry, name));
-        }
+        let ty = &ty.clone().or(declared);
         // One whose methods are called needs what they read.
         if let Some(class) = ty.as_deref().and_then(|t| {
             let t = t.strip_prefix("optional:").unwrap_or(t);
@@ -6151,6 +6458,21 @@ fn explore_round(
                 generated = Some(all);
             }
         }
+        // `text: str` read as JSON.
+        if let Some(all) = &mut generated
+            && all.iter().any(|v| matches!(v, Value::Str(_)))
+        {
+            let mut texts = json_texts::texts(&users, &lits, &[after, before]);
+            // Without the keys: a text from outside.
+            if !texts.is_empty() && texts.len() <= 2 {
+                texts.insert(0, external_input(name));
+            }
+            for t in texts.into_iter().rev() {
+                all.retain(|v| !v.same(&t));
+                all.insert(0, t);
+            }
+            all.truncate(MAX_VALUES_PER_INPUT);
+        }
         if generated.is_none() && seen.is_empty() {
             // An object of a class Explore cannot build (`request: Request`,
             // `db: AsyncSession`, `path: Path`, `x: ndarray`): a value from
@@ -6268,6 +6590,15 @@ fn explore_round(
         }
         values.truncate(MAX_VALUES_PER_INPUT);
         dims.push((name.clone(), "input", values));
+    }
+    for (name, kind, values) in &mut dims {
+        let more = keys.filter(|_| matches!(*kind, "input" | "field"));
+        if let Some(more) = more.and_then(|k| k.get(name)) {
+            values.retain(|v| !more.iter().any(|k| k.same(v)));
+            // None of the made-up ones is a key: two of them are enough.
+            values.truncate(2);
+            values.splice(0..0, more.iter().cloned());
+        }
     }
     // The same code gives the same results on any input: nothing to compare.
     if let Some(changed) = changed
@@ -6662,6 +6993,7 @@ fn explore_round(
     let mut ran: Vec<RanCase> = Vec::new();
     // The cases this round answered itself, and those it had no time for.
     let (mut answered, mut left_out) = (0, 0);
+    let mut looked_up = lookups::LookedUp::default();
     for (k, idx) in vectors.take(max_cases.max(1)).enumerate() {
         if let Some(last) = answer_rest {
             // Runs that answer their questions go further, and take longer
@@ -6927,6 +7259,7 @@ fn explore_round(
                 k as u64,
             )?;
         }
+        looked_up.note(&dims, &idx, [&run.before, &run.after]);
         // Counted once per case: the names that hold up the most cases
         // are tried first.
         let mut names: BTreeMap<&String, bool> = BTreeMap::new();
@@ -7559,6 +7892,7 @@ fn explore_round(
             break;
         }
     }
+    looked_up.keep(&dims, &params);
     if left_out > 0 {
         notes.push(format!(
             "{left_out} case(s) left out: the time for this function was up before the questions they ask about outside values were answered"
@@ -8468,6 +8802,7 @@ mod tests {
             steps: 0,
             questions: Vec::new(),
             made_answers: Vec::new(),
+            lookups: Vec::new(),
             facts: Vec::new(),
             known_conditions: Vec::new(),
             built_conditions: 0,
@@ -8510,6 +8845,7 @@ mod tests {
             steps: 0,
             questions: Vec::new(),
             made_answers: Vec::new(),
+            lookups: Vec::new(),
             facts: Vec::new(),
             known_conditions: Vec::new(),
             built_conditions: 0,
@@ -8650,6 +8986,7 @@ mod tests {
             special: Vec::new(),
             built: Default::default(),
             unfinished: false,
+            sided: Vec::new(),
         };
         let check = |tag: &str, ty: &str| {
             let values = candidates(Some(tag), &lits, 6, &[]).unwrap_or_else(|| panic!("{tag}"));
@@ -8702,6 +9039,7 @@ mod tests {
             special: Vec::new(),
             built: Default::default(),
             unfinished: false,
+            sided: Vec::new(),
         };
         let ints = candidates(Some("int"), &lits, 10, &[]).unwrap();
         for v in [9, 10, 11, 500, 501] {

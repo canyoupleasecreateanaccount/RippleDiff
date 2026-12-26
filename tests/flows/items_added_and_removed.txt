@@ -1621,3 +1621,28 @@ def spawn():
     put(row, {'a': made})
     fill(row)
     return made[-1]['v']
+
+=== items method under another name: shown
+ROWS = {'k': {'v': 0}}
+pairs = ROWS.items
+
+
+def shown():
+    return ROWS['k']['v']
+
+
+def main():
+    for name, row in pairs():
+        row['v'] = predict(1)
+
+=== an item of the pairs: shown
+ROWS = {'k': {'v': 0}}
+pairs = ROWS.items
+
+
+def shown():
+    return ROWS['k']['v']
+
+
+def main():
+    list(pairs())[0][1]['v'] = predict(1)

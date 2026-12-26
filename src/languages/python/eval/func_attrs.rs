@@ -69,6 +69,11 @@ const PYTHON_ONLY: &[&str] = &[
 /// The class of `f.__code__`.
 const CODE: &str = "types.CodeType";
 
+/// Whether `d` is `@abstractmethod`.
+pub(super) fn marks_abstract(d: &ruff_python_ast::Decorator) -> bool {
+    dotted(&d.expression).is_some_and(|p| p.last() == Some(&"abstractmethod"))
+}
+
 impl<'s> Interp<'s> {
     /// Whether `fv` is a function of a module or a method of a class of one:
     /// one object for the whole run.
@@ -250,7 +255,18 @@ impl<'s> Interp<'s> {
             // `len.calls`, not `os.path.join.calls`, which is no builtin.
             let own = matches!(name, "__objclass__" | "__self__" | "__text_signature__");
             let known = own || every && !PYTHON_ONLY.contains(&name);
-            !known && (builtin_function(&f.symbol) || f.symbol.starts_with("<builtin>.object."))
+            // `"".join`.
+            let method = || {
+                f.bound.is_some()
+                    && (f.symbol.strip_prefix("<builtin>."))
+                        .and_then(|s| s.split_once('.'))
+                        .and_then(|(class, _)| super::super::builtin_attrs::instance_attrs(class))
+                        .is_some()
+            };
+            !known
+                && (builtin_function(&f.symbol)
+                    || f.symbol.starts_with("<builtin>.object.")
+                    || method())
         } else {
             !every && kept && self.surely_lacks(f, name)
         };
@@ -261,7 +277,10 @@ impl<'s> Interp<'s> {
             "__qualname__" | "__doc__" => {
                 format!("{name} of this function is outside the simulation subset")
             }
-            _ => format!("attribute .{name} of a function is outside the simulation subset"),
+            _ => format!(
+                "attribute .{name} of the function {} is outside the simulation subset",
+                f.symbol
+            ),
         })))
     }
 
@@ -346,8 +365,11 @@ impl<'s> Interp<'s> {
             return true;
         }
         let index = self.snap.enums();
-        // One a decorator just got: what the others set is on it.
-        let new = self.decorating.contains(&f.symbol);
+        // One a decorator just got, or one of a class body that just ran:
+        // what the others set is on it.
+        let owner = f.symbol.rsplit_once('.').map(|(class, _)| class);
+        let new = self.decorating.contains(&f.symbol)
+            || (self.making.iter()).any(|m| Some(m.class.as_str()) == owner);
         let set_later = || {
             self.of_module_or_class(&f.symbol)
                 && f.lambda.is_none()
@@ -377,6 +399,14 @@ impl<'s> Interp<'s> {
                     };
                     let full = dotted(head).and_then(|p| index.resolve(module, &p));
                     full.is_none_or(|full| {
+                        // These add a few of their own to those of the
+                        // function.
+                        if matches!(full.as_str(), "functools.cache" | "functools.lru_cache") {
+                            return matches!(
+                                name,
+                                "cache_info" | "cache_clear" | "cache_parameters"
+                            ) || name.starts_with("__");
+                        }
                         let only_dunders = full.starts_with("typing.") || full.starts_with("abc.");
                         (is_identity_decorator(&full) && !(only_dunders && !name.starts_with("__")))
                             || self.registers_and_returns(&full)
@@ -493,13 +523,48 @@ impl<'s> Interp<'s> {
         })
     }
 
-    fn is_abstract(&self, f: &FuncVal) -> bool {
+    pub(super) fn is_abstract(&self, f: &FuncVal) -> bool {
         self.snap.function(&f.symbol).is_some_and(|(def, _, _)| {
-            f.lambda.is_none()
-                && def.decorator_list.iter().any(|d| {
-                    dotted(&d.expression).is_some_and(|p| p.last() == Some(&"abstractmethod"))
-                })
+            f.lambda.is_none() && def.decorator_list.iter().any(marks_abstract)
         })
+    }
+
+    /// Whether the outside value `o` surely lacks `name`, a mark the analyzed
+    /// code puts on functions: outside code made it of functions without the
+    /// mark, or a class body that is being read holds it.
+    pub(super) fn lacks_mark(
+        &mut self,
+        o: &super::value::Object,
+        name: &str,
+        depth: usize,
+    ) -> R<bool> {
+        let marks = &self.snap.enums().marks;
+        if name != "__isabstractmethod__" && !marks.contains(name)
+            || o.get(name).is_some()
+            || o.unknown_reason(name).is_some()
+        {
+            return Ok(false);
+        }
+        let given = match super::value::opaque_args(o) {
+            Some(Value::Tuple(args)) => args.to_vec(),
+            _ => Vec::new(),
+        };
+        let functions: Vec<&Value> = given
+            .iter()
+            .filter(|v| matches!(v, Value::Func(_)))
+            .collect();
+        if functions.is_empty() && self.making.is_empty() {
+            return Ok(false);
+        }
+        for f in functions {
+            match self.get_attribute(f, name, depth) {
+                Ok(None) => {}
+                Err(super::Abort::Raise { exc, .. }) if exc == "AttributeError" => {}
+                Err(stop @ super::Abort::Budget(_)) => return Err(stop),
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     fn annotated(&self, f: &FuncVal) -> bool {
@@ -609,6 +674,15 @@ fn builtin_function(symbol: &str) -> bool {
 pub(super) fn looked_in(v: &Value) -> &str {
     match v.type_name() {
         "method" => "function",
+        "defaultdict" => "collections.defaultdict",
+        "OrderedDict" => "collections.OrderedDict",
+        "deque" => "collections.deque",
+        "Decimal" => "decimal.Decimal",
+        "date" => "datetime.date",
+        "datetime" => "datetime.datetime",
+        "timedelta" => "datetime.timedelta",
+        "Pattern" => "re.Pattern",
+        "Match" => "re.Match",
         t => t,
     }
 }

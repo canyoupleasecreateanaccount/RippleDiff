@@ -263,7 +263,10 @@ fn field<'a>(expr: &'a Expr, receiver: &str) -> Option<&'a str> {
         .then(|| attr.attr.id.as_str())
 }
 
-fn field_accesses(def: &StmtFunctionDef, context: ExprContext) -> Option<BTreeMap<String, usize>> {
+pub(super) fn field_accesses(
+    def: &StmtFunctionDef,
+    context: ExprContext,
+) -> Option<BTreeMap<String, usize>> {
     let mut accesses = FieldAccesses {
         receiver: receiver_name(def)?,
         context,

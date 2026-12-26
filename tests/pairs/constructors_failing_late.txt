@@ -1,0 +1,79 @@
+A constructor that fails on every value only once questions about outside values are
+answered: the object is what the rest of it makes, for `self` and for parameters.
+=== base m.py
+import json
+import os
+
+
+class Reader:
+    def __init__(self, path: str, strict=False):
+        self.strict = strict
+        self.names = []
+        region = os.environ.get("REGION") or json.load(open(path))["region"]
+        if not region.isascii():
+            raise ValueError("bad region")
+        self.data = decode(region)
+        self.limit = 5
+
+    def many(self, n: int):
+        return n > self.limit
+
+    def add(self, n: int):
+        self.names.append(n)
+
+
+def decode(region):
+    raise RuntimeError(f"unknown region {region}")
+
+
+def show(reader: Reader, n: int):
+    if reader.many(n):
+        return "many"
+    return "few"
+
+
+def keep(reader: Reader, n: int):
+    reader.add(n)
+    return len(reader.names)
+
+=== head m.py
+import json
+import os
+
+
+class Reader:
+    def __init__(self, path: str, strict=False):
+        self.strict = strict
+        self.names = []
+        region = os.environ.get("REGION") or json.load(open(path))["region"]
+        if not region.isascii():
+            raise ValueError("bad region")
+        self.data = decode(region)
+        self.limit = 5
+
+    def many(self, n: int):
+        return n >= self.limit
+
+    def add(self, n: int):
+        self.names.append(n + 1)
+
+
+def decode(region):
+    raise RuntimeError(f"unknown region {region}")
+
+
+def show(reader: Reader, n: int):
+    if reader.many(n):
+        return "many"
+    return "few"
+
+
+def keep(reader: Reader, n: int):
+    reader.add(n)
+    return len(reader.names)
+
+=== expect
+m.Reader.add: output_changed
+m.Reader.many: same output_changed
+m.keep: output_changed
+m.show: same output_changed branch_changed

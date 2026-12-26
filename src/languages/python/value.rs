@@ -13,7 +13,7 @@ use num_integer::Integer;
 use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 
 use super::dates::{self, Date, DateTime, TimeDelta};
-use super::decimal::{Dec, DecError, Rounding};
+use super::decimal::{Dec, DecError, Rounding, Special};
 use super::watch::{self, Tracked};
 
 /// How an Enum class compares: a plain `Enum` member equals only itself;
@@ -616,18 +616,27 @@ impl GenState {
 /// Most containers [`poison_all`] marks and [`poisoned_in`] looks at.
 const MAX_POISON_WALK: usize = 50_000;
 
-/// The state each container in `v` and in what it reaches (`v` itself
-/// excluded when it is not one), without reading it: `Err` when it reaches
-/// state that cannot be marked (a generator or a coroutine, which a callee
-/// may advance, a module or a class, whose attributes it may set) or too
-/// much of it.
-fn reached(v: &Value, each: impl FnMut(&Value) -> bool) -> Result<(), ()> {
-    walk_state(v, true, each)
+/// The state that ends [`walk_state`]; other state no container has is
+/// passed over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndsAt {
+    /// What cannot be marked: a generator or a coroutine, which a callee may
+    /// advance, a module or a class, whose attributes it may set.
+    Unmarked,
+    /// A generator or a coroutine, whose variables are not looked at.
+    Frames,
+    Nothing,
 }
 
-/// See [`reached`]; `marked`: whether state that cannot be marked ends the
-/// walk (it is passed over otherwise).
-fn walk_state(v: &Value, marked: bool, mut each: impl FnMut(&Value) -> bool) -> Result<(), ()> {
+/// The state each container in `v` and in what it reaches (`v` itself
+/// excluded when it is not one), without reading it: `Err` when it reaches
+/// state that cannot be marked or too much of it.
+fn reached(v: &Value, each: impl FnMut(&Value) -> bool) -> Result<(), ()> {
+    walk_state(v, EndsAt::Unmarked, each)
+}
+
+/// See [`reached`].
+fn walk_state(v: &Value, ends: EndsAt, mut each: impl FnMut(&Value) -> bool) -> Result<(), ()> {
     let mut seen: HashSet<usize> = HashSet::default();
     let mut stack: Vec<Value> = vec![v.clone()];
     while let Some(v) = stack.pop() {
@@ -637,9 +646,8 @@ fn walk_state(v: &Value, marked: bool, mut each: impl FnMut(&Value) -> bool) -> 
             Value::Object(o) => Some(address(o)),
             Value::Set(items, _) => Some(address(items)),
             Value::Func(f) => Some(address(f)),
-            Value::Gen(_) | Value::Coro(_) | Value::Module(_) | Value::Class(_) if marked => {
-                return Err(());
-            }
+            Value::Gen(_) | Value::Coro(_) if ends != EndsAt::Nothing => return Err(()),
+            Value::Module(_) | Value::Class(_) if ends == EndsAt::Unmarked => return Err(()),
             Value::Tuple(_) | Value::Slice(_) | Value::New(_) => None,
             Value::View(_, d) => Some(address(d)),
             _ => continue,
@@ -738,7 +746,7 @@ pub fn written_since(v: &Value, writes: u64) -> bool {
 /// or an attribute assigned an unknown value.
 pub fn has_unknown_parts(v: &Value) -> bool {
     let mut open = false;
-    let r = walk_state(v, false, |x| {
+    let r = walk_state(v, EndsAt::Nothing, |x| {
         open |= match x {
             Value::List(l) => l.poisoned(),
             Value::Dict(d) => d.poisoned(),
@@ -754,13 +762,15 @@ pub fn has_unknown_parts(v: &Value) -> bool {
 }
 
 /// Why some state `v` holds is not known (see [`poison_all`]), without
-/// reading it.
+/// reading it. That of a class or a module it holds is a state of its own:
+/// a function that may have changed it stops its caller, or leaves the
+/// attribute itself unknown.
 pub fn poisoned_in(v: &Value) -> Option<String> {
     if !watch::any_poisoned() {
         return None;
     }
     let mut why = None;
-    let r = reached(v, |x| {
+    let r = walk_state(v, EndsAt::Frames, |x| {
         let serial = match x {
             Value::List(l) if l.poisoned() => l.serial(),
             Value::Dict(d) if d.poisoned() => d.serial(),
@@ -2042,7 +2052,12 @@ impl Value {
             Value::Func(f) if !f.partial.is_empty() || !f.partial_kwargs.is_empty() => {
                 "functools.partial"
             }
-            Value::Func(f) if f.symbol.starts_with("<builtin>.") => "builtin_function_or_method",
+            Value::Func(f) if f.symbol.starts_with("<builtin>.") => {
+                match f.symbol.strip_prefix("<builtin>.object.") {
+                    Some(name) if f.bound.is_none() => slot_kind(name),
+                    _ => "builtin_function_or_method",
+                }
+            }
             Value::Func(f) if f.bound.is_some() => "method",
             Value::Func(_) => "function",
             Value::New(n) => n.class.rsplit('.').next().unwrap_or(&n.class),
@@ -3384,6 +3399,16 @@ pub const RESULT_OF: &str = "result of: ";
 /// wrote into it.
 const READ_BACK: &str = " (as written)";
 
+/// The class of the method `name` of `object`, read from the class.
+fn slot_kind(name: &str) -> &'static str {
+    match name {
+        "__reduce_ex__" | "__reduce__" | "__getstate__" | "__format__" | "__sizeof__"
+        | "__dir__" => "method_descriptor",
+        "__new__" | "__subclasshook__" | "__init_subclass__" => "builtin_function_or_method",
+        _ => "wrapper_descriptor",
+    }
+}
+
 /// Whether two values, one or both from outside the analyzed code, are
 /// names that stand for different things: classes with different names, and
 /// (`constants`) different constants of one module or class
@@ -3399,6 +3424,31 @@ pub fn distinct_names(a: &Value, b: &Value, constants: bool) -> bool {
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'));
         plain.then(|| label.rsplit_once('.'))?
+    }
+    // `datetime.datetime` and `str`, or a class of the analyzed code: the
+    // classes of the standard library go by one name each.
+    let of_stdlib = |v: &Value| match v {
+        Value::Object(o) => o
+            .class
+            .strip_prefix(EXTERNAL_PREFIX)
+            .is_some_and(super::stdlib_classes::is_class),
+        _ => false,
+    };
+    fn whole(v: &Value) -> Option<&str> {
+        match v {
+            Value::Class(c) => Some(c),
+            Value::Object(o) => o.class.strip_prefix(EXTERNAL_PREFIX),
+            _ => None,
+        }
+    }
+    let last = |n: &str| n.rsplit('.').next().unwrap_or(n).to_owned();
+    if let (Some(x), Some(y)) = (whole(a), whole(b)) {
+        let both = of_stdlib(a) && of_stdlib(b);
+        let one = matches!(a, Value::Class(_)) && of_stdlib(b)
+            || matches!(b, Value::Class(_)) && of_stdlib(a);
+        if both && x != y || one && last(x) != last(y) {
+            return true;
+        }
     }
     let class = |n: &str| {
         n.starts_with(|c: char| c.is_uppercase()) && n.contains(|c: char| c.is_lowercase())
@@ -3958,6 +4008,13 @@ pub fn same_object(a: &Value, b: &Value) -> bool {
         (Value::Object(x), Value::Object(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }
+}
+
+/// Whether a value is or holds an external value named by `text`.
+pub fn holds_text_of(v: &Value, text: &str) -> bool {
+    held_externals(v)
+        .iter()
+        .any(|x| matches!(x, Value::Object(o) if o.class.contains(text)))
 }
 
 /// Whether a value is or holds an external value.
@@ -5843,15 +5900,17 @@ pub fn format_value(v: &Value, spec: &str) -> Flow {
         Err(e) => return e,
     };
     if let Value::Decimal(d) = v {
-        if let Some(digits) = spec.strip_prefix('.').and_then(|s| s.strip_suffix('f'))
-            && let Ok(n) = digits.parse::<usize>()
-            && n <= 50
+        if !spec.is_empty()
+            && let Some(s) = parse_spec(spec)
+            && !s.alt
+            && s.zeros != Some(false)
+            && matches!(s.ty, None | Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%'))
         {
             // Every digit before the point is written out.
             if d.adjusted() > MAX_STR_LEN as i64 {
                 return str_too_long();
             }
-            return Flow::Value(Value::str(&d.format_fixed(n)));
+            return Flow::Value(Value::str(&decimal_text(d, &s)));
         }
         if !spec.is_empty() {
             return unknown(format!(
@@ -5956,6 +6015,9 @@ pub fn format_value(v: &Value, spec: &str) -> Flow {
 struct Spec {
     fill: char,
     align: Option<char>,
+    /// The `0` before the width, and whether it says how to align: not next
+    /// to an alignment.
+    zeros: Option<bool>,
     sign: char,
     alt: bool,
     width: usize,
@@ -5986,7 +6048,9 @@ fn parse_spec(spec: &str) -> Option<Spec> {
         alt = true;
         i += 1;
     }
+    let mut zeros = None;
     if i < chars.len() && chars[i] == '0' {
+        zeros = Some(align.is_none());
         if align.is_none() {
             fill = '0';
             align = Some('=');
@@ -6030,6 +6094,7 @@ fn parse_spec(spec: &str) -> Option<Spec> {
     Some(Spec {
         fill,
         align,
+        zeros,
         sign,
         alt,
         width,
@@ -6050,6 +6115,50 @@ fn group_digits(digits: &str, sep: char, every: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// `format(d, spec)` of a Decimal.
+fn decimal_text(d: &Dec, spec: &Spec) -> String {
+    let sign = match (d.neg, spec.sign) {
+        (true, _) => "-",
+        (false, '+') => "+",
+        (false, ' ') => " ",
+        _ => "",
+    };
+    if d.special.is_some() {
+        let mut body = d.to_sci_string();
+        if d.neg {
+            body.remove(0);
+        }
+        if spec.ty == Some('%') {
+            body.push('%');
+        }
+        // Zeros are for digits.
+        let spec = match spec.zeros {
+            Some(_) => &Spec {
+                fill: ' ',
+                align: None,
+                ..*spec
+            },
+            _ => spec,
+        };
+        return pad(spec, sign, &body, true);
+    }
+    let (mut whole, rest) = d.digits(spec.precision, spec.ty.unwrap_or('G'));
+    if let Some(sep) = spec.grouping {
+        // Zeros that fill the width are grouped too.
+        if spec.zeros.is_some() {
+            let width = |digits: usize| digits + (digits - 1) / 3;
+            let room = spec.width.saturating_sub(sign.len() + rest.len());
+            let mut digits = whole.len();
+            while width(digits) < room {
+                digits += 1;
+            }
+            whole = format!("{whole:0>digits$}");
+        }
+        whole = group_digits(&whole, sep, 3);
+    }
+    pad(spec, sign, &format!("{whole}{rest}"), true)
 }
 
 /// Pad `body` (after `sign`/`prefix`) to the spec's width.
@@ -6292,6 +6401,7 @@ pub fn to_int(v: &Value) -> Flow {
     };
     match v {
         Value::BigInt(_) => Flow::Value(v.clone()),
+        Value::Decimal(d) if d.special.is_some() => not_an_int(d),
         Value::Decimal(d) => match d.to_i64(Rounding::Down) {
             Some(i) => Flow::Value(Value::Int(i)),
             None => unknown("integer overflow beyond i64 (CPython has arbitrary precision)"),
@@ -6365,6 +6475,9 @@ pub fn to_float(v: &Value) -> Flow {
         Err(e) => return e,
     };
     match v {
+        Value::Decimal(d) if d.special == Some(Special::Signaling) => {
+            raise("ValueError", "cannot convert signaling NaN to float")
+        }
         Value::Decimal(d) => Flow::Value(Value::Float(d.to_f64())),
         Value::Float(f) => Flow::Value(Value::Float(*f)),
         Value::BigInt(b) => match b.to_f64() {
@@ -6484,6 +6597,7 @@ pub fn round_value(v: &Value, ndigits: Option<&Value>) -> Flow {
     match (v, nd) {
         (Value::BigInt(_), None) => Flow::Value(v.clone()),
         (Value::BigInt(_), Some(n)) if n >= 0 => Flow::Value(v.clone()),
+        (Value::Decimal(d), None) if d.special.is_some() => not_an_int(d),
         (Value::Decimal(d), None) => match d.to_i64(Rounding::HalfEven) {
             Some(i) => Flow::Value(Value::Int(i)),
             None => unknown("integer overflow beyond i64 (CPython has arbitrary precision)"),
@@ -7238,9 +7352,9 @@ pub fn set_order_used() -> bool {
 }
 
 /// What a module computes at import is kept for the whole run and named by
-/// its code: no order is taken for it.
-pub fn pause_set_order(paused: bool) {
-    SET_ORDER.with(|s| s.set(SetOrder { paused, ..s.get() }));
+/// its code: no order is taken for it. Gives whether that was so before.
+pub fn pause_set_order(paused: bool) -> bool {
+    SET_ORDER.with(|s| s.replace(SetOrder { paused, ..s.get() }).paused)
 }
 
 /// The items of a set in the order `for x in s` visits them.
@@ -8019,8 +8133,16 @@ pub fn dec_flow(r: Result<Dec, DecError>) -> Flow {
     }
 }
 
+/// `int()` of a Decimal without digits.
+fn not_an_int(d: &Dec) -> Flow {
+    match d.is_nan() {
+        true => raise("ValueError", "cannot convert NaN to integer"),
+        false => raise("OverflowError", "cannot convert Infinity to integer"),
+    }
+}
+
 /// An int or Decimal as a Decimal (`None` for other values).
-fn as_dec(v: &Value) -> Option<Dec> {
+pub fn as_dec(v: &Value) -> Option<Dec> {
     match v {
         Value::Decimal(d) => Some((**d).clone()),
         Value::Int(_) | Value::Bool(_) => as_int(v).map(Dec::from_i64),
@@ -8030,6 +8152,7 @@ fn as_dec(v: &Value) -> Option<Dec> {
                 neg,
                 coef: b.magnitude().clone(),
                 exp: 0,
+                special: None,
             })
         }
         _ => None,
@@ -8199,9 +8322,6 @@ fn special_compare(op: CmpOp, a: &Value, b: &Value) -> Option<Flow> {
         (Value::Decimal(_), _) | (_, Value::Decimal(_)) => {
             let conv = |v: &Value| -> Option<Result<Dec, Flow>> {
                 match v {
-                    Value::Float(f) if f.is_nan() => Some(Err(unknown(
-                        "comparing Decimal with nan is outside the subset",
-                    ))),
                     Value::Float(f) => Some(
                         Dec::from_f64(*f).map_err(|_| unknown("float outside the Decimal model")),
                     ),
@@ -8209,6 +8329,13 @@ fn special_compare(op: CmpOp, a: &Value, b: &Value) -> Option<Flow> {
                 }
             };
             match (conv(a), conv(b)) {
+                // Only `==` and `!=` take NaN, and no signaling one.
+                (Some(Ok(x)), Some(Ok(y))) if x.is_nan() || y.is_nan() => {
+                    match Dec::nan_of(&[&x, &y]) {
+                        Some(Ok(_)) if !ordering => result(false),
+                        _ => raise("InvalidOperation", "[<class 'decimal.InvalidOperation'>]"),
+                    }
+                }
                 (Some(Ok(x)), Some(Ok(y))) => by(x.cmp_value(&y)),
                 (Some(Err(e)), _) | (_, Some(Err(e))) => e,
                 _ if ordering => compare_objects_unsupported(op, a, b),

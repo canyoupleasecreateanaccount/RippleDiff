@@ -340,6 +340,8 @@ fn readonly_stdlib(full: &str) -> bool {
         "time.time",
         "time.monotonic",
         "time.perf_counter",
+        "inspect.getmro",
+        "inspect.isabstract",
         "inspect.isclass",
         "inspect.isfunction",
         "inspect.ismethod",

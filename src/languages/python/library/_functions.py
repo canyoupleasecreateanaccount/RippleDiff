@@ -18,6 +18,20 @@ class property:
         self.fset = fset
         self.fdel = fdel
         self._name = getattr(fget, "__name__", None)
+        if doc is None and fget is not None:
+            doc = fget.__doc__
+        self.__doc__ = doc
+
+    @property
+    def __name__(self):
+        if self._name is None:
+            raise AttributeError("'property' object has no attribute '__name__'")
+        return self._name
+
+    @property
+    def __isabstractmethod__(self):
+        marks = (self.fget, self.fset, self.fdel)
+        return any(getattr(f, "__isabstractmethod__", False) for f in marks)
 
     def __set_name__(self, owner, name):
         self._name = name
@@ -57,6 +71,7 @@ class property:
     def _changed(self, fget, fset, fdel):
         made = property(fget, fset, fdel)
         made._name = self._name
+        made.__doc__ = self.__doc__
         return made
 
 
@@ -66,6 +81,10 @@ class staticmethod:
         self.__wrapped__ = function
         if hasattr(function, "__name__"):
             self.__name__ = function.__name__
+
+    @property
+    def __isabstractmethod__(self):
+        return getattr(self.__func__, "__isabstractmethod__", False)
 
     def __get__(self, obj, owner=None):
         return self.__func__
@@ -81,8 +100,41 @@ class classmethod:
         if hasattr(function, "__name__"):
             self.__name__ = function.__name__
 
+    @property
+    def __isabstractmethod__(self):
+        return getattr(self.__func__, "__isabstractmethod__", False)
+
     def __get__(self, obj, owner=None):
         return self.__func__.__get__(type(obj) if owner is None else owner)
+
+
+class cached_property:
+    def __init__(self, func):
+        self.func = func
+        self.attrname = None
+        self.__doc__ = func.__doc__
+        self.__module__ = func.__module__
+
+    def __set_name__(self, owner, name):
+        if self.attrname is None:
+            self.attrname = name
+        elif name != self.attrname:
+            raise TypeError(
+                "Cannot assign the same cached_property to two different names "
+                f"({self.attrname!r} and {name!r})."
+            )
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self
+        if self.attrname is None:
+            raise TypeError(
+                "Cannot use cached_property instance without calling __set_name__ on it."
+            )
+        held = instance.__dict__
+        if self.attrname not in held:
+            held[self.attrname] = self.func(instance)
+        return held[self.attrname]
 
 
 class getset_descriptor:
@@ -102,7 +154,25 @@ class getset_descriptor:
         setattr(obj, self.__name__, value)
 
 
+class classmethod_descriptor:
+    """`object.__dict__["__init_subclass__"]`."""
+
+    def __init__(self, name, owner):
+        self.__name__ = name
+        self._owner = owner
+
+    def __repr__(self):
+        return f"<method {self.__name__!r} of {self._owner!r} objects>"
+
+    def __get__(self, obj, owner=None):
+        return getattr(type(obj) if owner is None else owner, self.__name__)
+
+
 class _abc_data:
+    pass
+
+
+class cell:
     pass
 
 

@@ -338,6 +338,13 @@ pub const STDLIB_CLASSES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Whether `name` is a class of the table.
+pub fn is_class(name: &str) -> bool {
+    STDLIB_CLASSES
+        .binary_search_by_key(&name, |(n, _)| n)
+        .is_ok()
+}
+
 /// Whether the class `c` is a subclass of `t`; `None` when one of them is
 /// not in the table.
 pub fn subclass(c: &str, t: &str) -> Option<bool> {

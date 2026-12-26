@@ -1,0 +1,215 @@
+Attributes that start as None, are set by other methods or have no value in the class, and
+module names another function binds: a method alone always fails on them, so they get a value
+of what the code stores there. `Never.go` reads one nothing sets.
+=== base m.py
+from __future__ import annotations
+
+
+class Sheet:
+    def __init__(self, title):
+        self.title = title
+        self.rows = []
+
+    def add(self, row):
+        self.rows.append(row)
+        return len(self.rows)
+
+
+class Book:
+    def __init__(self, name):
+        self.name = name
+        self.sheet = None
+        self.count = None
+
+    def open(self):
+        self.sheet = Sheet(self.name)
+        self.count = 0
+
+    def write(self, row):
+        n = self.sheet.add(row)
+        self.count += n
+        return f"{self.sheet.title}: {self.count}"
+
+
+class Learner:
+    def __init__(self, rate):
+        self.rate = rate
+
+    def fit(self, data):
+        self.seen = len(data)
+        self.model = train(data)
+
+    def score(self, x):
+        return self.model.predict(x) * self.rate + self.seen
+
+
+def train(data):
+    import somelib
+
+    return somelib.build(data)
+
+
+shelf = None
+
+
+class Shelf:
+    def __init__(self):
+        self.kept = {}
+        self.root: str | None = None
+
+    def find(self, name):
+        return self.kept.get(name, "none")
+
+    def path(self, name):
+        return self.root + "/" + name
+
+
+def start():
+    global shelf
+    shelf = Shelf()
+    shelf.root = "/x"
+
+
+def lookup(name):
+    return shelf.find(name)
+
+
+def where(name):
+    return shelf.path(name)
+
+
+class Site:
+    db = None
+
+    def connect(self, url):
+        import otherlib
+
+        self.db = otherlib.connect(url)
+
+    def rows(self, table):
+        return self.db.execute("select * from " + table).fetchall()
+
+
+site = Site()
+
+
+def report(table):
+    return site.rows(table)
+
+
+class Never:
+    def __init__(self):
+        self.x = None
+
+    def go(self, n):
+        return self.x.y + n
+=== head m.py
+from __future__ import annotations
+
+
+class Sheet:
+    def __init__(self, title):
+        self.title = title
+        self.rows = []
+
+    def add(self, row):
+        self.rows.append(row)
+        return len(self.rows)
+
+
+class Book:
+    def __init__(self, name):
+        self.name = name
+        self.sheet = None
+        self.count = None
+
+    def open(self):
+        self.sheet = Sheet(self.name)
+        self.count = 0
+
+    def write(self, row):
+        n = self.sheet.add(row)
+        self.count += n
+        return f"{self.sheet.title}; {self.count}"
+
+
+class Learner:
+    def __init__(self, rate):
+        self.rate = rate
+
+    def fit(self, data):
+        self.seen = len(data)
+        self.model = train(data)
+
+    def score(self, x):
+        return self.model.predict(x) * self.rate - self.seen
+
+
+def train(data):
+    import somelib
+
+    return somelib.build(data)
+
+
+shelf = None
+
+
+class Shelf:
+    def __init__(self):
+        self.kept = {}
+        self.root: str | None = None
+
+    def find(self, name):
+        return self.kept.get(name, "none")
+
+    def path(self, name):
+        return self.root + "/" + name
+
+
+def start():
+    global shelf
+    shelf = Shelf()
+    shelf.root = "/x"
+
+
+def lookup(name):
+    return shelf.find(name) + "!"
+
+
+def where(name):
+    return shelf.path(name + "x")
+
+
+class Site:
+    db = None
+
+    def connect(self, url):
+        import otherlib
+
+        self.db = otherlib.connect(url)
+
+    def rows(self, table):
+        return self.db.execute("select a from " + table).fetchall()
+
+
+site = Site()
+
+
+def report(table):
+    return site.rows(table)
+
+
+class Never:
+    def __init__(self):
+        self.x = None
+
+    def go(self, n):
+        return self.x.y - n
+=== expect
+m.Book.write: output_changed
+m.Learner.score: outside_changed
+m.lookup: output_changed
+m.where: output_changed
+m.Site.rows: outside_changed
+m.report: outside_changed
+m.Never.go: same_error

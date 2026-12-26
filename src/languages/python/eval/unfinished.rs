@@ -12,12 +12,14 @@ use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{Expr, Stmt};
 
 use super::value::{self, Object, Value};
-use super::{Abort, Ctl, Frame, Interp, R, SimEnv, Val};
+use super::{Abort, Binding, Ctl, Frame, Interp, R, SimEnv, Val};
 use crate::languages::python::enums::RecordKind;
 
 /// The object being built.
 pub(super) struct Building {
-    object: Rc<Object>,
+    class: String,
+    /// Not there yet while `__new__` runs.
+    object: Option<Rc<Object>>,
     /// Whether its constructor took the arguments and began to run.
     began: bool,
 }
@@ -67,11 +69,37 @@ impl<'s> Interp<'s> {
         if init.is_some_and(|(f, _, _)| f.body.iter().any(|s| matches!(s, Stmt::Raise(_)))) {
             return None;
         }
-        let obj = self.blank_object(class, &def);
         let outer = self.building.replace(Building {
-            object: obj.clone(),
+            class: class.to_owned(),
+            object: None,
             began: false,
         });
+        let made = match self.snap.enums().find_method(class, "__new__") {
+            Some((symbol, _)) => {
+                let mut all = vec![Some(Value::Class(class.into()))];
+                all.extend(args.iter().cloned());
+                let kwargs = kwargs.clone();
+                self.invoke(&symbol, Binding::Call { args: all, kwargs }, 1)
+            }
+            None => Ok(None),
+        };
+        if let Err(e @ Abort::Budget(_)) = made {
+            self.building = outer;
+            return Some(Err(e));
+        }
+        let obj = match made {
+            Ok(Some(Value::Object(o))) if o.class == class => o,
+            // `__new__` gives something else.
+            Ok(Some(_)) => {
+                self.building = outer;
+                return None;
+            }
+            _ => self.blank_object(class, &def),
+        };
+        if let Some(b) = &mut self.building {
+            b.object = Some(obj.clone());
+            b.began = false;
+        }
         let r = self.initialize(&obj, args, kwargs, false, 0);
         let began = std::mem::replace(&mut self.building, outer).is_some_and(|b| b.began);
         match r {
@@ -92,14 +120,22 @@ impl<'s> Interp<'s> {
         Some(Ok(Some(Value::Object(obj))))
     }
 
-    /// Whether `f` is a constructor that builds the object of
-    /// [`Self::construct_on`].
+    /// Whether `f` is a constructor or a `__new__` that builds the object
+    /// of [`Self::construct_on`].
     pub(super) fn builds(&mut self, f: &Frame<'s>, me: Option<&str>) -> bool {
         let Some(b) = &mut self.building else {
             return false;
         };
-        let of_it = |me: &str| matches!(f.env.get(me), Some(Some(Value::Object(o))) if Rc::ptr_eq(o, &b.object));
-        let builds = f.symbol.ends_with(".__init__") && me.is_some_and(of_it);
+        let of_it = |me: &str| match (&b.object, f.env.get(me)) {
+            (Some(made), Some(Some(Value::Object(o)))) => {
+                f.symbol.ends_with(".__init__") && Rc::ptr_eq(o, made)
+            }
+            (None, Some(Some(Value::Class(c)))) => {
+                f.symbol.ends_with(".__new__") && **c == *b.class
+            }
+            _ => false,
+        };
+        let builds = me.is_some_and(of_it);
         b.began |= builds;
         builds
     }
@@ -133,8 +169,8 @@ fn set_by_constructor(env: &dyn SimEnv, class: &str) -> Arc<Vec<String>> {
     let line = index.line_of(class).unwrap_or_default();
     let mut todo: Vec<String> = line
         .iter()
-        .filter_map(|c| index.find_method(c, "__init__"))
-        .map(|(symbol, _)| symbol)
+        .flat_map(|c| ["__new__", "__init__"].map(|m| index.find_method(c, m)))
+        .filter_map(|found| Some(found?.0))
         .collect();
     let mut seen = BTreeSet::new();
     let mut names: Vec<String> = Vec::new();
@@ -145,7 +181,12 @@ fn set_by_constructor(env: &dyn SimEnv, class: &str) -> Arc<Vec<String>> {
         let Some((def, _, _)) = env.function(&symbol) else {
             continue;
         };
-        let Some(me) = def.parameters.iter().next().map(|p| p.name().as_str()) else {
+        let me = if symbol.ends_with(".__new__") {
+            made_by_new(&def.body)
+        } else {
+            def.parameters.iter().next().map(|p| p.name().as_str())
+        };
+        let Some(me) = me else {
             continue;
         };
         let mut on_self = OnSelf {
@@ -169,6 +210,19 @@ fn set_by_constructor(env: &dyn SimEnv, class: &str) -> Arc<Vec<String>> {
         kept.insert(class.to_owned(), names.clone());
     }
     names
+}
+
+/// The variable a `__new__` keeps its object in (`node =
+/// super().__new__(cls)`).
+fn made_by_new(body: &[Stmt]) -> Option<&str> {
+    body.iter().find_map(|s| {
+        let Stmt::Assign(a) = s else { return None };
+        let ([Expr::Name(n)], Expr::Call(c)) = (a.targets.as_slice(), a.value.as_ref()) else {
+            return None;
+        };
+        let of_new = matches!(c.func.as_ref(), Expr::Attribute(f) if f.attr.id == "__new__");
+        of_new.then_some(n.id.as_str())
+    })
 }
 
 /// What a method does with its object `me`.

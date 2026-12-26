@@ -53,8 +53,12 @@ const CLASSES: &[&str] = &[
     "collections.ChainMap",
     "collections.UserDict",
     "collections.UserList",
+    "inspect.BoundArguments",
+    "inspect.Parameter",
+    "inspect.Signature",
 ];
 const CONCRETE: &str = "_collections_user";
+const INSPECT: &str = "_inspect";
 
 /// Whether an index is past the items of a sequence of unknown length.
 pub const PAST_ITEMS: &str = "_collections_abc._past_items";
@@ -199,6 +203,7 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
             "collections",
             include_str!("library/_collections_user.py"),
         ),
+        (INSPECT, "inspect", include_str!("library/_inspect.py")),
         (FUNCTIONS, FUNCTIONS, include_str!("library/_functions.py")),
         (BUILTINS, BUILTINS, include_str!("library/_builtins.py")),
         (
@@ -224,8 +229,9 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
     }
     let mut enums = EnumIndex::build_library(&modules);
     for public in CLASSES {
-        let class = public.rsplit('.').next().unwrap_or(public);
-        let own = enums.records.remove(&format!("{CONCRETE}.{class}"));
+        let (of, class) = public.rsplit_once('.').unwrap_or(("", public));
+        let module = if of == "inspect" { INSPECT } else { CONCRETE };
+        let own = enums.records.remove(&format!("{module}.{class}"));
         enums.records.extend(own.map(|r| ((*public).to_owned(), r)));
     }
     Library {
@@ -261,6 +267,9 @@ fn holds(symbol: &str) -> bool {
         "_collections_abc.",
         "collections.ChainMap",
         "collections.User",
+        "inspect.BoundArguments",
+        "inspect.Parameter",
+        "inspect.Signature",
         "_functions.",
         "_builtins.",
         "_algorithms.",
@@ -319,7 +328,7 @@ pub fn module(name: &str) -> Option<&'static ParsedModule> {
 fn is_module(name: &str) -> bool {
     matches!(
         name,
-        ABSTRACT | CONCRETE | FUNCTIONS | BUILTINS | ALGORITHMS
+        ABSTRACT | CONCRETE | FUNCTIONS | BUILTINS | ALGORITHMS | INSPECT
     )
 }
 

@@ -635,6 +635,19 @@ fn reached(v: &Value, each: impl FnMut(&Value) -> bool) -> Result<(), ()> {
     walk_state(v, EndsAt::Unmarked, each)
 }
 
+/// The objects in `v` and in what it reaches, at most `most`.
+pub fn objects_in(v: &Value, most: usize) -> Vec<Rc<Object>> {
+    let mut out = Vec::new();
+    // Too much state, or some that cannot be walked: those found are given.
+    let _ = walk_state(v, EndsAt::Nothing, |v| {
+        if let Value::Object(o) = v {
+            out.push(o.clone());
+        }
+        out.len() < most
+    });
+    out
+}
+
 /// See [`reached`].
 fn walk_state(v: &Value, ends: EndsAt, mut each: impl FnMut(&Value) -> bool) -> Result<(), ()> {
     let mut seen: HashSet<usize> = HashSet::default();
@@ -946,6 +959,10 @@ pub struct FuncVal {
 /// followed, and it may have set any of them.
 pub const FUNC_ATTRS_UNKNOWN: &str = "(attributes)";
 
+/// Hidden attribute of a `functools.partial` with the function it is of,
+/// when that one has attributes or the partial gives it nothing.
+pub const PARTIAL_OF: &str = "(function)";
+
 /// The docstring Python 3.13 makes of the text in the source: tabs become
 /// spaces, and the indentation all lines after the first share goes.
 /// `None` for one too long for a value.
@@ -987,6 +1004,13 @@ pub fn docstring(text: &str) -> Option<Value> {
 }
 
 impl FuncVal {
+    /// Whether it is a `functools.partial` of a function.
+    pub fn is_partial(&self) -> bool {
+        !self.partial.is_empty()
+            || !self.partial_kwargs.is_empty()
+            || self.attrs.quiet().iter().any(|(k, _)| k == PARTIAL_OF)
+    }
+
     /// Whether code the simulation could not follow may have set
     /// attributes on the function.
     pub fn attrs_unknown(&self) -> bool {
@@ -1121,6 +1145,7 @@ impl PartialEq for FuncVal {
         };
         self.symbol == other.symbol
             && self.raw == other.raw
+            && self.is_partial() == other.is_partial()
             && self.lambda == other.lambda
             && same_capture(&self.bound, &other.bound)
             && pairs(&self.captured, &other.captured)
@@ -1300,6 +1325,16 @@ impl Object {
             &format!("{NAMED_OUTSIDE}{text}>"),
             Value::tuple(vec![name, v]),
         );
+    }
+
+    /// The same for all items of `mapping`, one from outside the analyzed
+    /// code (`self.__dict__.update(mapping)`): it is kept as its own name.
+    pub fn store_mapping(&self, mapping: Value) {
+        let text = match &mapping {
+            Value::Object(m) => format!("**{}", placeholder_label(&m.class)),
+            _ => "**".to_owned(),
+        };
+        self.store_named(&text, mapping.clone(), mapping);
     }
 
     /// The names from outside, with their values, set after attribute
@@ -1555,7 +1590,9 @@ pub fn is_hidden(name: &str) -> bool {
 /// Most elements a container built by the evaluator may hold.
 pub const MAX_ITEMS: usize = 10_000;
 /// Containers nested deeper than this (or cyclic) are not compared or shown.
-pub const MAX_DEPTH: usize = 64;
+/// What a library builds step by step (`fst = insert("a") + fst + delete("b")`)
+/// nests by one with each step.
+pub const MAX_DEPTH: usize = 250;
 
 /// Result of evaluating one step: a value, a Python exception, or "the
 /// analyzer cannot say" (unsupported construct, missing input, budget).
@@ -1776,7 +1813,53 @@ pub fn address<T: ?Sized>(rc: &Rc<T>) -> usize {
 /// once more. `Err` when that is more than `budget`, or when containers
 /// nest deeper than those walks go.
 pub fn measure(v: &Value, budget: usize) -> Result<usize, Stop> {
-    fn walk(v: &Value, depth: usize, path: &mut Vec<usize>, left: &mut usize) -> Result<(), Stop> {
+    measured(v, &mut Vec::new(), budget)
+}
+
+/// Like [`measure`], with a container that several others hold counted
+/// once: the size of `v` for a comparison that remembers what it compared.
+pub fn measure_shared(v: &Value, budget: usize) -> Result<usize, Stop> {
+    measured(v, &mut crate::fast::HashSet::default(), budget)
+}
+
+/// The containers a walk does not enter again.
+trait Entered {
+    /// False when `container` is one of them already.
+    fn enter(&mut self, container: usize) -> bool;
+    fn leave(&mut self);
+}
+
+/// Those around the current place.
+impl Entered for Vec<usize> {
+    fn enter(&mut self, container: usize) -> bool {
+        let new = !self.contains(&container);
+        if new {
+            self.push(container);
+        }
+        new
+    }
+
+    fn leave(&mut self) {
+        self.pop();
+    }
+}
+
+/// All seen so far.
+impl Entered for crate::fast::HashSet<usize> {
+    fn enter(&mut self, container: usize) -> bool {
+        self.insert(container)
+    }
+
+    fn leave(&mut self) {}
+}
+
+fn measured<E: Entered>(v: &Value, entered: &mut E, budget: usize) -> Result<usize, Stop> {
+    fn walk<E: Entered>(
+        v: &Value,
+        depth: usize,
+        entered: &mut E,
+        left: &mut usize,
+    ) -> Result<(), Stop> {
         // Long strings and ints weigh as much as the items their text
         // would be.
         let own = match v {
@@ -1803,13 +1886,10 @@ pub fn measure(v: &Value, budget: usize) -> Result<usize, Stop> {
         if depth >= MAX_DEPTH {
             return Err(Stop::Depth);
         }
-        if let Some(k) = key {
-            if path.contains(&k) {
-                return Ok(());
-            }
-            path.push(k);
+        if key.is_some_and(|k| !entered.enter(k)) {
+            return Ok(());
         }
-        let mut each = |x: &Value| walk(x, depth + 1, path, left);
+        let mut each = |x: &Value| walk(x, depth + 1, entered, left);
         let r = match v {
             Value::List(l) => l.quiet().iter().try_for_each(&mut each),
             Value::Dict(d) => match &d.kind {
@@ -1840,12 +1920,12 @@ pub fn measure(v: &Value, budget: usize) -> Result<usize, Stop> {
             _ => Ok(()),
         };
         if key.is_some() {
-            path.pop();
+            entered.leave();
         }
         r
     }
     let mut left = budget;
-    walk(v, 0, &mut Vec::new(), &mut left).map(|()| budget - left)
+    walk(v, 0, entered, &mut left).map(|()| budget - left)
 }
 
 impl Value {
@@ -2049,9 +2129,7 @@ impl Value {
             Value::TimeDelta(_) => "timedelta",
             Value::Class(_) => "type",
             Value::BigInt(_) => "int",
-            Value::Func(f) if !f.partial.is_empty() || !f.partial_kwargs.is_empty() => {
-                "functools.partial"
-            }
+            Value::Func(f) if f.is_partial() => "functools.partial",
             Value::Func(f) if f.symbol.starts_with("<builtin>.") => {
                 match f.symbol.strip_prefix("<builtin>.object.") {
                     Some(name) if f.bound.is_none() => slot_kind(name),
@@ -5123,7 +5201,14 @@ pub fn identical(a: &Value, b: &Value) -> Flow {
         (Value::Pattern(x), Value::Pattern(y)) => Flow::Value(Value::Bool(x == y)),
         (Value::Match(x), Value::Match(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
         (Value::Func(x), Value::Func(y)) => Flow::Value(Value::Bool(
-            Rc::ptr_eq(x, y) || (x.symbol == y.symbol && x.bound.is_none() && y.bound.is_none()),
+            Rc::ptr_eq(x, y)
+                || x.symbol == y.symbol
+                    && x.bound.is_none()
+                    && y.bound.is_none()
+                    && !x.is_partial()
+                    && !y.is_partial()
+                    && x.lambda == y.lambda
+                    && (x.captured.is_empty() && y.captured.is_empty() || x == y),
         )),
         (Value::List(x), Value::List(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
         (Value::Dict(x), Value::Dict(y)) => Flow::Value(Value::Bool(Rc::ptr_eq(x, y))),
@@ -8913,6 +8998,22 @@ mod tests {
         assert!(!raise("ValueError", "a").is_like(&GenEnd::Done));
         assert!(GenEnd::Done.is_like(&GenEnd::Done));
         assert!(!GenEnd::Unknown("a".into()).is_like(&GenEnd::Unknown("b".into())));
+    }
+
+    #[test]
+    fn a_shared_container_is_measured_once_where_pairs_are_remembered() {
+        let mut v = Value::list(vec![Value::Int(1)]);
+        for _ in 0..30 {
+            v = Value::list(vec![v.clone(), v.clone()]);
+        }
+        assert!(measure(&v, 10_000).is_err());
+        assert!(measure_shared(&v, 10_000).is_ok_and(|n| n < 200));
+        // Not one level more than comparisons follow.
+        let mut deep = Value::Int(1);
+        for _ in 0..=MAX_DEPTH + 1 {
+            deep = Value::list(vec![deep]);
+        }
+        assert!(measure_shared(&deep, 10_000).is_err());
     }
 
     #[test]

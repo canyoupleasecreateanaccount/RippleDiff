@@ -54,6 +54,7 @@ use sampling::combinations;
 mod json_texts;
 mod lookups;
 mod objects;
+mod places;
 mod receiver;
 pub mod samples;
 mod tables;
@@ -2039,6 +2040,44 @@ fn calls_argument(c: &ast::ExprCall, is_it: &dyn Fn(&Expr) -> bool) -> bool {
             .any(|k| k.arg.as_ref().is_some_and(|a| a.id.as_str() == keyword) && is_it(&k.value))
 }
 
+/// Whether `stmt` makes the items of a mapping the attributes of an object
+/// (`self.__dict__ = conf`, `vars(self).update(conf)`, `for k, v in
+/// conf.items(): setattr(self, k, v)`): a made-up dict has none of the
+/// names the code reads, a mapping from outside any of them.
+fn attributes_from(stmt: &Stmt, is_it: &dyn Fn(&Expr) -> bool) -> bool {
+    let called = |e: &Expr, name: &str| matches!(e, Expr::Name(n) if n.id.as_str() == name);
+    let attrs = |e: &Expr| match e {
+        Expr::Attribute(a) => a.attr.id.as_str() == "__dict__",
+        Expr::Call(c) => called(&c.func, "vars"),
+        _ => false,
+    };
+    match stmt {
+        Stmt::Assign(a) => is_it(&a.value) && a.targets.iter().any(attrs),
+        Stmt::Expr(e) => matches!(e.value.as_ref(), Expr::Call(c)
+            if c.arguments.args.iter().any(is_it)
+                && matches!(c.func.as_ref(), Expr::Attribute(f)
+                    if f.attr.id.as_str() == "update" && attrs(&f.value))),
+        Stmt::For(s) => {
+            let items = matches!(s.iter.as_ref(), Expr::Call(c)
+                if matches!(c.func.as_ref(), Expr::Attribute(f)
+                    if f.attr.id.as_str() == "items" && is_it(&f.value)));
+            let key = match s.target.as_ref() {
+                Expr::Tuple(t) => t.elts.first(),
+                _ => None,
+            };
+            let (true, Some(Expr::Name(key))) = (items, key) else {
+                return false;
+            };
+            s.body.iter().any(|stmt| {
+                matches!(stmt, Stmt::Expr(e) if matches!(e.value.as_ref(), Expr::Call(c)
+                    if called(&c.func, "setattr")
+                        && matches!(c.arguments.args.get(1), Some(Expr::Name(n)) if n.id == key.id)))
+            })
+        }
+        _ => false,
+    }
+}
+
 fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
     struct V<'a> {
         param: &'a str,
@@ -2067,6 +2106,7 @@ fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
                 {
                     self.out.called = true;
                 }
+                _ if attributes_from(stmt, &is_param) => self.out.called = true,
                 _ => {}
             }
             walk_stmt(self, stmt);
@@ -2741,9 +2781,69 @@ fn ctor_param_is_object_at(
     })
 }
 
+/// What of a constructor is followed to the constructors it calls.
+#[derive(Clone)]
+enum Given<'a> {
+    /// The parameter of this name.
+    Name(&'a str),
+    /// An item of its `*args`.
+    Rest(&'a str, usize),
+    /// An entry of its `**kwargs`.
+    Key(&'a str, String),
+}
+
+/// Calls of a constructor that receive a value unchanged, with the place it
+/// has there: its index or its keyword.
+struct Handing<'a> {
+    given: Given<'a>,
+    found: Vec<(&'a Expr, Result<usize, String>)>,
+}
+
+impl<'a> Visitor<'a> for Handing<'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        // Nested scopes do not run with the constructor.
+        if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            walk_stmt(self, stmt);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Call(c) = expr {
+            let named = |e: &Expr, name: &str| matches!(e, Expr::Name(n) if n.id.as_str() == name);
+            for (i, a) in c.arguments.args.iter().enumerate() {
+                if let Expr::Starred(star) = a {
+                    if let Given::Rest(name, nth) = &self.given
+                        && named(&star.value, name)
+                    {
+                        self.found.push((&c.func, Ok(i + nth)));
+                    }
+                    // How many arguments a star gives is not known here.
+                    break;
+                }
+                if matches!(&self.given, Given::Name(name) if named(a, name)) {
+                    self.found.push((&c.func, Ok(i)));
+                }
+            }
+            for k in c.arguments.keywords.iter() {
+                match (&self.given, &k.arg) {
+                    (Given::Name(name), Some(key)) if named(&k.value, name) => {
+                        self.found.push((&c.func, Err(key.id.to_string())));
+                    }
+                    (Given::Key(name, key), None) if named(&k.value, name) => {
+                        self.found.push((&c.func, Err(key.clone())));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        walk_expr(self, expr);
+    }
+}
+
 /// Constructors `init` hands `param` to unchanged, as a whole argument:
 /// `super().__init__(..., param)`, `Base.__init__(self, param)` or
-/// `Other(x, options=param)` for a class the analyzed code shows. Each as
+/// `Other(x, options=param)` for a class the analyzed code shows, also
+/// through constructors that only pass on `*args` and `**kwargs`. Each as
 /// (class owning that `__init__`, its symbol, the parameter name there).
 fn ctor_param_passed_on(
     env: &dyn SimEnv,
@@ -2751,108 +2851,88 @@ fn ctor_param_passed_on(
     init: &StmtFunctionDef,
     param: &str,
 ) -> Vec<(String, String, String)> {
-    struct Calls<'a> {
-        param: &'a str,
-        // (call target, positional index or keyword)
-        found: Vec<(&'a Expr, Result<usize, String>)>,
-    }
-    impl<'a> Visitor<'a> for Calls<'a> {
-        fn visit_stmt(&mut self, stmt: &'a Stmt) {
-            // Nested scopes do not run with the constructor.
-            if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
-                walk_stmt(self, stmt);
-            }
-        }
-        fn visit_expr(&mut self, expr: &'a Expr) {
-            if let Expr::Call(c) = expr {
-                let is_param = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == self.param);
-                let mut positional = true;
-                for (i, a) in c.arguments.args.iter().enumerate() {
-                    if matches!(a, Expr::Starred(_)) {
-                        positional = false;
-                    } else if positional && is_param(a) {
-                        self.found.push((&c.func, Ok(i)));
-                    }
-                }
-                for k in c.arguments.keywords.iter() {
-                    if let Some(name) = &k.arg
-                        && is_param(&k.value)
-                    {
-                        self.found.push((&c.func, Err(name.id.to_string())));
-                    }
-                }
-            }
-            walk_expr(self, expr);
-        }
-    }
-    let mut calls = Calls {
-        param,
-        found: Vec::new(),
-    };
-    for stmt in &init.body {
-        calls.visit_stmt(stmt);
-    }
+    const MOST: usize = 16;
     // The class that defines this `__init__` (`class` may inherit it).
     let owner = env
         .enums()
         .find_method(class, "__init__")
         .and_then(|(s, _)| s.rsplit_once('.').map(|(o, _)| o.to_owned()))
         .unwrap_or_else(|| class.to_owned());
-    let module = env.enums().module_record(&owner).map(|r| r.module.clone());
     let mut out = Vec::new();
-    for (func, at) in calls.found {
-        // (class whose `__init__` runs, whether `self` is an explicit argument)
-        let target = match func {
-            Expr::Attribute(a) if a.attr.id.as_str() == "__init__" => match a.value.as_ref() {
-                Expr::Call(s) if matches!(s.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super") => {
-                    env.enums()
-                        .module_record(&owner)
-                        .and_then(|r| r.bases.first().cloned())
-                        .map(|b| (b, false))
-                }
+    let mut todo = vec![(owner, init, Given::Name(param))];
+    let mut at = 0;
+    while let Some((owner, init, given)) = todo.get(at).cloned() {
+        at += 1;
+        let mut calls = Handing {
+            given,
+            found: Vec::new(),
+        };
+        for stmt in &init.body {
+            calls.visit_stmt(stmt);
+        }
+        let module = env.enums().module_record(&owner).map(|r| r.module.clone());
+        for (func, place) in calls.found {
+            // (class whose `__init__` runs, whether `self` is an explicit argument)
+            let target = match func {
+                Expr::Attribute(a) if a.attr.id.as_str() == "__init__" => match a.value.as_ref() {
+                    Expr::Call(s) if matches!(s.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super") => {
+                        env.enums()
+                            .module_record(&owner)
+                            .and_then(|r| r.bases.first().cloned())
+                            .map(|b| (b, false))
+                    }
+                    other => dotted(other).and_then(|parts| {
+                        let full = env.enums().resolve(module.as_deref()?, &parts)?;
+                        Some((full, true))
+                    }),
+                },
                 other => dotted(other).and_then(|parts| {
                     let full = env.enums().resolve(module.as_deref()?, &parts)?;
-                    Some((full, true))
+                    Some((full, false))
                 }),
-            },
-            other => dotted(other).and_then(|parts| {
-                let full = env.enums().resolve(module.as_deref()?, &parts)?;
-                Some((full, false))
-            }),
-        };
-        let Some((target, explicit_self)) = target else {
-            continue;
-        };
-        if env.enums().module_record(&target).is_none() {
-            continue;
+            };
+            let Some((target, explicit_self)) = target else {
+                continue;
+            };
+            if env.enums().module_record(&target).is_none() {
+                continue;
+            }
+            let Some((symbol, _)) = env.enums().find_method(&target, "__init__") else {
+                continue;
+            };
+            let Some((d, _, _)) = env.function(&symbol) else {
+                continue;
+            };
+            let p = &d.parameters;
+            let owner = symbol
+                .rsplit_once('.')
+                .map_or(target.clone(), |(o, _)| o.to_owned());
+            let positional = || p.posonlyargs.iter().chain(p.args.iter());
+            let (name, further) = match place {
+                Ok(i) => {
+                    let i = if explicit_self { i } else { i + 1 };
+                    let rest = i.checked_sub(positional().count());
+                    let further = (p.vararg.as_deref().zip(rest))
+                        .map(|(v, nth)| Given::Rest(v.name.id.as_str(), nth));
+                    (positional().nth(i), further)
+                }
+                Err(k) => {
+                    let further =
+                        (p.kwarg.as_deref()).map(|v| Given::Key(v.name.id.as_str(), k.clone()));
+                    let named = |x: &&ruff_python_ast::ParameterWithDefault| {
+                        x.parameter.name.id.as_str() == k
+                    };
+                    (positional().chain(&p.kwonlyargs).find(named), further)
+                }
+            };
+            if let Some(x) = name {
+                out.push((owner, symbol, x.parameter.name.id.to_string()));
+            } else if let Some(given) = further
+                && todo.len() < MOST
+            {
+                todo.push((owner, d, given));
+            }
         }
-        let Some((symbol, _)) = env.enums().find_method(&target, "__init__") else {
-            continue;
-        };
-        let Some((d, _, _)) = env.function(&symbol) else {
-            continue;
-        };
-        let p = &d.parameters;
-        let name = match at {
-            Ok(i) => p
-                .posonlyargs
-                .iter()
-                .chain(p.args.iter())
-                .nth(if explicit_self { i } else { i + 1 })
-                .map(|x| x.parameter.name.id.to_string()),
-            Err(k) => p
-                .posonlyargs
-                .iter()
-                .chain(p.args.iter())
-                .chain(p.kwonlyargs.iter())
-                .find(|x| x.parameter.name.id.as_str() == k)
-                .map(|x| x.parameter.name.id.to_string()),
-        };
-        let Some(name) = name else { continue };
-        let owner = symbol
-            .rsplit_once('.')
-            .map_or(target.clone(), |(o, _)| o.to_owned());
-        out.push((owner, symbol, name));
     }
     out
 }
@@ -3787,6 +3867,7 @@ fn explore_unguarded(
         unfinished: false,
         receiver: None,
         keys: None,
+        places: None,
     };
     SPENT.with(|s| s.set(0));
     // A method of a base class that only a subclass gives changed code to.
@@ -3990,6 +4071,7 @@ fn call_returned_functions(
                 unfinished: false,
                 receiver: None,
                 keys: None,
+                places: options.places,
             };
             let explored = explore_rounds(before, after, &function, &nested)?;
             if explored.skipped.is_some() || explored.cases.is_empty() {
@@ -4040,9 +4122,61 @@ fn counts_of(cases: &[ExploreCase]) -> ExploreCounts {
     counts
 }
 
+/// Explores `entry` in rounds, again with values for the attributes and the
+/// names of modules that other code sets first when most cases fail for
+/// want of them (see `places`).
+fn explore_rounds(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    entry: &str,
+    options: &ExploreOptions<'_>,
+) -> Result<Exploration> {
+    places::begin();
+    let mut best = rounds_with(before, after, entry, options)?;
+    if best.skipped.is_some() || !places::fails_for_want(&best) {
+        return Ok(best);
+    }
+    let mut given = options.places.cloned().unwrap_or_default();
+    let known = given.clone();
+    let envs = [after, before];
+    let mut wanted = places::wanted(&best, &given, &envs);
+    for _ in 0..places::ROUNDS {
+        if wanted.is_empty() || past_deadline() || past_round_deadline() {
+            break;
+        }
+        given.append(&mut wanted);
+        places::begin();
+        let filled = ExploreOptions {
+            places: Some(&given),
+            ..*options
+        };
+        let mut next = rounds_with(before, after, entry, &filled)?;
+        if next.skipped.is_some() {
+            break;
+        }
+        let wants_more = places::fails_for_want(&next);
+        if wants_more {
+            wanted = places::wanted(&next, &given, &envs);
+        }
+        if places::ran_through(&next) > places::ran_through(&best) {
+            let names: Vec<&str> = given.difference(&known).map(String::as_str).collect();
+            next.notes.push(format!(
+                "most cases failed for want of what other code sets before this function is called; given a value here: {}",
+                names.join(", ")
+            ));
+            let earlier = std::mem::replace(&mut best, next);
+            carry_changed(&mut best, earlier.cases);
+        }
+        if !wants_more {
+            break;
+        }
+    }
+    Ok(best)
+}
+
 /// Explore `entry` in rounds: the first on generated inputs, the next
 /// ones with values for what held up the cases of the best round so far.
-fn explore_rounds(
+fn rounds_with(
     before: &dyn SimEnv,
     after: &dyn SimEnv,
     entry: &str,
@@ -4420,8 +4554,7 @@ fn explore_rounds(
         // Rounds sample different numbers of combinations: the share of
         // unknown cases decides, then the number settled (a last round
         // that settles every case it ran is kept).
-        let unknown_share = |e: &Exploration| (e.counts.unknown as usize, e.cases.len().max(1));
-        let ((tu, tn), (bu, bn)) = (unknown_share(&t), unknown_share(&best));
+        let ((tu, tn), (bu, bn)) = (left_open(&t), left_open(&best));
         if tu * bn < bu * tn || (tu * bn == bu * tn && settled(&t) > settled(&best)) {
             left.extend(std::mem::replace(&mut best, t).cases);
             best_ran = t_ran;
@@ -4459,8 +4592,7 @@ fn explore_rounds(
             &mut Vec::new(),
         )?;
         SPENT.with(|s| s.set(s.get() + over));
-        let unknown = |e: &Exploration| (e.counts.unknown as usize, e.cases.len().max(1));
-        let ((nu, nn), (bu, bn)) = (unknown(&next), unknown(&best));
+        let ((nu, nn), (bu, bn)) = (left_open(&next), left_open(&best));
         // On a tie the last round says more: how far the cases go once the
         // questions are answered.
         if nu * bn <= bu * nn {
@@ -4504,7 +4636,7 @@ fn explore_rounds(
             keys: None,
             ..*options
         };
-        let mut next = explore_rounds(before, after, entry, &went_on)?;
+        let mut next = rounds_with(before, after, entry, &went_on)?;
         SPENT.with(|s| s.set(s.get() + spent));
         if next.skipped.is_none() && !nothing_settled(&next) && !never_built(&next) {
             let why = best.cases.iter().find_map(|c| build_failure(&c.before));
@@ -4536,6 +4668,15 @@ fn explore_rounds(
     drop_unbuilt(&mut best);
     carry_changed(&mut best, left);
     Ok(best)
+}
+
+/// How much a round leaves open, of how many cases: a case that shows how
+/// the versions use outside code differently, though not what they give,
+/// counts half of one that shows nothing.
+fn left_open(e: &Exploration) -> (usize, usize) {
+    let unknown = e.cases.iter().filter(|c| c.unknown);
+    let open = unknown.map(|c| if c.outside_changed { 1 } else { 2 }).sum();
+    (open, e.cases.len().max(1))
 }
 
 /// Whether no case says anything: a named difference in the use of outside
@@ -5604,6 +5745,8 @@ struct ExploreOptions<'a> {
     receiver: Option<&'a str>,
     /// Keys to try first for some inputs (see `lookups`).
     keys: Option<&'a BTreeMap<String, Vec<Value>>>,
+    /// Attributes and names of modules to give a value (see `places`).
+    places: Option<&'a BTreeSet<String>>,
 }
 
 fn accepts_new_input(annotation: Option<&str>, value: &Value) -> bool {
@@ -5760,6 +5903,7 @@ fn explore_round(
         trial,
         receiver,
         keys,
+        places,
     } = options;
     let skipped = |reason: String| Exploration::skipped(entry, reason);
     // A method gets `self` from its class's constructor.
@@ -6326,7 +6470,18 @@ fn explore_round(
             ty.is_some() && candidates(ty.as_deref(), &lits, 1, &[after, before]).is_some();
         // Called, or read through attributes no builtin type has: an
         // object of a class not shown here, whatever else it is used for.
-        let object = ty.is_none() && users.iter().any(|(d, p)| object_use(d, p).is_object());
+        // Of a constructor also through what it stores (`self.db = db`).
+        let stored = |of: &dyn Fn(&dyn SimEnv, &str, &StmtFunctionDef) -> bool| {
+            let class = entry.strip_suffix(".__init__");
+            class.is_some_and(|class| {
+                let envs = [after, before];
+                envs.into_iter()
+                    .any(|e| e.function(entry).is_some_and(|(d, ..)| of(e, class, d)))
+            })
+        };
+        let object = ty.is_none()
+            && (users.iter().any(|(d, p)| object_use(d, p).is_object())
+                || stored(&|e, class, d| ctor_param_is_object(e, class, d, name)));
         let usage_typed =
             ty.is_none() && !object && users.iter().any(|(d, p)| infer_from_usage(d, p).is_some());
         // `opts=None` used as `opts.verbose`: None or an object.
@@ -6438,7 +6593,14 @@ fn explore_round(
             }
             // How a callee that receives it unchanged uses it.
             if seen.is_empty() {
-                return users.iter().find_map(|(d, p)| infer_from_usage(d, p));
+                let class = entry.strip_suffix(".__init__");
+                return users
+                    .iter()
+                    .find_map(|(d, p)| infer_from_usage(d, p))
+                    .or_else(|| {
+                        let (d, ..) = after.function(entry)?;
+                        ctor_param_usage(after, class?, d, name)
+                    });
             }
             None
         });
@@ -6880,6 +7042,12 @@ fn explore_round(
         };
         dims.push((s, "stub", values));
     }
+    for place in places.into_iter().flatten() {
+        let values = places::values(place, &lits, &[after, before]);
+        if !values.is_empty() && !fixed_stubs.contains_key(place) {
+            dims.push((place.clone(), "stub", values));
+        }
+    }
     // A returned function: which case of the function that returns it
     // makes it is a dimension too, so that the cases cover those inputs.
     if !made_by.is_empty() {
@@ -7260,6 +7428,7 @@ fn explore_round(
             )?;
         }
         looked_up.note(&dims, &idx, [&run.before, &run.after]);
+        places::note([&run.before, &run.after]);
         // Counted once per case: the names that hold up the most cases
         // are tried first.
         let mut names: BTreeMap<&String, bool> = BTreeMap::new();
@@ -8791,6 +8960,7 @@ mod tests {
     #[test]
     fn the_rejected_keyword_of_an_input_is_read_from_the_reason() {
         let mut side = crate::model::SideRun {
+            none_place: None,
             status: RunStatus::Unknown,
             result: None,
             reason: None,
@@ -8830,6 +9000,7 @@ mod tests {
     fn a_generator_that_raises_a_wrong_kind_error_counts_as_one() {
         use crate::languages::python::value::GenEnd;
         let side = |end: GenEnd| crate::model::SideRun {
+            none_place: None,
             status: RunStatus::Value,
             result: Some(crate::model::TypedValue::of(&Value::generator(
                 "tracks",
@@ -9077,5 +9248,76 @@ mod tests {
             ["{}", "{'admin': False}", "{'admin': True, '': False}"]
         );
         assert!(candidates(Some("list"), &lits, 10, &[]).is_none());
+    }
+
+    #[test]
+    fn a_round_that_names_differences_leaves_less_open() {
+        let result = || CaseResult {
+            status: RunStatus::Value,
+            result: None,
+            reason: None,
+        };
+        let case = |unknown: bool, outside_changed: bool| ExploreCase {
+            inputs: BTreeMap::new(),
+            then_call: Vec::new(),
+            scenario: None,
+            fields: BTreeMap::new(),
+            stubs: BTreeMap::new(),
+            before: result(),
+            after: result(),
+            output_changed: false,
+            branch_changed: false,
+            error_changed: false,
+            same_error: false,
+            unknown,
+            unknown_reason: None,
+            external: false,
+            outside_changed,
+            other_deeds: None,
+            hidden: Vec::new(),
+            difference: None,
+            confidence: None,
+            confidence_reason: None,
+        };
+        let round = |cases: Vec<ExploreCase>| {
+            let mut e = Exploration::skipped("m.f", String::new());
+            e.cases = cases;
+            e
+        };
+        let silent = round(vec![case(true, false), case(true, false)]);
+        let named = round(vec![case(true, true), case(true, true)]);
+        let known = round(vec![case(false, false), case(false, false)]);
+        assert_eq!(left_open(&silent), (4, 2));
+        assert_eq!(left_open(&named), (2, 2));
+        assert_eq!(left_open(&known), (0, 2));
+        assert!(nothing_settled(&silent) && !nothing_settled(&named));
+    }
+
+    #[test]
+    fn parameters_whose_items_become_attributes_are_objects() {
+        let object = |body: &str| {
+            let src = format!("def f(self, p):\n{body}\n");
+            let parsed = ruff_python_parser::parse_module(&src).unwrap();
+            let Stmt::FunctionDef(def) = &parsed.syntax().body[0] else {
+                unreachable!()
+            };
+            object_use(def, "p").is_object()
+        };
+        for body in [
+            "    self.__dict__ = p",
+            "    self.__dict__.update(p)",
+            "    vars(self).update(p)",
+            "    for k, v in p.items():\n        setattr(self, k, v)",
+        ] {
+            assert!(object(body), "{body}");
+        }
+        for body in [
+            "    self.values = p",
+            "    self.values.update(p)",
+            "    for k, v in p.items():\n        self.add(k, v)",
+            "    for k, v in p.items():\n        setattr(self, v, k)",
+        ] {
+            assert!(!object(body), "{body}");
+        }
     }
 }

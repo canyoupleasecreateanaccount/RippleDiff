@@ -149,12 +149,11 @@ pub(super) struct Exports {
 
 /// What the modules with a `__getattr__` give through it.
 pub(super) fn exports(modules: &BTreeMap<String, ParsedModule>) -> BTreeMap<String, Exports> {
-    let lazy: Vec<(&str, &ParsedModule)> = modules
-        .iter()
-        .filter(|(name, m)| !name.is_empty() && m.text.contains("__getattr__"))
+    let named = modules.iter().filter(|(name, _)| !name.is_empty());
+    let (lazy, other): (Vec<_>, Vec<_>) = named
         .map(|(name, m)| (name.as_str(), m))
-        .collect();
-    let mut out = BTreeMap::new();
+        .partition(|(_, m)| m.text.contains("__getattr__"));
+    let mut out = declared_exports(&other, modules);
     if lazy.is_empty() {
         return out;
     }
@@ -165,7 +164,7 @@ pub(super) fn exports(modules: &BTreeMap<String, ParsedModule>) -> BTreeMap<Stri
         let mut lines = String::new();
         let mut all = true;
         if let Some(def) = r.getattr() {
-            let asked = asked.get_or_insert_with(|| imported_names(modules));
+            let asked = asked.get_or_insert_with(|| imported_names(modules).0);
             let asked = asked.get(name).unwrap_or(&none);
             let mut names = own_strings(&m.ast);
             names.extend(asked.keys().cloned());
@@ -221,6 +220,81 @@ pub(super) fn exports(modules: &BTreeMap<String, ParsedModule>) -> BTreeMap<Stri
         }
     }
     out
+}
+
+/// What modules give that put another object in their place, one that
+/// imports each name when it is first read:
+///
+/// ```python
+/// if TYPE_CHECKING:
+///     from .reader import load
+/// else:
+///     sys.modules[__name__] = _LazyModule(__name__, globals()["__file__"], _NAMES)
+/// ```
+///
+/// How such an object finds a name is not followed. A name that nothing in
+/// the module binds and that running code takes from it is what the module
+/// tells type checkers.
+fn declared_exports(
+    others: &[(&str, &ParsedModule)],
+    modules: &BTreeMap<String, ParsedModule>,
+) -> BTreeMap<String, Exports> {
+    let mut out = BTreeMap::new();
+    let mut asked = None;
+    for (name, m) in others {
+        if !m.text.contains("TYPE_CHECKING") || !replaces_itself(&m.ast) {
+            continue;
+        }
+        let r = Reader::new(name, m, modules);
+        if r.declared.is_empty() {
+            continue;
+        }
+        let asked = asked.get_or_insert_with(|| imported_names(modules).1);
+        let mut lines = String::new();
+        for n in asked.get(*name).into_iter().flatten() {
+            if r.bound.contains_key(n.as_str())
+                || r.imports.contains_key(n)
+                || modules.contains_key(&format!("{name}.{n}"))
+            {
+                continue;
+            }
+            let of = r.declared.get(n).and_then(|of| of.rsplit_once('.'));
+            if let Some((module, of)) = of
+                && let Some(line) = r.line(n, &Value::Member(module.into(), of.into()))
+            {
+                lines.push_str(&line);
+            }
+        }
+        if !lines.is_empty() {
+            out.insert((*name).to_owned(), Exports { lines, all: false });
+        }
+    }
+    out
+}
+
+/// Whether the statements of a module may put another object in its place:
+/// they set `sys.modules[__name__]`, or give the name of the module to a
+/// call with more than that.
+fn replaces_itself(ast: &ModModule) -> bool {
+    let own = |e: &Expr| e.as_name_expr().is_some_and(|n| n.id == "__name__");
+    enums::statements_of(&ast.body)
+        .into_iter()
+        .any(|s| match s {
+            Stmt::Assign(a) => {
+                a.targets.iter().any(|t| {
+                    t.as_subscript_expr().is_some_and(|s| {
+                        own(&s.slice) && enums::dotted(&s.value) == Some(vec!["sys", "modules"])
+                    })
+                }) || gives_name(&a.value, own)
+            }
+            Stmt::Expr(e) => gives_name(&e.value, own),
+            _ => false,
+        })
+}
+
+fn gives_name(e: &Expr, own: impl Fn(&Expr) -> bool) -> bool {
+    e.as_call_expr()
+        .is_some_and(|c| c.arguments.len() > 1 && c.arguments.args.iter().any(own))
 }
 
 fn identifier(s: &str) -> bool {
@@ -301,58 +375,94 @@ fn own_strings(ast: &ModModule) -> BTreeSet<String> {
 /// `from package import name`, or all with `package.name`.
 type Asked = BTreeMap<String, bool>;
 
-fn imported_names(modules: &BTreeMap<String, ParsedModule>) -> BTreeMap<String, Asked> {
+/// The names other modules take from each module, and those of them that
+/// code which runs takes: not in `if TYPE_CHECKING:`, not in annotations.
+type Names = (BTreeMap<String, Asked>, BTreeMap<String, BTreeSet<String>>);
+
+fn imported_names(modules: &BTreeMap<String, ParsedModule>) -> Names {
     use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
     struct Uses<'a> {
         module: &'a str,
         package: bool,
         /// Local name -> module or name it stands for, in any scope.
         aliases: HashMap<String, String>,
-        attributes: Vec<(&'a str, &'a str)>,
-        out: BTreeMap<String, Asked>,
+        /// `alias.name`, and whether that runs.
+        attributes: Vec<(&'a str, &'a str, bool)>,
+        /// How many blocks and annotations around do not run.
+        idle: u32,
+        out: Names,
     }
     impl<'a> Visitor<'a> for Uses<'a> {
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
             for (local, target) in enums::import_aliases(self.module, self.package, stmt) {
                 if let (Some((m, n)), Stmt::ImportFrom(_)) = (target.rsplit_once('.'), stmt) {
-                    let of = self.out.entry(m.to_owned()).or_default();
+                    let of = self.out.0.entry(m.to_owned()).or_default();
                     of.insert(n.to_owned(), true);
+                    if self.idle == 0 {
+                        let of = self.out.1.entry(m.to_owned()).or_default();
+                        of.insert(n.to_owned());
+                    }
                 }
                 self.aliases.insert(local, target);
             }
-            walk_stmt(self, stmt);
+            match stmt {
+                Stmt::If(s) if type_checking(&s.test) => {
+                    self.idle += 1;
+                    self.visit_body(&s.body);
+                    self.idle -= 1;
+                    for clause in &s.elif_else_clauses {
+                        self.visit_elif_else_clause(clause);
+                    }
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_annotation(&mut self, e: &'a Expr) {
+            self.idle += 1;
+            self.visit_expr(e);
+            self.idle -= 1;
         }
         fn visit_expr(&mut self, e: &'a Expr) {
             if let Expr::Attribute(a) = e
                 && let Expr::Name(n) = a.value.as_ref()
             {
-                self.attributes.push((n.id.as_str(), a.attr.as_str()));
+                let runs = self.idle == 0;
+                self.attributes.push((n.id.as_str(), a.attr.as_str(), runs));
             }
             walk_expr(self, e);
         }
     }
-    let mut out: BTreeMap<String, Asked> = BTreeMap::new();
+    let mut out = Names::default();
     for (name, m) in modules {
         let mut v = Uses {
             module: name,
             package: enums::is_package(m),
             aliases: HashMap::default(),
             attributes: Vec::new(),
+            idle: 0,
             out: std::mem::take(&mut out),
         };
         v.visit_body(&m.ast.body);
-        for (n, attr) in &v.attributes {
+        for (n, attr, runs) in &v.attributes {
             if let Some(t) = v.aliases.get(*n)
                 && modules.contains_key(t)
                 && !dunder(attr)
             {
-                let of = v.out.entry(t.clone()).or_default();
+                let of = v.out.0.entry(t.clone()).or_default();
                 of.entry((*attr).to_owned()).or_insert(false);
+                if *runs {
+                    let of = v.out.1.entry(t.clone()).or_default();
+                    of.insert((*attr).to_owned());
+                }
             }
         }
         out = v.out;
     }
     out
+}
+
+fn type_checking(test: &Expr) -> bool {
+    enums::dotted(test).is_some_and(|p| p.last() == Some(&"TYPE_CHECKING"))
 }
 
 /// The statements of a module that run when it is imported, in blocks too,
@@ -366,10 +476,7 @@ fn run_and_declared(body: &[Stmt]) -> (Vec<&Stmt>, Vec<&Stmt>) {
             self.0.push(stmt);
             match stmt {
                 Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
-                Stmt::If(s)
-                    if enums::dotted(&s.test)
-                        .is_some_and(|p| p.last() == Some(&"TYPE_CHECKING")) =>
-                {
+                Stmt::If(s) if type_checking(&s.test) => {
                     let import = |s: &&Stmt| matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_));
                     self.1.extend(s.body.iter().filter(import));
                     for clause in &s.elif_else_clauses {

@@ -802,3 +802,102 @@ import pkg
 
 def spawn():
     return pkg.predict(1)
+
+=== another-object-in-its-place: use.spawn use2.spawn
+--- pkg/__init__.py
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .other import unused
+    from .reader import predict
+else:
+    import sys
+
+    from outside import LazyModule
+
+    sys.modules[__name__] = LazyModule(__name__, globals()["__file__"])
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+--- pkg/other.py
+def unused(n):
+    return n
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.predict(1)
+
+=== made-again-by-a-call: use.spawn use2.spawn
+--- pkg/__init__.py
+from typing import TYPE_CHECKING
+
+from .local import recreate
+
+if TYPE_CHECKING:
+    from .reader import predict
+
+old, new = recreate(__name__, by_module={"pkg.reader": ["predict"]})
+--- pkg/local.py
+import sys
+from types import ModuleType
+
+
+class Lazy(ModuleType):
+    origins = {}
+
+    def __getattr__(self, name):
+        module = __import__(self.origins[name], None, None, [name])
+        return getattr(module, name)
+
+
+def recreate(name, by_module):
+    old = sys.modules[name]
+    origins = {n: m for m, names in by_module.items() for n in names}
+    new = sys.modules[name] = type("lazy", (Lazy,), {"origins": origins})(name)
+    return old, new
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+--- use.py
+from pkg import predict
+
+
+def spawn():
+    return predict(1)
+--- use2.py
+import pkg
+
+
+def spawn():
+    return pkg.predict(1)
+
+=== only-for-type-checkers: use.spawn
+--- pkg/__init__.py
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .reader import predict
+
+NAMES = dict(name=__name__, size=1)
+--- pkg/reader.py
+def predict(n):
+    return n + NNN
+--- use.py
+from typing import TYPE_CHECKING
+
+from pkg.reader import predict
+
+if TYPE_CHECKING:
+    from pkg import predict as Kind
+
+
+def spawn(kind: "Kind"):
+    return predict(1)

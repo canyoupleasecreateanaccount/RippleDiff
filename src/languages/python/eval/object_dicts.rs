@@ -112,6 +112,17 @@ impl Interp<'_> {
         self.link(o, dict)
     }
 
+    /// `o.__dict__ = mapping`, a mapping from outside the analyzed code.
+    pub(super) fn replace_with_outside(&mut self, o: &Rc<Object>, mapping: Value) {
+        self.follow_dicts();
+        self.dict_links.retain(|l| !Rc::ptr_eq(&l.object, o));
+        for (name, _) in o.unknown_list() {
+            o.remove(&name);
+        }
+        set_attributes(o, Vec::new());
+        o.store_mapping(mapping);
+    }
+
     fn link(&mut self, o: &Rc<Object>, dict: &Rc<DictObj>) -> bool {
         if self.dict_links.len() >= MAX_LINKS {
             return false;

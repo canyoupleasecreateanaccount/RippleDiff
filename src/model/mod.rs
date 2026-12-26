@@ -621,6 +621,10 @@ pub struct SideRun {
     /// another one (only the first few).
     #[serde(skip)]
     pub lookups: Vec<Lookup>,
+    /// The attribute or name of a module that held the `None` the run
+    /// failed on.
+    #[serde(skip)]
+    pub none_place: Option<String>,
 }
 
 /// A plain value looked up in a container (`HANDLERS[kind]`, `kind in

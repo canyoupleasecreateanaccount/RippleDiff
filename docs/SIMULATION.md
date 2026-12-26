@@ -222,7 +222,11 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
 - `inspect.signature`/`getfullargspec` of functions, methods and classes
   of the analyzed code: names, kinds and literal or constant defaults;
   `inspect.signature` also gives the annotations (their text with
-  `from __future__ import annotations`). `sys.exc_info()` inside an
+  `from __future__ import annotations`), and takes lambdas, partials,
+  bound methods, objects with `__call__` and functions with `__wrapped__`
+  or `__signature__`. Signatures and parameters have `bind`,
+  `bind_partial`, `apply_defaults`, `replace`, their text and `==`; those
+  of a function from outside are external values. `sys.exc_info()` inside an
   `except` block of the running function, and `(None, None, None)` at the
   entry. `__name__` is the module's name and `__file__` its path under
   `/checkout`, the same in both versions; `__package__` is its package
@@ -483,7 +487,11 @@ obj.__dict__` read the object's own attribute past the descriptors, and
 `obj.__dict__[name] = value` and `obj.__dict__.update(...)` store it.
 `obj.__dict__` and `vars(obj)` are the live dict of the object's
 attributes, also when kept in a variable or given to a function: a change
-of one shows in the other, and `self.__dict__ = state` replaces it. A
+of one shows in the other, and `self.__dict__ = state` replaces it.
+With a mapping from outside in place of `state`, or given to `update()`,
+or whose items a loop stores (`for k, v in conf.items(): setattr(self, k,
+v)`), reading `self.rate` asks whether the mapping has it (`?'rate' in
+conf`) and gives that item. A
 `property` or `cached_property` read from its class (`Box.area`) is that
 object, with `fget`, `func`, `__doc__` and the rest; `property(...)` and
 `functools.cached_property(...)` may be called by name. `functools.update_wrapper(self, func)` gives such an object the
@@ -687,15 +695,32 @@ real file format), the object is what the rest of the constructor makes:
 a statement that raises or cannot be run is passed over, and an attribute
 it would have set is a value from outside (`self.rows`), the same one in
 both versions. A note says so. The same is done when it fails only once
-the questions it asks about outside values are answered. An attribute left without a value in only
+the questions it asks about outside values are answered. What the class's
+own `__new__` sets counts as set by the constructor. An attribute left without a value in only
 one of the versions makes the case UNKNOWN. This is not done for a
 constructor that turns its arguments away before its body runs, for one
 that always raises (`raise NotImplementedError` at its top level), nor for
 abstract classes and exceptions. A parameter that
 `__init__` hands on unchanged to `super().__init__` or to another class
-of the analyzed code is typed by how that constructor uses it, and one
+of the analyzed code, also in `*args` or `**kwargs`, is typed by how that
+constructor uses it, and one whose items become attributes
+(`vars(self).update(conf)`) gets a mapping from outside; one
 whose default calls something (`options=Options()`) keeps that default
 when nothing else tells its type.
+
+A method may need what other code does first: an attribute the constructor
+leaves as `None` or does not set (`self.model = build(data)` in `fit()`),
+or a module name a function binds (`global manager`). Called alone it
+fails on every input (`'NoneType' object has no attribute 'predict'`).
+When most cases fail this way in both versions, Explore runs them again
+with a value in such a place: what the analyzed code stores there, an
+object of the class it makes or the annotation names, a literal, or an
+outside value when neither tells. That is kept when more cases come to an
+end; a note says which places got a value. In a scenario a stub named like the attribute or the name does
+the same (`"m.Window.panel": {"new": "m.Panel", "args": {...}}`,
+`"m.manager": ...`). An attribute that only code outside the class sets is
+found when it is annotated; `mod.NAME = value` in another module is not.
+
 `isinstance()` of a builtin value against a standard-library class outside
 its hierarchy (`io.TextIOBase`, `pathlib.Path`) is False, and against the
 `numbers` ABCs it follows the numeric tower; such classes are values, so
@@ -1231,7 +1256,9 @@ the others; what no parameter takes goes on in the callee's `**kwargs`,
 next to the keywords given by name. Unpacked into a display or a call (`[*v]`, `f(*v)`),
 added to a list (`xs += v`, `xs.extend(v)`) or made one (`list(v)`), a
 value from outside has no item or one, as in a loop; `zip(*v)` is an
-external value. A loop over a sequence of the analyzed code (a class with
+external value. An item under a function or an object of the analyzed code
+(`kernel[grid](x)`) is an external value too, and it depends on that key.
+A loop over a sequence of the analyzed code (a class with
 `__getitem__`, or whose `__iter__` counts up) that takes its items from
 outside ends after no item or one too. Text
 methods, slices and `%` that get a value from outside where a number or
@@ -1281,7 +1308,15 @@ after a function of `tools` sets it again; `tools.tracer` shows the new one.
 A name the module binds nowhere, with an `import *`
 of one module outside the analyzed code (`from colorama import *`, then
 `Fore.RED`), is that module's name (`<external colorama.Fore>`), or its
-constant for a standard-library module.
+constant for a standard-library module; read through the module
+(`helper.Fore`) or a second `import *` it is the same name. A module that
+puts another object in its place (`sys.modules[__name__] = ...`, or a call
+that gets `__name__`) has the names it imports under `if TYPE_CHECKING:`,
+when other modules import them from it. A name that only a branch of the
+import binds which does not run under the answers given is a `NameError`,
+and answers that lead the import to its own `raise` make no case. Each
+condition with other arguments (`which("a")`, `which("b")`) is a question
+of its own.
 
 A decision about an external value is a *question*: its truth
 (`if resp.ok`), `is None`, `==`, `<` or `in` against a literal,
@@ -1296,7 +1331,8 @@ A round is kept when it settles more of its own cases than the one before,
 or, while something not seen before holds them up (the answers led
 further), a share of them at most 2 in 64 smaller: rounds sample other
 cases, so one case more or less says little. The round that settled the
-most cases stays aside and is used when no later round settles as many.
+most cases stays aside and is used when no later round settles as many; a
+case that names how the versions use outside code differently counts half.
 A round held up by questions its own
 answers raised (`"verified" in cols` answered true skips a call, so the
 next `execute()` has another number) gets one more round with those
@@ -1816,7 +1852,7 @@ changes a result that fits.
   `json.dumps` indent, a seek before a write) are checked before anything
   is built.
 - Nesting: comparing, hashing, copying, printing or returning a value
-  nested more than 64 containers deep is unknown. Building and passing
+  nested more than 250 containers deep is unknown. Building and passing
   such a value around is not.
 - Shared structure: `a = [a, a]` in a loop builds a small value that is
   huge when written out. Copying, comparing and printing count the items

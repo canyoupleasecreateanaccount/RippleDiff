@@ -1,0 +1,106 @@
+Callbacks in a list: when one of them changed, that is what the versions differ in, also when
+nothing is known about another one after it.
+=== base m.py
+import widgets
+
+
+class Bus:
+    def __init__(self):
+        self.handlers = {}
+
+    def add(self, event, handler):
+        self.handlers.setdefault(event, []).append(handler)
+
+
+bus = Bus()
+
+
+class Panel:
+    def __init__(self, view):
+        self.view = view
+
+    def connect(self):
+        limit()
+        found = [self.on_cancel, self.on_edit, widgets.bind(self.on_edit), self.on_start]
+        for h in found:
+            bus.add("panel", h)
+        return found
+
+    def on_cancel(self):
+        return 1
+
+    def on_edit(self):
+        return self.view.edit()
+
+    def on_start(self):
+        return self.view.start()
+
+
+def limit():
+    return 3
+
+
+def steps(view):
+    p = Panel(view)
+    limit()
+    return [p.on_edit, p.on_start]
+
+
+def all_steps(view):
+    p = Panel(view)
+    limit()
+    return [p.on_cancel, p.on_start]
+=== head m.py
+import widgets
+
+
+class Bus:
+    def __init__(self):
+        self.handlers = {}
+
+    def add(self, event, handler):
+        self.handlers.setdefault(event, []).append(handler)
+
+
+bus = Bus()
+
+
+class Panel:
+    def __init__(self, view):
+        self.view = view
+
+    def connect(self):
+        limit()
+        found = [self.on_cancel, self.on_edit, widgets.bind(self.on_edit), self.on_start]
+        for h in found:
+            bus.add("panel", h)
+        return found
+
+    def on_cancel(self):
+        return 2
+
+    def on_edit(self):
+        return self.view.edit()
+
+    def on_start(self):
+        return self.view.start()
+
+
+def limit():
+    return 4
+
+
+def steps(view):
+    p = Panel(view)
+    limit()
+    return [p.on_edit, p.on_start]
+
+
+def all_steps(view):
+    p = Panel(view)
+    limit()
+    return [p.on_cancel, p.on_start]
+=== expect
+m.Panel.connect: outside_changed
+m.steps: same
+m.all_steps: outside_changed

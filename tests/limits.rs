@@ -269,10 +269,10 @@ fn deep_nesting_is_not_walked() {
     let bodies = [
         nest(4500, "    return 1"),
         nest(4500, "    return a == b"),
-        nest(100, "    return a"),
-        nest(100, "    return str(a)"),
-        nest(100, "    return copy.deepcopy(a)"),
-        nest(60, "    return len(str(a))"),
+        nest(300, "    return a"),
+        nest(300, "    return str(a)"),
+        nest(300, "    return copy.deepcopy(a)"),
+        nest(240, "    return len(str(a))"),
         "    a = ()\n    for i in range(9999):\n        a = (a,)\n    return 1".to_owned(),
     ];
     let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
@@ -290,8 +290,8 @@ fn deep_nesting_is_not_walked() {
     assert_eq!(after(&r[2]), TOO_DEEP);
     assert_eq!(after(&r[3]), TOO_DEEP);
     assert_eq!(after(&r[4]), TOO_DEEP);
-    // 60 levels are within the limit.
-    assert_eq!(after(&r[5]), "VALUE 122");
+    // 240 levels are within the limit.
+    assert_eq!(after(&r[5]), "VALUE 482");
     assert!(unrecorded(&r[5]).is_empty());
     assert_eq!(after(&r[6]), "VALUE 1");
 }

@@ -1420,7 +1420,12 @@ impl Cx<'_> {
     /// The two functions run the same code on equal captured values.
     fn same_func(&mut self, f: &FuncVal, g: &FuncVal, depth: usize) -> bool {
         let cells = (self.cells.clone(), self.around.clone());
+        // Of a list of functions the first change found names the cause.
+        let earlier = self.cause.take();
         let same = self.same_closures(f, g, depth);
+        if same || matches!(earlier, Some(Cause::Changed(_) | Cause::Values(_))) {
+            self.cause = earlier;
+        }
         if !same {
             // What was only taken as the same on the way.
             (self.cells, self.around) = cells;
@@ -2151,6 +2156,20 @@ impl Cx<'_> {
         }) {
             return Name::Ok;
         }
+        // A name the module has through `from m import *` only.
+        if let Some((module, name)) = full.rsplit_once('.')
+            && let [Some(from), Some(other)] =
+                [self.before, self.after].map(|e| eval::starred(e, module, name))
+            && from == other
+        {
+            let known = |e: &dyn SimEnv| {
+                (from.rsplit_once('.')).is_some_and(|(m, _)| e.parsed_module(m).is_some())
+            };
+            return match known(self.before) || known(self.after) {
+                true => self.module_name(&from),
+                false => Name::Ok,
+            };
+        }
         // A sentinel instance (`EMPTY = EmptyType()`) of an unchanged class
         // with no `__init__` and only special methods that read it.
         if let (Some(x), Some(y)) = (b.module_objects.get(full), a.module_objects.get(full))
@@ -2497,6 +2516,18 @@ impl Cx<'_> {
     /// also in functions, and what the import leaves in their names. Not
     /// known where one of them imports by a computed name.
     fn module_same(&mut self, name: &str) -> bool {
+        match self.module_change(name) {
+            Ok(()) => true,
+            Err(cause) => {
+                self.cause = cause.or(self.cause.take());
+                false
+            }
+        }
+    }
+
+    /// The first change found in the module `name` or in what it imports;
+    /// `None`: what is there is not known.
+    fn module_change(&self, name: &str) -> Result<(), Option<Cause>> {
         let sides = [self.before, self.after];
         let mut todo = vec![name.to_owned()];
         let mut seen = BTreeSet::new();
@@ -2509,19 +2540,17 @@ impl Cx<'_> {
                 // Outside the repository.
                 [None, None] => continue,
                 _ => {
-                    self.cause = Some(Cause::Changed(format!("the module {m}")));
-                    return false;
+                    return Err(Some(Cause::Changed(format!("the module {m}"))));
                 }
             };
             if b.text != a.text {
-                self.cause = Some(Cause::Changed(format!("the module {m}")));
-                return false;
+                return Err(Some(Cause::Changed(format!("the module {m}"))));
             }
             if ["importlib", "__import__", "exec(", "runpy"]
                 .iter()
                 .any(|by_name| b.text.contains(by_name))
             {
-                return false;
+                return Err(None);
             }
             for env in sides {
                 todo.extend(env.enums().modules_imported(b, &m));
@@ -2542,7 +2571,10 @@ impl Cx<'_> {
                     .filter(|full| inside(full)),
             );
         }
-        set.into_iter().all(|full| self.same_import_runs(full))
+        match set.into_iter().all(|full| self.same_import_runs(full)) {
+            true => Ok(()),
+            false => Err(None),
+        }
     }
 
     /// Whether the import runs the same code for the value of `full`, a

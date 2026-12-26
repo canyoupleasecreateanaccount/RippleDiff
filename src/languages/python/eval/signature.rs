@@ -5,6 +5,7 @@
 
 use super::names::no_annotations;
 use super::*;
+use crate::languages::python::library;
 use crate::languages::python::value::{EnumKind, EnumMember, Object, ObjectKind};
 use crate::languages::python::watch::Tracked;
 use std::rc::Rc;
@@ -38,11 +39,11 @@ pub(super) fn constant(full: &str) -> Option<Value> {
     if let Some(i) = attr.and_then(|a| KINDS.iter().position(|k| *k == a)) {
         return Some(kind(i));
     }
-    matches!(
-        full,
-        "inspect._empty" | "inspect.Parameter.empty" | "inspect.Signature.empty"
-    )
-    .then(empty)
+    match full {
+        "inspect._empty" | "inspect.Parameter.empty" | "inspect.Signature.empty" => Some(empty()),
+        "inspect._void" => Some(Value::Class(full.into())),
+        _ => None,
+    }
 }
 
 const NOT_EVALUATED: &str = "annotations are not evaluated";
@@ -82,6 +83,98 @@ fn empty() -> Value {
 /// the text of its annotation).
 pub(super) type Param = (String, usize, Option<Option<Value>>, Option<String>);
 
+/// Where a signature comes from.
+enum Source {
+    /// The signature a callable keeps as `__signature__`.
+    Ready(Value),
+    /// A callable from outside the analyzed code.
+    Outside(Value),
+    /// Its parameters, and the function whose annotations they have.
+    Params(Vec<Param>, Option<String>),
+}
+
+impl Source {
+    /// The same with other parameters.
+    fn with(
+        self,
+        change: impl FnOnce(Vec<Param>) -> Result<Vec<Param>, String>,
+    ) -> Result<Source, String> {
+        match self {
+            Source::Params(params, of) => Ok(Source::Params(change(params)?, of)),
+            _ => Err("the signature of what wraps this callable is not known".into()),
+        }
+    }
+}
+
+fn same_function(f: &value::FuncVal) -> value::FuncVal {
+    value::FuncVal {
+        symbol: f.symbol.clone(),
+        captured: f.captured.clone(),
+        bound: f.bound.clone(),
+        raw: f.raw,
+        lambda: f.lambda.clone(),
+        partial: f.partial.clone(),
+        partial_kwargs: f.partial_kwargs.clone(),
+        attrs: Tracked::new(f.attrs.borrow().clone()),
+    }
+}
+
+/// The parameters of a method once it has its object.
+fn without_first(mut params: Vec<Param>) -> Result<Vec<Param>, String> {
+    match params.first().map(|p| p.1) {
+        Some(0 | 1) => {
+            params.remove(0);
+        }
+        Some(2) => {}
+        _ => return Err("a bound method without a first parameter".into()),
+    }
+    Ok(params)
+}
+
+/// The parameters `functools.partial` leaves, given its `given` positional
+/// arguments and its keywords `named`.
+fn after_partial(
+    params: Vec<Param>,
+    given: usize,
+    mut named: Vec<(String, Val)>,
+) -> Result<Vec<Param>, String> {
+    let mut out = Vec::new();
+    let mut last = Vec::new();
+    let mut taken = given;
+    // From the first parameter given by keyword on, the others can only be
+    // given by keyword too.
+    let mut by_name = false;
+    for (name, kind, default, note) in params {
+        if taken > 0 && kind <= 1 {
+            taken -= 1;
+            continue;
+        }
+        let at = named.iter().position(|(n, _)| *n == name && kind != 0);
+        let default = match at.map(|at| named.remove(at).1) {
+            Some(v) => {
+                by_name |= kind == 1;
+                Some(v)
+            }
+            None => default,
+        };
+        match kind {
+            2 if by_name => {}
+            2 => {
+                taken = 0;
+                out.push((name, kind, default, note));
+            }
+            1 if by_name => last.push((name, 3, default, note)),
+            _ if by_name => last.push((name, kind, default, note)),
+            _ => out.push((name, kind, default, note)),
+        }
+    }
+    if taken > 0 {
+        return Err("the partial has more arguments than the callable takes".into());
+    }
+    out.append(&mut last);
+    Ok(out)
+}
+
 impl Interp<'_> {
     /// The parameters of a def of the snapshot, as CPython's signature lists
     /// them, or why they are not known.
@@ -90,28 +183,42 @@ impl Interp<'_> {
         f: &value::FuncVal,
         depth: usize,
     ) -> Result<Vec<Param>, String> {
-        if f.lambda.is_some() || !f.partial.is_empty() || !f.partial_kwargs.is_empty() {
-            return Err(
-                "the signature of a lambda or partial is outside the simulation subset".into(),
-            );
+        if f.is_partial() {
+            return Err("the signature of a partial is outside the simulation subset".into());
         }
-        let Some((def, _, _)) = self.snap.function(&f.symbol) else {
-            return Err("the signature of this callable is outside the simulation subset".into());
+        let snap = self.snap;
+        // One written at module or class level is of its module.
+        let around = |owner: &str| match snap.function(owner) {
+            Some(_) => snap.module_of(owner).unwrap_or_default().to_owned(),
+            None => owner.to_owned(),
         };
-        if !f.raw && self.has_decorators(&f.symbol) {
+        let of_lambda = f.lambda.as_ref().and_then(|(owner, start, end)| {
+            let range = TextRange::new((*start).into(), (*end).into());
+            let module = snap.parsed_module(&around(owner))?;
+            find_lambda(AnyNodeRef::from(&module.ast), range)
+        });
+        let none = ast::Parameters::default();
+        let p = match (&f.lambda, of_lambda, snap.function(&f.symbol)) {
+            (Some(_), Some(l), _) => l.parameters.as_deref().unwrap_or(&none),
+            (None, _, Some((def, _, _))) => &def.parameters,
+            _ => {
+                return Err(
+                    "the signature of this callable is outside the simulation subset".into(),
+                );
+            }
+        };
+        if !f.raw && f.lambda.is_none() && self.has_decorators(&f.symbol) {
             return Err(
                 "the signature of a decorated function is outside the simulation subset".into(),
             );
         }
-        let module = self
-            .snap
-            .module_of(&f.symbol)
-            .unwrap_or_default()
-            .to_owned();
-        let p = &def.parameters;
+        let module = match &f.lambda {
+            Some((owner, _, _)) => around(owner),
+            None => snap.module_of(&f.symbol).unwrap_or_default().to_owned(),
+        };
         let mut out = Vec::new();
         let note = |p: &ast::Parameter| {
-            let text = &self.snap.parsed_module(&module)?.text;
+            let text = &snap.parsed_module(&module)?.text;
             Some(text[p.annotation.as_ref()?.range()].to_owned())
         };
         let default = |pd: &ast::ParameterWithDefault| -> Option<Option<Value>> {
@@ -225,14 +332,11 @@ impl Interp<'_> {
                 Err("the signature of a builtin is outside the simulation subset".into())
             }
             Value::Func(f) => {
-                let mut params = self.def_params(f, depth)?;
-                if f.bound.is_some() {
-                    if params.first().is_none_or(|p| p.1 > 1) {
-                        return Err("a bound method without a first parameter".into());
-                    }
-                    params.remove(0);
+                let params = self.def_params(f, depth)?;
+                match &f.bound {
+                    Some(_) => without_first(params),
+                    None => Ok(params),
                 }
-                Ok(params)
             }
             Value::Class(c) => {
                 let def = self
@@ -241,11 +345,13 @@ impl Interp<'_> {
                     .record_def(c)
                     .cloned()
                     .ok_or("the signature of this class is outside the simulation subset")?;
+                let called = def.metaclass.as_deref();
+                let called = called.and_then(|m| self.snap.enums().find_method(m, "__call__"));
                 if def.opaque.is_some()
+                    || called.is_some()
                     || def.kind != crate::languages::python::enums::RecordKind::Plain
                     || def.multiple_bases
                     || self.snap.enums().find_method(c, "__new__").is_some()
-                    || self.snap.enums().find_method(c, "__call__").is_some()
                 {
                     return Err(
                         "the signature of this class is outside the simulation subset".into(),
@@ -273,6 +379,87 @@ impl Interp<'_> {
         }
     }
 
+    /// What the signature of `v` is read from: past decorators and the
+    /// functions that wrap another one, the object of a method, the
+    /// arguments of a `partial`.
+    fn signature_source(&mut self, v: &Value, depth: usize) -> R<Result<Source, String>> {
+        const MOST_WRAPPED: usize = 32;
+        let mut v = v.clone();
+        for _ in 0..MOST_WRAPPED {
+            let next = match &v {
+                Value::Func(f) if f.symbol.starts_with("<builtin>.") => break,
+                Value::Func(f) if f.bound.is_some() => {
+                    let mut own = same_function(f);
+                    own.bound = None;
+                    let of = self.signature_source(&Value::Func(Rc::new(own)), depth)?;
+                    return Ok(of.and_then(|s| s.with(without_first)));
+                }
+                Value::Func(f) => {
+                    let of_partial = f.is_partial();
+                    let wrapped = match self.stored_on(f, "__signature__") {
+                        Some(Some(Value::None)) | None => self.stored_on(f, "__wrapped__"),
+                        Some(Some(sig @ Value::Object(_))) => {
+                            return Ok(Ok(Source::Ready(sig)));
+                        }
+                        Some(_) => return Ok(Err("its __signature__ is not known".into())),
+                    };
+                    if let Some(wrapped) = wrapped {
+                        match wrapped {
+                            Some(wrapped) => wrapped,
+                            None => return Ok(Err("its __wrapped__ is not known".into())),
+                        }
+                    } else if of_partial {
+                        let mut own = same_function(f);
+                        let (given, named) = (
+                            std::mem::take(&mut own.partial).len(),
+                            std::mem::take(&mut own.partial_kwargs),
+                        );
+                        let held = f.attr(value::PARTIAL_OF);
+                        let own = held.unwrap_or_else(|| Value::Func(Rc::new(own)));
+                        let of = self.signature_source(&own, depth)?;
+                        return Ok(of.and_then(|s| s.with(|p| after_partial(p, given, named))));
+                    } else if self.decorators_replace(f) {
+                        match self.decorated(&f.symbol, depth)? {
+                            Ok(made) => made,
+                            Err(text) => {
+                                return Ok(Err(format!(
+                                    "the signature of what @{text} makes is not known"
+                                )));
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Value::Object(o) if value::is_placeholder(&o.class) => break,
+                Value::Object(o) => {
+                    let known = |name: &str| o.get(name).filter(|v| !matches!(v, Value::None));
+                    if let Some(sig @ Value::Object(_)) = known("__signature__") {
+                        return Ok(Ok(Source::Ready(sig)));
+                    }
+                    if let Some(wrapped) = known("__wrapped__") {
+                        wrapped
+                    } else if self.has_method(&v, "__call__")
+                        && let Some(Some(call)) = self.get_attribute(&v, "__call__", depth)?
+                        && matches!(call, Value::Func(_))
+                    {
+                        call
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            };
+            v = next;
+        }
+        if matches!(&v, Value::Object(o) if value::is_placeholder(&o.class)) {
+            return Ok(Ok(Source::Outside(v)));
+        }
+        let of = self.signature_of(&v);
+        let params = self.callable_params(&v, depth);
+        Ok(params.map(|p| Source::Params(p, of)))
+    }
+
     /// `inspect.signature(f)` and `inspect.getfullargspec(f)`.
     pub(super) fn signature_call(
         &mut self,
@@ -280,31 +467,61 @@ impl Interp<'_> {
         args: &[Value],
         kwargs: &[(String, Value)],
         depth: usize,
-    ) -> Val {
+    ) -> R<Val> {
         let flags = kwargs.iter().all(|(_, v)| matches!(v, Value::Bool(_)));
         let ([v], true) = (args, flags) else {
-            return self.unknown(format!(
+            return Ok(self.unknown(format!(
                 "{name}() with these arguments is outside the simulation subset"
-            ));
+            )));
         };
-        // A callable from outside the analyzed code: its signature is a
-        // value from outside.
-        if matches!(v, Value::Object(o) if value::is_placeholder(&o.class)) {
-            let args: Vec<Val> = args.iter().cloned().map(Some).collect();
-            let kwargs: Vec<(String, Val)> = kwargs
-                .iter()
-                .map(|(n, v)| (n.clone(), Some(v.clone())))
-                .collect();
-            return self.external_call(name, &args, &kwargs);
-        }
-        let params = match self.callable_params(v, depth) {
-            Ok(p) => p,
-            Err(why) => return self.unknown(why),
+        let reason = self.reason.clone();
+        let source = if name == "inspect.getfullargspec" {
+            let made = match v {
+                Value::Func(f) if f.bound.is_some() && self.has_decorators(&f.symbol) => {
+                    let mut own = same_function(f);
+                    own.bound = None;
+                    match self.decorators_replace(&own) {
+                        true => self.decorated(&f.symbol, depth)?.ok(),
+                        false => None,
+                    }
+                }
+                Value::Func(f) if self.decorators_replace(f) => {
+                    self.decorated(&f.symbol, depth)?.ok()
+                }
+                _ => None,
+            };
+            let v = made.unwrap_or_else(|| v.clone());
+            if !self.is_outside(&v) {
+                let params = match self.callable_params(&v, depth) {
+                    Ok(p) => p,
+                    Err(why) => return Ok(self.unknown(why)),
+                };
+                self.reason = reason;
+                return Ok(self.full_arg_spec(&v, params, depth));
+            }
+            Ok(Source::Outside(v))
+        } else {
+            self.signature_source(v, depth)?
         };
-        if name == "inspect.getfullargspec" {
-            return self.full_arg_spec(v, params, depth);
-        }
-        let of = self.signature_of(v);
+        let (params, of) = match source {
+            Ok(Source::Params(params, of)) => (params, of),
+            Ok(Source::Ready(sig)) => {
+                self.reason = reason;
+                return Ok(Some(sig));
+            }
+            // A callable from outside the analyzed code: its signature is a
+            // value from outside.
+            Ok(Source::Outside(v)) => {
+                self.reason = reason;
+                let kwargs: Vec<(String, Val)> = kwargs
+                    .iter()
+                    .map(|(n, v)| (n.clone(), Some(v.clone())))
+                    .collect();
+                return Ok(self.external_call(name, &[Some(v)], &kwargs));
+            }
+            Err(why) => return Ok(self.unknown(why)),
+        };
+        self.reason = reason;
         let notes = match &of {
             Some(f) => self.annotation_values(f, depth),
             None => Vec::new(),
@@ -312,10 +529,7 @@ impl Interp<'_> {
         let note = |name: &str| notes.iter().find(|(n, _)| n == name).map(|(_, v)| v);
         let mut items = Vec::new();
         for (pname, k, default, annotated) in params {
-            let obj = value::plain_object("inspect.Parameter");
-            let Value::Object(o) = &obj else {
-                unreachable!()
-            };
+            let o = self.library_object("inspect.Parameter");
             o.set("name", Value::str(&pname));
             o.set("kind", kind(k));
             match default {
@@ -331,28 +545,30 @@ impl Interp<'_> {
                 (_, Some(Some(v))) => o.set("annotation", v.clone()),
                 _ => o.set_unknown("annotation", NOT_EVALUATED.into()),
             }
-            o.set("empty", empty());
-            for (i, kname) in KINDS.iter().enumerate() {
-                o.set(kname, kind(i));
-            }
-            items.push((Value::str(&pname), obj));
+            items.push((Value::str(&pname), Value::Object(o)));
         }
-        let sig = value::plain_object("inspect.Signature");
-        if let Value::Object(o) = &sig {
-            o.set("parameters", Value::dict(items));
-            o.set("empty", empty());
-            match (&of, note("return")) {
-                (_, Some(Some(v))) => o.set("return_annotation", v.clone()),
-                (Some(_), None) => o.set("return_annotation", empty()),
-                _ => o.set_unknown("return_annotation", NOT_EVALUATED.into()),
-            }
+        let sig = self.library_object("inspect.Signature");
+        sig.set("parameters", Value::dict(items));
+        match (&of, note("return")) {
+            (_, Some(Some(v))) => sig.set("return_annotation", v.clone()),
+            (Some(_), None) => sig.set("return_annotation", empty()),
+            _ => sig.set_unknown("return_annotation", NOT_EVALUATED.into()),
         }
-        Some(sig)
+        Ok(Some(Value::Object(sig)))
+    }
+
+    /// An object of a class of the library (`library/_inspect.py`) without
+    /// attributes yet.
+    fn library_object(&self, class: &str) -> Rc<Object> {
+        let def = library::record(class).expect("a class of the library");
+        self.blank_object(class, def)
     }
 
     /// The function whose definition the signature of `v` is read from.
     fn signature_of(&self, v: &Value) -> Option<String> {
         match v {
+            // One without a `def` has no annotations.
+            Value::Func(f) if f.lambda.is_some() => Some(String::new()),
             Value::Func(f) => self.snap.function(&f.symbol).map(|_| f.symbol.clone()),
             Value::Class(c) => {
                 let (init, _) = self.snap.enums().find_method(c, "__init__")?;

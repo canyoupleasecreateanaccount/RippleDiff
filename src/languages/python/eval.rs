@@ -47,6 +47,7 @@ mod names;
 mod numbers;
 mod object_dicts;
 mod pathlib;
+mod places;
 mod re_calls;
 mod rebinding;
 mod signature;
@@ -110,10 +111,42 @@ pub struct SharedLookups {
     /// The attributes the constructors of a class set, by class (see
     /// `unfinished`).
     set_by_constructor: RwLock<HashMap<String, std::sync::Arc<Vec<String>>>>,
+    /// What a module binds itself, and the modules it runs `from m import *`
+    /// of (see `starred`).
+    exports: RwLock<HashMap<String, std::sync::Arc<ModuleExports>>>,
     /// See `simulation::funcs::import_runs::digest`.
     pub import_runs: RwLock<HashMap<String, Option<u64>>>,
     /// See `simulation::funcs::import_runs::changed`.
     pub import_changes: RwLock<HashMap<String, Option<String>>>,
+}
+
+/// See `starred`.
+struct ModuleExports {
+    /// `None`: any name may be bound.
+    names: Option<HashSet<String>>,
+    stars: Vec<String>,
+}
+
+fn module_exports(env: &dyn SimEnv, name: &str) -> Option<std::sync::Arc<ModuleExports>> {
+    let kept = env.lookups().map(|l| &l.exports);
+    if let Some(found) = kept.and_then(|k| k.read().ok()?.get(name).cloned()) {
+        return Some(found);
+    }
+    let m = env.parsed_module(name)?;
+    let found = std::sync::Arc::new(ModuleExports {
+        names: (!binds_dynamically(m)).then(|| module_names(m).0),
+        stars: star_bases(m, name),
+    });
+    if let Some(mut kept) = kept.and_then(|k| k.write().ok()) {
+        kept.insert(name.to_owned(), found.clone());
+    }
+    Some(found)
+}
+
+impl ModuleExports {
+    fn binds(&self, name: &str) -> bool {
+        self.names.as_ref().is_none_or(|n| n.contains(name))
+    }
 }
 
 /// The constant the class named `label` gives its objects for `name`.
@@ -541,6 +574,9 @@ pub struct RunResult {
     pub made_answers: Vec<(String, bool)>,
     /// Plain values looked up in containers or compared with others.
     pub lookups: Vec<crate::model::Lookup>,
+    /// The attribute (`pkg.models.Predictor.model`) or name of a module
+    /// that held the `None` the run failed on.
+    pub none_place: Option<String>,
     /// What those questions mean, where it is plain (see
     /// [`crate::model::QuestionFact`]).
     pub facts: Vec<crate::model::QuestionFact>,
@@ -791,6 +827,10 @@ pub struct Interp<'s> {
     made_answers: BTreeMap<String, Value>,
     /// See [`RunResult::lookups`].
     lookups: Vec<crate::model::Lookup>,
+    /// What the stubs give attributes and names of modules.
+    places: places::Places,
+    /// The attribute or name of a module `None` was read from last.
+    none_read: Option<String>,
     /// The questions answered, by a stub or by the run, by their text with
     /// the call counts blanked (see `question_family`), with these counts.
     asked: HashMap<String, Vec<(String, Vec<u32>)>>,
@@ -2051,6 +2091,21 @@ impl<'s> Interp<'s> {
     /// `global` (from its initial value) or a module-level object (built
     /// once per run). `None` when the symbol is neither.
     fn module_value(&mut self, full: &str, depth: usize) -> R<Option<Val>> {
+        if self.importing > 0 {
+            return self.import_value(full, depth);
+        }
+        self.fill_name(full)?;
+        let first = !self.module_state.contains_key(full);
+        let v = self.import_value(full, depth)?;
+        match &v {
+            Some(Some(Value::None)) => self.none_read = Some(full.to_owned()),
+            Some(v) if first => self.fill_places(v)?,
+            _ => {}
+        }
+        Ok(v)
+    }
+
+    fn import_value(&mut self, full: &str, depth: usize) -> R<Option<Val>> {
         let asked = self.unknown_calls.len();
         let filled_in = std::mem::take(&mut self.filled_in);
         self.import_begins();
@@ -2491,6 +2546,15 @@ impl<'s> Interp<'s> {
         if qualified && let Some(digest) = self.snap.enums().module_bound.get(full).cloned() {
             return Ok(Some(self.environment_name(full, &digest)));
         }
+        if qualified
+            && let Some((module, name)) = full.rsplit_once('.')
+            && let Some(from) = starred(self.snap, module, name)
+        {
+            return Ok(match self.symbol_value(&from, true, depth)? {
+                Some(v) => Some(v),
+                None => Some(self.external_name(&from)),
+            });
+        }
         Ok(None)
     }
 
@@ -2599,10 +2663,7 @@ impl<'s> Interp<'s> {
         };
         Ok(r?.map(|v| match v {
             Some(Value::Func(f))
-                if f.bound.is_none()
-                    && f.partial.is_empty()
-                    && f.partial_kwargs.is_empty()
-                    && !f.symbol.starts_with("<builtin>") =>
+                if f.bound.is_none() && !f.is_partial() && !f.symbol.starts_with("<builtin>") =>
             {
                 Some(Value::Func(std::rc::Rc::new(value::FuncVal {
                     symbol: f.symbol.clone(),
@@ -3786,6 +3847,8 @@ impl<'s> Interp<'s> {
             stubs,
             made_answers: BTreeMap::new(),
             lookups: Vec::new(),
+            places: Default::default(),
+            none_read: None,
             asked: {
                 let mut asked: HashMap<String, Vec<(String, Vec<u32>)>> = HashMap::default();
                 for key in stubs.keys().filter(|k| k.starts_with('?')) {
@@ -3950,6 +4013,7 @@ impl<'s> Interp<'s> {
     ) -> RunResult {
         watch::reset();
         value::begin_run();
+        self.find_places();
         // `{"new": ...}` inputs: build the object with its constructor.
         let mut ready = Vec::new();
         let mut built = Vec::new();
@@ -3988,6 +4052,14 @@ impl<'s> Interp<'s> {
                 ready.push((name, v, prov, reason));
             }
         }
+        for (_, v, ..) in &ready {
+            if failed.is_none()
+                && let Err(stop) = self.fill_places(v)
+            {
+                failed = Some(Err(stop));
+            }
+        }
+        self.none_read = None;
         let built_cells = self.cells.len();
         // What building the inputs set is no doing of the entry.
         self.outside_sets.clear();
@@ -4027,6 +4099,7 @@ impl<'s> Interp<'s> {
                 other => other,
             };
         }
+        let none_place = self.none_place(&result);
         // A run that ends although it computed an unknown value it did not
         // use: an exception Python may raise there is not modeled.
         if let (Some(first), Ok(Some(_)) | Err(Abort::Raise { .. })) = (&self.first_cause, &result)
@@ -4154,6 +4227,7 @@ impl<'s> Interp<'s> {
             unknown_calls: self.unknown_calls,
             questions: self.answered,
             lookups: std::mem::take(&mut self.lookups),
+            none_place,
             made_answers: self
                 .made_answers
                 .into_iter()
@@ -4961,14 +5035,18 @@ impl<'s> Interp<'s> {
     }
 
     /// An input Explore made up for a class that is not one of the
-    /// analyzed code (`<input>.UUID`), nor a module-level object.
+    /// analyzed code (`<input>.UUID`), or for an attribute nothing tells
+    /// the type of (`<input>.Graph.fst`), but no module-level object.
     fn made_up_outside(&self, o: &value::Object) -> bool {
-        let short = value::unnumbered(value::placeholder_label(&o.class));
+        if !value::is_synthesized(&o.class) {
+            return false;
+        }
+        let label = value::unnumbered(value::placeholder_label(&o.class));
+        let short = label.rsplit('.').next().unwrap_or(label);
         let enums = self.snap.enums();
         let named = |k: &String| k.rsplit('.').next() == Some(short);
-        value::is_synthesized(&o.class)
-            && !short.starts_with("module-level ")
-            && !short.contains(['.', ' '])
+        !label.starts_with("module-level ")
+            && !label.contains(' ')
             && enums.named_classes(short).next().is_none()
             && !enums.classes.keys().any(named)
     }
@@ -5107,8 +5185,17 @@ impl<'s> Interp<'s> {
             value::start_item_log(o);
         }
         let Some((shown, named)) = index_text(key) else {
-            return self
-                .unknown("an item of a value from outside the analyzed code under this key");
+            // An object or a function of the analyzed code
+            // (`kernel[lambda META: (n,)](...)`): what the lookup gives, as
+            // of any call that is given it, unless the code wrote items.
+            if value::assigned_attrs(o)
+                .iter()
+                .any(|(n, _)| n.starts_with('['))
+            {
+                return self
+                    .unknown("an item of a value from outside the analyzed code under this key");
+            }
+            return self.external_on(o, ".__getitem__", &[Some(key.clone())], &[]);
         };
         let new = o.get(&format!("[{shown}]")).is_none();
         let item = self.external_item_as(o, &shown, &named);
@@ -6298,7 +6385,9 @@ impl<'s> Interp<'s> {
                 // `get()#1`) gets the answer given for an earlier one: the
                 // outside call gives the same each time. Only for the
                 // first few calls, so that a loop asking each time ends.
-                if let Some((used, answer)) = self.earlier_answer(&key) {
+                if let Some((used, answer)) = self.earlier_answer(&key)
+                    && (self.importing == 0 || self.asked_the_same(about, &used))
+                {
                     self.answered_about(about, used);
                     return Some(answer);
                 }
@@ -6321,6 +6410,17 @@ impl<'s> Interp<'s> {
                 None
             }
         }
+    }
+
+    /// Whether the question `used`, answered before, was about calls with
+    /// the arguments of `about`: the conditions of a module's import ask
+    /// about different things (`which("nvidia-smi")`, `which("rocm-smi")`).
+    fn asked_the_same(&self, about: &[String], used: &str) -> bool {
+        self.answered.iter().any(|(k, of)| {
+            k == used
+                && of.len() == about.len()
+                && (of.iter().zip(about)).all(|(a, b)| question_family(a).0 == question_family(b).0)
+        })
     }
 
     /// [`Interp::decide`] for a question of a family (see
@@ -8552,7 +8652,7 @@ impl<'s> Interp<'s> {
             && fv.bound.is_none()
             && fv.captured.is_empty()
             && fv.lambda.is_none()
-            && fv.partial.is_empty()
+            && !fv.is_partial()
             && self.has_decorators(&fv.symbol)
     }
 
@@ -8821,7 +8921,7 @@ impl<'s> Interp<'s> {
         match v {
             Value::Func(fv) if fv.attrs_unknown() => None,
             Value::Func(fv) => self.stored_on(fv, "__qualname__").unwrap_or_else(|| {
-                (fv.partial.is_empty() && fv.partial_kwargs.is_empty())
+                (!fv.is_partial())
                     .then(|| self.qualname(&fv.symbol))
                     .flatten()
                     .map(|q| Value::str(&q))
@@ -9010,10 +9110,7 @@ impl<'s> Interp<'s> {
         if let Some(d) = self.stored_on(fv, "__doc__") {
             return d;
         }
-        if fv.attr("__wrapped__").is_some()
-            || !fv.partial.is_empty()
-            || !fv.partial_kwargs.is_empty()
-        {
+        if fv.attr("__wrapped__").is_some() || fv.is_partial() {
             return None;
         }
         if fv.lambda.is_some() {
@@ -9086,6 +9183,10 @@ impl<'s> Interp<'s> {
         {
             return None;
         }
+        if plain && self.is_outside(&v) && self.plain_stores(&o.class) {
+            self.replace_with_outside(o, v);
+            return None;
+        }
         let why = format!(
             "attributes of a {} were set through __dict__ in a way the run does not follow",
             o.class.rsplit('.').next().unwrap_or(&o.class)
@@ -9105,20 +9206,27 @@ impl<'s> Interp<'s> {
         owner: &Value,
         depth: usize,
     ) -> R<Val> {
-        let mut stored = Some(Vec::new());
-        let mut add = |v: Val, name: Option<&str>| match (v, name, &mut stored) {
-            (Some(v), Some(n), Some(out)) => out.push((Value::str(n), v)),
-            (Some(Value::Dict(d)), None, Some(out)) => out.extend(d.borrow().iter().cloned()),
-            _ => stored = None,
-        };
+        // A mapping from outside is its own key: see `mapping_behind`.
+        let mut given: Vec<(Option<&str>, Val)> = Vec::new();
         for a in call.arguments.args.iter() {
-            add(self.eval(f, a, depth)?, None);
+            given.push((None, self.eval(f, a, depth)?));
         }
         for k in call.arguments.keywords.iter() {
-            add(
-                self.eval(f, &k.value, depth)?,
-                k.arg.as_ref().map(|a| a.as_str()),
-            );
+            let name = k.arg.as_ref().map(|a| a.as_str());
+            given.push((name, self.eval(f, &k.value, depth)?));
+        }
+        let mut stored = Some(Vec::new());
+        for (name, v) in given {
+            match (v, name, &mut stored) {
+                (Some(v), Some(n), Some(out)) => out.push((Value::str(n), v)),
+                (Some(Value::Dict(d)), None, Some(out)) => out.extend(d.borrow().iter().cloned()),
+                (Some(v), None, Some(out))
+                    if self.is_outside(&v) && !value::is_external_text(&v) =>
+                {
+                    out.push((v.clone(), v));
+                }
+                _ => stored = None,
+            }
         }
         let Value::Object(o) = owner else {
             return Ok(self.unknown(format!(
@@ -9147,9 +9255,17 @@ impl<'s> Interp<'s> {
                 .record_def(&o.class)
                 .is_some_and(|d| !d.slots && d.opaque.is_none());
         match stored {
-            Some(stored) if plain && stored.iter().all(|(k, _)| as_str(k).is_some()) => {
+            Some(stored)
+                if plain
+                    && stored.iter().all(|(k, _)| {
+                        as_str(k).is_some() || self.is_outside(k) && self.plain_stores(&o.class)
+                    }) =>
+            {
                 for (k, v) in stored {
-                    o.set(as_str(&k).unwrap_or_default(), v);
+                    match as_str(&k) {
+                        Some(name) => o.set(name, v),
+                        None => o.store_mapping(v),
+                    }
                 }
                 Ok(Some(Value::None))
             }
@@ -9530,8 +9646,7 @@ impl<'s> Interp<'s> {
             // Neither a builtin function nor a `partial` is bound.
             (Some(Value::Func(fv)), Some(me))
                 if fv.bound.is_none()
-                    && fv.partial.is_empty()
-                    && fv.partial_kwargs.is_empty()
+                    && !fv.is_partial()
                     && !fv.symbol.starts_with("<builtin>.") =>
             {
                 Some(Value::Func(std::rc::Rc::new(value::FuncVal {
@@ -9706,7 +9821,12 @@ impl<'s> Interp<'s> {
             return Ok(written.map(Some));
         }
         for (name, v) in names {
-            match self.external_compare(ast::CmpOp::Eq, &name, &Value::str(attr)) {
+            let mapping = self.mapping_behind(&name, &v, attr);
+            let asked = match &mapping {
+                Some(m) => self.external_compare(ast::CmpOp::In, &Value::str(attr), m),
+                None => self.external_compare(ast::CmpOp::Eq, &name, &Value::str(attr)),
+            };
+            match asked {
                 Flow::Value(b) if b.truthy() => {
                     let class = &o.class;
                     // What a descriptor would do with the value is not
@@ -9716,13 +9836,59 @@ impl<'s> Interp<'s> {
                             "attribute .{attr} of the class, set under a name from outside the analyzed code"
                         ))));
                     }
-                    return Ok(Some(Some(v)));
+                    return Ok(Some(match &mapping {
+                        Some(Value::Object(m)) => self.external_subscript(m, &Value::str(attr)),
+                        _ => Some(v),
+                    }));
                 }
                 Flow::Value(_) => {}
                 other => return Ok(Some(self.flow(other)?)),
             }
         }
         Ok(written.map(Some))
+    }
+
+    /// The mapping from outside the analyzed code whose items became
+    /// attributes of an object: all of them (`self.__dict__.update(conf)`,
+    /// kept as the mapping itself), or those a loop stores as they are
+    /// (`for k, v in conf.items(): setattr(self, k, v)`), where the one
+    /// item of the loop stands for any of them. Not when the run already
+    /// knows whether that item is `attr`.
+    fn mapping_behind(&self, name: &Value, v: &Value, attr: &str) -> Option<Value> {
+        let (Value::Object(k), Value::Object(x)) = (name, v) else {
+            return None;
+        };
+        if std::rc::Rc::ptr_eq(k, x) {
+            return Some(name.clone());
+        }
+        if !value::is_external(&k.class)
+            || !value::is_external(&x.class)
+            || value::writes(k).is_some()
+            || value::writes(x).is_some()
+        {
+            return None;
+        }
+        let of = value::placeholder_label(&k.class).strip_suffix("[*][0]")?;
+        if value::placeholder_label(&x.class).strip_suffix("[*][1]") != Some(of) {
+            return None;
+        }
+        let asked = format!(
+            "?{} == {}",
+            value::placeholder_label(&k.class),
+            Value::str(attr)
+        );
+        if self.answer_to(&asked).is_some() {
+            return None;
+        }
+        let (mapping, count) = of.rsplit_once(".items()#")?;
+        if !count.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mapping = value::external_object(mapping);
+        if let Some(Value::Tuple(args)) = value::opaque_args(k) {
+            value::set_opaque_args(&mapping, args.to_vec());
+        }
+        Some(mapping)
     }
 
     /// `del o.name`: whether it finished.
@@ -9955,8 +10121,7 @@ impl<'s> Interp<'s> {
                     && fv.bound.is_none()
                     && fv.captured.is_empty()
                     && fv.lambda.is_none()
-                    && fv.partial.is_empty()
-                    && fv.partial_kwargs.is_empty());
+                    && !fv.is_partial());
             if itself {
                 self.raw_next = true;
                 return self.invoke_body(symbol, binding, depth);
@@ -11600,6 +11765,19 @@ impl<'s> Interp<'s> {
                         continue;
                     }
                     let Some(Value::Object(o)) = owner else {
+                        // Python reads the attribute first.
+                        if let Some(v) = owner.filter(builtin_value) {
+                            let name = at.attr.id.as_str();
+                            if self.get_attribute(&v, name, depth)?.is_none() {
+                                return Err(Abort::Raise {
+                                    exc: "AttributeError".into(),
+                                    msg: format!(
+                                        "'{}' object has no attribute '{name}'",
+                                        v.type_name()
+                                    ),
+                                });
+                            }
+                        }
                         return Ok(Ctl::Blocked("augmented assignment to an attribute of an unknown or non-object value".into()));
                     };
                     if let Some(why) = o.reason_of(at.attr.id.as_str()) {
@@ -11650,6 +11828,9 @@ impl<'s> Interp<'s> {
                         },
                     };
                     let rhs = self.eval(f, &s.value, depth);
+                    if matches!(old, Value::None) {
+                        self.none_in(&o, at.attr.id.as_str());
+                    }
                     let v = rhs.and_then(|r| self.inplace(s.op, Some(old), r, depth));
                     let label = f.module.text[s.target.range()].to_owned();
                     self.record(f, id, NodeKind::Expression, label, &v, Provenance::Computed);
@@ -13528,6 +13709,9 @@ impl<'s> Interp<'s> {
                         {
                             return Ok(got);
                         }
+                        if matches!(v, Value::None) {
+                            self.none_in(o, attr);
+                        }
                         return Ok(Some(v));
                     }
                     if let Some(why) = o.reason_of(attr) {
@@ -13592,6 +13776,9 @@ impl<'s> Interp<'s> {
                         }))));
                     }
                     if let Some(v) = self.snap.enums().class_attr(&o.class, attr) {
+                        if matches!(v, Value::None) {
+                            self.none_in(o, attr);
+                        }
                         return Ok(Some(v));
                     }
                     if let Some(v) = self.class_expr_value(&o.class, attr, Some(&obj), depth)? {
@@ -16419,6 +16606,16 @@ impl<'s> Interp<'s> {
     /// module nor the builtins define, in a module that binds no names
     /// dynamically: Python raises `NameError`.
     fn undefined_global(&mut self, f: &Frame<'s>, name: &str) -> bool {
+        self.reads_globals(f, name)
+            && self
+                .bindings_of(f.module)
+                .is_some_and(|n| !n.contains(name))
+    }
+
+    /// Whether `name` in `f` is a name of the module or of nothing: `f` is a
+    /// module-level function or a method that does not bind it, and it is no
+    /// builtin.
+    fn reads_globals(&self, f: &Frame<'s>, name: &str) -> bool {
         // A name the function binds itself (an import inside the body,
         // `global`) is not an undefined module name.
         if PY_BUILTIN_NAMES.contains(&name)
@@ -16443,11 +16640,7 @@ impl<'s> Interp<'s> {
             1 => self.snap.is_method(&f.symbol),
             _ => false,
         };
-        if !top_level || self.snap.function(&f.symbol).is_none() {
-            return false;
-        }
-        self.bindings_of(f.module)
-            .is_some_and(|n| !n.contains(name))
+        top_level && self.snap.function(&f.symbol).is_some()
     }
 
     /// The names `module` binds (see `module_bindings`), found once for
@@ -18044,8 +18237,7 @@ impl<'s> Interp<'s> {
             && fv.lambda.is_none()
             && fv.bound.is_none()
             && fv.captured.is_empty()
-            && fv.partial.is_empty()
-            && fv.partial_kwargs.is_empty();
+            && !fv.is_partial();
         if !plain || !self.has_decorators(&fv.symbol) {
             return Ok(None);
         }
@@ -21301,17 +21493,23 @@ impl<'s> Interp<'s> {
                     Err(e) => self.flow(e),
                 },
                 ("insert", [i, x]) => {
-                    let Value::Int(i) = i else {
-                        return Some(Ok(
-                            self.unknown("list.insert with a non-int index is outside the subset")
-                        ));
+                    let i = match i {
+                        Value::Int(i) => *i,
+                        Value::Bool(i) => i64::from(*i),
+                        v if builtin_value(v) && !matches!(v, Value::BigInt(_)) => {
+                            let kind = v.type_name();
+                            return raise(
+                                "TypeError",
+                                format!("'{kind}' object cannot be interpreted as an integer"),
+                            );
+                        }
+                        _ => {
+                            let why = "list.insert with a non-int index is outside the subset";
+                            return Some(Ok(self.unknown(why)));
+                        }
                     };
                     let len = l.borrow().len() as i64;
-                    let j = if *i < 0 {
-                        (i + len).max(0)
-                    } else {
-                        (*i).min(len)
-                    };
+                    let j = if i < 0 { (i + len).max(0) } else { i.min(len) };
                     l.borrow_mut().insert(j as usize, x.clone());
                     Ok(Some(Value::None))
                 }
@@ -23989,8 +24187,7 @@ impl<'s> Interp<'s> {
                 if fv.bound.is_none()
                     && fv.lambda.is_none()
                     && fv.captured.is_empty()
-                    && fv.partial.is_empty()
-                    && fv.partial_kwargs.is_empty() =>
+                    && !fv.is_partial() =>
             {
                 Some(fv.symbol.trim_start_matches("<builtin>.").to_owned())
             }
@@ -24095,10 +24292,7 @@ impl<'s> Interp<'s> {
                 AtImport::Value(_) => {
                     match self.conditional_value(&format!("{module}.{name}"), depth)? {
                         Some(Some(Value::Func(fv)))
-                            if fv.bound.is_none()
-                                && fv.lambda.is_none()
-                                && fv.partial.is_empty()
-                                && fv.partial_kwargs.is_empty() =>
+                            if fv.bound.is_none() && fv.lambda.is_none() && !fv.is_partial() =>
                         {
                             let known =
                                 |t: &String| targets.contains(t) || snap.function(t).is_some();
@@ -24412,6 +24606,19 @@ impl<'s> Interp<'s> {
                     if binds_dynamically(parsed) && outside.is_empty() {
                         return Ok(None);
                     }
+                    // Bound only in branches the import does not run.
+                    if !imported
+                        && outside.is_empty()
+                        && body.iter().any(|s| binds_at_import(s, &name))
+                        && self.reads_globals(f, &name)
+                        && self.names_are_plain(&module, 4)
+                        && !set_by_functions(parsed, &name)
+                    {
+                        return Err(Abort::Raise {
+                            exc: "NameError".into(),
+                            msg: format!("name '{name}' is not defined"),
+                        });
+                    }
                     return Ok(if !outside.is_empty() {
                         Some(Found::Import(format!("{}.{name}", outside.join("|"))))
                     } else {
@@ -24445,6 +24652,12 @@ impl<'s> Interp<'s> {
     ) -> R<Option<Option<AtImport<'s>>>> {
         let mut now = None;
         for st in body {
+            // `else: raise RuntimeError("no backend")`: with these answers
+            // the module cannot be imported.
+            if st.is_raise_stmt() {
+                self.impossible = true;
+                return Ok(None);
+            }
             let mut stars = Vec::new();
             collect_stars(st, module, module_name, &mut stars);
             let star = stars.iter().rev().find(|m| self.passes_on(m, name, 4));
@@ -26122,6 +26335,15 @@ impl<'s> Interp<'s> {
                             partial_kwargs: func.partial_kwargs.clone(),
                             attrs: Default::default(),
                         };
+                        if func.is_partial() {
+                            if let Some(f) = func.attr(value::PARTIAL_OF) {
+                                nf.set_attr(value::PARTIAL_OF, f);
+                            }
+                        } else if !func.attrs.borrow().is_empty()
+                            || args_after.is_empty() && kwargs.is_empty()
+                        {
+                            nf.set_attr(value::PARTIAL_OF, Value::Func(func));
+                        }
                         nf.partial.extend(args_after);
                         for (k, v) in kwargs {
                             match nf.partial_kwargs.iter_mut().find(|(n, _)| *n == k) {
@@ -26991,7 +27213,11 @@ impl<'s> Interp<'s> {
                 let origin = dotted(&call.func)
                     .filter(|p| !shadowed(f, p[0]))
                     .and_then(|p| match self.resolve_in(f, &p) {
-                        Some(full) => self.outside_code(&full).then_some(full),
+                        Some(full) if self.outside_code(&full) => Some(full),
+                        Some(full) => {
+                            let (module, name) = full.rsplit_once('.')?;
+                            starred(self.snap, module, name).filter(|n| self.outside_code(n))
+                        }
                         None => Some(p.join(".")),
                     });
                 return match origin {
@@ -29054,6 +29280,41 @@ fn star_bases(m: &ParsedModule, name: &str) -> Vec<String> {
     out
 }
 
+/// What the attribute `name` of `module` is when the module binds it only
+/// through `from m import *`: the name of the module it comes from, of one
+/// outside the analyzed code when no other can have it (`a|b.name`: one of
+/// several).
+pub(crate) fn starred(snap: &dyn SimEnv, module: &str, name: &str) -> Option<String> {
+    fn find(snap: &dyn SimEnv, module: &str, name: &str, depth: usize) -> Option<String> {
+        let mut outside: Vec<&str> = Vec::new();
+        let exports = module_exports(snap, module)?;
+        for base in exports.stars.iter().rev() {
+            let (Some(from), Some(own)) = (snap.parsed_module(base), module_exports(snap, base))
+            else {
+                outside.insert(0, base);
+                continue;
+            };
+            if own.binds(name) {
+                return passes(from, name).then(|| format!("{base}.{name}"));
+            }
+            if depth > 0
+                && let Some(full) = find(snap, base, name, depth - 1)
+            {
+                return Some(full);
+            }
+        }
+        (!outside.is_empty()).then(|| format!("{}.{name}", outside.join("|")))
+    }
+    if name.starts_with('_') {
+        return None;
+    }
+    let own = module_exports(snap, module)?;
+    if own.stars.is_empty() || own.binds(name) {
+        return None;
+    }
+    find(snap, module, name, 4)
+}
+
 /// The modules `st` runs `from m import *` of, in order; those of an
 /// `except` clause before those of its `try`, which count when it works.
 fn collect_stars(st: &Stmt, module: &ParsedModule, name: &str, out: &mut Vec<String>) {
@@ -29326,10 +29587,7 @@ fn bound_to(function: &Value, me: &Value) -> Option<Value> {
     let Value::Func(fv) = function else {
         return None;
     };
-    if fv.symbol.starts_with("<builtin>.")
-        || !fv.partial.is_empty()
-        || !fv.partial_kwargs.is_empty()
-    {
+    if fv.symbol.starts_with("<builtin>.") || fv.is_partial() {
         return None;
     }
     // A method, and a function read on the class.
@@ -31343,9 +31601,7 @@ fn class_of(v: &Value) -> String {
         Value::DateTime(_) => "datetime.datetime".into(),
         Value::TimeDelta(_) => "datetime.timedelta".into(),
         Value::None => "NoneType".into(),
-        Value::Func(f) if !f.partial.is_empty() || !f.partial_kwargs.is_empty() => {
-            "functools.partial".into()
-        }
+        Value::Func(f) if f.is_partial() => "functools.partial".into(),
         Value::Func(f) if f.symbol == FUNCTION_CALL => "method-wrapper".into(),
         Value::Func(f) if f.bound.is_none() => match f.symbol.strip_prefix("<builtin>.") {
             Some(name) if is_builtin_class(name) => "type".into(),
@@ -31604,8 +31860,7 @@ fn question_text(v: &Value, depth: usize) -> Option<String> {
             if func.lambda.is_none()
                 && func.bound.is_none()
                 && func.captured.is_empty()
-                && func.partial.is_empty()
-                && func.partial_kwargs.is_empty() =>
+                && !func.is_partial() =>
         {
             Some(func.symbol.trim_start_matches("<builtin>.").to_owned())
         }

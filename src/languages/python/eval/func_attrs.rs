@@ -81,8 +81,7 @@ impl<'s> Interp<'s> {
         !fv.raw
             && fv.lambda.is_none()
             && fv.captured.is_empty()
-            && fv.partial.is_empty()
-            && fv.partial_kwargs.is_empty()
+            && !fv.is_partial()
             && self.of_module_or_class(&fv.symbol)
     }
 
@@ -166,9 +165,10 @@ impl<'s> Interp<'s> {
             return Ok(Some(Some(v)));
         }
         let builtin = f.symbol.starts_with("<builtin>.");
-        let partial = !f.partial.is_empty() || !f.partial_kwargs.is_empty();
+        let partial = f.is_partial();
         if partial {
             return Ok(match name {
+                "func" if let Some(f) = f.attr(value::PARTIAL_OF) => Some(Some(f)),
                 "func" => Some(Some(Value::Func(std::rc::Rc::new(FuncVal {
                     symbol: f.symbol.clone(),
                     captured: f.captured.clone(),
@@ -293,8 +293,7 @@ impl<'s> Interp<'s> {
         if f.attrs_unknown()
             || f.bound.is_some()
             || f.symbol.starts_with("<builtin>.")
-            || !f.partial.is_empty()
-            || !f.partial_kwargs.is_empty()
+            || f.is_partial()
             || f.lambda.is_none()
                 && (f.raw || one)
                 && (index.open_functions.contains(&f.symbol) || !index.loose_attributes.is_empty())

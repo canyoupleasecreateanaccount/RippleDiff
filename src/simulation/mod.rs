@@ -793,7 +793,7 @@ impl Left {
         let whole = pv::poisoned_in(&v)
             .or_else(|| pv::first_unknown_attr(&v))
             .or_else(|| {
-                let large = pv::measure(&v, eval::TRACE_VALUE_ITEMS).is_err();
+                let large = pv::measure_shared(&v, eval::TRACE_VALUE_ITEMS).is_err();
                 large.then(|| "it is too large".to_owned())
             });
         let Some(why) = whole else {
@@ -806,7 +806,7 @@ impl Left {
         if let Value::Object(o) = &v
             && !pv::is_external(&o.class)
             && !o.attrs.poisoned()
-            && pv::measure(&v, eval::TRACE_VALUE_ITEMS).is_ok()
+            && pv::measure_shared(&v, eval::TRACE_VALUE_ITEMS).is_ok()
         {
             let unknown = unknown_attrs(o);
             return Self {
@@ -859,6 +859,7 @@ impl SideOutcome {
                 questions: Vec::new(),
                 made_answers: Vec::new(),
                 lookups: Vec::new(),
+                none_place: None,
                 facts: Vec::new(),
                 known_conditions: Vec::new(),
                 built_conditions: 0,
@@ -992,6 +993,7 @@ fn run_side_unguarded(
                 questions: Vec::new(),
                 made_answers: Vec::new(),
                 lookups: Vec::new(),
+                none_place: None,
                 facts: Vec::new(),
                 known_conditions: Vec::new(),
                 built_conditions: 0,
@@ -1217,7 +1219,7 @@ fn run_side_unguarded(
     built_before.extend(given_before);
     let known = |v: &Value| {
         crate::languages::python::value::poisoned_in(v).is_none()
-            && crate::languages::python::value::measure(v, eval::TRACE_VALUE_ITEMS).is_ok()
+            && crate::languages::python::value::measure_shared(v, eval::TRACE_VALUE_ITEMS).is_ok()
             && !crate::languages::python::value::holds_unknown_attr(v)
     };
     let mut args_after: Vec<(String, Left)> = given
@@ -1441,6 +1443,7 @@ fn run_side_unguarded(
             questions: out.questions.clone(),
             made_answers: out.made_answers.clone(),
             lookups: out.lookups.clone(),
+            none_place: out.none_place.clone(),
             facts: out.facts.clone(),
             known_conditions,
             built_conditions,

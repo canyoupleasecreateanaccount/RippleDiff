@@ -1,0 +1,96 @@
+Names a module of the analyzed code only has through `from m import *` of a module outside it,
+read there, through the module and through another star import.
+=== base m.py
+import torchlike
+
+import helper
+import again
+
+
+def through(x):
+    helper.fast_start(x)
+    return limit()
+
+
+def twice(x):
+    again.fast_stop(x)
+    return limit()
+
+
+def hook(*args):
+    helper.fast_start(5)
+
+
+def set_hook():
+    torchlike.knobs.hook = hook
+    return limit()
+
+
+def hand_on(x):
+    return torchlike.run(helper.fast_start, x), limit()
+
+
+def own(x):
+    return helper.name_of(x) + str(limit())
+
+
+def limit():
+    return 1
+=== base helper.py
+from _fastlib import *
+
+
+def name_of(x):
+    return "h"
+=== base again.py
+from helper import *
+=== head m.py
+import torchlike
+
+import helper
+import again
+
+
+def through(x):
+    helper.fast_start(x)
+    return limit()
+
+
+def twice(x):
+    again.fast_stop(x)
+    return limit()
+
+
+def hook(*args):
+    helper.fast_start(5)
+
+
+def set_hook():
+    torchlike.knobs.hook = hook
+    return limit()
+
+
+def hand_on(x):
+    return torchlike.run(helper.fast_start, x), limit()
+
+
+def own(x):
+    return helper.name_of(x) + str(limit())
+
+
+def limit():
+    return 2
+=== head helper.py
+from _fastlib import *
+
+
+def name_of(x):
+    return "h"
+=== head again.py
+from helper import *
+=== expect
+m.through: output_changed
+m.twice: output_changed
+m.set_hook: output_changed
+m.hand_on: output_changed
+m.own: output_changed

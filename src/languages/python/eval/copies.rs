@@ -138,9 +138,7 @@ impl Interp<'_> {
                     }
                     continue;
                 }
-                Value::Func(f)
-                    if deep && !(f.partial.is_empty() && f.partial_kwargs.is_empty()) =>
-                {
+                Value::Func(f) if deep && !(!f.is_partial()) => {
                     return true;
                 }
                 Value::Gen(_) | Value::Coro(_) | Value::Module(_) | Value::View(..) => return true,
@@ -392,7 +390,7 @@ impl Interp<'_> {
     /// object, and `functools.partial` copies of its arguments.
     fn deep_function(&mut self, f: &Rc<FuncVal>, memo: &Memo, level: usize) -> R<Val> {
         let of_object = f.bound.as_ref().filter(|b| !matches!(b, Value::Class(_)));
-        if of_object.is_none() && f.partial.is_empty() && f.partial_kwargs.is_empty() {
+        if of_object.is_none() && !f.is_partial() {
             return Ok(Some(Value::Func(f.clone())));
         }
         let bound = match of_object {

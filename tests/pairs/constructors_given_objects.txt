@@ -1,0 +1,125 @@
+Parameters of constructors that the class keeps and uses as objects, also when a subclass hands
+them on with `*args` and `**kwargs`, and an attribute added to with `+=`.
+=== base m.py
+class Screen:
+    def __init__(self, owner, *args, **kwargs):
+        self._owner = owner
+        self.title = "Base"
+        self._owner.screens += [self]
+        self.first = None
+        self.tap = self._owner.tap
+        self.exists = self._owner.exists
+
+
+class Named(Screen):
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.title = "Named"
+        self.code = self.get_code()
+
+    def get_code(self):
+        return 5
+
+
+class Loose(Named):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.first = self.clear
+
+    def clear(self, picture):
+        if self.exists("x", picture=picture):
+            self.tap(1, 1)
+        return picture
+
+    def mode(self, picture):
+        normal = self.exists("n", picture=picture)
+        hard = self.exists("h", picture=picture)
+        return normal or hard
+
+
+class Store:
+    def __init__(self, db, name):
+        self.db = db
+        self.name = name
+
+    def load(self, key):
+        return self.db.get(self.name + key)
+
+
+class Cached(Store):
+    def __init__(self, *args, size=3):
+        super().__init__(*args)
+        self.size = size
+
+    def all(self):
+        return [self.db.get(i) for i in range(self.size)]
+
+
+def grow(n: int):
+    n.items += [1]
+    return n
+=== head m.py
+class Screen:
+    def __init__(self, owner, *args, **kwargs):
+        self._owner = owner
+        self.title = "Base"
+        self._owner.screens += [self]
+        self.first = None
+        self.tap = self._owner.tap
+        self.exists = self._owner.exists
+
+
+class Named(Screen):
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.title = "Named"
+        self.code = self.get_code()
+
+    def get_code(self):
+        return 6
+
+
+class Loose(Named):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.first = self.clear
+
+    def clear(self, picture):
+        if self.exists("x", picture=picture):
+            self.tap(1, 2)
+        return picture
+
+    def mode(self, picture):
+        normal = self.exists("n", picture=picture)
+        hard = self.exists("h", picture=picture)
+        return hard or normal
+
+
+class Store:
+    def __init__(self, db, name):
+        self.db = db
+        self.name = name
+
+    def load(self, key):
+        return self.db.get(self.name + "/" + key)
+
+
+class Cached(Store):
+    def __init__(self, *args, size=3):
+        super().__init__(*args)
+        self.size = size
+
+    def all(self):
+        return [self.db.get(i + 1) for i in range(self.size)]
+
+
+def grow(n: int):
+    n.items += [2]
+    return n
+=== expect
+m.Named.get_code: output_changed
+m.Loose.clear: same outside_changed
+m.Loose.mode: same outside_changed
+m.Store.load: same output_changed
+m.Cached.all: same same_error outside_changed
+m.grow: same_error

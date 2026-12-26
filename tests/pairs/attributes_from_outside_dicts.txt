@@ -1,0 +1,170 @@
+Objects whose attributes are the items of a mapping from outside: all of them
+(`self.__dict__ = conf`, `vars(self).update(conf)`) or stored by a loop. Reading one asks
+whether the mapping has it, so a method that reads several can finish. In `Checked` the run
+knows which key the loop had.
+=== base m.py
+import json
+
+import conf
+
+
+class Whole:
+    def __init__(self, values):
+        self.name = "whole"
+        self.__dict__ = values
+
+
+class Added:
+    size = 5
+
+    def __init__(self, path):
+        self.kind = "added"
+        self.__dict__.update(json.load(open(path)))
+
+
+class Named:
+    def __init__(self, **options):
+        vars(self).update(options)
+
+
+class Looped:
+    def __init__(self, values):
+        self.size = 1
+        for key, value in values.items():
+            if key.startswith("_"):
+                continue
+            setattr(self, key, value)
+
+    def total(self):
+        return self.rate * self.steps + limit()
+
+
+class Checked:
+    def __init__(self, values):
+        for key, value in values.items():
+            if key == "rate":
+                value = float(value)
+            setattr(self, key, value)
+
+    def rate_of(self):
+        return self.rate, limit()
+
+
+def two():
+    w = Whole(conf.load())
+    limit()
+    return w.rate, w.steps
+
+
+def after_write():
+    w = Whole(conf.load())
+    w.rate = limit()
+    return w.rate, w.steps
+
+
+def kept(path):
+    a = Added(path)
+    limit()
+    return a.kind, a.size, a.rate
+
+
+def options():
+    n = Named(**conf.load().options)
+    limit()
+    return getattr(n, "rate", 5), hasattr(n, "steps")
+
+
+def moved():
+    n = Named(**conf.load().options)
+    return n.first if limit() == 1 else n.second
+
+
+def limit():
+    return 1
+=== head m.py
+import json
+
+import conf
+
+
+class Whole:
+    def __init__(self, values):
+        self.name = "whole"
+        self.__dict__ = values
+
+
+class Added:
+    size = 5
+
+    def __init__(self, path):
+        self.kind = "added"
+        self.__dict__.update(json.load(open(path)))
+
+
+class Named:
+    def __init__(self, **options):
+        vars(self).update(options)
+
+
+class Looped:
+    def __init__(self, values):
+        self.size = 1
+        for key, value in values.items():
+            if key.startswith("_"):
+                continue
+            setattr(self, key, value)
+
+    def total(self):
+        return self.rate * self.steps + limit()
+
+
+class Checked:
+    def __init__(self, values):
+        for key, value in values.items():
+            if key == "rate":
+                value = float(value)
+            setattr(self, key, value)
+
+    def rate_of(self):
+        return self.rate, limit()
+
+
+def two():
+    w = Whole(conf.load())
+    limit()
+    return w.rate, w.steps
+
+
+def after_write():
+    w = Whole(conf.load())
+    w.rate = limit()
+    return w.rate, w.steps
+
+
+def kept(path):
+    a = Added(path)
+    limit()
+    return a.kind, a.size, a.rate
+
+
+def options():
+    n = Named(**conf.load().options)
+    limit()
+    return getattr(n, "rate", 5), hasattr(n, "steps")
+
+
+def moved():
+    n = Named(**conf.load().options)
+    return n.first if limit() == 1 else n.second
+
+
+def limit():
+    return 2
+=== expect
+m.two: same same_error
+m.after_write: same_error output_changed
+m.kept: same same_error
+m.options: same
+m.moved: same_error outside_changed
+m.Looped.total: same_error output_changed
+m.Checked.rate_of: same_error output_changed

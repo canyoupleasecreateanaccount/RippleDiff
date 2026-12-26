@@ -1045,6 +1045,12 @@ impl<'c> Cx<'c> {
         if written || differ {
             return Cause::Changed(full.to_owned());
         }
+        // A module as a value (`from app import server`).
+        if self.before.parsed_module(full).is_some()
+            && let Err(Some(changed)) = self.module_change(full)
+        {
+            return changed;
+        }
         match super::import_runs::changed(self.before, self.after, full) {
             Some(code) => Cause::Changed(code),
             None => Cause::Other(format!("{who} reads {full}, which may differ")),

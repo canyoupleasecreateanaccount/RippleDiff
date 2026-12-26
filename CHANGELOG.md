@@ -197,6 +197,15 @@ Run again on all 3,821 pilot commits with the rest of this round (PILOT.md, "Ful
   - When the runs show that a text made of a parameter was looked up in a container without success (`CODES[kind.lower()]`), Explore runs again with keys of the container.
   - Parameters without an annotation get the type that a function they are handed on to declares, objects of derived classes where the declared base class lacks the attributes the code reads, and JSON texts with the keys the code reads where they go to `json.loads`. A parameter of `min(n, LIMIT)` gets numbers (it got lists), one of `a + " " + b` texts.
   - A constructor that fails on every value only once the questions about outside values are answered goes on after the error too, as one that fails at once did: the method ran in no case before. The same for objects given as parameters.
+- Methods that need what other code sets first are run: `self.model.predict(x)` where only `fit()` stores `self.model`, `self.panel` that the constructor leaves as `None`, a module name bound by `init()` through `global`. Every input failed with the same `'NoneType' object has no attribute ...`, so a change in such a method was "the same error". Explore gives the place a value of what the code stores there and says so in a note (docs/SIMULATION.md, "Inputs Explore builds").
+- `inspect.signature(f).bind(...)`, `bind_partial`, `apply_defaults` and signatures of wrapped functions, partials, bound methods and lambdas are computed; `bind` gave a false `AttributeError`. Two closures of one `def`, or two partials of one function, were taken for the same object.
+- Objects whose attributes come from a mapping from outside (`self.__dict__.update(conf)`, `for k, v in conf.items(): setattr(self, k, v)`): reading one asks whether the mapping has it. They were UNKNOWN, or had one attribute at most.
+- An attribute that `__new__` sets stays when the constructor fails; reading it gave a false `AttributeError`.
+- `kernel[grid](x)`, an item of an outside value under a function or an object, is an outside value. So are names that a module gets from outside by `import *` and names of a module that puts another object in its place (`sys.modules[__name__] = Lazy(...)`, celery's `recreate_module`).
+- Imports in branches: each condition gets its own answer (`which("a")` true and `which("b")` false were not tried), a name of a branch that did not run is a `NameError`, and answers that end in the `raise` of the last branch make no case.
+- A changed module given to outside code or returned is named as the difference, and so is the first changed function in a list of callbacks. Both were UNKNOWN.
+- Values may nest 250 levels (64), which libraries that build a graph or a grammar step by step need.
+- Of its rounds, Explore keeps the one that leaves least open, where a named difference in the use of outside code counts half. It counted as nothing, so a better last round could be dropped, and results depended on the speed of the machine.
 - The reference search lost one level of the pairs in `pairs = rows.items; for name, row in pairs(): row["v"] = x`: the readers of `rows` were missing.
 
 ## 0.8.0
